@@ -1,6 +1,6 @@
 {
   "name": "bioaf-frontend",
-  "version": "2026.11.53",
+  "version": "2026.11.54",
   "private": true,
   "scripts": {
     "dev": "next dev",
