@@ -152,6 +152,11 @@ async def _installation_owner(session: AsyncSession) -> str | None:
     ).scalar_one_or_none()
 
 
+async def installation_owner(session: AsyncSession) -> str | None:
+    """The owning project/account recorded for this installation's application buckets, if any."""
+    return await _installation_owner(session)
+
+
 def _same_instant(a: datetime | None, b: datetime | None) -> bool:
     """False only for two known instants that differ; an unknown instant is decided by the caller."""
     if a is None or b is None:

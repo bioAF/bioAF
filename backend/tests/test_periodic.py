@@ -187,6 +187,7 @@ TIMINGS = {
     "upload-session-reconcile": (60, 60),
     # Removal of moved files' superseded objects (project 12B.1c).
     "storage-cleanup": (60, 60),
+    "foundation-bucket-guard": (30, 3600),
     "idempotency-cleanup": (3600, 3600),
     "notification-cleanup": (86400, 86400),
     "work-dir-reaper": (86400, 86400),
@@ -233,6 +234,7 @@ MESSAGES = {
     "upload-filing-retries": "Upload filing retry error: %s",
     "upload-session-reconcile": "Upload settlement check error: %s",
     "storage-cleanup": "Storage cleanup error: %s",
+    "foundation-bucket-guard": "Foundation bucket public-access prevention pass error: %s",
     "nf-core-registry-refresh": "nf-core registry refresh loop error: %s",
     "notebook-gateway-port": "Notebook gateway port reconciliation error: %s",
 }
@@ -243,8 +245,9 @@ def test_every_job_keeps_its_timing_and_its_error_message():
     assert {r: (j.first_delay, j.interval) for r, j in by_role.items()} == TIMINGS
     assert {r: j.error_message for r, j in by_role.items()} == MESSAGES
     # 31 since the SLURM job-status-sync poll was retired (plan 03C, owner-approved 2026-11-24); 32 with
-    # the notebook gateway port reconciliation (plan 03.5A, owner-approved 2026-11-26).
-    assert len(jobs.PERIODIC_JOBS) == 32
+    # the notebook gateway port reconciliation (plan 03.5A, owner-approved 2026-11-26); 33 with the
+    # foundation bucket public-access guard moved off the startup path (plan 04A, owner-approved 2026-11-28).
+    assert len(jobs.PERIODIC_JOBS) == 33
 
 
 async def test_the_plot_archive_backfill_runs_once_per_job_lifetime(monkeypatch, session):

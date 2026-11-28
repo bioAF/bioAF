@@ -114,8 +114,9 @@ async def test_startup_runs_its_steps_in_order_and_starts_owned_workers(startup)
         # lifecycle 11F); 35 with upload settlement checks (provider upload sessions); 36 with the
         # removal of moved files' superseded objects (project 12B.1c). Owner-approved (2026-11-24): 35 once
         # the unsupported SLURM job-status poll was retired; 36 with the notebook gateway port
-        # reconciliation (plan 03.5A, owner-approved 2026-11-26).
-        assert len(roles) == 36
+        # reconciliation (plan 03.5A, owner-approved 2026-11-26); 37 with the foundation bucket
+        # public-access guard moved off the startup path (plan 04A, owner-approved 2026-11-28).
+        assert len(roles) == 37
         assert {
             "pipeline-monitor",
             "pubsub-listener",
