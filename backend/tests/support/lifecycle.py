@@ -60,6 +60,8 @@ RESET_STATE: tuple[tuple[str, str], ...] = (
     # Expectation discovery resolvers registered lazily by the verification worker.
     ("app.services.file_verification_worker", "DISCOVERY_RESOLVERS"),
     ("app.platform.cloud_provider", "_resolved_backends"),
+    # Foundation buckets whose public-access guard success has been logged by this process.
+    ("app.services.foundation_bucket_guard", "_reported"),
     ("app.adapters.work_nodes.ec2", "_local_vms"),
     ("app.adapters.work_nodes.gce", "_local_vms"),
     ("app.adapters.notebooks.kubernetes", "_local_sessions"),
