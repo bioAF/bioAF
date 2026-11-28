@@ -474,6 +474,22 @@ def _storage_cleanup() -> Iteration:
     return iteration
 
 
+def _foundation_bucket_guard() -> Iteration:
+    """Enforce public-access prevention on the GCP state and backup buckets (plan 04A).
+
+    Those two buckets are outside Terraform's state, so the update applies the setting itself, off
+    the startup path. A pass reads its inputs, releases the session, then makes bounded cloud calls.
+    """
+    from app.services import foundation_bucket_guard
+
+    factory = _factory()
+
+    async def iteration() -> None:
+        await foundation_bucket_guard.reconcile(factory)
+
+    return iteration
+
+
 def _job(role, prepare, first, interval, message, enabled=None) -> PeriodicJob:
     return PeriodicJob(
         role=role, prepare=prepare, first_delay=first, interval=interval, error_message=message, enabled=enabled
@@ -556,6 +572,14 @@ PERIODIC_JOBS: list[PeriodicJob] = [
         MINUTE,
         MINUTE,
         "Upload settlement check error: %s",
+    ),
+    # Soon after start (never on the startup path), then hourly so a failure is retried and stays visible.
+    _job(
+        "foundation-bucket-guard",
+        _foundation_bucket_guard,
+        30,
+        HOUR,
+        "Foundation bucket public-access prevention pass error: %s",
     ),
     # Warm the cache 60 s after startup so the first browse modal is populated, then daily.
     _job(
