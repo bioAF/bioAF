@@ -85,16 +85,8 @@ jobs:
         env:
           TAG: ${{ steps.compute.outputs.tag }}
         run: |
-          {
-            echo "## ${TAG}"
-            echo
-            # The glob expands in sorted order; README.md is the directory's instructions, not an entry.
-            for f in changes/unreleased/*.md; do
-              [ -f "$f" ] && [ "$(basename "$f")" != "README.md" ] || continue
-              cat "$f"
-              echo
-            done
-          } > /tmp/new_section.md
+          # Entries that share a heading (every Dependabot entry is "### Dependencies") are listed under it once.
+          python3 scripts/ci/assemble_release_section.py "$TAG" changes/unreleased > /tmp/new_section.md
 
           # Capture the bullets-only body for the GitHub Release notes
           # (strip the leading "## tag" header and the blank line after it).

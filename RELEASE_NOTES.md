@@ -22,9 +22,6 @@
 ### Dependencies
 
 - Bump actions/setup-python from 6.3.0 to 7.1.0 (CI workflow actions).
-
-### Dependencies
-
 - Bump DavidAnson/markdownlint-cli2-action from 19.1.0 to 25.1.0 (CI workflow actions).
 
 ## v2026.11.57
