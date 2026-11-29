@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.11.59
+
+### Dependencies
+
+- Bump actions/checkout from 5.1.0 to 7.0.1 (CI workflow actions).
+
 ## v2026.11.58
 
 ### Dependencies
