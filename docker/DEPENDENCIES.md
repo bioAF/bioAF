@@ -33,6 +33,31 @@ public, digest-pinned GHCR copies of those bases, published by the isolated
 requests and customer cloud builds) needs a DHI account. Until the copies exist, the affected entries stay
 `interim` on their current upstream bases, already digest-pinned and non-root.
 
+## Publishing the DHI base copies
+
+[`base-images.json`](base-images.json) lists each DHI Community base bioAF needs and its public GHCR target
+(`ghcr.io/bioaf/base-python`, `ghcr.io/bioaf/base-node`). [`scripts/base_images.py`](../scripts/base_images.py)
+copies a base only when its upstream index digest has been reviewed and recorded, the upstream still has that
+digest, and its signature verifies against Docker's DHI signing key committed at `docker/keys/dhi-signing.pub`. It
+copies with `cosign copy`, so signatures and attestations (SBOM, provenance) travel with the image, then proves the
+GHCR copy has the same digest and pulls with an empty Docker configuration.
+
+One-time setup by the maintainer:
+
+1. Create a free Docker account for bioAF and a read-only access token for it.
+2. In the repository settings, create the environment `base-image-copy`, restrict it to `main`, and add
+   `DHI_USERNAME` and `DHI_TOKEN` as environment secrets. No other workflow references them
+   (`backend/tests/test_base_image_copy.py`).
+3. Commit Docker's DHI public signing key as `docker/keys/dhi-signing.pub`, after checking it against Docker's
+   documentation. Without it the copy refuses.
+4. Run the Base images workflow with `mode: resolve`, review the printed digests and record each one as
+   `reviewed_digest` in `base-images.json` through a pull request.
+5. Run the workflow with `mode: copy`. After the first publication, set each `base-*` GHCR package's visibility to
+   public and run `copy` again: the run fails until anonymous pulls work.
+6. Record the copied digests in `image-inputs.json` and switch the consuming Dockerfiles in a reviewed pull request.
+
+The schedule runs `resolve` weekly; it never publishes.
+
 ## Updating a pin
 
 The repository maintainer (`@brent-mills-engineering`) owns base, artifact and lock updates. Ordinary refreshes are
