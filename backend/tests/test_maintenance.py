@@ -180,3 +180,38 @@ def test_child_processes_read_the_projection_never_an_inherited_raw_keyring(monk
     env = m.child_environment()
     assert "BIOAF_ENCRYPTION_KEYS" not in env
     assert env["BIOAF_ENCRYPTION_KEYS_FILE"] == str(m.KEYS_DIR / "encryption-keys")
+
+
+def test_the_host_env_is_private_before_any_key_work_even_when_it_fails(tmp_path, monkeypatch):
+    """Review round 2 (P1): .env was tightened only in the mounts step, after keys and settings, so a
+    rejected settings check left a legacy 0644 file (holding the keyring) readable to every UID."""
+    import stat
+
+    from app.platform import keyring_file
+
+    env = tmp_path / ".env"
+    env.write_text("POSTGRES_USER=bioaf\n")
+    env.chmod(0o644)
+    monkeypatch.setattr(m, "HOST_ENV", env)
+    seen = {}
+
+    def fake_prepare(path, *a, **k):
+        seen["mode"] = stat.S_IMODE(path.stat().st_mode)
+        raise keyring_file.KeyringMissing("missing")
+
+    monkeypatch.setattr(keyring_file, "prepare", fake_prepare)
+    with pytest.raises(keyring_file.KeyringMissing):
+        m.SystemSteps().keys()
+    assert seen["mode"] == 0o600
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600
+
+
+def test_an_unsafe_host_env_stops_init_before_any_key_work():
+    from app.maintenance_mounts import MountUnsafe
+
+    class Unsafe(FakeSteps):
+        def keys(self):
+            raise MountUnsafe("/host/.env is missing or a symbolic link")
+
+    steps = Unsafe(record=_record("completed"))
+    assert m.main(["prepare"], steps=steps) == m.EX_CANTCREAT

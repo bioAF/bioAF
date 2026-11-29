@@ -283,3 +283,13 @@ def test_a_read_only_env_file_fails_instead_of_half_upgrading(host):
     with pytest.raises(kf.KeyPersistFailed):
         kf.prepare(env, keys, may_generate=lambda: True)
     assert not (keys / kf.PROJECTION_NAME).exists()
+
+
+def test_a_generated_key_never_lands_in_a_readable_file(host):
+    """Review round 2 (P1): a legacy 0644 .env stayed 0644 after a key was appended, and a later settings
+    rejection left it that way. The file is private before the key is written, whatever happens next."""
+    env, keys = host
+    env.write_text("POSTGRES_USER=bioaf\n")
+    env.chmod(0o644)
+    assert kf.prepare(env, keys, may_generate=lambda: True) == "generated"
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600

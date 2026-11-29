@@ -131,6 +131,10 @@ class SystemSteps:
         return ENCRYPTION_REVISION not in lineage
 
     def keys(self) -> None:
+        from app import maintenance_mounts as mm
+
+        # docker/.env holds the keyring: private before any key work, so no later failure leaves it readable.
+        mm.make_private_file(str(HOST_ENV))
         keyring_file.prepare(HOST_ENV, KEYS_DIR, may_generate=self._generation_evidence, state_dir=KEYRING_STATE)
 
     def check_settings(self) -> int:
@@ -214,6 +218,9 @@ def main(argv: list[str], *, steps: Steps | None = None) -> int:
     except EvidenceUnavailable as exc:
         print(f"backend-init: the keyring could not be prepared: {exc}", file=sys.stderr)
         return EX_SOFTWARE
+    except MountUnsafe as exc:
+        print(f"backend-init: {exc}", file=sys.stderr)
+        return EX_CANTCREAT
 
     rc = steps.check_settings()
     if rc == EX_CONFIG:

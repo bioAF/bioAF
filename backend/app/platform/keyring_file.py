@@ -215,6 +215,8 @@ def _append(env_path: Path, key: str) -> None:
     except OSError as exc:
         raise KeyPersistFailed(f"{env_path} cannot be written safely ({type(exc).__name__})")
     try:
+        # Private before the key is written: a legacy 0644 file must never hold it, even if a later step fails.
+        os.fchmod(fd, 0o600)
         os.write(fd, block.encode("ascii"))
         os.fsync(fd)
     finally:
