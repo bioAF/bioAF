@@ -9,7 +9,7 @@
 # committed in release-keys/hashicorp-security.asc), the zip must match that signed list, and it must also match the hash
 # recorded in docker/image-inputs.json. The binary is not executed here (it is amd64, and development builds run on any
 # host); the Build workflow runs it on amd64.
-FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS terraform
+FROM python:3.15.1-slim-trixie@sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51 AS terraform
 ARG TERRAFORM_SHA256=0566a24f5332098b15716ebc394be503f4094acba5ba529bf5eb0698ed5e2a90
 ARG HASHICORP_FINGERPRINT=C874011F0AB405110D02105534365D9472D7468F
 COPY release-keys/hashicorp-security.asc /tmp/hashicorp-security.asc
@@ -31,7 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 
 # The application environment both targets share: system libraries, tools, the locked Python environment and the
 # source. Root-owned and read-only to the service identity.
-FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS application
+FROM python:3.15.1-slim-trixie@sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51 AS application
 
 LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 
