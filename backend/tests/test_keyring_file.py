@@ -206,6 +206,17 @@ def test_selection_generates_for_a_fresh_file_but_refuses_a_keyed_install_with_a
     assert kf.validate(kf.select_for_env(env, force=True))  # the operator's explicit --force still works
 
 
+def test_an_existing_configuration_without_a_keyring_defers_to_backend_init(host):
+    """Review round 1 (P1): only backend-init has the database evidence to tell a pre-encryption upgrade from a lost
+    key, and installations older than the marker carry none, so an existing file never gets a key from here."""
+    env, _ = host
+    env.write_text("POSTGRES_USER=bioaf\nSECRET_KEY=x\n")
+    assert kf.select_for_env(env, force=False) == ""
+    assert "BIOAF_ENCRYPTION_KEYS" not in env.read_text()
+    forced = kf.select_for_env(env, force=True)  # the operator's deliberate --force still replaces everything
+    assert kf.validate(forced) == [forced]
+
+
 # --- the command line the host uses ---------------------------------------------------------------------------
 
 
@@ -226,6 +237,9 @@ def test_the_host_command_runs_with_the_standard_library_alone(host):
     done = _cli("select", "--env-file", str(env))
     assert done.returncode == kf.EX_CONFIG
     assert "BIOAF_ENCRYPTION_KEYS" in done.stderr and KEY_A not in done.stderr + done.stdout
+    (kf.default_state_dir(env) / kf.MARKER_NAME).unlink()
+    done = _cli("select", "--env-file", str(env))  # never seen keyed: deferred, nothing printed to write
+    assert done.returncode == 0 and done.stdout.strip() == "" and "backend-init" in done.stderr
 
 
 def test_the_host_check_records_a_keyed_install_and_defers_an_unkeyed_one(host):

@@ -269,8 +269,9 @@ generate_env() {
     local fernet_gen='openssl rand -base64 32 | tr "+/" "-_" | tr -d "\n"'
 
     # The keyring comes from the shared bootstrap when python3 is here (keyring_file.py select): the persisted
-    # ring, a new one for a fresh file, or a replacement under --force; it refuses to replace a missing entry on
-    # an installation that had a keyring. Without python3 (a standalone install.sh), the same primitive via openssl.
+    # ring, a new one only for a fresh file (no docker/.env yet) or a replacement under --force, and otherwise an
+    # empty entry that backend-init fills only with database evidence; it refuses a missing entry on an
+    # installation that had a keyring. Without python3 (a standalone install.sh), the same rules via openssl.
     local select_keys=false
     if command -v python3 >/dev/null 2>&1 && [ -f "$KEYRING_HELPER" ]; then
         select_keys=true
@@ -300,8 +301,14 @@ generate_env() {
         secret_key="${existing_secret_key:-$(openssl rand -hex 32)}"
         if [ "$select_keys" = true ]; then
             encryption_keys=$(python3 -I "$KEYRING_HELPER" select --env-file "$ENV_FILE") || return 1
+        elif [ -n "$existing_encryption_keys" ]; then
+            encryption_keys="$existing_encryption_keys"
+        elif [ -e "$ENV_FILE" ]; then
+            # An existing configuration without a keyring: left empty for backend-init's database check, as above.
+            encryption_keys=""
+            yellow "BIOAF_ENCRYPTION_KEYS is not set in the existing $ENV_FILE; it is left empty for backend-init."
         else
-            encryption_keys="${existing_encryption_keys:-$(eval "$fernet_gen")}"
+            encryption_keys=$(eval "$fernet_gen")
         fi
     fi
 

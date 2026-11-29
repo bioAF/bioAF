@@ -281,9 +281,12 @@ def prepare(
 
 
 def select_for_env(env_path: Path, *, force: bool, state_dir: Path | None = None) -> str:
-    """The keyring ``install.sh generate-env`` writes: the persisted one, a new one, or (``force``) a replacement.
+    """The keyring ``install.sh generate-env`` writes: the persisted one, a new one, a replacement, or none yet.
 
-    ``--force`` is the operator's confirmation to replace every generated secret, the keyring included.
+    A new key only for a fresh installation (no ``docker/.env`` at all) or under ``--force``, the operator's
+    confirmation to replace every generated secret, the keyring included. An existing file without a keyring returns
+    "" (written as an empty entry): only backend-init has the database evidence to tell an upgrade from before
+    encryption from a lost key, and installations older than the marker carry no other record of having been keyed.
     """
     state_dir = state_dir or default_state_dir(env_path)
     if force:
@@ -297,6 +300,8 @@ def select_for_env(env_path: Path, *, force: bool, state_dir: Path | None = None
             f"{VARIABLE} is missing from docker/.env, but this installation has had a keyring; restore it from your "
             "key backup (ADR-047), or rerun with --force to replace every secret deliberately."
         )
+    if env_path.exists() or env_path.is_symlink():
+        return ""
     return generate_key()
 
 
@@ -333,7 +338,14 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "select":
-            print(select_for_env(args.env_file, force=args.force))
+            selected = select_for_env(args.env_file, force=args.force)
+            if not selected:
+                print(
+                    f"{VARIABLE} is not set in the existing docker/.env; it is left empty for backend-init, which "
+                    "generates one only for an upgrade from before encryption keys existed.",
+                    file=sys.stderr,
+                )
+            print(selected)
             return 0
         outcome = check_host(args.env_file)
     except KeyringError as exc:

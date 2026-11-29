@@ -533,3 +533,26 @@ KEY=yQWeSjhut-D91YUcqvDUfQ62wQHNq1G3vUstCSJpk9U=
     [ "$status" -ne 0 ]
     ! grep -q '^BIOAF_ENCRYPTION_KEYS=' docker/.env
 }
+
+@test "generate-env never adds a key to an existing configuration without --force (review round 1)" {
+    command -v python3 >/dev/null 2>&1 || skip "python3 required"
+    command -v openssl >/dev/null 2>&1 || skip "openssl required"
+    cd "$BIOAF_ROOT"; with_keyring_helper
+    printf 'POSTGRES_USER=bioaf\nPOSTGRES_PASSWORD=keep\nSECRET_KEY=keep\n' > docker/.env
+    run bash install.sh generate-env --non-interactive
+    [ "$status" -eq 0 ]
+    grep -qx 'BIOAF_ENCRYPTION_KEYS=' docker/.env
+    grep -qx 'POSTGRES_PASSWORD=keep' docker/.env
+    [[ "$output" == *"backend-init"* ]]
+    run bash install.sh generate-env --non-interactive --force
+    [ "$status" -eq 0 ]
+    [ "$(grep '^BIOAF_ENCRYPTION_KEYS=' docker/.env | cut -d= -f2- | wc -c)" -eq 45 ]
+}
+
+@test "without python3, generate-env also leaves an existing configuration's missing key to backend-init" {
+    host_stubs
+    printf 'POSTGRES_USER=bioaf\nSECRET_KEY=keep\n' > "$BIOAF_ROOT/docker/.env"
+    with_python none bash "$BIOAF_ROOT/install.sh" generate-env --non-interactive
+    [ "$status" -eq 0 ]
+    grep -qx 'BIOAF_ENCRYPTION_KEYS=' "$BIOAF_ROOT/docker/.env"
+}
