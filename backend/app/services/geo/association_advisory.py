@@ -21,8 +21,10 @@ Bounds:
 Outputs:
 - bounded counts in the upgrade record (``geo_association_advisory``), written only beside the completed
   upgrade to this code's head (app.schema_upgrade.update_advisory): no filenames, URIs or metadata;
-- the detail as JSON Lines in an operator-private report beside the recovery backups (0600 in the 0700
-  backups directory, owned like it), which is never served.
+- the detail as JSON Lines in a private report (0600) in the advisory report volume
+  (``geo_association_advisory_reports_dir``), created exclusively without following links. It is never served
+  and never written beside the recovery backups; the host operator exports it with
+  ``./bioaf geo-association-report``. Reports from before this volume existed stay in the host's ``backups/``.
 """
 
 from __future__ import annotations
@@ -182,27 +184,37 @@ def _sync_report(report: IO[str]) -> None:
     os.fsync(report.fileno())
 
 
-def _open_report(backups: Path, revision: str) -> tuple[IO[str], Path]:
-    from app.schema_upgrade import _give_to, secure_backups_dir
+# Where new reports are written, recorded beside the report name so the CLI and docs can tell them from the
+# historical reports still under the host's backups/.
+REPORT_STORE = "advisory-reports"
+REPORT_PATTERN = r"bioaf_geo_association_advisory_[0-9A-Za-z]+_[0-9]{8}T[0-9]{6}Z(?:_[0-9]+)?\.jsonl"
+_MAX_REPORT_ATTEMPTS = 100
 
-    owner = secure_backups_dir(backups)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    path = backups / f"bioaf_geo_association_advisory_{revision}_{stamp}.jsonl"
-    attempt = 2
-    while path.exists():
-        path = backups / f"bioaf_geo_association_advisory_{revision}_{stamp}_{attempt}.jsonl"
-        attempt += 1
-    handle = os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w")
-    _give_to(path, owner)
-    return handle, path
+
+def _report_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _open_report(reports: Path, revision: str) -> tuple[IO[str], Path]:
+    """A new report in the prepared report directory: created exclusively, 0600, never through a link."""
+    stamp = _report_stamp()
+    for attempt in range(1, _MAX_REPORT_ATTEMPTS + 1):
+        suffix = "" if attempt == 1 else f"_{attempt}"
+        path = reports / f"bioaf_geo_association_advisory_{revision}_{stamp}{suffix}.jsonl"
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            continue
+        return os.fdopen(fd, "w"), path
+    raise FileExistsError("no free GEO advisory report name")
 
 
 async def _scan_and_report(
-    engine: AsyncEngine, revision: str, backups: Path, timeout: float, step: dict[str, str]
+    engine: AsyncEngine, revision: str, reports: Path, timeout: float, step: dict[str, str]
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     step["name"] = "report"
-    report, path = _open_report(backups, revision)
+    report, path = _open_report(reports, revision)
     try:
         header = {
             "policy_revision": POLICY_REVISION,
@@ -243,6 +255,7 @@ async def _scan_and_report(
         "unlinked_candidate_files": unlinked_total,
         "unresolved": counts,
         "report": path.name,
+        "report_store": REPORT_STORE,
     }
 
 
@@ -270,7 +283,8 @@ async def run_once(engine: AsyncEngine) -> None:
         if not update_advisory(RECORD_KEY, advisory, revision):
             return
         summary = await asyncio.wait_for(
-            _scan_and_report(engine, revision, Path(settings.upgrade_backups_dir), timeout, step), timeout
+            _scan_and_report(engine, revision, Path(settings.geo_association_advisory_reports_dir), timeout, step),
+            timeout,
         )
         advisory = {**advisory, **summary, "status": "completed", "completed_at": _now()}
         update_advisory(RECORD_KEY, advisory, revision)
@@ -291,8 +305,8 @@ async def run_once(engine: AsyncEngine) -> None:
     if pending["files"]:
         logger.warning(
             "%d file(s) in %d experiment(s) need review before their GEO export: open each experiment's GEO "
-            "readiness check to link them to their samples or keep them at experiment level (details: %s in "
-            "the backups directory)",
+            "readiness check to link them to their samples or keep them at experiment level (details: report %s, "
+            "exported on the host with ./bioaf geo-association-report)",
             pending["files"],
             pending["experiments"],
             advisory["report"],

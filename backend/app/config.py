@@ -208,6 +208,10 @@ class Settings(BaseSettings):
     # backend after this delay, with one deadline for the whole scan. A timeout only marks the advisory.
     geo_association_advisory_delay_seconds: float = 60
     geo_association_advisory_timeout_seconds: float = 120
+    # Its private JSON Lines reports: a dedicated volume (docker-compose.yml advisory-reports), prepared by
+    # backend-init for the serving identity at 0700. Never the recovery backups directory, which the serving backend
+    # does not mount. The host reads them with ./bioaf geo-association-report.
+    geo_association_advisory_reports_dir: str = "/var/lib/bioaf/advisories"
 
     # Bcrypt
     bcrypt_rounds: int = 12
