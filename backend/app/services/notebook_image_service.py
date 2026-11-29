@@ -12,7 +12,7 @@ import logging
 import tarfile
 import time
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.credentials.credential_injector import load_gcp_credentials
@@ -30,6 +30,8 @@ logger = logging.getLogger("bioaf.notebook_image")
 
 IMAGE_NAME = "bioaf-scrna"
 IMAGE_TAG = "latest"
+# The default scientific environment the first successful build creates (and later builds version).
+DEFAULT_ENVIRONMENT_NAME = "bioAF scRNA-seq"
 
 # Dockerfile is embedded so it can be built from the running backend
 # container without needing the source repo on disk.
@@ -501,7 +503,64 @@ async def _ensure_default_environment(
         return
     user_id = admin_row[0]
 
-    # Skip if an environment already exists for this org
+    definition = _render_dockerfile()
+
+    def _version(env_id: int, number: int) -> EnvironmentVersion:
+        return EnvironmentVersion(
+            environment_id=env_id,
+            version_number=number,
+            status="ready",
+            definition_format="dockerfile",
+            definition_content=definition,
+            image_uri=image_uri,
+            created_by_user_id=user_id,
+            # What the build's own evidence proved (plan 03.5B); unverified without it.
+            notebook_capability=notebook_runtime.capability_from_build(
+                "dockerfile",
+                definition,
+                result or BuildResult("SUCCESS", None, None),
+                image_uri=image_uri,
+                build_id=build_id,
+            ),
+        )
+
+    # The default environment already exists: a changed definition or a new pushed digest is a new version
+    # (plan 05E). Earlier versions keep their own definition, digest and runs; a rebuild that changes nothing
+    # adds nothing.
+    default = (
+        await session.execute(
+            select(Environment)
+            .where(Environment.organization_id == org_id, Environment.name == DEFAULT_ENVIRONMENT_NAME)
+            .where(Environment.environment_type == "notebook", Environment.template_key.is_(None))
+            .order_by(Environment.id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if default is not None:
+        latest = (
+            await session.execute(
+                select(EnvironmentVersion)
+                .where(EnvironmentVersion.environment_id == default.id)
+                .order_by(EnvironmentVersion.version_number.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        candidate = _version(default.id, (latest.version_number + 1) if latest else 1)
+        new_digest = (candidate.notebook_capability or {}).get("image_digest")
+        if (
+            latest is not None
+            and latest.definition_content == definition
+            and (latest.notebook_capability or {}).get("image_digest") == new_digest
+        ):
+            logger.info("Default environment %d already has this image; no new version", default.id)
+            return
+        session.add(candidate)
+        await session.flush()
+        logger.info("Added version %d to default environment %d", candidate.version_number, default.id)
+        return
+
+    # Otherwise create it only for an organization with no environment yet: an administrator's own
+    # environments are never replaced or versioned by this build.
     existing = (
         await session.execute(
             text("SELECT id FROM environments WHERE organization_id = :org_id LIMIT 1").bindparams(org_id=org_id)
@@ -512,7 +571,7 @@ async def _ensure_default_environment(
         return
 
     env = Environment(
-        name="bioAF scRNA-seq",
+        name=DEFAULT_ENVIRONMENT_NAME,
         description="Default single-cell RNA-seq environment with scanpy, Seurat, and RStudio",
         organization_id=org_id,
         created_by_user_id=user_id,
@@ -521,24 +580,7 @@ async def _ensure_default_environment(
     session.add(env)
     await session.flush()
 
-    definition = _render_dockerfile()
-    version = EnvironmentVersion(
-        environment_id=env.id,
-        version_number=1,
-        status="ready",
-        definition_format="dockerfile",
-        definition_content=definition,
-        image_uri=image_uri,
-        created_by_user_id=user_id,
-        # What the build's own evidence proved (plan 03.5B); unverified without it.
-        notebook_capability=notebook_runtime.capability_from_build(
-            "dockerfile",
-            definition,
-            result or BuildResult("SUCCESS", None, None),
-            image_uri=image_uri,
-            build_id=build_id,
-        ),
-    )
+    version = _version(env.id, 1)
     session.add(version)
     await session.flush()
 
