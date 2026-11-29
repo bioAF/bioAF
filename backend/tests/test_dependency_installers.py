@@ -206,6 +206,16 @@ def test_dependabot_respects_the_deliberate_pins():
     assert ignored["boto3"] == ["version-update:semver-major"]
 
 
+def test_dependabot_never_proposes_a_new_python_line_for_the_images():
+    # The backend (3.12) and cellxgene (3.11) Python lines are held deliberately: a new line needs every compiled
+    # dependency to ship wheels for it (onnxruntime had none for 3.15), so it moves only by a reviewed change.
+    # Patch releases within each line still arrive.
+    config = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text())
+    [images] = [u for u in config["updates"] if u["package-ecosystem"] == "docker"]
+    ignored = {i["dependency-name"]: i.get("update-types") for i in images.get("ignore", [])}
+    assert sorted(ignored["python"]) == ["version-update:semver-major", "version-update:semver-minor"]
+
+
 def test_the_refresh_process_is_documented():
     text = (REPO / "backend" / "DEPENDENCIES.md").read_text()
     for command in ("uv lock --check", "uv lock --upgrade-package", "uv sync --locked"):

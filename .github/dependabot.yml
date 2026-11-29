@@ -69,7 +69,9 @@ updates:
   # Image pins (docker/image-inputs.json, docker/DEPENDENCIES.md). Dependabot sees Dockerfiles and Compose files but
   # not the recipes bioAF renders from Python strings or the staging images adapters return, so each proposal fails
   # backend/tests/test_image_inputs.py until a maintainer reviews it and moves the same pin everywhere with
-  # scripts/image_inputs.py apply. PostgreSQL stays within major 16.
+  # scripts/image_inputs.py apply. PostgreSQL stays within major 16. The Python lines (3.12 backend, 3.11
+  # cellxgene) move only by a reviewed change, since every compiled dependency must ship wheels for the new line;
+  # patch releases within each line still arrive.
   - package-ecosystem: docker
     directory: /docker
     schedule:
@@ -81,6 +83,8 @@ updates:
     ignore:
       - dependency-name: postgres
         update-types: ["version-update:semver-major"]
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: docker-compose
     directory: /docker
