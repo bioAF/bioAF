@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.11.56
+
+### Dependencies
+
+- Bump @types/node from 20.19.37 to 26.6.11 in /frontend (frontend).
+
 ## v2026.11.55
 
 ### Container security
