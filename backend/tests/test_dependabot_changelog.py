@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -117,6 +118,16 @@ def _put(calls: list) -> list[str]:
             "dependabot/uv/backend/fastapi-0.116.1",
             "- Bump fastapi from 0.115.0 to 0.116.1 in /backend (backend).",
         ),
+        (
+            "chore(deps): bump node from 24.22.3-alpine3.24 to 26.13.1-alpine3.24 in /docker",
+            "dependabot/docker/docker/node-26.13.1-alpine3.24",
+            "- Bump node from 24.22.3-alpine3.24 to 26.13.1-alpine3.24 in /docker (container images).",
+        ),
+        (
+            "chore(deps): bump postgres from 16.16-alpine3.24 to 16.17-alpine3.24 in /docker",
+            "dependabot/docker_compose/docker/postgres-16.17-alpine3.24",
+            "- Bump postgres from 16.16-alpine3.24 to 16.17-alpine3.24 in /docker (container images).",
+        ),
     ],
 )
 def test_the_entry_is_the_template_rendered_from_the_title(tmp_path, title, head_ref, bullet):
@@ -145,7 +156,7 @@ def test_an_existing_entry_is_left_alone(tmp_path):
 
 
 def test_an_unknown_ecosystem_fails_visibly_and_writes_nothing(tmp_path):
-    done, calls = _run(tmp_path, "chore(deps): bump x from 1 to 2", "dependabot/docker/x-2")
+    done, calls = _run(tmp_path, "chore(deps): bump x from 1 to 2", "dependabot/pip/x-2")
     assert done.returncode != 0
     assert "::error::" in done.stdout
     assert [c for c in calls if c[c.index("--method") + 1] == "PUT"] == []
@@ -221,3 +232,29 @@ def test_the_template_is_an_entry_the_release_can_assemble():
     text = TEMPLATE.read_text()
     assert text.startswith("### Dependencies\n\n- ")
     assert "{{summary}}" in text and "{{area}}" in text
+
+
+# Dependabot names its branches after the ecosystem's internal name, not the dependabot.yml spelling.
+BRANCH_PREFIX = {
+    "uv": "uv",
+    "npm": "npm_and_yarn",
+    "github-actions": "github_actions",
+    "docker": "docker",
+    "docker-compose": "docker_compose",
+}
+
+
+def test_every_configured_ecosystem_has_a_changelog_area():
+    """The docker and docker-compose ecosystems were configured without an area, so their pull requests failed
+    the entry job and the changelog check. Every ecosystem dependabot.yml updates must have a case here."""
+    config = yaml.safe_load((REPO / ".github" / "dependabot.yml").read_text())
+    ecosystems = {u["package-ecosystem"] for u in config["updates"]}
+    assert ecosystems <= set(BRANCH_PREFIX), f"add the branch prefix for {ecosystems - set(BRANCH_PREFIX)}"
+    patterns = {
+        p.strip()
+        for line in WORKFLOW.read_text().splitlines()
+        if re.match(r"\s*dependabot/\S+/\*.*\)\s*area=", line)
+        for p in line.split(")", 1)[0].split("|")
+    }
+    for ecosystem in ecosystems:
+        assert f"dependabot/{BRANCH_PREFIX[ecosystem]}/*" in patterns, f"no changelog area for {ecosystem}"
