@@ -70,7 +70,10 @@ as_root "mkdir -p /h/docker/.bioaf-keyring /h/update-requests /h/update-status /
   printf 'POSTGRES_USER=bioaf\nPOSTGRES_PASSWORD=initpw\n' > /h/docker/.env &&
   echo crt > /h/certs/tls.crt && echo key > /h/certs/tls.key && chmod 0644 /h/certs/tls.crt && chmod 0600 /h/certs/tls.key &&
   echo '{}' > /h/tls-report/report.json && chmod 0644 /h/tls-report/report.json &&
-  chown -R $OPERATOR:$OPERATOR /h && chmod 0700 /h/tls-upload /h/backups && chmod 0755 /h/update-status /h/tls-report"
+  chown -R $OPERATOR:$OPERATOR /h && chmod 0700 /h/tls-upload /h/backups && chmod 0755 /h/update-status /h/tls-report &&
+  setfacl -m u:4322:rwx,d:u:4322:rwx /h/tls-upload"
+# Review round 1 (P1): an ACL entry an operator or earlier tool left for an unrelated UID (4322) must not survive
+# preparation, or the widened mask would let it read a staged private key.
 docker run -d --name "$RUN-db" --network "$RUN" -v "$RUN-pg:/var/lib/postgresql/data" \
   -e POSTGRES_USER=bioaf -e POSTGRES_PASSWORD=initpw -e POSTGRES_DB=bioaf "$POSTGRES" >/dev/null
 for _ in $(seq 1 60); do docker exec "$RUN-db" pg_isready -U bioaf -d bioaf >/dev/null 2>&1 && break; sleep 1; done
@@ -108,6 +111,8 @@ check "65532 creates entries in each shared handoff" as_uid 65532 \
 as_uid 65532 'umask 077; python -c "import os;fd=os.open(\"/h/tls-upload/tls.key\",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600);os.fchmod(fd,0o660);os.write(fd,b\"k\");os.close(fd)"'
 check "the operator reads a 0660 key 65532 staged" as_uid $OPERATOR 'cat /h/tls-upload/tls.key >/dev/null'
 check "another user in 65532's group cannot" bash -c "! docker run --rm -v $RUN-host:/h --user 4321:65532 --entrypoint cat $BACKEND_IMAGE /h/tls-upload/tls.key >/dev/null 2>&1"
+check "a UID with a pre-existing ACL entry cannot read it after preparation" bash -c "! docker run --rm -v $RUN-host:/h --user 4322:4322 --entrypoint cat $BACKEND_IMAGE /h/tls-upload/tls.key >/dev/null 2>&1"
+check "the planted entry is gone from the access and default ACLs" as_root "! getfacl -n /h/tls-upload 2>/dev/null | grep -q 4322"
 check "65532 cannot read the recovery backups" bash -c "! docker run --rm -v $RUN-host:/h --user 65532:65532 --entrypoint ls $BACKEND_IMAGE /h/backups >/dev/null 2>&1"
 check "65532 cannot read tls.key, can read tls.crt" as_uid 65532 '! cat /h/certs/tls.key 2>/dev/null && cat /h/certs/tls.crt >/dev/null'
 

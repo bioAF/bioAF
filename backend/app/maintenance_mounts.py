@@ -7,7 +7,8 @@ with a bounded reason naming the path.
 
 Shared host handoffs (update requests and status, the TLS upload stage) keep their host operator owner and gain
 named access and default ACLs for that operator and the service identity, with the owning group and other users
-given nothing (update-status stays traversable for its public 0644 records). The mask grants the named users their
+given nothing (update-status stays traversable for its public 0644 records). The access and default ACLs are replaced
+whole, never merged, and must read back exactly as set: no other named entry survives. The mask grants the named users their
 access, so mode bits read 0770 without granting the group anything. Each result is read back with getfacl and the
 effective access is proved by a child running as each intended user before success is reported.
 """
@@ -161,14 +162,19 @@ def prepare_shared(shared: list[Shared], *, operator_uid: int, tools: AclTools, 
             others = "r-x" if item.others_traverse else "---"
             spec = SHARED_SPEC.format(operator=operator_uid, service=SERVICE_UID, others=others)
             try:
-                tools.setfacl(fd, ["-m", spec])
-                tools.setfacl(fd, ["-d", "-m", spec])
+                # --set replaces the whole access and default ACL: a named entry already there for any other
+                # user would otherwise keep its permissions and gain the widened mask's access.
+                tools.setfacl(fd, ["--set", spec])
+                tools.setfacl(fd, ["-d", "--set", spec])
                 got = _entries(tools.getfacl(fd))
             except MountUnsafe as exc:
                 raise MountUnsafe(f"{item.path}: ACLs could not be set ({exc})") from None
-            missing = _required(operator_uid, others) - got
-            if missing:
-                raise MountUnsafe(f"{item.path}: ACLs did not read back as set (missing {len(missing)} entries)")
+            wanted = _required(operator_uid, others)
+            if got != wanted:
+                raise MountUnsafe(
+                    f"{item.path}: ACLs did not read back as set "
+                    f"({len(wanted - got)} missing, {len(got - wanted)} unexpected entries)"
+                )
             for uid in (operator_uid, SERVICE_UID):
                 if not probe(uid, item.path, "write"):
                     raise MountUnsafe(f"{item.path}: UID {uid} cannot create entries there after preparation")

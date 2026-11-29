@@ -151,3 +151,23 @@ def test_getfacl_rendering_matches_the_contract():
     text = mm.render_getfacl(OPERATOR, "---")
     assert f"user:{OPERATOR}:rwx" in text and "user:65532:rwx" in text and "group::---" in text
     assert f"default:user:{OPERATOR}:rwx" in text and "default:mask::rwx" in text
+
+
+# --- review round 1 (P1): preparation replaces the whole ACL and accepts nothing beyond the contract -----------
+
+
+def test_the_complete_access_and_default_acls_are_replaced_not_merged(tree):
+    tools = FakeTools()
+    mm.prepare_shared(_shared(tree), operator_uid=OPERATOR, tools=tools, probe=FakeProbe())
+    sets = [c[1:-1] for c in tools.calls if c[0] == "setfacl"]
+    assert sets and all(args[0] == "--set" or args[:2] == ["-d", "--set"] for args in sets), sets
+    assert not any("-m" in args for args in sets)
+
+
+def test_an_entry_beyond_the_contract_fails_preparation(tree):
+    # A pre-existing named entry for another UID would gain the widened mask's access (reproduced in review).
+    extra = mm.render_getfacl(OPERATOR, "---") + "user:4321:r-x\ndefault:user:4321:r-x\n"
+    with pytest.raises(mm.MountUnsafe, match="read back"):
+        mm.prepare_shared(
+            _shared(tree)[:1], operator_uid=OPERATOR, tools=FakeTools(getfacl_override=extra), probe=FakeProbe()
+        )
