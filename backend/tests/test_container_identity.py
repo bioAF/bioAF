@@ -157,3 +157,20 @@ def test_the_backend_image_builds_on_any_host_architecture():
         s for s in _stages((REPO / "docker" / "Dockerfile.backend").read_text()) if s["name"] == "terraform"
     )
     assert not any("/out/terraform version" in line for line in terraform["lines"])
+
+
+def test_development_gives_the_geo_advisory_its_service_owned_report_storage():
+    """Review round 2 (P2): development mounted nothing at the advisory report directory, which the image did not
+    carry either, so writing a report raised FileNotFoundError. As in production, a named volume holds the
+    reports, and the image's service-owned 0700 directory gives a new volume that ownership."""
+    from app.config import Settings
+
+    reports = Settings.model_fields["geo_association_advisory_reports_dir"].default
+    mounts = [v for v in DEV["backend"]["volumes"] if v.endswith(f":{reports}")]
+    assert len(mounts) == 1
+    name = mounts[0].split(":", 1)[0]
+    assert "/" not in name  # a named volume, not a host path
+    dev = yaml.safe_load((REPO / "docker" / "docker-compose.dev.yml").read_text())
+    assert name in dev["volumes"]
+    lines = [line for line in BACKEND_STAGES["serving"]["lines"] if line.startswith("RUN")]
+    assert any(reports in line and "-o 65532 -g 65532 -m 0700" in line for line in lines)

@@ -105,8 +105,10 @@ FROM application AS serving
 ENV HOME=/home/bioaf
 RUN install -d -o 65532 -g 65532 -m 0700 /home/bioaf
 # Where a named volume can be mounted with the service identity's ownership (development Compose). Production bind-
-# mounts update-status from the host, and only backend-init mounts the recovery backups.
+# mounts update-status from the host, only backend-init mounts the recovery backups, and backend-init keeps the GEO
+# advisory's report volume private (a new volume copies this directory's owner and 0700 mode).
 RUN install -d -o 65532 -g 65532 -m 0755 /app/update-status && install -d -o 65532 -g 65532 -m 0700 /app/backups
+RUN install -d -o 65532 -g 65532 -m 0700 /var/lib/bioaf/advisories
 USER 65532:65532
 
 EXPOSE 8000

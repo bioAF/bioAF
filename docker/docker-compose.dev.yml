@@ -42,6 +42,8 @@ services:
       - ../backend/app:/app/app
       - ../backend/alembic:/app/alembic
       - dev-update-status:/app/update-status
+      # The GEO file association advisory's private reports, as in production (a service-owned named volume).
+      - dev-advisory-reports:/var/lib/bioaf/advisories
     environment: *dev_backend_environment
     # The same shutdown budget as docker-compose.yml (this file is used on its own). Under --reload
     # the reloader supervises the worker, so the 60 s hard stop is the container's, not uvicorn's.
@@ -87,3 +89,4 @@ volumes:
   pgdata:
   dev-update-status:
   dev-backups:
+  dev-advisory-reports:
