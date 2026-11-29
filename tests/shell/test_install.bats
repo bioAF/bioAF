@@ -179,7 +179,9 @@ EOF
 # append (never rewrite) the variable, leaving every other line untouched.
 # ---------------------------------------------------------------------------
 
-@test "ensure-encryption-key appends BIOAF_ENCRYPTION_KEYS when missing" {
+@test "ensure-encryption-key leaves a missing keyring to backend-init" {
+    # Owner-approved change (2026-11-28, plan 05C): the host hook no longer generates a key for an existing
+    # docker/.env. backend-init does, only with database evidence of a fresh install or a pre-encryption upgrade.
     cd "$BIOAF_ROOT"
     cat > "$BIOAF_ROOT/docker/.env" <<'EOF'
 POSTGRES_USER=bioaf
@@ -189,26 +191,11 @@ DATABASE_URL=postgresql+asyncpg://bioaf:existing_password_abc123@db:5432/bioaf
 SECRET_KEY=existing_secret_xyz789
 BIOAF_ENVIRONMENT=production
 EOF
-    if ! command -v openssl >/dev/null 2>&1; then
-        skip "openssl required for Fernet key generation"
-    fi
+    cp "$BIOAF_ROOT/docker/.env" "$TEST_DIR/env.before"
     run bash install.sh ensure-encryption-key
     [ "$status" -eq 0 ]
-
-    # Existing lines must be untouched.
-    grep -q "^POSTGRES_PASSWORD=existing_password_abc123$" "$BIOAF_ROOT/docker/.env"
-    grep -q "^SECRET_KEY=existing_secret_xyz789$" "$BIOAF_ROOT/docker/.env"
-
-    # New variable added with a syntactically valid Fernet key (44 chars,
-    # urlsafe-base64, ends with '=', uses '-' and '_' instead of '+' and '/').
-    local key
-    key=$(grep "^BIOAF_ENCRYPTION_KEYS=" "$BIOAF_ROOT/docker/.env" | cut -d= -f2-)
-    [ -n "$key" ]
-    [ "${#key}" -eq 44 ]
-    [[ "$key" == *"=" ]]
-    # Must not contain the non-urlsafe base64 characters.
-    [[ "$key" != *"+"* ]]
-    [[ "$key" != *"/"* ]]
+    cmp "$TEST_DIR/env.before" "$BIOAF_ROOT/docker/.env"
+    [[ "$output" == *"backend-init"* ]]
 }
 
 @test "ensure-encryption-key is idempotent when key already present" {
@@ -231,24 +218,18 @@ EOF
     [ "$before" = "$after" ]
 }
 
-@test "ensure-encryption-key replaces empty BIOAF_ENCRYPTION_KEYS= line" {
+@test "ensure-encryption-key leaves an empty BIOAF_ENCRYPTION_KEYS= line to backend-init" {
+    # Owner-approved change (2026-11-28, plan 05C): an empty entry is a missing one; the hook changes nothing.
     cd "$BIOAF_ROOT"
-    # Some installs may have an empty placeholder (e.g. from the
-    # .env.example shipped pre-v0.13.0 once we added the line as a hint).
     cat > "$BIOAF_ROOT/docker/.env" <<'EOF'
 POSTGRES_USER=bioaf
 BIOAF_ENCRYPTION_KEYS=
 BIOAF_ENVIRONMENT=production
 EOF
-    if ! command -v openssl >/dev/null 2>&1; then
-        skip "openssl required for Fernet key generation"
-    fi
+    cp "$BIOAF_ROOT/docker/.env" "$TEST_DIR/env.before"
     run bash install.sh ensure-encryption-key
     [ "$status" -eq 0 ]
-
-    local key
-    key=$(grep "^BIOAF_ENCRYPTION_KEYS=" "$BIOAF_ROOT/docker/.env" | cut -d= -f2-)
-    [ "${#key}" -eq 44 ]
+    cmp "$TEST_DIR/env.before" "$BIOAF_ROOT/docker/.env"
 }
 
 # The gate-aware caller contract (plan 03A): this release's updater sets BIOAF_UPDATE_GATE=caller and the
@@ -263,12 +244,14 @@ gate_fixture() {
 }
 
 @test "ensure-encryption-key under the gate-aware updater does its normal work" {
-    command -v openssl >/dev/null 2>&1 || skip "openssl required for Fernet key generation"
+    # Owner-approved change (2026-11-28, plan 05C): its normal work no longer adds a key; it has the target's
+    # backend-init prepare the keyring before the updater's one-off checks.
     cd "$BIOAF_ROOT"; gate_fixture
     run env BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller bash install.sh ensure-encryption-key
     [ "$status" -eq 0 ]
-    grep -q '^BIOAF_ENCRYPTION_KEYS=' "$BIOAF_ROOT/docker/.env"
+    ! grep -q '^BIOAF_ENCRYPTION_KEYS=' docker/.env  # (the edge token may be added; no key is)
     [ ! -e "$BIOAF_ROOT/host-state/update-preparation.json" ]
+    grep -qx 'bioaf prepare-backend-init v2026.12.1' "$BIOAF_ROOT/calls"
 }
 
 @test "ensure-encryption-key under an older updater prepares the agent and refuses before the env changes" {
@@ -283,12 +266,15 @@ gate_fixture() {
 }
 
 @test "ensure-encryption-key outside an update keeps its normal behavior" {
-    command -v openssl >/dev/null 2>&1 || skip "openssl required for Fernet key generation"
+    # Owner-approved change (2026-11-28, plan 05C): normal behavior leaves a missing keyring to backend-init and
+    # prepares nothing outside an update.
     cd "$BIOAF_ROOT"; gate_fixture
     printf '{"status": "completed", "step": "done"}\n' > "$BIOAF_ROOT/update-status/current.json"
+    cp docker/.env env.before
     run env -u BIOAF_UPDATE_GATE bash install.sh ensure-encryption-key
     [ "$status" -eq 0 ]
-    grep -q '^BIOAF_ENCRYPTION_KEYS=' "$BIOAF_ROOT/docker/.env"
+    cmp -s docker/.env env.before
+    ! grep -q 'prepare-backend-init' "$BIOAF_ROOT/calls"
 }
 
 @test "ensure-encryption-key is a no-op when docker/.env does not exist" {
@@ -417,7 +403,8 @@ with_python() {
     sed -i.bak '/^BIOAF_ENCRYPTION_KEYS=/d' "$BIOAF_ROOT/docker/.env"
     with_python none bash "$BIOAF_ROOT/install.sh" ensure-encryption-key
     [ "$status" -eq 0 ]
-    grep -q '^BIOAF_ENCRYPTION_KEYS=.' "$BIOAF_ROOT/docker/.env"
+    # Owner-approved change (2026-11-28, plan 05C): the missing keyring is left to backend-init.
+    ! grep -q '^BIOAF_ENCRYPTION_KEYS=' "$BIOAF_ROOT/docker/.env"
 }
 
 @test "ensure-encryption-key without python3 changes nothing when its ./bioaf host hooks would run" {
@@ -473,4 +460,76 @@ with_python() {
     [ "${#token}" -ge 32 ]
     run env BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller bash install.sh ensure-encryption-key
     [ "$(grep '^BIOAF_EDGE_TOKEN=' docker/.env | cut -d= -f2-)" = "$token" ]
+}
+
+
+# ---------------------------------------------------------------------------
+# The shared keyring bootstrap on the host (plan 05C, backend/app/platform/keyring_file.py)
+# ---------------------------------------------------------------------------
+
+with_keyring_helper() {
+    mkdir -p "$BIOAF_ROOT/backend/app/platform"
+    cp "$BATS_TEST_DIRNAME/../../backend/app/platform/keyring_file.py" "$BIOAF_ROOT/backend/app/platform/"
+}
+
+KEY=yQWeSjhut-D91YUcqvDUfQ62wQHNq1G3vUstCSJpk9U=
+
+@test "a present keyring is validated and the installation recorded as keyed" {
+    command -v python3 >/dev/null 2>&1 || skip "python3 required"
+    cd "$BIOAF_ROOT"; with_keyring_helper
+    printf 'POSTGRES_USER=bioaf\nBIOAF_ENCRYPTION_KEYS=%s\n' "$KEY" > docker/.env
+    cp docker/.env "$TEST_DIR/env.before"
+    run bash install.sh ensure-encryption-key
+    [ "$status" -eq 0 ]
+    cmp "$TEST_DIR/env.before" docker/.env
+    [ -f docker/.bioaf-keyring/initialized ]
+    ! grep -q "$KEY" docker/.bioaf-keyring/initialized
+}
+
+@test "a keyed installation whose keyring went missing stops the hook without generating" {
+    cd "$BIOAF_ROOT"; with_keyring_helper
+    mkdir -p docker/.bioaf-keyring && echo keyed > docker/.bioaf-keyring/initialized
+    printf 'POSTGRES_USER=bioaf\n' > docker/.env
+    cp docker/.env "$TEST_DIR/env.before"
+    run bash install.sh ensure-encryption-key
+    [ "$status" -ne 0 ]
+    cmp "$TEST_DIR/env.before" docker/.env
+    [[ "$output" == *"has had a keyring"* ]]
+}
+
+@test "an invalid keyring stops the hook" {
+    command -v python3 >/dev/null 2>&1 || skip "python3 required"
+    cd "$BIOAF_ROOT"; with_keyring_helper
+    printf 'BIOAF_ENCRYPTION_KEYS=not-a-key\n' > docker/.env
+    run bash install.sh ensure-encryption-key
+    [ "$status" -ne 0 ]
+    [[ "$output" != *"not-a-key"* ]]
+}
+
+@test "generate-env --force deliberately replaces an existing Fernet key through the shared bootstrap" {
+    command -v python3 >/dev/null 2>&1 || skip "python3 required"
+    command -v openssl >/dev/null 2>&1 || skip "openssl required"
+    cd "$BIOAF_ROOT"; with_keyring_helper
+    printf 'POSTGRES_USER=bioaf\nPOSTGRES_PASSWORD=old\nSECRET_KEY=old\nBIOAF_ENCRYPTION_KEYS=%s\n' "$KEY" > docker/.env
+    run bash install.sh generate-env --non-interactive --force
+    [ "$status" -eq 0 ]
+    local key
+    key=$(grep '^BIOAF_ENCRYPTION_KEYS=' docker/.env | cut -d= -f2-)
+    [ "${#key}" -eq 44 ] && [ "$key" != "$KEY" ]
+    [[ "$output" == *"BIOAF_ENCRYPTION_KEYS was also regenerated"* ]]
+}
+
+@test "an ordinary generate-env rerun keeps the keyring, and refuses to replace a lost one without --force" {
+    command -v python3 >/dev/null 2>&1 || skip "python3 required"
+    command -v openssl >/dev/null 2>&1 || skip "openssl required"
+    cd "$BIOAF_ROOT"; with_keyring_helper
+    printf 'POSTGRES_USER=bioaf\nBIOAF_ENCRYPTION_KEYS=%s\n' "$KEY" > docker/.env
+    run bash install.sh generate-env --non-interactive
+    [ "$status" -eq 0 ]
+    grep -qx "BIOAF_ENCRYPTION_KEYS=$KEY" docker/.env
+    mkdir -p docker/.bioaf-keyring && echo keyed > docker/.bioaf-keyring/initialized
+    printf 'POSTGRES_USER=bioaf\n' > docker/.env
+    run bash install.sh generate-env --non-interactive
+    [ "$status" -ne 0 ]
+    ! grep -q '^BIOAF_ENCRYPTION_KEYS=' docker/.env
 }

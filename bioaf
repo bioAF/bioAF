@@ -748,6 +748,7 @@ for v in cfg.get('volumes', {}).values():
     pin_image_tag "${BIOAF_IMAGE_TAG:-v$(get_current_version)}"
     deploy_mark_candidate setup "$BIOAF_IMAGE_TAG" || yellow "WARNING: The deployment record (host-state/deployments.json) could not be updated."
     ensure_backups_dir
+    ensure_host_dirs
     ensure_update_gate_dir
     step "Start services (docker compose up -d)" -- $DC up -d
 
@@ -755,10 +756,9 @@ for v in cfg.get('volumes', {}).values():
     step "Wait for database to accept connections" -- wait_for_db
 
     # Run migrations
-    # The backend's entrypoint already ran the shared upgrade lifecycle; this confirms it (a no-op
-    # when done) and fails setup if it did not complete.
-    step "Run database migrations" -- \
-        $DC exec -T backend python -m app.schema_upgrade run
+    # backend-init's bootstrap already ran the shared upgrade lifecycle; this confirms it through the same
+    # bounded owner (a no-op when done) and fails setup if it did not complete.
+    step "Run database migrations" -- schema_upgrade_op
     deploy_finish "$BIOAF_IMAGE_TAG"
 
     # Apply prefill values to platform_config if --prefill was supplied.
@@ -908,6 +908,11 @@ cmd_start() {
 
         if [ "$svc" = "db" ]; then
             wait_for_db
+            # The keyring is read afresh and projected before the backend and gateway start.
+            if ! prepare_backend_init; then
+                red "ERROR: backend-init could not prepare the keyring, settings or mounts (above); the backend was not started."
+                exit 1
+            fi
         fi
 
         # Give backend time to bind before starting frontend
@@ -994,6 +999,68 @@ cmd_logs() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# backend-init (plan 05C): the bounded root maintenance phase (backend/app/maintenance.py), with fixed
+# operations only: bootstrap, prepare, schema-upgrade, schema-downgrade <revision>. Every mutating schema
+# change goes through it in a fresh one-off container; the serving backend runs as 65532 and never migrates.
+# A checkout whose Compose file has no backend-init (an older release, after a rollback) keeps that
+# release's own lifecycle in the backend container.
+# ---------------------------------------------------------------------------
+
+has_backend_init() {
+    $DC config --services 2>/dev/null | grep -qx backend-init
+}
+
+ensure_host_dirs() {
+    # Created as this user before Compose would create a missing bind source as root: the shared handoffs
+    # backend-init gives named ACLs, the TLS report, the recovery backups and the keyring lock/marker directory.
+    mkdir -p "$SCRIPT_DIR/update-requests" || return 1
+    [ -d "$SCRIPT_DIR/update-status" ] || mkdir -m 755 "$SCRIPT_DIR/update-status" || return 1
+    [ -d "$SCRIPT_DIR/tls-upload" ] || mkdir -m 700 "$SCRIPT_DIR/tls-upload" || return 1
+    [ -d "$SCRIPT_DIR/tls-report" ] || mkdir -m 755 "$SCRIPT_DIR/tls-report" || return 1
+    # Beside the env file, where docker-compose.yml mounts it (docker/.bioaf-keyring).
+    local keyring_state
+    keyring_state="$(dirname "$ENV_FILE")/.bioaf-keyring"
+    [ -d "$keyring_state" ] || mkdir -m 700 "$keyring_state" || return 1
+    ensure_backups_dir
+}
+
+maintenance_op() {
+    # maintenance_op <operation> [revision]: one fixed backend-init operation. The database must be up.
+    $DC run --rm --no-deps -T backend-init "$@"
+}
+
+prepare_backend_init() {
+    # Fresh preparation (keyring projection, settings, mounts) before services start or one-off checks run:
+    # a previously completed backend-init container is not proof that the current keyring is projected.
+    has_backend_init || return 0
+    ensure_host_dirs || return 1
+    maintenance_op prepare
+}
+
+schema_upgrade_op() {
+    # The mutating schema upgrade (lock, verified recovery backup, migrate, validate, record).
+    if has_backend_init; then
+        maintenance_op schema-upgrade
+    else
+        $DC exec -T backend python -m app.schema_upgrade run
+    fi
+}
+
+cmd_prepare_backend_init() {
+    # prepare-backend-init [tag]: install.sh's update hook (every updater runs it after checking out the target)
+    # projects the keyring with the target's backend-init before the updater's one-off backend checks run.
+    host_python_require || return 1
+    has_backend_init || return 0
+    if [ -n "${1:-}" ]; then
+        export BIOAF_IMAGE_TAG="$1"
+    fi
+    ensure_host_dirs || return 1
+    $DC up -d db >/dev/null 2>&1 || return 1
+    wait_for_db
+    maintenance_op prepare
+}
+
 check_backend_settings() {
     # Validate the backend's settings in a one-off container (backend/app/cli/check_settings.py), so
     # the check works while the backend service is stopped or restarting on bad settings. --no-deps
@@ -1001,6 +1068,13 @@ check_backend_settings() {
     # preflight nor the database upgrade. Uses the env file's tag unless the caller scopes
     # BIOAF_IMAGE_TAG to this call. Returns 0 valid, 78 rejected, anything else: could not check
     # (Docker failed, or an image older than the checker).
+    if has_backend_init; then
+        # The one-off backend reads the projected keyring, so prepare it first (backend-init checks the same
+        # settings through it; 78 still means rejected, anything else could not check).
+        local prepare_status=0
+        maintenance_op prepare || prepare_status=$?
+        [ "$prepare_status" -eq 0 ] || return "$prepare_status"
+    fi
     $DC run --rm --no-deps -T backend python -m app.cli.check_settings
 }
 
@@ -1023,7 +1097,7 @@ cmd_migrate() {
         return 1
     fi
     wait_for_db
-    if ! $DC exec -T backend python -m app.schema_upgrade run; then
+    if ! schema_upgrade_op; then
         red "Database upgrade failed. Details: update-status/schema-upgrade.json"
         echo "  Fix the cause shown there, then run ./bioaf migrate again."
         return 1
@@ -1089,8 +1163,22 @@ cmd_migrate_down() {
     fi
     bold "=== Downgrading Database to Revision $target ==="
     wait_for_db
-    $DC exec -T backend alembic -c alembic/alembic.ini downgrade "$target"
-    green "Downgrade to $target complete."
+    if ! has_backend_init; then
+        $DC exec -T backend alembic -c alembic/alembic.ini downgrade "$target"
+        green "Downgrade to $target complete."
+        return 0
+    fi
+    # Writers stop first, and stay stopped: restarting this release's backend would run its bootstrap and
+    # upgrade straight back to head. Start the release that matches the target revision instead.
+    echo "Stopping the backend and notebook gateway..."
+    $DC stop backend notebook-gateway >/dev/null 2>&1 || true
+    if ! maintenance_op schema-downgrade "$target"; then
+        red "Downgrade to $target failed. Details: update-status/schema-upgrade.json"
+        echo "  The backend and gateway are stopped. Fix the cause and retry, or run ./bioaf migrate to return to this release's schema."
+        return 1
+    fi
+    green "Downgrade to $target complete. The backend and gateway are stopped."
+    echo "  Switch to the release that matches revision $target (./bioaf update <version>) before starting services."
 }
 
 cmd_backup() {
@@ -1826,7 +1914,10 @@ cmd_update() {
         write_update_status in_progress pull
         echo ""
         bold "Pulling pre-built images..."
-        BIOAF_IMAGE_TAG="v${target_version}" $DC_PULL backend frontend || update_failed pull "Could not pull the v${target_version} images."
+        local pull_services="backend frontend"
+        has_backend_init && pull_services="$pull_services backend-init"
+        # shellcheck disable=SC2086 # the service names are fixed words
+        BIOAF_IMAGE_TAG="v${target_version}" $DC_PULL $pull_services || update_failed pull "Could not pull the v${target_version} images."
 
         update_settings_preflight "$target_version"
 
@@ -1842,9 +1933,8 @@ cmd_update() {
 
     # Bring the services to the pinned target with the current env file, on a fresh update and on a
     # retry alike: a backend restarting on bad settings keeps its old environment until Compose
-    # recreates it. No --force-recreate: unchanged, running containers are left alone. The new
-    # backend runs the database upgrade before serving (backend/entrypoint.sh) and answers 503 until
-    # it has completed.
+    # recreates it. No --force-recreate: unchanged, running containers are left alone. backend-init runs
+    # the database upgrade before the new backend starts; the backend answers 503 until it has completed.
     # The target's agent config (its parser for the backend's JSON lines) is active before the new
     # backend starts writing them. Old services keep running while it is reconciled; a failure stops
     # here with them unchanged. Details stay on the host (host-only/), never in the status file.
@@ -1855,17 +1945,16 @@ cmd_update() {
     stop_frozen_backend
     # Created by this user before Compose would create them as root (plan 03.5A certificate uploads
     # and the certificate report).
-    [ -d "$SCRIPT_DIR/tls-upload" ] || mkdir -m 700 "$SCRIPT_DIR/tls-upload"
-    [ -d "$SCRIPT_DIR/tls-report" ] || mkdir -m 755 "$SCRIPT_DIR/tls-report"
+    ensure_host_dirs || update_failed restart "The host directories for v${target_version} could not be created."
     $DC up -d || update_failed restart "Could not start the v${target_version} containers."
     wait_for_db
 
-    # The shared lifecycle again: waits for the entrypoint's run, then finds nothing to do; after a
+    # The shared lifecycle again, through backend-init: after its bootstrap it finds nothing to do; after a
     # failure it is the retry.
     write_update_status in_progress migrate
     echo ""
     bold "Running database upgrade..."
-    if ! $DC exec -T backend python -m app.schema_upgrade run; then
+    if ! schema_upgrade_op; then
         update_failed migrate "The database upgrade did not complete. Details: update-status/schema-upgrade.json. Fix the cause, then run ./bioaf update $target_version again."
     fi
 
@@ -1977,8 +2066,8 @@ cmd_reset_db() {
         exit 0
     fi
 
-    echo "Stopping backend and frontend..."
-    $DC stop backend frontend nginx 2>/dev/null || true
+    echo "Stopping backend, notebook gateway and frontend..."
+    $DC stop backend notebook-gateway frontend nginx 2>/dev/null || true
 
     # Ensure the db container is running so we can drop the database
     local db_state
@@ -1997,13 +2086,26 @@ cmd_reset_db() {
     $DC exec -T db dropdb -U bioaf --if-exists bioaf
     $DC exec -T db createdb -U bioaf bioaf
 
-    echo "Starting backend..."
     ensure_backups_dir
-    $DC up -d backend
-    wait_for_db
+    if has_backend_init; then
+        # Reconstruct the schema through backend-init before anything serves the empty database.
+        echo "Running migrations..."
+        ensure_host_dirs
+        if ! maintenance_op schema-upgrade; then
+            red "The database was recreated but its schema upgrade failed. Details: update-status/schema-upgrade.json"
+            echo "  Fix the cause, then run ./bioaf migrate."
+            exit 1
+        fi
+        echo "Starting services..."
+        $DC up -d
+    else
+        echo "Starting backend..."
+        $DC up -d backend
+        wait_for_db
 
-    echo "Running migrations..."
-    $DC exec -T backend python -m app.schema_upgrade run
+        echo "Running migrations..."
+        $DC exec -T backend python -m app.schema_upgrade run
+    fi
 
     green "Database reset complete. Run './bioaf setup' to generate a new setup code."
 }
@@ -2018,9 +2120,124 @@ cmd_reset_install_metrics_identity() {
     $DC exec -T backend python -m app.cli.reset_install_metrics_identity "$@"
 }
 
+encryption_keys_lock() {
+    # The deployment lock (installer/deployments.sh) serializes key activation with updates, builds and setup.
+    local status=0
+    deploy_lock || status=$?
+    if [ "$status" = "$DEPLOY_BUSY" ]; then
+        red "Another bioAF update, build or setup is running. Try again when it finishes."
+        return 1
+    fi
+    [ "$status" = 0 ]
+}
+
+activate_encryption_keys() {
+    # Project docker/.env's current keyring and replace every process that cached the old one. The API and the
+    # gateway load their keyring once at import, so a new projection reaches them only through recreation; the old
+    # processes stop before the new ones start, so no old cached writer outlives the activation. Work Nodes
+    # launched before durable credentials keep keys only in the running backend's memory: the readiness check
+    # refuses to replace it while one may exist (plan 03A).
+    local version readiness=0
+    wait_for_db
+    if ! has_backend_init; then
+        red "This checkout's Compose file has no backend-init; use this release's own key rotation runbook."
+        return 1
+    fi
+    ensure_host_dirs || return 1
+    maintenance_op prepare || { red "The keyring in docker/.env could not be prepared (above); nothing was changed."; return 1; }
+    version="$(get_running_version)"
+    BIOAF_IMAGE_TAG="v${version#v}" $DC run --rm --no-deps -T backend python -m app.cli.check_work_node_readiness || readiness=$?
+    case "$readiness" in
+        0) ;;
+        3) red "$OLDER_NODES_MESSAGE"; return 1 ;;
+        *) red "bioAF could not check whether older work nodes need the running backend; nothing was restarted."; return 1 ;;
+    esac
+    $DC up -d --no-deps --force-recreate backend notebook-gateway || { red "The backend and gateway could not be recreated."; return 1; }
+    wait_for_backend_ready || { red "The backend did not report ready with the new keyring. Check ./bioaf logs backend."; return 1; }
+}
+
+cmd_activate_encryption_keys() {
+    # activate-encryption-keys: after editing BIOAF_ENCRYPTION_KEYS in docker/.env (for example retiring an old
+    # reader once rotation has completed), project it and recreate the processes that hold the keyring.
+    host_python_require || exit 1
+    bold "=== Activate the keyring in docker/.env ==="
+    encryption_keys_lock || exit 1
+    activate_encryption_keys || exit 1
+    green "The backend and notebook gateway now use the keyring in docker/.env."
+}
+
 cmd_rotate_encryption_keys() {
+    # rotate-encryption-keys [--dry-run] (docs/operations/encryption-key-rotation.md): with a new primary prepended
+    # to BIOAF_ENCRYPTION_KEYS in docker/.env and every old key kept as a reader, activate the keyring, then
+    # re-encrypt every sensitive column in a fresh non-root one-off container (single transaction; a failure
+    # rolls back and is safe to retry). Readers are never retired here. --dry-run projects the keyring and
+    # reports what would be rewritten without rewriting rows or restarting anything; the running processes
+    # adopt the projection when next recreated.
+    host_python_require || exit 1
+    local dry_run=false arg
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run) dry_run=true ;;
+            *) red "Unknown option: $arg (only --dry-run is accepted)"; exit 64 ;;
+        esac
+    done
     bold "=== Re-encrypt sensitive columns under the current primary key ==="
-    $DC exec -T backend python -m app.cli.rotate_encryption_keys "$@"
+    encryption_keys_lock || exit 1
+    if [ "$dry_run" = true ]; then
+        wait_for_db
+        has_backend_init && { maintenance_op prepare || exit 1; }
+        $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --dry-run
+        return
+    fi
+    activate_encryption_keys || exit 1
+    if ! $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys; then
+        red "Re-encryption did not complete; nothing was committed. Keep every reader key in docker/.env and retry."
+        exit 1
+    fi
+    green "Every sensitive column is encrypted under the new primary key."
+    echo "  Verify, then retire old readers from docker/.env and run ./bioaf activate-encryption-keys."
+    echo "  Keep any retired key that recovery backups still need (docs/operations/encryption-key-rotation.md)."
+}
+
+cmd_geo_association_report() {
+    # geo-association-report <report> --output <file>: save one private GEO file association advisory report
+    # (docs/deployment-guide.md). New reports live in the advisory-reports volume and are read by a fixed command
+    # in a one-off non-root backend container; reports from before that volume are still in backups/ and are read
+    # with this operator's own access. The destination is created by this user, exclusively, at 0600.
+    local name="${1:-}" output="" status=0
+    [ $# -gt 0 ] && shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --output) output="${2:-}"; [ $# -ge 2 ] && shift 2 || shift ;;
+            *) red "Unknown option: $1"; return 64 ;;
+        esac
+    done
+    if [ -z "$name" ] || [ -z "$output" ]; then
+        red "Usage: ./bioaf geo-association-report <bioaf_geo_association_advisory_...jsonl> --output <file>"
+        echo "  The report name is in update-status/schema-upgrade.json (geo_association_advisory.report)."
+        return 64
+    fi
+    if ! [[ "$name" =~ ^bioaf_geo_association_advisory_[0-9A-Za-z]+_[0-9]{8}T[0-9]{6}Z(_[0-9]+)?\.jsonl$ ]]; then
+        red "That is not a GEO association advisory report name."
+        return 64
+    fi
+    if ! (umask 077 && set -o noclobber && : > "$output") 2>/dev/null; then
+        red "Could not create $output (it may already exist); choose a new file."
+        return 1
+    fi
+    $DC run --rm --no-deps -T backend python -m app.cli.export_geo_association_report "$name" > "$output" || status=$?
+    if [ "$status" = 4 ] && [ -f "$SCRIPT_DIR/backups/$name" ] && [ ! -L "$SCRIPT_DIR/backups/$name" ]; then
+        status=0
+        cat "$SCRIPT_DIR/backups/$name" > "$output" || status=$?
+        [ "$status" = 0 ] && yellow "This is a historical report from backups/ (written before the advisory report volume)."
+    fi
+    if [ "$status" != 0 ]; then
+        rm -f "$output"
+        red "The report could not be exported (not found, or unreadable)."
+        return 1
+    fi
+    chmod 600 "$output"
+    green "Saved $name to $output (readable only by you)."
 }
 
 cmd_ssh_recovery_diagnostics() {
@@ -2153,6 +2370,11 @@ cmd_help() {
     echo "  rotate-encryption-keys [--dry-run]"
     echo "                      Re-encrypt sensitive DB columns under the primary"
     echo "                      key in BIOAF_ENCRYPTION_KEYS (used during rotation)."
+    echo "  activate-encryption-keys"
+    echo "                      Apply docker/.env's keyring to the backend and gateway"
+    echo "                      (for example after retiring an old reader key)."
+    echo "  geo-association-report <report> --output <file>"
+    echo "                      Save a private GEO file association advisory report."
     echo "  contain-notebook-exposure [--apply]"
     echo "                      List notebook sessions from before protected access that still have a"
     echo "                      public address; --apply removes it (sessions keep running)."
@@ -2220,6 +2442,9 @@ case "$command" in
     reset-db) cmd_reset_db ;;
     register-outputs) cmd_register_outputs "$@" ;;
     rotate-encryption-keys) cmd_rotate_encryption_keys "$@" ;;
+    activate-encryption-keys) cmd_activate_encryption_keys ;;
+    prepare-backend-init) cmd_prepare_backend_init "$@" ;;
+    geo-association-report) cmd_geo_association_report "$@" ;;
     import-git-known-hosts) cmd_import_git_known_hosts "$@" ;;
     ssh-recovery-diagnostics) cmd_ssh_recovery_diagnostics ;;
     release-stale-update-gate) cmd_release_stale_update_gate ;;
