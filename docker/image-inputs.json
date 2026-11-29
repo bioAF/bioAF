@@ -62,18 +62,17 @@
     },
     {
       "name": "scipy-notebook",
-      "reference": "jupyter/scipy-notebook@sha256:fca4bcc9cbd49d9a15e0e4df6c666adf17776c950da9fa94a4f0a045d5c4ad33",
-      "amd64_digest": "sha256:fca4bcc9cbd49d9a15e0e4df6c666adf17776c950da9fa94a4f0a045d5c4ad33",
-      "source_owner": "Jupyter Docker Stacks (Docker Hub, unmaintained since 2023-10-20)",
-      "version": "Ubuntu 22.04 (jammy), Python 3.11",
+      "reference": "quay.io/jupyter/scipy-notebook:2026-11-23@sha256:21b93d2df02daa665b11442282d01f96d5a639e8ca9045cfd296e2896709b2fc",
+      "amd64_digest": "sha256:74cc72acc781ea5461297420164ead03d7f6574e237fad442187d55f6b5227ab",
+      "source_owner": "Jupyter Docker Stacks (quay.io, maintained)",
+      "version": "2026-11-23 release: Ubuntu 26.04 (resolute), Python 3.13.18, conda 26.10",
       "kind": "base",
       "consumers": [
         "backend/app/services/notebook_runtime.py",
         "docker/Dockerfile.bioaf-scrna"
       ],
-      "support_horizon": "None: Docker Hub images stopped receiving updates on 2023-10-20",
-      "status": "interim",
-      "status_reason": "Pinned but unmaintained; the scientific images move to a dated quay.io/jupyter/scipy-notebook release as a new EnvironmentVersion."
+      "support_horizon": "Weekly upstream releases; Ubuntu 26.04 LTS standard support to 2031-04",
+      "status": "pinned"
     },
     {
       "name": "miniconda3",

@@ -3,7 +3,7 @@
 Both build paths use it: the built-in scientific image (``notebook_image_service``) and notebook
 EnvironmentVersions (``environment_build_service``). Each image
 
-- starts from one pinned base (Ubuntu 22.04 with the ``jovyan`` notebook user, uid 1000 / gid 100);
+- starts from one pinned base (Ubuntu 26.04 with the ``jovyan`` notebook user, uid 1000 / gid 100);
 - installs RStudio Server Open Source from a pinned package whose SHA-256 is checked before install;
 - ends by running ``bioaf-notebook-check`` as the notebook user, which fails the build unless Jupyter
   executes a Python cell as that user and, when the environment has R, R evaluates an expression and
@@ -29,13 +29,18 @@ from app.adapters.image_build.base import BuildResult
 CONTRACT_VERSION = 2
 
 # Shared with plan 05A's image-input pinning: one notebook base for both build paths.
-NOTEBOOK_BASE_IMAGE = "jupyter/scipy-notebook@sha256:fca4bcc9cbd49d9a15e0e4df6c666adf17776c950da9fa94a4f0a045d5c4ad33"
+# Jupyter Docker Stacks' maintained Quay release (Docker Hub's stopped updating 2023-10-20): Ubuntu 26.04 (resolute),
+# Python 3.13, conda; recorded in docker/image-inputs.json. A new base is a new EnvironmentVersion (plan 05E).
+NOTEBOOK_BASE_IMAGE = (
+    "quay.io/jupyter/scipy-notebook:2026-11-23@sha256:21b93d2df02daa665b11442282d01f96d5a639e8ca9045cfd296e2896709b2fc"
+)
 NOTEBOOK_UID = 1000
 NOTEBOOK_GID = 100
 
-# RStudio Server Open Source for Ubuntu 22.04 (jammy), amd64. SHA-256 computed from the package
-# downloaded over HTTPS from download2.rstudio.org on 2026-11-26. It must support the R conda installs
-# (4.5 today): 2024.04 could not start an R 4.5 session.
+# RStudio Server Open Source, Posit's Ubuntu 22-and-later (jammy) amd64 build: its dependencies are generic package
+# names Ubuntu 26.04 provides (checked 2026-11-28; the build's own RStudio session check is the proof). SHA-256
+# computed from the package downloaded over HTTPS from download2.rstudio.org on 2026-11-26. It must support the R
+# conda installs (4.5 today) and the image's R 4.6: 2024.04 could not start an R 4.5 session.
 RSTUDIO_DEB = "rstudio-server-2026.11.1-204-amd64.deb"
 RSTUDIO_URL = f"https://download2.rstudio.org/server/jammy/amd64/{RSTUDIO_DEB}"
 RSTUDIO_SHA256 = "9119d8a833dc3ffb12c27f66d9f42e35159fdf57da18c640608c82dfa3e8c1d2"

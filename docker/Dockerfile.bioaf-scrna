@@ -1,14 +1,14 @@
 # Pinned for reproducibility (postmortem of build 28b547ac: floating :latest left
 # R 4.1.2 too old for current packages). Bump these ARGs deliberately; never float
 # to :latest. After changing a pin, validate with a Cloud Build, then lock results.
-FROM jupyter/scipy-notebook@sha256:fca4bcc9cbd49d9a15e0e4df6c666adf17776c950da9fa94a4f0a045d5c4ad33
+FROM quay.io/jupyter/scipy-notebook:2026-11-23@sha256:21b93d2df02daa665b11442282d01f96d5a639e8ca9045cfd296e2896709b2fc
 
 USER root
 
 # ---- Version pins (single source of truth) ----
-ARG R_VERSION=4.4.3
-ARG BIOC_VERSION=3.20
-ARG CRAN_SNAPSHOT=2024-12-02
+ARG R_VERSION=4.6.2
+ARG BIOC_VERSION=3.24
+ARG CRAN_SNAPSHOT=2026-11-20
 ARG PRESTO_REF=a24772a135c7895a8183b007376050556c60a05b
 
 # System libraries. Several of these are the reason R/Python packages fail to
@@ -16,23 +16,23 @@ ARG PRESTO_REF=a24772a135c7895a8183b007376050556c60a05b
 # libopenblas.so.0 at runtime; without it igraph fails to load and cascades to
 # Seurat/scran/batchelor/clusterProfiler), libgsl, libgeos (spatial), cairo/xt/
 # harfbuzz/fribidi (tidyverse graphics via ragg and textshaping), and HDF5 for
-# .h5 / .h5ad I/O. The base image is Ubuntu 22.04 (jammy).
+# .h5 / .h5ad I/O. The base image is Ubuntu 26.04 (resolute).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libhdf5-dev libcurl4-openssl-dev libssl-dev libxml2-dev \
     libglpk-dev libopenblas-dev libgsl-dev libgeos-dev libfftw3-dev cmake \
     libcairo2-dev libxt-dev libfontconfig1-dev \
     libharfbuzz-dev libfribidi-dev \
-    libpng-dev libtiff5-dev libjpeg-dev \
+    libpng-dev libtiff-dev libjpeg-dev \
     build-essential gfortran \
     gdebi-core wget \
     git openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Pinned R from Posit r-builds (exact, reproducible) instead of Ubuntu's stale
-# r-base: jammy ships R 4.1.2 (2021), too old for current CRAN/Bioconductor
-# packages (yulab.utils/ggfun/Matrix are 'not available' for it). r-builds keeps
-# every version on its CDN, so R_VERSION is durably pinnable.
-RUN wget -q https://cdn.posit.co/r/ubuntu-2204/pkgs/r-${R_VERSION}_1_amd64.deb \
+# Pinned R from Posit r-builds (exact, reproducible) instead of the distribution's
+# r-base, which follows Ubuntu's release rather than CRAN/Bioconductor (jammy's R 4.1.2
+# left yulab.utils/ggfun/Matrix 'not available'). r-builds keeps every version on its
+# CDN, so R_VERSION is durably pinnable; Bioconductor 3.24 is the release for R 4.6.
+RUN wget -q https://cdn.posit.co/r/ubuntu-2604/pkgs/r-${R_VERSION}_1_amd64.deb \
     && apt-get update \
     && gdebi -n r-${R_VERSION}_1_amd64.deb \
     && rm r-${R_VERSION}_1_amd64.deb \
@@ -42,19 +42,19 @@ RUN wget -q https://cdn.posit.co/r/ubuntu-2204/pkgs/r-${R_VERSION}_1_amd64.deb \
 
 # Python: single-cell, bulk RNA-seq, and general bioinformatics
 RUN pip install --no-cache-dir \
-    scanpy==1.11.5 anndata==0.12.16 muon==0.1.7 scvi-tools==1.4.2 \
-    leidenalg==0.12.0 python-igraph==1.0.0 harmonypy==2.0.0 scanorama==1.7.4 bbknn==1.6.0 \
-    scrublet==0.2.3 doubletdetection==4.3.0.post1 celltypist==1.7.1 decoupler==2.1.6 gseapy==1.2.1 \
-    scikit-misc==0.5.2 statsmodels==0.14.6 scvelo==0.3.4 \
-    pandas==2.3.3 numpy==1.26.4 scipy==1.17.1 seaborn==0.13.2 plotly==6.8.0 \
-    umap-learn==0.5.12 pybiomart==0.2.0 biopython==1.87 pysam==0.24.0 anndata2ri==2.0 \
+    scanpy==1.13.0 anndata==0.13.4 muon==0.2.1 scvi-tools==1.5.2 \
+    leidenalg==0.12.0 python-igraph==1.0.0 harmonypy==2.1.0 scanorama==1.7.4 bbknn==1.6.0 \
+    scrublet==0.2.3 doubletdetection==4.3.0.post1 celltypist==1.7.1 decoupler==2.3.1 gseapy==1.3.2 \
+    scikit-misc==0.5.3 statsmodels==0.15.0 scvelo==0.3.4 \
+    pandas==3.1.1 numpy==2.5.5 scipy==1.18.1 seaborn==0.13.2 plotly==7.2.0 \
+    umap-learn==0.6.0 pybiomart==0.2.0 biopython==1.88 pysam==0.24.1 anndata2ri==3.0.0 \
     google-cloud-storage==3.11.0 gsutil==5.37
 
 # Install R packages as precompiled binaries from a DATED Posit P3M snapshot, so
 # every CRAN version is frozen to that date (reproducible) and builds are fast
 # (no source compilation, which is also what avoided the igraph/openblas link).
 # Combined with the verification step below, silent package failures are caught.
-RUN echo "options(repos = c(P3M = 'https://packagemanager.posit.co/cran/__linux__/jammy/${CRAN_SNAPSHOT}'))" >> /opt/R/${R_VERSION}/lib/R/etc/Rprofile.site
+RUN echo "options(repos = c(P3M = 'https://packagemanager.posit.co/cran/__linux__/resolute/${CRAN_SNAPSHOT}'))" >> /opt/R/${R_VERSION}/lib/R/etc/Rprofile.site
 RUN echo 'options(HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(), paste(getRversion(), R.version$platform, R.version$arch, R.version$os)))' >> /opt/R/${R_VERSION}/lib/R/etc/Rprofile.site
 
 # R / CRAN: Seurat stack, single-cell helpers, plotting, dev tooling. IRkernel is the R

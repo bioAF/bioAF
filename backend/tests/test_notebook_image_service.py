@@ -1,5 +1,7 @@
 """Tests for notebook image build service."""
 
+import re
+
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
@@ -21,7 +23,7 @@ def test_get_image_uri():
 
 def test_dockerfile_content_not_empty():
     """Embedded Dockerfile content matches expected structure."""
-    assert "FROM jupyter/scipy-notebook" in DOCKERFILE_CONTENT
+    assert "FROM quay.io/jupyter/scipy-notebook" in DOCKERFILE_CONTENT
     assert "scanpy" in DOCKERFILE_CONTENT
     assert "rstudio-server" in DOCKERFILE_CONTENT
     assert "Seurat" in DOCKERFILE_CONTENT
@@ -69,22 +71,22 @@ def test_dockerfile_installs_openblas_runtime():
 # An unpinned :latest is what broke build 28b547ac (upstream drift left R 4.1.2 too
 # old for current packages). See ADR-066-era notebook-image hardening.
 def test_dockerfile_pins_base_image_by_digest():
-    assert "FROM jupyter/scipy-notebook@sha256:" in DOCKERFILE_CONTENT
+    assert re.search(r"FROM quay\.io/jupyter/scipy-notebook:[\w.-]+@sha256:", DOCKERFILE_CONTENT)
     assert "scipy-notebook:latest" not in DOCKERFILE_CONTENT
 
 
 def test_dockerfile_pins_modern_r_from_rbuilds():
     # Ubuntu jammy ships R 4.1.2 (2021), too old for current CRAN/Bioconductor.
     # Install a pinned modern R from Posit r-builds instead.
-    assert "cdn.posit.co/r/ubuntu-2204/pkgs/r-" in DOCKERFILE_CONTENT
+    assert "cdn.posit.co/r/ubuntu-2604/pkgs/r-" in DOCKERFILE_CONTENT
     assert "ARG R_VERSION=" in DOCKERFILE_CONTENT
     assert "r-base r-base-dev" not in DOCKERFILE_CONTENT
 
 
 def test_dockerfile_pins_cran_to_dated_snapshot():
     assert "ARG CRAN_SNAPSHOT=" in DOCKERFILE_CONTENT
-    assert "jammy/${CRAN_SNAPSHOT}" in DOCKERFILE_CONTENT
-    assert "jammy/latest" not in DOCKERFILE_CONTENT
+    assert "resolute/${CRAN_SNAPSHOT}" in DOCKERFILE_CONTENT
+    assert "resolute/latest" not in DOCKERFILE_CONTENT
 
 
 def test_dockerfile_pins_bioconductor_release():
