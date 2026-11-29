@@ -81,4 +81,27 @@ for target in "direct $direct" "ingress $ingress"; do
   expect "$base" "$label" /bioAF-logo.svg 200
   expect "$base" "$label" /login 200
 done
+
+# The serving process (the container's only one; Next renames it next-server) runs as the service identity
+# (plan 05), read from the kernel, not the image config.
+identity=$(docker top "$run-frontend" -o pid,uid,gid,args | awk 'NR == 2 {print $2 ":" $3}')
+if [ "$identity" = "65532:65532" ]; then
+  echo "ok   server process runs as $identity"
+else
+  echo "::error::the frontend server runs as '${identity:-unknown}', expected 65532:65532"
+  failed=1
+fi
+# It may write its cache, and nothing else of the application.
+if docker exec "$run-frontend" sh -c 'touch /app/.next/cache/.smoke && rm /app/.next/cache/.smoke'; then
+  echo "ok   the Next.js cache is writable"
+else
+  echo "::error::the server cannot write /app/.next/cache"
+  failed=1
+fi
+if docker exec "$run-frontend" sh -c 'touch /app/server.js' 2>/dev/null; then
+  echo "::error::the server can modify its own application files"
+  failed=1
+else
+  echo "ok   application files are read-only to the server"
+fi
 exit $failed
