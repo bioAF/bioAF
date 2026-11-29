@@ -169,18 +169,74 @@ async def build_cellxgene_image(session: AsyncSession, user_id: int | None = Non
     return build_id
 
 
-async def _built_image(session: AsyncSession, platform: ImagePlatform, build_id: str) -> tuple[str, str | None]:
-    """The reference to launch: ``repository@digest`` when the build reported its pushed digest, else the tag."""
-    tagged = get_image_uri(platform.config)
+# A successful build is published only by the digest it pushed (plan 05D). While the build's result cannot be read,
+# the next polls read it again; after this many attempts the build is reported failed so it can be rebuilt.
+MAX_DIGEST_ATTEMPTS = 10
+DIGEST_ATTEMPTS_KEY = "cellxgene_image_digest_attempts"
+
+
+def _attempts(raw: str | None) -> int:
+    try:
+        return int(raw or 0)
+    except ValueError:
+        return 0
+
+
+async def _built_digest(session: AsyncSession, platform: ImagePlatform, build_id: str) -> str | None:
     credentials = await resolve_image_credentials(session, platform)
-    digest = get_image_build_provider().build_result(credentials, platform.config, build_id).image_digest
-    if not digest:
-        logger.warning("Cellxgene build %s reported no image digest; launching the tag %s", build_id, tagged)
-        return tagged, None
+    result = get_image_build_provider().build_result(credentials, platform.config, build_id)
+    return result.image_digest if result.status == "SUCCESS" and result.image_digest else None
+
+
+def _by_digest(tagged: str, digest: str) -> str:
     name = tagged.split("@", 1)[0]
     if ":" in name.rsplit("/", 1)[-1]:
         name = name.rsplit(":", 1)[0]
-    return f"{name}@{digest}", digest
+    return f"{name}@{digest}"
+
+
+async def _publish_success(session: AsyncSession, platform: ImagePlatform, build_id: str) -> str:
+    """Publish a successful build by its digest, or defer (and eventually fail) while the digest is unavailable."""
+    digest = await _built_digest(session, platform, build_id)
+    if not digest:
+        attempts = _attempts(await _read_config(session, DIGEST_ATTEMPTS_KEY)) + 1
+        if attempts < MAX_DIGEST_ATTEMPTS:
+            await _set_config(session, DIGEST_ATTEMPTS_KEY, str(attempts))
+            logger.warning("Cellxgene build %s: image digest not readable yet (attempt %d)", build_id, attempts)
+            await session.flush()
+            return "SUCCESS"
+        logger.error("Cellxgene build %s never reported its image digest; marking the build failed", build_id)
+        await _set_config(session, DIGEST_ATTEMPTS_KEY, "null")
+        await _set_config(session, "cellxgene_image_build_status", "FAILURE")
+        await _set_config(session, "cellxgene_image", "null")
+        await session.execute(
+            text("""
+            UPDATE component_states SET status = 'build_failed'
+            WHERE component_key = 'cellxgene'
+            AND enabled = true AND status = 'provisioning'
+            """)
+        )
+        await session.flush()
+        return "FAILURE"
+
+    await _set_config(session, DIGEST_ATTEMPTS_KEY, "null")
+    # Launches use the immutable revision this build produced, never the movable tag.
+    await _set_config(session, "cellxgene_image", _by_digest(get_image_uri(platform.config), digest))
+    await _set_config(session, "cellxgene_image_digest", digest)
+    # Drain the wizard queue: a queued cellxgene now has its image.
+    # Local import to avoid the cycle through component_queue.
+    from app.services.component_queue import process_queued_components
+
+    await process_queued_components(session)
+    await session.execute(
+        text("""
+        UPDATE component_states SET status = 'enabled'
+        WHERE component_key = 'cellxgene'
+        AND enabled = true AND status = 'provisioning'
+        """)
+    )
+    await session.flush()
+    return "SUCCESS"
 
 
 async def poll_image_build(session: AsyncSession) -> str | None:
@@ -194,6 +250,12 @@ async def poll_image_build(session: AsyncSession) -> str | None:
         return None
 
     current_status = await _read_config(session, "cellxgene_image_build_status")
+    if current_status == "SUCCESS" and _attempts(await _read_config(session, DIGEST_ATTEMPTS_KEY)):
+        # Succeeded, but its digest could not be read yet: read it again before publishing anything.
+        platform = await resolve_image_platform(session)
+        if not platform.has_target:
+            return None
+        return await _publish_success(session, platform, build_id)
     if current_status in ("SUCCESS", "FAILURE", "CANCELLED", "TIMEOUT"):
         return current_status
 
@@ -211,23 +273,8 @@ async def poll_image_build(session: AsyncSession) -> str | None:
 
     if status == "SUCCESS":
         logger.info("Cellxgene image build %s completed successfully", build_id)
-        image_uri, digest = await _built_image(session, platform, build_id)
-        # Launches use the immutable revision this build produced (plan 05D), not the movable tag.
-        await _set_config(session, "cellxgene_image", image_uri)
-        await _set_config(session, "cellxgene_image_digest", digest or "null")
-        # Drain the wizard queue: a queued cellxgene now has its image.
-        # Local import to avoid the cycle through component_queue.
-        from app.services.component_queue import process_queued_components
-
-        await process_queued_components(session)
-        await session.execute(
-            text("""
-            UPDATE component_states SET status = 'enabled'
-            WHERE component_key = 'cellxgene'
-            AND enabled = true AND status = 'provisioning'
-            """)
-        )
-    elif status in ("FAILURE", "CANCELLED", "TIMEOUT"):
+        return await _publish_success(session, platform, build_id)
+    if status in ("FAILURE", "CANCELLED", "TIMEOUT"):
         logger.error("Cellxgene image build %s failed with status %s", build_id, status)
         await _set_config(session, "cellxgene_image", "null")
         await session.execute(
