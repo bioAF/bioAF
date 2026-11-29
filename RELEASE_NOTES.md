@@ -11,6 +11,16 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.11.58
+
+### Dependencies
+
+- Bump actions/setup-python from 6.3.0 to 7.1.0 (CI workflow actions).
+
+### Dependencies
+
+- Bump DavidAnson/markdownlint-cli2-action from 19.1.0 to 25.1.0 (CI workflow actions).
+
 ## v2026.11.57
 
 ### Dependencies
