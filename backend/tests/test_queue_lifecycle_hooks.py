@@ -84,8 +84,10 @@ async def test_cellxgene_image_poll_invokes_orchestrator_on_success(session):
     await _set_config(session, "gcp_region", "us-central1")
     await session.commit()
 
+    # A successful build publishes by the digest it produced (plan 05D), so the provider reports one.
     with (
         patch.object(cellxgene_image_service, "check_build_status", new=AsyncMock(return_value="SUCCESS")),
+        patch.object(cellxgene_image_service, "_built_digest", new=AsyncMock(return_value="sha256:" + "d" * 64)),
         patch("app.services.component_queue.process_queued_components", new=AsyncMock()) as spy,
     ):
         await cellxgene_image_service.poll_image_build(session)

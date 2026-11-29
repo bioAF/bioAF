@@ -125,6 +125,7 @@ async def submit_image_build(session: AsyncSession, platform: ImagePlatform, use
 
     await _set_config(session, "cellxgene_image_build_id", build_id)
     await _set_config(session, "cellxgene_image_build_status", "WORKING")
+    await _set_config(session, DIGEST_ATTEMPTS_KEY, "null")
 
     return build_id
 
@@ -175,9 +176,14 @@ MAX_DIGEST_ATTEMPTS = 10
 DIGEST_ATTEMPTS_KEY = "cellxgene_image_digest_attempts"
 
 
-def _attempts(raw: str | None) -> int:
+def _attempts(raw: str | None, build_id: str) -> int:
+    """Digest reads already spent on ``build_id``. The count is stored as ``<build id>:<n>``, so a rebuild never
+    inherits the previous build's count (an unscoped or other build's count is none of this build's)."""
+    owner, _, count = (raw or "").rpartition(":")
+    if owner != build_id:
+        return 0
     try:
-        return int(raw or 0)
+        return int(count)
     except ValueError:
         return 0
 
@@ -199,9 +205,9 @@ async def _publish_success(session: AsyncSession, platform: ImagePlatform, build
     """Publish a successful build by its digest, or defer (and eventually fail) while the digest is unavailable."""
     digest = await _built_digest(session, platform, build_id)
     if not digest:
-        attempts = _attempts(await _read_config(session, DIGEST_ATTEMPTS_KEY)) + 1
+        attempts = _attempts(await _read_config(session, DIGEST_ATTEMPTS_KEY), build_id) + 1
         if attempts < MAX_DIGEST_ATTEMPTS:
-            await _set_config(session, DIGEST_ATTEMPTS_KEY, str(attempts))
+            await _set_config(session, DIGEST_ATTEMPTS_KEY, f"{build_id}:{attempts}")
             logger.warning("Cellxgene build %s: image digest not readable yet (attempt %d)", build_id, attempts)
             await session.flush()
             return "SUCCESS"
@@ -250,7 +256,7 @@ async def poll_image_build(session: AsyncSession) -> str | None:
         return None
 
     current_status = await _read_config(session, "cellxgene_image_build_status")
-    if current_status == "SUCCESS" and _attempts(await _read_config(session, DIGEST_ATTEMPTS_KEY)):
+    if current_status == "SUCCESS" and _attempts(await _read_config(session, DIGEST_ATTEMPTS_KEY), build_id):
         # Succeeded, but its digest could not be read yet: read it again before publishing anything.
         platform = await resolve_image_platform(session)
         if not platform.has_target:

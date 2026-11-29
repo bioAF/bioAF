@@ -71,3 +71,14 @@ async def test_a_digest_that_never_arrives_fails_the_build_instead_of_publishing
     assert statuses[-1] == "FAILURE"
     assert image in (None, "null")
     assert await PlatformConfigService.get(session, "cellxgene_image_build_status") == "FAILURE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left_over", ["b-0:9", "9"], ids=["previous build", "unscoped count"])
+async def test_a_new_build_gets_its_own_digest_allowance(session, left_over):
+    """Review round 2 (P2): a rebuild inherited the previous build's count (nine), so its first missing
+    digest exhausted the allowance and failed it. The count belongs to the build it was recorded for."""
+    await PlatformConfigService.set(session, service.DIGEST_ATTEMPTS_KEY, left_over)
+    statuses, image = await _poll(session, NO_DIGEST, BuildResult("SUCCESS", DIGEST, None))
+    assert statuses == ["SUCCESS", "SUCCESS"]
+    assert image == f"us-central1-docker.pkg.dev/p/r/bioaf-cellxgene@{DIGEST}"
