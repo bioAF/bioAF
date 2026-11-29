@@ -18,20 +18,27 @@ services:
       retries: 5
     restart: unless-stopped
 
-  backend:
-    image: ghcr.io/bioaf/bioaf-backend:${BIOAF_IMAGE_TAG:-latest}
-    # Hard stop for the backend's bounded shutdown: uvicorn request grace 10 s, then the
-    # lifespan's drain 10 s, cancellation 20 s, and resource cleanup 5 s. Compose's default 10 s
-    # would SIGKILL a Terraform stop (10 s TERM + 5 s KILL) mid-cleanup. A maximum, not a delay.
-    stop_grace_period: 60s
+  # backend-init (plan 05C): the bounded root maintenance phase, run to completion before the API and the gateway
+  # start. It reads docker/.env's keyring afresh and projects it read-only, prepares the declared mounts (named ACLs
+  # for the operator and the service identity) and runs the schema upgrade lifecycle with its verified recovery
+  # backup. A recorded upgrade failure still completes successfully, so the backend serves its maintenance page.
+  # Fixed operations only (app/maintenance.py); no ports, no Docker socket, no data mounts. Read fresh on every
+  # update, like this file, so an older ./bioaf's first update runs it too.
+  backend-init:
+    image: ghcr.io/bioaf/bioaf-backend-init:${BIOAF_IMAGE_TAG:-latest}
     build:
       context: ../backend
       dockerfile: ../docker/Dockerfile.backend
+      target: maintenance
+    user: "0:0"
+    command: ["bootstrap"]
     environment: &backend_environment
       PYTHONPATH: /app
       BIOAF_DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://bioaf:CHANGE_ME@db:5432/bioaf}
       BIOAF_JWT_SECRET_KEY: ${SECRET_KEY:-CHANGE_ME_TO_RANDOM_STRING}
-      BIOAF_ENCRYPTION_KEYS: ${BIOAF_ENCRYPTION_KEYS:-}
+      # The keyring: backend-init's read-only projection of docker/.env's BIOAF_ENCRYPTION_KEYS, read through settings
+      # by the API, the gateway and every one-off command. The raw variable is deliberately not passed (plan 05C).
+      BIOAF_ENCRYPTION_KEYS_FILE: /run/bioaf/keys/encryption-keys
       BIOAF_EDGE_TOKEN: ${BIOAF_EDGE_TOKEN:-}
       BIOAF_ENVIRONMENT: ${BIOAF_ENVIRONMENT:-production}
       # Real backends unless the host env file sets a mode (an empty value also means kubernetes here).
@@ -64,30 +71,57 @@ services:
       # A restore checks the database volume has room for the restored copy and its WAL before creating it.
       BIOAF_RESTORE_DB_VOLUME_DIR: /var/lib/bioaf/db-volume
     volumes:
+      # The host env file, read for the keyring (and appended only on a fresh or pre-encryption install), with the
+      # keyring lock and marker beside it. Never mounted into a serving container.
+      - ./.env:/host/.env
+      - ./.bioaf-keyring:/host/keyring-state
+      - bioaf-keys:/run/bioaf/keys
       - ../update-requests:/app/update-requests
       - ../update-status:/app/update-status
-      # An organization-CA certificate staged for the host to install (plan 03.5A); created 0700 by ./bioaf.
       - ../tls-upload:/app/tls-upload
       - ../tls-report:/app/tls-report:ro
-      # Recovery backups the backend writes before upgrading the database (backend/entrypoint.sh,
-      # app/schema_upgrade.py). On the host, beside ./bioaf backup's dumps, so they outlive the
-      # container. Read fresh on every update, so the first update from any older ./bioaf gets it.
+      # Recovery backups the upgrade lifecycle writes before changing the database (app/schema_upgrade.py),
+      # private to the host operator. Only this phase and the host's own backup/restore use them.
       - ../backups:/app/backups
-      # The database's volume, read-only, used only to measure its free space (BIOAF_RESTORE_DB_VOLUME_DIR).
-      - pgdata:/var/lib/bioaf/db-volume:ro
-      # Mount the host .env read-write so the entrypoint can bootstrap
-      # BIOAF_ENCRYPTION_KEYS on upgrades from < 0.13.0. See backend/entrypoint.sh
-      # and decisions/ADR-047-data-at-rest-encryption.md. Mount is a no-op
-      # on installs where the key is already populated.
-      - ./.env:/host/.env
-      # The networking applier reads the live nginx cert to decide whether
-      # the configured FQDN actually has a valid cert installed. Mounting
-      # the same docker/certs dir as nginx (read-only) lets it see what
-      # nginx serves.
+      - advisory-reports:/var/lib/bioaf/advisories
       - ${SSL_CERT_DIR:-./certs}:/etc/nginx/certs:ro
     depends_on:
       db:
         condition: service_healthy
+    restart: "no"
+
+  backend:
+    image: ghcr.io/bioaf/bioaf-backend:${BIOAF_IMAGE_TAG:-latest}
+    # Hard stop for the backend's bounded shutdown: uvicorn request grace 10 s, then the
+    # lifespan's drain 10 s, cancellation 20 s, and resource cleanup 5 s. Compose's default 10 s
+    # would SIGKILL a Terraform stop (10 s TERM + 5 s KILL) mid-cleanup. A maximum, not a delay.
+    stop_grace_period: 60s
+    build:
+      context: ../backend
+      dockerfile: ../docker/Dockerfile.backend
+    environment: *backend_environment
+    volumes:
+      - bioaf-keys:/run/bioaf/keys:ro
+      - ../update-requests:/app/update-requests
+      - ../update-status:/app/update-status
+      # An organization-CA certificate staged for the host to install (plan 03.5A); backend-init gives the host
+      # operator and the service identity named ACLs on it.
+      - ../tls-upload:/app/tls-upload
+      - ../tls-report:/app/tls-report:ro
+      # The GEO file association advisory's private reports (./bioaf geo-association-report exports them).
+      - advisory-reports:/var/lib/bioaf/advisories
+      # The database's volume, read-only, used only to measure its free space (BIOAF_RESTORE_DB_VOLUME_DIR).
+      - pgdata:/var/lib/bioaf/db-volume:ro
+      # The networking applier reads the live nginx cert to decide whether
+      # the configured FQDN actually has a valid cert installed. Mounting
+      # the same docker/certs dir as nginx (read-only) lets it see what
+      # nginx serves. The service identity can read tls.crt, never tls.key.
+      - ${SSL_CERT_DIR:-./certs}:/etc/nginx/certs:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      backend-init:
+        condition: service_completed_successfully
     deploy:
       resources:
         # 1.5 GiB (not 512 MiB): the backend runs `terraform apply` as a
@@ -100,14 +134,20 @@ services:
     restart: unless-stopped
 
   # Protected notebook gateway (plan 03.5A): the backend image as a separate process with no bioAF API
-  # route and no database upgrade (the backend's entrypoint owns that). nginx serves it on :8443.
+  # route and no database upgrade (backend-init owns that). nginx serves it on :8443. Its overridden
+  # entrypoint bypasses app.launch, so it reads the keyring through settings like every other process.
   notebook-gateway:
     image: ghcr.io/bioaf/bioaf-backend:${BIOAF_IMAGE_TAG:-latest}
     entrypoint: ["python", "-m", "uvicorn", "app.notebook_gateway.app:create_app", "--factory"]
     command: ["--host", "0.0.0.0", "--port", "8001", "--no-server-header"]
     environment: *backend_environment
+    volumes:
+      - bioaf-keys:/run/bioaf/keys:ro
     depends_on:
-      - backend
+      backend:
+        condition: service_started
+      backend-init:
+        condition: service_completed_successfully
     deploy:
       resources:
         limits:
@@ -165,3 +205,7 @@ services:
 
 volumes:
   pgdata:
+  # backend-init's read-only keyring projection (root:65532 0440 in a 0750 directory).
+  bioaf-keys:
+  # The GEO advisory's private reports, owned by the service identity (0700). Kept across updates and rollbacks.
+  advisory-reports:

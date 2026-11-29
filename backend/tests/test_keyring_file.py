@@ -248,3 +248,24 @@ def test_no_command_prints_a_key_it_did_not_select(host):
     done = _cli("check", "--env-file", str(env))
     assert KEY_A not in done.stdout + done.stderr
     os.chmod(keys, 0o750)
+
+
+# --- the retired entrypoint bootstrap's failure cases (tests/shell/test_entrypoint_bootstrap.bats) ---------------
+
+
+def test_an_absent_env_file_never_yields_a_disposable_key(host):
+    env, keys = host
+    with pytest.raises(kf.KeyPersistFailed):
+        kf.prepare(env, keys, may_generate=lambda: True)
+    assert not env.exists() and not (keys / kf.PROJECTION_NAME).exists()
+
+
+def test_a_read_only_env_file_fails_instead_of_half_upgrading(host):
+    env, keys = host
+    env.write_text("POSTGRES_USER=bioaf\n")
+    env.chmod(0o444)
+    if os.access(env, os.W_OK):
+        pytest.skip("running as root: permission bits do not stop this writer")
+    with pytest.raises(kf.KeyPersistFailed):
+        kf.prepare(env, keys, may_generate=lambda: True)
+    assert not (keys / kf.PROJECTION_NAME).exists()

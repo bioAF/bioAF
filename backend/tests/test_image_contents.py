@@ -179,7 +179,9 @@ def _tracked_copy(src: Path, dest: Path) -> None:
             [
                 "pyproject.toml",
                 "uv.lock",
-                "entrypoint.sh",
+                # The serving entrypoint and backend-init's maintenance operations (plan 05C).
+                "app/launch.py",
+                "app/maintenance.py",
                 # HashiCorp's signing key: the Terraform download is verified against it (docker/image-inputs.json).
                 "release-keys/hashicorp-security.asc",
                 "app/main.py",

@@ -62,3 +62,60 @@ def test_development_builds_a_separate_target_with_its_tools():
 def test_no_serving_stage_ends_as_root(dockerfile):
     final = _stages((REPO / "docker" / dockerfile).read_text())[-1]
     assert _user(final) not in (None, "root", "0", "0:0")
+
+
+# --- backend: serving and maintenance targets (plan 05C) ---------------------------------------------------------
+
+BACKEND_STAGES = {s["name"]: s for s in _stages((REPO / "docker" / "Dockerfile.backend").read_text())}
+COMPOSE = yaml.safe_load((REPO / "docker" / "docker-compose.yml").read_text())["services"]
+
+
+def test_the_backend_image_serves_as_the_service_identity_through_the_python_launcher():
+    final = _stages((REPO / "docker" / "Dockerfile.backend").read_text())[-1]
+    assert final["name"] == "serving"
+    assert _user(final) == SERVICE_IDENTITY
+    assert 'ENTRYPOINT ["python", "-m", "app.launch"]' in final["lines"]
+
+
+def test_the_maintenance_target_is_separate_and_runs_root_only_when_invoked_as_root():
+    maintenance = BACKEND_STAGES["maintenance"]
+    assert maintenance["from"] == "application"
+    assert _user(maintenance) == SERVICE_IDENTITY  # its own default is unprivileged
+    assert 'ENTRYPOINT ["python", "-m", "app.maintenance"]' in maintenance["lines"]
+    assert not any(line.startswith("CMD") for line in maintenance["lines"])
+    assert any("acl" in line for line in maintenance["lines"] if line.startswith("RUN"))
+    # The serving target never acquires the ACL tools.
+    assert not any("acl" in line.split() for line in BACKEND_STAGES["serving"]["lines"] if line.startswith("RUN"))
+
+
+def test_backend_init_is_the_only_root_service_and_runs_a_fixed_operation():
+    init = COMPOSE["backend-init"]
+    assert init["user"] == "0:0"
+    assert init["command"] == ["bootstrap"]
+    assert init["build"]["target"] == "maintenance"
+    assert init["image"] == "ghcr.io/bioaf/bioaf-backend-init:${BIOAF_IMAGE_TAG:-latest}"
+    assert COMPOSE["backend"]["image"] == "ghcr.io/bioaf/bioaf-backend:${BIOAF_IMAGE_TAG:-latest}"
+    assert "ports" not in init and init.get("restart") == "no"
+    sources = [v.split(":")[0] for v in init["volumes"]]
+    assert not any("docker.sock" in s or s in ("/", "/host") for s in sources)
+    for name, service in COMPOSE.items():
+        if name != "backend-init":
+            assert service.get("user") not in ("0", "0:0", "root"), name
+
+
+@pytest.mark.parametrize("name", ["backend", "notebook-gateway"])
+def test_serving_containers_wait_for_preparation_and_see_no_host_env_or_backups(name):
+    service = COMPOSE[name]
+    assert service["depends_on"]["backend-init"] == {"condition": "service_completed_successfully"}
+    targets = [v.split(":")[1] for v in service.get("volumes", [])]
+    assert "/host/.env" not in targets and "/app/backups" not in targets
+    assert "bioaf-keys:/run/bioaf/keys:ro" in service["volumes"]
+    assert service["environment"]["BIOAF_ENCRYPTION_KEYS_FILE"] == "/run/bioaf/keys/encryption-keys"
+
+
+def test_the_gateway_mounts_only_the_keyring():
+    assert COMPOSE["notebook-gateway"]["volumes"] == ["bioaf-keys:/run/bioaf/keys:ro"]
+
+
+def test_the_api_writes_advisory_reports_to_their_own_volume():
+    assert "advisory-reports:/var/lib/bioaf/advisories" in COMPOSE["backend"]["volumes"]

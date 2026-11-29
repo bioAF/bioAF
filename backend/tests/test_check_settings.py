@@ -93,27 +93,20 @@ def test_a_check_that_cannot_run_is_distinguished_from_a_rejection(tmp_path):
     assert "BIOAF_COMPUTE_MODE" not in proc.stderr
 
 
-# --- The real entrypoint (backend/entrypoint.sh) with the real checker ----------------------------
-# A python shim runs the real checker and records every other python call; uvicorn is a recorder.
-# Lives here rather than in the Bats suite because it needs the backend's locked environment.
-
-ENTRYPOINT = BACKEND / "entrypoint.sh"
+# --- The real entrypoint (app/launch.py, which replaced backend/entrypoint.sh) with the real checker --------
+# The launcher runs the real checker; uvicorn is a recorder. The schema upgrade moved to backend-init (plan 05C),
+# so the launcher's only calls are the check and the server.
 
 
 def _entrypoint(tmp_path: Path, env: dict[str, str]) -> tuple[subprocess.CompletedProcess, list[str]]:
     bin_dir, work, calls = tmp_path / "bin", tmp_path / "work", tmp_path / "calls"
     bin_dir.mkdir()
     work.mkdir()
-    (bin_dir / "python").write_text(
-        "#!/bin/sh\n"
-        f'case "$*" in *app.cli.check_settings*) exec "{sys.executable}" "$@" ;; esac\n'
-        f'echo "python $*" >> "{calls}"\n'
-    )
     (bin_dir / "uvicorn").write_text(f'#!/bin/sh\necho "uvicorn $*" >> "{calls}"\n')
     for f in bin_dir.iterdir():
         f.chmod(0o755)
     proc = subprocess.run(
-        ["sh", str(ENTRYPOINT), "uvicorn", "app.main:app"],
+        [sys.executable, "-m", "app.launch", "uvicorn", "app.main:app"],
         cwd=work,
         env={
             "PATH": f"{bin_dir}:/usr/bin:/bin",
@@ -143,4 +136,5 @@ def test_the_entrypoint_accepts_a_normalized_mode_then_upgrades_and_serves(tmp_p
     proc, calls = _entrypoint(tmp_path, {"BIOAF_COMPUTE_MODE": " K8S "})
     assert proc.returncode == 0, proc.stderr
     assert "compute mode kubernetes" in proc.stdout
-    assert calls == ["python -m app.schema_upgrade run", "uvicorn app.main:app"]
+    # The upgrade itself runs in backend-init before Compose starts the server (plan 05C).
+    assert calls == ["uvicorn app.main:app"]

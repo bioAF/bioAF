@@ -29,7 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     unzip "$zip" terraform -d /out && \
     /out/terraform version
 
-FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+# The application environment both targets share: system libraries, tools, the locked Python environment and the
+# source. Root-owned and read-only to the service identity.
+FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS application
 
 LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 
@@ -85,12 +87,29 @@ COPY app/ app/
 COPY alembic/ alembic/
 COPY terraform/ terraform/
 
-COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+# backend-init (ghcr.io/bioaf/bioaf-backend-init, published at the API's release tag): the bounded maintenance phase
+# (app/maintenance.py). It adds Debian's acl package for setfacl/getfacl, which the serving target never carries.
+# Compose runs it once per start with an explicit user "0:0" and a fixed operation (bootstrap); its own default user
+# is the unprivileged service identity, so nothing else runs it as root by accident. No CMD: the operation is always
+# named by the caller.
+FROM application AS maintenance
+RUN apt-get update && apt-get install -y --no-install-recommends acl && \
+    setfacl --version && getfacl --version && \
+    rm -rf /var/lib/apt/lists/*
+USER 65532:65532
+ENTRYPOINT ["python", "-m", "app.maintenance"]
+
+# The serving image (the default target): the API, and the notebook gateway through its Compose entrypoint.
+FROM application AS serving
+# A private home for the service identity (SDK and tool caches); the application tree stays read-only.
+ENV HOME=/home/bioaf
+RUN install -d -o 65532 -g 65532 -m 0700 /home/bioaf
+USER 65532:65532
 
 EXPOSE 8000
 
-ENTRYPOINT ["/entrypoint.sh"]
+# app/launch.py: settings check, then exec. Keys and the schema upgrade belong to backend-init.
+ENTRYPOINT ["python", "-m", "app.launch"]
 # Requests get 10 s to finish on SIGTERM, then the lifespan's bounded shutdown runs
 # (docker-compose's 60 s stop grace is the hard stop).
 # One serving process: per-process state (the task owner, the single data-export slot) assumes it.

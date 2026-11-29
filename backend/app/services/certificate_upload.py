@@ -108,6 +108,10 @@ def _write_private(directory: str, name: str, content: str, owner: tuple[int, in
         pass
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
+        # Group bits are the ACL mask in the staging directory (backend-init gives it named ACLs for the host
+        # operator and the service identity, with no owning-group or other access): 0660 lets the operator read
+        # the pair the non-root backend wrote. Set exactly, whatever the umask.
+        os.fchmod(fd, 0o660)
         os.write(fd, content.encode())
         if os.geteuid() == 0:
             # The host user who owns the staging directory installs (and removes) the pair.
