@@ -31,6 +31,9 @@ test-artifacts/
 **/*.key
 **/*.dump
 **/*.sql.gz
+# backend-init's keyring projection and the host keyring lock/marker (plan 05C).
+**/encryption-keys
+**/.bioaf-keyring/
 
 # Editor and OS clutter.
 .git/

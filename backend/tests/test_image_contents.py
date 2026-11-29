@@ -210,3 +210,13 @@ def test_the_build_context_excludes_planted_secrets_and_keeps_required_inputs(
     assert found == [], [f"{f.path}: {f.rule}" for f in found]
     for rel in required:
         assert any(n == rel or n.startswith(rel + "/") for n in names), f"{rel} missing from the build context"
+
+
+def test_the_keyring_projection_and_its_host_state_are_denied(checker):
+    """Plan 05C: backend-init's key projection and the host keyring lock/marker never belong in an image."""
+    tar = _tar({"app/encryption-keys": b"x", "app/.bioaf-keyring/initialized": b"x", "app/encryption_keys.py": b"x"})
+    found = {(f.path, f.rule) for f in checker.scan_tar(io.BytesIO(tar), token=None, root="app")}
+    assert found == {
+        ("app/encryption-keys", "encryption keyring"),
+        ("app/.bioaf-keyring/initialized", "encryption keyring"),
+    }
