@@ -58,7 +58,7 @@ def test_development_builds_a_separate_target_with_its_tools():
     assert "target" not in prod.get("build", {})
 
 
-@pytest.mark.parametrize("dockerfile", ["Dockerfile.frontend"])
+@pytest.mark.parametrize("dockerfile", ["Dockerfile.frontend", "Dockerfile.backend", "Dockerfile.cellxgene"])
 def test_no_serving_stage_ends_as_root(dockerfile):
     final = _stages((REPO / "docker" / dockerfile).read_text())[-1]
     assert _user(final) not in (None, "root", "0", "0:0")
@@ -119,3 +119,10 @@ def test_the_gateway_mounts_only_the_keyring():
 
 def test_the_api_writes_advisory_reports_to_their_own_volume():
     assert "advisory-reports:/var/lib/bioaf/advisories" in COMPOSE["backend"]["volumes"]
+
+
+def test_cellxgene_serves_as_the_service_identity_with_its_own_home():
+    final = _stages((REPO / "docker" / "Dockerfile.cellxgene").read_text())[-1]
+    assert _user(final) == SERVICE_IDENTITY
+    assert 'ENTRYPOINT ["cellxgene"]' in final["lines"]
+    assert any("/home/cellxgene" in line and "65532" in line for line in final["lines"] if line.startswith("RUN"))

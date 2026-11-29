@@ -11,6 +11,7 @@ import io
 import logging
 import tarfile
 import time
+from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,15 +28,11 @@ logger = logging.getLogger("bioaf.cellxgene_image")
 IMAGE_NAME = "bioaf-cellxgene"
 IMAGE_TAG = "latest"
 
-DOCKERFILE_CONTENT = """\
-FROM python:3.11.18-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
-
-RUN pip install --no-cache-dir cellxgene gcsfs
-
-EXPOSE 5005
-
-ENTRYPOINT ["cellxgene"]
-"""
+# The one recipe (cellxgene_recipe/README.md): the release builds the same files, so the image a customer's cloud
+# builds and the released image come from one Dockerfile and one hashed lock.
+RECIPE_DIR = Path(__file__).resolve().parent / "cellxgene_recipe"
+RECIPE_FILES = ("Dockerfile", "requirements.lock")
+DOCKERFILE_CONTENT = (RECIPE_DIR / "Dockerfile").read_text()
 
 
 def get_image_uri(config: dict) -> str:
@@ -66,16 +63,17 @@ async def _set_config(session: AsyncSession, key: str, value: str) -> None:
 
 
 async def _upload_build_context(session: AsyncSession, working_bucket: str) -> str:
-    """Create a tar.gz with the Dockerfile and upload to storage."""
+    """Create a tar.gz with the recipe's Dockerfile and hashed lock and upload it to storage."""
     from app.adapters.registry import get_storage_adapter
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        dockerfile_bytes = DOCKERFILE_CONTENT.encode()
-        info = tarfile.TarInfo(name="Dockerfile")
-        info.size = len(dockerfile_bytes)
-        info.mtime = int(time.time())
-        tar.addfile(info, io.BytesIO(dockerfile_bytes))
+        for name in RECIPE_FILES:
+            content = (RECIPE_DIR / name).read_bytes()
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            info.mtime = int(time.time())
+            tar.addfile(info, io.BytesIO(content))
 
     buf.seek(0)
     object_path = "builds/bioaf-cellxgene/source.tar.gz"
@@ -171,6 +169,20 @@ async def build_cellxgene_image(session: AsyncSession, user_id: int | None = Non
     return build_id
 
 
+async def _built_image(session: AsyncSession, platform: ImagePlatform, build_id: str) -> tuple[str, str | None]:
+    """The reference to launch: ``repository@digest`` when the build reported its pushed digest, else the tag."""
+    tagged = get_image_uri(platform.config)
+    credentials = await resolve_image_credentials(session, platform)
+    digest = get_image_build_provider().build_result(credentials, platform.config, build_id).image_digest
+    if not digest:
+        logger.warning("Cellxgene build %s reported no image digest; launching the tag %s", build_id, tagged)
+        return tagged, None
+    name = tagged.split("@", 1)[0]
+    if ":" in name.rsplit("/", 1)[-1]:
+        name = name.rsplit(":", 1)[0]
+    return f"{name}@{digest}", digest
+
+
 async def poll_image_build(session: AsyncSession) -> str | None:
     """Check if there is an active cellxgene image build and update its status.
 
@@ -199,8 +211,10 @@ async def poll_image_build(session: AsyncSession) -> str | None:
 
     if status == "SUCCESS":
         logger.info("Cellxgene image build %s completed successfully", build_id)
-        image_uri = get_image_uri(platform.config)
+        image_uri, digest = await _built_image(session, platform, build_id)
+        # Launches use the immutable revision this build produced (plan 05D), not the movable tag.
         await _set_config(session, "cellxgene_image", image_uri)
+        await _set_config(session, "cellxgene_image_digest", digest or "null")
         # Drain the wizard queue: a queued cellxgene now has its image.
         # Local import to avoid the cycle through component_queue.
         from app.services.component_queue import process_queued_components

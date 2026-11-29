@@ -54,7 +54,7 @@
       "kind": "base",
       "consumers": [
         "docker/Dockerfile.cellxgene",
-        "backend/app/services/cellxgene_image_service.py"
+        "backend/app/services/cellxgene_recipe/Dockerfile"
       ],
       "support_horizon": "Python 3.11 security support to 2027-10",
       "status": "interim",

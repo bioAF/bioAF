@@ -22,6 +22,20 @@ from app import runtime
 
 logger = logging.getLogger("bioaf.adapters.cellxgene.k8s")
 
+# The service identity every cellxgene pod container runs as (plan 05D; the image's own USER agrees).
+SERVICE_UID = 65532
+
+
+def _service_security_context() -> client.V1SecurityContext:
+    return client.V1SecurityContext(
+        run_as_user=SERVICE_UID,
+        run_as_group=SERVICE_UID,
+        run_as_non_root=True,
+        allow_privilege_escalation=False,
+        read_only_root_filesystem=True,
+        capabilities=client.V1Capabilities(drop=["ALL"]),
+    )
+
 
 DEFAULT_CELLXGENE_NAMESPACE = "bioaf-cellxgene"
 
@@ -177,25 +191,43 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         # (cli_auth_command); GCS vm_default + AWS IRSA authenticate ambiently
         # (cli_auth_command == "") and do NOT mount the gcp-sa-key secret.
         data_mount = client.V1VolumeMount(name="data", mount_path="/data")
+        # Plan 05D: both containers run as the service identity on a read-only root filesystem, each with a
+        # private writable home (the storage CLIs keep their configuration there). The pod's fsGroup makes the
+        # download emptyDir writable by the init container and readable by cellxgene.
+        download_home = "/home/download"
         volumes = [
             client.V1Volume(
                 name="data",
                 empty_dir=client.V1EmptyDirVolumeSource(size_limit="20Gi"),
-            )
+            ),
+            client.V1Volume(name="gcs-download-home", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
+            client.V1Volume(name="cellxgene-home", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
+            client.V1Volume(name="tmp", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
+        ]
+        download_mounts = [client.V1VolumeMount(name="gcs-download-home", mount_path=download_home)]
+        download_env = [
+            client.V1EnvVar(name="HOME", value=download_home),
+            # The Google Cloud SDK's configuration directory (it creates it); unused by the AWS CLI.
+            client.V1EnvVar(name="CLOUDSDK_CONFIG", value=f"{download_home}/.config/cloudsdk"),
         ]
         if has_gcs_key:
             auth_cmd = storage.cli_auth_command("/gcp/key.json")
             download_cmd = f"{auth_cmd} && {copy_cmd}"
-            init_volume_mounts = [data_mount, client.V1VolumeMount(name="gcp-sa", mount_path="/gcp", read_only=True)]
+            init_volume_mounts = [
+                data_mount,
+                *download_mounts,
+                client.V1VolumeMount(name="gcp-sa", mount_path="/gcp", read_only=True),
+            ]
             volumes.append(
                 client.V1Volume(
                     name="gcp-sa",
-                    secret=client.V1SecretVolumeSource(secret_name="gcp-sa-key"),
+                    # Readable by the pod's group (fsGroup 65532), never by other users.
+                    secret=client.V1SecretVolumeSource(secret_name="gcp-sa-key", default_mode=0o440),
                 )
             )
         else:
             download_cmd = copy_cmd
-            init_volume_mounts = [data_mount]
+            init_volume_mounts = [data_mount, *download_mounts]
 
         deployment = client.V1Deployment(
             metadata=client.V1ObjectMeta(
@@ -213,6 +245,11 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                     metadata=client.V1ObjectMeta(labels={"app": name}),
                     spec=client.V1PodSpec(
                         service_account_name="bioaf-cellxgene-runner",
+                        security_context=client.V1PodSecurityContext(
+                            run_as_non_root=True,
+                            fs_group=SERVICE_UID,
+                            seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault"),
+                        ),
                         node_selector={"bioaf.io/pool": "interactive"},
                         tolerations=[
                             client.V1Toleration(
@@ -226,7 +263,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                                 name="gcs-download",
                                 image=staging_image,
                                 command=["/bin/sh", "-c", download_cmd],
+                                env=download_env,
                                 volume_mounts=init_volume_mounts,
+                                security_context=_service_security_context(),
                             )
                         ],
                         containers=[
@@ -235,9 +274,13 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                                 image=image,
                                 args=["launch", "--host", "0.0.0.0", local_path],
                                 ports=[client.V1ContainerPort(container_port=5005)],
+                                env=[client.V1EnvVar(name="HOME", value="/home/cellxgene")],
                                 volume_mounts=[
                                     client.V1VolumeMount(name="data", mount_path="/data", read_only=True),
+                                    client.V1VolumeMount(name="cellxgene-home", mount_path="/home/cellxgene"),
+                                    client.V1VolumeMount(name="tmp", mount_path="/tmp"),
                                 ],
+                                security_context=_service_security_context(),
                                 resources=client.V1ResourceRequirements(
                                     requests={"cpu": "1", "memory": "4Gi"},
                                     limits={"cpu": "2", "memory": "8Gi"},
