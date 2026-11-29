@@ -113,7 +113,7 @@ check "65532 cannot read tls.key, can read tls.crt" as_uid 65532 '! cat /h/certs
 
 say "the API as 65532 reads the projected keyring and reports ready"
 docker run -d --name "$RUN-api" "${COMMON[@]}" "${SHARED_MOUNTS[@]}" -v "$RUN-keys:/run/bioaf/keys:ro" \
-  -e BIOAF_ENCRYPTION_KEYS=stale-inherited-value "$BACKEND_IMAGE" >/dev/null
+  -e BIOAF_ENCRYPTION_KEYS=stale-inherited-value -e BIOAF_GEO_ASSOCIATION_ADVISORY_DELAY_SECONDS=1 "$BACKEND_IMAGE" >/dev/null
 ready=000
 for _ in $(seq 1 90); do
   ready=$(docker exec "$RUN-api" python -c "import urllib.request as u
@@ -126,6 +126,15 @@ check "the server process runs as 65532:65532" bash -c \
   "[ \"\$(docker top $RUN-api -o pid,uid,gid | awk 'NR==2 {print \$2\":\"\$3}')\" = 65532:65532 ]"
 check "the file won over the inherited raw keyring, with a diagnostic and no key" bash -c \
   "docker logs $RUN-api 2>&1 | grep -q 'BIOAF_ENCRYPTION_KEYS_FILE' && ! docker logs $RUN-api 2>&1 | grep -q stale-inherited-value"
+advisory=""
+for _ in $(seq 1 30); do
+  advisory=$(as_root "python -c \"import json;print(json.load(open('/h/update-status/schema-upgrade.json')).get('geo_association_advisory',{}).get('status',''))\"" 2>/dev/null || true)
+  [ "$advisory" = completed ] && break; sleep 2
+done
+check "the GEO advisory completed as 65532 without a backups mount (got '$advisory')" [ "$advisory" = completed ]
+check "its report is in the advisory volume, 65532's, 0600" as_root \
+  "f=\$(ls /a/bioaf_geo_association_advisory_*.jsonl | head -1); [ -n \"\$f\" ] && [ \"\$(stat -c %u:%a \"\$f\")\" = 65532:600 ]"
+check "the record replaced by 65532 is still readable by the host operator" as_uid $OPERATOR 'cat /h/update-status/schema-upgrade.json >/dev/null'
 docker rm -f "$RUN-api" >/dev/null
 
 say "rotation: a prepended key in .env replaces the projection on the next prepare"
