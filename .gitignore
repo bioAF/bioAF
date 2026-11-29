@@ -21,6 +21,8 @@ documentation/
 
 # TLS certificates
 docker/certs/
+# The host's encryption keyring lock and marker (app/platform/keyring_file.py).
+docker/.bioaf-keyring/
 
 # Python
 *.pyc

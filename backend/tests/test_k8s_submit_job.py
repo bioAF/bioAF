@@ -306,7 +306,10 @@ class TestSubmitJobInitContainer:
 
         init = pod_spec["initContainers"][0]
         assert init["name"] == "stage-inputs"
-        assert init["image"] == "google/cloud-sdk:slim"
+        assert (
+            init["image"]
+            == "google/cloud-sdk:594.0.1-slim@sha256:d4ae364d5c6c3167de01f9de269c7d1e105b67fcfe104c7ecf8d2acd81e14e7d"
+        )
 
         # The command should include gsutil cp commands
         command_str = " ".join(init["command"] + init.get("args", []))

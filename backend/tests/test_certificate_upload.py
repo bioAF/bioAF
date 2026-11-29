@@ -82,7 +82,9 @@ async def test_a_valid_pair_for_this_address_is_staged_and_installed_by_the_host
     assert "PRIVATE" not in response.text
     assert (upload / "tls.crt").read_text() == cert
     assert (upload / "tls.key").read_text() == key
-    assert oct(os.stat(upload / "tls.key").st_mode & 0o777) == "0o600"
+    # 0660 so the staging directory's ACL mask (backend-init, plan 05C) lets the named host operator read what the
+    # service identity wrote; the default ACL gives the owning group nothing, and other users get nothing at all.
+    assert oct(os.stat(upload / "tls.key").st_mode & 0o777) == "0o660"
     triggers = [json.loads(p.read_text()) for p in requests.iterdir()]
     assert triggers == [{"operation": "tls-install-uploaded"}]
     audit = (await session.execute(select(AuditLog).where(AuditLog.action == "upload_certificate"))).scalars().all()

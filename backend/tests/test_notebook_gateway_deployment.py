@@ -76,8 +76,12 @@ def test_the_gateway_runs_as_its_own_process_without_the_backend_entrypoint(comp
     assert "--port 8001" in command
     assert "schema_upgrade" not in command and "entrypoint.sh" not in command
     # Same database, signing and encryption settings as the backend.
-    for key in ("BIOAF_DATABASE_URL", "BIOAF_JWT_SECRET_KEY", "BIOAF_ENCRYPTION_KEYS", "BIOAF_COMPUTE_MODE"):
+    for key in ("BIOAF_DATABASE_URL", "BIOAF_JWT_SECRET_KEY", "BIOAF_ENCRYPTION_KEYS_FILE", "BIOAF_COMPUTE_MODE"):
         assert gateway["environment"][key] == backend["environment"][key]
+    # Both read the projected keyring (plan 05C); neither receives the raw keyring.
+    assert (
+        "BIOAF_ENCRYPTION_KEYS" not in gateway["environment"] and "BIOAF_ENCRYPTION_KEYS" not in backend["environment"]
+    )
     assert "ports" not in gateway
     assert "443:443" in compose["services"]["nginx"]["ports"] and "8443:8443" in compose["services"]["nginx"]["ports"]
 

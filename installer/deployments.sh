@@ -4,12 +4,13 @@
 # Sourced by ./bioaf. Every operation that changes what runs (update, build, setup) takes the lock first, so
 # two of them never overlap, and records generations in host-state/deployments.json:
 #
-#   current    the backend and frontend images running now, by immutable image ID, with the tag they ran under
+#   current    the backend, frontend and backend-init images running now, by immutable image ID, with the tag
+#              they ran under (a release before backend-init records only the pair)
 #   previous   the generation before it (the rollback images)
-#   local_tag  on current and previous: gen-<backend12>-<frontend12>, a tag both of the generation's images carry
+#   local_tag  on current and previous: gen-<backend12>-<frontend12>[-<init12>], a tag the generation's images carry
 #              (deploy_sync_generation_tags). An image ID does not keep an image: Docker's containerd store deletes
 #              one as soon as its last tag moves, even while it runs. The tag keeps it, and names it for a rollback
-#              (BIOAF_IMAGE_TAG=<local_tag>). images_present says whether both images were on the host when last
+#              (BIOAF_IMAGE_TAG=<local_tag>). images_present says whether its images were all on the host when last
 #              checked; a generation without them is kept in the record (its recovery set) but is no rollback.
 #   candidate  an operation that started and has not yet run its images (update, build or setup, and its tag);
 #              still present at the next operation means that one was interrupted or failed
@@ -82,6 +83,15 @@ deploy_running_ids() {
     echo "${ids[*]}"
 }
 
+deploy_init_image_id() {
+    # The image of the release's backend-init container (plan 05C), running or exited; nothing for a release
+    # without one. It belongs to the generation: rolling back needs the matching maintenance image too.
+    local cid
+    cid="$($DC ps -aq backend-init 2>/dev/null | head -n 1)"
+    [ -n "$cid" ] || return 0
+    "${DEPLOY_DOCKER:-docker}" inspect --format '{{.Image}}' "$cid" 2>/dev/null || true
+}
+
 _deploy_update() {
     # Apply one change to the record with Python (json, atomic replace). $1 is the change; the rest are its args.
     _deploy_ensure_dir || return 1
@@ -119,9 +129,29 @@ if record.get("format") != 1:
     sys.exit(2)
 
 def local_tag(generation):
-    """The generation's own tag: gen-<backend12>-<frontend12> (image IDs without their sha256: prefix)."""
+    """The generation's own tag: gen-<backend12>-<frontend12>[-<init12>] (image IDs without their sha256: prefix)."""
     short = lambda image_id: image_id.split(":")[-1][:12]
-    return f"gen-{short(generation['backend'])}-{short(generation['frontend'])}"
+    tag = f"gen-{short(generation['backend'])}-{short(generation['frontend'])}"
+    return f"{tag}-{short(generation['backend_init'])}" if generation.get("backend_init") else tag
+
+
+def same_generation(generation, backend, frontend, init):
+    """The running images are this generation: the same pair, and the same backend-init image once one is recorded.
+
+    A generation recorded without its backend-init image (a release before it, or a record made before it was
+    recorded) is the same generation when its pair matches: recording the image then only enriches it.
+    """
+    if not generation or (generation.get("backend"), generation.get("frontend")) != (backend, frontend):
+        return False
+    return not init or not generation.get("backend_init") or generation["backend_init"] == init
+
+
+def enrich(generation, init):
+    if init and not generation.get("backend_init"):
+        generation["backend_init"] = init
+        generation["local_tag"] = local_tag(generation)
+        return True
+    return False
 
 
 if change == "candidate":
@@ -133,16 +163,15 @@ if change == "candidate":
     since = earlier.get("protect_since") or earlier.get("started_at") or now
     record["candidate"] = {"operation": operation, "tag": tag, "started_at": now, "protect_since": since}
 elif change == "running":
-    tag, backend, frontend = args
+    tag, backend, frontend, *rest = args
+    init = rest[0] if rest else None
     current = record.get("current")
-    if current and current.get("backend") == backend and current.get("frontend") == frontend:
-        if record.get("candidate") is None:
+    if same_generation(current, backend, frontend, init):
+        if not enrich(current, init) and record.get("candidate") is None:
             sys.exit(0)  # nothing changed: the file is not rewritten
-    elif (previous := record.get("previous")) and (previous.get("backend"), previous.get("frontend")) == (
-        backend,
-        frontend,
-    ):
+    elif same_generation(previous := record.get("previous"), backend, frontend, init):
         # A rollback: the previous generation runs again. The two swap, each keeping its tag and recovery set.
+        enrich(previous, init)
         record["current"], record["previous"] = previous, current
     else:
         candidate = record.get("candidate") or {}
@@ -152,6 +181,8 @@ elif change == "running":
         record["current"] = {
             "tag": tag, "backend": backend, "frontend": frontend, "recorded_at": now, "recovery": recovery,
         }
+        if init:
+            record["current"]["backend_init"] = init
         record["current"]["local_tag"] = local_tag(record["current"])
     record["candidate"] = None
 elif change == "operation-start":
@@ -241,10 +272,11 @@ PY
 deploy_record_running() {
     # Record the running backend and frontend images, under <tag>, as the current generation (the old current
     # becomes previous; the same pair changes nothing). Fails, recording nothing, if a service is not running.
-    local tag="$1" ids
+    local tag="$1" ids init
     ids="$(deploy_running_ids)" || return 1
-    # shellcheck disable=SC2086  # two words: the backend and frontend image IDs
-    _deploy_update running "$tag" $ids
+    init="$(deploy_init_image_id)"
+    # shellcheck disable=SC2086  # two or three words: the backend, frontend and (when present) backend-init image IDs
+    _deploy_update running "$tag" $ids $init
 }
 
 deploy_record_generation() {
@@ -304,7 +336,7 @@ except ValueError:
     sys.exit(1)
 for generation in ("current", "previous", "candidate"):
     g = record.get(generation) or {}
-    for service in ("backend", "frontend"):
+    for service in ("backend", "frontend", "backend_init"):
         if g.get(service):
             print(g[service])
 print("tag", (record.get("candidate") or {}).get("tag") or "")
@@ -314,7 +346,7 @@ PY
     # Images already carrying the candidate's tag (a retried update, a pre-pulled release) are its own.
     tag="$(sed -n 's/^tag //p' <<< "$recorded")"
     if [ -n "$tag" ]; then
-        for svc in $DEPLOY_SERVICES; do
+        for svc in $DEPLOY_SERVICES backend-init; do
             _deploy_docker inspect --type image --format '{{.Id}}' "${DEPLOY_IMAGE_REPO_PREFIX}${svc}:${tag}" 2>/dev/null || true
         done
     fi
@@ -337,18 +369,27 @@ for generation in ("current", "previous"):
     g = record.get(generation) or {}
     if g.get("backend") and g.get("frontend"):
         short = lambda image_id: image_id.split(":")[-1][:12]
-        print(generation, f"gen-{short(g['backend'])}-{short(g['frontend'])}", g["backend"], g["frontend"])
+        tag = f"gen-{short(g['backend'])}-{short(g['frontend'])}"
+        print(
+            generation,
+            f"{tag}-{short(g['backend_init'])}" if g.get("backend_init") else tag,
+            g["backend"],
+            g["frontend"],
+            g.get("backend_init") or "-",
+        )
 PY
 )"; then
         yellow "The deployment record could not be read, so the generations' image tags were left as they are."
         return 0
     fi
-    while read -r gen tag backend frontend; do
+    while read -r gen tag backend frontend init; do
         [ -n "$gen" ] || continue
         wanted+="$tag"$'\n'
         present=1
-        for svc in $DEPLOY_SERVICES; do
-            if [ "$svc" = backend ]; then id="$backend"; else id="$frontend"; fi
+        local services="$DEPLOY_SERVICES"
+        [ "${init:--}" = - ] || services="$services backend-init"
+        for svc in $services; do
+            case "$svc" in backend) id="$backend" ;; frontend) id="$frontend" ;; *) id="$init" ;; esac
             _deploy_docker image inspect "$id" >/dev/null 2>&1 \
                 && _deploy_docker tag "$id" "${DEPLOY_IMAGE_REPO_PREFIX}${svc}:${tag}" >/dev/null 2>&1 \
                 || present=0

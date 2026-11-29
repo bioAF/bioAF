@@ -1,5 +1,7 @@
+# External inputs are pinned and recorded in docker/image-inputs.json (docker/DEPENDENCIES.md). Node 24 LTS.
+
 # Build stage
-FROM node:20-alpine AS builder
+FROM node:24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS builder
 WORKDIR /app
 COPY package.json package-lock.json* ./
 RUN npm ci
@@ -8,16 +10,33 @@ ARG NEXT_PUBLIC_API_URL=""
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 RUN npm run build
 
-# Production stage
-FROM node:20-alpine AS runner
+# Development target (docker/docker-compose.dev.yml): npm, a shell and the full source tree for `npm run dev`.
+# Never the production image; it runs as the base image's unprivileged node user.
+FROM node:24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS development
+WORKDIR /app
+COPY package.json package-lock.json* ./
+RUN npm ci
+COPY . .
+RUN chown -R node /app
+USER node
+EXPOSE 3000
+CMD ["npm", "run", "dev"]
+
+# Production stage (the default target)
+FROM node:24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS runner
 
 LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 WORKDIR /app
 ENV NODE_ENV=production
 
+# Root-owned and read-only to the server.
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public* ./public/
 
+# The only path the server writes: the Next.js cache, private to the service identity.
+RUN install -d -o 65532 -g 65532 -m 0700 /app/.next/cache
+
+USER 65532:65532
 EXPOSE 3000
 CMD ["node", "server.js"]

@@ -526,7 +526,10 @@ class TestCellxgeneAwsDeploy:
         vol_names = [v.name for v in (spec.volumes or [])]
         assert "gcp-sa" not in vol_names
         init = spec.init_containers[0]
-        assert init.image == "amazon/aws-cli"  # S3 staging image
+        assert (
+            init.image
+            == "amazon/aws-cli:2.42.5@sha256:4e569d37c0b93893f660946f9b00a442b1172b1c4ba86338a3a1af3937ed62b5"
+        )  # S3 staging image
         init_cmd = init.command[2]
         assert "aws s3 cp s3://bucket/data.h5ad /data/dataset.h5ad" in init_cmd
         assert "--key-file" not in init_cmd

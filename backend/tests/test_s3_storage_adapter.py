@@ -153,7 +153,10 @@ class TestCliStaging:
         ]
 
     def test_staging_image(self):
-        assert S3StorageProvider().staging_image() == "amazon/aws-cli"
+        assert (
+            S3StorageProvider().staging_image()
+            == "amazon/aws-cli:2.42.5@sha256:4e569d37c0b93893f660946f9b00a442b1172b1c4ba86338a3a1af3937ed62b5"
+        )
 
     def test_pip_packages_include_boto3(self):
         assert "boto3" in S3StorageProvider().image_storage_pip_packages()

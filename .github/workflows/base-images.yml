@@ -1,0 +1,110 @@
+name: Base images
+
+# The only workflow that authenticates to Docker Hardened Images (dhi.io). It copies reviewed DHI Community bases
+# (docker/base-images.json) to public bioAF GHCR repositories with their signatures and attestations, so every
+# application build, including fork and Dependabot pull requests and customer cloud builds, pulls them anonymously.
+# It never runs pull request code: no pull_request trigger, and each job is held to the default branch.
+#
+#   resolve (scheduled, or dispatched): print the current upstream digests for review. Publishes nothing.
+#   copy (dispatched only): copy each base whose reviewed digest is recorded, then prove the copy pulls anonymously.
+#
+# Secrets DHI_USERNAME / DHI_TOKEN (a maintainer-controlled free Docker account) live in the base-image-copy
+# environment, restricted to main; docker/DEPENDENCIES.md describes the setup.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: resolve (read digests) or copy (publish reviewed bases)
+        type: choice
+        options: [resolve, copy]
+        default: resolve
+  schedule:
+    - cron: "17 11 * * 5"
+
+permissions: {}
+
+concurrency:
+  group: base-images
+  cancel-in-progress: false
+
+env:
+  CRANE_VERSION: v0.22.1
+  CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+
+jobs:
+  resolve:
+    name: Resolve upstream digests
+    if: github.ref == 'refs/heads/main' && github.repository == 'bioAF/bioAF' && (github.event_name == 'schedule' || inputs.mode == 'resolve')
+    runs-on: ubuntu-latest
+    environment: base-image-copy
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install crane
+        run: |
+          curl -fsSL -o /tmp/crane.tar.gz \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "${CRANE_SHA256}  /tmp/crane.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/crane.tar.gz -C /usr/local/bin crane
+
+      - name: Log in to DHI
+        env:
+          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+        run: printf '%s' "$DHI_TOKEN" | crane auth login dhi.io --username "$DHI_USERNAME" --password-stdin
+
+      - name: Resolve upstream digests
+        run: |
+          python3 scripts/base_images.py resolve | tee /tmp/resolved.jsonl
+          {
+            echo "### Upstream DHI digests (review, then record in docker/base-images.json)"
+            echo '```'
+            cat /tmp/resolved.jsonl
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  copy:
+    name: Copy reviewed bases to GHCR
+    if: github.ref == 'refs/heads/main' && github.repository == 'bioAF/bioAF' && github.event_name == 'workflow_dispatch' && inputs.mode == 'copy'
+    runs-on: ubuntu-latest
+    environment: base-image-copy
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install crane
+        run: |
+          curl -fsSL -o /tmp/crane.tar.gz \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "${CRANE_SHA256}  /tmp/crane.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/crane.tar.gz -C /usr/local/bin crane
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Log in to DHI and GHCR
+        env:
+          DHI_USERNAME: ${{ secrets.DHI_USERNAME }}
+          DHI_TOKEN: ${{ secrets.DHI_TOKEN }}
+          GHCR_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "$DHI_TOKEN" | crane auth login dhi.io --username "$DHI_USERNAME" --password-stdin
+          printf '%s' "$GHCR_TOKEN" | crane auth login ghcr.io --username "$ACTOR" --password-stdin
+
+      - name: Copy reviewed bases
+        run: |
+          python3 scripts/base_images.py copy | tee /tmp/copied.jsonl
+          {
+            echo "### Copied bases (upstream digest = GHCR digest, anonymous pull proven)"
+            echo '```'
+            cat /tmp/copied.jsonl
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

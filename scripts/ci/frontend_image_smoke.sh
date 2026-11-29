@@ -39,7 +39,7 @@ docker run -d --name "$run-nginx" --network "$run" -p 127.0.0.1::443 \
   -e NGINX_ENVSUBST_FILTER='^BIOAF_' -e BIOAF_EDGE_TOKEN=smoke-edge-token \
   -v "$repo/docker/nginx.conf:/etc/nginx/templates/default.conf.template:ro" \
   -v "$work/update-gate:/etc/nginx/update-gate:ro" -v "$work/certs:/etc/nginx/certs:ro" \
-  nginx:alpine >/dev/null
+  nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae >/dev/null
 
 direct="http://$(docker port "$run-frontend" 3000/tcp | head -n 1)"
 ingress="https://$(docker port "$run-nginx" 443/tcp | head -n 1)"
@@ -81,4 +81,27 @@ for target in "direct $direct" "ingress $ingress"; do
   expect "$base" "$label" /bioAF-logo.svg 200
   expect "$base" "$label" /login 200
 done
+
+# The serving process (the container's only one; Next renames it next-server) runs as the service identity
+# (plan 05), read from the kernel, not the image config.
+identity=$(docker top "$run-frontend" -o pid,uid,gid,args | awk 'NR == 2 {print $2 ":" $3}')
+if [ "$identity" = "65532:65532" ]; then
+  echo "ok   server process runs as $identity"
+else
+  echo "::error::the frontend server runs as '${identity:-unknown}', expected 65532:65532"
+  failed=1
+fi
+# It may write its cache, and nothing else of the application.
+if docker exec "$run-frontend" sh -c 'touch /app/.next/cache/.smoke && rm /app/.next/cache/.smoke'; then
+  echo "ok   the Next.js cache is writable"
+else
+  echo "::error::the server cannot write /app/.next/cache"
+  failed=1
+fi
+if docker exec "$run-frontend" sh -c 'touch /app/server.js' 2>/dev/null; then
+  echo "::error::the server can modify its own application files"
+  failed=1
+else
+  echo "ok   application files are read-only to the server"
+fi
 exit $failed

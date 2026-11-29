@@ -1,15 +1,19 @@
 version: "3.8"
 
 services:
-  backend:
+  # The schema upgrade, before the backend serves (the serving launcher never migrates; production uses
+  # backend-init). Same image, settings and source as the backend; the record it writes is the backend's gate.
+  backend-migrate:
     build:
       context: ../backend
       dockerfile: ../docker/Dockerfile.backend
-    ports:
-      - "8000:8000"
+    command: ["python", "-m", "app.schema_upgrade", "run"]
     volumes:
       - ../backend/app:/app/app
-    environment:
+      - ../backend/alembic:/app/alembic
+      - dev-update-status:/app/update-status
+      - dev-backups:/app/backups
+    environment: &dev_backend_environment
       - BIOAF_DATABASE_URL=postgresql+asyncpg://bioaf_app:devpassword@postgres:5432/bioaf
       - BIOAF_JWT_SECRET_KEY=dev-secret-key-do-not-use-in-production
       # Dev-only Fernet key. NEVER reuse for production.
@@ -24,6 +28,23 @@ services:
       - BIOAF_LOG_DELIVERY=stdout
       # Development never reports installation metrics (ADR-075).
       - BIOAF_INSTALL_METRICS_DISABLED=1
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: ../docker/Dockerfile.backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../backend/app:/app/app
+      - ../backend/alembic:/app/alembic
+      - dev-update-status:/app/update-status
+      # The GEO file association advisory's private reports, as in production (a service-owned named volume).
+      - dev-advisory-reports:/var/lib/bioaf/advisories
+    environment: *dev_backend_environment
     # The same shutdown budget as docker-compose.yml (this file is used on its own). Under --reload
     # the reloader supervises the worker, so the 60 s hard stop is the container's, not uvicorn's.
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --no-access-log --timeout-graceful-shutdown 10
@@ -31,11 +52,15 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      backend-migrate:
+        condition: service_completed_successfully
 
   frontend:
     build:
       context: ../frontend
       dockerfile: ../docker/Dockerfile.frontend
+      # The development target carries npm and the source tree; the production image has neither need.
+      target: development
     ports:
       - "3000:3000"
     volumes:
@@ -45,7 +70,7 @@ services:
     command: npm run dev
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine3.24@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     ports:
       - "5432:5432"
     environment:
@@ -62,3 +87,6 @@ services:
 
 volumes:
   pgdata:
+  dev-update-status:
+  dev-backups:
+  dev-advisory-reports:

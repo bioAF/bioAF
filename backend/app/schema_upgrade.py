@@ -96,12 +96,17 @@ def _status_lock():
     """Serialize every writer of the record, across threads and processes (lifecycle and backend)."""
     path = status_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.parent / ".schema-upgrade.lock", "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    # Opened read-only: flock needs no write access, so the serving UID can share a lock file root init created
+    # (plan 05C). Created 0644 when missing, readable by the host like the record.
+    fd = os.open(path.parent / ".schema-upgrade.lock", os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield path
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 RECORD_MODE = 0o644

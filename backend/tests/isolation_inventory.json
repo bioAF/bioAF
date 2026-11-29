@@ -414,6 +414,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_base_image_copy.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_batch_code_resolve.py": {
    "category": "real_commit",
    "evidence": [
@@ -649,6 +654,14 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_cellxgene_image_digest.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_cellxgene_image_service_aws.py": {
    "category": "single_connection",
    "evidence": [
@@ -656,6 +669,16 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_cellxgene_pod_security.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_cellxgene_recipe.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_certificate_report.py": {
    "category": "real_commit",
@@ -831,6 +854,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_compose_restrictions.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_compute_mode.py": {
    "category": "no_database",
    "evidence": [],
@@ -869,6 +897,11 @@
    "route": "none"
   },
   "test_connection_setup_guide.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_container_identity.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -1165,6 +1198,14 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_default_environment_versions.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_delivery_attempt_ownership.py": {
    "category": "single_connection",
    "evidence": [
@@ -1328,6 +1369,11 @@
     "drop_all"
    ],
    "route": "dedicated_schema"
+  },
+  "test_encryption_keys_file.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_encryption_migration.py": {
    "category": "real_commit",
@@ -1511,6 +1557,11 @@
    "route": "none"
   },
   "test_export_deployment_config.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_export_geo_association_report.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -2136,6 +2187,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_image_inputs.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_image_inputs_updater.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_image_registry_provider.py": {
    "category": "no_database",
    "evidence": [],
@@ -2594,6 +2655,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_keyring_file.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_lab_document_service.py": {
    "category": "single_connection",
    "evidence": [
@@ -2682,6 +2748,11 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_launch.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_launch_input_restriction.py": {
    "category": "no_database",
@@ -3012,6 +3083,16 @@
    "route": "none"
   },
   "test_logging_routing.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_maintenance.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_maintenance_mounts.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -4513,6 +4594,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_release_images.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_release_lock_rehearsal.py": {
    "category": "no_database",
    "evidence": [],
@@ -4936,6 +5022,11 @@
    ],
    "route": "dedicated_schema"
   },
+  "test_schema_status_handoff.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_schema_upgrade.py": {
    "category": "schema",
    "evidence": [
@@ -4952,6 +5043,11 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_scrna_reference_recipe.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_sdr_api.py": {
    "category": "real_commit",

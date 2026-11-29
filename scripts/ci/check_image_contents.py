@@ -9,7 +9,7 @@ context holds, so a developer's ``.env``, Terraform state or database dump can e
 - ``image``: every layer of a built image (``docker save``), so a file a later layer deletes is still found;
 - ``tar``: a tar archive already on disk (what the other two scan).
 
-It is not a secret scanner. It reports files at known denied paths (``.env`` files, Terraform state and provider
+It is not a secret scanner. It reports files at known denied paths (``.env`` files, encryption keyring files, Terraform state and provider
 caches, database dumps) and, with ``--token``, files containing a synthetic sentinel planted by a test. It prints
 paths and rule names only, never file contents.
 
@@ -76,6 +76,9 @@ SENTINELS: dict[str, list[str]] = {
         "terraform/aws/modules/storage/.terraform/providers/leak",
         "terraform/modules/storage/terraform.tfstate",
         "terraform/modules/storage/terraform.tfstate.backup",
+        # backend-init's key projection and the host keyring state (plan 05C).
+        "encryption-keys",
+        ".bioaf-keyring/initialized",
     ],
 }
 
@@ -104,6 +107,8 @@ def denied_rule(path: str) -> str | None:
         return "terraform state"
     if name.endswith(".dump"):
         return "database dump"
+    if name == "encryption-keys" or ".bioaf-keyring" in parts[:-1]:
+        return "encryption keyring"
     return None
 
 

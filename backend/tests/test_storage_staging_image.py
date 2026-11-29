@@ -13,13 +13,19 @@ from app.exceptions import ValidationError
 
 
 def test_gcs_staging_image_is_cloud_sdk():
-    assert GcsStorageProvider().staging_image() == "google/cloud-sdk:slim"
+    assert (
+        GcsStorageProvider().staging_image()
+        == "google/cloud-sdk:594.0.1-slim@sha256:d4ae364d5c6c3167de01f9de269c7d1e105b67fcfe104c7ecf8d2acd81e14e7d"
+    )
 
 
 def test_nfs_staging_image_is_minimal_coreutils():
     # A mounted filesystem stages by plain `cp`, so it needs only a tiny
     # coreutils image, not a cloud CLI.
-    assert NfsStorageProvider().staging_image() == "busybox:stable"
+    assert (
+        NfsStorageProvider().staging_image()
+        == "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+    )
 
 
 def test_gcs_input_mount_spec_is_readonly_gcsfuse_csi():

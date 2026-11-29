@@ -349,8 +349,9 @@ class S3StorageProvider(StorageProvider):
         ]
 
     def staging_image(self) -> str:
-        # amazon/aws-cli ships the `aws s3` CLI for stage in/out.
-        return "amazon/aws-cli"
+        # The AWS CLI image ships the `aws s3` CLI for stage in/out. Pinned and recorded in
+        # docker/image-inputs.json; refreshed only by a reviewed change.
+        return "amazon/aws-cli:2.42.5@sha256:4e569d37c0b93893f660946f9b00a442b1172b1c4ba86338a3a1af3937ed62b5"
 
     def nextflow_scratch_directives(self, work_dir: str) -> list[str]:
         # The S3 analog of the GCS ScratchWorkDir: Wave + Fusion mount the s3://

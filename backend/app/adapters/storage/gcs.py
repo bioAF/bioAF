@@ -372,8 +372,9 @@ class GcsStorageProvider(StorageProvider):
         return ["/bin/sh", "-c", rsync]
 
     def staging_image(self) -> str:
-        # google/cloud-sdk:slim ships gsutil + gcloud storage for stage in/out.
-        return "google/cloud-sdk:slim"
+        # The Google Cloud SDK slim image ships gsutil + gcloud storage for stage in/out. Pinned and recorded in
+        # docker/image-inputs.json; refreshed only by a reviewed change.
+        return "google/cloud-sdk:594.0.1-slim@sha256:d4ae364d5c6c3167de01f9de269c7d1e105b67fcfe104c7ecf8d2acd81e14e7d"
 
     def input_mount_spec(
         self, *, name: str, bucket: str, mount_path: str, key_prefix: str = ""
@@ -410,7 +411,10 @@ class GcsStorageProvider(StorageProvider):
         return "google-cloud-storage==3.11.0 gsutil==5.37"
 
     def cloud_build_copy_step(self, uri: str, dest: str) -> dict:
-        return {"name": "gcr.io/cloud-builders/gsutil", "args": ["cp", uri, dest]}
+        return {
+            "name": "gcr.io/cloud-builders/gsutil@sha256:042b68b3a7fdb7e1343639d2000931c556c745c2f0ec6896ea7fefc89d072e8b",
+            "args": ["cp", uri, dest],
+        }
 
     async def read_text(self, uri: str, *, encoding: str = "utf-8") -> str:
         return (await self.read_bytes(uri)).decode(encoding)

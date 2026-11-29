@@ -1,0 +1,47 @@
+{
+  "about": "Docker Hardened Images (DHI) Community bases bioAF builds on, and the public GHCR copies every build pulls instead. Only .github/workflows/base-images.yml authenticates to dhi.io. A base is copied only after a maintainer records its reviewed upstream index digest here (run the workflow in resolve mode to read it). docker/DEPENDENCIES.md explains the process.",
+  "bases": [
+    {
+      "name": "python-3.12-dev",
+      "upstream": "dhi.io/python:3.12-debian13-dev",
+      "target": "ghcr.io/bioaf/base-python:3.12-debian13-dev",
+      "reviewed_digest": null,
+      "role": "Backend builder stage and the backend-init maintenance target"
+    },
+    {
+      "name": "python-3.12",
+      "upstream": "dhi.io/python:3.12-debian13",
+      "target": "ghcr.io/bioaf/base-python:3.12-debian13",
+      "reviewed_digest": null,
+      "role": "Backend and notebook gateway serving runtime"
+    },
+    {
+      "name": "node-24-dev",
+      "upstream": "dhi.io/node:24-debian13-dev",
+      "target": "ghcr.io/bioaf/base-node:24-debian13-dev",
+      "reviewed_digest": null,
+      "role": "Frontend builder stage and development target"
+    },
+    {
+      "name": "node-24",
+      "upstream": "dhi.io/node:24-debian13",
+      "target": "ghcr.io/bioaf/base-node:24-debian13",
+      "reviewed_digest": null,
+      "role": "Frontend serving runtime"
+    },
+    {
+      "name": "python-3.11-dev",
+      "upstream": "dhi.io/python:3.11-debian13-dev",
+      "target": "ghcr.io/bioaf/base-python:3.11-debian13-dev",
+      "reviewed_digest": null,
+      "role": "Cellxgene builder stage (embedded and release builds)"
+    },
+    {
+      "name": "python-3.11",
+      "upstream": "dhi.io/python:3.11-debian13",
+      "target": "ghcr.io/bioaf/base-python:3.11-debian13",
+      "reviewed_digest": null,
+      "role": "Cellxgene serving runtime"
+    }
+  ]
+}

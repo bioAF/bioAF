@@ -1,11 +1,41 @@
-FROM python:3.12-slim
+# External inputs are pinned and recorded in docker/image-inputs.json (docker/DEPENDENCIES.md). Builds target
+# linux/amd64, the only acceptance architecture (Terraform and the PostgreSQL client are amd64 builds here).
+
+# Terraform >= 1.10: the AWS S3 state backend uses native lockfile locking (`use_lockfile`), which was added in
+# 1.10. 1.x is backward-compatible, so the GCS backend / google provider used on GCP are unaffected.
+#
+# Verified before extraction, in a stage of its own so curl, unzip and gnupg never reach the image: the SHA256SUMS
+# file must carry a valid signature whose primary key is HashiCorp Security's reviewed fingerprint (the key is
+# committed in release-keys/hashicorp-security.asc), the zip must match that signed list, and it must also match the hash
+# recorded in docker/image-inputs.json. The binary is not executed here (it is amd64, and development builds run on any
+# host); the Build workflow runs it on amd64.
+FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS terraform
+ARG TERRAFORM_SHA256=0566a24f5332098b15716ebc394be503f4094acba5ba529bf5eb0698ed5e2a90
+ARG HASHICORP_FINGERPRINT=C874011F0AB405110D02105534365D9472D7468F
+COPY release-keys/hashicorp-security.asc /tmp/hashicorp-security.asc
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg unzip && \
+    export GNUPGHOME="$(mktemp -d)" && \
+    gpg --batch --quiet --import /tmp/hashicorp-security.asc && \
+    cd /tmp && \
+    base="https://releases.hashicorp.com/terraform/1.10.5/" && \
+    zip="terraform_1.10.5_linux_amd64.zip" && \
+    curl -fsSLO "${base}terraform_1.10.5_SHA256SUMS" && \
+    curl -fsSLO "${base}terraform_1.10.5_SHA256SUMS.sig" && \
+    curl -fsSLO "${base}${zip}" && \
+    gpg --batch --status-fd 1 --verify "terraform_1.10.5_SHA256SUMS.sig" "terraform_1.10.5_SHA256SUMS" \
+      > verify.status && \
+    grep -Eq "^\[GNUPG:\] VALIDSIG .* ${HASHICORP_FINGERPRINT}$" verify.status && \
+    grep -E "  ${zip}$" "terraform_1.10.5_SHA256SUMS" | sha256sum -c - && \
+    echo "${TERRAFORM_SHA256}  ${zip}" | sha256sum -c - && \
+    unzip "$zip" terraform -d /out
+
+# The application environment both targets share: system libraries, tools, the locked Python environment and the
+# source. Root-owned and read-only to the service identity.
+FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS application
 
 LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 
-# Install system dependencies (Terraform + weasyprint rendering libs)
-# Terraform >= 1.10: the AWS S3 state backend uses native lockfile locking
-# (`use_lockfile`), which was added in 1.10. 1.x is backward-compatible, so the
-# GCS backend / google provider used on GCP are unaffected.
+# System dependencies: weasyprint rendering libraries and the PostgreSQL 16 client.
 #
 # PostgreSQL client 16 from the PostgreSQL project's apt repository, matching the
 # bundled postgres:16 server. Debian's floating `postgresql-client` follows the
@@ -13,21 +43,25 @@ LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 # a newer server. The upgrade lifecycle's recovery backup uses
 # /usr/lib/postgresql/16/bin explicitly (BIOAF_UPGRADE_PG_BIN_DIR) and records the
 # resolved version in each backup manifest; `pg_dump` on PATH resolves to it too.
+# The repository key is trusted only after its fingerprint matches the reviewed one
+# (docker/image-inputs.json); apt then verifies every package against it.
+ARG PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl unzip ca-certificates \
+    curl ca-certificates gnupg \
     libcairo2 libpango-1.0-0 libpangoft2-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev && \
     install -d /usr/share/postgresql-common/pgdg && \
-    curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc && \
+    curl -fsSL -o /tmp/pgdg.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc && \
+    [ "$(gpg --show-keys --with-colons /tmp/pgdg.asc | awk -F: '/^fpr:/ {print $10; exit}')" = "$PGDG_FINGERPRINT" ] && \
+    mv /tmp/pgdg.asc /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc && \
     . /etc/os-release && \
     echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list && \
     apt-get update && apt-get install -y --no-install-recommends postgresql-client-16 && \
     /usr/lib/postgresql/16/bin/pg_dump --version && \
-    curl -fsSL https://releases.hashicorp.com/terraform/1.10.5/terraform_1.10.5_linux_amd64.zip -o terraform.zip && \
-    unzip terraform.zip -d /usr/local/bin/ && \
-    rm terraform.zip && \
-    apt-get purge -y curl unzip && \
+    apt-get purge -y curl gnupg && \
     apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
+
+COPY --from=terraform /out/terraform /usr/local/bin/terraform
 
 WORKDIR /app
 ENV PYTHONPATH=/app
@@ -40,7 +74,7 @@ ENV BIOAF_UPGRADE_REQUIRE_MOUNTED_BACKUPS=true
 # /app/.venv and goes first on PATH, so bare python, python3, alembic and uvicorn resolve to it for the entrypoint,
 # `docker compose exec`/`run` (the released ./bioaf) and Compose command overrides, with no activation or uv wrapper.
 # The uv version is the one CI and the release workflow use (backend/tests/test_dependency_installers.py).
-COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff /uv /usr/local/bin/uv
 ENV UV_PYTHON_DOWNLOADS=never \
     UV_NO_CACHE=1 \
     UV_COMPILE_BYTECODE=1 \
@@ -53,12 +87,34 @@ COPY app/ app/
 COPY alembic/ alembic/
 COPY terraform/ terraform/
 
-COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+# backend-init (ghcr.io/bioaf/bioaf-backend-init, published at the API's release tag): the bounded maintenance phase
+# (app/maintenance.py). It adds Debian's acl package for setfacl/getfacl, which the serving target never carries.
+# Compose runs it once per start with an explicit user "0:0" and a fixed operation (bootstrap); its own default user
+# is the unprivileged service identity, so nothing else runs it as root by accident. No CMD: the operation is always
+# named by the caller.
+FROM application AS maintenance
+RUN apt-get update && apt-get install -y --no-install-recommends acl && \
+    setfacl --version && getfacl --version && \
+    rm -rf /var/lib/apt/lists/*
+USER 65532:65532
+ENTRYPOINT ["python", "-m", "app.maintenance"]
+
+# The serving image (the default target): the API, and the notebook gateway through its Compose entrypoint.
+FROM application AS serving
+# A private home for the service identity (SDK and tool caches); the application tree stays read-only.
+ENV HOME=/home/bioaf
+RUN install -d -o 65532 -g 65532 -m 0700 /home/bioaf
+# Where a named volume can be mounted with the service identity's ownership (development Compose). Production bind-
+# mounts update-status from the host, only backend-init mounts the recovery backups, and backend-init keeps the GEO
+# advisory's report volume private (a new volume copies this directory's owner and 0700 mode).
+RUN install -d -o 65532 -g 65532 -m 0755 /app/update-status && install -d -o 65532 -g 65532 -m 0700 /app/backups
+RUN install -d -o 65532 -g 65532 -m 0700 /var/lib/bioaf/advisories
+USER 65532:65532
 
 EXPOSE 8000
 
-ENTRYPOINT ["/entrypoint.sh"]
+# app/launch.py: settings check, then exec. Keys and the schema upgrade belong to backend-init.
+ENTRYPOINT ["python", "-m", "app.launch"]
 # Requests get 10 s to finish on SIGTERM, then the lifespan's bounded shutdown runs
 # (docker-compose's 60 s stop grace is the hard stop).
 # One serving process: per-process state (the task owner, the single data-export slot) assumes it.

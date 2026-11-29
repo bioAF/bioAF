@@ -407,6 +407,22 @@ done
 pinned() { [ -n "$env_file" ] && grep '^BIOAF_IMAGE_TAG=' "$env_file" 2>/dev/null | tail -1 | cut -d= -f2-; }
 effective_tag() { if [ -n "${BIOAF_IMAGE_TAG+x}" ]; then echo "$BIOAF_IMAGE_TAG"; else pinned; fi; }
 case "$args" in
+    # Plan 05C: FAKE_SERVICES (newline-separated) answers `config --services`; with backend-init listed the script
+    # routes schema work through it. Its upgrade logs the same "schema_upgrade run" step as the serving-container
+    # path, tagged [init], so call-order assertions read the same either way.
+    *"config --services"*) printf '%s\n' "${FAKE_SERVICES-}"; exit 0 ;;
+    *"backend-init prepare"*)
+        echo "prepare tag=$(effective_tag)" >> "$log"; exit "${FAKE_PREPARE_STATUS:-0}" ;;
+    *"backend-init schema-upgrade"*)
+        echo "schema_upgrade run [init]" >> "$log"; exit "${FAKE_RUN_STATUS:-0}" ;;
+    *"backend-init schema-downgrade"*)
+        echo "schema_downgrade args=[$args]" >> "$log"; exit "${FAKE_DOWNGRADE_STATUS:-0}" ;;
+    *"alembic"*"downgrade"*) echo "alembic downgrade args=[$args]" >> "$log"; exit 0 ;;
+    *"app.cli.rotate_encryption_keys"*)
+        echo "rotate args=[$args]" >> "$log"; exit "${FAKE_ROTATE_STATUS:-0}" ;;
+    *"app.cli.export_geo_association_report"*)
+        echo "export args=[$args]" >> "$log"; printf '%s' "${FAKE_REPORT-}"; exit "${FAKE_REPORT_STATUS:-0}" ;;
+    *" stop "*) echo "stop args=[$args]" >> "$log"; exit 0 ;;
     *"pg_dump"*) printf '%s' "${FAKE_DUMP-}"; exit "${FAKE_DUMP_STATUS:-0}" ;;
     *"app.schema_upgrade status"*)
         [ "${FAKE_STATUS_EXEC_FAILS:-0}" = 1 ] && exit 1
@@ -2556,4 +2572,220 @@ mark_unchanged() { sleep 1; touch "$1/marker"; sleep 1; }
     [ -s "$certs/tls.crt" ]
     grep -q "docker compose .*exec -T nginx nginx -t" "$BATS_TEST_TMPDIR/calls"
     grep -q "docker compose .*exec -T nginx nginx -s reload" "$BATS_TEST_TMPDIR/calls"
+}
+
+# ---------------------------------------------------------------------------
+# backend-init (plan 05C): every mutating schema call goes through its fixed operations in a fresh
+# one-off container; the serving backend (65532) never migrates. A checkout whose Compose has no
+# backend-init (an older release) keeps that release's own lifecycle.
+# ---------------------------------------------------------------------------
+
+INIT_SERVICES=$'db\nbackend-init\nbackend\nnotebook-gateway\nfrontend\nnginx'
+
+@test "migrate upgrades through backend-init, never in the serving backend" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'; wait_for_db() { :; }; cmd_migrate"
+    [ "$status" -eq 0 ]
+    grep -q '^schema_upgrade run \[init\]$' "$tmp/log"
+    ! grep -q '^schema_upgrade run$' "$tmp/log"
+}
+
+@test "migrate reports a failed backend-init upgrade as a failure" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" FAKE_RUN_STATUS=1 bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'; wait_for_db() { :; }; cmd_migrate"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Database upgrade failed"* ]]
+}
+
+@test "the settings check prepares the keyring first and stops on a rejected preparation" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; check_backend_settings"
+    [ "$status" -eq 0 ]
+    [ "$(cut -d' ' -f1 "$tmp/log")" = "$(printf 'prepare\ncheck')" ]
+    rm -f "$tmp/log"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" FAKE_PREPARE_STATUS=78 bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; check_backend_settings"
+    [ "$status" -eq 78 ]
+    ! grep -q '^check' "$tmp/log"
+}
+
+@test "update with backend-init pulls it, prepares before the check and upgrades through it" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"; update_env "$tmp" v1.0.0
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/.env"
+    run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" FAKE_STATE="$tmp/state" FAKE_SERVICES="$INIT_SERVICES" \
+        BIOAF_SKIP_RESTART_WARN=1 bash -c "source '$tmp/harness.sh'; DC_PULL='$tmp/fake-dc --env-file $tmp/.env pull'; cmd_update 2.0.0 --yes"
+    [ "$status" -eq 0 ]
+    [ "$(grep -E '^(pull|prepare|check|up|schema_upgrade)' "$tmp/log" | grep -v 'no-deps nginx' | cut -d' ' -f1)" = \
+      "$(printf 'pull\nprepare\ncheck\nup\nschema_upgrade')" ]
+    grep -q '^prepare tag=v2.0.0$' "$tmp/log"
+    grep -q '^schema_upgrade run \[init\]$' "$tmp/log"
+    [ -d "$tmp/.bioaf-keyring" ] && [ -d "$tmp/tls-upload" ] && [ -d "$tmp/update-requests" ]
+}
+
+@test "start prepares the keyring after the database and before the backend, and stops if it cannot" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/.env"
+    harness="source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'
+        wait_for_db() { :; }; ensure_cloud_logging() { :; }; ensure_update_agent() { :; }; ensure_pinned_image_tag() { :; }
+        cmd_status() { :; }; sleep() { :; }"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "$harness; cmd_start"
+    [ "$status" -eq 0 ]
+    [ "$(grep -E '^(up|prepare)' "$tmp/log" | sed -E 's/^up args=\[.* up -d ([a-z-]+)\].*/up \1/' | head -3)" = \
+      "$(printf 'up db\nprepare tag=v1.0.0\nup backend')" ]
+    rm -f "$tmp/log"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" FAKE_PREPARE_STATUS=73 bash -c "$harness; cmd_start"
+    [ "$status" -ne 0 ]
+    ! grep -q 'up -d backend' "$tmp/log"
+}
+
+@test "reset-db stops the gateway too and rebuilds the schema through backend-init before serving" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null
+        DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'; wait_for_db() { :; }
+        printf 'yes\n' | cmd_reset_db"
+    [ "$status" -eq 0 ]
+    grep -q '^stop args=\[.*stop backend notebook-gateway frontend nginx\]' "$tmp/log"
+    [ "$(grep -E '^(schema_upgrade|up)' "$tmp/log" | grep -v 'up -d db' | cut -d' ' -f1)" = "$(printf 'schema_upgrade\nup')" ]
+}
+
+@test "migrate-down stops the writers, downgrades through backend-init and leaves them stopped" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; wait_for_db() { :; }; cmd_migrate_down 152"
+    [ "$status" -eq 0 ]
+    [ "$(cut -d' ' -f1 "$tmp/log")" = "$(printf 'stop\nschema_downgrade')" ]
+    grep -q 'stop backend notebook-gateway' "$tmp/log"
+    grep -q 'run --rm --no-deps -T backend-init schema-downgrade 152\]' "$tmp/log"
+    ! grep -q '^up' "$tmp/log"
+    [[ "$output" == *"matches revision 152"* ]]
+}
+
+@test "a failed downgrade is reported as one" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" FAKE_DOWNGRADE_STATUS=1 bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; wait_for_db() { :; }; cmd_migrate_down 152"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Downgrade to 152 failed"* ]]
+}
+
+@test "an older release's Compose without backend-init keeps its own downgrade" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; wait_for_db() { :; }; cmd_migrate_down 052"
+    [ "$status" -eq 0 ]
+    grep -q '^alembic downgrade args=\[.*exec -T backend alembic -c alembic/alembic.ini downgrade 052\]' "$tmp/log"
+}
+
+@test "the only serving-container schema mutations are the older-release fallbacks" {
+    # Every exec of a mutating schema command sits in a has_backend_init-else branch.
+    local script="$BATS_TEST_DIRNAME/../../bioaf"
+    [ "$(grep -c 'exec -T backend python -m app.schema_upgrade run' "$script")" -eq 2 ]
+    [ "$(grep -c 'exec -T backend alembic' "$script")" -eq 1 ]
+    run bash -c "awk '/^schema_upgrade_op\\(\\)/,/^}/' '$script'"
+    [[ "$output" == *"has_backend_init"* && "$output" == *"app.schema_upgrade run"* ]]
+}
+
+# --- rotation (plan 05C): prepare, readiness, recreate both cached readers, then rotate as non-root -----------
+
+rotation_run() {
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" "$@" bash -c "source '$BIOAF_SCRIPT' >/dev/null
+        DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'
+        wait_for_db() { :; }; deploy_lock() { :; }; get_running_version() { echo 2.0.0; }
+        wait_for_backend_ready() { echo ready >> '$tmp/log'; }
+        cmd_rotate_encryption_keys \${ROTATE_ARGS:-}"
+}
+
+@test "rotation activates the new keyring in every cached process before re-encrypting as non-root" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    rotation_run
+    [ "$status" -eq 0 ]
+    [ "$(cut -d' ' -f1 "$tmp/log")" = "$(printf 'prepare\nreadiness\nup\nready\nrotate')" ]
+    grep -q 'up -d --no-deps --force-recreate backend notebook-gateway' "$tmp/log"
+    grep -q '^rotate args=\[.*run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys\]$' "$tmp/log"
+    ! grep -q 'exec -T backend' "$tmp/log"
+}
+
+@test "a dry run projects the keyring and rewrites nothing, recreating nothing" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    rotation_run ROTATE_ARGS=--dry-run
+    [ "$status" -eq 0 ]
+    [ "$(cut -d' ' -f1 "$tmp/log")" = "$(printf 'prepare\nrotate')" ]
+    grep -q 'rotate_encryption_keys --dry-run\]' "$tmp/log"
+}
+
+@test "rotation refuses to replace a backend older work nodes still need" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    rotation_run FAKE_READINESS=3
+    [ "$status" -ne 0 ]
+    ! grep -qE '^(up|rotate)' "$tmp/log"
+}
+
+@test "a failed preparation or re-encryption keeps every reader and says so" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    rotation_run FAKE_PREPARE_STATUS=78
+    [ "$status" -ne 0 ]
+    ! grep -qE '^(readiness|up|rotate)' "$tmp/log"
+    rm -f "$tmp/log"
+    rotation_run FAKE_ROTATE_STATUS=1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Keep every reader key"* ]]
+}
+
+@test "rotation accepts only --dry-run" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    rotation_run ROTATE_ARGS=--retire-old
+    [ "$status" -eq 64 ]
+    [ ! -e "$tmp/log" ]
+}
+
+@test "activate-encryption-keys projects and recreates both processes after a reader is retired" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null
+        DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'
+        wait_for_db() { :; }; deploy_lock() { :; }; get_running_version() { echo 2.0.0; }
+        wait_for_backend_ready() { echo ready >> '$tmp/log'; }
+        cmd_activate_encryption_keys"
+    [ "$status" -eq 0 ]
+    [ "$(cut -d' ' -f1 "$tmp/log")" = "$(printf 'prepare\nreadiness\nup\nready')" ]
+}
+
+# --- GEO advisory report export (plan 05C) -----------------------------------------------------------------
+
+REPORT=bioaf_geo_association_advisory_155_20261128T101500Z.jsonl
+
+report_run() {
+    run env FAKE_LOG="$tmp/log" "$@" bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'
+        cmd_geo_association_report \${REPORT_ARGS}"
+}
+
+@test "a report is saved from the volume, created only for this user" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    report_run FAKE_REPORT=$'{"policy_revision": 1}\n' REPORT_ARGS="$REPORT --output $tmp/out.jsonl"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$tmp/out.jsonl")" = '{"policy_revision": 1}' ]
+    [ "$(stat -c %a "$tmp/out.jsonl" 2>/dev/null || stat -f %Lp "$tmp/out.jsonl")" = 600 ]
+    grep -q "run --rm --no-deps -T backend python -m app.cli.export_geo_association_report $REPORT\]" "$tmp/log"
+}
+
+@test "a report name outside the format or an existing destination is refused" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    report_run REPORT_ARGS="../../etc/passwd --output $tmp/out"
+    [ "$status" -eq 64 ]
+    [ ! -e "$tmp/out" ] && [ ! -e "$tmp/log" ]
+    echo keep > "$tmp/existing"
+    report_run REPORT_ARGS="$REPORT --output $tmp/existing"
+    [ "$status" -ne 0 ]
+    [ "$(cat "$tmp/existing")" = keep ]
+}
+
+@test "a historical report is read from backups/ with the operator's own access" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    mkdir -m 700 "$tmp/backups"; echo '{"historical": true}' > "$tmp/backups/$REPORT"
+    report_run FAKE_REPORT_STATUS=4 REPORT_ARGS="$REPORT --output $tmp/out.jsonl"
+    [ "$status" -eq 0 ]
+    [ "$(cat "$tmp/out.jsonl")" = '{"historical": true}' ]
+    [[ "$output" == *"historical report"* ]]
+}
+
+@test "a report that exists nowhere leaves no file behind" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    report_run FAKE_REPORT_STATUS=4 REPORT_ARGS="$REPORT --output $tmp/out.jsonl"
+    [ "$status" -ne 0 ]
+    [ ! -e "$tmp/out.jsonl" ]
 }

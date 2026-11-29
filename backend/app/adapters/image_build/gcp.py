@@ -25,6 +25,8 @@ from app.adapters.image_build.base import (
 logger = logging.getLogger("bioaf.image_build")
 
 _CLOUD_BUILD_API = "https://cloudbuild.googleapis.com/v1"
+# The Cloud Build docker builder, pinned and recorded in docker/image-inputs.json.
+DOCKER_BUILDER = "gcr.io/cloud-builders/docker@sha256:9204cf318cf3f461092572b5d92b0f9876cfcf681046352f8c086652836e3482"
 _EVIDENCE_STEP = 1
 
 
@@ -90,13 +92,15 @@ class GcpCloudBuildProvider(ImageBuildProvider):
             },
             "steps": [
                 {
-                    "name": "gcr.io/cloud-builders/docker",
+                    "name": DOCKER_BUILDER,
                     "args": ["build", "-t", image_uri, "-f", "Dockerfile", "."],
+                    # linux/amd64 is the only acceptance architecture (docker/image-inputs.json).
+                    "env": ["DOCKER_DEFAULT_PLATFORM=linux/amd64"],
                 },
                 {
                     # Evidence: the notebook runtime check's result, read out of the image just built
                     # (empty for an image without it). Returned in results.buildStepOutputs[1].
-                    "name": "gcr.io/cloud-builders/docker",
+                    "name": DOCKER_BUILDER,
                     "entrypoint": "bash",
                     "args": [
                         "-c",

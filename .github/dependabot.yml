@@ -65,3 +65,31 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
         update-types: ["minor", "patch"]
+
+  # Image pins (docker/image-inputs.json, docker/DEPENDENCIES.md). Dependabot sees Dockerfiles and Compose files but
+  # not the recipes bioAF renders from Python strings or the staging images adapters return, so each proposal fails
+  # backend/tests/test_image_inputs.py until a maintainer reviews it and moves the same pin everywhere with
+  # scripts/image_inputs.py apply. PostgreSQL stays within major 16.
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: America/Los_Angeles
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: docker-compose
+    directory: /docker
+    schedule:
+      interval: weekly
+      day: friday
+      time: "04:00"
+      timezone: America/Los_Angeles
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]

@@ -28,14 +28,16 @@ KEY = association_advisory.RECORD_KEY
 def dirs(tmp_path, monkeypatch):
     from app.config import settings
 
-    status, backups = tmp_path / "update-status", tmp_path / "backups"
+    # Reports live in their own volume (plan 05C), never beside the recovery backups.
+    status, reports = tmp_path / "update-status", tmp_path / "advisory-reports"
+    reports.mkdir(mode=0o700)
     monkeypatch.setattr(settings, "update_status_dir", str(status))
-    monkeypatch.setattr(settings, "upgrade_backups_dir", str(backups))
+    monkeypatch.setattr(settings, "geo_association_advisory_reports_dir", str(reports))
     monkeypatch.setattr(settings, "geo_association_advisory_timeout_seconds", 30)
     schema_upgrade.write_status(
         {"status": "completed", "step": "validated", "target_revision": schema_upgrade.code_head()}
     )
-    return status, backups
+    return status, reports
 
 
 @pytest_asyncio.fixture
@@ -84,7 +86,7 @@ async def _db_state(session) -> tuple:
 
 
 async def test_the_advisory_reports_counts_and_private_detail_without_writing_data(db_engine, session, dirs, legacy):
-    status, backups = dirs
+    status, reports = dirs
     before = await _db_state(session)
 
     await association_advisory.run_once(db_engine)
@@ -107,7 +109,7 @@ async def test_the_advisory_reports_counts_and_private_detail_without_writing_da
     for secret in ("S-0_R1", "T-1_counts", "gs://", "matrix"):
         assert secret not in json.dumps(record)
 
-    report = backups / advisory["report"]
+    report = reports / advisory["report"]
     assert oct(report.stat().st_mode & 0o777) == "0o600"
     lines = [json.loads(line) for line in report.read_text().splitlines()]
     assert lines[0]["policy_revision"] == 1
@@ -116,12 +118,12 @@ async def test_the_advisory_reports_counts_and_private_detail_without_writing_da
 
 
 async def test_a_completed_advisory_is_not_repeated(db_engine, dirs, legacy):
-    _, backups = dirs
+    _, reports = dirs
     await association_advisory.run_once(db_engine)
     first = schema_upgrade.read_status()
     await association_advisory.run_once(db_engine)
     assert schema_upgrade.read_status() == first
-    assert len(list(backups.glob("bioaf_geo_association_advisory_*"))) == 1
+    assert len(list(reports.glob("bioaf_geo_association_advisory_*"))) == 1
 
 
 @pytest.mark.parametrize(
@@ -134,7 +136,7 @@ async def test_a_completed_advisory_is_not_repeated(db_engine, dirs, legacy):
     ids=["upgrade-in-progress", "other-revision", "failed-upgrade"],
 )
 async def test_the_advisory_never_writes_over_another_upgrades_record(db_engine, dirs, legacy, record):
-    _, backups = dirs
+    _, reports = dirs
     if record["target_revision"] == "HEAD":
         record = {**record, "target_revision": schema_upgrade.code_head()}
     schema_upgrade.write_status(record)
@@ -142,7 +144,7 @@ async def test_the_advisory_never_writes_over_another_upgrades_record(db_engine,
     await association_advisory.run_once(db_engine)
 
     assert schema_upgrade.read_status() == record
-    assert not list(backups.glob("bioaf_geo_association_advisory_*"))
+    assert not list(reports.glob("bioaf_geo_association_advisory_*"))
 
 
 async def test_a_statement_timeout_marks_only_the_advisory_and_is_retried(db_engine, dirs, legacy, monkeypatch):
@@ -184,9 +186,9 @@ async def test_the_whole_scan_has_one_deadline(db_engine, dirs, legacy, monkeypa
 async def test_an_unwritable_report_fails_only_the_advisory(db_engine, dirs, legacy, tmp_path, monkeypatch):
     from app.config import settings
 
-    not_a_directory = tmp_path / "backups-file"
+    not_a_directory = tmp_path / "reports-file"
     not_a_directory.write_text("")
-    monkeypatch.setattr(settings, "upgrade_backups_dir", str(not_a_directory))
+    monkeypatch.setattr(settings, "geo_association_advisory_reports_dir", str(not_a_directory))
 
     await association_advisory.run_once(db_engine)
     record = schema_upgrade.read_status()
@@ -371,3 +373,36 @@ async def test_deleted_files_are_not_counted_by_the_advisory(db_engine, session,
     assert advisory["status"] == "completed"
     assert advisory["unlinked_candidate_files"] == 1  # matrix.h5 only
     assert advisory["unresolved"]["include_all"]["files"] == 0
+
+
+async def test_reports_go_to_the_report_volume_and_never_touch_recovery_backups(
+    db_engine, dirs, legacy, tmp_path, monkeypatch
+):
+    """The serving backend has no backups mount: the advisory neither reads, creates nor chmods it."""
+    from app.config import settings
+
+    _, reports = dirs
+    backups = tmp_path / "backups"
+    monkeypatch.setattr(settings, "upgrade_backups_dir", str(backups))
+
+    await association_advisory.run_once(db_engine)
+
+    advisory = schema_upgrade.read_status()[KEY]
+    assert advisory["status"] == "completed"
+    assert advisory["report_store"] == "advisory-reports"
+    assert (reports / advisory["report"]).is_file()
+    assert not backups.exists()
+
+
+async def test_a_planted_link_at_the_report_name_is_not_followed(db_engine, dirs, legacy, tmp_path, monkeypatch):
+    _, reports = dirs
+    target = tmp_path / "elsewhere"
+    monkeypatch.setattr(association_advisory, "_report_stamp", lambda: "20260101T000000Z")
+    name = f"bioaf_geo_association_advisory_{schema_upgrade.code_head()}_20260101T000000Z.jsonl"
+    (reports / name).symlink_to(target)
+
+    await association_advisory.run_once(db_engine)
+
+    advisory = schema_upgrade.read_status()[KEY]
+    assert advisory["status"] == "completed" and advisory["report"] != name
+    assert not target.exists()

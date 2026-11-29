@@ -1,0 +1,364 @@
+"""The one BIOAF_ENCRYPTION_KEYS bootstrap, shared by the host installer and backend-init (plan 05C).
+
+Standard library only: the host runs this file directly (``python3 -I backend/app/platform/keyring_file.py``), with
+no backend packages, and backend-init imports it. It never imports application settings.
+
+Authority: the persisted ``BIOAF_ENCRYPTION_KEYS`` entry in the host's ``docker/.env`` (the last entry wins, as in
+Compose). Every preparation reads it afresh under one lock, validates it and atomically refreshes the projection:
+one key-only file (``encryption-keys``) that the backend and notebook gateway read through
+``BIOAF_ENCRYPTION_KEYS_FILE``. The projection is a derived copy, never written back over ``.env``.
+
+Generation happens on exactly three paths: a fresh installation, a verified upgrade from before encryption keys
+existed (the caller supplies that evidence through ``may_generate``), and the operator's explicit
+``install.sh generate-env --force`` (:func:`select_for_env` with ``force``). A previously keyed installation, one
+whose keyring this code has seen (the state directory's marker), never gets a new key because its entry went
+missing: preparation fails and the last projection stays for recovery. A generated key is appended to ``.env``
+without replacing the file (a bind-mounted file keeps its inode). No key is ever printed except the one
+:func:`select_for_env` hands the installer on stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import errno
+import fcntl
+import os
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+VARIABLE = "BIOAF_ENCRYPTION_KEYS"
+PROJECTION_NAME = "encryption-keys"
+MARKER_NAME = "initialized"
+LOCK_NAME = "lock"
+# The serving identity's group reads the projection; root (backend-init) owns it.
+SERVICE_GID = 65532
+PROJECTION_MODE = 0o440
+PROJECTION_DIR_MODE = 0o750
+EX_CONFIG = 78
+EX_CANTCREAT = 73
+FERNET_KEY_LENGTH = 44
+
+
+class KeyringError(Exception):
+    """A preparation failed; the message names no key."""
+
+    exit_code = EX_CONFIG
+
+
+class KeyringInvalid(KeyringError):
+    """The persisted entry is present but not a valid keyring."""
+
+
+class KeyringMissing(KeyringError):
+    """No keyring is persisted and none may be generated here."""
+
+
+class KeyPersistFailed(KeyringError):
+    """The lock, the environment file or the projection could not be used safely."""
+
+    exit_code = EX_CANTCREAT
+
+
+def default_state_dir(env_path: Path) -> Path:
+    """Where the host keeps the lock and marker: beside ``docker/.env`` (backend-init mounts it there too)."""
+    return env_path.parent / ".bioaf-keyring"
+
+
+def _read_env(env_path: Path) -> str:
+    try:
+        fd = os.open(env_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        raise KeyPersistFailed(f"{env_path} cannot be read safely ({errno.errorcode.get(exc.errno, exc.errno)})")
+    with os.fdopen(fd) as handle:
+        return handle.read()
+
+
+def read_keyring(env_path: Path) -> str | None:
+    """The persisted keyring: the last ``BIOAF_ENCRYPTION_KEYS=`` line, unquoted; None when absent or blank."""
+    value = None
+    for line in _read_env(env_path).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("export "):
+            stripped = stripped[len("export ") :].lstrip()
+        if not stripped.startswith(f"{VARIABLE}="):
+            continue
+        raw = stripped.split("=", 1)[1].strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1].strip()
+        value = raw
+    return value or None
+
+
+def validate(raw: str) -> list[str]:
+    """The keys of a valid ring (first is the writer); KeyringInvalid otherwise. Never echoes the input."""
+    keys = [k.strip() for k in raw.split(",")]
+    if not keys or any(not k for k in keys):
+        raise KeyringInvalid(f"{VARIABLE} must be one or more comma-separated Fernet keys with no empty entry")
+    for index, key in enumerate(keys):
+        try:
+            ok = len(key) == FERNET_KEY_LENGTH and len(base64.urlsafe_b64decode(key.encode("ascii"))) == 32
+        except (binascii.Error, ValueError, UnicodeEncodeError):
+            ok = False
+        if not ok:
+            raise KeyringInvalid(f"{VARIABLE} entry {index} is not a urlsafe-base64 Fernet key of 32 bytes")
+    return keys
+
+
+def generate_key() -> str:
+    """A new Fernet key: urlsafe-base64 of 32 random bytes (the same primitive as Fernet.generate_key)."""
+    return base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+
+
+def _owner_of(path: Path) -> tuple[int, int] | None:
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return info.st_uid, info.st_gid
+
+
+def _ensure_state_dir(state_dir: Path, env_path: Path) -> None:
+    """The lock and marker directory, owned like ``.env`` so the host operator and root init can both lock it."""
+    try:
+        state_dir.mkdir(mode=0o700, exist_ok=True)
+        info = os.stat(state_dir, follow_symlinks=False)
+    except OSError as exc:
+        raise KeyPersistFailed(f"the keyring state directory cannot be created ({type(exc).__name__})")
+    if not os.path.isdir(state_dir) or os.path.islink(state_dir):
+        raise KeyPersistFailed("the keyring state directory is not a directory")
+    owner = _owner_of(env_path)
+    if os.geteuid() == 0 and owner and (info.st_uid, info.st_gid) != owner:
+        os.chown(state_dir, *owner, follow_symlinks=False)
+
+
+class KeyLock:
+    """An exclusive flock on the state directory's lock file, with a bounded wait."""
+
+    def __init__(self, state_dir: Path, *, timeout: float = 30.0):
+        self.path = state_dir / LOCK_NAME
+        self.timeout = timeout
+        self._fd: int | None = None
+
+    def __enter__(self) -> "KeyLock":
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            raise KeyPersistFailed(f"the keyring lock cannot be opened ({type(exc).__name__})")
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise KeyPersistFailed("another preparation holds the keyring lock; retry when it finishes")
+                time.sleep(0.05)
+        owner = _owner_of(self.path.parent)
+        if os.geteuid() == 0 and owner and _owner_of(self.path) != owner:
+            os.fchown(fd, *owner)
+        self._fd = fd
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self._fd is not None:
+            fcntl.flock(self._fd, fcntl.LOCK_UN)
+            os.close(self._fd)
+            self._fd = None
+
+
+def _project(keyring: str, keys_dir: Path) -> None:
+    """Publish the keyring as ``keys_dir/encryption-keys`` by atomic rename (root:65532 0440 in a 0750 dir)."""
+    try:
+        if os.path.islink(keys_dir) or not keys_dir.is_dir():
+            raise KeyPersistFailed("the key projection directory is missing or not a directory")
+        if os.geteuid() == 0:
+            os.chown(keys_dir, 0, SERVICE_GID, follow_symlinks=False)
+        os.chmod(keys_dir, PROJECTION_DIR_MODE)
+        fd, tmp = tempfile.mkstemp(dir=keys_dir, prefix=f".{PROJECTION_NAME}.")
+        try:
+            os.fchmod(fd, PROJECTION_MODE)
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, SERVICE_GID)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(keyring)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, keys_dir / PROJECTION_NAME)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+    except KeyPersistFailed:
+        raise
+    except OSError as exc:
+        raise KeyPersistFailed(f"the key projection could not be written ({type(exc).__name__})")
+
+
+def _append(env_path: Path, key: str) -> None:
+    """Append a generated key to ``.env`` in place: the same inode, so a bind mount keeps seeing it."""
+    block = (
+        "\n"
+        f"# Generated by bioAF on {datetime.now(timezone.utc).isoformat(timespec='seconds')} (ADR-047).\n"
+        "# LOSING THIS VALUE LOSES THE DATA -- back it up separately from the database dumps.\n"
+        f"{VARIABLE}={key}\n"
+    )
+    try:
+        fd = os.open(env_path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise KeyPersistFailed(f"{env_path} cannot be written safely ({type(exc).__name__})")
+    try:
+        # Private before the key is written: a legacy 0644 file must never hold it, even if a later step fails.
+        os.fchmod(fd, 0o600)
+        os.write(fd, block.encode("ascii"))
+        os.fsync(fd)
+    except OSError as exc:
+        raise KeyPersistFailed(f"{env_path} could not be made private and written ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+    if read_keyring(env_path) != key:
+        raise KeyPersistFailed(f"the generated key did not persist in {env_path}")
+
+
+def _mark(state_dir: Path) -> None:
+    marker = state_dir / MARKER_NAME
+    if marker.exists():
+        return
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(f"keyring first seen {datetime.now(timezone.utc).isoformat(timespec='seconds')}\n")
+    owner = _owner_of(state_dir)
+    if os.geteuid() == 0 and owner:
+        os.chown(marker, *owner, follow_symlinks=False)
+
+
+def was_keyed(state_dir: Path) -> bool:
+    return (state_dir / MARKER_NAME).exists()
+
+
+def prepare(
+    env_path: Path,
+    keys_dir: Path,
+    *,
+    may_generate: Callable[[], bool],
+    state_dir: Path | None = None,
+    lock_timeout: float = 30.0,
+) -> str:
+    """Read, validate and project the persisted keyring; generate one only when allowed. Returns what happened.
+
+    ``may_generate`` is asked only when no keyring is persisted and this installation was never seen keyed: it is
+    the caller's evidence of a fresh installation or a verified pre-encryption upgrade.
+    """
+    if os.path.islink(env_path):
+        raise KeyPersistFailed(f"{env_path} is a symbolic link; refusing to read or write through it")
+    state_dir = state_dir or default_state_dir(env_path)
+    _ensure_state_dir(state_dir, env_path)
+    with KeyLock(state_dir, timeout=lock_timeout):
+        raw = read_keyring(env_path)
+        if raw is not None:
+            validate(raw)
+            _project(raw, keys_dir)
+            _mark(state_dir)
+            return "projected"
+        if was_keyed(state_dir):
+            raise KeyringMissing(
+                f"{VARIABLE} is missing from docker/.env, but this installation has had a keyring. A new key would "
+                "make existing encrypted data unreadable; restore the entry from your key backup (ADR-047)."
+            )
+        if not may_generate():
+            raise KeyringMissing(
+                f"{VARIABLE} is missing from docker/.env and this is not a fresh installation or a verified upgrade "
+                "from before encryption; restore the entry from your key backup (ADR-047)."
+            )
+        key = generate_key()
+        _append(env_path, key)
+        _project(key, keys_dir)
+        _mark(state_dir)
+        return "generated"
+
+
+def select_for_env(env_path: Path, *, force: bool, state_dir: Path | None = None) -> str:
+    """The keyring ``install.sh generate-env`` writes: the persisted one, a new one, a replacement, or none yet.
+
+    A new key only for a fresh installation (no ``docker/.env`` at all) or under ``--force``, the operator's
+    confirmation to replace every generated secret, the keyring included. An existing file without a keyring returns
+    "" (written as an empty entry): only backend-init has the database evidence to tell an upgrade from before
+    encryption from a lost key, and installations older than the marker carry no other record of having been keyed.
+    """
+    state_dir = state_dir or default_state_dir(env_path)
+    if force:
+        return generate_key()
+    raw = read_keyring(env_path)
+    if raw is not None:
+        validate(raw)
+        return raw
+    if was_keyed(state_dir):
+        raise KeyringMissing(
+            f"{VARIABLE} is missing from docker/.env, but this installation has had a keyring; restore it from your "
+            "key backup (ADR-047), or rerun with --force to replace every secret deliberately."
+        )
+    if env_path.exists() or env_path.is_symlink():
+        return ""
+    return generate_key()
+
+
+def check_host(env_path: Path, *, state_dir: Path | None = None) -> str:
+    """The host preparation hook (``install.sh ensure-encryption-key``): validate and record, never generate.
+
+    A keyring missing from an installation never seen keyed is left to backend-init, which has the database
+    evidence to tell a fresh installation or a pre-encryption upgrade from a lost entry.
+    """
+    state_dir = state_dir or default_state_dir(env_path)
+    raw = read_keyring(env_path)
+    if raw is None:
+        if was_keyed(state_dir):
+            raise KeyringMissing(
+                f"{VARIABLE} is missing from docker/.env, but this installation has had a keyring; restore it from "
+                "your key backup (ADR-047) before updating."
+            )
+        return "deferred"
+    validate(raw)
+    _ensure_state_dir(state_dir, env_path)
+    with KeyLock(state_dir):
+        _mark(state_dir)
+    return "valid"
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="keyring_file.py", description="bioAF encryption keyring bootstrap")
+    sub = parser.add_subparsers(dest="command", required=True)
+    select = sub.add_parser("select", help="print the keyring install.sh generate-env writes")
+    select.add_argument("--env-file", required=True, type=Path)
+    select.add_argument("--force", action="store_true")
+    check = sub.add_parser("check", help="validate docker/.env's keyring before an update (never generates)")
+    check.add_argument("--env-file", required=True, type=Path)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "select":
+            selected = select_for_env(args.env_file, force=args.force)
+            if not selected:
+                print(
+                    f"{VARIABLE} is not set in the existing docker/.env; it is left empty for backend-init, which "
+                    "generates one only for an upgrade from before encryption keys existed.",
+                    file=sys.stderr,
+                )
+            print(selected)
+            return 0
+        outcome = check_host(args.env_file)
+    except KeyringError as exc:
+        print(f"bioAF encryption keyring: {exc}", file=sys.stderr)
+        return exc.exit_code
+    if outcome == "deferred":
+        print(f"{VARIABLE} is not set yet; backend-init generates it only for a fresh install or a verified upgrade.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

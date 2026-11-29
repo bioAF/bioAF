@@ -797,8 +797,8 @@ def _checkouts() -> list[tuple[str, str, dict]]:
 def test_every_checkout_drops_its_credential():
     # No job pushes with, or later fetches through, the checkout's token; the release push authenticates on its own.
     checkouts = _checkouts()
-    # 20 before selective CI, plus the classifier's and the workflow-lint job's.
-    assert len(checkouts) == 22
+    # 20 before selective CI, plus the classifier's and the workflow-lint job's, plus the base image copy's two.
+    assert len(checkouts) == 24
     kept = [(f, j) for f, j, s in checkouts if (s.get("with") or {}).get("persist-credentials") is not False]
     assert kept == []
     tokens = [(f, j) for f, j, s in checkouts if "token" in (s.get("with") or {})]

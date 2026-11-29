@@ -1,0 +1,3 @@
+# The cellxgene image's direct dependencies (backend/app/services/cellxgene_recipe/README.md).
+cellxgene==1.3.0
+gcsfs==2026.10.1

@@ -69,7 +69,13 @@ class TestBackendShutdownBudget:
 needs_compose = pytest.mark.skipif(shutil.which("docker") is None, reason="docker compose CLI not installed")
 
 
-def _render(compose: Path, tmp_path: Path, env_lines: list[str], shell: dict[str, str] | None = None) -> dict:
+def _render(
+    compose: Path,
+    tmp_path: Path,
+    env_lines: list[str],
+    shell: dict[str, str] | None = None,
+    service: str | None = "backend",
+) -> dict:
     """``docker compose config`` with a synthetic host env file and a shell holding nothing else."""
     env_file = tmp_path / "host.env"
     env_file.write_text("".join(f"{line}\n" for line in env_lines))
@@ -82,7 +88,8 @@ def _render(compose: Path, tmp_path: Path, env_lines: list[str], shell: dict[str
         timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    return json.loads(proc.stdout)["services"]["backend"]
+    services = json.loads(proc.stdout)["services"]
+    return services if service is None else services[service]
 
 
 def _effective(raw: str | None) -> ComputeMode | None:
@@ -122,10 +129,13 @@ def test_development_compose_always_supplies_local(tmp_path, host_lines):
 
 @needs_compose
 def test_the_host_env_file_is_mounted_beside_not_as_the_application_dotenv(tmp_path):
-    # The image works in /app; Pydantic reads /app/.env. The host file is only /host/.env.
-    targets = {v["target"] for v in _render(COMPOSE_FILE, tmp_path, [])["volumes"]}
-    assert "/host/.env" in targets
-    assert "/app/.env" not in targets
+    # The image works in /app; Pydantic reads /app/.env. The host file is only /host/.env, and only in the bounded
+    # backend-init phase (plan 05C): serving containers read the projected keyring, never the host env file.
+    services = _render(COMPOSE_FILE, tmp_path, [], service=None)
+    targets = {name: {v["target"] for v in svc.get("volumes", [])} for name, svc in services.items()}
+    assert "/host/.env" in targets["backend-init"]
+    assert "/host/.env" not in targets["backend"] and "/host/.env" not in targets["notebook-gateway"]
+    assert all("/app/.env" not in t for t in targets.values())
 
 
 @needs_compose

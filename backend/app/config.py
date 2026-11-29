@@ -208,6 +208,10 @@ class Settings(BaseSettings):
     # backend after this delay, with one deadline for the whole scan. A timeout only marks the advisory.
     geo_association_advisory_delay_seconds: float = 60
     geo_association_advisory_timeout_seconds: float = 120
+    # Its private JSON Lines reports: a dedicated volume (docker-compose.yml advisory-reports), prepared by
+    # backend-init for the serving identity at 0700. Never the recovery backups directory, which the serving backend
+    # does not mount. The host reads them with ./bioaf geo-association-report.
+    geo_association_advisory_reports_dir: str = "/var/lib/bioaf/advisories"
 
     # Bcrypt
     bcrypt_rounds: int = 12
@@ -266,6 +270,9 @@ class Settings(BaseSettings):
     # Data-at-rest encryption (comma-separated Fernet keys; first key is the
     # primary writer, all keys are accepted readers).
     encryption_keys: str = ""
+    # A file holding the keyring (BIOAF_ENCRYPTION_KEYS_FILE): backend-init's read-only projection of docker/.env
+    # in the bundled Compose stack. When set it is the only source (load_settings); unset, encryption_keys is used.
+    encryption_keys_file: str = ""
 
     # hide_input_in_errors: a rejected setting must not print the other supplied values (secrets).
     model_config = {"env_prefix": "BIOAF_", "env_file": ".env", "extra": "ignore", "hide_input_in_errors": True}
@@ -295,12 +302,42 @@ class Settings(BaseSettings):
         return parse_log_delivery(value)
 
 
-def load_settings() -> Settings:
-    """The process settings, or a SettingsError whose message names the bad settings and no values."""
+def _keys_from_file(path: str) -> str:
+    """The keyring in BIOAF_ENCRYPTION_KEYS_FILE, validated; SettingsError (never the content) otherwise."""
+    from app.platform.keyring_file import KeyringInvalid, validate
+
     try:
-        return Settings()  # type: ignore[call-arg]  # compute_mode comes from the environment or .env
+        raw = Path(path).read_text().strip()
+    except OSError as exc:
+        raise SettingsError(f"BIOAF_ENCRYPTION_KEYS_FILE cannot be read ({type(exc).__name__}).") from None
+    if not raw:
+        raise SettingsError("BIOAF_ENCRYPTION_KEYS_FILE is empty.")
+    try:
+        validate(raw)
+    except KeyringInvalid as exc:
+        raise SettingsError(f"BIOAF_ENCRYPTION_KEYS_FILE is not a valid keyring: {exc}.") from None
+    return raw
+
+
+def load_settings() -> Settings:
+    """The process settings, or a SettingsError whose message names the bad settings and no values.
+
+    A configured keyring file is the only key source: an inherited BIOAF_ENCRYPTION_KEYS that differs is ignored
+    with a fixed diagnostic (never merged), and an unusable file fails here rather than falling back.
+    """
+    try:
+        loaded = Settings()  # type: ignore[call-arg]  # compute_mode comes from the environment or .env
     except ValidationError as exc:
         raise SettingsError(describe_settings_error(exc)) from None
+    if loaded.encryption_keys_file:
+        from_file = _keys_from_file(loaded.encryption_keys_file)
+        if loaded.encryption_keys and loaded.encryption_keys.strip() != from_file:
+            logger.warning(
+                "BIOAF_ENCRYPTION_KEYS differs from BIOAF_ENCRYPTION_KEYS_FILE; using the file (the projected "
+                "keyring) and ignoring the environment value."
+            )
+        loaded.encryption_keys = from_file
+    return loaded
 
 
 settings = load_settings()
