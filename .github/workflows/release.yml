@@ -220,11 +220,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # linux/amd64 is the only acceptance architecture (docker/image-inputs.json).
       - name: Build and push backend
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./backend
           file: docker/Dockerfile.backend
+          target: serving
+          platforms: linux/amd64
           push: true
           tags: |
             ghcr.io/bioaf/bioaf-backend:${{ needs.release.outputs.tag }}
@@ -232,11 +235,27 @@ jobs:
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
 
+      # backend-init (plan 05C): the maintenance target, from this checkout, at the API's tag, so Compose's
+      # backend-init:${BIOAF_IMAGE_TAG} always matches the backend it prepares for.
+      - name: Build and push backend-init
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          file: docker/Dockerfile.backend
+          target: maintenance
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/bioaf/bioaf-backend-init:${{ needs.release.outputs.tag }}
+            ghcr.io/bioaf/bioaf-backend-init:latest
+          cache-from: type=gha,scope=backend
+
       - name: Build and push frontend
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./frontend
           file: docker/Dockerfile.frontend
+          platforms: linux/amd64
           push: true
           build-args: NEXT_PUBLIC_API_URL=
           tags: |
@@ -250,6 +269,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile.cellxgene
+          platforms: linux/amd64
           push: true
           tags: |
             ghcr.io/bioaf/bioaf-cellxgene:${{ needs.release.outputs.tag }}

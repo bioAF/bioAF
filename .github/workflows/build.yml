@@ -46,22 +46,39 @@ jobs:
         with:
           context: ./backend
           file: docker/Dockerfile.backend
+          target: serving
+          platforms: linux/amd64
           push: false
           load: true
           tags: bioaf/bioaf-backend:pr-${{ github.event.pull_request.number }}
           cache-from: type=gha,scope=backend
           cache-to: type=gha,mode=max,scope=backend
 
+      # backend-init (plan 05C): the maintenance target the release publishes beside the API.
+      - name: Build backend-init (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          file: docker/Dockerfile.backend
+          target: maintenance
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: bioaf/bioaf-backend-init:pr-${{ github.event.pull_request.number }}
+          cache-from: type=gha,scope=backend
+
       - name: Check the build context and image layers
         env:
           TOKEN: ${{ steps.sentinel.outputs.token }}
-          IMAGE: bioaf/bioaf-backend:pr-${{ github.event.pull_request.number }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           status=0
           python3 scripts/ci/check_image_contents.py context backend --dockerfile docker/Dockerfile.backend \
             --token "$TOKEN" --summary "$GITHUB_STEP_SUMMARY" || status=1
-          python3 scripts/ci/check_image_contents.py image "$IMAGE" --root app \
-            --token "$TOKEN" --summary "$GITHUB_STEP_SUMMARY" || status=1
+          for image in "bioaf/bioaf-backend:pr-$PR" "bioaf/bioaf-backend-init:pr-$PR"; do
+            python3 scripts/ci/check_image_contents.py image "$image" --root app \
+              --token "$TOKEN" --summary "$GITHUB_STEP_SUMMARY" || status=1
+          done
           exit $status
 
       # The release's public installation metrics destination ships in the image and imports without
@@ -74,6 +91,24 @@ jobs:
           docker run --rm --network none --entrypoint python \
             -e BIOAF_INSTALL_METRICS_DISABLED=1 -e BIOAF_COMPUTE_MODE=local \
             "$IMAGE" -c "import app.install_metrics_release as r; assert r.POSTHOG_HOST.startswith('https://')"
+
+      # The serving image defaults to 65532 and carries no ACL tools; backend-init's do run. Then both images in
+      # real containers: key projection, ACL handoffs, identities and the init exit contract.
+      - name: Identity, tools and backend-init in real containers
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          serving="bioaf/bioaf-backend:pr-$PR"
+          init="bioaf/bioaf-backend-init:pr-$PR"
+          [ "$(docker inspect -f '{{.Config.User}}' "$serving")" = 65532:65532 ]
+          [ "$(docker inspect -f '{{.Config.User}}' "$init")" = 65532:65532 ]
+          if docker run --rm --entrypoint python "$serving" -c "import shutil,sys; sys.exit(0 if shutil.which('setfacl') else 1)"; then
+            echo "::error::the serving image carries setfacl"; exit 1
+          fi
+          docker run --rm --entrypoint setfacl "$init" --version
+          docker run --rm --entrypoint terraform "$serving" version
+          docker run --rm --entrypoint pg_dump "$serving" --version
+          tests/integration/backend_init.sh "$init" "$serving"
 
   build-frontend:
     name: Build Frontend Image
