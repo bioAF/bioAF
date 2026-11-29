@@ -23,10 +23,15 @@ BACKEND = Path(__file__).resolve().parents[1]
 
 
 def test_a_server_start_checks_settings_then_execs_the_server():
-    calls = []
+    calls: list[object] = []
+
+    def check() -> int:
+        calls.append("check")
+        return 0
+
     rc = launch.main(
         ["uvicorn", "app.main:app"],
-        check=lambda: calls.append("check") or 0,
+        check=check,
         execvp=lambda f, a: calls.append(("exec", f, a)),
     )
     assert rc is None

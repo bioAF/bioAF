@@ -24,7 +24,7 @@ class FakeTools:
     def __init__(self, *, present=True, getfacl_override=None, fail_set=False):
         self.present, self.override, self.fail_set = present, getfacl_override, fail_set
         self.calls: list[list[str]] = []
-        self.acls: dict[str, list[str]] = {}
+        self.acls: dict[int, str] = {}
 
     def available(self) -> bool:
         return self.present
