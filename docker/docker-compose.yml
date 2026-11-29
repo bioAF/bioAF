@@ -1,5 +1,10 @@
 services:
   db:
+    # Plan 05F: every service drops all capabilities and adds back only its own. PostgreSQL's entrypoint
+    # prepares its data directory as root, then switches to the postgres user.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
     image: postgres:16.16-alpine3.24@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-bioaf}
@@ -25,6 +30,12 @@ services:
   # Fixed operations only (app/maintenance.py); no ports, no Docker socket, no data mounts. Read fresh on every
   # update, like this file, so an older ./bioaf's first update runs it too.
   backend-init:
+    # Root, but only these: own and ACL host handoffs and volumes (CHOWN, FOWNER), read and append the
+    # operator's docker/.env and back up into its private backups/ (DAC_OVERRIDE, DAC_READ_SEARCH), and probe
+    # effective access as the operator and the service identity (SETUID, SETGID).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, SETGID, SETUID]
     image: ghcr.io/bioaf/bioaf-backend-init:${BIOAF_IMAGE_TAG:-latest}
     build:
       context: ../backend
@@ -91,6 +102,10 @@ services:
     restart: "no"
 
   backend:
+    # Non-root with no capabilities. The root stays writable: Terraform working directories, export and backup
+    # scratch live under /tmp and can outgrow memory.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     image: ghcr.io/bioaf/bioaf-backend:${BIOAF_IMAGE_TAG:-latest}
     # Hard stop for the backend's bounded shutdown: uvicorn request grace 10 s, then the
     # lifespan's drain 10 s, cancellation 20 s, and resource cleanup 5 s. Compose's default 10 s
@@ -137,6 +152,11 @@ services:
   # route and no database upgrade (backend-init owns that). nginx serves it on :8443. Its overridden
   # entrypoint bypasses app.launch, so it reads the keyring through settings like every other process.
   notebook-gateway:
+    # Writes nothing but Python's temporary files.
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     image: ghcr.io/bioaf/bioaf-backend:${BIOAF_IMAGE_TAG:-latest}
     entrypoint: ["python", "-m", "uvicorn", "app.notebook_gateway.app:create_app", "--factory"]
     command: ["--host", "0.0.0.0", "--port", "8001", "--no-server-header"]
@@ -155,6 +175,11 @@ services:
     restart: unless-stopped
 
   frontend:
+    # Its only writes: the Next.js cache (the image's /app/.next/cache) and temporary files.
+    read_only: true
+    tmpfs: ["/app/.next/cache:size=256m,uid=65532,gid=65532,mode=0700", "/tmp:size=64m"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
     image: ghcr.io/bioaf/bioaf-frontend:${BIOAF_IMAGE_TAG:-latest}
     build:
       context: ../frontend
@@ -170,6 +195,10 @@ services:
     restart: unless-stopped
 
   nginx:
+    # The master binds 80/443/8443 and renders its template as root, then runs workers as nginx.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, NET_BIND_SERVICE, SETGID, SETUID]
     image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
     environment:
       NGINX_ENVSUBST_FILTER: "^BIOAF_"
