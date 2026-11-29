@@ -33,7 +33,7 @@ from app.exceptions import StorageUnavailableError
 
 logger = logging.getLogger("bioaf.adapters.storage.s3")
 
-TESTED_BOTOCORE_VERSION = "1.43.126"
+TESTED_BOTOCORE_VERSION = "1.44.13"
 # Signing credentials must outlive the link by this much.
 SAFETY_MARGIN_SECONDS = 60
 # Signing, the audit commit and the response all happen inside this, after the expiry is measured.
