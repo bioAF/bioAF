@@ -99,8 +99,12 @@ RUN R -e "remotes::install_github('immunogenomics/presto', ref='${PRESTO_REF}', 
 # install and refuses to build it later, so setting it afterwards failed the prewarm below.
 ENV BASILISK_USE_SYSTEM_DIR=1
 
+# Bioconductor 3.24's basilisk builds those environments as virtualenvs on a pyenv Python installed under
+# $HOME. The notebook pod mounts its home volume over /home/jovyan, so an interpreter installed there is
+# hidden at runtime and readH5AD fails in every session. HOME is a fixed image path for this install only.
+#
 # R / Bioconductor: pinned release, single-cell, bulk DE, enrichment, annotation
-RUN R -e "BiocManager::install(version='${BIOC_VERSION}', update=FALSE, ask=FALSE); BiocManager::install(c('SingleCellExperiment','scater','scran','scuttle','glmGamPoi','batchelor','DropletUtils','SingleR','celldex','zellkonverter','DESeq2','edgeR','limma','clusterProfiler','fgsea','ComplexHeatmap','EnhancedVolcano','org.Hs.eg.db','org.Mm.eg.db','AnnotationDbi'), update=FALSE, ask=FALSE)"
+RUN HOME=/opt/bioaf-basilisk-python R -e "BiocManager::install(version='${BIOC_VERSION}', update=FALSE, ask=FALSE); BiocManager::install(c('SingleCellExperiment','scater','scran','scuttle','glmGamPoi','batchelor','DropletUtils','SingleR','celldex','zellkonverter','DESeq2','edgeR','limma','clusterProfiler','fgsea','ComplexHeatmap','EnhancedVolcano','org.Hs.eg.db','org.Mm.eg.db','AnnotationDbi'), update=FALSE, ask=FALSE)"
 
 # Fail the build if any expected package is missing. install.packages() and
 # BiocManager::install() exit 0 even when a package fails to install, which is
@@ -136,6 +140,12 @@ stopifnot('sample' %in% colnames(SummarizedExperiment::colData(sce))); \
 stopifnot('gene_symbol' %in% colnames(SummarizedExperiment::rowData(sce))); \
 cat('zellkonverter readH5AD ok; assays:', paste(SummarizedExperiment::assayNames(sce), collapse=','), '\\n')" \
     && rm -f /tmp/prewarm.h5ad
+
+# The prewarm above runs with the build's /home/jovyan in place; the pod mounts a volume over it. Fail if any
+# basilisk environment still depends on a path under /home (an interpreter symlink or a venv home).
+RUN B=/opt/R/${R_VERSION}/lib/R/library/zellkonverter/basilisk; \\
+    if find "$B" -lname '/home/*' | grep -q . || grep -ls '^home = /home/' "$B"/*/pyvenv.cfg | grep -q .; then \\
+      echo 'ERROR: a basilisk environment depends on /home, which the notebook pod replaces' && exit 1; fi
 
 # Verify the R Jupyter kernel is registered (headless nbconvert needs the "ir" kernelspec).
 RUN jupyter kernelspec list | grep -qi '\\bir\\b' || (echo 'ERROR: IRkernel spec not registered' && exit 1)

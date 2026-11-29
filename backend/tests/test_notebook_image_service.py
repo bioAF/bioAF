@@ -131,6 +131,23 @@ def test_dockerfile_sets_basilisk_system_dir_before_installing_zellkonverter():
     assert env_at < install_at
 
 
+def test_basilisk_python_is_installed_outside_the_notebook_home():
+    """Bioconductor 3.24's basilisk builds zellkonverter's environments as virtualenvs on a pyenv
+    Python under $HOME. Built with HOME=/home/jovyan, the pod's home volume hid that interpreter, so
+    readH5AD failed in every session ("Specified version of python ... does not exist") although the
+    build's prewarm passed (GKE, 2026-11-29). The install runs with HOME set to a fixed path in the image."""
+    step = next(s for s in DOCKERFILE_CONTENT.split("\nRUN ") if "BiocManager::install(version=" in s)
+    assert step.startswith("HOME=/opt/bioaf-basilisk-python ")
+
+
+def test_the_build_fails_when_a_basilisk_environment_points_into_home():
+    """The guard that would have caught the hidden interpreter: no symlink or venv home under /home."""
+    guard_at = DOCKERFILE_CONTENT.index("basilisk environment depends on /home")
+    assert DOCKERFILE_CONTENT.index("BiocManager::install(version=") < guard_at
+    guard = DOCKERFILE_CONTENT[DOCKERFILE_CONTENT.rindex("\nRUN ", 0, guard_at) :]
+    assert "-lname '/home/*'" in guard and "pyvenv.cfg" in guard
+
+
 def test_dockerfile_builds_hdf5r_against_system_hdf5():
     """hdf5r must link the system HDF5 (libhdf5-dev, on the runtime linker path),
     not the base image's conda HDF5 (libhdf5_hl.so.310, which is not). Building it
