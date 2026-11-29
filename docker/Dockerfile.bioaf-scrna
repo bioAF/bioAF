@@ -7,6 +7,9 @@ USER root
 
 # ---- Version pins (single source of truth) ----
 ARG R_VERSION=4.6.2
+# SHA-256 of r-${R_VERSION}_1_amd64.deb (ubuntu-2604), computed from the HTTPS download on 2026-11-28 (Posit publishes
+# no checksum for it); checked before the package is installed. Move it with R_VERSION.
+ARG R_SHA256=a32545ed879b04c86474b9de0dc33202933cd51dc19a9520b0dbff7c478118d9
 ARG BIOC_VERSION=3.24
 ARG CRAN_SNAPSHOT=2026-11-20
 ARG PRESTO_REF=a24772a135c7895a8183b007376050556c60a05b
@@ -33,6 +36,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # left yulab.utils/ggfun/Matrix 'not available'). r-builds keeps every version on its
 # CDN, so R_VERSION is durably pinnable; Bioconductor 3.24 is the release for R 4.6.
 RUN wget -q https://cdn.posit.co/r/ubuntu-2604/pkgs/r-${R_VERSION}_1_amd64.deb \
+    && echo "${R_SHA256}  r-${R_VERSION}_1_amd64.deb" | sha256sum -c - \
     && apt-get update \
     && gdebi -n r-${R_VERSION}_1_amd64.deb \
     && rm r-${R_VERSION}_1_amd64.deb \

@@ -78,3 +78,19 @@ def test_the_script_builds_a_fresh_rendering_for_an_explicit_target():
     assert "--platform linux/amd64" in script
     assert "docker/Dockerfile.bioaf-scrna" not in script.split("set -euo pipefail", 1)[1]
     assert "RepoDigests" in script  # the pushed digest is printed as build evidence
+
+
+def test_the_r_package_is_verified_against_its_recorded_hash_before_it_is_installed():
+    """Review round 1 (P2): the downloaded R .deb is checked before gdebi installs it, like RStudio's."""
+    import json
+    import re
+
+    from app.services.scrna_recipe import DOCKERFILE_CONTENT
+
+    sha = re.search(r"^ARG R_SHA256=([0-9a-f]{64})$", DOCKERFILE_CONTENT, re.M)
+    assert sha, "the recipe records the R package's SHA-256"
+    step = next(line for line in DOCKERFILE_CONTENT.split("\nRUN ") if "cdn.posit.co/r/" in line)
+    assert step.index("sha256sum -c") < step.index("gdebi")
+    downloads = {d["name"]: d for d in json.loads((REPO / "docker" / "image-inputs.json").read_text())["downloads"]}
+    assert downloads["posit-r"]["sha256"] == sha.group(1)
+    assert downloads["rstudio-server"]["sha256"]

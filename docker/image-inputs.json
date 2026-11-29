@@ -241,6 +241,29 @@
       ],
       "support_horizon": "Key expiry per the PostgreSQL project",
       "status": "pinned"
+    },
+    {
+      "name": "posit-r",
+      "url": "https://cdn.posit.co/r/ubuntu-2604/pkgs/r-4.6.2_1_amd64.deb",
+      "sha256": "a32545ed879b04c86474b9de0dc33202933cd51dc19a9520b0dbff7c478118d9",
+      "verification": "Recorded hash (computed from the HTTPS download on 2026-11-28; Posit publishes no checksum), checked before gdebi installs it",
+      "consumers": [
+        "backend/app/services/scrna_recipe.py",
+        "docker/Dockerfile.bioaf-scrna"
+      ],
+      "support_horizon": "R 4.6 with Bioconductor 3.24",
+      "status": "pinned"
+    },
+    {
+      "name": "rstudio-server",
+      "url": "https://download2.rstudio.org/server/jammy/amd64/rstudio-server-2026.11.1-204-amd64.deb",
+      "sha256": "9119d8a833dc3ffb12c27f66d9f42e35159fdf57da18c640608c82dfa3e8c1d2",
+      "verification": "Recorded hash (computed from the HTTPS download on 2026-11-26), checked before gdebi installs it",
+      "consumers": [
+        "backend/app/services/notebook_runtime.py"
+      ],
+      "support_horizon": "Posit's Ubuntu 22+ build; refreshed by review",
+      "status": "pinned"
     }
   ],
   "limitations": [
