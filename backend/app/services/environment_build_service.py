@@ -342,7 +342,7 @@ def _get_vm_image_uri(project_id: str, env_name: str, version_number: int, build
 # their conda env. Without the CLI in the container, the output-sync trap (which
 # shells out to the storage adapter's copy command) silently no-ops.
 CONDA_DOCKERFILE_TEMPLATE = """\
-FROM continuumio/miniconda3:latest
+FROM continuumio/miniconda3:26.7.1-1@sha256:eca594d684f495c1a02beff33a9fab53aec8c5830eaf431bb149912dc6c9e4c1
 
 RUN apt-get update && \\
     apt-get install -y --no-install-recommends curl gnupg ca-certificates apt-transport-https && \\

@@ -39,7 +39,7 @@ docker run -d --name "$run-nginx" --network "$run" -p 127.0.0.1::443 \
   -e NGINX_ENVSUBST_FILTER='^BIOAF_' -e BIOAF_EDGE_TOKEN=smoke-edge-token \
   -v "$repo/docker/nginx.conf:/etc/nginx/templates/default.conf.template:ro" \
   -v "$work/update-gate:/etc/nginx/update-gate:ro" -v "$work/certs:/etc/nginx/certs:ro" \
-  nginx:alpine >/dev/null
+  nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae >/dev/null
 
 direct="http://$(docker port "$run-frontend" 3000/tcp | head -n 1)"
 ingress="https://$(docker port "$run-nginx" 443/tcp | head -n 1)"

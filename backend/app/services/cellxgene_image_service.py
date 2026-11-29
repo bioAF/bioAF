@@ -28,7 +28,7 @@ IMAGE_NAME = "bioaf-cellxgene"
 IMAGE_TAG = "latest"
 
 DOCKERFILE_CONTENT = """\
-FROM python:3.11-slim
+FROM python:3.11.18-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 RUN pip install --no-cache-dir cellxgene gcsfs
 

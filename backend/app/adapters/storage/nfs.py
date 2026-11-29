@@ -224,8 +224,8 @@ class NfsStorageProvider(StorageProvider):
 
     def staging_image(self) -> str:
         # A mounted filesystem stages by plain `cp`, so it needs only a tiny
-        # coreutils image, not a cloud CLI.
-        return "busybox:stable"
+        # coreutils image, not a cloud CLI. Pinned and recorded in docker/image-inputs.json.
+        return "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 
     def nextflow_scratch_directives(self, work_dir: str) -> list[str]:
         # A mounted POSIX filesystem is the workDir directly; no Fusion overlay.

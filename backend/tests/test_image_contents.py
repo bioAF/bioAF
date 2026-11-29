@@ -180,6 +180,8 @@ def _tracked_copy(src: Path, dest: Path) -> None:
                 "pyproject.toml",
                 "uv.lock",
                 "entrypoint.sh",
+                # HashiCorp's signing key: the Terraform download is verified against it (docker/image-inputs.json).
+                "release-keys/hashicorp-security.asc",
                 "app/main.py",
                 # The release's public installation metrics destination (ADR-075).
                 "app/install_metrics_release.py",

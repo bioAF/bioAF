@@ -39,7 +39,7 @@ def _dockerfile_instructions() -> list[str]:
 
 
 def _image_uv_version() -> str:
-    match = re.search(r"^COPY --from=ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+) ", DOCKERFILE.read_text(), re.MULTILINE)
+    match = re.search(r"^COPY --from=ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)(?:@sha256:[0-9a-f]{64})? ", DOCKERFILE.read_text(), re.MULTILINE)
     assert match, "the backend image copies uv from a versioned uv image"
     return match.group(1)
 

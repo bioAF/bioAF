@@ -86,7 +86,7 @@
                     "value": "/secrets/gcp/key.json"
                   }
                 ],
-                "image": "google/cloud-sdk:slim",
+                "image": "google/cloud-sdk:594.0.1-slim@sha256:d4ae364d5c6c3167de01f9de269c7d1e105b67fcfe104c7ecf8d2acd81e14e7d",
                 "name": "stage-inputs",
                 "volumeMounts": [
                   {

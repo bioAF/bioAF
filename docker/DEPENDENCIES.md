@@ -1,0 +1,57 @@
+# Image and download inputs
+
+[`image-inputs.json`](image-inputs.json) records every external image and downloaded executable that bioAF's builds
+and workloads use: application base images, the uv copy, Compose services, CI database services, storage staging
+images, Cloud Build steps and the Terraform/Packer downloads. Backend and frontend packages keep their own
+authorities ([backend/DEPENDENCIES.md](../backend/DEPENDENCIES.md), [frontend/DEPENDENCIES.md](../frontend/DEPENDENCIES.md)).
+
+`backend/tests/test_image_inputs.py` reads the real consumers and fails when any of them pulls an image that is not
+digest-pinned, uses a pin the inventory does not record for it, or keeps a second unpinned spelling of a recorded
+repository. Recipes rendered from Python strings (cellxgene, conda and notebook builds) and the images adapters
+return are covered the same way as Dockerfiles.
+
+## Fields
+
+| Field | Meaning |
+| --- | --- |
+| `reference` | The exact string consumers use: `repository:tag@sha256:<index digest>`. The tag is for readers; the digest decides what is pulled. Cloud Build builders publish no version tags and are pinned by digest alone. |
+| `amd64_digest` | The linux/amd64 manifest the index resolves to. linux/amd64 is the only acceptance architecture; arm64 is not advertised until separately tested. |
+| `source_owner`, `version`, `support_horizon` | Who publishes it, what it contains and how long it is supported. |
+| `kind` | `base` (FROM), `copy-from` (COPY --from), `service` (Compose/CI service), `staging` (storage init containers), `build-step`, `helper`. |
+| `consumers` | Every file that uses the pin. A refresh changes all of them together. |
+| `status` | `pinned`, or `interim` with `status_reason`: pinned now, but the plan selects a different foundation that has not landed yet. |
+
+`downloads` records each fetched executable with the hash and signature check its consumer performs before use.
+`limitations` records inputs that cannot be pinned or rebuilt bit for bit, so they are not mistaken for covered.
+
+## Selected foundations still pending
+
+The application images are moving to Docker Hardened Images (DHI) Community bases: Python 3.12 (Debian) for the
+backend, gateway and maintenance image, Node 24 for the frontend and Python 3.11 for cellxgene. bioAF consumes only
+public, digest-pinned GHCR copies of those bases, published by the isolated
+[base image copy workflow](../.github/workflows/base-images.yml), so no build (including fork and Dependabot pull
+requests and customer cloud builds) needs a DHI account. Until the copies exist, the affected entries stay
+`interim` on their current upstream bases, already digest-pinned and non-root.
+
+## Updating a pin
+
+The repository maintainer (`@brent-mills-engineering`) owns base, artifact and lock updates. Ordinary refreshes are
+reviewed weekly; security advisories are assessed as they arrive and are not held for the weekly review. Nothing
+deploys automatically, and scientific EnvironmentVersions are never replaced silently.
+
+```bash
+python3 scripts/image_inputs.py drift          # tags whose digest moved upstream (anonymous lookups; changes nothing)
+python3 scripts/image_inputs.py apply <name> '<repository:tag@sha256:...>' --amd64-digest sha256:...
+```
+
+`apply` refuses a reference without a digest, a different repository, or a consumer that no longer holds the
+recorded pin. Dependabot also proposes Dockerfile and Compose updates; such a pull request fails
+`test_image_inputs.py` until the same pin is applied to the inventory and its other consumers with `apply`. Review
+the upstream release notes and changelog, run the image builds and smoke checks, and record the evidence in the pull
+request.
+
+Terraform is verified twice before extraction: `SHA256SUMS` must carry a valid signature whose primary key is
+HashiCorp Security's `C874011F0AB405110D02105534365D9472D7468F` (committed as
+`backend/release-keys/hashicorp-security.asc`), and the archive must match both that list and the recorded hash. Moving
+Terraform means updating the version and hash in `docker/Dockerfile.backend` and the inventory, and the
+`terraform_version` the CI validation job uses.

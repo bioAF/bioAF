@@ -128,7 +128,10 @@ class TestCliStaging:
 
     def test_cloud_build_copy_step(self, local_adapter):
         step = local_adapter.cloud_build_copy_step("gs://b/x.hcl", "/workspace/x.hcl")
-        assert step == {"name": "gcr.io/cloud-builders/gsutil", "args": ["cp", "gs://b/x.hcl", "/workspace/x.hcl"]}
+        assert step == {
+            "name": "gcr.io/cloud-builders/gsutil@sha256:042b68b3a7fdb7e1343639d2000931c556c745c2f0ec6896ea7fefc89d072e8b",
+            "args": ["cp", "gs://b/x.hcl", "/workspace/x.hcl"],
+        }
 
 
 # --- read / write round-trips (local) ----------------------------------------

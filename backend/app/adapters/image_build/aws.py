@@ -72,7 +72,8 @@ phases:
       - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
   build:
     commands:
-      - docker build -t "$IMAGE_URI" -f /tmp/context/Dockerfile /tmp/context
+      # linux/amd64 is the only acceptance architecture (docker/image-inputs.json).
+      - docker build --platform linux/amd64 -t "$IMAGE_URI" -f /tmp/context/Dockerfile /tmp/context
   post_build:
     commands:
       - docker push "$IMAGE_URI"
@@ -92,6 +93,8 @@ phases:
 # default VPC (no compute dependency) and needs no IAM (the environment.yml is
 # shipped to it via a Packer ``file`` provisioner, not pulled from S3 on the box).
 _PACKER_VERSION = "1.11.2"
+# Recorded in docker/image-inputs.json; checked before the archive is extracted.
+_PACKER_SHA256 = "ced13efc257d0255932d14b8ae8f38863265133739a007c430cae106afcfc45a"
 _PACKER_BUILDSPEC = f"""\
 version: 0.2
 phases:
@@ -100,6 +103,7 @@ phases:
       - aws s3 cp "$CONTEXT_URI" /tmp/context.tar.gz
       - mkdir -p /tmp/ctx && tar xzf /tmp/context.tar.gz -C /tmp/ctx
       - curl -fsSL -o /tmp/packer.zip "https://releases.hashicorp.com/packer/{_PACKER_VERSION}/packer_{_PACKER_VERSION}_linux_amd64.zip"
+      - echo "{_PACKER_SHA256}  /tmp/packer.zip" | sha256sum -c -
       - unzip -o /tmp/packer.zip -d /usr/local/bin
       - packer version
   build:
