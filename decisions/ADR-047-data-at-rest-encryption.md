@@ -50,7 +50,7 @@ Encrypt sensitive columns at the application layer using Fernet via a SQLAlchemy
 4. Re-encrypt rows in place (CLI runs the same backfill loop as migration 076).
 5. Remove the old key from `BIOAF_ENCRYPTION_KEYS` and restart.
 
-See `documentation/runbook-key-rotation.md`.
+See [docs/operations/encryption-key-rotation.md](../docs/operations/encryption-key-rotation.md).
 
 ### Key-loss implications
 
@@ -89,5 +89,5 @@ Losing `BIOAF_ENCRYPTION_KEYS` makes every encrypted column unrecoverable, even 
 - Migration: `backend/alembic/versions/076_encrypt_sensitive_columns.py`
 - Service: `backend/app/services/encryption_service.py`
 - Type: `backend/app/types.py`
-- Runbook: `documentation/runbook-key-rotation.md`
+- Runbook: [docs/operations/encryption-key-rotation.md](../docs/operations/encryption-key-rotation.md)
 - Recovery: `documentation/recovery-and-encryption.md`

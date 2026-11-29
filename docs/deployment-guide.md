@@ -179,6 +179,32 @@ and routing, including `/api/v1/integrations` to the same FastAPI backend. HTTP 
 for health checks and the ACME challenge path. The backend owns its workers and Terraform subprocesses;
 Kubernetes and Work Node VMs are separate cloud resources. See the [architecture diagram](architecture.md).
 
+### Container identities and backend-init
+
+The backend, notebook gateway and frontend run as the unprivileged service identity **65532:65532**; notebooks keep
+their own 1000:100. Only `backend-init` runs as root, once per start and to completion before the backend and
+gateway start, with a fixed operation (`bootstrap` by default; `./bioaf` also runs `prepare`, `schema-upgrade` and
+`schema-downgrade <revision>`). It:
+
+1. reads `BIOAF_ENCRYPTION_KEYS` from `docker/.env` and publishes the read-only copy the services read
+   ([encryption key rotation](operations/encryption-key-rotation.md)); it generates a key only for a fresh
+   installation or an upgrade from before encryption keys existed, and never for an installation that had one;
+2. checks the settings;
+3. gives `update-requests/`, `update-status/` and `tls-upload/` named POSIX ACLs for the account that owns
+   `docker/.env` and for 65532 (the directories keep their owner; the owning group and other users get nothing
+   extra), makes the GEO advisory report volume 65532's, and keeps `backups/` private to the operator;
+4. runs the database upgrade (below).
+
+The host filesystem must support POSIX ACLs (ext4 and xfs, the defaults on the supported GCE and EC2 images, do).
+On a filesystem or user-namespace mapping that cannot represent them, `backend-init` stops with the path and the
+reason instead of opening anything up. Its exit status: 0 prepared (and, for `bootstrap`, the schema outcome
+recorded), 1 an explicit schema operation failed, 64 an unsupported operation, 70 a check could not run, 73 an
+unsafe or unwritable mount, 78 settings or keys rejected. `./bioaf logs backend-init` shows the last run.
+
+A container started outside Compose needs the keyring supplied (`BIOAF_ENCRYPTION_KEYS`, or a prepared read-only
+file in `BIOAF_ENCRYPTION_KEYS_FILE`), writable paths for what it writes, and an already upgraded database; it never
+creates a key of its own.
+
 ## Service Management
 
 ```bash
@@ -194,7 +220,7 @@ Kubernetes and Work Node VMs are separate cloud resources. See the [architecture
 
 ```bash
 ./bioaf migrate             # Upgrade the database (verified backup first); retry after a failure
-./bioaf migrate-down REVISION  # Replace REVISION; also backs up first
+./bioaf migrate-down REVISION  # Downgrade to REVISION (backs up first); leaves the backend stopped
 ./bioaf backup              # Dump database to backups/ directory (gzipped, verified)
 ./bioaf seed path/to/script.py  # Run a seed script inside the backend container
 ./bioaf dbshell             # Open a psql session
@@ -497,9 +523,10 @@ update. Only `./bioaf update <version>` is ever run.
 
 ### How the database is upgraded
 
-Every way of upgrading the database (the backend starting a new version,
-`./bioaf update`, `./bioaf migrate`, the update agent, and the update
-command of any older release) goes through the same steps in the backend:
+Every way of upgrading the database (backend-init starting a new version,
+`./bioaf update`, `./bioaf migrate`, `./bioaf setup`, `./bioaf reset-db`, the
+update agent, and the update command of any older release) goes through the
+same steps, run by `backend-init` (the serving backend never migrates):
 
 1. **One at a time.** A database lock makes a second attempt wait, then find
    nothing left to do.
@@ -530,9 +557,14 @@ without a Sample link whose names match a Sample (GEO export no longer uses
 names to decide which Sample a file belongs to). The report runs in the
 background with a time limit; it never stops or fails an update and the
 application is already serving while it runs. Counts appear under
-`geo_association_advisory` in `update-status/schema-upgrade.json`; the file and
-Sample details are in a private
-`backups/bioaf_geo_association_advisory_<revision>_<time>.jsonl`. Resolve each
+`geo_association_advisory` in `update-status/schema-upgrade.json`, with the report's
+name under `report`. The file and Sample details are in a private report in the
+`advisory-reports` volume (never beside the recovery backups); save a copy that only
+you can read with
+`./bioaf geo-association-report <report> --output <file>`. Reports written by
+releases before that volume are still in
+`backups/bioaf_geo_association_advisory_<revision>_<time>.jsonl` and the same
+command copies them from there. Resolve each
 one in the running application from the experiment's **Export to GEO**,
 **Check Readiness** (see the GEO export guide). Only those experiments' GEO
 downloads wait for a decision. If the report could not complete (for example a
@@ -565,8 +597,8 @@ startup; a change applies after the backend is recreated.
 
 Outside the bundled Compose file (custom launchers, `uvicorn` by hand, Alembic
 or CLI commands), the setting has no default and must be supplied. The host's
-`docker/.env` is mounted at `/host/.env`; the backend does not read it as its
-own `.env`.
+`docker/.env` is mounted at `/host/.env` in `backend-init` only; no serving
+container mounts it, and none reads it as its own `.env`.
 
 #### If the backend rejects its configuration
 
@@ -609,6 +641,12 @@ exported `BIOAF_IMAGE_TAG` overrides it, and recreate only the backend:
 ```bash
 docker compose -f docker/docker-compose.yml --env-file docker/.env up -d --no-deps --force-recreate backend
 ```
+
+A configuration-only rollback keeps this checkout's `docker/docker-compose.yml`, so it works only to a release
+with the same container contract (both with `backend-init`). To return to a release from before `backend-init`,
+check out that release's tag so its own Compose file, entrypoint and lifecycle are used (`./bioaf update
+<version>` does this); its backend reads `BIOAF_ENCRYPTION_KEYS` from `docker/.env` again, which is unchanged.
+The `bioaf-keys` and `advisory-reports` volumes stay in place and are used again when you return.
 
 This change adds no database migration, so no restore, reset or Alembic
 downgrade is involved. Both the older `${BIOAF_COMPUTE_MODE:-k8s}` and the

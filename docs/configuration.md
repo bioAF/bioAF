@@ -19,6 +19,12 @@ Do not publish `.env`, encryption keys, dumps or Terraform state. Host configura
 some database credentials are encrypted with `BIOAF_ENCRYPTION_KEYS`. The first key writes new values and
 all listed keys can read existing ones. Preserve the required keys with recovery material.
 
+In production Compose the `BIOAF_ENCRYPTION_KEYS` line in `docker/.env` is authoritative, but the serving
+containers never read that file or receive the raw variable: `backend-init` re-reads it on every preparation and
+projects it read-only, and the API, gateway and one-off commands read the projection through
+`BIOAF_ENCRYPTION_KEYS_FILE`. Processes load the keyring once at startup; see
+[encryption key rotation](operations/encryption-key-rotation.md) for changing it.
+
 ## Execution and Logging
 
 | Backend setting | Default or accepted values | Meaning |
@@ -27,7 +33,8 @@ all listed keys can read existing ones. Preserve the required keys with recovery
 | `BIOAF_ENVIRONMENT` | `development` enables internal interactive docs/schema | Production disables internal `/docs` and `/openapi.json` |
 | `BIOAF_LOG_DELIVERY` | `stdout` or `direct`; default `stdout` | Choose one centralized log delivery path |
 | `BIOAF_DEBUG` | Application default `false`; production Compose hardcodes `false` | Enables DEBUG-level application records and SQLAlchemy SQL echo when passed as `true`; changing `docker/.env` alone does not override production Compose |
-| `BIOAF_ENCRYPTION_KEYS` | Required: one or more valid, comma-separated Fernet keys | Encrypt sensitive stored fields and read earlier ciphertext; model imports fail when the keyring is missing/invalid |
+| `BIOAF_ENCRYPTION_KEYS` | Required (directly, or through the file below): one or more valid, comma-separated Fernet keys | Encrypt sensitive stored fields and read earlier ciphertext; model imports fail when the keyring is missing/invalid |
+| `BIOAF_ENCRYPTION_KEYS_FILE` | Path to a file holding the keyring; set by production Compose to backend-init's read-only projection | When set, the only key source: a differing `BIOAF_ENCRYPTION_KEYS` is ignored with a warning; an unreadable, empty or malformed file fails the settings check (exit 78) |
 
 Production Compose supplies `kubernetes` when the host mode is unset/empty. Development Compose and
 `.env.example` explicitly supply `local`. Local simulation does not cover every provider or external
