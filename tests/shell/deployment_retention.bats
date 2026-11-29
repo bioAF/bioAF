@@ -20,6 +20,8 @@ setup() {
 case "$*" in
     *"ps -q backend"*) [ -s "$FAKE_IDS/backend" ] && echo "cid-backend" ;;
     *"ps -q frontend"*) [ -s "$FAKE_IDS/frontend" ] && echo "cid-frontend" ;;
+    # backend-init runs to completion, so it is found among stopped containers too (plan 05C).
+    *"ps -aq backend-init"*) [ -s "$FAKE_IDS/backend-init" ] && echo "cid-backend-init" ;;
 esac
 exit 0
 STUB
@@ -450,4 +452,43 @@ rebuild() { lib "_deploy_docker tag sha256:$1 ghcr.io/bioaf/bioaf-$2"; }
     images "sha256:b0 ghcr.io/bioaf/bioaf-backend:gen-b0-f0" "sha256:b1 -" "sha256:f1 -"
     running b1 f1; lib deploy_record_generation v1
     has_ref b0 backend:gen-b0-f0
+}
+
+
+# --- review round 1 (P2): the maintenance image belongs to its generation ------------------------------------------
+
+with_init() { echo "sha256:$1" > "$FAKE_IDS/backend-init"; }
+
+@test "a generation records the backend-init image its release ran" {
+    running b1 f1; with_init i1; lib deploy_record_running v1.0.0
+    running b2 f2; with_init i2; lib deploy_record_running v1.1.0
+    [ "$(state "d['current']['backend_init']")" = "sha256:i2" ]
+    [ "$(state "d['previous']['backend_init']")" = "sha256:i1" ]
+}
+
+@test "a release without backend-init records only its two services" {
+    running b1 f1; lib deploy_record_running v1.0.0
+    [ "$(state "'backend_init' in d['current']")" = "False" ]
+}
+
+@test "pruning keeps each recoverable generation's backend-init image" {
+    retention_docker
+    printf '%s\n' "sha256:b1 old" "sha256:i1 old" "sha256:b2 prev" "sha256:f2 prev" "sha256:i2 prev" \
+        "sha256:b3 cur" "sha256:f3 cur" "sha256:i3 cur" > "$FAKE_IDS/images"
+    mkdir -m 700 "$WORK/host-state"
+    running b2 f2; with_init i2; lib deploy_record_running v1.0.0
+    running b3 f3; with_init i3; lib deploy_record_running v1.1.0
+    : > "$FAKE_IDS/in-use"    # backend-init has exited and Compose replaced its container
+    run lib deploy_prune_images
+    [ "$status" -eq 0 ]
+    [ "$(sort "$WORK/removed" | tr '\n' ' ')" = "sha256:b1 sha256:i1 " ]
+}
+
+@test "a generation's backend-init image carries the generation tag too" {
+    tag_docker
+    images "sha256:b1 ghcr.io/bioaf/bioaf-backend:v1" "sha256:f1 ghcr.io/bioaf/bioaf-frontend:v1" \
+        "sha256:i1 ghcr.io/bioaf/bioaf-backend-init:v1"
+    running b1 f1; with_init i1; lib deploy_record_generation v1
+    has_ref i1 backend-init:gen-b1-f1
+    [ "$(state "d['current']['images_present']")" = "True" ]
 }
