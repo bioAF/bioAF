@@ -219,6 +219,8 @@ def _append(env_path: Path, key: str) -> None:
         os.fchmod(fd, 0o600)
         os.write(fd, block.encode("ascii"))
         os.fsync(fd)
+    except OSError as exc:
+        raise KeyPersistFailed(f"{env_path} could not be made private and written ({type(exc).__name__})") from None
     finally:
         os.close(fd)
     if read_keyring(env_path) != key:

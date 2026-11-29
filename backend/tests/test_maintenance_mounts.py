@@ -183,3 +183,20 @@ def test_the_host_env_file_is_made_private_to_its_owner(tmp_path):
     link.symlink_to(env)
     with pytest.raises(mm.MountUnsafe):
         mm.make_private_file(str(link))
+
+
+@pytest.mark.parametrize("err", [30, 1], ids=["EROFS", "EPERM"])
+def test_a_host_env_that_cannot_be_made_private_is_unsafe_not_a_crash(tmp_path, monkeypatch, err):
+    """Review round 3 (P2): an fchmod failure (read-only filesystem, not permitted) escaped as a traceback and
+    exit 1 instead of the documented unsafe-mount failure (73)."""
+    import os
+
+    env = tmp_path / ".env"
+    env.write_text("X=1\n")
+
+    def refuse(fd, mode):
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(mm.os, "fchmod", refuse)
+    with pytest.raises(mm.MountUnsafe, match="cannot be made private"):
+        mm.make_private_file(str(env))

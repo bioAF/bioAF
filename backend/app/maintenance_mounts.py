@@ -15,6 +15,7 @@ effective access is proved by a child running as each intended user before succe
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -232,6 +233,11 @@ def make_private_file(path: str) -> None:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise MountUnsafe(f"{path} is not a regular file")
         os.fchmod(fd, 0o600)
+    except OSError as exc:
+        # A read-only or foreign-owned file (EROFS, EPERM): the documented unsafe-mount failure, not a traceback.
+        raise MountUnsafe(
+            f"{path} cannot be made private ({errno.errorcode.get(exc.errno, type(exc).__name__)})"
+        ) from None
     finally:
         os.close(fd)
 

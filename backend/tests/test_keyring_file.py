@@ -293,3 +293,19 @@ def test_a_generated_key_never_lands_in_a_readable_file(host):
     env.chmod(0o644)
     assert kf.prepare(env, keys, may_generate=lambda: True) == "generated"
     assert stat.S_IMODE(env.stat().st_mode) == 0o600
+
+
+def test_a_key_that_cannot_be_written_privately_is_a_persistence_failure(host, monkeypatch):
+    """Review round 3: an fchmod or write error while appending a key is KeyPersistFailed (73), not a traceback."""
+    import errno
+
+    env, keys = host
+    env.write_text("POSTGRES_USER=bioaf\n")
+
+    def refuse(fd, mode):
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(kf.os, "fchmod", refuse)
+    with pytest.raises(kf.KeyPersistFailed):
+        kf.prepare(env, keys, may_generate=lambda: True)
+    assert kf.read_keyring(env) is None

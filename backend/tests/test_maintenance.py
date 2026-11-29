@@ -215,3 +215,24 @@ def test_an_unsafe_host_env_stops_init_before_any_key_work():
 
     steps = Unsafe(record=_record("completed"))
     assert m.main(["prepare"], steps=steps) == m.EX_CANTCREAT
+
+
+def test_a_read_only_host_env_exits_with_the_unsafe_mount_code(tmp_path, monkeypatch):
+    """Review round 3 (P2): through the real keys step, an EROFS from fchmod exits 73, not a traceback."""
+    import errno
+
+    from app import maintenance_mounts as mm
+
+    env = tmp_path / ".env"
+    env.write_text("X=1\n")
+    monkeypatch.setattr(m, "HOST_ENV", env)
+
+    def refuse(fd, mode):
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(mm.os, "fchmod", refuse)
+
+    class RealKeys(FakeSteps):
+        keys = m.SystemSteps.keys
+
+    assert m.main(["prepare"], steps=RealKeys(record=_record("completed"))) == m.EX_CANTCREAT
