@@ -126,3 +126,34 @@ def test_cellxgene_serves_as_the_service_identity_with_its_own_home():
     assert _user(final) == SERVICE_IDENTITY
     assert 'ENTRYPOINT ["cellxgene"]' in final["lines"]
     assert any("/home/cellxgene" in line and "65532" in line for line in final["lines"] if line.startswith("RUN"))
+
+
+# --- development Compose (review round 1, P2) ---------------------------------------------------------------------
+
+DEV = yaml.safe_load((REPO / "docker" / "docker-compose.dev.yml").read_text())["services"]
+
+
+def test_development_has_an_explicit_migration_owner_the_backend_waits_for():
+    migrate = DEV["backend-migrate"]
+    assert migrate["command"] == ["python", "-m", "app.schema_upgrade", "run"]
+    assert migrate["depends_on"]["postgres"] == {"condition": "service_healthy"}
+    assert DEV["backend"]["depends_on"]["backend-migrate"] == {"condition": "service_completed_successfully"}
+    # The backend's schema gate reads the record the migration wrote, so both see the same status directory.
+    status = {v for v in migrate["volumes"] if v.endswith(":/app/update-status")}
+    assert status and status <= set(DEV["backend"]["volumes"])
+    assert any(v.endswith(":/app/alembic") for v in migrate["volumes"])
+
+
+def test_the_serving_image_carries_service_owned_status_and_backup_paths_for_named_volumes():
+    lines = [line for line in BACKEND_STAGES["serving"]["lines"] if line.startswith("RUN")]
+    assert any("/app/update-status" in line and "65532" in line for line in lines)
+    assert any("/app/backups" in line and "65532" in line and "0700" in line for line in lines)
+
+
+def test_the_backend_image_builds_on_any_host_architecture():
+    # The amd64 Terraform binary is verified by signature and hash, never executed during the build, so development
+    # builds on arm64 hosts still work; the Build workflow executes it on amd64.
+    terraform = next(
+        s for s in _stages((REPO / "docker" / "Dockerfile.backend").read_text()) if s["name"] == "terraform"
+    )
+    assert not any("/out/terraform version" in line for line in terraform["lines"])

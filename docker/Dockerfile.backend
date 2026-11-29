@@ -7,7 +7,8 @@
 # Verified before extraction, in a stage of its own so curl, unzip and gnupg never reach the image: the SHA256SUMS
 # file must carry a valid signature whose primary key is HashiCorp Security's reviewed fingerprint (the key is
 # committed in release-keys/hashicorp-security.asc), the zip must match that signed list, and it must also match the hash
-# recorded in docker/image-inputs.json.
+# recorded in docker/image-inputs.json. The binary is not executed here (it is amd64, and development builds run on any
+# host); the Build workflow runs it on amd64.
 FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS terraform
 ARG TERRAFORM_SHA256=0566a24f5332098b15716ebc394be503f4094acba5ba529bf5eb0698ed5e2a90
 ARG HASHICORP_FINGERPRINT=C874011F0AB405110D02105534365D9472D7468F
@@ -26,8 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     grep -Eq "^\[GNUPG:\] VALIDSIG .* ${HASHICORP_FINGERPRINT}$" verify.status && \
     grep -E "  ${zip}$" "terraform_1.10.5_SHA256SUMS" | sha256sum -c - && \
     echo "${TERRAFORM_SHA256}  ${zip}" | sha256sum -c - && \
-    unzip "$zip" terraform -d /out && \
-    /out/terraform version
+    unzip "$zip" terraform -d /out
 
 # The application environment both targets share: system libraries, tools, the locked Python environment and the
 # source. Root-owned and read-only to the service identity.
@@ -104,6 +104,9 @@ FROM application AS serving
 # A private home for the service identity (SDK and tool caches); the application tree stays read-only.
 ENV HOME=/home/bioaf
 RUN install -d -o 65532 -g 65532 -m 0700 /home/bioaf
+# Where a named volume can be mounted with the service identity's ownership (development Compose). Production bind-
+# mounts update-status from the host, and only backend-init mounts the recovery backups.
+RUN install -d -o 65532 -g 65532 -m 0755 /app/update-status && install -d -o 65532 -g 65532 -m 0700 /app/backups
 USER 65532:65532
 
 EXPOSE 8000
