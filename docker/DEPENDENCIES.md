@@ -27,7 +27,7 @@ return are covered the same way as Dockerfiles.
 ## Selected foundations still pending
 
 The application images are moving to Docker Hardened Images (DHI) Community bases: Python 3.12 (Debian) for the
-backend, gateway and maintenance image, Node 24 for the frontend and Python 3.11 for cellxgene. bioAF consumes only
+backend, gateway and maintenance image, Node 26 for the frontend and Python 3.11 for cellxgene. bioAF consumes only
 public, digest-pinned GHCR copies of those bases, published by the isolated
 [base image copy workflow](../.github/workflows/base-images.yml), so no build (including fork and Dependabot pull
 requests and customer cloud builds) needs a DHI account. Until the copies exist, the affected entries stay

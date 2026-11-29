@@ -118,7 +118,7 @@ The host management script is separate from the in-session `bioaf` command. See
 
 ## Development Setup
 
-The project uses Python 3.12, PostgreSQL 16 and Node 20. Backend dependencies are declared in
+The project uses Python 3.12, PostgreSQL 16 and Node 26. Backend dependencies are declared in
 `backend/pyproject.toml` and pinned in `backend/uv.lock`; frontend dependencies are pinned in
 `frontend/package-lock.json`.
 

@@ -1,7 +1,7 @@
 # Development Guide
 
 Read [Contributing](../CONTRIBUTING.md) and the [AI Guides](../ai_guides/README.md) first. Use Python 3.12,
-PostgreSQL 16 and Node 20, matching the repository's CI and container builds. Backend tooling uses uv 0.13.5.
+PostgreSQL 16 and Node 26, matching the repository's CI and container builds. Backend tooling uses uv 0.13.5.
 
 ## Start the Development Stack
 

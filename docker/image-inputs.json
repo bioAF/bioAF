@@ -46,18 +46,18 @@
       "status": "pinned"
     },
     {
-      "name": "node-24-alpine",
-      "reference": "node:24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5",
-      "amd64_digest": "sha256:d8d97e479cdc64f052f81f129362168717c59783ade8dcc1abd22e1cca8dbd7c",
+      "name": "node-26-alpine",
+      "reference": "node:26.13.1-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5",
+      "amd64_digest": "sha256:a90bda2938f2b57112d94ee2e3722c5346efca76e4a034042b5223197567a16c",
       "source_owner": "Docker Official Images (node)",
-      "version": "Node.js 24.22.3 LTS, Alpine 3.24",
+      "version": "Node.js 26.13.1 LTS, Alpine 3.24",
       "kind": "base",
       "consumers": [
         "docker/Dockerfile.frontend"
       ],
-      "support_horizon": "Node 24 LTS to 2028-04-30",
+      "support_horizon": "Node 26 LTS to 2029-04-30",
       "status": "interim",
-      "status_reason": "The selected foundation is the public GHCR copy of DHI Community Node 24; the frontend switches when the copy workflow has published it."
+      "status_reason": "The selected foundation is the public GHCR copy of DHI Community Node 26; the frontend switches when the copy workflow has published it."
     },
     {
       "name": "python-3.11-slim",

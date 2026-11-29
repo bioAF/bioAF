@@ -77,7 +77,7 @@ class FakeRegistry:
 def test_the_manifest_names_every_selected_base_and_only_bioaf_targets(tool):
     entries = tool.load(REPO)
     names = {e["name"] for e in entries}
-    assert {"python-3.12-dev", "python-3.12", "node-24-dev", "node-24", "python-3.11-dev", "python-3.11"} <= names
+    assert {"python-3.12-dev", "python-3.12", "node-26-dev", "node-26", "python-3.11-dev", "python-3.11"} <= names
     for e in entries:
         assert _registry(e["upstream"]) == "dhi.io", e
         assert re.fullmatch(r"ghcr\.io/bioaf/base-[a-z0-9-]+:[\w.-]+", e["target"]), e
