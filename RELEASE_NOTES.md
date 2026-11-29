@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.11.57
+
+### Dependencies
+
+- Bump @dagrejs/dagre from 2.0.4 to 3.1.4 in /frontend (frontend).
+
 ## v2026.11.56
 
 ### Dependencies
