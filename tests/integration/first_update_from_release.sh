@@ -14,15 +14,21 @@
 #      503 maintenance with the reason, and once the cause is fixed the NEW ./bioaf retries with the
 #      target image already installed and completes.
 #
-# Needs Docker, the OLD_TAG images (ghcr.io/bioaf/bioaf-{backend,frontend}:OLD_TAG) and a candidate
-# backend image built from this checkout:
+# Needs Docker, the OLD_TAG images (ghcr.io/bioaf/bioaf-{backend,frontend}:OLD_TAG) and candidate backend and
+# backend-init images built from this checkout:
 #   docker build --platform linux/amd64 -f docker/Dockerfile.backend -t bioaf-candidate-backend:plan9 backend
-#   tests/integration/first_update_from_release.sh v2026.11.7 bioaf-candidate-backend:plan9
+#   docker build --platform linux/amd64 -f docker/Dockerfile.backend --target maintenance \
+#     -t bioaf-candidate-backend-init:plan9 backend
+#   tests/integration/first_update_from_release.sh v2026.11.7 bioaf-candidate-backend:plan9 bioaf-candidate-backend-init:plan9
+# From plan 05C on, the candidate's database upgrade runs in backend-init (the old updater's own `alembic upgrade
+# head` in the new, non-root backend then finds nothing to do).
 # Uses host ports 80 and 443 (the release's nginx). Leaves nothing running.
 set -euo pipefail
 
 OLD_TAG="${1:-v2026.11.7}"
 CANDIDATE_IMAGE="${2:-bioaf-candidate-backend:plan9}"
+# Plan 05C: the candidate's Compose file runs backend-init (the maintenance target) before the backend.
+CANDIDATE_INIT_IMAGE="${3:-bioaf-candidate-backend-init:plan9}"
 CANDIDATE_VERSION="9999.0.0"
 REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 CANDIDATE_COMMIT="$(git -C "$REPO" rev-parse HEAD)"
@@ -32,6 +38,7 @@ say() { printf '\n=== %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 docker tag "$CANDIDATE_IMAGE" "ghcr.io/bioaf/bioaf-backend:v$CANDIDATE_VERSION"
+docker tag "$CANDIDATE_INIT_IMAGE" "ghcr.io/bioaf/bioaf-backend-init:v$CANDIDATE_VERSION"
 docker tag "ghcr.io/bioaf/bioaf-frontend:$OLD_TAG" "ghcr.io/bioaf/bioaf-frontend:v$CANDIDATE_VERSION"
 
 install_release() {
