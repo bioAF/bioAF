@@ -556,3 +556,12 @@ KEY=yQWeSjhut-D91YUcqvDUfQ62wQHNq1G3vUstCSJpk9U=
     [ "$status" -eq 0 ]
     grep -qx 'BIOAF_ENCRYPTION_KEYS=' "$BIOAF_ROOT/docker/.env"
 }
+
+@test "generate-env writes docker/.env private to the operator (0600)" {
+    command -v openssl >/dev/null 2>&1 || skip "openssl required"
+    cd "$BIOAF_ROOT"
+    rm -f docker/.env
+    run bash install.sh generate-env --non-interactive
+    [ "$status" -eq 0 ]
+    [ "$(stat -c %a docker/.env 2>/dev/null || stat -f %Lp docker/.env)" = 600 ]
+}

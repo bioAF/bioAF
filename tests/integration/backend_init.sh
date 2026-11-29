@@ -89,6 +89,7 @@ rc=0; init bootstrap || rc=$?
 check "bootstrap exits 0 (got $rc)" [ "$rc" = 0 ]
 key_lines=$(as_root "grep -c '^BIOAF_ENCRYPTION_KEYS=' /h/docker/.env" || true)
 check "exactly one key appended to .env" [ "$key_lines" = 1 ]
+check "docker/.env is the operator's, 0600" as_root "[ \"\$(stat -c %u:%a /h/docker/.env)\" = $OPERATOR:600 ]"
 check "projection is root:65532 0440 in a root:65532 0750 directory" \
   as_root '[ "$(stat -c %u:%g:%a /k/encryption-keys)" = 0:65532:440 ] && [ "$(stat -c %u:%g:%a /k)" = 0:65532:750 ]'
 check "projection equals the persisted keyring" \

@@ -222,6 +222,20 @@ def check_readable(path: str, *, probe: Probe) -> None:
         raise MountUnsafe(f"{path} is not readable by the service identity")
 
 
+def make_private_file(path: str) -> None:
+    """The host's docker/.env: kept with its owner, 0600 (it holds the keyring and other secrets)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise MountUnsafe(f"{path} is missing or a symbolic link") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise MountUnsafe(f"{path} is not a regular file")
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
 def owner_of_file(path: str) -> tuple[int, int]:
     """The host operator: the owner of the mounted docker/.env, checked without following a link."""
     try:

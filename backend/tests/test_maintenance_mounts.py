@@ -171,3 +171,15 @@ def test_an_entry_beyond_the_contract_fails_preparation(tree):
         mm.prepare_shared(
             _shared(tree)[:1], operator_uid=OPERATOR, tools=FakeTools(getfacl_override=extra), probe=FakeProbe()
         )
+
+
+def test_the_host_env_file_is_made_private_to_its_owner(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("BIOAF_ENCRYPTION_KEYS=x\n")
+    env.chmod(0o664)
+    mm.make_private_file(str(env))
+    assert oct(env.stat().st_mode & 0o777) == "0o600"
+    link = tmp_path / "link"
+    link.symlink_to(env)
+    with pytest.raises(mm.MountUnsafe):
+        mm.make_private_file(str(link))

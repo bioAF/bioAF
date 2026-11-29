@@ -145,6 +145,7 @@ class SystemSteps:
         from app.config import settings
 
         operator = mm.owner_of_file(str(HOST_ENV))
+        mm.make_private_file(str(HOST_ENV))
         mm.prepare_shared(
             [
                 mm.Shared(settings.update_requests_dir),
