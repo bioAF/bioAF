@@ -489,6 +489,50 @@ with_init() { echo "sha256:$1" > "$FAKE_IDS/backend-init"; }
     images "sha256:b1 ghcr.io/bioaf/bioaf-backend:v1" "sha256:f1 ghcr.io/bioaf/bioaf-frontend:v1" \
         "sha256:i1 ghcr.io/bioaf/bioaf-backend-init:v1"
     running b1 f1; with_init i1; lib deploy_record_generation v1
-    has_ref i1 backend-init:gen-b1-f1
+    has_ref i1 backend-init:gen-b1-f1-i1
+    has_ref b1 backend:gen-b1-f1-i1
     [ "$(state "d['current']['images_present']")" = "True" ]
+}
+
+
+# --- review round 2 (P2): the maintenance image is part of a generation's identity -------------------------------
+
+@test "a changed backend-init image alone is a new generation, keeping the old one as previous" {
+    running b1 f1; with_init i1; lib deploy_record_running v1.0.0
+    with_init i2; lib deploy_record_running v1.0.1
+    [ "$(state "d['current']['backend_init']")" = "sha256:i2" ]
+    [ "$(state "d['previous']['backend_init']")" = "sha256:i1" ]
+    [ "$(state "d['previous']['backend']")" = "sha256:b1" ]
+    [ "$(state "d['current']['local_tag']")" != "$(state "d['previous']['local_tag']")" ]
+}
+
+@test "recording a generation's backend-init image for the first time only enriches it" {
+    running b1 f1; lib deploy_record_running v1.0.0
+    with_init i1; lib deploy_record_running v1.0.0
+    [ "$(state "d['current']['backend_init']")" = "sha256:i1" ]
+    [ "$(state "d['current']['local_tag']")" = "gen-b1-f1-i1" ]
+    [ "$(state "d['previous']")" = "None" ]
+}
+
+@test "returning to the previous backend-init image is a rollback, not a third generation" {
+    running b1 f1; with_init i1; lib deploy_record_running v1.0.0
+    with_init i2; lib deploy_record_running v1.0.1
+    with_init i1; lib deploy_record_running gen-b1-f1-i1
+    [ "$(state "d['current']['backend_init']")" = "sha256:i1" ]
+    [ "$(state "d['previous']['backend_init']")" = "sha256:i2" ]
+    [ "$(state "d['current']['tag']")" = "v1.0.0" ]
+}
+
+@test "generations that differ only in backend-init keep separate tags, so both init images survive" {
+    tag_docker
+    images "sha256:b1 ghcr.io/bioaf/bioaf-backend:v1" "sha256:f1 ghcr.io/bioaf/bioaf-frontend:v1" \
+        "sha256:i1 ghcr.io/bioaf/bioaf-backend-init:v1" "sha256:i2 -"
+    running b1 f1; with_init i1; lib deploy_record_generation v1
+    rebuild i2 backend-init:v1                # the version tag leaves i1
+    with_init i2; lib deploy_record_generation v1
+    has_ref i1 backend-init:gen-b1-f1-i1
+    has_ref i2 backend-init:gen-b1-f1-i2
+    has_ref b1 backend:gen-b1-f1-i1
+    has_ref b1 backend:gen-b1-f1-i2
+    [ "$(state "d['previous']['images_present']")" = "True" ]
 }

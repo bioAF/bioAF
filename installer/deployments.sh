@@ -4,12 +4,13 @@
 # Sourced by ./bioaf. Every operation that changes what runs (update, build, setup) takes the lock first, so
 # two of them never overlap, and records generations in host-state/deployments.json:
 #
-#   current    the backend and frontend images running now, by immutable image ID, with the tag they ran under
+#   current    the backend, frontend and backend-init images running now, by immutable image ID, with the tag
+#              they ran under (a release before backend-init records only the pair)
 #   previous   the generation before it (the rollback images)
-#   local_tag  on current and previous: gen-<backend12>-<frontend12>, a tag both of the generation's images carry
+#   local_tag  on current and previous: gen-<backend12>-<frontend12>[-<init12>], a tag the generation's images carry
 #              (deploy_sync_generation_tags). An image ID does not keep an image: Docker's containerd store deletes
 #              one as soon as its last tag moves, even while it runs. The tag keeps it, and names it for a rollback
-#              (BIOAF_IMAGE_TAG=<local_tag>). images_present says whether both images were on the host when last
+#              (BIOAF_IMAGE_TAG=<local_tag>). images_present says whether its images were all on the host when last
 #              checked; a generation without them is kept in the record (its recovery set) but is no rollback.
 #   candidate  an operation that started and has not yet run its images (update, build or setup, and its tag);
 #              still present at the next operation means that one was interrupted or failed
@@ -128,9 +129,29 @@ if record.get("format") != 1:
     sys.exit(2)
 
 def local_tag(generation):
-    """The generation's own tag: gen-<backend12>-<frontend12> (image IDs without their sha256: prefix)."""
+    """The generation's own tag: gen-<backend12>-<frontend12>[-<init12>] (image IDs without their sha256: prefix)."""
     short = lambda image_id: image_id.split(":")[-1][:12]
-    return f"gen-{short(generation['backend'])}-{short(generation['frontend'])}"
+    tag = f"gen-{short(generation['backend'])}-{short(generation['frontend'])}"
+    return f"{tag}-{short(generation['backend_init'])}" if generation.get("backend_init") else tag
+
+
+def same_generation(generation, backend, frontend, init):
+    """The running images are this generation: the same pair, and the same backend-init image once one is recorded.
+
+    A generation recorded without its backend-init image (a release before it, or a record made before it was
+    recorded) is the same generation when its pair matches: recording the image then only enriches it.
+    """
+    if not generation or (generation.get("backend"), generation.get("frontend")) != (backend, frontend):
+        return False
+    return not init or not generation.get("backend_init") or generation["backend_init"] == init
+
+
+def enrich(generation, init):
+    if init and not generation.get("backend_init"):
+        generation["backend_init"] = init
+        generation["local_tag"] = local_tag(generation)
+        return True
+    return False
 
 
 if change == "candidate":
@@ -145,16 +166,12 @@ elif change == "running":
     tag, backend, frontend, *rest = args
     init = rest[0] if rest else None
     current = record.get("current")
-    if current and current.get("backend") == backend and current.get("frontend") == frontend:
-        if init and current.get("backend_init") != init:
-            current["backend_init"] = init  # the same pair, now with its maintenance image recorded
-        elif record.get("candidate") is None:
+    if same_generation(current, backend, frontend, init):
+        if not enrich(current, init) and record.get("candidate") is None:
             sys.exit(0)  # nothing changed: the file is not rewritten
-    elif (previous := record.get("previous")) and (previous.get("backend"), previous.get("frontend")) == (
-        backend,
-        frontend,
-    ):
+    elif same_generation(previous := record.get("previous"), backend, frontend, init):
         # A rollback: the previous generation runs again. The two swap, each keeping its tag and recovery set.
+        enrich(previous, init)
         record["current"], record["previous"] = previous, current
     else:
         candidate = record.get("candidate") or {}
@@ -352,9 +369,10 @@ for generation in ("current", "previous"):
     g = record.get(generation) or {}
     if g.get("backend") and g.get("frontend"):
         short = lambda image_id: image_id.split(":")[-1][:12]
+        tag = f"gen-{short(g['backend'])}-{short(g['frontend'])}"
         print(
             generation,
-            f"gen-{short(g['backend'])}-{short(g['frontend'])}",
+            f"{tag}-{short(g['backend_init'])}" if g.get("backend_init") else tag,
             g["backend"],
             g["frontend"],
             g.get("backend_init") or "-",
