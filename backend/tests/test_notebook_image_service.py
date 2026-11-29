@@ -148,6 +148,35 @@ def test_the_build_fails_when_a_basilisk_environment_points_into_home():
     assert "-lname '/home/*'" in guard and "pyvenv.cfg" in guard
 
 
+BASILISK_PYTHONS = ("3.9.23", "3.11.13", "3.12.11", "3.13.3", "3.14.10")
+
+
+def test_basilisk_pythons_are_prebuilt_and_never_compiled():
+    """zellkonverter 1.24 asks basilisk for these exact Pythons, and pyenv compiled each from source with LTO
+    (~45-60 minutes of a ~100-minute build). They are installed as hash-checked prebuilt interpreters, each
+    named to basilisk, and pyenv is disabled so a version the recipe misses fails the build instead of
+    compiling silently."""
+    import json
+    from pathlib import Path
+
+    from app.services import scrna_recipe
+
+    assert scrna_recipe.BASILISK_PYTHONS == BASILISK_PYTHONS
+    bioc_at = DOCKERFILE_CONTENT.index("BiocManager::install(version=")
+    head = DOCKERFILE_CONTENT[:bioc_at]
+    assert "BASILISK_NO_PYENV=1" in head
+    install = next(s for s in head.split("\nRUN ") if "uv python install" in s)
+    for version in BASILISK_PYTHONS:
+        assert version in install
+        major_minor = ".".join(version.split(".")[:2])
+        var = "BASILISK_CUSTOM_PYTHON_" + version.replace(".", "_")
+        path = f"/opt/bioaf-basilisk-python/cpython-{version}-linux-x86_64-gnu/bin/python{major_minor}"
+        assert f"{var}={path}" in head
+    inputs = json.loads((Path(__file__).resolve().parents[2] / "docker" / "image-inputs.json").read_text())
+    uv = next(e for e in inputs["images"] if e["name"] == "uv-scientific")
+    assert f"COPY --from={uv['reference']} /uv /usr/local/bin/uv" in head
+
+
 def test_dockerfile_builds_hdf5r_against_system_hdf5():
     """hdf5r must link the system HDF5 (libhdf5-dev, on the runtime linker path),
     not the base image's conda HDF5 (libhdf5_hl.so.310, which is not). Building it

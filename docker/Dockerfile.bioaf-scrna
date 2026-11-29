@@ -85,9 +85,22 @@ RUN R -e "remotes::install_github('immunogenomics/presto', ref='${PRESTO_REF}', 
 # install and refuses to build it later, so setting it afterwards failed the prewarm below.
 ENV BASILISK_USE_SYSTEM_DIR=1
 
-# Bioconductor 3.24's basilisk builds those environments as virtualenvs on a pyenv Python installed under
-# $HOME. The notebook pod mounts its home volume over /home/jovyan, so an interpreter installed there is
-# hidden at runtime and readH5AD fails in every session. HOME is a fixed image path for this install only.
+# Prebuilt interpreters for basilisk, installed by uv (which checks each download against its recorded
+# SHA-256) instead of compiled by pyenv. BASILISK_NO_PYENV makes a version missing here fail the
+# zellkonverter install, which the package check below then reports, rather than compile silently.
+COPY --from=ghcr.io/astral-sh/uv:0.13.8@sha256:5cc1805e2426484abca4ad46ea783bab281fdb225fd82d8ce6d66a81254bac85 /uv /usr/local/bin/uv
+RUN UV_PYTHON_INSTALL_DIR=/opt/bioaf-basilisk-python uv python install --no-bin --no-cache 3.9.23 3.11.13 3.12.11 3.13.3 3.14.10
+ENV BASILISK_NO_PYENV=1 \
+    BASILISK_CUSTOM_PYTHON_3_9_23=/opt/bioaf-basilisk-python/cpython-3.9.23-linux-x86_64-gnu/bin/python3.9 \
+    BASILISK_CUSTOM_PYTHON_3_11_13=/opt/bioaf-basilisk-python/cpython-3.11.13-linux-x86_64-gnu/bin/python3.11 \
+    BASILISK_CUSTOM_PYTHON_3_12_11=/opt/bioaf-basilisk-python/cpython-3.12.11-linux-x86_64-gnu/bin/python3.12 \
+    BASILISK_CUSTOM_PYTHON_3_13_3=/opt/bioaf-basilisk-python/cpython-3.13.3-linux-x86_64-gnu/bin/python3.13 \
+    BASILISK_CUSTOM_PYTHON_3_14_10=/opt/bioaf-basilisk-python/cpython-3.14.10-linux-x86_64-gnu/bin/python3.14
+
+# Bioconductor 3.24's basilisk builds those environments as virtualenvs on the interpreters above, and
+# reticulate otherwise keeps its Python state under $HOME. The notebook pod mounts its home volume over
+# /home/jovyan, so anything installed there is hidden at runtime (readH5AD failed in every session when
+# pyenv's Pythons lived there). HOME is a fixed image path for this install only.
 #
 # R / Bioconductor: pinned release, single-cell, bulk DE, enrichment, annotation
 RUN HOME=/opt/bioaf-basilisk-python R -e "BiocManager::install(version='${BIOC_VERSION}', update=FALSE, ask=FALSE); BiocManager::install(c('SingleCellExperiment','scater','scran','scuttle','glmGamPoi','batchelor','DropletUtils','SingleR','celldex','zellkonverter','DESeq2','edgeR','limma','clusterProfiler','fgsea','ComplexHeatmap','EnhancedVolcano','org.Hs.eg.db','org.Mm.eg.db','AnnotationDbi'), update=FALSE, ask=FALSE)"

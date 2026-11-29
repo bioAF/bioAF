@@ -99,9 +99,11 @@ RUN R -e "remotes::install_github('immunogenomics/presto', ref='${PRESTO_REF}', 
 # install and refuses to build it later, so setting it afterwards failed the prewarm below.
 ENV BASILISK_USE_SYSTEM_DIR=1
 
-# Bioconductor 3.24's basilisk builds those environments as virtualenvs on a pyenv Python installed under
-# $HOME. The notebook pod mounts its home volume over /home/jovyan, so an interpreter installed there is
-# hidden at runtime and readH5AD fails in every session. HOME is a fixed image path for this install only.
+__BASILISK_PYTHONS__
+# Bioconductor 3.24's basilisk builds those environments as virtualenvs on the interpreters above, and
+# reticulate otherwise keeps its Python state under $HOME. The notebook pod mounts its home volume over
+# /home/jovyan, so anything installed there is hidden at runtime (readH5AD failed in every session when
+# pyenv's Pythons lived there). HOME is a fixed image path for this install only.
 #
 # R / Bioconductor: pinned release, single-cell, bulk DE, enrichment, annotation
 RUN HOME=/opt/bioaf-basilisk-python R -e "BiocManager::install(version='${BIOC_VERSION}', update=FALSE, ask=FALSE); BiocManager::install(c('SingleCellExperiment','scater','scran','scuttle','glmGamPoi','batchelor','DropletUtils','SingleR','celldex','zellkonverter','DESeq2','edgeR','limma','clusterProfiler','fgsea','ComplexHeatmap','EnhancedVolcano','org.Hs.eg.db','org.Mm.eg.db','AnnotationDbi'), update=FALSE, ask=FALSE)"
@@ -154,6 +156,33 @@ RUN jupyter kernelspec list | grep -qi '\\bir\\b' || (echo 'ERROR: IRkernel spec
 RUN python -c "import scanpy, anndata, scvi, muon, harmonypy, scanorama, scrublet, celltypist, decoupler, gseapy, scvelo; print('Python deps ok')"
 
 """
+
+# The exact Pythons zellkonverter 1.24 (Bioconductor 3.24) asks basilisk for. Without them basilisk has pyenv
+# compile each from source with LTO, ~45-60 minutes of the build. Move these with BIOC_VERSION.
+BASILISK_PYTHONS = ("3.9.23", "3.11.13", "3.12.11", "3.13.3", "3.14.10")
+# uv's python-build-standalone index carries every version above (0.13.5, the backend's pin, lacks 3.14.10).
+UV_IMAGE = "ghcr.io/astral-sh/uv:0.13.8@sha256:5cc1805e2426484abca4ad46ea783bab281fdb225fd82d8ce6d66a81254bac85"
+BASILISK_PYTHON_DIR = "/opt/bioaf-basilisk-python"
+
+
+def _basilisk_pythons() -> str:
+    env = " \\\n    ".join(
+        f"BASILISK_CUSTOM_PYTHON_{v.replace('.', '_')}="
+        f"{BASILISK_PYTHON_DIR}/cpython-{v}-linux-x86_64-gnu/bin/python{'.'.join(v.split('.')[:2])}"
+        for v in BASILISK_PYTHONS
+    )
+    return (
+        "# Prebuilt interpreters for basilisk, installed by uv (which checks each download against its recorded\n"
+        "# SHA-256) instead of compiled by pyenv. BASILISK_NO_PYENV makes a version missing here fail the\n"
+        "# zellkonverter install, which the package check below then reports, rather than compile silently.\n"
+        f"COPY --from={UV_IMAGE} /uv /usr/local/bin/uv\n"
+        f"RUN UV_PYTHON_INSTALL_DIR={BASILISK_PYTHON_DIR} uv python install --no-bin --no-cache "
+        f"{' '.join(BASILISK_PYTHONS)}\n"
+        f"ENV BASILISK_NO_PYENV=1 \\\n    {env}\n"
+    )
+
+
+DOCKERFILE_CONTENT = DOCKERFILE_CONTENT.replace("__BASILISK_PYTHONS__", _basilisk_pythons())
 
 # RStudio Server, the notebook user and the capability check come from the shared runtime contract
 # (plan 03.5B), so this image and notebook EnvironmentVersions are held to the same proof.

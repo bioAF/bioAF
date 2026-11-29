@@ -132,3 +132,29 @@ async def test_a_failed_submission_releases_its_own_operation(session, admin_use
         .first()
     )
     assert (latest.status, latest.exclusive_slot) == ("failed", None)
+
+
+@pytest.mark.asyncio
+async def test_the_scientific_image_build_gets_four_hours(session, admin_user):
+    """The scientific image's builds ran ~100 minutes and one timed out at the old 2h limit (Cloud Build
+    17da2361, 2026-11-29). The cloud timeout leaves headroom for slow builders on both providers."""
+    from app.services import notebook_image_service
+
+    platform = AsyncMock()
+    platform.cloud_provider = "gcp"
+    platform.build_sa = "sa@x"
+    platform.config = {"region": "us-central1", "project_id": "p"}
+    await notebook_image_service._set_config(session, "working_bucket_name", "bioaf-working-x")
+    await session.commit()
+
+    submitted = {}
+    provider = AsyncMock()
+    provider.submit_build = lambda *a, **k: submitted.update(k) or "build-t"
+    with (
+        patch.object(notebook_image_service, "_upload_build_context", AsyncMock(return_value="ctx.tgz")),
+        patch.object(notebook_image_service, "resolve_image_credentials", AsyncMock(return_value=object())),
+        patch.object(notebook_image_service, "get_image_build_provider", return_value=provider),
+    ):
+        await notebook_image_service.submit_image_build(session, platform, admin_user.id)
+
+    assert submitted["timeout"] == "14400s"

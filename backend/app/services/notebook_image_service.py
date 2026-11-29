@@ -192,7 +192,8 @@ async def submit_image_build(session: AsyncSession, platform: ImagePlatform, use
             context_object_uri=context_uri,
             image_uri=image_uri,
             build_sa=build_sa,
-            timeout="7200s",
+            # ~100 minutes on E2_HIGHCPU_8; one build passed 2h (Cloud Build 17da2361). Headroom on both clouds.
+            timeout="14400s",
         )
     except Exception:
         if created:
