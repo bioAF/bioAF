@@ -48,6 +48,7 @@ jobs:
             dependabot/github_actions/*) area="CI workflow actions" ;;
             dependabot/npm_and_yarn/*) area="frontend" ;;
             dependabot/uv/*) area="backend" ;;
+            dependabot/docker/* | dependabot/docker_compose/*) area="container images" ;;
             *)
               echo "::error::No changelog area for this Dependabot ecosystem; add one to dependabot-changelog.yml."
               exit 1
