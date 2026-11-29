@@ -47,6 +47,11 @@ def _entry(**overrides):
     return entry
 
 
+def _registry(ref: str) -> str:
+    """The registry host of an image reference (its first path segment), compared exactly."""
+    return ref.split("/", 1)[0]
+
+
 class FakeRegistry:
     """Records what the copy did; answers digests like crane would."""
 
@@ -58,7 +63,7 @@ class FakeRegistry:
         self.calls.append(("digest", ref, anonymous))
         if anonymous:
             return self.anonymous
-        return self.upstream if ref.startswith("dhi.io/") else self.copied
+        return self.upstream if _registry(ref) == "dhi.io" else self.copied
 
     def verify(self, ref):
         self.calls.append(("verify", ref))
@@ -74,7 +79,7 @@ def test_the_manifest_names_every_selected_base_and_only_bioaf_targets(tool):
     names = {e["name"] for e in entries}
     assert {"python-3.12-dev", "python-3.12", "node-24-dev", "node-24", "python-3.11-dev", "python-3.11"} <= names
     for e in entries:
-        assert e["upstream"].startswith("dhi.io/"), e
+        assert _registry(e["upstream"]) == "dhi.io", e
         assert re.fullmatch(r"ghcr\.io/bioaf/base-[a-z0-9-]+:[\w.-]+", e["target"]), e
         assert e["reviewed_digest"] is None or re.fullmatch(r"sha256:[0-9a-f]{64}", e["reviewed_digest"])
 
