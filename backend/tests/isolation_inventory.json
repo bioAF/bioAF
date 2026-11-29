@@ -4604,6 +4604,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_release_notes_assembly.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_reproduction_plan_service.py": {
    "category": "single_connection",
    "evidence": [
