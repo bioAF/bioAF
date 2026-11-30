@@ -157,7 +157,8 @@ jobs:
               found=1
               m="${m%/}"
               echo "== $m =="
-              if terraform -chdir="$m" init -backend=false -no-color -input=false \
+              # -lockfile=readonly: the committed lock must already cover this module (plan 05.5).
+              if terraform -chdir="$m" init -backend=false -lockfile=readonly -no-color -input=false \
                 && terraform -chdir="$m" validate -no-color; then
                 echo "| $m | valid |" >> "$GITHUB_STEP_SUMMARY"
               else
