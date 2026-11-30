@@ -961,6 +961,11 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_create_only_write.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_credential_exposure.py": {
    "category": "real_commit",
    "evidence": [
@@ -1487,6 +1492,16 @@
    "route": "none"
   },
   "test_exec_access_setup.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_executable_evidence.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_executable_inputs.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -3738,6 +3753,14 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_packer_pins.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_packer_template_disk.py": {
    "category": "no_database",
    "evidence": [],
@@ -5664,6 +5687,11 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_terraform_provider_locks.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_terraform_routes_interruption.py": {
    "category": "real_commit",
    "evidence": [
@@ -5683,12 +5711,36 @@
    "evidence": [],
    "route": "none"
   },
+  "test_terraform_state_guard.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
+  "test_terraform_state_protection.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_terraform_stream.py": {
    "category": "real_commit",
    "evidence": [
     "create_task"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_terraform_transcripts.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_text_fetch.py": {
    "category": "no_database",
