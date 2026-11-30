@@ -301,11 +301,12 @@ class AwsTerraformCloud(TerraformCloud):
     def review_plan(self, module_name, config, raw_plan):
         if module_name != "compute":
             return {}
-        from app.services import eks_endpoint, eks_endpoint_policy
+        from app.services import eks_endpoint_policy, terraform_plan_review
 
         _refuse_role_arn_replacement(raw_plan)
         eks_endpoint_policy.review_plan(raw_plan, config)
-        return {eks_endpoint.REVIEWED_CHANGES_KEY: eks_endpoint.change_digests(raw_plan)}
+        # The executor records the same digests for every module; returned here too for the compute check.
+        return {terraform_plan_review.REVIEWED_CHANGES_KEY: terraform_plan_review.change_digests(raw_plan)}
 
     async def review_apply(self, module_name, config, *, planned_tfvars, applying_tfvars, reviewed_plan, plan_now):
         if module_name != "compute":

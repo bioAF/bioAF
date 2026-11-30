@@ -23,6 +23,7 @@ from app.services import terraform_stream
 from app.services.bootstrap_roles import seed_builtin_roles
 from app.services.terraform_executor import TerraformExecutor, _active_processes
 from tests.support.terraform_cli import cli_fake
+from tests.support.terraform_state import reviewed
 
 
 class FakeProcess:
@@ -155,7 +156,7 @@ async def _approved_run(session, user_id, module="storage"):
         module_name=module,
         status="awaiting_confirmation",
         resources_planned=2,
-        plan_json={"resources": [{"address": "a.one"}]},
+        plan_json=reviewed({"resources": [{"address": "a.one"}]}),
     )
     session.add(run)
     await session.commit()

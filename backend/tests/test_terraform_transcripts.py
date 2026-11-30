@@ -19,6 +19,7 @@ from app.services.plan_parser import TerraformPlanParser
 from app.services.terraform_executor import TerraformExecutor
 from app.services.terraform_stream import diagnostics_message
 from tests.support.terraform_cli import terraform_cli
+from tests.support.terraform_state import reviewed
 from tests.test_terraform_executor import (
     _mock_async_process,
     _mock_subprocess_run,
@@ -82,7 +83,7 @@ async def _apply(session, version: str, name: str, plan: dict):
         module_name="storage",
         status="awaiting_confirmation",
         resources_planned=parsed["total"],
-        plan_json=parsed,
+        plan_json=reviewed(parsed, raw_plan=plan),
     )
     session.add(run)
     await session.flush()
@@ -90,6 +91,9 @@ async def _apply(session, version: str, name: str, plan: dict):
     returncode = 1 if name == "partial" else 0
 
     def cli(cmd, **kwargs):
+        # The apply plans again into its plan file; Terraform shows the same plan the review recorded.
+        if cmd[1] == "show":
+            return _mock_subprocess_run(json.dumps(plan))
         return _mock_subprocess_run("{}" if cmd[1] == "output" else "")
 
     with terraform_cli(side_effect=cli), _patch_work_dir():

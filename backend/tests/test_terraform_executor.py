@@ -1139,8 +1139,8 @@ async def test_run_init_delegates_backend_args_to_cloud_seam():
 
 
 @pytest.mark.asyncio
-async def test_run_apply_inits_workdir_and_applies_without_planfile(session):
-    """run_apply() runs terraform init + apply in a fresh work dir without tfplan."""
+async def test_run_apply_inits_workdir_and_applies_the_saved_plan_file(session):
+    """run_apply() runs terraform init, plans into tfplan, and applies exactly that file."""
     user_id = await _seed_user(session)
     await _seed_gcp_config(session, configured=True, initialized=True)
 
@@ -1189,8 +1189,8 @@ async def test_run_apply_inits_workdir_and_applies_without_planfile(session):
     assert len(captured_exec_args) >= 1
     apply_cmd = captured_exec_args[0]
     assert "apply" in apply_cmd
-    # apply must NOT reference a saved plan file
-    assert "tfplan" not in apply_cmd
+    # apply runs the saved plan file it just checked, never a fresh auto-approved apply
+    assert apply_cmd[-1] == "tfplan" and "-auto-approve" not in apply_cmd
 
 
 # ---------------------------------------------------------------------------

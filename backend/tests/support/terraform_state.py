@@ -35,3 +35,20 @@ def install(monkeypatch, root) -> StateGuardHarness:
     monkeypatch.setattr(terraform_state_guard, "state_store", lambda: harness.store)
     monkeypatch.setattr(terraform_state_guard, "terraform_binary", binary)
     return harness
+
+
+def reviewed(plan_json: dict, *, raw_plan: dict | None = None, state_version: str | None = None, binary=None) -> dict:
+    """A hand-built approved plan, carrying what ``run_plan`` now records with every plan.
+
+    That is the remote state version and Terraform binary the plan was made against, and a digest of
+    each change it showed (from ``raw_plan``, the ``terraform show -json`` output; none by default).
+    An apply refuses a plan without them. ``state_version`` None means the module had no state.
+    """
+    from app.services.terraform_executor import REMOTE_STATE_KEY
+    from app.services.terraform_plan_review import REVIEWED_CHANGES_KEY, change_digests
+
+    return {
+        **plan_json,
+        REMOTE_STATE_KEY: {"version": state_version, "binary": (binary or TEST_BINARY).token},
+        REVIEWED_CHANGES_KEY: change_digests(raw_plan or {}),
+    }
