@@ -500,3 +500,58 @@ async def test_a_destroy_applies_the_destroy_plan_file_it_checked(session, terra
     args = spawn.call_args.args
     assert args[:2] == ("terraform", "apply") and args[-1] == "tfplan" and "-auto-approve" not in args
     assert ["terraform", "plan", "-destroy", "-out=tfplan"] == plans[0][:4]
+
+
+# ---------------------------------------------------------------------------
+# A plan bioAF cannot read is never treated as an empty plan
+# ---------------------------------------------------------------------------
+
+UNREADABLE_SHOW = ["not plan json", "  ", "[]", "null"]  # "  ": Recorder reads "" as its default plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("show", UNREADABLE_SHOW)
+async def test_an_apply_whose_fresh_plan_cannot_be_read_is_refused(session, terraform_state, show):
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    await _seed_state(terraform_state, "storage", _state())
+    run = await _reviewed_plan(session, terraform_state, user_id)
+
+    with terraform_cli(side_effect=Recorder(terraform_state, show=show)), _patch_work_dir():
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_async_process(_make_apply_output(1))) as spawn:
+            await _drain(TerraformExecutor.run_apply(session=session, run_id=run.id, user_id=user_id))
+
+    assert not spawn.called
+    assert run.status == "failed" and "could not be read" in (run.error_message or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("show", UNREADABLE_SHOW)
+async def test_a_plan_that_cannot_be_read_is_not_offered_for_review(session, terraform_state, show):
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    await _seed_state(terraform_state, "storage", _state())
+
+    with terraform_cli(side_effect=Recorder(terraform_state, show=show)), _patch_work_dir():
+        run = await TerraformExecutor.run_plan(session=session, user_id=user_id, module_name="storage")
+
+    assert run.status == "failed" and "could not be read" in (run.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_a_real_no_op_plan_is_reviewed_and_applied(session, terraform_state):
+    from pathlib import Path
+
+    noop = (Path(__file__).parent / "fixtures" / "terraform_transcripts" / "1.17.2" / "noop.show.json").read_text()
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    await _seed_state(terraform_state, "storage", _state())
+    with terraform_cli(side_effect=Recorder(terraform_state, show=noop)), _patch_work_dir():
+        run = await TerraformExecutor.run_plan(session=session, user_id=user_id, module_name="storage")
+    assert run.status == "awaiting_confirmation", run.error_message
+
+    with terraform_cli(side_effect=Recorder(terraform_state, show=noop)), _patch_work_dir():
+        with patch("asyncio.create_subprocess_exec", return_value=_mock_async_process(_make_apply_output(0))):
+            await _drain(TerraformExecutor.run_apply(session=session, run_id=run.id, user_id=user_id))
+
+    assert run.status == "completed", run.error_message

@@ -376,7 +376,7 @@ async def test_run_apply_updates_resources_completed(session):
     mock_proc = _mock_async_process(apply_stdout)
 
     with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-        with terraform_cli(return_value=_mock_subprocess_run("")):
+        with terraform_cli(side_effect=mock_plan):  # the apply plans again: same plan
             with _patch_work_dir():
                 async for _ in TerraformExecutor.run_apply(session=session, run_id=plan_run.id, user_id=user_id):
                     pass
@@ -1168,6 +1168,8 @@ async def test_run_apply_inits_workdir_and_applies_the_saved_plan_file(session):
 
     def mock_init_run(cmd, **kwargs):
         captured_init_cmds.append(cmd)
+        if "show" in cmd:  # the apply plans again into tfplan: Terraform shows the reviewed plan
+            return _mock_subprocess_run(show_stdout)
         return original_mock_init
 
     async def mock_create_subprocess(*args, **kwargs):

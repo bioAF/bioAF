@@ -1305,10 +1305,19 @@ class TerraformExecutor:
         if show_result.returncode != 0:
             raise RuntimeError(f"terraform show failed: {show_result.stderr}")
 
+        # The plan is reviewed and compared from this output, so output bioAF cannot read is never taken
+        # to mean "no changes". `terraform show -json` always prints one JSON object, even for a no-op plan.
         try:
-            return json.loads(show_result.stdout)
-        except json.JSONDecodeError:
-            return {}
+            plan = json.loads(show_result.stdout)
+        except (json.JSONDecodeError, TypeError):
+            plan = None
+        if not isinstance(plan, dict):
+            raise RuntimeError(
+                "The plan Terraform wrote could not be read (`terraform show -json` did not print a plan), so its "
+                "changes could not be checked. Nothing was applied; plan again, and if this repeats check the "
+                "backend logs for the Terraform output."
+            )
+        return plan
 
     @staticmethod
     async def _run_captured(
