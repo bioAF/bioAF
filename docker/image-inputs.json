@@ -225,14 +225,19 @@
   "downloads": [
     {
       "name": "terraform",
-      "url": "https://releases.hashicorp.com/terraform/1.10.5/terraform_1.10.5_linux_amd64.zip",
-      "sha256": "0566a24f5332098b15716ebc394be503f4094acba5ba529bf5eb0698ed5e2a90",
+      "version": "1.17.2",
+      "url": "https://releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_linux_amd64.zip",
+      "sha256": "e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b",
+      "binary_sha256": "dbfef0be43ba2117481be510d3b83a2d8cdfa6ae7ec69c5aeb04b3947956ff7e",
+      "go_version": "go1.26.10",
+      "evidence": "docker/executable-evidence/terraform.json",
       "verification": "SHA256SUMS signed by HashiCorp Security, primary key C874011F0AB405110D02105534365D9472D7468F (backend/release-keys/hashicorp-security.asc), and the recorded hash",
       "consumers": [
         "docker/Dockerfile.backend"
       ],
-      "support_horizon": "Terraform >= 1.10 (native S3 state locking)",
-      "status": "pinned"
+      "support_horizon": "Terraform 1.17.x on a supported Go release; the S3 backend needs >= 1.10 (native state locking)",
+      "status": "interim",
+      "status_reason": "Partial remediation: GO-2026-6859 (Go 1.26.11), GO-2026-6974 and GO-2026-6975 (OpenTelemetry 1.47.0) remain in 1.17.2. Replace with the first 1.17.x release built with both fixes."
     },
     {
       "name": "packer",
