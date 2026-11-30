@@ -65,7 +65,7 @@ reviewed weekly; security advisories are assessed as they arrive and are not hel
 deploys automatically, and scientific EnvironmentVersions are never replaced silently.
 
 ```bash
-python3 scripts/image_inputs.py drift          # tags whose digest moved upstream (anonymous lookups; changes nothing)
+python3 scripts/image_inputs.py drift          # moved image digests and newer Terraform/Packer/plugin releases
 python3 scripts/image_inputs.py apply <name> '<repository:tag@sha256:...>' --amd64-digest sha256:...
 ```
 
@@ -105,6 +105,16 @@ installs each plugin into `PACKER_PLUGIN_PATH`, and the build checks the install
 (OpenTelemetry 1.47.0). A Packer or plugin move updates `_PACKER_VERSION`/`_PACKER_SHA256` and the plugin hash in
 `backend/app/adapters/image_build/aws.py`, `PACKER_IMAGE` and the plugin hash and template versions in
 `backend/app/services/environment_build_service.py`, the inventory entries and their evidence together.
+
+The weekly review covers these executables too. A version number or a supported Go line is not proof that an
+advisory is fixed, so the review checks both:
+
+- `drift` lists a newer stable Terraform, Packer or plugin release, and reports a failed release lookup as
+  `unknown`, never as current. Signing keys and other vendors' packages are listed as not checked.
+- Each recorded executable is scanned again with the current vulnerability database: download and verify the
+  archive, extract it, run `govulncheck -mode=binary -format json <binary> > scan.json`, then
+  `python3 scripts/executable_evidence.py verify docker/executable-evidence/<name>.json <binary> --govulncheck
+  scan.json`. A new advisory fails until it is fixed by a move or acknowledged in the evidence with a disposition.
 
 Moving Terraform:
 
