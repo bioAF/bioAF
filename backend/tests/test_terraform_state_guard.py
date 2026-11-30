@@ -26,6 +26,8 @@ from tests.support.fake_gcs import FakeClient, FakeGcs
 OLD = guard.TerraformBinary(version="1.10.5", sha256="a" * 64, path="/usr/local/bin/terraform")
 NEW = guard.TerraformBinary(version="1.17.2", sha256="b" * 64, path="/usr/local/bin/terraform")
 SECRET = "do-not-copy-this-secret-value"
+# The real reader: the suite-wide terraform_state fixture replaces the module attribute with a fixed binary.
+REAL_TERRAFORM_BINARY = guard.terraform_binary
 
 
 def _state(terraform_version="1.10.5", serial=7, lineage="3c8f2a9e-1111-4222-8333-944455556666", resources=2):
@@ -340,12 +342,21 @@ async def test_state_that_is_not_terraform_state_blocks(session, cloud):
 
 @pytest.mark.asyncio
 async def test_no_recorded_state_bucket_blocks(session, cloud):
-    seam = cloud.seam
-    config = {} if cloud.name == "gcp" else {"aws_region": "us-west-1"}
     if cloud.name != "gcp":
         pytest.skip("the AWS bucket name is derived from the account; covered by the GCP case")
     with pytest.raises(StateError, match="state bucket"):
-        await guard.protect_state(session, seam, config, "storage", binary=NEW, store=cloud.store)
+        await guard.protect_state(
+            session, cloud.seam, {"terraform_initialized": "true"}, "storage", binary=NEW, store=cloud.store
+        )
+
+
+@pytest.mark.asyncio
+async def test_before_bootstrap_there_is_no_remote_state_to_protect(session, cloud):
+    if cloud.name != "gcp":
+        pytest.skip("the AWS bucket name is derived from the account; covered by the GCP case")
+    receipt = await guard.protect_state(session, cloud.seam, {}, "foundation", binary=NEW, store=cloud.store)
+    assert receipt.kind == "no_prior_state" and receipt.state_version is None
+    assert cloud.keys() == []
 
 
 @pytest.mark.asyncio
@@ -421,7 +432,7 @@ async def test_the_binary_is_identified_by_its_own_report_and_file_hash(tmp_path
     monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
     monkeypatch.setattr(guard, "_binaries", {})
 
-    binary = await guard.terraform_binary()
+    binary = await REAL_TERRAFORM_BINARY()
 
     assert binary.version == "1.17.2"
     assert binary.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
@@ -433,11 +444,11 @@ async def test_a_replaced_binary_is_measured_again(tmp_path, monkeypatch):
     path = _fake_terraform(tmp_path, """echo '{"terraform_version":"1.10.5"}'""")
     monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
     monkeypatch.setattr(guard, "_binaries", {})
-    first = await guard.terraform_binary()
+    first = await REAL_TERRAFORM_BINARY()
     path.unlink()
     _fake_terraform(tmp_path, """echo '{"terraform_version":"1.17.2"}' # replaced""")
 
-    second = await guard.terraform_binary()
+    second = await REAL_TERRAFORM_BINARY()
 
     assert (first.version, second.version) == ("1.10.5", "1.17.2")
     assert first.sha256 != second.sha256
@@ -450,11 +461,11 @@ async def test_a_binary_that_cannot_report_its_version_blocks(tmp_path, monkeypa
     monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
     monkeypatch.setattr(guard, "_binaries", {})
     with pytest.raises(StateError, match="version"):
-        await guard.terraform_binary()
+        await REAL_TERRAFORM_BINARY()
 
 
 @pytest.mark.asyncio
 async def test_a_missing_binary_blocks(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(StateError, match="not found"):
-        await guard.terraform_binary()
+        await REAL_TERRAFORM_BINARY()

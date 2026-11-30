@@ -75,6 +75,9 @@ _active_processes: dict[int, asyncio.subprocess.Process] = {}
 # stays here, so recovery never acknowledges away a process that may still hold the state lock.
 _captured_children: dict[int | None, set[asyncio.subprocess.Process]] = {}
 
+# The plan_json key recording the remote state identity and Terraform binary a plan was made against.
+REMOTE_STATE_KEY = "remote_state"
+
 # Recorded on a run, so polling consumers keep their existing "failed" status.
 RUN_INTERRUPTED_MESSAGE = "Operation cancelled (client disconnected)"
 
@@ -143,6 +146,7 @@ class TerraformExecutor:
 
             env, cleanup = await cloud.build_provider_env(config)
             try:
+                receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
                 await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
                 config = await cloud.prepare_run(
                     session,
@@ -155,7 +159,11 @@ class TerraformExecutor:
                 run.tfvars_json = cloud.write_tfvars(work_dir, module_name, config)
                 plan_json = await TerraformExecutor._run_plan_capture(work_dir, env, targets)
                 recorded = cloud.review_plan(module_name, config, plan_json)
-                parsed = {**TerraformPlanParser.parse(plan_json), **recorded}
+                parsed = {
+                    **TerraformPlanParser.parse(plan_json),
+                    **recorded,
+                    REMOTE_STATE_KEY: {"version": receipt.state_version, "binary": receipt.binary_token},
+                }
                 if module_name == "foundation" and config.get("terraform_initialized") == "true":
                     TerraformExecutor._refuse_foundation_recreation(parsed)
 
@@ -317,6 +325,8 @@ class TerraformExecutor:
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             if not run.tfvars_json:
                 run.tfvars_json = tfvars
+            receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
+            TerraformExecutor._require_planned_state(run.plan_json, receipt)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
             config = await cloud.prepare_run(
                 session,
@@ -769,6 +779,7 @@ class TerraformExecutor:
             work_dir = await asyncio.to_thread(TerraformExecutor._prepare_work_dir, module_name, cloud.modules_dir())
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             run.tfvars_json = tfvars
+            await TerraformExecutor._protect_state(session, cloud, config, module_name)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
 
             process = await asyncio.create_subprocess_exec(
@@ -880,6 +891,7 @@ class TerraformExecutor:
         try:
             work_dir = await asyncio.to_thread(TerraformExecutor._prepare_work_dir, module_name, cloud.modules_dir())
             cloud.write_tfvars(work_dir, module_name, config)
+            await TerraformExecutor._protect_state(session, cloud, config, module_name)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
 
             output_result = await TerraformExecutor._run_captured(
@@ -1156,6 +1168,38 @@ class TerraformExecutor:
         tfvars_path = work_dir / "terraform.tfvars.json"
         tfvars_path.write_text(json.dumps(tfvars, indent=2))
         return tfvars
+
+    @staticmethod
+    async def _protect_state(session: AsyncSession, cloud: TerraformCloud, config: dict, module_name: str):
+        """Back up the module's raw remote state for this Terraform binary, or raise to block the run.
+
+        Every caller runs this before ``terraform init`` against remote state; foundation bootstrap
+        (temporary local state) does not. See app.services.terraform_state_guard.
+        """
+        from app.services import terraform_state_guard
+
+        return await terraform_state_guard.protect_state(session, cloud, config, module_name)
+
+    @staticmethod
+    def _require_planned_state(plan_json: dict | None, receipt) -> None:
+        """Refuse an apply whose reviewed plan was made against other state or another Terraform binary.
+
+        A plan recorded before this check existed carries no record and is applied as before (bioAF's
+        applies re-plan with the running binary, so no saved plan crosses Terraform versions).
+        """
+        recorded = (plan_json or {}).get(REMOTE_STATE_KEY)
+        if not isinstance(recorded, dict):
+            return
+        if recorded.get("binary") != receipt.binary_token:
+            raise StateError(
+                f"This {receipt.module} plan was made by a different Terraform binary ({recorded.get('binary')}, now "
+                f"{receipt.binary_token}). Plans are not carried across Terraform versions: plan again."
+            )
+        if recorded.get("version") != receipt.state_version:
+            raise StateError(
+                f"The {receipt.module} Terraform state changed since this plan was made, so another writer may have "
+                "changed the infrastructure. Nothing was applied: plan again and review the new plan."
+            )
 
     @staticmethod
     async def _run_init(

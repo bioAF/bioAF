@@ -175,6 +175,11 @@ async def protect_state(
     not start Terraform when it does.
     """
     bucket = cloud.state_bucket(config)
+    if not bucket and config.get("terraform_initialized") != "true":
+        # Before bootstrap there is no state bucket, so there is no remote state anywhere to protect and
+        # nowhere to keep a receipt (foundation bootstrap runs on temporary local state).
+        binary = binary or await terraform_binary()
+        return StateReceipt(module_name, "no_prior_state", "", None, None, binary.token)
     if not bucket:
         raise StateProtectionError(
             f"The Terraform state bucket is not recorded for this installation, so the {module_name} state "
