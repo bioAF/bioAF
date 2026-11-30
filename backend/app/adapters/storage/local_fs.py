@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -481,6 +482,33 @@ class LocalObjectFilesystem:
                         pass
                     os.close(staging_fd)
             self._write_metadata(dest_uri, merged)
+            st = os.stat(dest)
+            return st.st_size, self._version(st)
+
+    def write_bytes_create_only(self, uri: str, data: bytes) -> tuple[int, str]:
+        """Publish ``data`` at ``uri`` only if nothing is there; return the new (size, version).
+
+        Staged privately and linked into place, so a reader never sees a partial object and an
+        occupied key (before or during the write) raises DestinationExists, left untouched.
+        """
+        dest = self._writable(uri)
+        self._check_metadata(uri)
+        with self._key_lock(uri):
+            if os.path.lexists(dest):
+                raise DestinationExists(uri)
+            staging_fd, staged = self._stage(io.BytesIO(data), dest)
+            try:
+                try:
+                    os.link(staged, dest, src_dir_fd=staging_fd, follow_symlinks=False)
+                except FileExistsError as e:
+                    raise DestinationExists(uri) from e
+            finally:
+                try:
+                    os.unlink(staged, dir_fd=staging_fd)
+                except FileNotFoundError:
+                    pass
+                os.close(staging_fd)
+            self._clear_metadata(uri)
             st = os.stat(dest)
             return st.st_size, self._version(st)
 

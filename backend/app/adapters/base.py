@@ -432,6 +432,16 @@ class StorageProvider(ABC):
         """Upload bytes to an object, replacing any existing object."""
         raise NotImplementedError
 
+    async def write_bytes_create_only(
+        self, uri: str, data: bytes, *, content_type: str = "application/octet-stream"
+    ) -> ObjectIdentity:
+        """Publish ``data`` at ``uri`` only if nothing exists there; return the published identity.
+
+        Atomic against concurrent writers: an occupied key (before or during the write) raises
+        DestinationExists and is left untouched. A failed write never leaves a partial object.
+        """
+        raise ConditionalStorageUnsupported("create-only write")
+
     async def upload_file(
         self,
         uri: str,

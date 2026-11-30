@@ -96,6 +96,20 @@ class FakeBlob:
             raise NotFound("no such object")
         return stored.data[start : None if end is None else end + 1] if start is not None else stored.data
 
+    def upload_from_string(self, data, content_type=None, if_generation_match=None, **_kw) -> None:
+        if isinstance(data, str):
+            data = data.encode()
+        with self.gcs.lock:
+            existing = self.gcs.get(self.bucket_name, self.name)
+            if if_generation_match == 0 and existing is not None:
+                raise PreconditionFailed("object exists")
+            if if_generation_match not in (None, 0) and (
+                existing is None or existing.generation != if_generation_match
+            ):
+                raise PreconditionFailed("generation does not match")
+            stored = self.gcs.put(self.bucket_name, self.name, data, metadata=self.metadata, content_type=content_type)
+        self.generation, self.size = stored.generation, len(stored.data)
+
     def delete(self, if_generation_match: int | None = None) -> None:
         with self.gcs.lock:
             self.gcs.delete_calls.append({"key": self.name, "if_generation_match": if_generation_match})

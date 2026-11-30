@@ -104,6 +104,30 @@ class FakeS3:
         self.put(Bucket, Key, src.data, kw.get("Metadata", src.metadata), kw.get("ContentType", src.content_type))
         return {}
 
+    def put_object(self, Bucket, Key, Body, ContentType=None, Metadata=None, IfNoneMatch=None, **kw):
+        self.calls.append(("put_object", {"Key": Key, "IfNoneMatch": IfNoneMatch, **kw}))
+        if callable(self.before_publish):
+            self.before_publish()
+        if IfNoneMatch == "*" and (Bucket, Key) in self.objects:
+            raise _error("PreconditionFailed", 412, "PutObject")
+        data = Body if isinstance(Body, bytes) else Body.read()
+        obj = self.put(Bucket, Key, data, Metadata, ContentType)
+        resp = {"ETag": obj.etag}
+        if obj.version_id:
+            resp["VersionId"] = obj.version_id
+        return resp
+
+    def get_object(self, Bucket, Key, VersionId=None, IfMatch=None, **kw):
+        import io
+
+        self.calls.append(("get_object", {"Key": Key, "VersionId": VersionId}))
+        obj = self._find(Bucket, Key, VersionId)
+        if obj is None:
+            raise _error("NoSuchKey", 404, "GetObject")
+        if IfMatch is not None and IfMatch != obj.etag:
+            raise _error("PreconditionFailed", 412, "GetObject")
+        return {**self._head(obj), "Body": io.BytesIO(obj.data)}
+
     def create_multipart_upload(self, Bucket, Key, Metadata=None, ContentType=None, **kw):
         upload_id = f"mpu-{next(_ids)}"
         self.uploads[upload_id] = {"key": (Bucket, Key), "parts": {}, "metadata": Metadata, "ct": ContentType}
