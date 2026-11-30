@@ -8,8 +8,6 @@ on:
       - "frontend/**"
       - "docker/Dockerfile*"
       - "docker/docker-compose*"
-      - "docker/executable-evidence/**"
-      - "scripts/executable_evidence.py"
       - "scripts/ci/check_image_contents.py"
       - "scripts/ci/frontend_image_smoke.sh"
       - "docker/nginx.conf"
