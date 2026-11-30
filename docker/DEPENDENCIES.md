@@ -96,6 +96,16 @@ every consumer agree. The Build workflow extracts the packaged executable from t
 The current pin is Terraform 1.17.2 (go1.26.10). It is interim: GO-2026-6859 (fixed in Go 1.26.11), GO-2026-6974 and
 GO-2026-6975 (fixed in OpenTelemetry 1.47.0) remain in this release.
 
+Packer is pinned the same way: Packer 1.16.3 (go1.26.11) for the AWS CodeBuild download, the digest-pinned
+`hashicorp/packer:1.16.3` Cloud Build step on GCP (its `/bin/packer` is the same signed release binary), and the
+googlecompute 1.2.9 and amazon 1.8.4 plugins, which the templates require at exactly those versions. `packer init`
+installs each plugin into `PACKER_PLUGIN_PATH`, and the build checks the installed binary against its recorded
+`sha256` before `packer build`. All four entries are interim: Packer links the unmaintained
+`golang.org/x/crypto/openpgp` (GO-2026-5932, no fixed version), and both plugins still carry GO-2026-6974
+(OpenTelemetry 1.47.0). A Packer or plugin move updates `_PACKER_VERSION`/`_PACKER_SHA256` and the plugin hash in
+`backend/app/adapters/image_build/aws.py`, `PACKER_IMAGE` and the plugin hash and template versions in
+`backend/app/services/environment_build_service.py`, the inventory entries and their evidence together.
+
 Moving Terraform:
 
 1. Download the signed `linux_amd64` archive, check the signature and hashes as above, and extract the binary.

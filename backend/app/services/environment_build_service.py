@@ -35,13 +35,22 @@ from app.services.notebook_image_service import (
 
 logger = logging.getLogger("bioaf.environment_build")
 
+# The Packer Cloud Build step and the googlecompute plugin, pinned and recorded in docker/image-inputs.json
+# (plan 05.5). The image's /bin/packer is the signed release binary; packer init installs the plugin into the
+# workspace and its recorded binary hash is checked before packer build.
+PACKER_IMAGE = "hashicorp/packer:1.16.3@sha256:c121d98042d4a720a8028cf077aeb66f22cffaa2db26bcfaf17050ae39d859c0"
+GOOGLECOMPUTE_PLUGIN_BINARY = "packer-plugin-googlecompute_v1.2.9_x5.0_linux_amd64"
+GOOGLECOMPUTE_PLUGIN_SHA256 = "7b4fe9c8ec6ba311f838b1fe22a81cba467bfe0fa7305daee584a54ccc5f4c82"
+_PACKER_PLUGIN_DIR = "/workspace/.packer-plugins"
+_PACKER_PLUGIN_ENV = [f"PACKER_PLUGIN_PATH={_PACKER_PLUGIN_DIR}"]
+
 # Packer template for building GCE VM images with conda environments (ADR-043).
 # Stored as a string constant; written to the build context at build time.
 PACKER_VM_TEMPLATE = """\
 packer {
   required_plugins {
     googlecompute = {
-      version = ">= 1.1.0"
+      version = "= 1.2.9"
       source  = "github.com/hashicorp/googlecompute"
     }
   }
@@ -178,7 +187,7 @@ PACKER_VM_TEMPLATE_AWS = """\
 packer {
   required_plugins {
     amazon = {
-      version = ">= 1.3.0"
+      version = "= 1.8.4"
       source  = "github.com/hashicorp/amazon"
     }
   }
@@ -804,11 +813,24 @@ class EnvironmentBuildService:
                 # cloud-selected object-copy step (the CLI builder lives in the adapter).
                 adapter.cloud_build_copy_step(packer_gcs, "/workspace/work_node.pkr.hcl"),
                 {
-                    "name": "hashicorp/packer",
+                    "name": PACKER_IMAGE,
                     "args": ["init", "/workspace/work_node.pkr.hcl"],
+                    "env": _PACKER_PLUGIN_ENV,
+                },
+                # The plugin packer init installed is exactly the reviewed release binary.
+                {
+                    "name": PACKER_IMAGE,
+                    "entrypoint": "sh",
+                    "args": [
+                        "-c",
+                        f"echo '{GOOGLECOMPUTE_PLUGIN_SHA256}  {_PACKER_PLUGIN_DIR}/github.com/hashicorp/googlecompute/"
+                        f"{GOOGLECOMPUTE_PLUGIN_BINARY}' | sha256sum -c -",
+                    ],
+                    "env": _PACKER_PLUGIN_ENV,
                 },
                 {
-                    "name": "hashicorp/packer",
+                    "name": PACKER_IMAGE,
+                    "env": _PACKER_PLUGIN_ENV,
                     "args": [
                         "build",
                         f"-var=project_id={project_id}",

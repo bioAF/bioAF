@@ -220,6 +220,21 @@
       ],
       "support_horizon": "Refreshed by review",
       "status": "pinned"
+    },
+    {
+      "name": "packer",
+      "reference": "hashicorp/packer:1.16.3@sha256:c121d98042d4a720a8028cf077aeb66f22cffaa2db26bcfaf17050ae39d859c0",
+      "amd64_digest": "sha256:de0e93b262d7f8e5bb67f70ac65458f720191e131e5e082e286863d90c072b5a",
+      "source_owner": "HashiCorp",
+      "version": "1.16.3",
+      "binary_sha256": "cfd38917750908c5ad3cca31c411fd532592fbb38cff2fbf1a135c9d9ba4c96c",
+      "kind": "build-step",
+      "consumers": [
+        "backend/app/services/environment_build_service.py"
+      ],
+      "support_horizon": "Moves with the packer download; its /bin/packer is the signed release binary (hash checked at review)",
+      "status": "interim",
+      "status_reason": "Carries the packer download's GO-2026-5932 residual (see that entry)."
     }
   ],
   "downloads": [
@@ -241,14 +256,53 @@
     },
     {
       "name": "packer",
-      "url": "https://releases.hashicorp.com/packer/1.11.2/packer_1.11.2_linux_amd64.zip",
-      "sha256": "ced13efc257d0255932d14b8ae8f38863265133739a007c430cae106afcfc45a",
-      "verification": "Recorded hash, checked before extraction in the CodeBuild buildspec",
+      "version": "1.16.3",
+      "url": "https://releases.hashicorp.com/packer/1.16.3/packer_1.16.3_linux_amd64.zip",
+      "sha256": "9d625866a239583652e6ea210234abfd6416a27459cd482e5a03a845b9726d6c",
+      "binary_sha256": "cfd38917750908c5ad3cca31c411fd532592fbb38cff2fbf1a135c9d9ba4c96c",
+      "go_version": "go1.26.11",
+      "evidence": "docker/executable-evidence/packer.json",
+      "verification": "Recorded hash, checked before extraction in the CodeBuild buildspec (SHA256SUMS signature by HashiCorp Security checked at review)",
       "consumers": [
         "backend/app/adapters/image_build/aws.py"
       ],
-      "support_horizon": "Refreshed by review",
-      "status": "pinned"
+      "support_horizon": "Packer 1.16.x on a supported Go release",
+      "status": "interim",
+      "status_reason": "GO-2026-5932: Packer links the unmaintained golang.org/x/crypto/openpgp, which has no fixed version; replace when a Packer release drops it."
+    },
+    {
+      "name": "packer-plugin-googlecompute",
+      "version": "1.2.9",
+      "url": "https://releases.hashicorp.com/packer-plugin-googlecompute/1.2.9/packer-plugin-googlecompute_1.2.9_linux_amd64.zip",
+      "sha256": "7b4fe9c8ec6ba311f838b1fe22a81cba467bfe0fa7305daee584a54ccc5f4c82",
+      "archive_sha256": "3224f362b8f6eeba7c22045e6ffad2944df4aa7d038a720a006360e1c6bf55d5",
+      "binary_sha256": "7b4fe9c8ec6ba311f838b1fe22a81cba467bfe0fa7305daee584a54ccc5f4c82",
+      "go_version": "go1.26.10",
+      "evidence": "docker/executable-evidence/packer-plugin-googlecompute.json",
+      "verification": "Required at exactly this version; packer init installs it and the Cloud Build checks the installed binary's recorded hash before packer build",
+      "consumers": [
+        "backend/app/services/environment_build_service.py"
+      ],
+      "support_horizon": "Refreshed with Packer by review",
+      "status": "interim",
+      "status_reason": "GO-2026-6974 (OpenTelemetry 1.47.0) remains in 1.2.9; replace with the first release built with the fix."
+    },
+    {
+      "name": "packer-plugin-amazon",
+      "version": "1.8.4",
+      "url": "https://releases.hashicorp.com/packer-plugin-amazon/1.8.4/packer-plugin-amazon_1.8.4_linux_amd64.zip",
+      "sha256": "f1661baff8d1d1d4ad0f775bb493599a010cf307dbd1aad816d61165662b207b",
+      "archive_sha256": "8c86e53023a436d7b3e1ee41f48e0ac7a563200ebc01d3c1dfae82500d1e4332",
+      "binary_sha256": "f1661baff8d1d1d4ad0f775bb493599a010cf307dbd1aad816d61165662b207b",
+      "go_version": "go1.26.10",
+      "evidence": "docker/executable-evidence/packer-plugin-amazon.json",
+      "verification": "Required at exactly this version; packer init installs it and the CodeBuild buildspec checks the installed binary's recorded hash before packer build",
+      "consumers": [
+        "backend/app/adapters/image_build/aws.py"
+      ],
+      "support_horizon": "Refreshed with Packer by review",
+      "status": "interim",
+      "status_reason": "GO-2026-6974 (OpenTelemetry 1.47.0) remains in 1.8.4; replace with the first release built with the fix."
     },
     {
       "name": "pgdg-apt-key",

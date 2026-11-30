@@ -16,7 +16,11 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 MANIFEST = json.loads((REPO / "docker" / "image-inputs.json").read_text())
-EXECUTABLES = [d for d in MANIFEST["downloads"] if d["name"] in ("terraform",)]
+EXECUTABLES = [
+    d
+    for d in MANIFEST["downloads"]
+    if d["name"] in ("terraform", "packer", "packer-plugin-googlecompute", "packer-plugin-amazon")
+]
 
 
 def _download(name: str) -> dict:
@@ -34,7 +38,8 @@ def test_each_go_executable_records_its_release_go_build_and_evidence(entry):
     assert f"/{entry['version']}/" in entry["url"] and f"_{entry['version']}_linux_amd64.zip" in entry["url"]
     evidence = _evidence(entry)
     assert evidence["name"] == entry["name"] and evidence["version"] == entry["version"]
-    assert evidence["zip_sha256"] == entry["sha256"]
+    # ``sha256`` is what the consumer checks: the archive, or for a plugin ``packer init`` installs, the binary.
+    assert evidence["zip_sha256"] == entry.get("archive_sha256", entry["sha256"])
     assert evidence["binary_sha256"] == entry["binary_sha256"]
     assert evidence["go_version"] == entry["go_version"]
     assert evidence["build"].get("GOARCH") == "amd64" and evidence["build"].get("GOOS") == "linux"

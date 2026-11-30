@@ -92,11 +92,18 @@ phases:
 # provider sets per-build. The Packer builder instance launches in the account's
 # default VPC (no compute dependency) and needs no IAM (the environment.yml is
 # shipped to it via a Packer ``file`` provisioner, not pulled from S3 on the box).
-_PACKER_VERSION = "1.11.2"
+_PACKER_VERSION = "1.16.3"
 # Recorded in docker/image-inputs.json; checked before the archive is extracted.
-_PACKER_SHA256 = "ced13efc257d0255932d14b8ae8f38863265133739a007c430cae106afcfc45a"
+_PACKER_SHA256 = "9d625866a239583652e6ea210234abfd6416a27459cd482e5a03a845b9726d6c"
+# The amazon plugin the template requires at exactly this version; packer init installs it into
+# PACKER_PLUGIN_PATH and its recorded binary hash is checked before packer build runs.
+_AMAZON_PLUGIN_BINARY = "packer-plugin-amazon_v1.8.4_x5.0_linux_amd64"
+_AMAZON_PLUGIN_SHA256 = "f1661baff8d1d1d4ad0f775bb493599a010cf307dbd1aad816d61165662b207b"
 _PACKER_BUILDSPEC = f"""\
 version: 0.2
+env:
+  variables:
+    PACKER_PLUGIN_PATH: /tmp/packer-plugins
 phases:
   pre_build:
     commands:
@@ -110,6 +117,7 @@ phases:
     commands:
       - cd /tmp/ctx
       - packer init work_node.pkr.hcl
+      - echo "{_AMAZON_PLUGIN_SHA256}  $PACKER_PLUGIN_PATH/github.com/hashicorp/amazon/{_AMAZON_PLUGIN_BINARY}" | sha256sum -c -
       - packer build work_node.pkr.hcl
 """
 
