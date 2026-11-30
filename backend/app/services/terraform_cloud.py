@@ -124,6 +124,14 @@ class TerraformCloud(ABC):
         """After a successful destroy. Default: nothing."""
         return None
 
+    @abstractmethod
+    def state_bucket(self, config: dict) -> str | None:
+        """The bucket holding this installation's remote Terraform state, or None when unrecorded."""
+
+    @abstractmethod
+    def state_object_key(self, module_name: str) -> str:
+        """Object key of ``module_name``'s remote state in the state bucket (the backend's own layout)."""
+
     def lock_object_path(self, module_name: str | None) -> str | None:
         """State-store object key for ``module_name``'s lock, or None when this
         cloud has no executor-deletable lock object.
@@ -170,6 +178,13 @@ class AwsTerraformCloud(TerraformCloud):
         account = config.get("aws_account_id") or "unknown"
         region = config.get("aws_region") or "us-east-1"
         return f"bioaf-tfstate-{account}-{region}"
+
+    def state_bucket(self, config: dict) -> str | None:
+        return self._state_bucket(config)
+
+    def state_object_key(self, module_name: str) -> str:
+        # backend_init_args sets key=<module>/terraform.tfstate.
+        return f"{module_name}/terraform.tfstate"
 
     def write_tfvars(self, work_dir: Path, module_name: str, config: dict) -> dict:
         region = config.get("aws_region") or "us-east-1"
@@ -505,6 +520,13 @@ class GcpTerraformCloud(TerraformCloud):
         from app.services.terraform_executor import TerraformExecutor
 
         return TerraformExecutor._write_tfvars(work_dir, module_name, config)
+
+    def state_bucket(self, config: dict) -> str | None:
+        return config.get("terraform_state_bucket") or None
+
+    def state_object_key(self, module_name: str) -> str:
+        # The GCS backend stores the default workspace at <prefix>/default.tfstate; prefix == module.
+        return f"{module_name}/default.tfstate"
 
     def backend_init_args(self, config: dict, module_name: str | None, local_backend: bool) -> list[str]:
         if local_backend:

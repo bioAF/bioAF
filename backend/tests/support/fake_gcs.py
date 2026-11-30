@@ -58,6 +58,17 @@ class FakeBucket:
     def blob(self, key: str, generation: int | None = None) -> "FakeBlob":
         return FakeBlob(self.gcs, self.name, key, generation)
 
+    def list_blobs(self, prefix: str = "", delimiter=None, versions=False, max_results=None):
+        """Current objects under ``prefix`` in key order (no delimiter or version support needed yet)."""
+        blobs = []
+        for (bucket, key), _stored in sorted(self.gcs.objects.items()):
+            if bucket == self.name and key.startswith(prefix):
+                blob = FakeBlob(self.gcs, bucket, key, None)
+                blob.reload()
+                blob.time_created = None
+                blobs.append(blob)
+        return blobs[:max_results] if max_results is not None else blobs
+
 
 class FakeBlob:
     def __init__(self, gcs: FakeGcs, bucket: str, key: str, generation: int | None):

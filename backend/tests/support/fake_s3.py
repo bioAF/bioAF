@@ -128,6 +128,21 @@ class FakeS3:
             raise _error("PreconditionFailed", 412, "GetObject")
         return {**self._head(obj), "Body": io.BytesIO(obj.data)}
 
+    def get_paginator(self, op):
+        fake = self
+
+        class Paginator:
+            def paginate(self, Bucket, Prefix="", **kw):
+                assert op == "list_objects_v2", op
+                contents = [
+                    {"Key": k, "Size": len(o.data), "ETag": o.etag}
+                    for (b, k), o in sorted(fake.objects.items())
+                    if b == Bucket and k.startswith(Prefix)
+                ]
+                yield {"Contents": contents}
+
+        return Paginator()
+
     def create_multipart_upload(self, Bucket, Key, Metadata=None, ContentType=None, **kw):
         upload_id = f"mpu-{next(_ids)}"
         self.uploads[upload_id] = {"key": (Bucket, Key), "parts": {}, "metadata": Metadata, "ct": ContentType}
