@@ -1,0 +1,47 @@
+{
+  "config_backups_bucket_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-config-backups-b55char-c55a01"
+  },
+  "ingest_bucket_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-ingest-b55char-c55a01"
+  },
+  "literature_bucket_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-literature-b55char-c55a01"
+  },
+  "pubsub_subscription_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-ingest-worker-b55char-c55a01"
+  },
+  "pubsub_topic_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-ingest-events-b55char-c55a01"
+  },
+  "raw_bucket_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-raw-b55char-c55a01"
+  },
+  "references_bucket_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-references-b55char-c55a01"
+  },
+  "results_bucket_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-results-b55char-c55a01"
+  },
+  "working_bucket_name": {
+    "sensitive": false,
+    "type": "string",
+    "value": "bioaf-working-b55char-c55a01"
+  }
+}

@@ -289,7 +289,11 @@ class _Guard:
                 "lineage": state["lineage"],
                 "serial": state["serial"],
                 "terraform_version": state["terraform_version"],
-                "resource_count": len(state.get("resources") or []),
+                # Managed resource instances: data sources are reads, and Terraform can keep empty entries
+                # for count = 0 resources.
+                "resource_count": sum(
+                    len(r.get("instances") or []) for r in state.get("resources") or [] if r.get("mode") == "managed"
+                ),
             }
         except (ValueError, KeyError, TypeError, AttributeError):
             summary = None

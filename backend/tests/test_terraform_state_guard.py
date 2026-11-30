@@ -469,3 +469,21 @@ async def test_a_missing_binary_blocks(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(StateError, match="not found"):
         await REAL_TERRAFORM_BINARY()
+
+
+@pytest.mark.asyncio
+async def test_the_resource_count_is_managed_instances_not_state_entries(session, cloud):
+    # Terraform 1.17.2 keeps count = 0 resources as empty entries after an errored apply (live, 2026-11-29),
+    # and data sources are not infrastructure: neither is counted.
+    state = json.loads(_state(resources=2))
+    state["resources"] += [
+        {"mode": "managed", "type": "google_pubsub_subscription_iam_member", "name": "unused", "instances": []},
+        {"mode": "data", "type": "google_project", "name": "current", "instances": [{}]},
+        {"mode": "managed", "type": "google_storage_bucket_iam_member", "name": "each", "instances": [{}, {}, {}, {}]},
+    ]
+    cloud.put_state("storage", json.dumps(state).encode())
+
+    await _protect(session, cloud)
+
+    [manifest_key] = _manifests(cloud)
+    assert json.loads(cloud.read(manifest_key))["state"]["resource_count"] == 6  # 5 state entries
