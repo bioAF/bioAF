@@ -11,6 +11,8 @@ on:
       - "scripts/ci/check_image_contents.py"
       - "scripts/ci/frontend_image_smoke.sh"
       - "docker/nginx.conf"
+      - "docker/executable-evidence/**"
+      - "scripts/executable_evidence.py"
 
 permissions:
   contents: read

@@ -1195,6 +1195,9 @@ def test_the_build_workflow_keeps_its_own_path_filters():
         "scripts/ci/check_image_contents.py",
         "scripts/ci/frontend_image_smoke.sh",
         "docker/nginx.conf",
+        # The packaged-binary check reads these: a change to them alone must rerun it.
+        "docker/executable-evidence/**",
+        "scripts/executable_evidence.py",
     ]
 
 
