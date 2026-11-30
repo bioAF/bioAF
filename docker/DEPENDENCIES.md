@@ -94,7 +94,10 @@ every consumer agree. The Build workflow extracts the packaged executable from t
 `executable_evidence.py verify` against it, so a hash, Go or module difference fails the build.
 
 The current pin is Terraform 1.17.2 (go1.26.10). It is interim: GO-2026-6859 (fixed in Go 1.26.11), GO-2026-6974 and
-GO-2026-6975 (fixed in OpenTelemetry 1.47.0) remain in this release.
+GO-2026-6975 (fixed in OpenTelemetry 1.47.0) remain in this release. The owner approved shipping it on 2026-11-30 as a
+scoped exception for these three (bioAF never runs the code paths they need), not as a closure. Follow-up due
+2026-12-31: inspect the next 1.17.x release's actual binary (not its release notes) and replace the pin with the first
+one whose binary scan no longer reports them.
 
 Packer is pinned the same way: Packer 1.16.3 (go1.26.11) for the AWS CodeBuild download, the digest-pinned
 `hashicorp/packer:1.16.3` Cloud Build step on GCP (its `/bin/packer` is the same signed release binary), and the

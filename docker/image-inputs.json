@@ -252,7 +252,7 @@
       ],
       "support_horizon": "Terraform 1.17.x on a supported Go release; the S3 backend needs >= 1.10 (native state locking)",
       "status": "interim",
-      "status_reason": "Partial remediation: GO-2026-6859 (Go 1.26.11), GO-2026-6974 and GO-2026-6975 (OpenTelemetry 1.47.0) remain in 1.17.2. Replace with the first 1.17.x release built with both fixes."
+      "status_reason": "Partial remediation: GO-2026-6859 (Go 1.26.11), GO-2026-6974 and GO-2026-6975 (OpenTelemetry 1.47.0) remain in 1.17.2. Shipped under an owner-approved scoped exception (2026-11-30); follow-up due 2026-12-31: inspect the next 1.17.x release binary and replace this pin with the first one built with both fixes."
     },
     {
       "name": "packer",

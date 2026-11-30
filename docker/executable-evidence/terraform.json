@@ -288,7 +288,7 @@
     "CVE-2026-97054"
    ],
    "disposition": "unresolved",
-   "evidence": "net/http MaxBytesReader race in HTTP/1 servers; fixed in Go 1.26.11. Terraform's only server is the `terraform login` OAuth callback, which bioAF never runs (usage-based, owner review pending). Upstream v1.17 branch pins Go 1.26.11; no release yet."
+   "evidence": "net/http MaxBytesReader race in HTTP/1 servers; fixed in Go 1.26.11. Terraform's only server is the `terraform login` OAuth callback, which bioAF never runs (usage-based). Owner-approved scoped exception 2026-11-30 for shipping 1.17.2, not a closure; follow-up due 2026-12-31: inspect the next 1.17.x release binary and replace this pin. Upstream v1.17 branch pins Go 1.26.11; no release yet."
   },
   {
    "osv": "GO-2026-6974",
@@ -297,7 +297,7 @@
     "GHSA-q7gw-24fr-5p69"
    ],
    "disposition": "unresolved",
-   "evidence": "OpenTelemetry attribute length-limit bypass; fixed in otel 1.47.0. Matters only with a span exporter, which Terraform enables only for OTEL_TRACES_EXPORTER=otlp; the executor's environment allowlist never passes it (usage-based, owner review pending)."
+   "evidence": "OpenTelemetry attribute length-limit bypass; fixed in otel 1.47.0. Matters only with a span exporter, which Terraform enables only for OTEL_TRACES_EXPORTER=otlp; the executor's environment allowlist never passes it (usage-based). Owner-approved scoped exception 2026-11-30 for shipping 1.17.2, not a closure; follow-up due 2026-12-31: inspect the next 1.17.x release binary and replace this pin."
   },
   {
    "osv": "GO-2026-6975",
@@ -306,7 +306,7 @@
     "GHSA-rrfc-gjm9-cgrj"
    ],
    "disposition": "unresolved",
-   "evidence": "OpenTelemetry W3C baggage parsing allocation; fixed in otel 1.47.0. Terraform parses BAGGAGE only from its own environment and only with OTEL_TRACES_EXPORTER=otlp; the executor passes neither (usage-based, owner review pending)."
+   "evidence": "OpenTelemetry W3C baggage parsing allocation; fixed in otel 1.47.0. Terraform parses BAGGAGE only from its own environment and only with OTEL_TRACES_EXPORTER=otlp; the executor passes neither (usage-based). Owner-approved scoped exception 2026-11-30 for shipping 1.17.2, not a closure; follow-up due 2026-12-31: inspect the next 1.17.x release binary and replace this pin."
   }
  ],
  "scan": {

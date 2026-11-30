@@ -103,6 +103,14 @@ contract for a given upgrade is recorded with that release. The general rules do
 - If it is not, roll forward: fix the problem on the newer Terraform. A backup alone does not make
   a rollback safe.
 
+For the move from Terraform 1.10.5 to 1.17.2 the owner approved (2026-11-30): **rolling back the
+application keeps the current Terraform state.** The current state holds the resource mappings that
+match the infrastructure. Pre-upgrade backups are kept for controlled recovery only and are never
+restored automatically after an apply. If 1.10.5 cannot safely use the current state, recover
+forward on 1.17.2. Evidence so far covers the GCP storage module: 1.10.5 read, planned and applied
+on state written by 1.17.2, including after a partly failed apply. Rollback is not yet claimed for
+the other modules or for AWS until the same checks pass there.
+
 ## Restoring a pre-upgrade backup
 
 Restoring is a manual operator procedure and never automatic. Use it only when it is proven safe:
