@@ -19,3 +19,9 @@
 - Work-node image builds use Packer 1.16.3 and pin the googlecompute (1.2.9) and amazon (1.8.4) plugins
   exactly. The GCP build step is digest-pinned, and both clouds check the installed plugin's hash before
   building.
+
+### Fixes
+
+- Stopping a Work Node works again on installations running the non-root backend: the service identity now has a
+  user name, which the SSH connection used to save the node's work requires. Before, Stop kept the node and
+  reported an unknown state.

@@ -102,7 +102,8 @@ ENTRYPOINT ["python", "-m", "app.maintenance"]
 # The serving image (the default target): the API, and the notebook gateway through its Compose entrypoint.
 FROM application AS serving
 # A private home for the service identity (SDK and tool caches); the application tree stays read-only.
-ENV HOME=/home/bioaf
+# uid 65532 has no passwd entry: name it here, or getpass.getuser() fails (asyncssh calls it on every SSH connect).
+ENV HOME=/home/bioaf USER=bioaf LOGNAME=bioaf
 RUN install -d -o 65532 -g 65532 -m 0700 /home/bioaf
 # Where a named volume can be mounted with the service identity's ownership (development Compose). Production bind-
 # mounts update-status from the host, only backend-init mounts the recovery backups, and backend-init keeps the GEO

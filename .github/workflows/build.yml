@@ -109,6 +109,8 @@ jobs:
           fi
           docker run --rm --entrypoint setfacl "$init" --version
           docker run --rm --entrypoint terraform "$serving" version
+          # asyncssh (Work Node Stop, reports, Git) needs the process's user name; 65532 has no passwd entry.
+          docker run --rm --entrypoint python "$serving" -c "import getpass; assert getpass.getuser() == 'bioaf'"
           docker run --rm --entrypoint pg_dump "$serving" --version
           # PDF rendering executes as 65532 (weasyprint's native libraries), not just imports.
           docker run --rm --network none --entrypoint python "$serving" -c \

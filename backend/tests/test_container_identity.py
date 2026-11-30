@@ -174,3 +174,21 @@ def test_development_gives_the_geo_advisory_its_service_owned_report_storage():
     assert name in dev["volumes"]
     lines = [line for line in BACKEND_STAGES["serving"]["lines"] if line.startswith("RUN")]
     assert any(reports in line and "-o 65532 -g 65532 -m 0700" in line for line in lines)
+
+
+def test_the_backend_serving_identity_has_a_user_name():
+    """uid 65532 has no passwd entry, so the process's user name comes from the environment.
+
+    asyncssh resolves the local user name (``getpass.getuser()``) for every connection, even with an explicit remote
+    username, and fails without one: Work Node Stop's SSH save and reports then never run (seen live 2026-11-30:
+    "Unknown local username: set one of LOGNAME, USER, LNAME, or USERNAME").
+    """
+    serving = next(s for s in _stages((REPO / "docker" / "Dockerfile.backend").read_text()) if s["name"] == "serving")
+    env = " ".join(line for line in serving["lines"] if line.startswith("ENV "))
+    assert re.search(r"\bUSER=bioaf\b", env) and re.search(r"\bLOGNAME=bioaf\b", env)
+
+
+def test_the_build_checks_the_serving_user_name_in_a_real_container():
+    build = yaml.safe_load((REPO / ".github" / "workflows" / "build.yml").read_text())
+    runs = " ".join(step.get("run", "") for job in build["jobs"].values() for step in job.get("steps", []))
+    assert "getpass.getuser()" in runs
