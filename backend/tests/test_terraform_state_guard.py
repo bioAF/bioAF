@@ -247,6 +247,42 @@ async def test_state_written_by_the_protected_binary_needs_no_new_capture(sessio
 
 
 @pytest.mark.asyncio
+async def test_state_written_by_the_protected_binary_still_needs_an_intact_backup(session, cloud):
+    cloud.put_state("storage", _state(terraform_version="1.10.5", serial=7))
+    await _protect(session, cloud)
+    [manifest_key] = _manifests(cloud)
+    cloud.put(json.loads(cloud.read(manifest_key))["backup"]["key"], b"corrupted backup")
+    cloud.put_state("storage", _state(terraform_version="1.17.2", serial=8))
+
+    with pytest.raises(StateError, match="backup"):
+        await _protect(session, cloud)
+
+
+@pytest.mark.asyncio
+async def test_state_of_another_lineage_never_reuses_an_old_lineages_backup(session, cloud):
+    cloud.put_state("storage", _state(terraform_version="1.10.5", serial=7))
+    first = await _protect(session, cloud)
+    # The state was replaced by an unrelated one that the protected binary happened to write.
+    cloud.put_state("storage", _state(terraform_version="1.17.2", serial=1, lineage="different-lineage"))
+
+    later = await _protect(session, cloud)
+
+    assert later.kind == "captured" and later.manifest_uri != first.manifest_uri
+    lineages = sorted(json.loads(cloud.read(k))["state"]["lineage"] for k in _manifests(cloud))
+    assert lineages == sorted(["3c8f2a9e-1111-4222-8333-944455556666", "different-lineage"])
+
+
+@pytest.mark.asyncio
+async def test_the_current_state_version_is_read_without_a_capture(session, cloud):
+    assert await guard.state_version(cloud.seam, cloud.config, "storage", store=cloud.store) is None
+    cloud.put_state("storage", _state())
+    receipt = await _protect(session, cloud)
+    assert await guard.state_version(cloud.seam, cloud.config, "storage", store=cloud.store) == receipt.state_version
+    cloud.put_state("storage", _state(serial=8))
+    assert await guard.state_version(cloud.seam, cloud.config, "storage", store=cloud.store) != receipt.state_version
+
+
+@pytest.mark.asyncio
 async def test_a_different_binary_gets_its_own_capture(session, cloud):
     cloud.put_state("storage", _state())
     old = await _protect(session, cloud, binary=OLD)

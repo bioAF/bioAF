@@ -82,7 +82,8 @@ class StateReceipt:
     ``kind`` is ``captured`` (backup made now), ``reused`` (a verified receipt for this exact source
     state), ``written_by_target`` (the protected binary already wrote the current state) or
     ``no_prior_state``. ``state_version`` is the remote object's identity at the check, or None when
-    there is no remote state; a plan records it and the apply revalidates it.
+    there is no remote state; a plan records it and the apply revalidates it. ``resource_count`` is the
+    number of managed resource instances in that state (None when there is none).
     """
 
     module: str
@@ -91,6 +92,7 @@ class StateReceipt:
     source_version: str | None
     state_version: str | None
     binary_token: str
+    resource_count: int | None = None
 
 
 def state_store() -> StorageProvider:
@@ -191,6 +193,30 @@ async def protect_state(
     return await guard.protect()
 
 
+async def state_version(
+    cloud: TerraformCloud, config: dict, module_name: str, *, store: StorageProvider | None = None
+) -> str | None:
+    """The module's remote state object identity now, or None when there is no state object.
+
+    The executor compares it with a receipt's ``state_version`` after Terraform has read the state, to
+    prove the state Terraform used is the state that was checked. Unreadable state raises.
+    """
+    bucket = cloud.state_bucket(config)
+    if not bucket:
+        return None
+    store = store or state_store()
+    uri = store.build_uri(bucket, cloud.state_object_key(module_name))
+    try:
+        return (await store.inspect_object(uri)).identity.version
+    except StorageObjectNotFound:
+        return None
+    except Exception as exc:
+        raise StateProtectionError(
+            f"The {module_name} Terraform state at {uri} could not be read ({_describe(exc)}), so bioAF could not "
+            "confirm it is the state that was checked. Nothing was applied; retry."
+        ) from None
+
+
 @dataclass
 class _Observed:
     version: str
@@ -232,13 +258,19 @@ class _Guard:
         manifest = await self._read_manifest(f"{directory}/{MANIFEST}")
         if manifest is not None:
             await self._verify_receipt(manifest, observed)
-            return self._receipt("reused", f"{directory}/{MANIFEST}", observed.version, observed.version)
+            return self._receipt(
+                "reused", f"{directory}/{MANIFEST}", observed.version, observed.version, state["resource_count"]
+            )
         if state["terraform_version"] == self.binary.version:
-            earlier = await self._earliest_receipt()
+            earlier = await self._earliest_receipt(state["lineage"])
             if earlier is not None:
+                # The protected binary wrote this state, from the snapshot this receipt kept. The receipt is
+                # accepted only through the same verification as any other: its backup must still be intact.
                 key, manifest = earlier
-                source = manifest.get("source") or {}
-                return self._receipt("written_by_target", key, source.get("version"), observed.version)
+                await self._check_receipt(manifest)
+                return self._receipt(
+                    "written_by_target", key, manifest["source"]["version"], observed.version, state["resource_count"]
+                )
         return await self._capture(observed, state, directory)
 
     # -- observation ------------------------------------------------------------------------
@@ -324,7 +356,7 @@ class _Guard:
             pass  # an earlier, unreceipted capture of this exact source: verified below before any receipt
         except Exception as exc:
             raise self._backup_failed(exc) from None
-        backup = await self._verified_backup(backup_key, observed)
+        backup = await self._verified_backup(backup_key, observed.md5, observed.size_bytes)
 
         # Commit only while the source is still the state just copied, so the receipt never names a
         # snapshot older than the state Terraform is about to use.
@@ -359,17 +391,17 @@ class _Guard:
             self.binary.version,
             self.uri(backup_key),
         )
-        return self._receipt("captured", manifest_key, observed.version, observed.version)
+        return self._receipt("captured", manifest_key, observed.version, observed.version, state["resource_count"])
 
-    async def _verified_backup(self, backup_key: str, observed: _Observed) -> str:
-        """The backup's version, once its bytes are proven identical to the observed source."""
+    async def _verified_backup(self, backup_key: str, md5: str, size_bytes: int) -> str:
+        """The backup's version, once its bytes are proven identical to the source it copied."""
         uri = self.uri(backup_key)
         try:
             data = await self.store.read_bytes(uri)
             seen = await self.store.inspect_object(uri)
         except Exception as exc:
             raise self._backup_failed(exc) from None
-        if hashlib.md5(data).hexdigest() != observed.md5 or len(data) != observed.size_bytes:
+        if hashlib.md5(data).hexdigest() != md5 or len(data) != size_bytes:
             raise StateProtectionError(
                 f"The backup {uri} does not match the {self.module} state it should copy, so it was not accepted "
                 f"as a pre-upgrade backup. Nothing was run; review the object, then follow {_RECOVERY_DOC}."
@@ -419,22 +451,31 @@ class _Guard:
         return manifest
 
     async def _verify_receipt(self, manifest: dict, observed: _Observed) -> None:
-        """A receipt is reusable only while it names this module, binary and source, and its backup is intact."""
+        """A receipt for the exact observed state: its source must be that state, and the receipt must check out."""
+        source = manifest.get("source") or {}
+        if source.get("version") != observed.version or source.get("md5") != observed.md5:
+            raise self._foreign_receipt()
+        await self._check_receipt(manifest)
+
+    async def _check_receipt(self, manifest: dict) -> None:
+        """Every accepted receipt names this module's state object and this binary, and its backup is intact.
+
+        The backup is compared with the source digest and size the receipt recorded when it was captured.
+        """
         source = manifest.get("source") or {}
         backup = manifest.get("backup") or {}
         target = manifest.get("target_binary") or {}
         if (
             manifest.get("module") != self.module
-            or source.get("version") != observed.version
-            or source.get("md5") != observed.md5
+            or source.get("bucket") != self.bucket
+            or source.get("key") != self.state_key
+            or not isinstance(source.get("md5"), str)
+            or not isinstance(source.get("size_bytes"), int)
             or target.get("sha256") != self.binary.sha256
             or not backup.get("key")
         ):
-            raise StateProtectionError(
-                f"The receipt for the {self.module} state does not describe the current state and Terraform binary. "
-                f"Nothing was run; see {_RECOVERY_DOC}."
-            )
-        await self._verified_backup(backup["key"], observed)
+            raise self._foreign_receipt()
+        await self._verified_backup(backup["key"], source["md5"], source["size_bytes"])
 
     async def _receipts(self, prefix: str) -> list[tuple[str, dict]]:
         try:
@@ -453,8 +494,16 @@ class _Guard:
                     found.append((key, manifest))
         return found
 
-    async def _earliest_receipt(self) -> tuple[str, dict] | None:
-        found = await self._receipts(f"{self.base}/")
+    async def _earliest_receipt(self, lineage: str) -> tuple[str, dict] | None:
+        """This binary's earliest capture of the same state history (lineage), or None.
+
+        A state of another lineage is unrelated to any snapshot kept so far and gets its own capture.
+        """
+        found = [
+            (key, manifest)
+            for key, manifest in await self._receipts(f"{self.base}/")
+            if manifest.get("source") and (manifest.get("state") or {}).get("lineage") == lineage
+        ]
         if not found:
             return None
         return min(found, key=lambda item: item[1].get("captured_at") or "")
@@ -522,7 +571,7 @@ class _Guard:
         except Exception as exc:
             raise self._unreadable(exc) from None
 
-    def _receipt(self, kind: str, key: str, source_version, state_version) -> StateReceipt:
+    def _receipt(self, kind: str, key: str, source_version, state_version, resource_count=None) -> StateReceipt:
         return StateReceipt(
             module=self.module,
             kind=kind,
@@ -530,6 +579,7 @@ class _Guard:
             source_version=source_version,
             state_version=state_version,
             binary_token=self.binary.token,
+            resource_count=resource_count,
         )
 
     def _unreadable(self, exc: Exception) -> StateProtectionError:
@@ -544,6 +594,12 @@ class _Guard:
             f"The {self.module} Terraform state could not be copied to its backup under {self.uri(self.base)} "
             f"({_describe(exc)}). Nothing was run; check the installation's write access to the state bucket, "
             "then retry."
+        )
+
+    def _foreign_receipt(self) -> StateProtectionError:
+        return StateProtectionError(
+            f"The receipt for the {self.module} state does not describe the current state and Terraform binary. "
+            f"Nothing was run; see {_RECOVERY_DOC}."
         )
 
     def _changing(self) -> StateProtectionError:
