@@ -19,8 +19,10 @@ Every infrastructure plan, apply, destroy and output read on a module with remot
    that version's bytes;
 2. if a verified receipt already exists for that exact state and Terraform binary, uses it and
    continues;
-3. if this binary already wrote the current state after a receipt was made, continues: the
-   pre-upgrade copy is already kept;
+3. if this binary already wrote the current state after a receipt was made for the same state
+   history (lineage), checks that receipt the same way (it must name this module's state object and
+   this binary, and its backup must still match the recorded digest and size), then continues: the
+   pre-upgrade copy is already kept. State of another lineage gets its own capture;
 4. otherwise copies the object byte for byte, pinned to the version it read and never over an
    existing object, to
    `terraform-upgrades/<terraform version>-<binary hash prefix>/<module>/<source version>/pre-upgrade.tfstate`
@@ -34,12 +36,24 @@ The manifest records the module, the source bucket/key/version/MD5/size, the bac
 version, the state's lineage, serial, Terraform version and resource count, the target binary's
 version and SHA-256, the bioAF release and the capture time. It holds no state contents, outputs
 or credentials, and neither do the backend logs. A module that has never had state (a new module)
-gets a `no-prior-state/manifest.json` receipt instead. Foundation bootstrap uses temporary local
-state and is not affected.
+gets a `no-prior-state/manifest.json` receipt instead. On Cloud Storage, `terraform init` then
+creates an empty state object for it (no resources); bioAF backs that object up too and accepts it.
+Foundation bootstrap uses temporary local state and is not affected.
 
-A plan also records the state version and Terraform binary it was made against. The apply refuses
-to run if another writer changed that state, or if the backend now runs a different Terraform
-binary. Plan again in either case. Plans are never carried across Terraform versions.
+A plan also records the state version and Terraform binary it was made against, after checking
+that the state did not change while it was planned. The apply refuses to run if another writer
+changed that state, or if the backend now runs a different Terraform binary. A plan made by an
+earlier bioAF release carries no such record and is refused too. Plan again in each case. Plans
+are never carried across Terraform versions.
+
+The apply always runs a saved plan file. It plans again from the state in the bucket into that
+file, and refuses it unless every change in it is one the review showed (same address, actions and
+values; a targeted apply may do less, never more). It then checks that the state is still the
+reviewed one and applies exactly that plan file. If the state changes after that check, Terraform
+itself refuses the saved plan as stale.
+
+A destroy works the same way without a review step: it plans the destroy into a plan file, checks
+that the state it planned from is the state that was backed up, and applies exactly that file.
 
 Backups and manifests stay in the state bucket and inherit its private access and encryption.
 bioAF never deletes them. Keep them at least through the rollout and the rollback window.

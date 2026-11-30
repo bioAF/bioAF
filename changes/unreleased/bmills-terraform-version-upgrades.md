@@ -9,7 +9,11 @@
   cannot be made or verified, if the state cannot be read, or if state that existed is missing, the operation
   stops before Terraform runs and says what to fix. See `docs/operations/terraform-version-upgrades.md`.
 - An apply now refuses to run if the module's state changed after its plan was reviewed, or if the backend's
-  Terraform binary changed since then. Plan again in either case.
+  Terraform binary changed since then. Plans reviewed before this release are refused as well. Plan again in
+  each case.
+- Every apply now runs a saved plan file made from the reviewed state, and refuses it if it would make any
+  change the review did not show. Terraform then refuses that file if another writer changes the state
+  before the apply starts. Destroy also runs a saved plan file checked against the backed-up state.
 - Every Terraform module ships a provider lock file (google 5.45.2, aws 5.100.0, tls 4.4.2), so each run uses
   the reviewed provider releases instead of whatever is newest.
 - Work-node image builds use Packer 1.16.3 and pin the googlecompute (1.2.9) and amazon (1.8.4) plugins
