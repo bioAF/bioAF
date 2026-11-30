@@ -21,6 +21,9 @@ See [architecture and support status](architecture.md) before choosing a deploym
   the reviewed cutover and its recovery, and log retention and readers on AWS installations.
 - [AWS Permissions Reconciliation](operations/aws-permissions-reconcile.md): move an existing AWS
   installation to installation-scoped app permissions and the role boundary.
+- [Terraform Version Upgrades](operations/terraform-version-upgrades.md): the automatic raw-state
+  backups taken before a new Terraform binary uses a module's state, blocked operations, and rollback
+  and restoration rules.
 
 ## Role Guides
 
