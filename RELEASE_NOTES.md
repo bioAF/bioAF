@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.3
+
+### Dependencies
+
+- Bump the backend-routine group in /backend with 22 updates (backend).
+
 ## v2026.12.2
 
 ### Literature security
