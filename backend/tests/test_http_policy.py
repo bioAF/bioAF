@@ -416,3 +416,223 @@ async def test_a_source_hint_of_an_hour_holds_other_callers_for_the_full_hour():
         await clock.advance(1.0)
         assert (await task).status_code == 200
     assert upstream.dispatched[1] - upstream.dispatched[0] == pytest.approx(3600.0)
+
+
+# --- Bounded body reads -------------------------------------------------------------
+#
+# ``send(..., max_bytes=N)`` reads a successful body as a stream and admits at most N
+# bytes of it, inside the same attempt, retry and deadline rules as any other request.
+# Bodies here arrive in chunks so admission and cleanup are observable mid-stream.
+
+
+class ChunkedBody(httpx.AsyncByteStream):
+    """A response body delivered chunk by chunk; records what was read and closure."""
+
+    def __init__(self, chunks, *, fail_after=None, delay=0.0):
+        self.chunks = list(chunks)
+        self.fail_after = fail_after
+        self.delay = delay
+        self.yielded = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for i, chunk in enumerate(self.chunks):
+            if self.fail_after is not None and i == self.fail_after:
+                raise httpx.ReadTimeout("stalled mid-body")
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            self.yielded += 1
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _streamed(body: ChunkedBody, status=200, headers=None):
+    return httpx.Response(status, headers=headers or {}, stream=body)
+
+
+class StreamUpstream(Upstream):
+    """Like Upstream, but also records each request's headers."""
+
+    def __init__(self, clock, steps):
+        super().__init__(clock, steps)
+        self.requests: list[httpx.Request] = []
+
+    def handler(self, request):
+        self.requests.append(request)
+        return super().handler(request)
+
+
+async def _bounded(upstream, max_bytes, **kwargs):
+    async with upstream.client() as client:
+        return await send(
+            client,
+            "GET",
+            "https://x.test/a",
+            policy=SOURCE_READ,
+            clock=upstream.clock,
+            label="t",
+            max_bytes=max_bytes,
+            **kwargs,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_read_admits_a_body_of_exactly_the_cap():
+    body = ChunkedBody([b"<a>", b"12345", b"</a>"])
+    upstream = StreamUpstream(AutoClock(), [_streamed(body)])
+    resp = await _bounded(upstream, max_bytes=12)
+    assert resp.status_code == 200
+    assert resp.content == b"<a>12345</a>"
+    assert body.closed
+
+
+@pytest.mark.asyncio
+async def test_a_body_one_byte_over_the_cap_is_rejected_without_retry():
+    body = ChunkedBody([b"<a>", b"12345", b"</a>", b"never read"])
+    upstream = StreamUpstream(AutoClock(), [_streamed(body)])
+    with pytest.raises(http_policy.BodyTooLarge):
+        await _bounded(upstream, max_bytes=11)
+    assert len(upstream.dispatched) == 1
+    assert body.yielded == 3  # stopped at the chunk that crossed the cap
+    assert body.closed
+
+
+@pytest.mark.asyncio
+async def test_a_declared_length_over_the_cap_is_rejected_before_reading():
+    body = ChunkedBody([b"x" * 10])
+    upstream = StreamUpstream(AutoClock(), [_streamed(body, headers={"Content-Length": "1000"})])
+    with pytest.raises(http_policy.BodyTooLarge):
+        await _bounded(upstream, max_bytes=100)
+    assert body.yielded == 0
+    assert body.closed
+
+
+@pytest.mark.parametrize("declared", ["5", "not-a-number", None])
+@pytest.mark.asyncio
+async def test_the_cap_is_enforced_whatever_length_is_declared(declared):
+    body = ChunkedBody([b"x" * 60, b"x" * 60])
+    headers = {"Content-Length": declared} if declared is not None else {}
+    upstream = StreamUpstream(AutoClock(), [_streamed(body, headers=headers)])
+    with pytest.raises(http_policy.BodyTooLarge):
+        await _bounded(upstream, max_bytes=100)
+    assert body.closed
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_read_asks_for_an_uncompressed_body():
+    upstream = StreamUpstream(AutoClock(), [_streamed(ChunkedBody([b"ok"]))])
+    await _bounded(upstream, max_bytes=10)
+    assert upstream.requests[0].headers["Accept-Encoding"] == "identity"
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "br", "gzip, identity"])
+@pytest.mark.asyncio
+async def test_a_compressed_body_is_rejected_before_any_of_it_is_read(encoding):
+    import gzip
+
+    bomb = gzip.compress(b"\0" * 5_000_000)  # a few KB on the wire, 5 MB decoded
+    body = ChunkedBody([bomb])
+    upstream = StreamUpstream(AutoClock(), [_streamed(body, headers={"Content-Encoding": encoding})])
+    with pytest.raises(http_policy.UnsupportedContentEncoding):
+        await _bounded(upstream, max_bytes=10_000_000)
+    assert body.yielded == 0
+    assert body.closed
+    assert len(upstream.dispatched) == 1
+
+
+@pytest.mark.parametrize("encoding", ["identity", "IDENTITY ", None])
+@pytest.mark.asyncio
+async def test_an_identity_body_is_accepted(encoding):
+    headers = {"Content-Encoding": encoding} if encoding else {}
+    upstream = StreamUpstream(AutoClock(), [_streamed(ChunkedBody([b"<a/>"]), headers=headers)])
+    resp = await _bounded(upstream, max_bytes=10)
+    assert resp.content == b"<a/>"
+
+
+@pytest.mark.asyncio
+async def test_a_body_cut_off_mid_read_is_refetched_from_the_start():
+    first = ChunkedBody([b"<a>", b"partial", b"</a>"], fail_after=2)
+    second = ChunkedBody([b"<a>", b"whole", b"</a>"])
+    upstream = StreamUpstream(AutoClock(), [_streamed(first), _streamed(second)])
+    resp = await _bounded(upstream, max_bytes=100)
+    assert resp.content == b"<a>whole</a>"
+    assert len(upstream.dispatched) == 2
+    assert first.closed and second.closed
+
+
+@pytest.mark.asyncio
+async def test_a_body_that_keeps_failing_mid_read_raises_after_the_last_attempt():
+    bodies = [ChunkedBody([b"<a>", b"x"], fail_after=1) for _ in range(SOURCE_READ.max_attempts)]
+    upstream = StreamUpstream(AutoClock(), [_streamed(b) for b in bodies])
+    with pytest.raises(httpx.ReadTimeout):
+        await _bounded(upstream, max_bytes=100)
+    assert len(upstream.dispatched) == SOURCE_READ.max_attempts
+    assert all(b.closed for b in bodies)
+
+
+@pytest.mark.asyncio
+async def test_every_bounded_attempt_acquires_quota_first():
+    clock = AutoClock()
+    first = ChunkedBody([b"<a>", b"x"], fail_after=1)
+    upstream = StreamUpstream(clock, [_streamed(first), _streamed(ChunkedBody([b"ok"]))])
+    acquired: list[float] = []
+
+    async def before_dispatch(deadline):
+        acquired.append(clock.monotonic())
+
+    await _bounded(upstream, max_bytes=10, before_dispatch=before_dispatch)
+    assert len(acquired) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_retryable_status_body_is_closed_unread_before_the_next_attempt():
+    unavailable = ChunkedBody([b"x" * 1000] * 50)
+    upstream = StreamUpstream(AutoClock(), [_streamed(unavailable, status=503), _streamed(ChunkedBody([b"ok"]))])
+    resp = await _bounded(upstream, max_bytes=10)
+    assert resp.content == b"ok"
+    assert unavailable.yielded == 0
+    assert unavailable.closed
+
+
+@pytest.mark.asyncio
+async def test_a_final_error_status_is_returned_without_reading_its_body():
+    missing = ChunkedBody([b"x" * 1000] * 50)
+    upstream = StreamUpstream(AutoClock(), [_streamed(missing, status=404)])
+    resp = await _bounded(upstream, max_bytes=10)
+    assert resp.status_code == 404
+    assert missing.yielded == 0
+    assert missing.closed
+    with pytest.raises(httpx.HTTPStatusError):
+        resp.raise_for_status()
+
+
+@pytest.mark.asyncio
+async def test_the_operation_deadline_covers_the_body_read():
+    import time
+
+    body = ChunkedBody([b"x"] * 50, delay=0.02)
+    policy = http_policy.RequestPolicy(name="short", budget_seconds=0.1)
+    started = time.monotonic()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: _streamed(body))) as client:
+        with pytest.raises(http_policy.BudgetExhausted):
+            await send(client, "GET", "https://x.test/a", policy=policy, label="t", max_bytes=1000)
+    assert time.monotonic() - started < 0.6
+    assert body.yielded < 50
+    assert body.closed
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_bounded_read_closes_the_body():
+    body = ChunkedBody([b"x"] * 1000, delay=0.01)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: _streamed(body))) as client:
+        task = asyncio.create_task(
+            send(client, "GET", "https://x.test/a", policy=SOURCE_READ, label="t", max_bytes=10_000)
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert body.closed
+    assert body.yielded < 1000

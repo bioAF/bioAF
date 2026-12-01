@@ -58,6 +58,25 @@ class BudgetExhausted(TimeoutError):
     """The operation's deadline passed before a request could be sent or completed."""
 
 
+class BodyRejected(Exception):
+    """A bounded read refused a successful response's body. Terminal: the same
+    payload is not requested again. ``reason`` is a fixed, log-safe code."""
+
+    reason = "body_rejected"
+
+
+class BodyTooLarge(BodyRejected):
+    """The body (declared or as read) exceeds the read's byte cap."""
+
+    reason = "too_large"
+
+
+class UnsupportedContentEncoding(BodyRejected):
+    """The body is encoded (compressed); bounded reads accept identity bodies only."""
+
+    reason = "encoding_unsupported"
+
+
 # A retry hint longer than a day is treated as malformed rather than obeyed.
 MAX_RETRY_HINT_SECONDS = 86_400.0
 
@@ -202,6 +221,7 @@ async def send(
     on_throttle: Callable[[float], None] | None = None,
     retry_response: Callable[[httpx.Response], bool] | None = None,
     rng: Callable[[], float] = random.random,
+    max_bytes: int | None = None,
     **request_kwargs: Any,
 ) -> httpx.Response:
     """Send one logical request under ``policy``.
@@ -233,8 +253,12 @@ async def send(
         try:
             # The method helper (client.get, client.post) rather than client.request,
             # so callers' existing client doubles keep working.
-            method_helper = getattr(client, method.lower())
-            response = await _within(lambda: method_helper(url, **request_kwargs), deadline, clock, label)
+            if max_bytes is None:
+                method_helper = getattr(client, method.lower())
+                dispatch = lambda: method_helper(url, **request_kwargs)  # noqa: E731
+            else:
+                dispatch = lambda: _bounded_dispatch(client, method, url, max_bytes, request_kwargs)  # noqa: E731
+            response = await _within(dispatch, deadline, clock, label)
         except policy.retry_exceptions as exc:
             if attempt >= max_attempts:
                 _log_final(label, policy, attempt, type(exc).__name__, started, clock)
@@ -269,6 +293,41 @@ async def send(
             delay,
         )
         await clock.sleep(delay)
+
+
+async def _bounded_dispatch(
+    client: httpx.AsyncClient, method: str, url: str, max_bytes: int, request_kwargs: dict[str, Any]
+) -> httpx.Response:
+    """One attempt of a bounded read. Returns a fully read response (empty body
+    for a non-success status); the streamed response is always closed."""
+    kwargs = dict(request_kwargs)
+    headers = httpx.Headers(kwargs.pop("headers", None))
+    headers["Accept-Encoding"] = "identity"
+    request = client.build_request(method, url, headers=headers, **kwargs)
+    response = await client.send(request, stream=True)
+    try:
+        if not response.is_success:
+            return httpx.Response(response.status_code, headers=response.headers, request=request)
+        encoding = response.headers.get("Content-Encoding")
+        if encoding is not None and encoding.strip().lower() not in ("", "identity"):
+            raise UnsupportedContentEncoding(f"content-encoding {encoding!r} is not accepted")
+        declared = response.headers.get("Content-Length")
+        if declared is not None and declared.strip().isdigit() and int(declared) > max_bytes:
+            raise BodyTooLarge(f"declared length exceeds {max_bytes} bytes")
+        body = bytearray()
+        # Raw bytes: no decoder runs, so the count is exactly what is retained.
+        async for chunk in response.aiter_raw():
+            if len(body) + len(chunk) > max_bytes:
+                raise BodyTooLarge(f"body exceeds {max_bytes} bytes")
+            body += chunk
+        content_headers = {k: v for k, v in response.headers.items() if k.lower() not in _FRAMING_HEADERS}
+        return httpx.Response(response.status_code, headers=content_headers, content=bytes(body), request=request)
+    finally:
+        await response.aclose()
+
+
+# Describe the wire framing of the streamed original, not the admitted body.
+_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding", "content-encoding"})
 
 
 async def _within(
