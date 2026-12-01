@@ -9,6 +9,9 @@ Operations, and nothing else (no arbitrary Python, shell command, database URL o
 - ``prepare``: keys, settings and mounts only. Never touches the schema or re-encrypts rows.
 - ``schema-upgrade``: prepare, then upgrade to head; a failure exits 1 (host setup/migrate/update/reset callers).
 - ``schema-downgrade <revision>``: prepare, then downgrade to an explicit revision resolved by Alembic.
+- ``recovery-prepare``: offline keyring recovery only (``./bioaf recover-encryption-keys``, services stopped).
+  Refresh the projection, then run the recovery settings check (published readers allowed under an unpublished
+  primary). No mounts, no schema work. Every other operation applies strict credential admission.
 
 Preparation, in order: read docker/.env's keyring afresh and refresh the read-only projection
 (app/platform/keyring_file.py); check the settings the serving processes will load, through that projection; then
@@ -39,7 +42,7 @@ EXIT_CODES = {
     EX_SOFTWARE: "a check could not run, ACL tools are missing, or no reliable schema outcome was recorded",
     EX_SCHEMA_FAILED: "the requested schema operation failed (recorded)",
 }
-OPERATIONS = ("bootstrap", "prepare", "schema-upgrade", "schema-downgrade")
+OPERATIONS = ("bootstrap", "prepare", "schema-upgrade", "schema-downgrade", "recovery-prepare")
 REVISION_TOKEN = re.compile(r"[A-Za-z0-9_]{1,64}")
 
 APP = Path(__file__).resolve().parent.parent
@@ -60,6 +63,7 @@ class EvidenceUnavailable(Exception):
 class Steps(Protocol):
     def keys(self) -> None: ...
     def check_settings(self) -> int: ...
+    def check_recovery_settings(self) -> int: ...
     def mounts(self) -> None: ...
     def schema(self, operation: str, target: str) -> int: ...
     def read_record(self) -> dict: ...
@@ -139,6 +143,12 @@ class SystemSteps:
 
     def check_settings(self) -> int:
         done = subprocess.run([sys.executable, "-m", "app.cli.check_settings"], env=child_environment(), cwd=APP)
+        return done.returncode
+
+    def check_recovery_settings(self) -> int:
+        done = subprocess.run(
+            [sys.executable, "-m", "app.cli.check_settings", "--recovery"], env=child_environment(), cwd=APP
+        )
         return done.returncode
 
     def mounts(self) -> None:
@@ -221,6 +231,17 @@ def main(argv: list[str], *, steps: Steps | None = None) -> int:
     except MountUnsafe as exc:
         print(f"backend-init: {exc}", file=sys.stderr)
         return EX_CANTCREAT
+
+    if operation == "recovery-prepare":
+        rc = steps.check_recovery_settings()
+        if rc == EX_CONFIG:
+            print("backend-init: the keyring was refused for recovery (above); nothing else was done.", file=sys.stderr)
+            return EX_CONFIG
+        if rc != 0:
+            print("backend-init: the recovery settings check could not run; nothing else was done.", file=sys.stderr)
+            return EX_SOFTWARE
+        print("backend-init: keyring projected for recovery; no service was started and the schema was not touched.")
+        return EX_OK
 
     rc = steps.check_settings()
     if rc == EX_CONFIG:
