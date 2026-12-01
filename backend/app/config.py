@@ -284,6 +284,11 @@ def load_settings() -> Settings:
                 "keyring) and ignoring the environment value."
             )
         loaded.encryption_keys = from_file
+    # An unsupported key source is refused while loading, so no launcher (bundled, direct or custom) reaches the
+    # legacy provider branch in API startup outside development.
+    credential_admission.check_provider_support(
+        environment=loaded.environment, use_secret_manager=loaded.use_secret_manager
+    )
     return loaded
 
 

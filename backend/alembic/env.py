@@ -128,8 +128,21 @@ async def run_async_migrations() -> None:
     await connectable.dispose()
 
 
+def admit_mutation() -> None:
+    """A schema change (upgrade, downgrade, stamp) needs admitted credentials before connecting, from any launcher.
+
+    Read-only commands (current, history) skip it. A refusal is a value-free SettingsError (nov_sec plan 08B).
+    """
+    if _destination() is None:
+        return
+    from app.credential_admission import admit
+
+    admit(settings)
+
+
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
+    admit_mutation()
     asyncio.run(run_async_migrations())
 
 

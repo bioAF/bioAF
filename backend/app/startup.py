@@ -108,9 +108,13 @@ async def run_steps(steps: list[Step], ctx: StartupContext) -> None:
 async def fetch_secrets(ctx: StartupContext) -> None:
     """Fetch secrets from Secret Manager in production."""
     from app.config import settings
+    from app.credential_admission import check_provider_support
 
     if not settings.use_secret_manager:
         return
+    # Settings loading already refuses this outside development; settings can change in-process, so check again
+    # before any provider client exists.
+    check_provider_support(environment=settings.environment, use_secret_manager=settings.use_secret_manager)
     from app.services.secrets_service import SecretsService
 
     try:
@@ -139,15 +143,13 @@ async def fetch_secrets(ctx: StartupContext) -> None:
 
 
 async def validate_settings(ctx: StartupContext) -> None:
-    from app.config import settings, validate_encryption_keys, validate_jwt_secret
+    """Credential admission on the effective values (after any development-only provider fetch), before the
+    database: a published, default or malformed signing key or keyring stops startup with a value-free
+    SettingsError."""
+    from app.config import settings
+    from app.credential_admission import admit
 
-    # Block startup if the JWT secret is a known insecure default
-    validate_jwt_secret(settings.jwt_secret_key)
-    # Block startup if at-rest encryption keys are missing or malformed.
-    # The encryption_service module already validates at import time, but
-    # call here as well so the failure surfaces in the same lifespan log
-    # block as validate_jwt_secret.
-    validate_encryption_keys(settings.encryption_keys)
+    admit(settings)
 
 
 async def verify_database(ctx: StartupContext) -> None:
