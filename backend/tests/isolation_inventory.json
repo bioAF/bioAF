@@ -1892,9 +1892,11 @@
    "route": "committed_reset_candidate"
   },
   "test_fulltext_fetch.py": {
-   "category": "no_database",
-   "evidence": [],
-   "route": "none"
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_gce_adapter.py": {
    "category": "no_database",

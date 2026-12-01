@@ -8,7 +8,7 @@ from datetime import date
 
 import httpx
 
-from app.services.literature import source_policy
+from app.services.literature import source_policy, source_xml
 from app.services.literature.sources import PaperRecord, RateLimit, sanitize_source_text
 
 logger = logging.getLogger("bioaf.literature.pubmed")
@@ -19,6 +19,12 @@ _BASE = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 _TIMEOUT = 30.0
 # The key identifies this deployment's quota with NCBI.
 CREDENTIAL_SCOPED_QUOTA = True
+# efetch takes PMIDs in its query string: NCBI asks for POST beyond 200 UIDs and
+# answered 414 at 400 (measured 2026-11-30), so IDs go out in fixed batches.
+EFETCH_BATCH_IDS = 200
+# Per efetch response, read while streaming. Measured 2026-11-30: 200-record
+# batches 4.8-9.1 MB, largest single record 276 KB (plan 07A status).
+EFETCH_MAX_BYTES = 32 * 1024 * 1024
 
 
 def get_rate_limit(has_api_key: bool) -> RateLimit:
@@ -38,13 +44,12 @@ async def search(query: str, max_results: int, api_key: str | None) -> list[Pape
         ids = data.get("esearchresult", {}).get("idlist", [])
         if not ids:
             return []
-        # Fetch metadata for the returned PMIDs.
-        fetch_params = {"db": "pubmed", "id": ",".join(ids), "retmode": "xml"}
-        if api_key:
-            fetch_params["api_key"] = api_key
-        fr = await _get(client, "efetch", fetch_params, api_key)
-        fr.raise_for_status()
-        return _parse_efetch_xml(fr.text)
+        # Fetch metadata for the returned PMIDs, batch by batch. Any failed batch
+        # fails the whole source attempt: no records from earlier batches escape.
+        records: list[PaperRecord] = []
+        for start in range(0, len(ids), EFETCH_BATCH_IDS):
+            records.extend(await _efetch(client, ids[start : start + EFETCH_BATCH_IDS], api_key))
+        return records
 
 
 async def fetch_by_doi(doi: str, api_key: str | None) -> PaperRecord | None:
@@ -57,24 +62,35 @@ async def fetch_by_doi(doi: str, api_key: str | None) -> PaperRecord | None:
         ids = r.json().get("esearchresult", {}).get("idlist", [])
         if not ids:
             return None
-        fetch_params = {"db": "pubmed", "id": ids[0], "retmode": "xml"}
-        if api_key:
-            fetch_params["api_key"] = api_key
-        fr = await _get(client, "efetch", fetch_params, api_key)
-        fr.raise_for_status()
         try:
-            results = _parse_efetch_xml(fr.text)
-        except ET.ParseError as e:
-            logger.warning("PubMed efetch parse error: %s", e)
+            results = await _efetch(client, ids[:1], api_key)
+        except source_xml.REJECTIONS as e:
+            logger.warning("PubMed efetch rejected: reason=%s", source_xml.rejection_reason(e))
             return None
         return results[0] if results else None
 
 
-async def _get(client: httpx.AsyncClient, utility: str, params: dict, api_key: str | None) -> httpx.Response:
-    """Every E-utilities request is its own paced dispatch: one search is two."""
+async def _get(client: httpx.AsyncClient, utility: str, params: dict, api_key: str | None, **kwargs) -> httpx.Response:
+    """Every E-utilities request is its own paced dispatch: one search is at least two."""
     return await source_policy.get(
-        client, f"{_BASE}/{utility}.fcgi", source=name, api_key=api_key, label=f"pubmed.{utility}", params=params
+        client,
+        f"{_BASE}/{utility}.fcgi",
+        source=name,
+        api_key=api_key,
+        label=f"pubmed.{utility}",
+        params=params,
+        **kwargs,
     )
+
+
+async def _efetch(client: httpx.AsyncClient, ids: list[str], api_key: str | None) -> list[PaperRecord]:
+    """One bounded efetch. Raises HTTP/transport errors and source_xml.REJECTIONS."""
+    fetch_params = {"db": "pubmed", "id": ",".join(ids), "retmode": "xml"}
+    if api_key:
+        fetch_params["api_key"] = api_key
+    fr = await _get(client, "efetch", fetch_params, api_key, max_bytes=EFETCH_MAX_BYTES)
+    fr.raise_for_status()
+    return _parse_efetch_xml(fr.content)
 
 
 def _text(el: ET.Element | None) -> str | None:
@@ -84,11 +100,12 @@ def _text(el: ET.Element | None) -> str | None:
     return text or None
 
 
-def _parse_efetch_xml(xml_text: str) -> list[PaperRecord]:
-    """Raises ET.ParseError on unreadable XML, so search() callers classify it
-    as a failed attempt rather than a search that found nothing."""
+def _parse_efetch_xml(xml: bytes | str) -> list[PaperRecord]:
+    """Raises ET.ParseError on unreadable XML and DefusedXmlException on unsafe
+    XML, so search() callers classify it as a failed attempt rather than a
+    search that found nothing."""
     results: list[PaperRecord] = []
-    root = ET.fromstring(xml_text)
+    root = source_xml.parse(xml.encode() if isinstance(xml, str) else xml)
     for article in root.findall(".//PubmedArticle"):
         title = sanitize_source_text(_text(article.find(".//ArticleTitle"))) or ""
         if not title:

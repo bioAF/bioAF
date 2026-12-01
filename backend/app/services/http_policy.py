@@ -58,6 +58,25 @@ class BudgetExhausted(TimeoutError):
     """The operation's deadline passed before a request could be sent or completed."""
 
 
+class BodyRejected(Exception):
+    """A bounded read refused a successful response's body. Terminal: the same
+    payload is not requested again. ``reason`` is a fixed, log-safe code."""
+
+    reason = "body_rejected"
+
+
+class BodyTooLarge(BodyRejected):
+    """The body (declared or as read) exceeds the read's byte cap."""
+
+    reason = "too_large"
+
+
+class UnsupportedContentEncoding(BodyRejected):
+    """The body is encoded (compressed); bounded reads accept identity bodies only."""
+
+    reason = "encoding_unsupported"
+
+
 # A retry hint longer than a day is treated as malformed rather than obeyed.
 MAX_RETRY_HINT_SECONDS = 86_400.0
 
@@ -202,6 +221,7 @@ async def send(
     on_throttle: Callable[[float], None] | None = None,
     retry_response: Callable[[httpx.Response], bool] | None = None,
     rng: Callable[[], float] = random.random,
+    max_bytes: int | None = None,
     **request_kwargs: Any,
 ) -> httpx.Response:
     """Send one logical request under ``policy``.
@@ -213,7 +233,20 @@ async def send(
     every attempt (quota). ``on_throttle(seconds)`` reports each 429's wait so
     a shared quota can cool down. ``retry_response(response)`` lets a caller
     mark a protocol-level transient failure in an otherwise successful
-    response (Slack's HTTP 200 ``ok: false``) as retryable."""
+    response (Slack's HTTP 200 ``ok: false``) as retryable.
+
+    ``max_bytes`` makes each attempt a bounded read: it asks for an identity
+    body, rejects any other Content-Encoding before reading, and admits a
+    successful body only up to ``max_bytes`` (BodyTooLarge otherwise, no
+    retry). It never follows redirects, whatever the client's setting, and
+    refuses ``follow_redirects=True`` and any httpx auth flow (client or
+    per-call ``auth``) before sending: credentials go in headers or params,
+    so every attempt is exactly one request. The body read belongs to the attempt,
+    so a read that fails mid-body is retried from byte zero and the deadline
+    covers it. A non-success response, a 3xx included, comes back with its
+    body unread and closed."""
+    if max_bytes is not None:
+        _check_bounded_request(client, label, request_kwargs)
     started = clock.monotonic()
     if deadline is None and policy.budget_seconds is not None:
         deadline = started + policy.budget_seconds
@@ -233,8 +266,12 @@ async def send(
         try:
             # The method helper (client.get, client.post) rather than client.request,
             # so callers' existing client doubles keep working.
-            method_helper = getattr(client, method.lower())
-            response = await _within(lambda: method_helper(url, **request_kwargs), deadline, clock, label)
+            if max_bytes is None:
+                method_helper = getattr(client, method.lower())
+                dispatch = lambda: method_helper(url, **request_kwargs)  # noqa: E731
+            else:
+                dispatch = lambda: _bounded_dispatch(client, method, url, max_bytes, request_kwargs)  # noqa: E731
+            response = await _within(dispatch, deadline, clock, label)
         except policy.retry_exceptions as exc:
             if attempt >= max_attempts:
                 _log_final(label, policy, attempt, type(exc).__name__, started, clock)
@@ -269,6 +306,63 @@ async def send(
             delay,
         )
         await clock.sleep(delay)
+
+
+def _check_bounded_request(client: httpx.AsyncClient, label: str, request_kwargs: dict[str, Any]) -> None:
+    """Refuse, before anything is sent, what would let httpx read a body or send
+    a request outside the cap and the quota hook: following redirects (each
+    hop's body is read in full), any auth flow (a challenge body can be read
+    and further requests sent) and response event hooks (they run inside
+    client.send and can read the body). Bounded reads carry credentials in
+    headers or params instead."""
+    if request_kwargs.get("follow_redirects"):
+        raise ValueError(f"{label}: a bounded read cannot follow redirects")
+    if request_kwargs.get("auth") is not None or getattr(client, "auth", None) is not None:
+        raise ValueError(
+            f"{label}: a bounded read cannot use an httpx auth flow; send credentials in headers or params"
+        )
+    hooks = getattr(client, "event_hooks", None) or {}
+    if hooks.get("response"):
+        raise ValueError(f"{label}: a bounded read cannot run on a client with response event hooks")
+
+
+async def _bounded_dispatch(
+    client: httpx.AsyncClient, method: str, url: str, max_bytes: int, request_kwargs: dict[str, Any]
+) -> httpx.Response:
+    """One attempt of a bounded read. Returns a fully read response (empty body
+    for a non-success status); the streamed response is always closed."""
+    kwargs = dict(request_kwargs)
+    kwargs.pop("follow_redirects", None)  # refused as True in send(); never inherited from the client
+    kwargs.pop("auth", None)  # refused in send()
+    headers = httpx.Headers(kwargs.pop("headers", None))
+    headers["Accept-Encoding"] = "identity"
+    request = client.build_request(method, url, headers=headers, **kwargs)
+    # Redirects are never followed: httpx reads every hop's body in full, outside
+    # this cap. A 3xx comes back unread like any other non-success status.
+    response = await client.send(request, stream=True, follow_redirects=False, auth=None)
+    try:
+        if not response.is_success:
+            return httpx.Response(response.status_code, headers=response.headers, request=request)
+        encoding = response.headers.get("Content-Encoding")
+        if encoding is not None and encoding.strip().lower() not in ("", "identity"):
+            raise UnsupportedContentEncoding(f"content-encoding {encoding!r} is not accepted")
+        declared = response.headers.get("Content-Length")
+        if declared is not None and declared.strip().isdigit() and int(declared) > max_bytes:
+            raise BodyTooLarge(f"declared length exceeds {max_bytes} bytes")
+        body = bytearray()
+        # Raw bytes: no decoder runs, so the count is exactly what is retained.
+        async for chunk in response.aiter_raw():
+            if len(body) + len(chunk) > max_bytes:
+                raise BodyTooLarge(f"body exceeds {max_bytes} bytes")
+            body += chunk
+        content_headers = {k: v for k, v in response.headers.items() if k.lower() not in _FRAMING_HEADERS}
+        return httpx.Response(response.status_code, headers=content_headers, content=bytes(body), request=request)
+    finally:
+        await response.aclose()
+
+
+# Describe the wire framing of the streamed original, not the admitted body.
+_FRAMING_HEADERS = frozenset({"content-length", "transfer-encoding", "content-encoding"})
 
 
 async def _within(

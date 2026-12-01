@@ -5,6 +5,7 @@ then either parks at plan_ready (for the C1 gate) or takes an early-exit termina
 (missing_data when no accession, not_reproducible when no nf-core equivalent).
 """
 
+import gzip
 from types import SimpleNamespace
 
 import pytest
@@ -154,3 +155,44 @@ async def test_read_and_plan_requires_requested_state(session, admin_user, monke
         await ValidationDriverService.read_and_plan(
             session, study, "full text", admin_user.organization_id, admin_user.id
         )
+
+
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        (b'<?xml version="1.0"?><!DOCTYPE article [<!ENTITY a "x">]><article><body><p>&a;</p></body></article>', {}),
+        (b"<article><body><p>real text</p>" + b" " * (16 * 1024 * 1024) + b"</body></article>", {}),
+        (gzip.compress(b"<article><body><p>x</p></body></article>"), {"Content-Encoding": "gzip"}),
+        (b'<?xml version="1.0" encoding="bogus-charset"?><article><body><p>x</p></body></article>', {}),
+    ],
+    ids=["unsafe", "oversized", "compressed", "unknown-charset"],
+)
+@pytest.mark.asyncio
+async def test_rejected_full_text_xml_keeps_the_study_requested_with_the_paste_hint(
+    session, admin_user, monkeypatch, body, headers
+):
+    """Plan 07A: a rejected Europe PMC body reaches the caller as the existing recoverable error."""
+    import respx
+
+    from app.exceptions import ValidationError
+    from app.services.literature.fulltext_service import _BASE
+
+    _patch_llm(monkeypatch, _GOOD)
+    study = await ValidationStudyService.create_study(
+        session, admin_user.organization_id, admin_user.id, source_doi="10.1/abc"
+    )
+    await session.flush()
+    with respx.mock:
+        respx.get(f"{_BASE}/search").respond(
+            json={"resultList": {"result": [{"pmcid": "PMC1", "inEPMC": "Y", "source": "PMC", "id": "1"}]}}
+        )
+        respx.get(f"{_BASE}/PMC1/fullTextXML").respond(content=body, headers=headers)
+        with pytest.raises(ValidationError, match="Could not acquire full text for this study. Provide full_text"):
+            await ValidationDriverService.read_and_plan(session, study, None, admin_user.organization_id, admin_user.id)
+    assert study.state == "requested"
+
+    # The pasted-body recovery still works for the same study.
+    study = await ValidationDriverService.read_and_plan(
+        session, study, "pasted paper body", admin_user.organization_id, admin_user.id
+    )
+    assert study.state == "plan_ready"
