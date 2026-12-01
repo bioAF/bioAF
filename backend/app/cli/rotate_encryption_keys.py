@@ -41,20 +41,27 @@ from app.platform import encryption_service, keyring_file
 from app.settings_contract import SettingsError
 from app.platform.platform_config_service import SENSITIVE_PLATFORM_CONFIG_KEYS
 
-# Same shape as migration 076's table list. Kept in sync manually because the
-# migration is frozen-in-time; this command is the moving target.
-_ENCRYPTED_COLUMNS: list[tuple[str, str]] = [
-    ("organizations", "smtp_password"),
-    ("organizations", "slack_client_secret"),
-    ("organizations", "slack_signing_secret"),
-    ("session_credentials", "ssh_private_key"),
-    ("compute_sessions", "heartbeat_token"),
-    ("compute_sessions", "sync_private_key"),
-    ("compute_sessions", "notebook_access_secret"),
-    ("slack_installations", "bot_token"),
-    ("slack_webhooks", "webhook_url"),
-    ("upload_checkpoints", "session_handle"),
-]
+def encrypted_columns() -> list[tuple[str, str]]:
+    """Every (table, column) the models declare as EncryptedString: the one inventory rotation and verification share.
+
+    Derived from the models rather than listed by hand, so a new encrypted column is rotated and verified without a
+    second edit here (a hand-kept list once missed three columns, which recovery could then strand).
+    """
+    import app.models  # noqa: F401  (registers every table on the metadata)
+    from app.database import Base
+    from app.types import EncryptedString
+
+    found = []
+    for table in Base.metadata.tables.values():
+        for column in table.columns:
+            if isinstance(column.type, EncryptedString):
+                if [c.name for c in table.primary_key.columns] != ["id"]:
+                    raise RuntimeError(f"{table.name}.{column.name}: encrypted column on a table not keyed by id")
+                found.append((table.name, column.name))
+    return sorted(found)
+
+
+_ENCRYPTED_COLUMNS: list[tuple[str, str]] = encrypted_columns()
 
 
 async def _rotate_table_column(session: AsyncSession, table: str, column: str, dry_run: bool) -> tuple[int, int]:
@@ -145,7 +152,7 @@ async def verify_with_unpublished_readers(session: AsyncSession) -> tuple[int, l
         return True
 
     checked, failures = 0, []
-    for table, column in _ENCRYPTED_COLUMNS:
+    for table, column in encrypted_columns():
         rows = (await session.execute(text(f"SELECT id, {column} FROM {table} WHERE {column} IS NOT NULL"))).fetchall()
         for row_id, value in rows:
             if value == "":
@@ -193,23 +200,26 @@ async def _verify_main() -> int:
     return 0
 
 
+async def rotate_all(session: AsyncSession, dry_run: bool) -> int:
+    """Rewrite every encrypted value under the primary writer; returns the number rewritten. The caller commits."""
+    total = 0
+    for table, column in encrypted_columns():
+        rewritten, skipped = await _rotate_table_column(session, table, column, dry_run)
+        print(f"  {table}.{column}: rewrote {rewritten}, skipped {skipped}")
+        total += rewritten
+    pc_rewritten, _ = await _rotate_platform_config(session, dry_run)
+    print(f"  platform_config (sensitive keys): rewrote {pc_rewritten}")
+    return total + pc_rewritten
+
+
 async def _main(dry_run: bool) -> None:
     print(f"Rotating encryption under primary writer (keyring has {len(parse_keys(settings.encryption_keys))} key(s))")
 
     engine = create_async_engine(settings.database_url)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
-    total = 0
     async with factory() as session:
-        for table, column in _ENCRYPTED_COLUMNS:
-            rewritten, skipped = await _rotate_table_column(session, table, column, dry_run)
-            print(f"  {table}.{column}: rewrote {rewritten}, skipped {skipped}")
-            total += rewritten
-
-        pc_rewritten, _ = await _rotate_platform_config(session, dry_run)
-        print(f"  platform_config (sensitive keys): rewrote {pc_rewritten}")
-        total += pc_rewritten
-
+        total = await rotate_all(session, dry_run)
         if not dry_run:
             await session.commit()
 

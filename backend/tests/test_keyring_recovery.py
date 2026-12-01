@@ -220,15 +220,66 @@ def keyring(monkeypatch):
 
 
 async def _write_secrets(engine):
+    """One value in every kind of encrypted storage, including the columns the first inventory missed."""
+    from app.models.literature import LiteratureSourcesConfig
+    from app.models.llm_provider_config import LlmProviderConfig
     from app.models.organization import Organization
+    from app.models.user import User
+    from app.models.webhook import WebhookSubscription
     from app.platform.platform_config_service import PlatformConfigService
+    from app.services.bootstrap_roles import seed_builtin_roles
 
     async with _factory(engine)() as session:
         org = Organization(name="RecoverMe", smtp_password="org-smtp-secret")
         session.add(org)
+        await session.flush()
+        roles = await seed_builtin_roles(session, org.id)
+        user = User(email="recover@test.com", password_hash="x", role_id=roles["admin"], organization_id=org.id)
+        session.add(user)
+        await session.flush()
+        session.add_all(
+            [
+                LlmProviderConfig(
+                    organization_id=org.id,
+                    provider="anthropic",
+                    api_key="llm-key-under-published",
+                    created_by_user_id=user.id,
+                    updated_by_user_id=user.id,
+                ),
+                LiteratureSourcesConfig(organization_id=org.id, source="openalex", api_key="lit-key-under-published"),
+                WebhookSubscription(
+                    organization_id=org.id,
+                    name="hook",
+                    url="https://example.invalid/hook",
+                    secret="hook-secret-under-published",
+                    created_by_user_id=user.id,
+                ),
+            ]
+        )
         await PlatformConfigService.set(session, "gcp_service_account_key", "sa-key-under-published")
         await session.commit()
         return org.id
+
+
+def test_the_inventory_is_every_encrypted_column_the_models_declare():
+    """Rotation and verification share one inventory, derived from the models, so a new encrypted column is covered."""
+    import app.models  # noqa: F401  (registers every table)
+    from app.cli import rotate_encryption_keys as rotate_cli
+    from app.database import Base
+    from app.types import EncryptedString
+
+    declared = {
+        (table.name, column.name)
+        for table in Base.metadata.tables.values()
+        for column in table.columns
+        if isinstance(column.type, EncryptedString)
+    }
+    assert set(rotate_cli.encrypted_columns()) == declared
+    assert {
+        ("llm_provider_config", "api_key"),
+        ("literature_sources_config", "api_key"),
+        ("webhook_subscriptions", "secret"),
+    } <= declared
 
 
 @pytest.mark.asyncio
@@ -241,7 +292,9 @@ async def test_verification_names_rows_only_a_published_reader_can_open(db_engin
         checked, failures = await rotate_cli.verify_with_unpublished_readers(session)
     assert f"organizations.smtp_password id={org_id}" in failures
     assert any(f.startswith("platform_config.gcp_service_account_key") for f in failures)
-    assert checked >= 2
+    for column in ("llm_provider_config.api_key", "literature_sources_config.api_key", "webhook_subscriptions.secret"):
+        assert any(f.startswith(f"{column} id=") for f in failures), column
+    assert checked >= 5
     assert not any("org-smtp-secret" in f or PUBLISHED in f for f in failures)
 
 
@@ -266,13 +319,11 @@ async def test_recovery_rehearsal_on_disposable_rows_ends_in_strict_admission(db
 
     # The recovery rotation, then verification with the unpublished readers alone.
     async with _factory(db_engine)() as session:
-        for table, column in rotate_cli._ENCRYPTED_COLUMNS:
-            await rotate_cli._rotate_table_column(session, table, column, dry_run=False)
-        await rotate_cli._rotate_platform_config(session, dry_run=False)
+        await rotate_cli.rotate_all(session, dry_run=False)
         await session.commit()
     async with _factory(db_engine)() as session:
         checked, failures = await rotate_cli.verify_with_unpublished_readers(session)
-    assert failures == [] and checked >= 2
+    assert failures == [] and checked >= 5
 
     # recover-retire, then strict admission and the data still reads through the retired ring.
     assert host("recover-retire", "--env-file", str(env), cwd=tmp_path).returncode == 0
