@@ -1479,6 +1479,84 @@ async def test_unreadable_pubmed_metadata_makes_review_partial_not_complete(h, m
     assert audit[0].details_json["sources"]["pubmed"]["failure_categories"] == ["ParseError"]
 
 
+_UNSAFE_EFETCH = (
+    b'<?xml version="1.0"?><!DOCTYPE PubmedArticleSet [<!ENTITY a "x">]>'
+    b"<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>1</PMID><Article>"
+    b"<ArticleTitle>&a;</ArticleTitle></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+)
+
+
+@pytest.mark.parametrize(
+    ("respond", "category"),
+    [
+        ({"content": _UNSAFE_EFETCH}, "EntitiesForbidden"),
+        ({"content": b"<PubmedArticleSet>" + b" " * (32 * 1024 * 1024) + b"</PubmedArticleSet>"}, "BodyTooLarge"),
+    ],
+    ids=["unsafe", "oversized"],
+)
+@pytest.mark.asyncio
+async def test_rejected_pubmed_xml_is_a_failed_attempt_and_other_sources_keep_candidates(
+    h, monkeypatch, respond, category
+):
+    """Plan 07A: unsafe or oversized efetch XML is a failed PubMed attempt, never an empty success."""
+    import respx
+
+    from app.services.literature.sources import pubmed
+
+    monkeypatch.setattr(pubmed, "search", REAL_SEARCH["pubmed"])
+    h.source("openalex", always([paper(1)]))
+    h.script_llm("q1", scores((0, 0.9)))
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{pubmed._BASE}/esearch.fcgi").respond(json={"esearchresult": {"idlist": ["123"]}})
+        mock.get(f"{pubmed._BASE}/efetch.fcgi").respond(**respond)
+        run = await h.run()
+
+    assert run.status == "partial"
+    assert run.recommendation_count == 1
+    assert run.error_message == "some_literature_sources_failed: pubmed 1/1 attempts failed"
+    audit = [a for a in await h.audits(run.id) if a.action == "complete"]
+    assert audit[0].details_json["sources"]["pubmed"]["failure_categories"] == [category]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_later_efetch_batch_contributes_no_pubmed_candidates(h, monkeypatch):
+    """Plan 07A: PubMed records from earlier batches are discarded when a later batch fails."""
+    import httpx
+    import respx
+
+    from app.services.literature.sources import pubmed
+
+    monkeypatch.setattr(pubmed, "search", REAL_SEARCH["pubmed"])
+    h.script_llm("q1")
+    batches: list[int] = []
+
+    def efetch(request):
+        ids = request.url.params["id"].split(",")
+        batches.append(len(ids))
+        if len(batches) == 2:
+            return httpx.Response(200, content=b"<PubmedArticleSet><PubmedArticle>")
+        body = "".join(
+            f"<PubmedArticle><MedlineCitation><PMID>{i}</PMID><Article><ArticleTitle>Paper {i}</ArticleTitle>"
+            "</Article></MedlineCitation></PubmedArticle>"
+            for i in ids
+        )
+        return httpx.Response(200, content=f"<PubmedArticleSet>{body}</PubmedArticleSet>".encode())
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(f"{pubmed._BASE}/esearch.fcgi").respond(
+            json={"esearchresult": {"idlist": [str(i) for i in range(1, 251)]}}
+        )
+        mock.get(f"{pubmed._BASE}/efetch.fcgi").mock(side_effect=efetch)
+        run = await h.run()
+
+    assert batches == [200, 50]
+    assert run.candidate_count == 0
+    assert run.status == "partial"
+    assert run.error_message == "some_literature_sources_failed: pubmed 1/1 attempts failed"
+    assert await h.papers() == []
+
+
 # ---------------------------------------------------------------------------
 # Every announcement follows the commit of the outcome it names
 # ---------------------------------------------------------------------------

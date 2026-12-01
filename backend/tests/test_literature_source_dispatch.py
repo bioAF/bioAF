@@ -325,3 +325,66 @@ async def test_best_effort_lookups_return_none_when_quota_runs_out(clock, call):
         router.route().respond(200, json={})
         assert await call() is None
         assert router.calls.call_count == 0
+
+
+# --- Batched, bounded efetch (plan 07A) -------------------------------------------
+
+_MANY_IDS = {"esearchresult": {"idlist": [str(i) for i in range(1, 451)]}}  # three batches: 200, 200, 50
+
+
+async def test_every_efetch_batch_is_its_own_paced_dispatch(clock):
+    hits = Hits(clock)
+    with respx.mock:
+        hits.route("GET", ESEARCH, httpx.Response(200, json=_MANY_IDS), name="esearch")
+        hits.route("GET", EFETCH, httpx.Response(200, text=EFETCH_XML), name="efetch")
+        with source_policy.bound(_execution("pubmed", 2.0)):
+            records = await _drive(clock, pubmed.search("q", 450, None))
+    assert len(records) == 3
+    times = hits.times()
+    assert len(times) == 4  # one esearch, three efetch batches
+    assert all(b - a >= 0.5 - 1e-9 for a, b in zip(times, times[1:]))
+
+
+async def test_a_retried_batch_does_not_refetch_earlier_batches(clock):
+    hits = Hits(clock)
+    with respx.mock:
+        hits.route("GET", ESEARCH, httpx.Response(200, json=_MANY_IDS), name="esearch")
+        hits.route(
+            "GET",
+            EFETCH,
+            httpx.Response(200, text=EFETCH_XML),
+            httpx.Response(503),
+            httpx.Response(200, text=EFETCH_XML),
+            name="efetch",
+        )
+        records = await _drive(clock, pubmed.search("q", 450, None))
+    assert len(records) == 3
+    assert len(hits.times("esearch")) == 1
+    assert len(hits.times("efetch")) == 4  # batch 1, batch 2 twice, batch 3
+
+
+async def test_one_operation_deadline_spans_every_batch(clock):
+    hits = Hits(clock)
+    with respx.mock:
+        hits.route("GET", ESEARCH, httpx.Response(200, json=_MANY_IDS), name="esearch")
+        hits.route("GET", EFETCH, httpx.Response(200, text=EFETCH_XML), name="efetch")
+        # One request per second and a 2.5 s budget: esearch and two batches fit, the third does not.
+        with source_policy.bound(_execution("pubmed", 1.0), budget_seconds=2.5):
+            with pytest.raises(TimeoutError):
+                await _drive(clock, pubmed.search("q", 450, None))
+    assert len(hits.times("efetch")) == 2
+
+
+async def test_full_text_is_read_bounded_in_the_shared_europe_pmc_bucket(clock):
+    hits = Hits(clock)
+    jats = "<article><body><p>text</p></body></article>"
+    with respx.mock:
+        hits.route("GET", f"{europepmc._BASE}/PMC1/fullTextXML", httpx.Response(200, text=jats), name="fulltext")
+        hits.route("GET", f"{europepmc._BASE}/search", httpx.Response(200, json={"resultList": {"result": []}}))
+        with source_policy.bound(_execution("europepmc", 2.0)):
+            first = asyncio.create_task(europepmc.search("q", 5, None))
+            result = await _drive(clock, FullTextFetchService.fetch(pmcid="PMC1"))
+            await first
+    assert result is not None and result.text == "text"
+    times = sorted(hits.times())
+    assert len(times) == 2 and times[1] - times[0] >= 0.5 - 1e-9
