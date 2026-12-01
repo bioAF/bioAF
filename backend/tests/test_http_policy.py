@@ -636,3 +636,53 @@ async def test_cancelling_a_bounded_read_closes_the_body():
             await task
     assert body.closed
     assert body.yielded < 1000
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+@pytest.mark.asyncio
+async def test_a_bounded_read_never_follows_a_redirect_or_reads_its_body(status):
+    """A redirecting client would read each hop's body before the cap sees it."""
+    hop = ChunkedBody([b"x" * 50_000, b"x" * 50_000])
+    target = ChunkedBody([b"x" * 100_000])
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        if request.url.path == "/a":
+            return _streamed(hop, status=status, headers={"Location": "https://x.test/b"})
+        return _streamed(target)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
+        resp = await send(
+            client, "GET", "https://x.test/a", policy=SOURCE_READ, clock=AutoClock(), label="t", max_bytes=4
+        )
+    assert resp.status_code == status
+    assert requested == ["/a"]
+    assert hop.yielded == 0 and hop.closed
+    assert target.yielded == 0
+    with pytest.raises(httpx.HTTPStatusError):
+        resp.raise_for_status()
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_read_refuses_a_per_call_redirect_request_before_sending():
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        return _streamed(ChunkedBody([b"x" * 100_000]), status=302, headers={"Location": "https://x.test/b"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="redirect"):
+            await send(
+                client,
+                "GET",
+                "https://x.test/a",
+                policy=SOURCE_READ,
+                clock=AutoClock(),
+                label="t",
+                max_bytes=4,
+                follow_redirects=True,
+            )
+    assert requested == []
