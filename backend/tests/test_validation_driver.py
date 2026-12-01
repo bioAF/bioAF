@@ -163,8 +163,9 @@ async def test_read_and_plan_requires_requested_state(session, admin_user, monke
         (b'<?xml version="1.0"?><!DOCTYPE article [<!ENTITY a "x">]><article><body><p>&a;</p></body></article>', {}),
         (b"<article><body><p>real text</p>" + b" " * (16 * 1024 * 1024) + b"</body></article>", {}),
         (gzip.compress(b"<article><body><p>x</p></body></article>"), {"Content-Encoding": "gzip"}),
+        (b'<?xml version="1.0" encoding="bogus-charset"?><article><body><p>x</p></body></article>', {}),
     ],
-    ids=["unsafe", "oversized", "compressed"],
+    ids=["unsafe", "oversized", "compressed", "unknown-charset"],
 )
 @pytest.mark.asyncio
 async def test_rejected_full_text_xml_keeps_the_study_requested_with_the_paste_hint(

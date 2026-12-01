@@ -348,3 +348,29 @@ async def test_a_single_record_over_the_cap_fails_the_search():
         respx.get(f"{pubmed._BASE}/efetch.fcgi").respond(content=huge.encode())
         with pytest.raises(http_policy.BodyTooLarge):
             await get_adapter("pubmed").search("tgf-beta", 1, None)
+
+
+_BAD_CHARSETS = ["bogus-charset", "rot13", "idna", "utf-7", "undefined"]
+
+
+def _declared(encoding: str) -> bytes:
+    return (f'<?xml version="1.0" encoding="{encoding}"?>' + _article_set(["1"])).encode()
+
+
+@pytest.mark.parametrize("encoding", _BAD_CHARSETS)
+@pytest.mark.asyncio
+async def test_pubmed_search_classifies_an_unusable_declared_charset_as_unreadable_xml(encoding):
+    with respx.mock:
+        respx.get(f"{pubmed._BASE}/esearch.fcgi").respond(json=_ESEARCH)
+        respx.get(f"{pubmed._BASE}/efetch.fcgi").respond(content=_declared(encoding))
+        with pytest.raises(ParseError):
+            await get_adapter("pubmed").search("tgf-beta", 5, None)
+
+
+@pytest.mark.parametrize("encoding", _BAD_CHARSETS)
+@pytest.mark.asyncio
+async def test_pubmed_doi_lookup_returns_none_for_an_unusable_declared_charset(encoding):
+    with respx.mock:
+        respx.get(f"{pubmed._BASE}/esearch.fcgi").respond(json=_ESEARCH)
+        respx.get(f"{pubmed._BASE}/efetch.fcgi").respond(content=_declared(encoding))
+        assert await get_adapter("pubmed").fetch_by_doi("10.1/x", None) is None

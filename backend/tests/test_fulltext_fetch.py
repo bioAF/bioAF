@@ -268,3 +268,13 @@ async def test_cancelling_a_full_text_fetch_is_not_turned_into_none():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+@pytest.mark.parametrize("encoding", ["bogus-charset", "rot13", "idna", "utf-7", "undefined"])
+@pytest.mark.asyncio
+async def test_an_unusable_declared_charset_is_none_as_malformed_xml(caplog, encoding):
+    caplog.set_level(logging.INFO, logger="bioaf.literature.fulltext")
+    body = f'<?xml version="1.0" encoding="{encoding}"?><article><body><p>text</p></body></article>'.encode()
+    result, _ = await _fetch_with_fulltext(content=body)
+    assert result is None
+    assert "reason=xml_malformed" in " ".join(_reasons(caplog))
