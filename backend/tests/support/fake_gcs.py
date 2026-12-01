@@ -58,6 +58,17 @@ class FakeBucket:
     def blob(self, key: str, generation: int | None = None) -> "FakeBlob":
         return FakeBlob(self.gcs, self.name, key, generation)
 
+    def list_blobs(self, prefix: str = "", delimiter=None, versions=False, max_results=None):
+        """Current objects under ``prefix`` in key order (no delimiter or version support needed yet)."""
+        blobs = []
+        for (bucket, key), _stored in sorted(self.gcs.objects.items()):
+            if bucket == self.name and key.startswith(prefix):
+                blob = FakeBlob(self.gcs, bucket, key, None)
+                blob.reload()
+                blob.time_created = None
+                blobs.append(blob)
+        return blobs[:max_results] if max_results is not None else blobs
+
 
 class FakeBlob:
     def __init__(self, gcs: FakeGcs, bucket: str, key: str, generation: int | None):
@@ -95,6 +106,20 @@ class FakeBlob:
         if stored is None:
             raise NotFound("no such object")
         return stored.data[start : None if end is None else end + 1] if start is not None else stored.data
+
+    def upload_from_string(self, data, content_type=None, if_generation_match=None, **_kw) -> None:
+        if isinstance(data, str):
+            data = data.encode()
+        with self.gcs.lock:
+            existing = self.gcs.get(self.bucket_name, self.name)
+            if if_generation_match == 0 and existing is not None:
+                raise PreconditionFailed("object exists")
+            if if_generation_match not in (None, 0) and (
+                existing is None or existing.generation != if_generation_match
+            ):
+                raise PreconditionFailed("generation does not match")
+            stored = self.gcs.put(self.bucket_name, self.name, data, metadata=self.metadata, content_type=content_type)
+        self.generation, self.size = stored.generation, len(stored.data)
 
     def delete(self, if_generation_match: int | None = None) -> None:
         with self.gcs.lock:

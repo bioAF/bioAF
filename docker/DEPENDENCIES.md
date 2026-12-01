@@ -65,7 +65,7 @@ reviewed weekly; security advisories are assessed as they arrive and are not hel
 deploys automatically, and scientific EnvironmentVersions are never replaced silently.
 
 ```bash
-python3 scripts/image_inputs.py drift          # tags whose digest moved upstream (anonymous lookups; changes nothing)
+python3 scripts/image_inputs.py drift          # moved image digests and newer Terraform/Packer/plugin releases
 python3 scripts/image_inputs.py apply <name> '<repository:tag@sha256:...>' --amd64-digest sha256:...
 ```
 
@@ -77,6 +77,58 @@ request.
 
 Terraform is verified twice before extraction: `SHA256SUMS` must carry a valid signature whose primary key is
 HashiCorp Security's `C874011F0AB405110D02105534365D9472D7468F` (committed as
-`backend/release-keys/hashicorp-security.asc`), and the archive must match both that list and the recorded hash. Moving
-Terraform means updating the version and hash in `docker/Dockerfile.backend` and the inventory, and the
-`terraform_version` the CI validation job uses.
+`backend/release-keys/hashicorp-security.asc`), and the archive must match both that list and the recorded hash.
+
+## Go executables (Terraform, Packer)
+
+Terraform and Packer link the Go standard library and all their modules into one binary. A newer Go package or OS
+base in the image does not change them, and the image has no Go toolchain. Their findings are fixed only by
+moving to a release built from fixed dependencies. Each such download records `version`, `binary_sha256` (the
+extracted executable), `go_version` and `evidence`, a file under [`executable-evidence/`](executable-evidence/)
+written by [`scripts/executable_evidence.py`](../scripts/executable_evidence.py) from the released binary itself. That
+file holds the Go release and every linked module from the binary's build information, the scan used, and each
+advisory a binary-mode scan still reports, with its disposition (`not affected with evidence`, `unresolved`, or `out
+of core scope with follow-up`) and evidence. A download with an `unresolved` finding is `interim`, and its
+`status_reason` names each one. `backend/tests/test_executable_inputs.py` checks that the inventory, the evidence and
+every consumer agree. The Build workflow extracts the packaged executable from the built image and runs
+`executable_evidence.py verify` against it, so a hash, Go or module difference fails the build.
+
+The current pin is Terraform 1.17.2 (go1.26.10). It is interim: GO-2026-6859 (fixed in Go 1.26.11), GO-2026-6974 and
+GO-2026-6975 (fixed in OpenTelemetry 1.47.0) remain in this release. The owner approved shipping it on 2026-11-30 as a
+scoped exception for these three (bioAF never runs the code paths they need), not as a closure. Follow-up due
+2026-12-31: inspect the next 1.17.x release's actual binary (not its release notes) and replace the pin with the first
+one whose binary scan no longer reports them.
+
+Packer is pinned the same way: Packer 1.16.3 (go1.26.11) for the AWS CodeBuild download, the digest-pinned
+`hashicorp/packer:1.16.3` Cloud Build step on GCP (its `/bin/packer` is the same signed release binary), and the
+googlecompute 1.2.9 and amazon 1.8.4 plugins, which the templates require at exactly those versions. `packer init`
+installs each plugin into `PACKER_PLUGIN_PATH`, and the build checks the installed binary against its recorded
+`sha256` before `packer build`. All four entries are interim: Packer links the unmaintained
+`golang.org/x/crypto/openpgp` (GO-2026-5932, no fixed version), and both plugins still carry GO-2026-6974
+(OpenTelemetry 1.47.0). A Packer or plugin move updates `_PACKER_VERSION`/`_PACKER_SHA256` and the plugin hash in
+`backend/app/adapters/image_build/aws.py`, `PACKER_IMAGE` and the plugin hash and template versions in
+`backend/app/services/environment_build_service.py`, the inventory entries and their evidence together.
+
+The weekly review covers these executables too. A version number or a supported Go line is not proof that an
+advisory is fixed, so the review checks both:
+
+- `drift` lists a newer stable Terraform, Packer or plugin release, and reports a failed release lookup as
+  `unknown`, never as current. Signing keys and other vendors' packages are listed as not checked.
+- Each recorded executable is scanned again with the current vulnerability database: download and verify the
+  archive, extract it, run `govulncheck -mode=binary -format json <binary> > scan.json`, then
+  `python3 scripts/executable_evidence.py verify docker/executable-evidence/<name>.json <binary> --govulncheck
+  scan.json`. A new advisory fails until it is fixed by a move or acknowledged in the evidence with a disposition.
+
+Moving Terraform:
+
+1. Download the signed `linux_amd64` archive, check the signature and hashes as above, and extract the binary.
+2. Scan it: `govulncheck -mode=binary -format json terraform > scan.json`. Review each reported advisory and write
+   the acknowledged list (osv, disposition, evidence).
+3. `python3 scripts/executable_evidence.py record terraform <version> terraform --zip-sha256 <archive sha256>
+   --acknowledge acknowledged.json --output docker/executable-evidence/terraform.json`, then
+   `verify ... --govulncheck scan.json` must pass.
+4. Update the version and hash in `docker/Dockerfile.backend`, the inventory entry (URL, `sha256`, `binary_sha256`,
+   `go_version`, `status`), the `terraform_version` of the CI validation job, and this section.
+5. Read the intervening Terraform upgrade notes. Plans are not carried across Terraform versions, and the backend
+   backs up each module's raw remote state before the new binary first uses it
+   ([operations guide](../docs/operations/terraform-version-upgrades.md)).

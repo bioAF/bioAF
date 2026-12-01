@@ -18,6 +18,7 @@ from app.models.component import TerraformRun
 from app.services.bootstrap_roles import seed_builtin_roles
 from app.services.terraform_executor import TerraformExecutor
 from tests.support.terraform_cli import terraform_cli
+from tests.support.terraform_state import reviewed
 
 
 def _hook(kind, addr):
@@ -102,7 +103,7 @@ async def _apply_run(session, user_id, planned=2, addresses=("a.one", "a.two")):
         module_name="storage",
         status="awaiting_confirmation",
         resources_planned=planned,
-        plan_json={"resources": [{"address": a} for a in addresses]},
+        plan_json=reviewed({"resources": [{"address": a} for a in addresses]}),
     )
     session.add(run)
     await session.commit()

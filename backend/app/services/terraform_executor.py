@@ -37,6 +37,7 @@ from app.services.audit_service import log_action
 from app.services.deployment_outputs import identifier_value
 from app.services.event_bus import event_bus
 from app.services.event_types import TERRAFORM_APPLY_FAILURE
+from app.services import terraform_plan_review
 from app.services.plan_parser import TerraformPlanParser
 from app.services.terraform_stream import (
     INTERRUPTED_EVENT,
@@ -74,6 +75,9 @@ _active_processes: dict[int, asyncio.subprocess.Process] = {}
 # operation that owns them (None outside an operation). A child whose exit could not be confirmed
 # stays here, so recovery never acknowledges away a process that may still hold the state lock.
 _captured_children: dict[int | None, set[asyncio.subprocess.Process]] = {}
+
+# The plan_json key recording the remote state identity and Terraform binary a plan was made against.
+REMOTE_STATE_KEY = "remote_state"
 
 # Recorded on a run, so polling consumers keep their existing "failed" status.
 RUN_INTERRUPTED_MESSAGE = "Operation cancelled (client disconnected)"
@@ -143,6 +147,7 @@ class TerraformExecutor:
 
             env, cleanup = await cloud.build_provider_env(config)
             try:
+                receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
                 await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
                 config = await cloud.prepare_run(
                     session,
@@ -154,8 +159,14 @@ class TerraformExecutor:
                 )
                 run.tfvars_json = cloud.write_tfvars(work_dir, module_name, config)
                 plan_json = await TerraformExecutor._run_plan_capture(work_dir, env, targets)
+                receipt = await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
                 recorded = cloud.review_plan(module_name, config, plan_json)
-                parsed = {**TerraformPlanParser.parse(plan_json), **recorded}
+                parsed = {
+                    **TerraformPlanParser.parse(plan_json),
+                    **recorded,
+                    terraform_plan_review.REVIEWED_CHANGES_KEY: terraform_plan_review.change_digests(plan_json),
+                    REMOTE_STATE_KEY: {"version": receipt.state_version, "binary": receipt.binary_token},
+                }
                 if module_name == "foundation" and config.get("terraform_initialized") == "true":
                     TerraformExecutor._refuse_foundation_recreation(parsed)
 
@@ -317,6 +328,8 @@ class TerraformExecutor:
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             if not run.tfvars_json:
                 run.tfvars_json = tfvars
+            receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
+            TerraformExecutor._require_planned_state(run.plan_json, receipt)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
             config = await cloud.prepare_run(
                 session,
@@ -335,11 +348,16 @@ class TerraformExecutor:
                 plan_now=lambda: TerraformExecutor._run_plan_capture(work_dir, env, targets),
             )
             cloud_hooks_ready = True
-            apply_args = (
-                TerraformExecutor._saved_plan_apply_args()
-                if apply_plan_file
-                else TerraformExecutor._build_apply_args(targets)
-            )
+            if not apply_plan_file:
+                # The cloud made no plan file of its own: plan from the current state into one, and apply
+                # it only if every change in it is one the review showed.
+                fresh = await TerraformExecutor._run_plan_capture(work_dir, env, targets)
+                terraform_plan_review.require_within_review(run.plan_json, fresh, module_name)
+            # The plan file was made from the state now in the bucket; prove that is the reviewed state.
+            # Terraform itself then refuses the saved plan if the state changes before it takes its lock.
+            receipt = await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
+            TerraformExecutor._require_planned_state(run.plan_json, receipt)
+            apply_args = TerraformExecutor._saved_plan_apply_args()
 
             process = await asyncio.create_subprocess_exec(
                 *apply_args,
@@ -707,8 +725,10 @@ class TerraformExecutor:
     ) -> AsyncGenerator[TerraformProgressEvent, None]:
         """Destroy all resources for a module via `terraform destroy`.
 
-        Creates a TerraformRun record, runs `terraform destroy -auto-approve -json`,
-        and yields progress events as resources are destroyed.
+        Creates a TerraformRun record, plans the destroy into a plan file (``plan -destroy``), proves
+        the state it planned from is the state that was backed up, then applies exactly that plan
+        file and yields progress events as resources are destroyed. Terraform refuses the plan file
+        as stale if another writer changes the state after that check.
         """
         runtime.require_admission("deployment")
         await TerraformExecutor._admit(session)
@@ -735,6 +755,7 @@ class TerraformExecutor:
             entry_type = entry.get("type", "")
 
             if entry_type == "planned_change":
+                # Applying a saved plan file still reports each planned change first (seen with 1.17.2).
                 progress.resources_total += 1
 
             if entry_type == "apply_complete" and "hook" in entry:
@@ -769,14 +790,13 @@ class TerraformExecutor:
             work_dir = await asyncio.to_thread(TerraformExecutor._prepare_work_dir, module_name, cloud.modules_dir())
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             run.tfvars_json = tfvars
+            receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
+            await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True)
+            await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
 
             process = await asyncio.create_subprocess_exec(
-                "terraform",
-                "destroy",
-                "-auto-approve",
-                "-json",
-                "-no-color",
+                *TerraformExecutor._saved_plan_apply_args(),
                 cwd=str(work_dir),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -880,6 +900,7 @@ class TerraformExecutor:
         try:
             work_dir = await asyncio.to_thread(TerraformExecutor._prepare_work_dir, module_name, cloud.modules_dir())
             cloud.write_tfvars(work_dir, module_name, config)
+            await TerraformExecutor._protect_state(session, cloud, config, module_name)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
 
             output_result = await TerraformExecutor._run_captured(
@@ -1158,6 +1179,65 @@ class TerraformExecutor:
         return tfvars
 
     @staticmethod
+    async def _protect_state(session: AsyncSession, cloud: TerraformCloud, config: dict, module_name: str):
+        """Back up the module's raw remote state for this Terraform binary, or raise to block the run.
+
+        Every caller runs this before ``terraform init`` against remote state; foundation bootstrap
+        (temporary local state) does not. See app.services.terraform_state_guard.
+        """
+        from app.services import terraform_state_guard
+
+        return await terraform_state_guard.protect_state(session, cloud, config, module_name)
+
+    @staticmethod
+    async def _state_used(session: AsyncSession, cloud: TerraformCloud, config: dict, module_name: str, receipt):
+        """The receipt for the state Terraform just read, once it is proven to be the state that was checked.
+
+        Called after ``terraform plan`` wrote its plan file. The state object must still be the one
+        ``receipt`` checked before init. The one accepted difference: a module with no state before init
+        may now have the empty state ``terraform init`` creates on Cloud Storage. That object is backed up
+        like any other and its receipt returned. Anything else means another writer changed the state.
+        """
+        from app.services import terraform_state_guard
+
+        now = await terraform_state_guard.state_version(cloud, config, module_name)
+        if now == receipt.state_version:
+            return receipt
+        if receipt.state_version is None:
+            created = await terraform_state_guard.protect_state(session, cloud, config, module_name)
+            if created.resource_count == 0:
+                return created
+        raise StateError(
+            f"The {module_name} Terraform state changed while bioAF was using it, so another writer may be "
+            "changing the infrastructure. Nothing was applied: make sure no other Terraform run is using this "
+            "installation's state, then plan again."
+        )
+
+    @staticmethod
+    def _require_planned_state(plan_json: dict | None, receipt) -> None:
+        """Refuse an apply whose reviewed plan was made against other state or another Terraform binary.
+
+        A plan reviewed before this check existed carries no record of either, so it is refused too: it
+        must be made again (and reviewed) by the running release.
+        """
+        recorded = (plan_json or {}).get(REMOTE_STATE_KEY)
+        if not isinstance(recorded, dict):
+            raise StateError(
+                f"This {receipt.module} plan was made before bioAF recorded which Terraform state and binary a plan "
+                "used, so it cannot be checked against them. Nothing was applied: plan again and review the new plan."
+            )
+        if recorded.get("binary") != receipt.binary_token:
+            raise StateError(
+                f"This {receipt.module} plan was made by a different Terraform binary ({recorded.get('binary')}, now "
+                f"{receipt.binary_token}). Plans are not carried across Terraform versions: plan again."
+            )
+        if recorded.get("version") != receipt.state_version:
+            raise StateError(
+                f"The {receipt.module} Terraform state changed since this plan was made, so another writer may have "
+                "changed the infrastructure. Nothing was applied: plan again and review the new plan."
+            )
+
+    @staticmethod
     async def _run_init(
         work_dir: Path,
         env: dict,
@@ -1187,14 +1267,24 @@ class TerraformExecutor:
             raise RuntimeError(f"terraform init failed: {result.stderr}")
 
     @staticmethod
-    async def _run_plan_capture(work_dir: Path, env: dict, targets: list[str] | None = None) -> dict:
+    async def _run_plan_capture(
+        work_dir: Path, env: dict, targets: list[str] | None = None, *, destroy: bool = False
+    ) -> dict:
         """Run `terraform plan -out=tfplan` and `terraform show -json`, return parsed dict.
 
         ``targets`` restricts the plan to those addresses and what they depend on, which is
-        exactly what a targeted apply would change.
+        exactly what a targeted apply would change. ``destroy`` plans destroying everything.
         """
         plan_result = await TerraformExecutor._run_captured(
-            ["terraform", "plan", "-out=tfplan", "-no-color", "-input=false", *(f"-target={t}" for t in targets or [])],
+            [
+                "terraform",
+                "plan",
+                *(["-destroy"] if destroy else []),
+                "-out=tfplan",
+                "-no-color",
+                "-input=false",
+                *(f"-target={t}" for t in targets or []),
+            ],
             cwd=str(work_dir),
             capture_output=True,
             text=True,
@@ -1215,10 +1305,19 @@ class TerraformExecutor:
         if show_result.returncode != 0:
             raise RuntimeError(f"terraform show failed: {show_result.stderr}")
 
+        # The plan is reviewed and compared from this output, so output bioAF cannot read is never taken
+        # to mean "no changes". `terraform show -json` always prints one JSON object, even for a no-op plan.
         try:
-            return json.loads(show_result.stdout)
-        except json.JSONDecodeError:
-            return {}
+            plan = json.loads(show_result.stdout)
+        except (json.JSONDecodeError, TypeError):
+            plan = None
+        if not isinstance(plan, dict):
+            raise RuntimeError(
+                "The plan Terraform wrote could not be read (`terraform show -json` did not print a plan), so its "
+                "changes could not be checked. Nothing was applied; plan again, and if this repeats check the "
+                "backend logs for the Terraform output."
+            )
+        return plan
 
     @staticmethod
     async def _run_captured(
