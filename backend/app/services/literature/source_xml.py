@@ -15,6 +15,7 @@ from defusedxml.ElementTree import fromstring as _defused_fromstring
 
 from app.services import http_policy
 
+
 class XmlCharsetError(ET.ParseError):
     """The document declares an encoding the parser cannot use (an unknown
     codec, a non-text codec such as rot13, or one Expat refuses such as
