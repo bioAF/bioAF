@@ -14,9 +14,15 @@ changes only because Fernet tokens include an IV, not because the key
 changed). This is fine for hundreds-of-rows scale; abort early if any
 row fails to decrypt (likely indicates a missing key on the keyring).
 
+Credential admission runs first (exit 78, before the database): an ordinary rotation needs a keyring with no
+published key. Offline keyring recovery (``./bioaf recover-encryption-keys``) uses ``--recovery``, which admits
+published readers under an unpublished primary, and ``--verify-unpublished``, which proves every encrypted value
+opens with the unpublished readers alone before any published reader is retired.
+
 Usage:
-    python -m app.cli.rotate_encryption_keys
-    python -m app.cli.rotate_encryption_keys --dry-run
+    python -m app.cli.rotate_encryption_keys [--dry-run]
+    python -m app.cli.rotate_encryption_keys --recovery [--dry-run]
+    python -m app.cli.rotate_encryption_keys --verify-unpublished
 """
 
 from __future__ import annotations
@@ -25,11 +31,14 @@ import argparse
 import asyncio
 import sys
 
+from cryptography.fernet import Fernet, MultiFernet
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.config import settings, validate_encryption_keys
-from app.platform import encryption_service
+from app.config import settings
+from app.credential_admission import admit, parse_keys
+from app.platform import encryption_service, keyring_file
+from app.settings_contract import SettingsError
 from app.platform.platform_config_service import SENSITIVE_PLATFORM_CONFIG_KEYS
 
 # Same shape as migration 076's table list. Kept in sync manually because the
@@ -116,9 +125,76 @@ async def _rotate_platform_config(session: AsyncSession, dry_run: bool) -> tuple
     return rewritten, 0
 
 
+async def verify_with_unpublished_readers(session: AsyncSession) -> tuple[int, list[str]]:
+    """Decrypt every encrypted value with the keyring's unpublished keys alone. Read-only.
+
+    Returns (values checked, failures as "table.column id=N" / "platform_config.<key> id=N"); never a value.
+    """
+    keys = parse_keys(settings.encryption_keys)
+    published = set(keyring_file.published_entries(keys))
+    unpublished = [Fernet(k.encode()) for i, k in enumerate(keys) if i not in published]
+    reader = MultiFernet(unpublished) if unpublished else None
+
+    def opens(value: str) -> bool:
+        if reader is None:
+            return False
+        try:
+            reader.decrypt(value.encode("ascii"))
+        except Exception:
+            return False
+        return True
+
+    checked, failures = 0, []
+    for table, column in _ENCRYPTED_COLUMNS:
+        rows = (await session.execute(text(f"SELECT id, {column} FROM {table} WHERE {column} IS NOT NULL"))).fetchall()
+        for row_id, value in rows:
+            if value == "":
+                continue
+            checked += 1
+            if not opens(value):
+                failures.append(f"{table}.{column} id={row_id}")
+    if SENSITIVE_PLATFORM_CONFIG_KEYS:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT id, key, value FROM platform_config "
+                    "WHERE key = ANY(:keys) AND value IS NOT NULL AND value != ''"
+                ).bindparams(keys=list(SENSITIVE_PLATFORM_CONFIG_KEYS))
+            )
+        ).fetchall()
+        for row_id, key, value in rows:
+            checked += 1
+            if not opens(value):
+                failures.append(f"platform_config.{key} id={row_id}")
+    return checked, failures
+
+
+async def _verify_main() -> int:
+    engine = create_async_engine(settings.database_url)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            checked, failures = await verify_with_unpublished_readers(session)
+    finally:
+        await engine.dispose()
+    if failures:
+        print(
+            f"ERROR: {len(failures)} of {checked} encrypted values do not open without a published key:",
+            file=sys.stderr,
+        )
+        for failure in failures:
+            print(f"  {failure}", file=sys.stderr)
+        print(
+            "Keep every reader key; nothing was retired. Rerun the recovery rotation, then verify again.",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"Verified: all {checked} encrypted values open with the unpublished keys alone.")
+    return 0
+
+
 async def _main(dry_run: bool) -> None:
-    validate_encryption_keys(settings.encryption_keys)
-    print(f"Rotating encryption under primary writer (keyring has {len(settings.encryption_keys.split(','))} key(s))")
+    print(f"Rotating encryption under primary writer (keyring has {len(parse_keys(settings.encryption_keys))} key(s))")
 
     engine = create_async_engine(settings.database_url)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -152,7 +228,27 @@ def main() -> None:
         action="store_true",
         help="Decrypt every row to prove the keyring covers it, but do not write back.",
     )
+    parser.add_argument(
+        "--recovery",
+        action="store_true",
+        help="Keyring recovery: published readers are allowed under an unpublished primary.",
+    )
+    parser.add_argument(
+        "--verify-unpublished",
+        action="store_true",
+        help="Keyring recovery: check every value opens with the unpublished keys alone; write nothing.",
+    )
     args = parser.parse_args()
+    if args.verify_unpublished and args.dry_run:
+        parser.error("--verify-unpublished writes nothing; it takes no --dry-run")
+    try:
+        admit(settings, recovery=args.recovery or args.verify_unpublished)
+    except SettingsError as exc:
+        print(f"bioAF configuration error. {exc}", file=sys.stderr)
+        print("Nothing was read or rewritten.", file=sys.stderr)
+        raise SystemExit(78) from None
+    if args.verify_unpublished:
+        raise SystemExit(asyncio.run(_verify_main()))
     asyncio.run(_main(args.dry_run))
 
 

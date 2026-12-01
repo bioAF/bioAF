@@ -372,6 +372,109 @@ def check_host(env_path: Path, *, state_dir: Path | None = None) -> str:
     return "valid"
 
 
+def _append_ring(env_path: Path, keys: list[str], note: str) -> None:
+    """Persist a new ring as the last entry of ``.env`` (in place, same inode) and confirm it reads back."""
+    block = (
+        "\n"
+        f"# {note} by ./bioaf recover-encryption-keys on {datetime.now(timezone.utc).isoformat(timespec='seconds')}.\n"
+        "# The earlier BIOAF_ENCRYPTION_KEYS line is kept for history; this last one is the keyring.\n"
+        f"{VARIABLE}={','.join(keys)}\n"
+    )
+    try:
+        fd = os.open(env_path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise KeyPersistFailed(f"{env_path} cannot be written safely ({type(exc).__name__})")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, block.encode("ascii"))
+        os.fsync(fd)
+    except OSError as exc:
+        raise KeyPersistFailed(f"{env_path} could not be made private and written ({type(exc).__name__})") from None
+    finally:
+        os.close(fd)
+    if read_keyring(env_path) != ",".join(keys):
+        raise KeyPersistFailed(f"the recovered keyring did not persist in {env_path}")
+
+
+def _backup_ring(raw: str, backup_dir: Path) -> Path:
+    """A private copy of the ring as found, for restores of database backups taken under its keys."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = backup_dir / f"bioaf_encryption_keyring_{stamp}.env"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise KeyPersistFailed(f"the keyring backup could not be created in {backup_dir} ({type(exc).__name__})")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(
+            fd,
+            (
+                "# BIOAF_ENCRYPTION_KEYS before keyring recovery. Keep it with the database backups taken before\n"
+                f"# recovery: they can only be restored with these keys.\n{VARIABLE}={raw}\n"
+            ).encode("ascii"),
+        )
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    owner = _owner_of(backup_dir)
+    if os.geteuid() == 0 and owner:
+        os.chown(path, *owner, follow_symlinks=False)
+    return path
+
+
+def _persisted_ring(env_path: Path) -> list[str]:
+    if os.path.islink(env_path):
+        raise KeyPersistFailed(f"{env_path} is a symbolic link; refusing to read or write through it")
+    raw = read_keyring(env_path)
+    if raw is None:
+        raise KeyringMissing(f"{VARIABLE} is missing from {env_path}; restore it from your key backup (ADR-047).")
+    return validate(raw)
+
+
+def recover_begin(env_path: Path, backup_dir: Path, *, state_dir: Path | None = None) -> str:
+    """Keyring recovery, step one: back up the ring, then give it a fresh unpublished primary, keeping every reader.
+
+    Refuses a ring with no published key (ordinary rotation applies). Idempotent: a ring whose primary is already
+    unpublished is left as it is. Returns "prepended" or "primary already unpublished".
+    """
+    state_dir = state_dir or default_state_dir(env_path)
+    _ensure_state_dir(state_dir, env_path)
+    with KeyLock(state_dir):
+        keys = _persisted_ring(env_path)
+        if not published_entries(keys):
+            raise KeyringInvalid(
+                f"no {VARIABLE} entry is a published key, so there is nothing to recover; use "
+                "./bioaf rotate-encryption-keys for an ordinary rotation"
+            )
+        _backup_ring(",".join(keys), backup_dir)
+        if 0 not in published_entries(keys):
+            return "primary already unpublished"
+        primary = generate_key()
+        while published_entries([primary]):  # pragma: no cover - a random key is never a published one
+            primary = generate_key()
+        _append_ring(env_path, [primary, *keys], "New primary prepended")
+        return "prepended"
+
+
+def recover_retire(env_path: Path, *, state_dir: Path | None = None) -> str:
+    """Keyring recovery, last step: drop published readers, keeping unpublished entries in order.
+
+    Only after the data was verified readable with the unpublished readers alone (the caller's step). Refuses a
+    published primary. Returns "retired" or "nothing to retire".
+    """
+    state_dir = state_dir or default_state_dir(env_path)
+    _ensure_state_dir(state_dir, env_path)
+    with KeyLock(state_dir):
+        keys = _persisted_ring(env_path)
+        published = published_entries(keys)
+        if 0 in published:
+            raise KeyringInvalid(f"{VARIABLE} entry 0 (the primary writer) is a published key; run recover-begin first")
+        if not published:
+            return "nothing to retire"
+        _append_ring(env_path, [k for i, k in enumerate(keys) if i not in published], "Published readers retired")
+        return "retired"
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="keyring_file.py", description="bioAF encryption keyring bootstrap")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -380,8 +483,19 @@ def main(argv: list[str]) -> int:
     select.add_argument("--force", action="store_true")
     check = sub.add_parser("check", help="validate docker/.env's keyring before an update (never generates)")
     check.add_argument("--env-file", required=True, type=Path)
+    begin = sub.add_parser("recover-begin", help="back up the ring and prepend a fresh primary (keyring recovery)")
+    begin.add_argument("--env-file", required=True, type=Path)
+    begin.add_argument("--backup-dir", required=True, type=Path)
+    retire = sub.add_parser("recover-retire", help="drop published readers once the data is verified")
+    retire.add_argument("--env-file", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.command == "recover-begin":
+            print(f"bioAF encryption keyring: {recover_begin(args.env_file, args.backup_dir)}.")
+            return 0
+        if args.command == "recover-retire":
+            print(f"bioAF encryption keyring: {recover_retire(args.env_file)}.")
+            return 0
         if args.command == "select":
             selected = select_for_env(args.env_file, force=args.force)
             if not selected:
