@@ -62,3 +62,20 @@ ADR-047 introduces `BIOAF_ENCRYPTION_KEYS`: a Fernet keyring used to encrypt sen
 - **Data-encryption key (ADR-047):** the key that protects ciphertext sitting inside `pg_dump` output. Sits in the env var because every read/write needs it on the hot path, and because rotation needs to atomically expose both old and new keys to the same process.
 
 The DEK could be stored *in* Secret Manager as a deployment secret (fetched at startup and injected into the env), and that may be a future enhancement. A further extension is KMS-wrapping the DEK so the env var holds a wrapped value that GCP KMS unwraps on demand; ADR-047 leaves this door open with the deferred `BIOAF_KEK_KMS_RESOURCE` flag.
+
+## Addendum (2026-12-01): Current supported deployment scope
+
+This ADR records the earlier GKE design. The supported installation today is the bundled Docker Compose stack on
+one VM ([configuration](../docs/configuration.md)): production Compose hard-codes `BIOAF_USE_SECRET_MANAGER` to
+`false`, and the signing key comes from `SECRET_KEY` in `docker/.env` (`BIOAF_JWT_SECRET_KEY` for a direct launch).
+The decision above is not revoked, but it is not the supported key source:
+
+- Outside `BIOAF_ENVIRONMENT=development`, settings loading and API startup refuse `BIOAF_USE_SECRET_MANAGER=true`
+  with a configuration error before any Secret Manager client is created, so a custom launcher cannot reach the
+  unmaintained provider path. Development keeps it for experiments only; the notebook gateway, the settings check
+  and backend-init never fetch from Secret Manager.
+- Credential admission (`backend/app/credential_admission.py`) checks the locally supplied signing key and the
+  projected Fernet keyring in every serving and schema-changing entrypoint.
+
+Supporting Secret Manager end to end (the gateway, preflight and maintenance resolving the same provider key) would
+be new work with its own decision.

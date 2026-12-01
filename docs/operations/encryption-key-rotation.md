@@ -37,6 +37,36 @@ read. This runbook replaces the primary key without losing access to existing da
 6. Retire old readers only when nothing needs them: remove them from `docker/.env`, then run
    `./bioaf activate-encryption-keys` (prepare and recreate again).
 
+## Recover from a published key
+
+A key published with bioAF's development or test files (for example the key in `docker/docker-compose.dev.yml`)
+protects nothing. Outside `BIOAF_ENVIRONMENT=development` the settings check refuses a keyring holding one in any
+position, so the API, gateway, backend-init and `./bioaf rotate-encryption-keys` stop with a message naming the
+keyring entry. Ordinary rotation cannot repair it: its activation step is refused before it re-encrypts. Do not
+delete the published key, regenerate secrets or set `BIOAF_ENVIRONMENT=development`: data encrypted under the key
+would become unreadable or stay exposed.
+
+Run `./bioaf recover-encryption-keys`. It works offline, under the deployment lock:
+
+1. Refuses while Work Nodes launched before durable credentials may still need the running backend (as rotation does).
+2. Stops the API and the notebook gateway. They stay stopped until the last step succeeds.
+3. Writes a database backup (`backups/bioaf_<time>_before_key_recovery.sql.gz`).
+4. Saves the keyring as it was to `backups/bioaf_encryption_keyring_<time>.env` (mode 0600) and, if the primary is
+   published, appends a new `BIOAF_ENCRYPTION_KEYS` line to `docker/.env` with a fresh primary first and every
+   existing key kept as a reader. The earlier line stays in the file for history; the last line is the keyring.
+5. Projects that keyring through backend-init's `recovery-prepare`, whose check allows published readers only under
+   an unpublished primary.
+6. Re-encrypts every sensitive value under the new primary: a dry run, then the single-transaction rewrite.
+7. Verifies that every encrypted value opens with the unpublished keys alone. Nothing is retired otherwise.
+8. Appends a line without the published readers, prepares the keyring with the ordinary strict check, and only
+   then recreates the API and gateway.
+
+Any failure leaves the services stopped with every key still in `docker/.env`; fix the cause and run the command
+again (each step is safe to repeat). If the strict check refuses after retirement, the usual cause is a published
+signing key: set a new `SECRET_KEY` in `docker/.env` (`openssl rand -hex 32`; every user is signed out), then run
+`./bioaf activate-encryption-keys`. Keep the saved keyring file with the database backups taken before recovery:
+they can only be restored with those keys.
+
 ## Keys that recovery backups still need
 
 Rotating the live database does not rewrite existing dumps. Each recovery backup's manifest records fingerprints of
