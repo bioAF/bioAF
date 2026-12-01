@@ -36,6 +36,7 @@ case "$args" in
     *"ps -q backend"*) [ "${FAKE_BACKEND_DOWN:-0}" = 1 ] || echo cid-backend; exit 0 ;;
     *" stop "*) echo "stop $tag [$args]" >> "$log"; status_for STOP ;;
     *"backend-init recovery-prepare"*) echo "recovery-prepare $tag" >> "$log"; status_for RECOVERY_PREPARE ;;
+    *"backend-init recovery-project"*) echo "recovery-project $tag" >> "$log"; status_for RECOVERY_PROJECT ;;
     *"backend-init prepare"*) echo "prepare $tag" >> "$log"; status_for PREPARE ;;
     *"rotate_encryption_keys --recovery --dry-run"*) echo "rotate-dry-run $tag" >> "$log"; status_for DRY_RUN ;;
     *"rotate_encryption_keys --recovery"*) echo "rotate $tag" >> "$log"; status_for ROTATE ;;
@@ -63,7 +64,8 @@ launch_marker() { echo "$tmp/update-gate/work-node-launch.closed"; }
 recover() {
     run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" BIOAF_LAUNCH_DRAIN_SECONDS=0 "$@" bash -c "source '$BIOAF_SCRIPT' >/dev/null
         DC='$tmp/fake-dc --env-file $tmp/docker/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/docker/.env'
-        host_python_require() { :; }; wait_for_db() { :; }; ensure_host_dirs() { :; }
+        host_python_require() { :; }; wait_for_db() { :; }
+        ensure_host_dirs() { echo host-dirs >> '$tmp/log'; return \${FAKE_HOST_DIRS_STATUS:-0}; }
         get_running_version() { echo 1.0.0; }; get_current_version() { echo \${FAKE_CHECKOUT:-2.0.0}; }
         verify_release_images() { echo \"published \$1\" >> '$tmp/log'; return \${FAKE_PUBLISHED_STATUS:-0}; }
         backup_database() { echo \"backup \$1\" >> '$tmp/log'; return \${FAKE_BACKUP_STATUS:-0}; }
@@ -79,13 +81,14 @@ steps() { cut -d' ' -f1 "$tmp/log" | tr '\n' ' '; }
 tag_of() { grep "^$1 " "$tmp/log" | cut -d' ' -f2 | sort -u | tr '\n' ' '; }
 
 CHECKS="recover-status probe-backend probe-init signing-key"
+PROJECT="host-dirs recovery-project"
 GATE="readiness close-launches pause readiness"
 OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate verify recover-retire prepare"
 
 @test "recovery gates Work Nodes, runs offline in order and starts services only after strict admission" {
     recover
     [ "$status" -eq 0 ]
-    [ "$(steps)" = "$CHECKS $GATE $OFFLINE up ready " ]
+    [ "$(steps)" = "$CHECKS $PROJECT $GATE $OFFLINE up ready " ]
     grep -q '^stop .*stop backend notebook-gateway\]' "$tmp/log"
     grep -q "^backup $tmp/backups/bioaf_.*_before_key_recovery.sql.gz" "$tmp/log"
     grep -q "^recover-begin --env-file $tmp/docker/.env --backup-dir $tmp/backups$" "$tmp/log"
@@ -107,7 +110,7 @@ OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate v
     for step in probe-backend probe-init signing-key readiness recovery-prepare rotate-dry-run rotate verify prepare; do
         [ "$(tag_of "$step")" = "@v2.0.0 " ]
     done
-    [ "$(steps)" = "$CHECKS published $GATE $OFFLINE handoff " ]
+    [ "$(steps)" = "$CHECKS published $PROJECT $GATE $OFFLINE handoff " ]
     grep -q '^published 2.0.0$' "$tmp/log"
     grep -q '^handoff update 2.0.0 --yes$' "$tmp/log"
     ! grep -qE '^(up|ready)' "$tmp/log"
@@ -168,11 +171,30 @@ OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate v
     [[ "$output" == *"SECRET_KEY"* ]]
 }
 
+@test "the key projection the readiness checker needs is prepared first, in the recovery release" {
+    # An older installation can have valid keys in docker/.env and no projection; the checker loads settings from it.
+    recover
+    [ "$status" -eq 0 ]
+    [ "$(tag_of recovery-project)" = "@v2.0.0 " ]
+    [ "$(grep -c '^recovery-project' "$tmp/log")" = 1 ]
+}
+
+@test "a keyring that cannot be projected, or host directories that cannot be made, stop recovery unchanged" {
+    for failing in RECOVERY_PROJECT HOST_DIRS; do
+        rm -f "$tmp/log"
+        recover "FAKE_${failing}_STATUS=1"
+        [ "$status" -ne 0 ]
+        ! grep -qE '^(readiness|pause|kill|stop|backup|recover-begin)' "$tmp/log"
+        [ ! -e "$(marker)" ]
+        [[ "$output" == *"nothing was changed"* ]]
+    done
+}
+
 @test "a Work Node launched after the first check stops recovery with the old backend resumed" {
     # The recheck runs with launches closed and the old backend frozen, so a node launched just before is seen.
     recover FAKE_RECHECK_STATUS=3
     [ "$status" -ne 0 ]
-    [ "$(steps)" = "$CHECKS $GATE unpause " ]
+    [ "$(steps)" = "$CHECKS $PROJECT $GATE unpause " ]
     [ ! -e "$(marker)" ]
     [ ! -e "$(launch_marker)" ]
     [ ! -e "$tmp/update-status/current.json" ]
@@ -184,7 +206,7 @@ OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate v
         rm -f "$tmp/log" "$tmp/log.readiness"
         recover "FAKE_READINESS_STATUS=$code"
         [ "$status" -ne 0 ]
-        [ "$(steps)" = "$CHECKS readiness " ]
+        [ "$(steps)" = "$CHECKS $PROJECT readiness " ]
         [ ! -e "$(marker)" ]
         [ ! -e "$(launch_marker)" ]
     done
@@ -207,7 +229,7 @@ OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate v
     recover FAKE_PHASE=unpublished FAKE_BACKEND_DOWN=1
     [ "$status" -eq 0 ]
     # The earlier run stopped the backend, so there is nothing to gate: no freeze of a stopped backend.
-    [ "$(steps)" = "$CHECKS published stop prepare handoff " ]
+    [ "$(steps)" = "$CHECKS published $PROJECT stop prepare handoff " ]
     [ ! -e "$(marker)" ]
 }
 
@@ -244,7 +266,7 @@ OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate v
 @test "a failed backup stops recovery before the keyring changes, with services stopped" {
     recover FAKE_BACKUP_STATUS=1
     [ "$status" -ne 0 ]
-    [ "$(steps)" = "$CHECKS $GATE kill stop backup stop " ]
+    [ "$(steps)" = "$CHECKS $PROJECT $GATE kill stop backup stop " ]
     [[ "$output" == *"stay stopped"* ]]
     [ -e "$(marker)" ]
     # The backend is down, so launches reopen at the proxy (nothing can accept them) and the stale-gate agent has
@@ -282,7 +304,7 @@ OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate v
     mkdir -p "$tmp/host-state"; echo v2.0.0 > "$(marker)"
     recover FAKE_PHASE=unpublished FAKE_BACKEND_DOWN=1
     [ "$status" -eq 0 ]
-    [ "$(steps)" = "$CHECKS stop prepare up ready " ]
+    [ "$(steps)" = "$CHECKS $PROJECT stop prepare up ready " ]
     [[ "$output" == *"Resuming"* ]]
     [ ! -e "$(marker)" ]
 }
@@ -291,7 +313,7 @@ OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate v
     mkdir -p "$tmp/host-state"; echo v2.0.0 > "$(marker)"
     recover FAKE_BACKEND_DOWN=1
     [ "$status" -eq 0 ]
-    [ "$(steps)" = "$CHECKS ${OFFLINE#kill } up ready " ]
+    [ "$(steps)" = "$CHECKS $PROJECT ${OFFLINE#kill } up ready " ]
 }
 
 @test "recovery takes no arguments" {

@@ -54,7 +54,9 @@ under the deployment lock:
 1. Changes nothing until these pass: the checked-out release's images support recovery; the signing key is usable
    (a published `SECRET_KEY` must be replaced first); and, when `docker/.env` pins an older release, the
    checked-out release's images are published.
-2. Runs the same Work Node gate as `./bioaf update`, with the checked-out release's checker: refuses while a Work
+2. Projects the keyring in `docker/.env` as it is (an older installation may never have had a projection), so the
+   checks that follow can read it, then runs the same Work Node gate as `./bioaf update`, with the checked-out
+   release's checker: refuses while a Work
    Node launched before durable credentials may still need the running backend, pauses Work Node launches, freezes
    the backend, waits for the provider to settle and checks again. Any refusal resumes the backend and changes
    nothing.

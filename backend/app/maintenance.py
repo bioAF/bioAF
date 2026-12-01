@@ -12,6 +12,9 @@ Operations, and nothing else (no arbitrary Python, shell command, database URL o
 - ``recovery-prepare``: offline keyring recovery only (``./bioaf recover-encryption-keys``, services stopped).
   Refresh the projection, then run the recovery settings check (published readers allowed under an unpublished
   primary). No mounts, no schema work. Every other operation applies strict credential admission.
+- ``recovery-project``: keyring recovery's first step, before anything changes. Project docker/.env's existing ring
+  as it is (structural checks only, never generating a key) so recovery's read-only checks can load settings on an
+  installation that never had a projection. No settings check, no mounts, no schema work.
 
 Preparation, in order: read docker/.env's keyring afresh and refresh the read-only projection
 (app/platform/keyring_file.py); check the settings the serving processes will load, through that projection; then
@@ -42,7 +45,7 @@ EXIT_CODES = {
     EX_SOFTWARE: "a check could not run, ACL tools are missing, or no reliable schema outcome was recorded",
     EX_SCHEMA_FAILED: "the requested schema operation failed (recorded)",
 }
-OPERATIONS = ("bootstrap", "prepare", "schema-upgrade", "schema-downgrade", "recovery-prepare")
+OPERATIONS = ("bootstrap", "prepare", "schema-upgrade", "schema-downgrade", "recovery-prepare", "recovery-project")
 REVISION_TOKEN = re.compile(r"[A-Za-z0-9_]{1,64}")
 
 APP = Path(__file__).resolve().parent.parent
@@ -62,6 +65,7 @@ class EvidenceUnavailable(Exception):
 
 class Steps(Protocol):
     def keys(self) -> None: ...
+    def project_keys(self) -> None: ...
     def check_settings(self) -> int: ...
     def check_recovery_settings(self) -> int: ...
     def mounts(self) -> None: ...
@@ -140,6 +144,13 @@ class SystemSteps:
         # docker/.env holds the keyring: private before any key work, so no later failure leaves it readable.
         mm.make_private_file(str(HOST_ENV))
         keyring_file.prepare(HOST_ENV, KEYS_DIR, may_generate=self._generation_evidence, state_dir=KEYRING_STATE)
+
+    def project_keys(self) -> None:
+        """Project docker/.env's existing ring as it is (structural checks only), never generating one."""
+        from app import maintenance_mounts as mm
+
+        mm.make_private_file(str(HOST_ENV))
+        keyring_file.prepare(HOST_ENV, KEYS_DIR, may_generate=lambda: False, state_dir=KEYRING_STATE)
 
     def check_settings(self) -> int:
         done = subprocess.run([sys.executable, "-m", "app.cli.check_settings"], env=child_environment(), cwd=APP)
@@ -221,6 +232,13 @@ def main(argv: list[str], *, steps: Steps | None = None) -> int:
 
     started = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     try:
+        if operation == "recovery-project":
+            # Keyring recovery's first step, before anything changes: older installations may have valid keys in
+            # docker/.env but no projection, and the read-only checks that follow (Work Node readiness) load settings
+            # from it. The ring is projected as it is, published entries included; nothing is admitted or generated.
+            steps.project_keys()
+            print("backend-init: keyring projected for recovery's checks; nothing else was done.")
+            return EX_OK
         steps.keys()
     except keyring_file.KeyringError as exc:
         print(f"backend-init: {exc}", file=sys.stderr)

@@ -7,9 +7,15 @@ signing key needed), and does nothing else: no mounts, no schema work. Ordinary 
 
 from __future__ import annotations
 
+import re
+import secrets
+import subprocess
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 
 from app import maintenance as m
 from app.platform.keyring_file import KeyringInvalid
@@ -24,6 +30,11 @@ class RecoverySteps:
 
     def keys(self):
         self.calls.append("keys")
+        if self.keys_error:
+            raise self.keys_error
+
+    def project_keys(self):
+        self.calls.append("project-keys")
         if self.keys_error:
             raise self.keys_error
 
@@ -99,3 +110,100 @@ def test_the_real_recovery_check_runs_the_settings_check_in_recovery_mode(monkey
     assert seen["argv"][-3:] == ["-m", "app.cli.check_settings", "--recovery"]
     assert "BIOAF_ENCRYPTION_KEYS" not in seen["env"]
     assert seen["env"]["BIOAF_ENCRYPTION_KEYS_FILE"].endswith("encryption-keys")
+
+
+# --- recovery-project: the projection recovery's read-only checks need, before anything changes ----------------------
+
+
+def test_recovery_project_only_projects_the_existing_ring():
+    steps = RecoverySteps()
+    assert m.main(["recovery-project"], steps=steps) == 0
+    assert steps.calls == ["project-keys"]
+
+
+def test_recovery_project_reports_a_keyring_it_cannot_project():
+    steps = RecoverySteps(keys_error=KeyringInvalid("bad"))
+    assert m.main(["recovery-project"], steps=steps) == 78
+    assert steps.calls == ["project-keys"]
+
+
+def test_recovery_project_takes_no_arguments():
+    steps = RecoverySteps()
+    assert m.main(["recovery-project", "x"], steps=steps) == 64
+    assert steps.calls == []
+
+
+# The real operation, starting as an older installation does: valid keys in docker/.env, no projection at all.
+
+BACKEND = Path(__file__).resolve().parents[1]
+REPO = BACKEND.parent
+PUBLISHED = re.search(r"BIOAF_ENCRYPTION_KEYS=(\S+)", (REPO / "docker/docker-compose.dev.yml").read_text()).group(1)
+
+
+def _init_env(tmp_path: Path) -> dict[str, str]:
+    # A key volume Compose has just created for backend-init: mounted, empty.
+    (tmp_path / "keys").mkdir(exist_ok=True)
+    return {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(BACKEND),
+        "BIOAF_INIT_HOST_ENV": str(tmp_path / "host.env"),
+        "BIOAF_INIT_KEYS_DIR": str(tmp_path / "keys"),
+        "BIOAF_INIT_KEYRING_STATE": str(tmp_path / "state"),
+    }
+
+
+def _settings_load(tmp_path: Path, keys_file: Path) -> subprocess.CompletedProcess:
+    """What the Work Node readiness checker does first: load settings from the projected keyring."""
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(BACKEND),
+        "BIOAF_COMPUTE_MODE": "local",
+        "BIOAF_JWT_SECRET_KEY": secrets.token_hex(32),
+        "BIOAF_ENCRYPTION_KEYS_FILE": str(keys_file),
+    }
+    return subprocess.run(
+        [sys.executable, "-c", "import app.config"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60
+    )
+
+
+def test_recovery_project_lets_settings_load_on_an_installation_without_a_projection(tmp_path):
+    ring = f"{PUBLISHED},{Fernet.generate_key().decode()}"
+    host_env = tmp_path / "host.env"
+    host_env.write_text(f"POSTGRES_USER=bioaf\nBIOAF_ENCRYPTION_KEYS={ring}\n")
+    host_env.chmod(0o600)
+    projection = tmp_path / "keys" / "encryption-keys"
+
+    assert _settings_load(tmp_path, projection).returncode != 0  # the reported failure: no projection yet
+
+    done = subprocess.run(
+        [sys.executable, "-m", "app.maintenance", "recovery-project"],
+        cwd=tmp_path,
+        env=_init_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert projection.read_text().strip() == ring  # the ring as it is: published readers and all
+    assert host_env.read_text() == f"POSTGRES_USER=bioaf\nBIOAF_ENCRYPTION_KEYS={ring}\n"
+    loaded = _settings_load(tmp_path, projection)
+    assert loaded.returncode == 0, loaded.stderr
+    for value in ring.split(","):
+        assert value not in done.stdout + done.stderr
+
+
+def test_recovery_project_never_generates_a_missing_keyring(tmp_path):
+    host_env = tmp_path / "host.env"
+    host_env.write_text("POSTGRES_USER=bioaf\n")
+    host_env.chmod(0o600)
+    done = subprocess.run(
+        [sys.executable, "-m", "app.maintenance", "recovery-project"],
+        cwd=tmp_path,
+        env=_init_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode != 0
+    assert host_env.read_text() == "POSTGRES_USER=bioaf\n"
+    assert not (tmp_path / "keys" / "encryption-keys").exists()

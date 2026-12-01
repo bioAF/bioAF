@@ -2335,7 +2335,7 @@ def has(module, text):
     return bool(spec and spec.origin and text in open(spec.origin).read())
 ok = (u.find_spec("app.credential_admission") is not None and has("app.maintenance", "recovery-prepare")
       and has("app.cli.rotate_encryption_keys", "--verify-unpublished")
-      and has("app.cli.check_settings", "--signing-key"))
+      and has("app.cli.check_settings", "--signing-key") and has("app.maintenance", "recovery-project"))
 sys.exit(0 if ok else 3)
 '
 
@@ -2423,6 +2423,13 @@ cmd_recover_encryption_keys() {
             exit 1
         fi
     fi
+    # The Work Node checker loads settings from the projected keyring, which an older installation (valid keys in
+    # docker/.env, no projection yet) does not have. backend-init's recovery-project projects the ring as it is,
+    # published entries included, without admitting or generating anything: a read-only view of docker/.env.
+    ensure_host_dirs || { red "The host directories could not be prepared; nothing was changed."; exit 1; }
+    BIOAF_IMAGE_TAG="$rtag" maintenance_op recovery-project \
+        || { red "The keyring in docker/.env could not be projected for recovery's checks (above); nothing was changed."; exit 1; }
+
     # A running backend may hold older Work Nodes' keys only in memory, so it is stopped only through the update's
     # Work Node gate (with the recovery release's checker: older releases have none): check, close launches at the
     # proxy, freeze the backend, let the provider settle, check again. A failure resumes it and changes nothing.
@@ -2457,7 +2464,6 @@ cmd_recover_encryption_keys() {
             || recovery_stopped "The database backup failed; the keyring was not changed."
         python3 -I "$keyring_program" recover-begin --env-file "$ENV_FILE" --backup-dir "$SCRIPT_DIR/backups" \
             || recovery_stopped "The keyring could not be prepared for recovery (above)."
-        ensure_host_dirs || recovery_stopped "The host directories could not be prepared."
         BIOAF_IMAGE_TAG="$rtag" maintenance_op recovery-prepare \
             || recovery_stopped "The recovery keyring was not projected (above)."
         BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --recovery --dry-run \
@@ -2470,7 +2476,6 @@ cmd_recover_encryption_keys() {
             || recovery_stopped "The published reader keys could not be retired (above)."
     else
         yellow "Resuming: the published keys were already retired; finishing activation."
-        ensure_host_dirs || recovery_stopped "The host directories could not be prepared."
     fi
 
     # Strict admission in the recovery release, then the installed release's own projection when it differs.
