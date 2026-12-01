@@ -2,11 +2,12 @@
 # ./bioaf recover-encryption-keys (nov_sec plan 08B.3): offline keyring recovery from a published Fernet key.
 #
 # Docker and the host keyring program are stand-ins that log each call (with the image tag the call was scoped to),
-# so these tests prove the order, the image each step runs in, the stops, the resumption and that no server stays
-# up after a failure. The real keyring steps, the recovery check and the rotation modes are covered in
-# backend/tests/test_keyring_recovery.py and test_maintenance_recovery.py.
+# so these tests prove the order, the image each step runs in, the Work Node gate, the stops, the resumption, the
+# deployment lock and that no server stays up after a failure. The real keyring steps, the recovery check and the
+# rotation modes are covered in backend/tests/test_keyring_recovery.py and test_maintenance_recovery.py.
 
 BIOAF_SCRIPT="$BATS_TEST_DIRNAME/../../bioaf"
+DEPLOYMENTS="$BATS_TEST_DIRNAME/../../installer/deployments.sh"
 
 setup() {
     tmp="$BATS_TEST_TMPDIR"
@@ -22,12 +23,20 @@ case "$args" in
     *"config --services"*) printf 'db\nbackend-init\nbackend\nnotebook-gateway\nfrontend\nnginx\n'; exit 0 ;;
     *"--entrypoint python backend-init -c"*) echo "probe-init $tag" >> "$log"; status_for PROBE_INIT ;;
     *"backend python -c"*) echo "probe-backend $tag" >> "$log"; status_for PROBE_BACKEND ;;
-    *"app.cli.check_work_node_readiness"*) echo "readiness $tag" >> "$log"; status_for READINESS ;;
+    *"app.cli.check_work_node_readiness"*)
+        # The gate checks twice: before admission closes, and again once the old backend is frozen.
+        count=$(( $(cat "$log.readiness" 2>/dev/null || echo 0) + 1 )); echo "$count" > "$log.readiness"
+        echo "readiness $tag" >> "$log"
+        if [ "$count" = 1 ]; then status_for READINESS; else status_for RECHECK; fi ;;
+    *"app.cli.check_settings --signing-key"*) echo "signing-key $tag" >> "$log"; status_for SIGNING_KEY ;;
+    *"up -d --no-deps nginx"*) echo "close-launches $tag" >> "$log"; status_for CLOSE ;;
+    *" unpause backend"*) echo "unpause $tag" >> "$log"; exit 0 ;;
+    *" pause backend"*) echo "pause $tag" >> "$log"; status_for PAUSE ;;
+    *" kill backend"*) echo "kill $tag" >> "$log"; status_for KILL ;;
+    *"ps -q backend"*) [ "${FAKE_BACKEND_DOWN:-0}" = 1 ] || echo cid-backend; exit 0 ;;
     *" stop "*) echo "stop $tag [$args]" >> "$log"; status_for STOP ;;
     *"backend-init recovery-prepare"*) echo "recovery-prepare $tag" >> "$log"; status_for RECOVERY_PREPARE ;;
-    *"backend-init prepare"*)
-        if [ "$tag" = "@pinned" ]; then echo "prepare-pinned $tag" >> "$log"; status_for PINNED_PREPARE; fi
-        echo "prepare $tag" >> "$log"; status_for PREPARE ;;
+    *"backend-init prepare"*) echo "prepare $tag" >> "$log"; status_for PREPARE ;;
     *"rotate_encryption_keys --recovery --dry-run"*) echo "rotate-dry-run $tag" >> "$log"; status_for DRY_RUN ;;
     *"rotate_encryption_keys --recovery"*) echo "rotate $tag" >> "$log"; status_for ROTATE ;;
     *"rotate_encryption_keys --verify-unpublished"*) echo "verify $tag" >> "$log"; status_for VERIFY ;;
@@ -47,47 +56,159 @@ STUB
 }
 
 marker() { echo "$tmp/host-state/key-recovery-in-progress"; }
+launch_marker() { echo "$tmp/update-gate/work-node-launch.closed"; }
 
+# The recovery command with Docker, the database and the backup as stand-ins. The deployment lock is the real one.
+# The upgrade handoff is a stand-in unless REAL_UPDATE=1; EXTRA runs last, to replace one more function.
 recover() {
-    run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" "$@" bash -c "source '$BIOAF_SCRIPT' >/dev/null
+    run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" BIOAF_LAUNCH_DRAIN_SECONDS=0 "$@" bash -c "source '$BIOAF_SCRIPT' >/dev/null
         DC='$tmp/fake-dc --env-file $tmp/docker/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/docker/.env'
-        host_python_require() { :; }; wait_for_db() { :; }; deploy_lock() { mkdir -p '$tmp/host-state'; }
-        ensure_host_dirs() { :; }
-        get_running_version() { echo 2.0.0; }; get_current_version() { echo \${FAKE_CHECKOUT:-2.0.0}; }
+        host_python_require() { :; }; wait_for_db() { :; }; ensure_host_dirs() { :; }
+        get_running_version() { echo 1.0.0; }; get_current_version() { echo \${FAKE_CHECKOUT:-2.0.0}; }
+        verify_release_images() { echo \"published \$1\" >> '$tmp/log'; return \${FAKE_PUBLISHED_STATUS:-0}; }
         backup_database() { echo \"backup \$1\" >> '$tmp/log'; return \${FAKE_BACKUP_STATUS:-0}; }
         wait_for_backend_ready() { echo ready >> '$tmp/log'; return \${FAKE_READY_STATUS:-0}; }
+        if [ \"\${REAL_UPDATE:-0}\" != 1 ]; then
+            cmd_update() { echo \"handoff update \$*\" >> '$tmp/log'; [ \"\${FAKE_HANDOFF_STATUS:-0}\" = 0 ] || exit 1; }
+        fi
+        eval \"\${EXTRA:-:}\"
         cmd_recover_encryption_keys \${RECOVER_ARGS:-}"
 }
 
 steps() { cut -d' ' -f1 "$tmp/log" | tr '\n' ' '; }
 tag_of() { grep "^$1 " "$tmp/log" | cut -d' ' -f2 | sort -u | tr '\n' ' '; }
 
-@test "recovery runs offline in order and starts services only after strict admission" {
+CHECKS="recover-status probe-backend probe-init signing-key"
+GATE="readiness close-launches pause readiness"
+OFFLINE="kill stop backup recover-begin recovery-prepare rotate-dry-run rotate verify recover-retire prepare"
+
+@test "recovery gates Work Nodes, runs offline in order and starts services only after strict admission" {
     recover
     [ "$status" -eq 0 ]
-    [ "$(steps)" = "recover-status probe-backend probe-init readiness stop backup recover-begin recovery-prepare rotate-dry-run rotate verify recover-retire prepare up ready " ]
+    [ "$(steps)" = "$CHECKS $GATE $OFFLINE up ready " ]
     grep -q '^stop .*stop backend notebook-gateway\]' "$tmp/log"
     grep -q "^backup $tmp/backups/bioaf_.*_before_key_recovery.sql.gz" "$tmp/log"
     grep -q "^recover-begin --env-file $tmp/docker/.env --backup-dir $tmp/backups$" "$tmp/log"
     grep -q "^recover-retire --env-file $tmp/docker/.env$" "$tmp/log"
     grep -q '^up .*up -d --no-deps --force-recreate backend notebook-gateway\]' "$tmp/log"
     [ ! -e "$(marker)" ]
+    [ ! -e "$(launch_marker)" ]
+    [ ! -e "$tmp/update-status/current.json" ]
 }
 
-@test "after an upgrade refused for a published key, recovery runs in the checked-out release and restarts the installed one" {
+@test "after an upgrade refused for a published key, recovery runs in the checked-out release and completes the upgrade" {
     # The update checked out v2.0.0 and pulled its images, then its strict preflight refused the keyring, so
-    # docker/.env still pins the installed v1.0.0, whose images have no recovery support.
+    # docker/.env still pins the installed v1.0.0. That release may predate backend-init and keyring projection, so
+    # nothing of it runs again: every step, including the Work Node checks, uses v2.0.0, and the activation is the
+    # update to v2.0.0 in this same process.
     printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/docker/.env"
     recover
     [ "$status" -eq 0 ]
-    for step in probe-backend probe-init recovery-prepare rotate-dry-run rotate verify prepare; do
+    for step in probe-backend probe-init signing-key readiness recovery-prepare rotate-dry-run rotate verify prepare; do
         [ "$(tag_of "$step")" = "@v2.0.0 " ]
     done
-    # The installed release projects the recovered ring in its own form and is what starts again.
-    [ "$(tag_of prepare-pinned)" = "@pinned " ]
-    [ "$(tag_of up)" = "@pinned " ]
-    [ "$(steps)" = "recover-status probe-backend probe-init readiness stop backup recover-begin recovery-prepare rotate-dry-run rotate verify recover-retire prepare prepare-pinned up ready " ]
-    [[ "$output" == *"./bioaf update 2.0.0"* ]]
+    [ "$(steps)" = "$CHECKS published $GATE $OFFLINE handoff " ]
+    grep -q '^published 2.0.0$' "$tmp/log"
+    grep -q '^handoff update 2.0.0 --yes$' "$tmp/log"
+    ! grep -qE '^(up|ready)' "$tmp/log"
+    [ ! -e "$(marker)" ]
+}
+
+@test "the upgrade handoff keeps the deployment lock: nothing else can take it while the update runs" {
+    # The real update (its retry path: the backend is stopped and the checkout is the target), with a contender
+    # trying the real lock from another process at its first step. Its failure keeps recovery's protection.
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/docker/.env"
+    recover REAL_UPDATE=1 EXTRA="
+        # As on a host: with the backend stopped, the running version falls back to the checkout's.
+        get_running_version() { echo 2.0.0; }
+        # Every (re)opening of the lock file is logged: reopening fd 9 would release the held lock for a moment.
+        eval \"real_\$(declare -f deploy_lock)\"
+        deploy_lock() { echo lock >> '$tmp/log'; real_deploy_lock; }
+        update_settings_preflight() {
+            rc=0; SCRIPT_DIR='$tmp' bash -c \"source '$DEPLOYMENTS'; deploy_lock\" || rc=\$?
+            echo \"contender \$rc\" >> '$tmp/log'
+            update_failed settings_preflight 'stand-in preflight failure'
+        }"
+    [ "$status" -ne 0 ]
+    grep -q '^contender 75$' "$tmp/log"
+    [ "$(grep -c '^lock$' "$tmp/log")" = 1 ]
+    [[ "$output" == *"stand-in preflight failure"* ]]
+    [[ "$output" != *"Another bioAF update, build or setup is running"* ]]
+    [ -e "$(marker)" ]
+    [ "$(tail -n 1 "$tmp/log" | cut -d' ' -f1)" = stop ]
+}
+
+@test "a failed upgrade handoff keeps the recovery unfinished and the services stopped" {
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/docker/.env"
+    recover FAKE_HANDOFF_STATUS=1
+    [ "$status" -ne 0 ]
+    [ -e "$(marker)" ]
+    [ "$(tail -n 1 "$tmp/log" | cut -d' ' -f1)" = stop ]
+    [ ! -e "$(launch_marker)" ]
+}
+
+@test "a staged upgrade whose release images are not published stops before anything changes" {
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/docker/.env"
+    recover FAKE_PUBLISHED_STATUS=1
+    [ "$status" -ne 0 ]
+    ! grep -qE '^(readiness|pause|stop|backup|recover-begin|handoff)' "$tmp/log"
+    [ ! -e "$(marker)" ]
+}
+
+@test "a published signing key stops recovery before anything changes" {
+    for code in 78 1; do
+        rm -f "$tmp/log"
+        recover "FAKE_SIGNING_KEY_STATUS=$code"
+        [ "$status" -ne 0 ]
+        ! grep -qE '^(readiness|pause|stop|backup|recover-begin)' "$tmp/log"
+        [ ! -e "$(marker)" ]
+        [[ "$output" == *"nothing was changed"* ]]
+    done
+    recover FAKE_SIGNING_KEY_STATUS=78
+    [[ "$output" == *"SECRET_KEY"* ]]
+}
+
+@test "a Work Node launched after the first check stops recovery with the old backend resumed" {
+    # The recheck runs with launches closed and the old backend frozen, so a node launched just before is seen.
+    recover FAKE_RECHECK_STATUS=3
+    [ "$status" -ne 0 ]
+    [ "$(steps)" = "$CHECKS $GATE unpause " ]
+    [ ! -e "$(marker)" ]
+    [ ! -e "$(launch_marker)" ]
+    [ ! -e "$tmp/update-status/current.json" ]
+    [[ "$output" == *"older work nodes"* ]]
+}
+
+@test "older work nodes at the first check stop recovery before launches close" {
+    for code in 3 1; do
+        rm -f "$tmp/log" "$tmp/log.readiness"
+        recover "FAKE_READINESS_STATUS=$code"
+        [ "$status" -ne 0 ]
+        [ "$(steps)" = "$CHECKS readiness " ]
+        [ ! -e "$(marker)" ]
+        [ ! -e "$(launch_marker)" ]
+    done
+}
+
+@test "launches that cannot be closed, or a backend that cannot be frozen, stop recovery unchanged" {
+    for failing in CLOSE PAUSE; do
+        rm -f "$tmp/log" "$tmp/log.readiness"
+        recover "FAKE_${failing}_STATUS=1"
+        [ "$status" -ne 0 ]
+        ! grep -qE '^(kill|stop|backup|recover-begin)' "$tmp/log"
+        [ ! -e "$(marker)" ]
+        [ ! -e "$(launch_marker)" ]
+    done
+}
+
+@test "a rerun after retirement on an older installed release resumes with the upgrade" {
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/docker/.env"
+    mkdir -p "$tmp/host-state"; echo v2.0.0 > "$(marker)"
+    recover FAKE_PHASE=unpublished FAKE_BACKEND_DOWN=1
+    [ "$status" -eq 0 ]
+    # The earlier run stopped the backend, so there is nothing to gate: no freeze of a stopped backend.
+    [ "$(steps)" = "$CHECKS published stop prepare handoff " ]
+    [ ! -e "$(marker)" ]
 }
 
 @test "images that cannot run recovery stop it before anything changes" {
@@ -95,7 +216,7 @@ tag_of() { grep "^$1 " "$tmp/log" | cut -d' ' -f2 | sort -u | tr '\n' ' '; }
         rm -f "$tmp/log"
         recover "FAKE_${probe}_STATUS=3"
         [ "$status" -ne 0 ]
-        ! grep -qE '^(stop|backup|recover-begin|up)' "$tmp/log"
+        ! grep -qE '^(readiness|stop|backup|recover-begin|up)' "$tmp/log"
         [ ! -e "$(marker)" ]
         [[ "$output" == *"v2.0.0"* && "$output" == *"nothing was changed"* ]]
     done
@@ -105,19 +226,6 @@ tag_of() { grep "^$1 " "$tmp/log" | cut -d' ' -f2 | sort -u | tr '\n' ' '; }
     recover FAKE_CHECKOUT=unknown
     [ "$status" -ne 0 ]
     ! grep -qE '^(probe|stop|backup|recover-begin)' "$tmp/log"
-}
-
-@test "older work nodes that need the running backend stop recovery before anything changes" {
-    recover FAKE_READINESS_STATUS=3
-    [ "$status" -ne 0 ]
-    [ "$(steps)" = "recover-status probe-backend probe-init readiness " ]
-    [ ! -e "$(marker)" ]
-}
-
-@test "an unreadable readiness answer also stops recovery before anything changes" {
-    recover FAKE_READINESS_STATUS=1
-    [ "$status" -ne 0 ]
-    [ "$(steps)" = "recover-status probe-backend probe-init readiness " ]
 }
 
 @test "an unreadable keyring stops recovery before anything changes" {
@@ -136,20 +244,24 @@ tag_of() { grep "^$1 " "$tmp/log" | cut -d' ' -f2 | sort -u | tr '\n' ' '; }
 @test "a failed backup stops recovery before the keyring changes, with services stopped" {
     recover FAKE_BACKUP_STATUS=1
     [ "$status" -ne 0 ]
-    [ "$(steps)" = "recover-status probe-backend probe-init readiness stop backup stop " ]
+    [ "$(steps)" = "$CHECKS $GATE kill stop backup stop " ]
     [[ "$output" == *"stay stopped"* ]]
     [ -e "$(marker)" ]
+    # The backend is down, so launches reopen at the proxy (nothing can accept them) and the stale-gate agent has
+    # no pause to undo.
+    [ ! -e "$(launch_marker)" ]
 }
 
 @test "each later failure leaves services stopped, keeps readers and the marker, and never leaves a server up" {
-    for failing in RECOVER_BEGIN RECOVERY_PREPARE DRY_RUN ROTATE VERIFY RECOVER_RETIRE PREPARE UP READY; do
-        rm -f "$tmp/log" "$(marker)"
+    for failing in KILL RECOVER_BEGIN RECOVERY_PREPARE DRY_RUN ROTATE VERIFY RECOVER_RETIRE PREPARE UP READY; do
+        rm -f "$tmp/log" "$tmp/log.readiness" "$(marker)"
         recover "FAKE_${failing}_STATUS=1"
         [ "$status" -ne 0 ]
         # Whatever ran last, the services were stopped again after it.
         [ "$(tail -n 1 "$tmp/log" | cut -d' ' -f1)" = stop ]
         [[ "$output" == *"stay stopped"* && "$output" == *"resumes"* ]]
         [ -e "$(marker)" ]
+        [ ! -e "$(launch_marker)" ]
     done
 }
 
@@ -168,18 +280,18 @@ tag_of() { grep "^$1 " "$tmp/log" | cut -d' ' -f2 | sort -u | tr '\n' ' '; }
 
 @test "a rerun after the readers were retired resumes at activation instead of refusing" {
     mkdir -p "$tmp/host-state"; echo v2.0.0 > "$(marker)"
-    recover FAKE_PHASE=unpublished
+    recover FAKE_PHASE=unpublished FAKE_BACKEND_DOWN=1
     [ "$status" -eq 0 ]
-    [ "$(steps)" = "recover-status probe-backend probe-init readiness stop prepare up ready " ]
+    [ "$(steps)" = "$CHECKS stop prepare up ready " ]
     [[ "$output" == *"Resuming"* ]]
     [ ! -e "$(marker)" ]
 }
 
 @test "a rerun before retirement repeats the safe steps from the start" {
     mkdir -p "$tmp/host-state"; echo v2.0.0 > "$(marker)"
-    recover
+    recover FAKE_BACKEND_DOWN=1
     [ "$status" -eq 0 ]
-    [ "$(steps)" = "recover-status probe-backend probe-init readiness stop backup recover-begin recovery-prepare rotate-dry-run rotate verify recover-retire prepare up ready " ]
+    [ "$(steps)" = "$CHECKS ${OFFLINE#kill } up ready " ]
 }
 
 @test "recovery takes no arguments" {
@@ -193,6 +305,40 @@ tag_of() { grep "^$1 " "$tmp/log" | cut -d' ' -f2 | sort -u | tr '\n' ' '; }
     [[ "$output" == *"recover-encryption-keys"* ]]
 }
 
+@test "an interruption after the services started stops them again and keeps the recovery unfinished" {
+    recover EXTRA="wait_for_backend_ready() { echo ready >> '$tmp/log'; kill -TERM \$\$; command sleep 1; return 0; }"
+    [ "$status" -ne 0 ]
+    [ "$(tail -n 2 "$tmp/log" | cut -d' ' -f1 | tr '\n' ' ')" = "ready stop " ]
+    [ -e "$(marker)" ]
+    [[ "$output" == *"interrupted"* && "$output" == *"resumes"* ]]
+}
+
+@test "an interruption before the services start leaves them stopped too" {
+    recover EXTRA="backup_database() { echo backup >> '$tmp/log'; kill -INT \$\$; command sleep 1; return 0; }"
+    [ "$status" -ne 0 ]
+    ! grep -qE '^(recover-begin|up|ready)' "$tmp/log"
+    [ "$(tail -n 1 "$tmp/log" | cut -d' ' -f1)" = stop ]
+    [ -e "$(marker)" ]
+}
+
+@test "an interruption during the Work Node gate resumes the old backend and changes nothing" {
+    recover EXTRA="sleep() { kill -TERM \$\$; command sleep 0.2; }"
+    [ "$status" -ne 0 ]
+    grep -q '^unpause' "$tmp/log"
+    ! grep -qE '^(kill|stop|backup)' "$tmp/log"
+    [ ! -e "$(marker)" ]
+    [ ! -e "$(launch_marker)" ]
+}
+
+@test "the stale-gate agent never restarts a backend that an unfinished recovery stopped" {
+    mkdir -p "$tmp/host-state" "$tmp/update-gate"; echo v2.0.0 > "$(marker)"; echo recovery > "$(launch_marker)"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$BIOAF_SCRIPT' >/dev/null
+        DC='$tmp/fake-dc --env-file $tmp/docker/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/docker/.env'
+        cmd_release_stale_update_gate"
+    [ "$status" -eq 0 ]
+    ! grep -qE '^(up|unpause)' "$tmp/log" 2>/dev/null
+}
+
 # --- lifecycle commands and recovery --------------------------------------------------------------------------------
 
 lifecycle() {
@@ -202,13 +348,21 @@ lifecycle() {
 }
 
 hold_lock() {
-    SCRIPT_DIR="$tmp" bash -c "source '$BATS_TEST_DIRNAME/../../installer/deployments.sh'; deploy_lock && sleep 30" &
+    SCRIPT_DIR="$tmp" bash -c "source '$DEPLOYMENTS'; deploy_lock && sleep 30" &
     holder=$!
     for _ in $(seq 1 50); do [ -e "$tmp/host-state/deployment.lock" ] && break; sleep 0.1; done
     sleep 0.5
 }
 
 release_lock() { pkill -P "$holder" 2>/dev/null || true; kill "$holder" 2>/dev/null || true; }
+
+@test "recovery refuses while another operation holds the deployment lock" {
+    hold_lock
+    recover
+    release_lock
+    [ "$status" -ne 0 ]
+    ! grep -qE '^(readiness|stop|backup)' "$tmp/log" 2>/dev/null
+}
 
 @test "start, stop and restart refuse while a deployment or key operation holds the lock" {
     hold_lock
@@ -256,32 +410,4 @@ release_lock() { pkill -P "$holder" 2>/dev/null || true; kill "$holder" 2>/dev/n
     lifecycle "host_python_check() { return 1; }; cmd_stop"
     [ "$status" -eq 0 ]
     grep -q '^stop ' "$tmp/log"
-}
-
-@test "an interruption after the services started stops them again and keeps the recovery unfinished" {
-    run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" bash -c "source '$BIOAF_SCRIPT' >/dev/null
-        DC='$tmp/fake-dc --env-file $tmp/docker/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/docker/.env'
-        host_python_require() { :; }; wait_for_db() { :; }; deploy_lock() { mkdir -p '$tmp/host-state'; }
-        ensure_host_dirs() { :; }; get_running_version() { echo 2.0.0; }; get_current_version() { echo 2.0.0; }
-        backup_database() { echo backup >> '$tmp/log'; }
-        wait_for_backend_ready() { echo ready >> '$tmp/log'; kill -TERM \$\$; sleep 1; return 0; }
-        cmd_recover_encryption_keys"
-    [ "$status" -ne 0 ]
-    [ "$(tail -n 2 "$tmp/log" | cut -d' ' -f1 | tr '\n' ' ')" = "ready stop " ]
-    [ -e "$(marker)" ]
-    [[ "$output" == *"interrupted"* && "$output" == *"resumes"* ]]
-}
-
-@test "an interruption before the services start leaves them stopped too" {
-    run env -u BIOAF_IMAGE_TAG FAKE_LOG="$tmp/log" bash -c "source '$BIOAF_SCRIPT' >/dev/null
-        DC='$tmp/fake-dc --env-file $tmp/docker/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/docker/.env'
-        host_python_require() { :; }; wait_for_db() { :; }; deploy_lock() { mkdir -p '$tmp/host-state'; }
-        ensure_host_dirs() { :; }; get_running_version() { echo 2.0.0; }; get_current_version() { echo 2.0.0; }
-        backup_database() { echo backup >> '$tmp/log'; kill -INT \$\$; sleep 1; return 0; }
-        wait_for_backend_ready() { echo ready >> '$tmp/log'; }
-        cmd_recover_encryption_keys"
-    [ "$status" -ne 0 ]
-    ! grep -qE '^(recover-begin|up|ready)' "$tmp/log"
-    [ "$(tail -n 1 "$tmp/log" | cut -d' ' -f1)" = stop ]
-    [ -e "$(marker)" ]
 }

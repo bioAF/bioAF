@@ -9,7 +9,8 @@
 - Refuse `BIOAF_USE_SECRET_MANAGER=true` outside development. The supported installation reads its signing key from
   `docker/.env`.
 - Add `./bioaf recover-encryption-keys` to replace a published encryption key without losing data. It runs offline
-  in the checked-out release's images, so it also works after an update was refused for a published key. It backs
+  in the checked-out release's images, so it also works after an update was refused for a published key: it then
+  completes that update instead of restarting the older release. It backs
   up the database and the keyring, re-encrypts every encrypted value under a new key, and checks that each one opens
   without a published key before retiring any. It starts services only after the strict check passes. If it fails
   or is interrupted, it stops the backend again, and rerunning the command resumes where it left off.

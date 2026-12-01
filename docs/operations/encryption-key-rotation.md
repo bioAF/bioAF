@@ -48,32 +48,43 @@ would become unreadable or stay exposed.
 
 Run `./bioaf recover-encryption-keys` from the checkout of a release that includes it. If an update refused the
 keyring, run it as the update left things: the checkout is at the new release while `docker/.env` still pins the
-installed one. Recovery runs in the checked-out release's backend images (pulled if missing) and first checks that
-they support recovery; older images stop it before anything changes. It works offline, under the deployment lock:
+installed one. Recovery runs in the checked-out release's backend images (pulled if missing). It works offline,
+under the deployment lock:
 
-1. Refuses while Work Nodes launched before durable credentials may still need the running backend (as rotation does).
-2. Records the recovery in `host-state/key-recovery-in-progress` and stops the API and the notebook gateway. They
-   stay stopped until the last step succeeds, and `./bioaf start` and `./bioaf restart` refuse while the record exists.
-3. Writes a database backup (`backups/bioaf_<time>_before_key_recovery.sql.gz`).
-4. Saves the keyring as it was to `backups/bioaf_encryption_keyring_<time>.env` (mode 0600) and, if the primary is
+1. Changes nothing until these pass: the checked-out release's images support recovery; the signing key is usable
+   (a published `SECRET_KEY` must be replaced first); and, when `docker/.env` pins an older release, the
+   checked-out release's images are published.
+2. Runs the same Work Node gate as `./bioaf update`, with the checked-out release's checker: refuses while a Work
+   Node launched before durable credentials may still need the running backend, pauses Work Node launches, freezes
+   the backend, waits for the provider to settle and checks again. Any refusal resumes the backend and changes
+   nothing.
+3. Records the recovery in `host-state/key-recovery-in-progress`, stops the frozen API and the notebook gateway,
+   and reopens launches (nothing can accept one while the API is down). They stay stopped until the last step
+   succeeds; `./bioaf start` and `./bioaf restart` refuse while the record exists, and the update agent does not
+   restart them.
+4. Writes a database backup (`backups/bioaf_<time>_before_key_recovery.sql.gz`).
+5. Saves the keyring as it was to `backups/bioaf_encryption_keyring_<time>.env` (mode 0600) and, if the primary is
    published, appends a new `BIOAF_ENCRYPTION_KEYS` line to `docker/.env` with a fresh primary first and every
    existing key kept as a reader. The earlier line stays in the file for history; the last line is the keyring.
-5. Projects that keyring through backend-init's `recovery-prepare`, whose check allows published readers only under
+6. Projects that keyring through backend-init's `recovery-prepare`, whose check allows published readers only under
    an unpublished primary.
-6. Re-encrypts every encrypted column the models declare, and the sensitive platform settings, under the new
+7. Re-encrypts every encrypted column the models declare, and the sensitive platform settings, under the new
    primary: a dry run, then the single-transaction rewrite. A column the installed schema does not have yet holds
    no data and is skipped.
-7. Verifies that every encrypted value opens with the unpublished keys alone. Nothing is retired otherwise.
-8. Appends a line without the published readers and prepares the keyring with the ordinary strict check in the
-   recovery release, then with the installed release's own backend-init when it differs.
-9. Recreates the API and gateway on the installed release, waits for the API to report ready, and removes the record.
+8. Verifies that every encrypted value opens with the unpublished keys alone. Nothing is retired otherwise.
+9. Appends a line without the published readers and prepares the keyring with the ordinary strict check.
+10. When the installed release is the checked-out one, recreates the API and gateway, waits for the API to report
+    ready, and removes the record. When `docker/.env` pins an older release, that release never runs again (it may
+    predate backend-init and the projected keyring): recovery completes the update to the checked-out release in the
+    same run, under the same lock (settings check, backup, pin, start, database upgrade, readiness), and the record
+    is removed once it succeeds. If that update fails, the services stay stopped and the record stays: fix the cause
+    (see [If an update fails](../deployment-guide.md#if-an-update-fails)) and rerun either
+    `./bioaf recover-encryption-keys` or `./bioaf update <version>`.
 
 Any failure stops the API and gateway again and keeps the record and every key still needed in `docker/.env`. Fix
 the cause and run the command again: it repeats the safe steps, or, once the published readers were retired, resumes
-at step 8. If the strict check refuses after retirement, the usual cause is a published signing key: set a new
-`SECRET_KEY` in `docker/.env` (`openssl rand -hex 32`; every user is signed out), then run the command again. After
-recovering an installation whose update was refused, run `./bioaf update <version>` again. Keep the saved keyring
-file with the database backups taken before recovery: they can only be restored with those keys.
+at step 9. A backend that an earlier run already stopped is not gated again. Keep the saved keyring file with the
+database backups taken before recovery: they can only be restored with those keys.
 
 `./bioaf start`, `stop` and `restart` take the same deployment lock, so none of them runs during an update, build,
 setup or recovery. `stop` still works on a host without a usable python3.
