@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import ValidationError, field_validator
 from pydantic_settings import BaseSettings
 
+from app import credential_admission
 from app.settings_contract import (
     ComputeMode,
     LogDelivery,
@@ -18,91 +19,37 @@ from app.settings_contract import (
 
 logger = logging.getLogger("bioaf")
 
-# Secrets that ship in the public repo or docker-compose defaults.
-# Compared case-insensitively against the configured JWT secret at startup.
-INSECURE_JWT_SECRETS = frozenset(
-    {
-        "dev-secret-key-change-in-production",
-        "change_me_to_random_string",
-        "change_me",
-    }
-)
-
-MIN_JWT_SECRET_LENGTH = 32
-
-# Fernet keys are 32 raw bytes encoded as urlsafe-base64 -> 44 chars.
-FERNET_KEY_LENGTH = 44
+# The shipped defaults refused in every environment, and the shared checks: app/credential_admission.py.
+INSECURE_JWT_SECRETS = credential_admission.INSECURE_JWT_SECRETS
+MIN_JWT_SECRET_LENGTH = credential_admission.MIN_JWT_SECRET_LENGTH
+FERNET_KEY_LENGTH = credential_admission.FERNET_KEY_LENGTH
+parse_encryption_keys = credential_admission.parse_keys
 
 
 def validate_jwt_secret(secret: str) -> None:
-    """Refuse to start if the JWT signing key is a known default or too short.
+    """Exit if the signing key is unusable in any environment (unset, a shipped default or too short).
 
-    Calls sys.exit(1) on failure so the container stops immediately with a
-    clear error message rather than silently serving traffic with a compromised
-    secret.
+    The structural half of admission with the legacy process-exit interface. Whether a published development
+    value may be used depends on the environment: that is credential_admission.admit, which serving and
+    stateful entrypoints call.
     """
-    if not secret or secret.lower() in INSECURE_JWT_SECRETS:
-        logger.critical(
-            "FATAL: JWT secret key is a known insecure default. "
-            "Set BIOAF_JWT_SECRET_KEY to a random value (e.g. `openssl rand -hex 32`). "
-            "Run `./install.sh generate-env --force` to regenerate secrets."
-        )
+    problem = credential_admission.jwt_structure_problem(secret)
+    if problem:
+        logger.critical("FATAL: %s %s", problem, credential_admission.JWT_ADVICE)
         sys.exit(1)
-
-    if len(secret) < MIN_JWT_SECRET_LENGTH:
-        logger.critical(
-            "FATAL: JWT secret key is too short (minimum %d chars). "
-            "Set BIOAF_JWT_SECRET_KEY to a random value (e.g. `openssl rand -hex 32`).",
-            MIN_JWT_SECRET_LENGTH,
-        )
-        sys.exit(1)
-
-
-def parse_encryption_keys(raw: str) -> list[str]:
-    """Split BIOAF_ENCRYPTION_KEYS on commas and return non-empty entries."""
-    if not raw:
-        return []
-    return [k.strip() for k in raw.split(",") if k.strip()]
 
 
 def validate_encryption_keys(raw: str) -> list[str]:
-    """Refuse to start if the at-rest encryption keys are missing or invalid.
+    """Exit if the keyring is missing or malformed; return its keys (first is the writer).
 
-    Returns the parsed key list on success. Mirrors validate_jwt_secret in
-    behavior: a fatal-log + sys.exit(1) on failure so the container halts
-    rather than running with broken encryption.
+    Structural only, as before: encryption_service calls it at import, and the offline keyring recovery must be
+    able to import that with a published reader still present. Published-key refusal is credential_admission.admit.
     """
     keys = parse_encryption_keys(raw)
-
-    if not keys:
-        logger.critical(
-            "FATAL: BIOAF_ENCRYPTION_KEYS is unset. "
-            'Generate a key with `python3 -c "from cryptography.fernet import Fernet; '
-            'print(Fernet.generate_key().decode())"` and set BIOAF_ENCRYPTION_KEYS. '
-            "Run `./install.sh generate-env --force` to regenerate secrets."
-        )
+    problem = credential_admission.keyring_structure_problem(keys)
+    if problem:
+        logger.critical("FATAL: %s", problem)
         sys.exit(1)
-
-    from cryptography.fernet import Fernet
-
-    for index, key in enumerate(keys):
-        if len(key) != FERNET_KEY_LENGTH:
-            logger.critical(
-                "FATAL: BIOAF_ENCRYPTION_KEYS entry %d is %d chars; expected %d (urlsafe-base64 Fernet key).",
-                index,
-                len(key),
-                FERNET_KEY_LENGTH,
-            )
-            sys.exit(1)
-        try:
-            Fernet(key.encode())
-        except (ValueError, TypeError) as exc:
-            logger.critical(
-                "FATAL: BIOAF_ENCRYPTION_KEYS entry %d is not a valid Fernet key: %s",
-                index,
-                exc,
-            )
-            sys.exit(1)
 
     logger.info("Loaded %d encryption key(s) for data-at-rest", len(keys))
     return keys

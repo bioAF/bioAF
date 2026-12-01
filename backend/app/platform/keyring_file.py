@@ -24,6 +24,7 @@ import base64
 import binascii
 import errno
 import fcntl
+import hashlib
 import os
 import sys
 import tempfile
@@ -110,6 +111,46 @@ def validate(raw: str) -> list[str]:
         if not ok:
             raise KeyringInvalid(f"{VARIABLE} entry {index} is not a urlsafe-base64 Fernet key of 32 bytes")
     return keys
+
+
+# Keys published in this repository (development Compose and docs, shared test keyrings, test canaries), as the
+# SHA-256 of their 32 decoded bytes, so any accepted spelling of the same key matches and no key is written here.
+# A published key protects nothing: admission refuses it outside exact development (app/credential_admission.py)
+# and keyring recovery retires it. Inventory: nov_sec plan 08B.1.
+PUBLISHED_KEY_SHA256 = frozenset(
+    {
+        "e6a358f4258c0242253697cb73a7de94d8582fc32d7d6f625bfb050a28323ed9",  # dev Compose, docs, shared tests
+        "cb1be2180562bd961df16a666522c9e470959100f51d8b7b750e13f4fe54a7e8",  # shared test keyring reader
+        "4a58aa777fd510137d563e7a1c34f7d94762003b0095f3728efc80662b007414",  # historical upgrade matrix
+        "3751db1480677f97521046b6496a6c9c62b80c8b07564b56187c18d6b006f78b",  # log redaction canary
+        "d6ab13fdb70865a95bda8927537f2df832b5eb0ac7f7377af76586a7e40ef56e",  # log redaction canary
+        "3ba3f5f43b92602683c19aee62a20342b084dd5971ddd33808d81a328879a547",  # keyring file tests (32 x "a")
+        "bdb339768bc5e4fecbe55a442056919b2b325907d49bcbf3bf8de13781996a83",  # keyring file tests (32 x "b")
+    }
+)
+
+
+def _key_bytes(key: str) -> bytes | None:
+    try:
+        raw = base64.urlsafe_b64decode(key.strip().encode("ascii"))
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        return None
+    return raw if len(raw) == 32 else None
+
+
+def is_fernet_key(key: str) -> bool:
+    """True for a 44-character urlsafe-base64 encoding of 32 bytes (what Fernet accepts)."""
+    return len(key) == FERNET_KEY_LENGTH and _key_bytes(key) is not None
+
+
+def published_entries(keys: list[str]) -> list[int]:
+    """The positions of keys published in this repository (compared by decoded key bytes, never by spelling)."""
+    found = []
+    for index, key in enumerate(keys):
+        raw = _key_bytes(key)
+        if raw is not None and hashlib.sha256(raw).hexdigest() in PUBLISHED_KEY_SHA256:
+            found.append(index)
+    return found
 
 
 def generate_key() -> str:
