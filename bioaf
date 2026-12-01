@@ -2199,6 +2199,75 @@ cmd_rotate_encryption_keys() {
     echo "  Keep any retired key that recovery backups still need (docs/operations/encryption-key-rotation.md)."
 }
 
+recovery_stopped() {
+    # A failed keyring recovery step: services stay stopped (never serve with a published key), nothing is lost.
+    red "$1"
+    echo "  The backend and notebook gateway stay stopped. Every key is still in docker/.env, the keyring as it was"
+    echo "  is in backups/bioaf_encryption_keyring_*.env, and the database backup taken first is in backups/."
+    echo "  Fix the cause and rerun ./bioaf recover-encryption-keys (each step is safe to repeat)."
+    echo "  Do not start the services with a published key, and do not regenerate secrets: data would be lost."
+    exit 1
+}
+
+cmd_recover_encryption_keys() {
+    # recover-encryption-keys (docs/operations/encryption-key-rotation.md, nov_sec plan 08B.3): replace a key published
+    # with bioAF's development or test files without losing data. Offline: the backend and gateway stop first and
+    # start again only after strict admission accepts the recovered keyring. Under the deployment lock: back up the
+    # database, back up the ring and prepend a fresh primary (every reader kept), project it for recovery,
+    # re-encrypt every sensitive value (dry run first), verify every value opens with the unpublished keys alone,
+    # only then retire the published readers, and activate through the strict check.
+    host_python_require || exit 1
+    if [ $# -gt 0 ]; then
+        red "recover-encryption-keys takes no arguments."
+        exit 64
+    fi
+    bold "=== Recover the encryption keyring from a published key ==="
+    if ! has_backend_init; then
+        red "This checkout's Compose file has no backend-init; this release cannot recover the keyring offline."
+        exit 1
+    fi
+    encryption_keys_lock || exit 1
+    local version readiness=0 stamp keyring_program="$SCRIPT_DIR/backend/app/platform/keyring_file.py"
+    wait_for_db
+    version="$(get_running_version)"
+    BIOAF_IMAGE_TAG="v${version#v}" $DC run --rm --no-deps -T backend python -m app.cli.check_work_node_readiness || readiness=$?
+    case "$readiness" in
+        0) ;;
+        3) red "$OLDER_NODES_MESSAGE"; exit 1 ;;
+        *) red "bioAF could not check whether older work nodes need the running backend; nothing was changed."; exit 1 ;;
+    esac
+
+    echo "Stopping the backend and notebook gateway (they stay stopped until recovery completes)..."
+    $DC stop backend notebook-gateway || recovery_stopped "The backend and gateway could not be stopped."
+    stamp=$(date +%Y%m%d_%H%M%S)
+    backup_database "$SCRIPT_DIR/backups/bioaf_${stamp}_before_key_recovery.sql.gz" \
+        || recovery_stopped "The database backup failed; the keyring was not changed."
+    python3 -I "$keyring_program" recover-begin --env-file "$ENV_FILE" --backup-dir "$SCRIPT_DIR/backups" \
+        || recovery_stopped "The keyring could not be prepared for recovery (above)."
+    ensure_host_dirs || recovery_stopped "The host directories could not be prepared."
+    maintenance_op recovery-prepare || recovery_stopped "The recovery keyring was not projected (above)."
+    $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --recovery --dry-run \
+        || recovery_stopped "The dry run found values the keyring cannot open (above); nothing was rewritten."
+    $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --recovery \
+        || recovery_stopped "Re-encryption did not complete; nothing was committed."
+    $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --verify-unpublished \
+        || recovery_stopped "Some values still need a published reader key (above); no reader was retired."
+    python3 -I "$keyring_program" recover-retire --env-file "$ENV_FILE" \
+        || recovery_stopped "The published reader keys could not be retired (above)."
+    if ! maintenance_op prepare; then
+        red "The recovered keyring is in docker/.env, but the strict settings check refused the configuration (above)."
+        echo "  A common cause is a published signing key: set a new SECRET_KEY in docker/.env (openssl rand -hex 32;"
+        echo "  every user is signed out), then run ./bioaf activate-encryption-keys."
+        recovery_stopped "The services were not started."
+    fi
+    $DC up -d --no-deps --force-recreate backend notebook-gateway \
+        || recovery_stopped "The backend and gateway could not be started with the recovered keyring."
+    wait_for_backend_ready || { red "The backend did not report ready with the recovered keyring. Check ./bioaf logs backend."; exit 1; }
+    green "Recovered: every sensitive value is encrypted under a new key and no published key remains in use."
+    echo "  Keep backups/bioaf_encryption_keyring_*.env with the database backups taken before recovery;"
+    echo "  they can only be restored with those keys."
+}
+
 cmd_geo_association_report() {
     # geo-association-report <report> --output <file>: save one private GEO file association advisory report
     # (docs/deployment-guide.md). New reports live in the advisory-reports volume and are read by a fixed command
@@ -2373,6 +2442,9 @@ cmd_help() {
     echo "  activate-encryption-keys"
     echo "                      Apply docker/.env's keyring to the backend and gateway"
     echo "                      (for example after retiring an old reader key)."
+    echo "  recover-encryption-keys"
+    echo "                      Offline: replace a published development key in the keyring"
+    echo "                      and re-encrypt the data under a new key (services stopped)."
     echo "  geo-association-report <report> --output <file>"
     echo "                      Save a private GEO file association advisory report."
     echo "  contain-notebook-exposure [--apply]"
@@ -2442,6 +2514,7 @@ case "$command" in
     reset-db) cmd_reset_db ;;
     register-outputs) cmd_register_outputs "$@" ;;
     rotate-encryption-keys) cmd_rotate_encryption_keys "$@" ;;
+    recover-encryption-keys) cmd_recover_encryption_keys "$@" ;;
     activate-encryption-keys) cmd_activate_encryption_keys ;;
     prepare-backend-init) cmd_prepare_backend_init "$@" ;;
     geo-association-report) cmd_geo_association_report "$@" ;;
