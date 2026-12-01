@@ -41,6 +41,7 @@ from app.platform import encryption_service, keyring_file
 from app.settings_contract import SettingsError
 from app.platform.platform_config_service import SENSITIVE_PLATFORM_CONFIG_KEYS
 
+
 def encrypted_columns() -> list[tuple[str, str]]:
     """Every (table, column) the models declare as EncryptedString: the one inventory rotation and verification share.
 
