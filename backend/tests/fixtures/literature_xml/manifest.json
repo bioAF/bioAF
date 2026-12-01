@@ -1,0 +1,42 @@
+{
+  "description": "Unmodified provider XML responses for Literature Source parser and acquisition tests. Captured with Accept-Encoding: identity; neither provider applied a Content-Encoding. Tests read these files; they never contact the providers.",
+  "captured": "2026-11-30",
+  "files": {
+    "pubmed_efetch_single.xml": {
+      "provider": "NCBI E-utilities efetch",
+      "request": "efetch.fcgi?db=pubmed&id=33953220&retmode=xml",
+      "content_encoding": "identity",
+      "bytes": 21402,
+      "sha256": "5d5475910eb37fcf02f73e321aa7c0ee85e6954e4712f860ad63803afdab12b0",
+      "articles": 1,
+      "declarations": "XML declaration and external public DOCTYPE (pubmed_250101.dtd)",
+      "records": [{"pmid": "33953220", "doi": "10.1038/s41598-021-88788-2", "title_starts": "Eye movement characteristics provide an objective measure of visual processing changes in patients with visual snow syndrome"}],
+      "license": "Scientific Reports article, CC BY 4.0; citation metadata from NLM PubMed"
+    },
+    "pubmed_efetch_batch.xml": {
+      "provider": "NCBI E-utilities efetch",
+      "request": "efetch.fcgi?db=pubmed&id=33953220,35431527&retmode=xml",
+      "content_encoding": "identity",
+      "bytes": 58310,
+      "sha256": "af844aa99d50602a1fbda391d2781ea00926257a26a4d7283c9792554dc50a5c",
+      "articles": 2,
+      "declarations": "XML declaration and external public DOCTYPE (pubmed_250101.dtd)",
+      "records": [
+        {"pmid": "33953220", "doi": "10.1038/s41598-021-88788-2"},
+        {"pmid": "35431527", "doi": "10.1177/10497315211056246"}
+      ],
+      "license": "Both articles CC BY 4.0 (PMC8099863, PMC7612614); citation metadata from NLM PubMed"
+    },
+    "europepmc_fulltext_PMC8099863.xml": {
+      "provider": "Europe PMC REST fullTextXML",
+      "request": "PMC8099863/fullTextXML",
+      "content_encoding": "identity",
+      "bytes": 86610,
+      "sha256": "622d3f85c061dfb17040c46ddbddee35e06dbe73e33ef765fb404cd9957334d0",
+      "articles": 1,
+      "declarations": "Leading newline, then external public DOCTYPE (JATS-archivearticle1-4-mathml3.dtd); no XML declaration",
+      "representative_text": ["Visual snow syndrome (VSS) is a poorly understood neurological disorder", "p < 0.05"],
+      "license": "Solly et al., Scientific Reports 2021, CC BY 4.0"
+    }
+  }
+}

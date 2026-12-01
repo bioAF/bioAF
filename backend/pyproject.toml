@@ -33,6 +33,10 @@ dependencies = [
     "bcrypt>=4.1",
     "google-cloud-secret-manager>=2.18",
     "httpx>=0.27",
+    # Literature Source XML (PubMed efetch, Europe PMC JATS) is parsed with entity
+    # declarations and external references refused (Aikido R13). Bounded to the
+    # tested minor; 0.8 is still a pre-release.
+    "defusedxml>=0.7.1,<0.8",
     # Floor raised to 0.0.31: earlier versions have a quadratic-time querystring DoS
     # (GHSA-5rvq-cxj2-64vf) and related parsing issues. FastAPI uses this for form
     # and multipart (file upload) parsing.
