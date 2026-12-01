@@ -32,7 +32,7 @@ CONTRACT_VERSION = 2
 # Jupyter Docker Stacks' maintained Quay release (Docker Hub's stopped updating 2023-10-20): Ubuntu 26.04 (resolute),
 # Python 3.13, conda; recorded in docker/image-inputs.json. A new base is a new EnvironmentVersion (plan 05E).
 NOTEBOOK_BASE_IMAGE = (
-    "quay.io/jupyter/scipy-notebook:2026-11-23@sha256:21b93d2df02daa665b11442282d01f96d5a639e8ca9045cfd296e2896709b2fc"
+    "quay.io/jupyter/scipy-notebook:2026-11-30@sha256:930631cbbdacb3e7e1dea72a28f20f694e641475534ebdf4a16964b62fcd562c"
 )
 NOTEBOOK_UID = 1000
 NOTEBOOK_GID = 100
