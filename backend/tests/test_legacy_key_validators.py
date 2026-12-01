@@ -12,7 +12,7 @@ import logging
 import pytest
 from cryptography.fernet import Fernet
 
-from app.config import INSECURE_JWT_SECRETS, validate_encryption_keys, validate_jwt_secret
+from app.config import INSECURE_JWT_SECRETS, MIN_JWT_SECRET_LENGTH, validate_encryption_keys, validate_jwt_secret
 
 
 def _fatal(caplog) -> str:
@@ -51,3 +51,9 @@ def test_the_import_time_keyring_check_stays_structural_so_recovery_can_load_a_p
 
 def test_the_insecure_default_blocklist_is_still_exported():
     assert "change_me" in INSECURE_JWT_SECRETS
+
+
+def test_the_written_out_minimum_matches_the_enforced_one(caplog):
+    with pytest.raises(SystemExit):
+        validate_jwt_secret("x" * (MIN_JWT_SECRET_LENGTH - 1))
+    assert f"shorter than {MIN_JWT_SECRET_LENGTH} characters" in _fatal(caplog)
