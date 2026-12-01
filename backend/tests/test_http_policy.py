@@ -744,3 +744,25 @@ async def test_a_bounded_read_sends_exactly_one_paced_request_per_attempt_with_h
     assert resp.content == b"ok"
     assert len(upstream.requests) == len(acquired) == 1
     assert upstream.requests[0].headers["api-key"] == "k"
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_read_refuses_a_client_with_response_hooks_before_sending():
+    """A response hook runs inside client.send and could read the body past the cap."""
+    body = ChunkedBody([b"x" * 100_000])
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        return _streamed(body)
+
+    async def read_everything(response):
+        await response.aread()
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), event_hooks={"response": [read_everything]}
+    ) as client:
+        with pytest.raises(ValueError, match="hook"):
+            await send(client, "GET", "https://x.test/a", policy=SOURCE_READ, clock=AutoClock(), label="t", max_bytes=4)
+    assert requested == []
+    assert body.yielded == 0

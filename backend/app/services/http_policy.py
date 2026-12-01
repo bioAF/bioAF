@@ -311,8 +311,9 @@ async def send(
 def _check_bounded_request(client: httpx.AsyncClient, label: str, request_kwargs: dict[str, Any]) -> None:
     """Refuse, before anything is sent, what would let httpx read a body or send
     a request outside the cap and the quota hook: following redirects (each
-    hop's body is read in full) and any auth flow (a challenge body can be
-    read and further requests sent). Bounded reads carry credentials in
+    hop's body is read in full), any auth flow (a challenge body can be read
+    and further requests sent) and response event hooks (they run inside
+    client.send and can read the body). Bounded reads carry credentials in
     headers or params instead."""
     if request_kwargs.get("follow_redirects"):
         raise ValueError(f"{label}: a bounded read cannot follow redirects")
@@ -320,6 +321,9 @@ def _check_bounded_request(client: httpx.AsyncClient, label: str, request_kwargs
         raise ValueError(
             f"{label}: a bounded read cannot use an httpx auth flow; send credentials in headers or params"
         )
+    hooks = getattr(client, "event_hooks", None) or {}
+    if hooks.get("response"):
+        raise ValueError(f"{label}: a bounded read cannot run on a client with response event hooks")
 
 
 async def _bounded_dispatch(
