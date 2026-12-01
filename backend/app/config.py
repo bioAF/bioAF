@@ -33,9 +33,14 @@ def validate_jwt_secret(secret: str) -> None:
     value may be used depends on the environment: that is credential_admission.admit, which serving and
     stateful entrypoints call.
     """
-    problem = credential_admission.jwt_structure_problem(secret)
-    if problem:
-        logger.critical("FATAL: %s %s", problem, credential_admission.JWT_ADVICE)
+    if credential_admission.jwt_structure_problem(secret) is not None:
+        # A constant message: nothing derived from the signing key reaches the log.
+        logger.critical(
+            "FATAL: %s is not set, is a known insecure default, or is shorter than %d characters. %s",
+            credential_admission.JWT_SETTING,
+            MIN_JWT_SECRET_LENGTH,
+            credential_admission.JWT_ADVICE,
+        )
         sys.exit(1)
 
 

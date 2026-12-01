@@ -37,8 +37,8 @@ setting and keyring position, never a value.
   characters, and a missing or malformed keyring.
 - **Refused unless `BIOAF_ENVIRONMENT` is exactly `development`:** any value published with bioAF's development,
   test or integration files (the `.env.example` and development Compose signing key, every signing key and Fernet key
-  in the test suites and integration harnesses), in any keyring position. `production`, an unset value, `staging`, `Development` or
-  ` development` all get the strict check.
+  in the test suites and integration harnesses), in any keyring position. `production`, an unset value, `staging`,
+  `Development` and `development` with surrounding spaces all get the strict check.
 - **Secret Manager:** `BIOAF_USE_SECRET_MANAGER=true` is refused outside exact `development`; production Compose
   always sets it to `false`. Supply the signing key locally.
 
