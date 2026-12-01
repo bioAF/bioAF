@@ -168,6 +168,38 @@ def test_the_recovery_check_refuses_a_published_primary(tmp_path):
     assert "entry 0" in proc.stderr
 
 
+# --- the signing-key check (recovery's pre-flight, before the keyring is projected) ------------------------------------
+
+
+@pytest.mark.parametrize("environment", [None, "production", "Development"])
+@pytest.mark.parametrize("secret", [PUBLISHED_JWT, "", "SENTINEL-tiny"], ids=["published", "unset", "short"])
+def test_the_signing_key_check_refuses_an_unusable_key_without_reading_the_keyring(tmp_path, environment, secret):
+    # No keyring at all: recovery runs this before anything is projected or changed.
+    env = {k: v for k, v in safe_env(BIOAF_JWT_SECRET_KEY=secret).items() if k != "BIOAF_ENCRYPTION_KEYS"}
+    if environment is not None:
+        env["BIOAF_ENVIRONMENT"] = environment
+    proc = check(tmp_path, env, "--signing-key")
+    assert proc.returncode == EX_CONFIG, proc.stdout + proc.stderr
+    assert "SECRET_KEY" in proc.stderr
+    assert proc.stdout.rstrip().endswith("LOADED=")
+    assert_value_free(proc, env)
+    if secret:
+        assert secret not in proc.stdout + proc.stderr
+
+
+def test_the_signing_key_check_passes_a_fresh_key_without_a_keyring_or_settings(tmp_path):
+    env = {k: v for k, v in safe_env().items() if k not in ("BIOAF_ENCRYPTION_KEYS", "BIOAF_COMPUTE_MODE")}
+    proc = check(tmp_path, env, "--signing-key")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.rstrip().endswith("LOADED=")
+
+
+def test_the_signing_key_check_accepts_the_development_key_in_exact_development(tmp_path):
+    env = safe_env(BIOAF_ENVIRONMENT="development", BIOAF_JWT_SECRET_KEY=PUBLISHED_JWT)
+    proc = check(tmp_path, env, "--signing-key")
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_the_check_rejects_an_unknown_argument_as_usage(tmp_path):
     proc = check(tmp_path, safe_env(), "--resolve-secrets")
     assert proc.returncode == 64
