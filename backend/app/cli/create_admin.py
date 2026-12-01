@@ -1,26 +1,31 @@
-"""CLI script to create an admin user for bioAF.
+"""Admin creation helper; the command-line entrypoint that took a password in its arguments is retired.
 
-Usage:
-    python -m app.cli.create_admin \
-        --email admin@example.com \
-        --password 'SecurePass123!' \
-        --org-name 'Acme Biotech' \
-        --org-slug acme-biotech
+``python -m app.cli.create_admin`` (and its ``python -m app.cli`` alias) put the admin password in process
+arguments, readable by other accounts on the host. Both now refuse with exit 64 and point to ``./bioaf setup``,
+the setup wizard that creates the first admin in the web UI. They parse no argument, read no stdin and import
+neither settings nor the database (nov_sec plan 08C). No replacement noninteractive interface exists.
+
+:func:`create_admin_user` stays for internal callers; its database imports are local so the retired entrypoint
+stays light.
 """
 
-import argparse
-import asyncio
-import os
 import re
 import sys
+from typing import TYPE_CHECKING
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.organization import Organization
-from app.models.user import User
-from app.platform.platform_config_service import PlatformConfigService
-from app.services.auth_service import AuthService
+EX_USAGE = 64
+RETIRED = (
+    "This command is retired: it took the admin password in its process arguments. Create the first admin with "
+    "./bioaf setup, which issues a setup code for the web UI. Remove any automation that calls this command."
+)
+
+
+def main() -> int:
+    print(RETIRED, file=sys.stderr)
+    return EX_USAGE
 
 
 def _validate_email(email: str) -> None:
@@ -38,7 +43,7 @@ def _validate_slug(slug: str) -> None:
 
 
 async def create_admin_user(
-    session: AsyncSession,
+    session: "AsyncSession",
     email: str,
     password: str,
     org_name: str,
@@ -48,6 +53,13 @@ async def create_admin_user(
 
     Idempotent: if a user with the given email already exists, this is a no-op.
     """
+    from sqlalchemy import select
+
+    from app.models.organization import Organization
+    from app.models.user import User
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.services.auth_service import AuthService
+
     _validate_email(email)
     _validate_slug(org_slug)
 
@@ -99,39 +111,5 @@ async def create_admin_user(
     await session.commit()
 
 
-async def _main(args: argparse.Namespace) -> None:
-    """Async entry point for the CLI."""
-    database_url = os.environ.get("BIOAF_DATABASE_URL") or os.environ.get("DATABASE_URL")
-    if not database_url:
-        print("ERROR: Set BIOAF_DATABASE_URL or DATABASE_URL environment variable.")
-        sys.exit(1)
-
-    engine = create_async_engine(database_url, echo=False)
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
-    async with factory() as session:
-        await create_admin_user(
-            session,
-            email=args.email,
-            password=args.password,
-            org_name=args.org_name,
-            org_slug=args.org_slug,
-        )
-
-    await engine.dispose()
-    print(f"Admin user {args.email} created successfully.")
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Create a bioAF admin user")
-    parser.add_argument("--email", required=True, help="Admin email address")
-    parser.add_argument("--password", required=True, help="Admin password")
-    parser.add_argument("--org-name", required=True, help="Organization name")
-    parser.add_argument("--org-slug", required=True, help="Organization slug (lowercase, hyphens)")
-    args = parser.parse_args()
-
-    asyncio.run(_main(args))
-
-
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

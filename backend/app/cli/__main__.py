@@ -1,5 +1,5 @@
-"""Allow running create_admin as: python -m app.cli.create_admin"""
+"""``python -m app.cli``: the retired admin-creation alias. It refuses like ``python -m app.cli.create_admin``."""
 
 from app.cli.create_admin import main
 
-main()
+raise SystemExit(main())
