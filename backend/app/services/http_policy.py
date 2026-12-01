@@ -239,13 +239,14 @@ async def send(
     body, rejects any other Content-Encoding before reading, and admits a
     successful body only up to ``max_bytes`` (BodyTooLarge otherwise, no
     retry). It never follows redirects, whatever the client's setting, and
-    refuses ``follow_redirects=True``. The body read belongs to the attempt,
+    refuses ``follow_redirects=True`` and any httpx auth flow (client or
+    per-call ``auth``) before sending: credentials go in headers or params,
+    so every attempt is exactly one request. The body read belongs to the attempt,
     so a read that fails mid-body is retried from byte zero and the deadline
     covers it. A non-success response, a 3xx included, comes back with its
     body unread and closed."""
-    if max_bytes is not None and request_kwargs.get("follow_redirects"):
-        # Following a redirect reads each hop's body before the cap can see it.
-        raise ValueError(f"{label}: a bounded read cannot follow redirects")
+    if max_bytes is not None:
+        _check_bounded_request(client, label, request_kwargs)
     started = clock.monotonic()
     if deadline is None and policy.budget_seconds is not None:
         deadline = started + policy.budget_seconds
@@ -307,6 +308,20 @@ async def send(
         await clock.sleep(delay)
 
 
+def _check_bounded_request(client: httpx.AsyncClient, label: str, request_kwargs: dict[str, Any]) -> None:
+    """Refuse, before anything is sent, what would let httpx read a body or send
+    a request outside the cap and the quota hook: following redirects (each
+    hop's body is read in full) and any auth flow (a challenge body can be
+    read and further requests sent). Bounded reads carry credentials in
+    headers or params instead."""
+    if request_kwargs.get("follow_redirects"):
+        raise ValueError(f"{label}: a bounded read cannot follow redirects")
+    if request_kwargs.get("auth") is not None or getattr(client, "auth", None) is not None:
+        raise ValueError(
+            f"{label}: a bounded read cannot use an httpx auth flow; send credentials in headers or params"
+        )
+
+
 async def _bounded_dispatch(
     client: httpx.AsyncClient, method: str, url: str, max_bytes: int, request_kwargs: dict[str, Any]
 ) -> httpx.Response:
@@ -314,12 +329,13 @@ async def _bounded_dispatch(
     for a non-success status); the streamed response is always closed."""
     kwargs = dict(request_kwargs)
     kwargs.pop("follow_redirects", None)  # refused as True in send(); never inherited from the client
+    kwargs.pop("auth", None)  # refused in send()
     headers = httpx.Headers(kwargs.pop("headers", None))
     headers["Accept-Encoding"] = "identity"
     request = client.build_request(method, url, headers=headers, **kwargs)
     # Redirects are never followed: httpx reads every hop's body in full, outside
     # this cap. A 3xx comes back unread like any other non-success status.
-    response = await client.send(request, stream=True, follow_redirects=False)
+    response = await client.send(request, stream=True, follow_redirects=False, auth=None)
     try:
         if not response.is_success:
             return httpx.Response(response.status_code, headers=response.headers, request=request)

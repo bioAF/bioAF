@@ -686,3 +686,61 @@ async def test_a_bounded_read_refuses_a_per_call_redirect_request_before_sending
                 follow_redirects=True,
             )
     assert requested == []
+
+
+@pytest.mark.parametrize(
+    "auth", [httpx.DigestAuth("user", "pass"), httpx.BasicAuth("user", "pass")], ids=["digest", "basic"]
+)
+@pytest.mark.asyncio
+async def test_a_bounded_read_refuses_a_client_with_an_auth_flow_before_sending(auth):
+    """An auth flow can read a challenge body and send further requests outside the cap and quota."""
+    challenge = ChunkedBody([b"x" * 100_000])
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        return _streamed(challenge, status=401, headers={"WWW-Authenticate": 'Digest realm="r", nonce="n"'})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), auth=auth) as client:
+        with pytest.raises(ValueError, match="auth"):
+            await send(client, "GET", "https://x.test/a", policy=SOURCE_READ, clock=AutoClock(), label="t", max_bytes=4)
+    assert requested == []
+    assert challenge.yielded == 0
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_read_refuses_a_per_call_auth_flow_before_sending():
+    requested: list[str] = []
+
+    def handler(request):
+        requested.append(request.url.path)
+        return _streamed(ChunkedBody([b"ok"]))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="auth"):
+            await send(
+                client,
+                "GET",
+                "https://x.test/a",
+                policy=SOURCE_READ,
+                clock=AutoClock(),
+                label="t",
+                max_bytes=4,
+                auth=httpx.DigestAuth("user", "pass"),
+            )
+    assert requested == []
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_read_sends_exactly_one_paced_request_per_attempt_with_header_credentials():
+    clock = AutoClock()
+    upstream = StreamUpstream(clock, [_streamed(ChunkedBody([b"ok"]))])
+    acquired: list[float] = []
+
+    async def before_dispatch(deadline):
+        acquired.append(clock.monotonic())
+
+    resp = await _bounded(upstream, max_bytes=10, before_dispatch=before_dispatch, headers={"api-key": "k"})
+    assert resp.content == b"ok"
+    assert len(upstream.requests) == len(acquired) == 1
+    assert upstream.requests[0].headers["api-key"] == "k"
