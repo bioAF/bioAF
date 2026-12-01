@@ -30,8 +30,9 @@ def test_jwt_refusals_name_the_real_setting_sources_and_never_advise_regeneratin
         assert secret not in message
 
 
-@pytest.mark.parametrize("raw", ["", "abc", f"{Fernet.generate_key().decode()},xyz"])
+@pytest.mark.parametrize("raw", ["", "abc", "FRESH,xyz"])
 def test_keyring_refusals_point_to_restore_or_the_runbook_never_to_regeneration(caplog, raw):
+    raw = raw.replace("FRESH", Fernet.generate_key().decode())
     with pytest.raises(SystemExit):
         validate_encryption_keys(raw)
     message = _fatal(caplog)
