@@ -193,6 +193,38 @@ def test_rotation_rejects_an_unknown_argument(tmp_path):
     assert done.returncode == 2
 
 
+# --- recover-status (the host's phase probe) -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("ring", "expected"),
+    [
+        (lambda: f"{PUBLISHED},{fresh()}", "published"),
+        (lambda: f"{fresh()},{PUBLISHED_READER}", "published"),
+        (lambda: f"{fresh()},{fresh()}", "unpublished"),
+    ],
+    ids=["published-primary", "published-reader", "clean"],
+)
+def test_status_says_whether_any_published_key_remains_without_changing_or_printing_keys(tmp_path, ring, expected):
+    raw = ring()
+    env = write_env(tmp_path, raw)
+    before = env.read_text()
+    done = host("recover-status", "--env-file", str(env), cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == expected
+    assert env.read_text() == before
+    for value in raw.split(","):
+        assert value not in done.stdout + done.stderr
+
+
+def test_status_refuses_a_missing_keyring(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("POSTGRES_USER=bioaf\n")
+    done = host("recover-status", "--env-file", str(env), cwd=tmp_path)
+    assert done.returncode not in (0, 64)
+    assert done.stdout == ""
+
+
 # --- verification and the rehearsal on disposable rows -----------------------------------------------------------------
 
 
@@ -280,6 +312,20 @@ def test_the_inventory_is_every_encrypted_column_the_models_declare():
         ("literature_sources_config", "api_key"),
         ("webhook_subscriptions", "secret"),
     } <= declared
+
+
+@pytest.mark.asyncio
+async def test_columns_an_older_schema_lacks_are_skipped_not_fatal(db_engine, keyring, monkeypatch):
+    """Recovery runs the checked-out release's code against the installed (possibly older) schema."""
+    rotate_cli = keyring(fresh())
+    declared = rotate_cli.encrypted_columns()
+    monkeypatch.setattr(rotate_cli, "encrypted_columns", lambda: [*declared, ("organizations", "not_yet_added")])
+    async with _factory(db_engine)() as session:
+        present = await rotate_cli.present_encrypted_columns(session)
+        assert ("organizations", "not_yet_added") not in present
+        assert ("organizations", "smtp_password") in present
+        await rotate_cli.rotate_all(session, dry_run=True)
+        await rotate_cli.verify_with_unpublished_readers(session)
 
 
 @pytest.mark.asyncio

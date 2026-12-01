@@ -65,6 +65,19 @@ def encrypted_columns() -> list[tuple[str, str]]:
 _ENCRYPTED_COLUMNS: list[tuple[str, str]] = encrypted_columns()
 
 
+async def present_encrypted_columns(session: AsyncSession) -> list[tuple[str, str]]:
+    """The declared encrypted columns that exist in this database.
+
+    Keyring recovery runs the checked-out release's code against the installed schema, which may be older (an
+    upgrade refused by strict admission): a column a newer release adds holds no data yet, so it is skipped.
+    """
+    rows = await session.execute(
+        text("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema()")
+    )
+    existing = {(table, column) for table, column in rows}
+    return [pair for pair in encrypted_columns() if pair in existing]
+
+
 async def _rotate_table_column(session: AsyncSession, table: str, column: str, dry_run: bool) -> tuple[int, int]:
     """Re-encrypt every non-null row in (table, column).
 
@@ -153,7 +166,7 @@ async def verify_with_unpublished_readers(session: AsyncSession) -> tuple[int, l
         return True
 
     checked, failures = 0, []
-    for table, column in encrypted_columns():
+    for table, column in await present_encrypted_columns(session):
         rows = (await session.execute(text(f"SELECT id, {column} FROM {table} WHERE {column} IS NOT NULL"))).fetchall()
         for row_id, value in rows:
             if value == "":
@@ -204,7 +217,7 @@ async def _verify_main() -> int:
 async def rotate_all(session: AsyncSession, dry_run: bool) -> int:
     """Rewrite every encrypted value under the primary writer; returns the number rewritten. The caller commits."""
     total = 0
-    for table, column in encrypted_columns():
+    for table, column in await present_encrypted_columns(session):
         rewritten, skipped = await _rotate_table_column(session, table, column, dry_run)
         print(f"  {table}.{column}: rewrote {rewritten}, skipped {skipped}")
         total += rewritten
