@@ -21,11 +21,9 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from xml.etree import ElementTree as ET
-
 import httpx
 from app import runtime
-from app.services.literature import source_policy
+from app.services.literature import source_policy, source_xml
 
 logger = logging.getLogger("bioaf.literature.fulltext")
 
@@ -33,6 +31,10 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 _BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 _TIMEOUT = 30.0
+# One JATS article, read while streaming. Measured 2026-11-30: 42 open-access
+# articles, median 90 KB, largest 234 KB; table- or MathML-heavy articles reach
+# a few MB (plan 07A status).
+FULLTEXT_MAX_BYTES = 16 * 1024 * 1024
 
 
 @dataclass
@@ -44,13 +46,17 @@ class FullTextResult:
     external_id: str  # the resolved id the text was pulled from, e.g. "PMC3258391"
 
 
-def _jats_to_text(xml_text: str) -> str:
-    """Flatten a JATS full-text document to plain text, preferring the article ``<body>``."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError as exc:
-        logger.warning("Europe PMC full text: could not parse JATS XML: %s", exc)
-        return ""
+def _unavailable(reason: str) -> None:
+    """Every None from fetch() is logged with one fixed reason code; never the
+    payload, the parser's message or the request URL."""
+    level = logging.INFO if reason == "not_available" else logging.WARNING
+    logger.log(level, "Europe PMC full text unavailable: reason=%s", reason)
+
+
+def _jats_to_text(xml: bytes) -> str:
+    """Flatten a JATS full-text document to plain text, preferring the article ``<body>``.
+    Raises source_xml.REJECTIONS for malformed or unsafe XML."""
+    root = source_xml.parse(xml)
     # {*} matches the body element in any namespace (or none), which JATS documents vary on.
     node = root.find(".//{*}body")
     if node is None:
@@ -113,6 +119,7 @@ class FullTextFetchService:
             try:
                 ext_id = await _resolve_open_access_id(client, doi, pmid, pmcid)
                 if ext_id is None:
+                    _unavailable("not_available")
                     return None
                 # Europe PMC keys full text by the bare PMCID: {BASE}/{PMCID}/fullTextXML. There is no
                 # extra source path segment; {BASE}/PMC/{PMCID}/fullTextXML 404s.
@@ -122,15 +129,23 @@ class FullTextFetchService:
                     source="europepmc",
                     api_key=None,
                     label="europepmc.fulltext",
+                    max_bytes=FULLTEXT_MAX_BYTES,
                 )
                 r.raise_for_status()
-                xml_text = r.text
-            except (httpx.HTTPError, ValueError, TimeoutError) as exc:
-                logger.warning("Europe PMC full-text fetch failed: %s", type(exc).__name__)
+                text = _jats_to_text(r.content)
+            except source_xml.REJECTIONS as exc:
+                # Before ValueError: a DefusedXmlException is one.
+                _unavailable(source_xml.rejection_reason(exc))
+                return None
+            except httpx.HTTPStatusError:
+                _unavailable("http_status")
+                return None
+            except (httpx.HTTPError, ValueError, TimeoutError):
+                _unavailable("transport_failed")
                 return None
 
-        text = _jats_to_text(xml_text)
         if not text:
+            _unavailable("xml_empty")
             return None
         return FullTextResult(text=text, source="europepmc", external_id=ext_id)
 
