@@ -126,6 +126,7 @@ PUBLISHED_KEY_SHA256 = frozenset(
         "d6ab13fdb70865a95bda8927537f2df832b5eb0ac7f7377af76586a7e40ef56e",  # log redaction canary
         "3ba3f5f43b92602683c19aee62a20342b084dd5971ddd33808d81a328879a547",  # keyring file tests (32 x "a")
         "bdb339768bc5e4fecbe55a442056919b2b325907d49bcbf3bf8de13781996a83",  # keyring file tests (32 x "b")
+        "66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925",  # OpenAPI export placeholder (32 zero bytes)
     }
 )
 
@@ -475,6 +476,15 @@ def recover_retire(env_path: Path, *, state_dir: Path | None = None) -> str:
         return "retired"
 
 
+def recover_status(env_path: Path) -> str:
+    """The host's recovery phase probe: "published" while any ring entry is a published key, else "unpublished".
+
+    Read-only, and never prints a key. ./bioaf recover-encryption-keys uses it (with its in-progress marker) to resume
+    a recovery that stopped after the published readers were retired.
+    """
+    return "published" if published_entries(_persisted_ring(env_path)) else "unpublished"
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="keyring_file.py", description="bioAF encryption keyring bootstrap")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -488,8 +498,13 @@ def main(argv: list[str]) -> int:
     begin.add_argument("--backup-dir", required=True, type=Path)
     retire = sub.add_parser("recover-retire", help="drop published readers once the data is verified")
     retire.add_argument("--env-file", required=True, type=Path)
+    status = sub.add_parser("recover-status", help="print whether any ring entry is a published key (read-only)")
+    status.add_argument("--env-file", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.command == "recover-status":
+            print(recover_status(args.env_file))
+            return 0
         if args.command == "recover-begin":
             print(f"bioAF encryption keyring: {recover_begin(args.env_file, args.backup_dir)}.")
             return 0

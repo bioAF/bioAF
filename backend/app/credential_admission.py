@@ -37,11 +37,21 @@ INSECURE_JWT_SECRETS = frozenset(
     }
 )
 
-# Signing keys published as development configuration (.env.example, development Compose), as the SHA-256 of the
-# lowercased value: refused outside exact development. Inventory: nov_sec plan 08B.1.
+# Every usable signing key published in the repository (development configuration, tests and integration harnesses),
+# as the SHA-256 of the lowercased value: refused outside exact development. Inventory: nov_sec plan 08B.1. Tests
+# that exercise strict admission generate their signing keys at run time instead of adding to this list.
 PUBLISHED_JWT_SHA256 = frozenset(
     {
         "c4a2c0dfa9e225da0a78f604a38855ef2da36cb903331c50ceb61cf2ed51c55d",  # .env.example, docker-compose.dev.yml
+        "554a70b0560b2973edd093436a9e2981ec62d485472686f463c34c48995153d3",  # test_check_settings, compute mode
+        "10eb64454a933464152396c1999addf20c838afd81527465f588940f25376b32",  # tests/integration/backend_init.sh
+        "ffc48f06cbbfcb069afda6ece1f4c87128f24da422cd91ebba03bc3324dffe5b",  # first_update_from_release.sh
+        "f4097db214d28747dcf15ac191739cf40405d448c2ed2f98c41b7aba660396e8",  # tests/support/historical_runner.py
+        "38827f2e20029e7acf34049a2e257ef696da924f09f4c460225dfe51517bfe0f",  # test_log_sanitizer
+        "2dc4188f7aad027def0ed858701cf355fb91cba350a35b785c1d16f0db100520",  # test_direct_log_sink
+        "3650f8a6b745eec415621fc59de30a71e2ffef70be2ba78b477f50f386b31923",  # test_startup_gate
+        "831c6316502fd904eb6905296b4e02abc2cfbe269b183ad0474103599cb14910",  # test_startup_sequence
+        "eb7ff9a560a69afd40d176d1b4590a93eabe5c02240da4ae7d036184fadd3983",  # app/cli/export_openapi.py placeholder
     }
 )
 

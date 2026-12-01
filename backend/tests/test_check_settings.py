@@ -5,14 +5,19 @@ could not run. Real settings parsing in a fresh interpreter, an empty working di
 built from nothing, and outbound connections refused: no database or provider is touched.
 """
 
+import secrets
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 
 BACKEND = Path(__file__).resolve().parents[1]
-SECRET = "SENTINEL-jwt-secret-0123456789abcdef0123456789"
+# Generated per run: strict credential admission (nov_sec plan 08) refuses any signing key or Fernet key published in
+# the repository, including this file's earlier fixed sentinel.
+SECRET = "SENTINEL-jwt-" + secrets.token_hex(24)
+KEYRING = Fernet.generate_key().decode()
 EX_CONFIG = 78
 
 # Refuse every outbound connection, run the checker, then report which heavy clients it loaded.
@@ -33,7 +38,12 @@ sys.exit(code)
 
 
 def _check(tmp_path: Path, env: dict[str, str], prelude: str = "") -> subprocess.CompletedProcess:
-    base = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(BACKEND), "BIOAF_JWT_SECRET_KEY": SECRET}
+    base = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(BACKEND),
+        "BIOAF_JWT_SECRET_KEY": SECRET,
+        "BIOAF_ENCRYPTION_KEYS": KEYRING,
+    }
     return subprocess.run(
         [sys.executable, "-c", RUNNER.format(prelude=prelude)],
         cwd=tmp_path,
@@ -112,7 +122,7 @@ def _entrypoint(tmp_path: Path, env: dict[str, str]) -> tuple[subprocess.Complet
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "PYTHONPATH": str(BACKEND),
             "HOME": str(tmp_path),
-            "BIOAF_ENCRYPTION_KEYS": "abc",
+            "BIOAF_ENCRYPTION_KEYS": KEYRING,
             "BIOAF_JWT_SECRET_KEY": SECRET,
             "BIOAF_UPGRADE_BACKUPS_DIR": str(tmp_path / "none"),
             **env,

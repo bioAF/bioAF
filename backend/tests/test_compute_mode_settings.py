@@ -5,6 +5,7 @@ nothing, so a developer's ``.env``, the conftest pin, and cached imports cannot 
 """
 
 import json
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -12,7 +13,8 @@ from pathlib import Path
 import pytest
 
 BACKEND = Path(__file__).resolve().parents[1]
-SECRET = "SENTINEL-jwt-secret-0123456789abcdef0123456789"
+# Generated per run: the earlier fixed sentinel is published and now refused by credential admission (nov_sec plan 08).
+SECRET = "SENTINEL-jwt-" + secrets.token_hex(24)
 
 PROBE = """
 import json, sys

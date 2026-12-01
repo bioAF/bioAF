@@ -53,7 +53,7 @@ install_release() {
 COMPOSE_PROJECT_NAME=$project
 POSTGRES_PASSWORD=plan9pw
 DATABASE_URL=postgresql+asyncpg://bioaf:plan9pw@db:5432/bioaf
-SECRET_KEY=plan9-first-update-check-0123456789abcdef0123456789
+SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
 BIOAF_ENCRYPTION_KEYS=$(python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
 BIOAF_IMAGE_TAG=$OLD_TAG
 ENV

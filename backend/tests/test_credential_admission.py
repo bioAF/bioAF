@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import re
+import secrets
 from pathlib import Path
 
 import pytest
@@ -26,22 +27,22 @@ ROOT_EXAMPLE = (REPO / ".env.example").read_text()
 def _published_fernet_keys() -> list[str]:
     tests = Path(__file__).resolve().parent
     conftest = (tests / "conftest.py").read_text()
-    runner = (tests / "support" / "historical_runner.py").read_text()
     sanitizer = (tests / "test_log_sanitizer.py").read_text()
 
     keys = [re.search(r"BIOAF_ENCRYPTION_KEYS=(\S+)", DEV_COMPOSE).group(1)]
     keys += re.search(r'"BIOAF_ENCRYPTION_KEYS",\s*"([^"]+)"', conftest).group(1).split(",")
-    keys.append(re.search(r'TEST_ENCRYPTION_KEY = "([^"]+)"', runner).group(1))
+    keys.append("eBw4UgwPgLbUxEFsTZ74cefV1Vemr73qHGhZl0rAE8k=")  # tests/support/historical_runner.py until plan 08
     keys += re.findall(r'^KEY_[AB] = "([^"]+)"', sanitizer, flags=re.M)
     keys += [base64.urlsafe_b64encode(b"a" * 32).decode(), base64.urlsafe_b64encode(b"b" * 32).decode()]
+    keys.append(base64.urlsafe_b64encode(bytes(32)).decode())  # app/cli/export_openapi.py's import-time placeholder
     keys = list(dict.fromkeys(keys))  # the development Compose key is also the shared test keyring's writer
-    assert len(keys) == 7
+    assert len(keys) == 8
     return keys
 
 
 PUBLISHED_FERNET = _published_fernet_keys()
 DEV_JWT = re.search(r"BIOAF_JWT_SECRET_KEY=(\S+)", ROOT_EXAMPLE).group(1)
-FRESH_JWT = "f" * 20 + "0123456789abcdef0123456789abcdef"
+FRESH_JWT = secrets.token_hex(32)  # generated: any fixed literal here would itself be published
 STRICT_ENVIRONMENTS = ["production", "staging", "poc", "", "Development", " development", "development ", "DEV"]
 
 
@@ -105,6 +106,29 @@ def test_the_published_development_jwt_is_refused_outside_exact_development(envi
     assert "BIOAF_JWT_SECRET_KEY" in message and "development" in message
     assert "SECRET_KEY" in message and "sign" in message  # where to change it, and the session effect
     _no_values(message, DEV_JWT, DEV_JWT.upper())
+
+
+# Every usable signing key published in the repository (nov_sec plan 08B.1 inventory), not only the development
+# configuration: a value copied from a test or an integration harness signs tokens anyone can forge.
+PUBLISHED_TEST_JWTS = [
+    "SENTINEL-jwt-secret-0123456789abcdef0123456789",  # test_check_settings, test_compute_mode_settings
+    "integration-check-0123456789abcdef0123456789abcdef",  # tests/integration/backend_init.sh
+    "plan9-first-update-check-0123456789abcdef0123456789",  # tests/integration/first_update_from_release.sh
+    "historical-upgrade-matrix-not-a-real-secret-0123456789",  # tests/support/historical_runner.py
+    "jwt-canary-4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f90",  # test_log_sanitizer
+    "direct-jwt-canary-0123456789abcdef0123456789abcdef",  # test_direct_log_sink
+    "startup-gate-test-secret-0123456789abcdef",  # test_startup_gate
+    "startup-sequence-test-secret-0123456789abcdef",  # test_startup_sequence
+    "schema-export-placeholder-not-a-secret-0000000000",  # app/cli/export_openapi.py
+]
+
+
+@pytest.mark.parametrize("environment", STRICT_ENVIRONMENTS)
+@pytest.mark.parametrize("secret", PUBLISHED_TEST_JWTS)
+def test_every_published_test_jwt_is_refused_outside_exact_development(environment, secret):
+    with pytest.raises(SettingsError) as info:
+        ca.check_jwt_secret(secret, environment=environment)
+    _no_values(str(info.value), secret)
 
 
 def test_the_published_development_jwt_is_accepted_in_exact_development():

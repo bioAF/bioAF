@@ -9,6 +9,7 @@ application's schema gate serves maintenance responses until the schema is ready
 from __future__ import annotations
 
 import os
+import secrets
 import stat
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 
 from app import launch
 
@@ -95,6 +97,9 @@ def test_the_server_replaces_the_launcher_so_signals_and_exit_status_are_its_own
         "MARK": str(mark),
         "PYTHONPATH": str(BACKEND),
         "BIOAF_COMPUTE_MODE": "local",
+        # Generated: strict credential admission refuses the suite's shared, published test keys (nov_sec plan 08).
+        "BIOAF_JWT_SECRET_KEY": secrets.token_hex(32),
+        "BIOAF_ENCRYPTION_KEYS": Fernet.generate_key().decode(),
     }
     proc = subprocess.Popen([sys.executable, "-m", "app.launch", "uvicorn", "app.main:app"], env=env, cwd=tmp_path)
     for _ in range(200):
