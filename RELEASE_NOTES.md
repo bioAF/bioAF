@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.1
+
+### Dependencies
+
+- Bump jupyter/scipy-notebook from 2026-11-23 to 2026-11-30 in /docker (container images).
+
 ## v2026.12.0
 
 ### Infrastructure security
