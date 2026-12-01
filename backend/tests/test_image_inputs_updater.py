@@ -93,3 +93,79 @@ def test_drift_reports_a_tag_that_now_resolves_elsewhere_without_changing_anythi
 
 def test_drift_is_empty_when_every_tag_still_resolves_to_its_pin(updater, tree):
     assert updater.drift(tree, resolve=lambda ref: "sha256:" + "a" * 64) == []
+
+
+# ---------------------------------------------------------------------------
+# executable downloads (plan 05.5)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def downloads_tree(tmp_path):
+    (tmp_path / "docker").mkdir()
+    manifest = {
+        "images": [],
+        "downloads": [
+            {
+                "name": "terraform",
+                "version": "1.17.2",
+                "url": "https://releases.hashicorp.com/terraform/1.17.2/terraform_1.17.2_linux_amd64.zip",
+            },
+            {
+                "name": "packer-plugin-amazon",
+                "version": "1.8.4",
+                "url": "https://releases.hashicorp.com/packer-plugin-amazon/1.8.4/packer-plugin-amazon_1.8.4_linux_amd64.zip",
+            },
+            {
+                "name": "pgdg-apt-key",
+                "url": "https://www.postgresql.org/media/keys/ACCC4CF8.asc",
+                "fingerprint": "B97B",
+            },
+            {
+                "name": "posit-r",
+                "url": "https://cdn.posit.co/r/ubuntu-2604/pkgs/r-4.6.2_1_amd64.deb",
+                "sha256": "a" * 64,
+            },
+        ],
+    }
+    (tmp_path / "docker" / "image-inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return tmp_path
+
+
+def _by_name(report):
+    return {item["name"]: item for item in report}
+
+
+def test_download_drift_reports_a_newer_stable_release(updater, downloads_tree):
+    releases = {"terraform": ["1.10.5", "1.17.2", "1.17.3", "1.18.0-rc1"], "packer-plugin-amazon": ["1.8.4"]}
+
+    report = _by_name(updater.download_drift(downloads_tree, releases=lambda product: releases[product]))
+
+    assert report["terraform"] == {"name": "terraform", "recorded": "1.17.2", "latest": "1.17.3", "status": "newer"}
+    assert report["packer-plugin-amazon"]["status"] == "current"
+
+
+def test_a_failed_release_lookup_is_unknown_not_current(updater, downloads_tree):
+    def offline(product):
+        raise OSError("network unreachable")
+
+    report = _by_name(updater.download_drift(downloads_tree, releases=offline))
+
+    assert report["terraform"]["status"] == "unknown"
+    assert "network unreachable" in report["terraform"]["detail"]
+    assert report["packer-plugin-amazon"]["status"] == "unknown"
+
+
+def test_non_executable_inputs_are_named_as_not_checked(updater, downloads_tree):
+    report = _by_name(updater.download_drift(downloads_tree, releases=lambda product: ["1.17.2", "1.8.4"]))
+
+    assert report["pgdg-apt-key"]["status"] == "not checked"
+    assert "signing key" in report["pgdg-apt-key"]["detail"]
+    assert report["posit-r"]["status"] == "not checked"
+    assert "no release index" in report["posit-r"]["detail"]
+
+
+def test_download_drift_changes_nothing(updater, downloads_tree):
+    before = (downloads_tree / "docker" / "image-inputs.json").read_text()
+    updater.download_drift(downloads_tree, releases=lambda product: ["9.9.9"])
+    assert (downloads_tree / "docker" / "image-inputs.json").read_text() == before

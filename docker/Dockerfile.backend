@@ -10,22 +10,22 @@
 # recorded in docker/image-inputs.json. The binary is not executed here (it is amd64, and development builds run on any
 # host); the Build workflow runs it on amd64.
 FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS terraform
-ARG TERRAFORM_SHA256=0566a24f5332098b15716ebc394be503f4094acba5ba529bf5eb0698ed5e2a90
+ARG TERRAFORM_SHA256=e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b
 ARG HASHICORP_FINGERPRINT=C874011F0AB405110D02105534365D9472D7468F
 COPY release-keys/hashicorp-security.asc /tmp/hashicorp-security.asc
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg unzip && \
     export GNUPGHOME="$(mktemp -d)" && \
     gpg --batch --quiet --import /tmp/hashicorp-security.asc && \
     cd /tmp && \
-    base="https://releases.hashicorp.com/terraform/1.10.5/" && \
-    zip="terraform_1.10.5_linux_amd64.zip" && \
-    curl -fsSLO "${base}terraform_1.10.5_SHA256SUMS" && \
-    curl -fsSLO "${base}terraform_1.10.5_SHA256SUMS.sig" && \
+    base="https://releases.hashicorp.com/terraform/1.17.2/" && \
+    zip="terraform_1.17.2_linux_amd64.zip" && \
+    curl -fsSLO "${base}terraform_1.17.2_SHA256SUMS" && \
+    curl -fsSLO "${base}terraform_1.17.2_SHA256SUMS.sig" && \
     curl -fsSLO "${base}${zip}" && \
-    gpg --batch --status-fd 1 --verify "terraform_1.10.5_SHA256SUMS.sig" "terraform_1.10.5_SHA256SUMS" \
+    gpg --batch --status-fd 1 --verify "terraform_1.17.2_SHA256SUMS.sig" "terraform_1.17.2_SHA256SUMS" \
       > verify.status && \
     grep -Eq "^\[GNUPG:\] VALIDSIG .* ${HASHICORP_FINGERPRINT}$" verify.status && \
-    grep -E "  ${zip}$" "terraform_1.10.5_SHA256SUMS" | sha256sum -c - && \
+    grep -E "  ${zip}$" "terraform_1.17.2_SHA256SUMS" | sha256sum -c - && \
     echo "${TERRAFORM_SHA256}  ${zip}" | sha256sum -c - && \
     unzip "$zip" terraform -d /out
 
@@ -102,7 +102,8 @@ ENTRYPOINT ["python", "-m", "app.maintenance"]
 # The serving image (the default target): the API, and the notebook gateway through its Compose entrypoint.
 FROM application AS serving
 # A private home for the service identity (SDK and tool caches); the application tree stays read-only.
-ENV HOME=/home/bioaf
+# uid 65532 has no passwd entry: name it here, or getpass.getuser() fails (asyncssh calls it on every SSH connect).
+ENV HOME=/home/bioaf USER=bioaf LOGNAME=bioaf
 RUN install -d -o 65532 -g 65532 -m 0700 /home/bioaf
 # Where a named volume can be mounted with the service identity's ownership (development Compose). Production bind-
 # mounts update-status from the host, only backend-init mounts the recovery backups, and backend-init keeps the GEO

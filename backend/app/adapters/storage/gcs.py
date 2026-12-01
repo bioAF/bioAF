@@ -447,6 +447,19 @@ class GcsStorageProvider(StorageProvider):
         creds = await self._get_credentials()
         await storage_workers.run("storage write", self._gcs_write_bytes, uri, data, content_type, creds)
 
+    async def write_bytes_create_only(
+        self, uri: str, data: bytes, *, content_type: str = "application/octet-stream"
+    ) -> ObjectIdentity:
+        if self.is_local:
+            size, version = await storage_workers.run(
+                "storage write", self._local_fs().write_bytes_create_only, uri, data
+            )
+            return ObjectIdentity(uri=uri, size_bytes=size, version=version)
+        creds = await self._get_credentials()
+        return await storage_workers.run(
+            "storage write", self._gcs_write_bytes_create_only, uri, data, content_type, creds
+        )
+
     async def upload_file(
         self,
         uri: str,
@@ -767,6 +780,18 @@ class GcsStorageProvider(StorageProvider):
         bucket, key = self._parse_uri(uri)
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
         blob.upload_from_string(data, content_type=content_type)
+
+    def _gcs_write_bytes_create_only(self, uri: str, data: bytes, content_type: str, creds) -> ObjectIdentity:
+        """``ifGenerationMatch=0``: the service refuses the upload if any generation exists."""
+        from google.api_core.exceptions import PreconditionFailed
+
+        bucket, key = self._parse_uri(uri)
+        blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
+        try:
+            blob.upload_from_string(data, content_type=content_type, if_generation_match=0)
+        except PreconditionFailed as e:
+            raise DestinationExists(uri) from e
+        return ObjectIdentity(uri=uri, size_bytes=len(data), version=f"generation:{blob.generation}")
 
     def _gcs_upload_file(self, uri: str, file_obj, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)

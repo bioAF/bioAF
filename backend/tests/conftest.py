@@ -447,6 +447,16 @@ def _no_install_metrics_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def terraform_state(monkeypatch, tmp_path_factory):
+    """Terraform state protection reads and writes a private per-test object store (plan 05.5).
+
+    A test seeds or inspects remote state through ``terraform_state.store``."""
+    from tests.support import terraform_state as harness
+
+    return harness.install(monkeypatch, tmp_path_factory.mktemp("terraform-state"))
+
+
+@pytest.fixture(autouse=True)
 def _private_backup_scratch(monkeypatch, tmp_path_factory):
     """Each test's backup and restore workspaces live under its own root.
 

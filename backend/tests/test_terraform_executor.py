@@ -376,7 +376,7 @@ async def test_run_apply_updates_resources_completed(session):
     mock_proc = _mock_async_process(apply_stdout)
 
     with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-        with terraform_cli(return_value=_mock_subprocess_run("")):
+        with terraform_cli(side_effect=mock_plan):  # the apply plans again: same plan
             with _patch_work_dir():
                 async for _ in TerraformExecutor.run_apply(session=session, run_id=plan_run.id, user_id=user_id):
                     pass
@@ -1139,8 +1139,8 @@ async def test_run_init_delegates_backend_args_to_cloud_seam():
 
 
 @pytest.mark.asyncio
-async def test_run_apply_inits_workdir_and_applies_without_planfile(session):
-    """run_apply() runs terraform init + apply in a fresh work dir without tfplan."""
+async def test_run_apply_inits_workdir_and_applies_the_saved_plan_file(session):
+    """run_apply() runs terraform init, plans into tfplan, and applies exactly that file."""
     user_id = await _seed_user(session)
     await _seed_gcp_config(session, configured=True, initialized=True)
 
@@ -1168,6 +1168,8 @@ async def test_run_apply_inits_workdir_and_applies_without_planfile(session):
 
     def mock_init_run(cmd, **kwargs):
         captured_init_cmds.append(cmd)
+        if "show" in cmd:  # the apply plans again into tfplan: Terraform shows the reviewed plan
+            return _mock_subprocess_run(show_stdout)
         return original_mock_init
 
     async def mock_create_subprocess(*args, **kwargs):
@@ -1189,8 +1191,8 @@ async def test_run_apply_inits_workdir_and_applies_without_planfile(session):
     assert len(captured_exec_args) >= 1
     apply_cmd = captured_exec_args[0]
     assert "apply" in apply_cmd
-    # apply must NOT reference a saved plan file
-    assert "tfplan" not in apply_cmd
+    # apply runs the saved plan file it just checked, never a fresh auto-approved apply
+    assert apply_cmd[-1] == "tfplan" and "-auto-approve" not in apply_cmd
 
 
 # ---------------------------------------------------------------------------
