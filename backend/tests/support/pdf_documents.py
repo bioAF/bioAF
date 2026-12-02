@@ -33,6 +33,9 @@ class Page:
     font_size: float = 11.0
     origin: tuple[float, float] = (72.0, 72.0)
     rotate: int = 0
+    # Typeset spaces as 0.2 em kerning gaps (TJ offsets) instead of space characters, as tightly justified
+    # journal layouts often do. A text extractor must infer the word breaks from the gaps.
+    kerned_spaces: bool = False
 
 
 @dataclass
@@ -120,7 +123,11 @@ def _content(page: Page) -> bytes:
             b"BT /F1 %.2f Tf %.2f TL %.2f %.2f Td" % (page.font_size, leading, x, page.height - top - page.font_size)
         )
         for i, line in enumerate(page.text.split("\n")):
-            parts.append((b"T* " if i else b"") + b"(" + _escape(line) + b") Tj")
+            if page.kerned_spaces:
+                words = b" -200 ".join(b"(" + _escape(word) + b")" for word in line.split(" "))
+                parts.append((b"T* " if i else b"") + b"[" + words + b"] TJ")
+            else:
+                parts.append((b"T* " if i else b"") + b"(" + _escape(line) + b") Tj")
         parts.append(b"ET")
     return b"\n".join(parts)
 

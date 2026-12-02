@@ -112,6 +112,15 @@ def test_accented_and_symbol_text_survives_extraction():
     assert "Müller et al. measured 5 µg – 10 µg of café extract." in result["full_text"]
 
 
+def test_words_typeset_with_kerning_gaps_keep_their_spaces():
+    # Justified journal text often has no space characters, only gaps; the corpus paper that ruled out pdfplumber
+    # (it returned "ifatrendisobserved") is this layout.
+    text = "Upon completion of an experiment, if a trend is observed\nthat is not quite significant, it can tempt"
+    result = extract_pdf_metadata(build_pdf(Page(text=text, kerned_spaces=True)))
+    assert "Upon completion of an experiment, if a trend is observed" in result["full_text"]
+    assert "that is not quite significant, it can tempt" in result["full_text"]
+
+
 def test_lines_on_a_page_keep_their_order():
     result = extract_pdf_metadata(build_pdf("first line alpha\nsecond line beta\nthird line gamma"))
     text = result["full_text"]
