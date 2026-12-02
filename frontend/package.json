@@ -19,6 +19,7 @@
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "react-is": "^19.3.1",
     "react-markdown": "^9.1.0",
     "recharts": "^3.11.1",
     "remark-gfm": "^4.0.1"

@@ -24,6 +24,10 @@ security releases end 2027-01-31 ([support policy](https://nextjs.org/support-po
   Webpack emits as `.next/static/media/pdf.worker.min.<hash>.mjs`. Changing bundler needs its own proof that both
   viewers still load that worker (`scripts/ci/frontend_image_smoke.sh` checks the emitted asset is served).
 - **React.** The App Router renders with the React canary bundled in `next`, so the declared React matches it (19).
+  `react-is` is declared at the same version: it is a Recharts peer, Recharts uses it to flatten fragments among
+  chart children, and the copy hoisted for `prop-types` (16) does not recognize React 19 elements, so fragment-wrapped
+  children such as `<Cell>` were dropped. Keep `react-is` on React's major
+  (`tests/consistency/rechartsReactIs.test.tsx`).
 - **Lint.** `next lint` no longer exists, and `next build` no longer lints; `npm run lint` runs `eslint src` with
   `eslint.config.mjs` (Next core-web-vitals flat config). eslint-plugin-react-hooks 7 recommends the React Compiler
   rules; they are off until adopting them is its own change, so the hook rules match those before the upgrade.
