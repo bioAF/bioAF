@@ -1198,6 +1198,9 @@ def test_the_build_workflow_keeps_its_own_path_filters():
         # The packaged-binary check reads these: a change to them alone must rerun it.
         "docker/executable-evidence/**",
         "scripts/executable_evidence.py",
+        # The service image package policy runs here: a change to it, or to this workflow, must rerun it.
+        "tests/integration/service_image_packages.sh",
+        ".github/workflows/build.yml",
     ]
 
 

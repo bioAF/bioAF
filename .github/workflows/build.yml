@@ -13,6 +13,8 @@ on:
       - "docker/nginx.conf"
       - "docker/executable-evidence/**"
       - "scripts/executable_evidence.py"
+      - "tests/integration/service_image_packages.sh"
+      - ".github/workflows/build.yml"
 
 permissions:
   contents: read
@@ -48,6 +50,7 @@ jobs:
         with:
           context: ./backend
           file: docker/Dockerfile.backend
+          build-args: SECURITY_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           target: serving
           platforms: linux/amd64
           push: false
@@ -62,6 +65,7 @@ jobs:
         with:
           context: ./backend
           file: docker/Dockerfile.backend
+          build-args: SECURITY_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           target: maintenance
           platforms: linux/amd64
           push: false
@@ -117,6 +121,18 @@ jobs:
             "import weasyprint; weasyprint.HTML(string='<p>bioAF</p>').write_pdf('/tmp/check.pdf')"
           tests/integration/backend_init.sh "$init" "$serving"
 
+      # Service images carry only what their processes run (no global pip, cairo or gdk-pixbuf) and the Debian
+      # security updates published after the base digest; PDF rendering still works as 65532.
+      - name: Service image package policy
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          status=0
+          for image in "bioaf/bioaf-backend:pr-$PR" "bioaf/bioaf-backend-init:pr-$PR"; do
+            tests/integration/service_image_packages.sh backend "$image" || status=1
+          done
+          exit $status
+
       # `terraform version` reports neither the Go release nor the linked modules. Both images carry the
       # application stage's Terraform; each must be exactly the reviewed release in
       # docker/executable-evidence/terraform.json (hash, Go release and every module).
@@ -170,7 +186,9 @@ jobs:
           file: docker/Dockerfile.frontend
           push: false
           load: true
-          build-args: NEXT_PUBLIC_API_URL=
+          build-args: |
+            NEXT_PUBLIC_API_URL=
+            SECURITY_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           tags: bioaf/bioaf-frontend:pr-${{ github.event.pull_request.number }}
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend
@@ -195,3 +213,9 @@ jobs:
         env:
           IMAGE: bioaf/bioaf-frontend:pr-${{ github.event.pull_request.number }}
         run: scripts/ci/frontend_image_smoke.sh "$IMAGE"
+
+      # The runner serves `node server.js` only: no npm, npx, corepack or yarn, and Alpine updates applied.
+      - name: Service image package policy
+        env:
+          IMAGE: bioaf/bioaf-frontend:pr-${{ github.event.pull_request.number }}
+        run: tests/integration/service_image_packages.sh frontend "$IMAGE"

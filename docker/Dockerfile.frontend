@@ -29,6 +29,15 @@ LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 WORKDIR /app
 ENV NODE_ENV=production
 
+# The server is `node server.js`: npm, npx, corepack and yarn from the node base serve no process here, so they do
+# not ship (the builder and development targets keep npm). Alpine security updates published after the pinned base
+# digest are applied; SECURITY_REFRESH is unique to each build (Build and Release workflows, ./bioaf), so a cached
+# upgrade layer is never reused (tests/integration/service_image_packages.sh checks the floors).
+ARG SECURITY_REFRESH=
+RUN echo "security refresh: ${SECURITY_REFRESH:-unset}" && apk upgrade --no-cache && \
+    rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v* \
+        /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
+
 # Root-owned and read-only to the server.
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static

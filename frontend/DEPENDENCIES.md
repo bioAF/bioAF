@@ -87,6 +87,7 @@ Remove a floor only when every parent's declared range excludes the vulnerable v
 | `test-exclude`: `glob` `^14.0.2`, `minimatch` `^11.0.1` | GHSA-3g3m-2fjr-6pw4, GHSA-g3hv-75wg-m249 | `test-exclude` 7 declares `glob ^10.4.1`, `minimatch ^10.2.2` (development) |
 | `@typescript-eslint/typescript-estree`: `minimatch` `^11.0.1` | GHSA-g3hv-75wg-m249 | `typescript-estree` 8.x declares `minimatch ^10.2.2` (development) |
 | `postcss@<8.5.23` `^8.5.23` | GHSA-fxqj-rqcc-2cmp | Next.js 15 pinned `postcss` 8.4.31 exactly; Next.js 16.4 pins 8.5.23, so the floor now matches no `next` copy and only guards peer ranges such as `autoprefixer` `^8.1.0` (runtime build) |
+| `cross-spawn` `^7.1.0` | GHSA-ghv9-86vm-4v8m (command injection when spawning batch files on Windows) | `eslint` `^7.0.6`, Jest's `execa` 5 `^7.0.3` (development); remove once both parents declare `^7.1.0` |
 | `dompurify` `^3.4.18` | GHSA-cg2g-xh64-v4q7, GHSA-mrv2-3pqr-j5jr, GHSA-c6gr-qvv4-5v3f, GHSA-6688-9rhm-gjv2, GHSA-55q2-fjhq-7xh7 | `jspdf` optional `^3.3.1` (runtime) |
 | `fflate` `^0.8.3` | GHSA-px8p-9vwx-vf98 | `jspdf` `^0.8.1` (runtime) |
 | `sharp` `^0.35.5` | GHSA-wq5f-xc86-pv6w, GHSA-rgj7-g3m4-5g8c | `next` optional `^0.34.3 \|\| ^0.35.5` (runtime) |

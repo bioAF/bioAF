@@ -4688,6 +4688,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_request_parameter_extraction.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_response_jobs.py": {
    "category": "real_commit",
    "evidence": [
@@ -5157,6 +5167,11 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_security_refresh.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_sequencing_batch.py": {
    "category": "real_commit",
