@@ -30,16 +30,25 @@ function noticeTexts(dir) {
     .map((name) => ({ name, text: fs.readFileSync(path.join(dir, name), "utf8").trimEnd() }));
 }
 
+// The package's directory, or null when the lockfile path leaves node_modules under the app directory.
+function installDir(root, installPath) {
+  const modules = path.join(root, "node_modules") + path.sep;
+  const dir = path.resolve(root, installPath);
+  return dir.startsWith(modules) ? dir : null;
+}
+
 function buildNotices(appDir) {
-  const lock = JSON.parse(fs.readFileSync(path.join(appDir, "package-lock.json"), "utf8"));
+  const root = path.resolve(appDir);
+  const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8"));
   const packages = Object.entries(lock.packages || {})
     .filter(([installPath, entry]) => installPath && !entry.dev && !entry.devOptional && !entry.link)
-    .filter(([installPath]) => fs.existsSync(path.join(appDir, installPath)))
-    .map(([installPath, entry]) => ({
+    .map(([installPath, entry]) => ({ installPath, entry, dir: installDir(root, installPath) }))
+    .filter(({ dir }) => dir && fs.existsSync(dir))
+    .map(({ installPath, entry, dir }) => ({
       name: packageName(installPath, entry),
       version: entry.version || "unknown",
       license: typeof entry.license === "string" ? entry.license : "not declared",
-      files: noticeTexts(path.join(appDir, installPath)),
+      files: noticeTexts(dir),
     }))
     .sort((a, b) => (a.name === b.name ? a.version.localeCompare(b.version) : a.name < b.name ? -1 : 1));
 

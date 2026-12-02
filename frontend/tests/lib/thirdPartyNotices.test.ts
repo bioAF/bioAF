@@ -120,6 +120,14 @@ describe("third-party notices", () => {
     expect(out.indexOf("alpha 2.0.0")).toBeLessThan(out.indexOf("zeta 1.0.0"));
   });
 
+  it("never reads outside the app directory, whatever the lockfile says", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "outside-"));
+    fs.writeFileSync(path.join(outside, "LICENSE"), "secret outside text");
+    const rel = path.relative(os.tmpdir(), outside);
+    const dir = makeApp({ [`node_modules/../../${rel}`]: { version: "1.0.0", license: "MIT", name: "escape" } }, {});
+    expect(buildNotices(dir)).not.toContain("secret outside text");
+  });
+
   it("writes the notices file from the command line", () => {
     const dir = makeApp({ "node_modules/a": { version: "1.0.0", license: "MIT" } }, { "node_modules/a/package.json": "{}" });
     const outFile = path.join(dir, "THIRD_PARTY_NOTICES.txt");
