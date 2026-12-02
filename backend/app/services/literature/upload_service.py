@@ -12,6 +12,7 @@ a bytes buffer.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -124,7 +125,8 @@ async def _extract_and_persist(paper_id: int, pdf_bytes: bytes, user_id: int, ap
         return
     async with factory() as s:  # type: ignore[misc]
         try:
-            result = extraction.extract_pdf_metadata(pdf_bytes)
+            # PDFium is serialized process-wide (a thumbnail render may hold it); wait off the event loop.
+            result = await asyncio.to_thread(extraction.extract_pdf_metadata, pdf_bytes)
         except Exception as e:  # pragma: no cover
             logger.exception("Extraction failed for paper %s", paper_id)
             await _mark_failed(s, paper_id, user_id, str(e), api_key_id)
@@ -190,10 +192,11 @@ async def _mark_failed(
     await session.commit()
 
 
-def synchronous_extract_basic(pdf_bytes: bytes) -> dict[str, Any]:
-    """Return cheap fields (title, authors, doi, publication_date) for the
-    pre-fill form during upload. Skips full-text extraction."""
-    return extraction.extract_pdf_metadata(pdf_bytes)
+async def extract_basic(pdf_bytes: bytes) -> dict[str, Any]:
+    """Return the extracted fields (title, authors, doi, publication_date) for the
+    pre-fill form during upload. Parses in a worker thread: PDFium is serialized
+    process-wide, and a thumbnail render may hold it."""
+    return await asyncio.to_thread(extraction.extract_pdf_metadata, pdf_bytes)
 
 
 async def mark_extraction_pending(
