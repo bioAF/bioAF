@@ -91,10 +91,10 @@ async def run_worker(args: Sequence[str], data: bytes, *, timeout_seconds: float
     try:
         try:
             async with asyncio.timeout(timeout_seconds):
-                async with asyncio.TaskGroup() as tasks:
-                    tasks.create_task(_feed(proc, data))
-                    out_task = tasks.create_task(_read_capped(proc, max_output_bytes))
-                    err_task = tasks.create_task(_read_tail(proc))
+                # None of these raise for a misbehaving worker; cancelling the gather cancels all three.
+                _, out, err = await asyncio.gather(
+                    _feed(proc, data), _read_capped(proc, max_output_bytes), _read_tail(proc)
+                )
                 await proc.wait()
         except TimeoutError:
             raise PdfWorkerError(f"worker exceeded its {timeout_seconds:g}s time limit and was killed") from None
@@ -105,11 +105,10 @@ async def run_worker(args: Sequence[str], data: bytes, *, timeout_seconds: float
             except ProcessLookupError:
                 pass  # exited between the check and the kill; wait() below reaps it
         await runtime.shielded(proc.wait(), role="pdf-worker-reap")
-    out = out_task.result()
     if out is None:
         raise PdfWorkerError(f"worker output exceeded {max_output_bytes} bytes and was killed")
     if proc.returncode != 0:
-        detail = err_task.result().decode(errors="replace")[-500:]
+        detail = err.decode(errors="replace")[-500:]
         raise PdfWorkerError(f"worker exit {proc.returncode}: {detail}")
     return out
 
