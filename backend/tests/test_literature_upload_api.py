@@ -343,68 +343,45 @@ async def test_delete_paper_files_noop_without_bucket(session, monkeypatch):
     assert ran is False
 
 
-# -- PDF parsing never stalls the event loop --
+# -- uploads parse in bounded worker processes --
 
-
-class _PdfiumHeld:
-    """Hold the process-wide PDFium lock from another thread, as a plot thumbnail render does."""
-
-    def __init__(self, seconds: float = 3.0):
-        import threading
-
-        self._seconds = seconds
-        self._ready = threading.Event()
-        self._release = threading.Event()
-        self._thread = threading.Thread(target=self._hold)
-
-    def _hold(self):
-        from app.services import pdfium_access
-
-        with pdfium_access._PDFIUM_LOCK:
-            self._ready.set()
-            self._release.wait(self._seconds)
-
-    async def __aenter__(self):
-        import asyncio
-
-        self._thread.start()
-        assert await asyncio.to_thread(self._ready.wait, 5)
-        return self
-
-    async def __aexit__(self, *exc):
-        self._release.set()
-        self._thread.join(5)
-
-
-async def _loop_stays_responsive(ticks: int = 20) -> None:
-    """Fails if the event loop stalls while a parse waits for PDFium."""
-    import asyncio
-    import time
-
-    started = time.monotonic()
-    for _ in range(ticks):
-        await asyncio.sleep(0.01)
-    assert time.monotonic() - started < 1.5, "the event loop stalled waiting for PDFium"
+_CRASHING_WORKER = ("-c", "import sys; sys.stdin.buffer.read(); sys.exit(3)")
+_SLOW_WORKER = ("-c", "import sys, time; sys.stdin.buffer.read(); time.sleep(30)")
 
 
 @pytest.mark.asyncio
-async def test_upload_waits_for_pdfium_without_stalling_the_event_loop(client, admin_token, fake_literature_bucket):
+async def test_upload_still_creates_the_paper_when_parsing_is_saturated(
+    client, admin_token, fake_literature_bucket, monkeypatch
+):
+    """With every parse worker busy past the wait, the upload proceeds with what the user typed."""
     import asyncio
 
-    headers = {"Authorization": f"Bearer {admin_token}"}
-    files = {"file": ("paper.pdf", _build_test_pdf(), "application/pdf")}
-    async with _PdfiumHeld():
-        upload = asyncio.create_task(client.post("/api/literature/papers/upload", files=files, headers=headers))
-        await _loop_stays_responsive()
-        assert not upload.done()
-    resp = await asyncio.wait_for(upload, 10)
+    from app.services.literature import upload_service
+
+    pool = upload_service.UPLOAD_PARSES
+    monkeypatch.setattr(pool, "args", _SLOW_WORKER)
+    monkeypatch.setattr(pool, "queue_wait_seconds", 0.3)
+    held = [asyncio.create_task(pool.run(b"%PDF-1.4")) for _ in range(pool.max_concurrent)]
+    try:
+        while pool.running < pool.max_concurrent:
+            await asyncio.sleep(0.02)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        files = {"file": ("paper.pdf", _build_test_pdf(), "application/pdf")}
+        resp = await client.post(
+            "/api/literature/papers/upload", files=files, data={"title": "Typed While Busy"}, headers=headers
+        )
+    finally:
+        for t in held:
+            t.cancel()
+        await asyncio.gather(*held, return_exceptions=True)
     assert resp.status_code == 201, resp.text
-    assert resp.json()["title"] == "Embedded PDAC Study"
+    assert resp.json()["title"] == "Typed While Busy"
+    assert pool.running == 0
 
 
 @pytest.mark.asyncio
-async def test_background_extraction_waits_for_pdfium_without_stalling_the_event_loop(
-    client, admin_token, fake_literature_bucket
+async def test_a_crashed_background_parse_marks_extraction_failed(
+    client, admin_token, fake_literature_bucket, monkeypatch
 ):
     import asyncio
 
@@ -420,14 +397,39 @@ async def test_background_extraction_waits_for_pdfium_without_stalling_the_event
     )
     pid = r.json()["id"]
     user_id = int(jwt.decode(admin_token, options={"verify_signature": False})["sub"])
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "args", _CRASHING_WORKER)
 
-    async with _PdfiumHeld():
-        await upload_service.schedule_extraction(paper_id=pid, pdf_bytes=_build_test_pdf(), user_id=user_id)
-        await _loop_stays_responsive()
-
+    await upload_service.schedule_extraction(paper_id=pid, pdf_bytes=_build_test_pdf(), user_id=user_id)
     for _ in range(100):
         paper = (await client.get(f"/api/literature/papers/{pid}", headers=headers)).json()
-        if paper["extraction_status"] == "complete":
+        if paper["extraction_status"] in ("failed", "complete"):
+            break
+        await asyncio.sleep(0.05)
+    assert paper["extraction_status"] == "failed"
+    assert upload_service.UPLOAD_PARSES.running == 0
+
+
+@pytest.mark.asyncio
+async def test_background_extraction_parses_in_a_worker_and_completes(client, admin_token, fake_literature_bucket):
+    import asyncio
+
+    import jwt
+
+    from app.services.literature import upload_service
+
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    r = await client.post(
+        "/api/literature/papers",
+        json={"title": "Background parse ok", "authors": [{"given": "A", "family": "B"}], "doi": "10.5555/bg-ok"},
+        headers=headers,
+    )
+    pid = r.json()["id"]
+    user_id = int(jwt.decode(admin_token, options={"verify_signature": False})["sub"])
+
+    await upload_service.schedule_extraction(paper_id=pid, pdf_bytes=_build_test_pdf(), user_id=user_id)
+    for _ in range(200):
+        paper = (await client.get(f"/api/literature/papers/{pid}", headers=headers)).json()
+        if paper["extraction_status"] in ("failed", "complete"):
             break
         await asyncio.sleep(0.05)
     assert paper["extraction_status"] == "complete"

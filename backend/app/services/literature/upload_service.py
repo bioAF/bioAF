@@ -1,6 +1,6 @@
 """PDF upload + async metadata extraction.
 
-The endpoint path: accept the PDF, extract its metadata in a worker thread
+The endpoint path: accept the PDF, extract its metadata in a worker process
 (DOI + title from the PDF metadata) so the user lands on a pre-filled form, then
 queue the full-text extraction as an asyncio background task that updates
 the literature_papers row when it completes.
@@ -12,7 +12,6 @@ a bytes buffer.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -28,11 +27,33 @@ from app.models.literature import (
 )
 from app.services import audit_service
 from app.services.literature import extraction, storage
+from app.services.pdf_worker import PdfWorkerBusy, PdfWorkerError, PdfWorkerPool
 from app import runtime
 
 from app.services.storage_write_admission import admits_writes  # noqa: E402
 
 logger = logging.getLogger("bioaf.literature.upload_service")
+
+# Uploaded PDFs are parsed in worker processes (app/services/pdf_worker.py). The upload form waits up to
+# queue_wait_seconds for a slot; background extraction waits up to BACKGROUND_PARSE_WAIT_SECONDS.
+UPLOAD_PARSES_ARGS: tuple[str, ...] = ("-m", "app.services.literature.pdf_parse_worker")
+UPLOAD_PARSES = PdfWorkerPool(
+    name="literature-upload",
+    args=UPLOAD_PARSES_ARGS,
+    max_concurrent=2,
+    queue_wait_seconds=30,
+    timeout_seconds=60,
+    max_output_bytes=16 * 1024 * 1024,
+)
+BACKGROUND_PARSE_WAIT_SECONDS = 300
+
+
+async def parse_in_worker(pdf_bytes: bytes, *, queue_wait_seconds: float | None = None) -> dict[str, Any]:
+    """extract_pdf_metadata's result for ``pdf_bytes``, computed in a worker process.
+
+    Raises PdfWorkerBusy, PdfWorkerError, or ValueError for unusable worker output."""
+    raw = await UPLOAD_PARSES.run(pdf_bytes, queue_wait_seconds=queue_wait_seconds)
+    return extraction.metadata_from_worker(raw)
 
 
 @admits_writes
@@ -125,8 +146,7 @@ async def _extract_and_persist(paper_id: int, pdf_bytes: bytes, user_id: int, ap
         return
     async with factory() as s:  # type: ignore[misc]
         try:
-            # PDFium is serialized process-wide (a thumbnail render may hold it); wait off the event loop.
-            result = await asyncio.to_thread(extraction.extract_pdf_metadata, pdf_bytes)
+            result = await parse_in_worker(pdf_bytes, queue_wait_seconds=BACKGROUND_PARSE_WAIT_SECONDS)
         except Exception as e:  # pragma: no cover
             logger.exception("Extraction failed for paper %s", paper_id)
             await _mark_failed(s, paper_id, user_id, str(e), api_key_id)
@@ -194,9 +214,14 @@ async def _mark_failed(
 
 async def extract_basic(pdf_bytes: bytes) -> dict[str, Any]:
     """Return the extracted fields (title, authors, doi, publication_date) for the
-    pre-fill form during upload. Parses in a worker thread: PDFium is serialized
-    process-wide, and a thumbnail render may hold it."""
-    return await asyncio.to_thread(extraction.extract_pdf_metadata, pdf_bytes)
+    pre-fill form during upload, parsed in a worker process. A parse that fails,
+    overruns or cannot get a worker in time yields the empty result, as an
+    unreadable PDF does; background extraction tries again."""
+    try:
+        return await parse_in_worker(pdf_bytes)
+    except (PdfWorkerBusy, PdfWorkerError, ValueError) as exc:
+        logger.warning("Upload PDF metadata extraction failed: %s", exc)
+        return extraction.empty_metadata()
 
 
 async def mark_extraction_pending(

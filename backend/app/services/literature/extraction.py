@@ -7,6 +7,7 @@ into the literature_papers row.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import date
@@ -66,6 +67,32 @@ def parse_authors(pdf_authors: str | None) -> list[dict]:
     return authors
 
 
+def empty_metadata() -> dict[str, Any]:
+    """The result for a PDF nothing could be read from (unreadable, locked, or its parse failed)."""
+    return {
+        "title": None,
+        "authors": [],
+        "doi": None,
+        "journal": None,
+        "publication_date": None,
+        "abstract": None,
+        "full_text": None,
+        "page_count": 0,
+    }
+
+
+def metadata_from_worker(raw: bytes) -> dict[str, Any]:
+    """Decode pdf_parse_worker's JSON back into extract_pdf_metadata's result types.
+
+    Raises ValueError when the output is not a result object."""
+    decoded = json.loads(raw)
+    if not isinstance(decoded, dict) or set(decoded) != set(empty_metadata()):
+        raise ValueError("parse worker output is not an extraction result")
+    if decoded["publication_date"] is not None:
+        decoded["publication_date"] = date.fromisoformat(decoded["publication_date"])
+    return decoded
+
+
 def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
     """Open a PDF in-memory and return a metadata dict with the keys this
     feature consumes. All keys are optional; missing fields return None.
@@ -76,16 +103,7 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
       page boundaries survive into the stored blob),
       page_count.
     """
-    result: dict[str, Any] = {
-        "title": None,
-        "authors": [],
-        "doi": None,
-        "journal": None,
-        "publication_date": None,
-        "abstract": None,
-        "full_text": None,
-        "page_count": 0,
-    }
+    result = empty_metadata()
     try:
         with open_pdf(pdf_bytes) as doc:
             page_count = len(doc)

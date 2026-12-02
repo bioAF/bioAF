@@ -1,13 +1,14 @@
 """Serialized access to PDFium (pypdfium2) for literature extraction and plot thumbnails.
 
-PDFium is not thread-safe: two threads in one process may not call it at the same time, even on different
-documents. Plot thumbnails and literature uploads both parse in worker threads, so every use goes through
+The application runs these helpers inside PDF worker processes (app/services/pdf_worker.py), never in the API
+process. PDFium is still not thread-safe within a process, even across documents, so every use goes through
 ``open_pdf``, which holds one process-wide lock from opening the document until it and everything derived
 from it (pages, text pages, bitmaps) are closed. Callers finish with PDFium inside the ``with`` block.
 """
 
 from __future__ import annotations
 
+import io
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -46,3 +47,26 @@ def page_text(document: pypdfium2.PdfDocument, index: int) -> str:
             textpage.close()
     finally:
         page.close()
+
+
+def render_first_page_png(pdf_bytes: bytes, *, max_dim: int, dpi: int) -> bytes | None:
+    """Page 1 as an opaque PNG at ``dpi``, scaled down so its longest edge is at most ``max_dim`` pixels.
+
+    None for a document without pages. Raises for data PDFium cannot open or render."""
+    with open_pdf(pdf_bytes) as document:
+        if len(document) == 0:
+            return None
+        page = document[0]
+        try:
+            # Displayed size in points (PDFium applies the page's rotation).
+            width, height = page.get_size()
+            scale = min(max_dim / width, max_dim / height, dpi / 72.0)
+            bitmap = page.render(scale=scale, fill_color=(255, 255, 255, 255))
+            try:
+                out = io.BytesIO()
+                bitmap.to_pil().convert("RGB").save(out, format="PNG")
+                return out.getvalue()
+            finally:
+                bitmap.close()
+        finally:
+            page.close()

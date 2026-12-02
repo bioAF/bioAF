@@ -3818,6 +3818,13 @@
    "evidence": [],
    "route": "none"
   },
+  "test_pdf_worker.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_periodic.py": {
    "category": "real_commit",
    "evidence": [

@@ -1,0 +1,318 @@
+"""Native PDF work (PDFium) runs in short-lived worker processes with enforced limits.
+
+Literature uploads, background extraction and Plot Archive thumbnails parse or render untrusted PDFs. Each runs in
+its own process: at most a pool's ``max_concurrent`` at once, excess work waits a bounded time and is then refused,
+the input and output are capped, a wall-time deadline kills the worker, and a cancelled caller kills and reaps it.
+A hanging or crashing native call therefore cannot hold API threads or take down the API process.
+
+Stand-in worker scripts provide the slow, crashing, flooding and signal-killed cases; real PDFs prove the real
+workers' output, including result types.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import time
+from datetime import date
+
+import pytest
+from PIL import Image
+
+from app.services import pdf_worker
+from app.services.literature import upload_service
+from app.services.thumbnail_service import ThumbnailService
+from app.services import thumbnail_service
+from tests.support.pdf_documents import Page, black_square, build_pdf
+
+_SLOW = (
+    "-c",
+    "import sys, os, time; sys.stdin.buffer.read(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)",
+)
+_CRASH = ("-c", "import sys; sys.stdin.buffer.read(); sys.stderr.write('native fault'); sys.exit(3)")
+_ABORT = ("-c", "import os, sys; sys.stdin.buffer.read(); os.abort()")
+_FLOOD = ("-c", "import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'x' * 5_000_000); sys.stdout.flush()")
+_ECHO = ("-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()[::-1])")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def _wait_gone(pidfile) -> int:
+    deadline = time.monotonic() + 5
+    while not pidfile.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    pid = int(pidfile.read_text())
+    while _alive(pid) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    return pid
+
+
+async def _started(pidfile) -> None:
+    deadline = time.monotonic() + 5
+    while not (pidfile.exists() and pidfile.read_text()) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert pidfile.exists()
+
+
+def _pool(args, **limits) -> pdf_worker.PdfWorkerPool:
+    settings = {
+        "max_concurrent": 2,
+        "queue_wait_seconds": 0.0,
+        "timeout_seconds": 30.0,
+        "max_output_bytes": 1_000_000,
+        "max_input_bytes": 1_000_000,
+    }
+    settings.update(limits)
+    return pdf_worker.PdfWorkerPool(name=f"test-{id(args)}-{time.monotonic_ns()}", args=args, **settings)
+
+
+# -- the runner --
+
+
+@pytest.mark.asyncio
+async def test_the_worker_gets_the_input_and_its_output_is_returned():
+    assert await _pool(_ECHO).run(b"abc") == b"cba"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_worker_is_an_error_carrying_its_stderr():
+    with pytest.raises(pdf_worker.PdfWorkerError, match="native fault"):
+        await _pool(_CRASH).run(b"%PDF-1.4")
+
+
+@pytest.mark.asyncio
+async def test_a_signal_killed_worker_is_an_error():
+    with pytest.raises(pdf_worker.PdfWorkerError):
+        await _pool(_ABORT).run(b"%PDF-1.4")
+
+
+@pytest.mark.asyncio
+async def test_an_overrunning_worker_is_killed_at_its_deadline(tmp_path):
+    pidfile = tmp_path / "pid"
+    pool = _pool((*_SLOW, str(pidfile)), timeout_seconds=0.5)
+    started = time.monotonic()
+    with pytest.raises(pdf_worker.PdfWorkerError, match="time"):
+        await pool.run(b"%PDF-1.4")
+    assert time.monotonic() - started < 5
+    assert not _alive(await _wait_gone(pidfile))
+    assert pool.running == 0
+
+
+@pytest.mark.asyncio
+async def test_output_beyond_the_cap_kills_the_worker():
+    pool = _pool(_FLOOD, max_output_bytes=100_000)
+    with pytest.raises(pdf_worker.PdfWorkerError, match="output"):
+        await pool.run(b"%PDF-1.4")
+    assert pool.running == 0
+
+
+@pytest.mark.asyncio
+async def test_input_beyond_the_cap_is_refused_without_a_worker(tmp_path):
+    pidfile = tmp_path / "pid"
+    pool = _pool((*_SLOW, str(pidfile)), max_input_bytes=10)
+    with pytest.raises(pdf_worker.PdfWorkerError, match="input"):
+        await pool.run(b"x" * 11)
+    await asyncio.sleep(0.2)
+    assert not pidfile.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_caller_kills_and_reaps_the_worker(tmp_path):
+    pidfile = tmp_path / "pid"
+    pool = _pool((*_SLOW, str(pidfile)))
+    task = asyncio.create_task(pool.run(b"%PDF-1.4"))
+    await _started(pidfile)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not _alive(await _wait_gone(pidfile))
+    assert pool.running == 0
+
+
+@pytest.mark.asyncio
+async def test_work_beyond_the_limit_waits_a_bounded_time_then_is_refused(tmp_path):
+    pool = _pool((*_SLOW, str(tmp_path / "pid")), max_concurrent=1, queue_wait_seconds=0.3)
+    first = asyncio.create_task(pool.run(b"%PDF-1.4"))
+    await _started(tmp_path / "pid")
+    started = time.monotonic()
+    with pytest.raises(pdf_worker.PdfWorkerBusy):
+        await pool.run(b"%PDF-1.4")
+    assert 0.25 < time.monotonic() - started < 3
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert pool.running == 0
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_caller_runs_once_a_slot_frees(tmp_path):
+    pool = _pool((*_SLOW, str(tmp_path / "pid")), max_concurrent=1, queue_wait_seconds=5)
+    first = asyncio.create_task(pool.run(b"%PDF-1.4"))
+    await _started(tmp_path / "pid")
+    pool.args = _ECHO
+    second = asyncio.create_task(pool.run(b"ab"))
+    await asyncio.sleep(0.2)
+    assert not second.done()
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert await asyncio.wait_for(second, 5) == b"ba"
+    assert pool.running == 0
+
+
+@pytest.mark.asyncio
+async def test_capacity_recovers_after_cancelled_and_timed_out_work(tmp_path):
+    pool = _pool((*_SLOW, str(tmp_path / "pid")), max_concurrent=2, timeout_seconds=0.5)
+    cancelled = asyncio.create_task(pool.run(b"%PDF-1.4"))
+    await _started(tmp_path / "pid")
+    cancelled.cancel()
+    timed_out = await asyncio.gather(cancelled, pool.run(b"%PDF-1.4"), return_exceptions=True)
+    assert isinstance(timed_out[0], asyncio.CancelledError)
+    assert isinstance(timed_out[1], pdf_worker.PdfWorkerError)
+    assert pool.running == 0
+    pool.args = _ECHO
+    assert await asyncio.gather(pool.run(b"12"), pool.run(b"34")) == [b"21", b"43"]
+
+
+# -- literature upload extraction --
+
+
+_ARTICLE = (
+    "doi.org/10.5555/worker-1\nAbstract: Single-cell profiling of 24 pancreatic tumours shows that subclonal "
+    "populations differ\nin their response to TGF-beta signalling, which suggests therapeutic windows for\n"
+    "combination targeting in the clinic.\nIntroduction follows."
+)
+
+
+def _article() -> bytes:
+    return build_pdf(
+        _ARTICLE, metadata={"Title": "Worker Study", "Author": "Chen, Sarah", "CreationDate": "D:20240512093000Z"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_upload_prefill_parses_in_a_worker_and_keeps_result_types():
+    result = await upload_service.extract_basic(_article())
+    assert result["title"] == "Worker Study"
+    assert result["authors"] == [{"given": "Sarah", "family": "Chen"}]
+    assert result["doi"] == "10.5555/worker-1"
+    assert result["publication_date"] == date(2024, 5, 12)
+    assert result["page_count"] == 1
+    assert result["full_text"].startswith("[Page 1]")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args", [_CRASH, _ABORT, _FLOOD, ("-c", "print('not json')")], ids=["exit", "abort", "flood", "junk"]
+)
+async def test_upload_prefill_falls_back_to_the_empty_result_when_the_worker_fails(monkeypatch, args):
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "args", args)
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "max_output_bytes", 100_000)
+    result = await upload_service.extract_basic(_article())
+    assert result["title"] is None
+    assert result["publication_date"] is None
+    assert result["page_count"] == 0
+    assert upload_service.UPLOAD_PARSES.running == 0
+
+
+@pytest.mark.asyncio
+async def test_upload_prefill_falls_back_when_the_worker_overruns(monkeypatch, tmp_path):
+    pidfile = tmp_path / "pid"
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "args", (*_SLOW, str(pidfile)))
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "timeout_seconds", 0.5)
+    result = await upload_service.extract_basic(_article())
+    assert result["page_count"] == 0
+    assert not _alive(await _wait_gone(pidfile))
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_upload_kills_its_parse_worker(monkeypatch, tmp_path):
+    pidfile = tmp_path / "pid"
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "args", (*_SLOW, str(pidfile)))
+    task = asyncio.create_task(upload_service.extract_basic(_article()))
+    await _started(pidfile)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not _alive(await _wait_gone(pidfile))
+    assert upload_service.UPLOAD_PARSES.running == 0
+
+
+@pytest.mark.asyncio
+async def test_upload_prefill_falls_back_when_parsing_stays_saturated(monkeypatch, tmp_path):
+    pool = upload_service.UPLOAD_PARSES
+    monkeypatch.setattr(pool, "args", (*_SLOW, str(tmp_path / "pid")))
+    monkeypatch.setattr(pool, "queue_wait_seconds", 0.3)
+    held = [asyncio.create_task(pool.run(b"%PDF-1.4")) for _ in range(pool.max_concurrent)]
+    await _started(tmp_path / "pid")
+    await asyncio.sleep(0.2)
+    result = await upload_service.extract_basic(_article())
+    assert result["page_count"] == 0
+    for t in held:
+        t.cancel()
+    await asyncio.gather(*held, return_exceptions=True)
+    monkeypatch.setattr(pool, "args", upload_service.UPLOAD_PARSES_ARGS)
+    assert (await upload_service.extract_basic(_article()))["title"] == "Worker Study"
+
+
+@pytest.mark.asyncio
+async def test_upload_parse_limits_are_concrete():
+    pool = upload_service.UPLOAD_PARSES
+    assert pool.max_concurrent == 2
+    assert pool.timeout_seconds == 60
+    assert pool.max_input_bytes == pdf_worker.MAX_PDF_INPUT_BYTES
+    assert pool.max_output_bytes == 16 * 1024 * 1024
+
+
+# -- plot thumbnails --
+
+
+@pytest.mark.asyncio
+async def test_a_thumbnail_is_rendered_in_a_worker():
+    png = await ThumbnailService.render_in_worker(
+        build_pdf(Page(width=200, height=100, drawing=black_square(0, 0, 50)))
+    )
+    image = Image.open(io.BytesIO(png))
+    assert abs(image.size[0] - 417) <= 1 and abs(image.size[1] - 208) <= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pdf_bytes", [b"not a pdf", build_pdf()], ids=["garbage", "zero-pages"])
+async def test_an_unrenderable_document_has_no_thumbnail(pdf_bytes):
+    assert await ThumbnailService.render_in_worker(pdf_bytes) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [_CRASH, _ABORT, _FLOOD], ids=["exit", "abort", "flood"])
+async def test_a_failed_thumbnail_worker_means_no_thumbnail(monkeypatch, args):
+    monkeypatch.setattr(thumbnail_service.THUMBNAIL_RENDERS, "args", args)
+    monkeypatch.setattr(thumbnail_service.THUMBNAIL_RENDERS, "max_output_bytes", 100_000)
+    assert await ThumbnailService.render_in_worker(build_pdf("x")) is None
+    assert thumbnail_service.THUMBNAIL_RENDERS.running == 0
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_thumbnail_kills_its_worker(monkeypatch, tmp_path):
+    pidfile = tmp_path / "pid"
+    monkeypatch.setattr(thumbnail_service.THUMBNAIL_RENDERS, "args", (*_SLOW, str(pidfile)))
+    task = asyncio.create_task(ThumbnailService.render_in_worker(build_pdf("x")))
+    await _started(pidfile)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not _alive(await _wait_gone(pidfile))
+    assert thumbnail_service.THUMBNAIL_RENDERS.running == 0
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_limits_are_concrete():
+    pool = thumbnail_service.THUMBNAIL_RENDERS
+    assert pool.max_concurrent == 2
+    assert pool.timeout_seconds == 60
+    assert pool.max_input_bytes == pdf_worker.MAX_PDF_INPUT_BYTES
+    assert pool.max_output_bytes == 16 * 1024 * 1024
