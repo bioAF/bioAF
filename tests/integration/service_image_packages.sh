@@ -12,6 +12,25 @@
 #
 #   tests/integration/service_image_packages.sh backend <serving-or-maintenance-image>
 #   tests/integration/service_image_packages.sh frontend <runner-image>
+
+# Version-floor checks, as POSIX sh run inside the image. Each fails closed: the package must be installed, report a
+# nonempty version, and compare equal to or above the floor; a failed lookup or comparison is a failure.
+# tests/shell/test_service_image_packages.bats runs them against stub tools.
+debian_floor_script() {
+  printf '%s' "dpkg-query -W -f '\${Status}' $1 | grep -qx 'install ok installed' || exit 1; \
+v=\$(dpkg-query -W -f '\${Version}' $1) || exit 1; [ -n \"\$v\" ] || exit 1; \
+[ -n '$2' ] || exit 1; dpkg --compare-versions \"\$v\" ge '$2'"
+}
+alpine_floor_script() {
+  printf '%s' "v=\$(apk info -e -v $1) || exit 1; v=\${v#$1-}; [ -n \"\$v\" ] || exit 1; \
+[ -n '$2' ] || exit 1; r=\$(apk version -t \"\$v\" '$2') || exit 1; [ \"\$r\" = '=' ] || [ \"\$r\" = '>' ]"
+}
+
+# Sourced (by the bats test): define the checks only.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 set -euo pipefail
 
 KIND="${1:?usage: service_image_packages.sh backend|frontend <image>}"
@@ -39,7 +58,7 @@ case "$KIND" in
     done
     for floor in $DEBIAN_FLOORS; do
       pkg="${floor%%=*}" min="${floor#*=}"
-      check "$pkg >= $min" "v=\$(dpkg-query -W -f '\${Version}' $pkg) && dpkg --compare-versions \"\$v\" ge '$min'"
+      check "$pkg >= $min" "$(debian_floor_script "$pkg" "$min")"
     done
     pdf='import base64, io, weasyprint
 from PIL import Image
@@ -65,7 +84,7 @@ assert out.startswith(b"%PDF") and b"/Image" in out, len(out)'
     check "node runtime present" 'node --version'
     for floor in $ALPINE_FLOORS; do
       pkg="${floor%%=*}" min="${floor#*=}"
-      check "$pkg >= $min" "v=\$(apk info -e -v $pkg | sed 's/^$pkg-//') && [ \"\$(apk version -t \"\$v\" '$min')\" != '<' ]"
+      check "$pkg >= $min" "$(alpine_floor_script "$pkg" "$min")"
     done
     ;;
   *)
