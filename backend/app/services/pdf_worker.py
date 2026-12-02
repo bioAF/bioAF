@@ -25,7 +25,7 @@ import asyncio
 import logging
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from app import runtime
@@ -123,17 +123,22 @@ async def run_worker(
     timeout_seconds: float,
     max_output_bytes: int,
     memory_wait_seconds: float = 0.0,
+    on_admitted: Callable[[], None] | None = None,
 ) -> bytes:
     """Run ``python <args>`` with ``data`` on stdin, under its memory limit; return its stdout.
 
     Reserves the worker's memory first (``PdfWorkerBusy`` if the budget stays spent for ``memory_wait_seconds``).
     Raises ``PdfWorkerError`` on a deadline overrun, oversized output, non-zero exit or signal (including an
     allocation past the limit). Cancelling the caller kills the worker. In every case the worker has exited and
-    been reaped, and its reservation released, when this returns or raises."""
+    been reaped, and its reservation released, when this returns or raises. ``on_admitted`` runs in the same step
+    as the reservation, before any await, so a caller can move its input's waiting charge onto the reservation
+    without an interval in which the input is counted nowhere."""
     limit = worker_memory_limit(len(data))
     reservation = limit + len(data)
     await _reserve_memory(reservation, memory_wait_seconds)
     try:
+        if on_admitted is not None:
+            on_admitted()
         return await _run_reserved(
             args, data, limit, timeout_seconds=timeout_seconds, max_output_bytes=max_output_bytes
         )
@@ -232,18 +237,27 @@ class PdfWorkerPool:
             raise PdfWorkerBusy(f"{self.name}: {MAX_WAITING_INPUT_BYTES} bytes of PDF input already waiting")
         wait = self.queue_wait_seconds if queue_wait_seconds is None else queue_wait_seconds
         deadline = time.monotonic() + wait
-        _memory["waiting_input"] += len(data)
+        # The input counts as waiting until its memory reservation covers it (slot and memory waits alike).
+        charged = len(data)
+        _memory["waiting_input"] += charged
+
+        def admitted() -> None:
+            nonlocal charged
+            _memory["waiting_input"] -= charged
+            charged = 0
+
         try:
             await self._claim_slot(wait)
+            try:
+                return await run_worker(
+                    self.args,
+                    data,
+                    timeout_seconds=self.timeout_seconds,
+                    max_output_bytes=self.max_output_bytes,
+                    memory_wait_seconds=max(0.0, deadline - time.monotonic()),
+                    on_admitted=admitted,
+                )
+            finally:
+                _running[self.name] = self.running - 1
         finally:
-            _memory["waiting_input"] -= len(data)
-        try:
-            return await run_worker(
-                self.args,
-                data,
-                timeout_seconds=self.timeout_seconds,
-                max_output_bytes=self.max_output_bytes,
-                memory_wait_seconds=max(0.0, deadline - time.monotonic()),
-            )
-        finally:
-            _running[self.name] = self.running - 1
+            admitted()

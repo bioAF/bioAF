@@ -40,11 +40,18 @@ class Page:
     # font whose glyph names exist only in its built-in encoding (SYMBOL_FONT_ENCODING), with no /Encoding and no
     # ToUnicode, as TeX's Computer Modern math fonts are embedded. A symbol run's characters are its raw codes.
     # ("math_italic", s) draws each "A" as MATHEMATICAL ITALIC SMALL X (U+1D465, outside the BMP) via ToUnicode.
+    # ("symbol_mapped", s) uses a different subset with the same name (GHIJKL+CMSY10) whose /ToUnicode maps its
+    # codes to themselves, so "0" there is a genuine zero.
     runs: tuple[tuple[str, str], ...] = ()
+    # Draw the runs inside a Form XObject whose own /Resources hold the fonts (the page's /Font has only F1).
+    runs_in_form: bool = False
 
 
 # Built-in encoding of the test symbol font (a subset of TeX's CMSY layout): code -> glyph name.
 SYMBOL_FONT_ENCODING = {0x30: "prime", 0x3E: "latticetop", 0x3F: "perpendicular", 0x00: "minus", 0x31: "infinity"}
+# The second CMSY10 subset: a different program (different glyph set) that also carries its own /ToUnicode.
+MAPPED_SYMBOL_FONT_ENCODING = {0x30: "prime", 0x31: "infinity"}
+_RUN_FONTS = {"symbol": b"F2", "math_italic": b"F3", "symbol_mapped": b"F4"}
 
 
 @dataclass
@@ -138,29 +145,112 @@ def _content(page: Page) -> bytes:
             else:
                 parts.append((b"T* " if i else b"") + b"(" + _escape(line) + b") Tj")
         parts.append(b"ET")
-    if page.runs:
-        x, top = page.origin
-        lines_above = page.text.count("\n") + 1 if page.text else 0
-        y = page.height - top - page.font_size - lines_above * page.font_size * 1.2
-        parts.append(b"BT %.2f %.2f Td" % (x, y))
-        for font, run in page.runs:
-            raw = run.encode("latin-1") if font == "symbol" else run.encode("cp1252")
-            escaped = raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
-            key = {"symbol": b"F2", "math_italic": b"F3"}.get(font, b"F1")
-            parts.append(b"/%s %.2f Tf (%s) Tj" % (key, page.font_size, escaped))
-        parts.append(b"ET")
+    if page.runs and not page.runs_in_form:
+        parts.append(_runs_content(page))
+    if page.runs and page.runs_in_form:
+        parts.append(b"/Fm1 Do")
     return b"\n".join(parts)
 
 
-def _symbol_font_program() -> bytes:
-    """A Type 1 font file whose clear-text part carries the built-in encoding; the encrypted part is a stub."""
-    entries = "".join(f"dup {code} /{name} put\n" for code, name in sorted(SYMBOL_FONT_ENCODING.items()))
+def _runs_content(page: Page) -> bytes:
+    x, top = page.origin
+    lines_above = page.text.count("\n") + 1 if page.text else 0
+    y = page.height - top - page.font_size - lines_above * page.font_size * 1.2
+    parts = [b"BT %.2f %.2f Td" % (x, y)]
+    for font, run in page.runs:
+        raw = run.encode("latin-1") if font.startswith("symbol") else run.encode("cp1252")
+        escaped = raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+        parts.append(b"/%s %.2f Tf (%s) Tj" % (_RUN_FONTS.get(font, b"F1"), page.font_size, escaped))
+    parts.append(b"ET")
+    return b"\n".join(parts)
+
+
+# A minimal but valid Type 1 font (Adobe Type 1 Font Format): FreeType and PDFium load it, so the embedded program
+# is the font PDFium uses. Each glyph is a small square.
+def _t1_encrypt(data: bytes, key: int) -> bytes:
+    out = bytearray()
+    for byte in data:
+        cipher = byte ^ (key >> 8)
+        out.append(cipher)
+        key = ((cipher + key) * 52845 + 22719) & 0xFFFF
+    return bytes(out)
+
+
+def _t1_number(value: int) -> bytes:
+    if -107 <= value <= 107:
+        return bytes([value + 139])
+    if 108 <= value <= 1131:
+        value -= 108
+        return bytes([(value >> 8) + 247, value & 0xFF])
+    value = -value - 108
+    return bytes([(value >> 8) + 251, value & 0xFF])
+
+
+def _t1_charstring(draw: bool) -> bytes:
+    n = _t1_number
+    commands = n(0) + n(500) + bytes([13])  # hsbw
+    if draw:
+        commands += n(100) + n(100) + bytes([21])  # rmoveto
+        for dx, dy in ((300, 0), (0, 300), (-300, 0)):
+            commands += n(dx) + n(dy) + bytes([5])  # rlineto
+        commands += bytes([9])  # closepath
+    return _t1_encrypt(b"\0\0\0\0" + commands + bytes([14]), 4330)  # endchar
+
+
+def _type1_program(name: str, encoding: dict[int, str]) -> tuple[bytes, bytes, bytes]:
+    """(clear text, eexec-encrypted part, trailer) of a Type 1 font whose built-in encoding is ``encoding``."""
+    entries = "".join(f"dup {code} /{glyph} put\n" for code, glyph in sorted(encoding.items()))
     clear = (
-        "%!PS-AdobeFont-1.0: CMSY10 003.002\n12 dict begin\n/FontName /CMSY10 def\n/FontType 1 def\n"
-        "/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n"
-        f"{entries}readonly def\n/FontBBox {{0 0 1000 1000}} readonly def\ncurrentdict end\ncurrentfile eexec\n"
+        f"%!PS-AdobeFont-1.0: {name} 001.000\n11 dict begin\n/FontName /{name} def\n/PaintType 0 def\n"
+        "/FontType 1 def\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n/Encoding 256 array\n"
+        "0 1 255 {1 index exch /.notdef put} for\n"
+        f"{entries}readonly def\n/FontBBox {{0 0 500 500}} readonly def\ncurrentdict end\ncurrentfile eexec\n"
     ).encode("ascii")
-    return clear + bytes(64)
+    glyphs = {".notdef": _t1_charstring(False), **{g: _t1_charstring(True) for g in sorted(set(encoding.values()))}}
+    charstrings = b"".join(b"/%s %d RD " % (g.encode(), len(s)) + s + b" ND\n" for g, s in glyphs.items())
+    private = (
+        b"dup /Private 8 dict dup begin\n/RD{string currentfile exch readstring pop}executeonly def\n"
+        b"/ND{noaccess def}executeonly def\n/NP{noaccess put}executeonly def\n/BlueValues [] ND\n"
+        b"/MinFeature{16 16} ND\n/password 5839 def\n/lenIV 4 def\n/Subrs 0 array ND\n"
+        b"2 index /CharStrings %d dict dup begin\n"
+        % len(glyphs)
+        + charstrings
+        + b"end\nend\nreadonly put\nnoaccess put\ndup/FontName get exch definefont pop\nmark currentfile closefile\n"
+    )
+    return clear, _t1_encrypt(b"\0\0\0\0" + private, 55665), (b"0" * 64 + b"\n") * 8 + b"cleartomark\n"
+
+
+def _embedded_type1(w: "_Writer", subset_name: bytes, encoding: dict[int, str], extra: bytes = b"") -> int:
+    clear, binary, trailer = _type1_program("CMSY10", encoding)
+    program = clear + binary + trailer
+    file_num = w.reserve()
+    w.set(
+        file_num,
+        b"<< /Length %d /Length1 %d /Length2 %d /Length3 %d >>\nstream\n"
+        % (len(program), len(clear), len(binary), len(trailer))
+        + program
+        + b"\nendstream",
+    )
+    descriptor = w.reserve()
+    w.set(
+        descriptor,
+        b"<< /Type /FontDescriptor /FontName /%s /Flags 4 /FontBBox [0 0 500 500] /ItalicAngle 0 "
+        b"/Ascent 750 /Descent -250 /CapHeight 700 /StemV 80 /FontFile %d 0 R >>" % (subset_name, file_num),
+    )
+    font = w.reserve()
+    w.set(
+        font,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /%s /FirstChar 0 /LastChar 63 /Widths [" % subset_name
+        + b" ".join(b"500" for _ in range(64))
+        + b"] /FontDescriptor %d 0 R%s >>" % (descriptor, extra),
+    )
+    return font
+
+
+def _stream(w: "_Writer", data: bytes, extra: bytes = b"") -> int:
+    num = w.reserve()
+    w.set(num, b"<< /Length %d%s >>\nstream\n" % (len(data), extra) + data + b"\nendstream")
+    return num
 
 
 def build_pdf(
@@ -186,47 +276,44 @@ def build_pdf(
     w.set(font, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
     page_objects = [item if isinstance(item, Page) else Page(text=item) for item in pages]
     fonts = b"/F1 %d 0 R" % font
+    run_fonts = fonts
     if any(page.runs for page in page_objects):
-        program = _symbol_font_program()
-        clear_len = program.index(b"eexec\n") + len(b"eexec\n")
-        file_num = w.reserve()
-        w.set(
-            file_num,
-            b"<< /Length %d /Length1 %d /Length2 %d /Length3 0 >>\nstream\n"
-            % (len(program), clear_len, len(program) - clear_len)
-            + program
-            + b"\nendstream",
-        )
-        descriptor = w.reserve()
-        w.set(
-            descriptor,
-            b"<< /Type /FontDescriptor /FontName /ABCDEF+CMSY10 /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 "
-            b"/Ascent 750 /Descent -250 /CapHeight 700 /StemV 80 /FontFile %d 0 R >>" % file_num,
-        )
-        symbol = w.reserve()
-        w.set(
-            symbol,
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+CMSY10 /FirstChar 0 /LastChar 63 "
-            b"/Widths [" + b" ".join(b"500" for _ in range(64)) + b"] /FontDescriptor %d 0 R >>" % descriptor,
-        )
-        fonts += b" /F2 %d 0 R" % symbol
+        symbol = _embedded_type1(w, b"ABCDEF+CMSY10", SYMBOL_FONT_ENCODING)
         cmap = (
             b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Test def /CMapType 2 def\n"
             b"1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfchar <41> <D835DC65> endbfchar\n"
             b"endcmap CMapName currentdict /CMap defineresource pop end end"
         )
-        to_unicode = w.reserve()
-        w.set(to_unicode, b"<< /Length %d >>\nstream\n" % len(cmap) + cmap + b"\nendstream")
         italic = w.reserve()
         w.set(
             italic,
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding "
-            b"/ToUnicode %d 0 R >>" % to_unicode,
+            b"/ToUnicode %d 0 R >>" % _stream(w, cmap),
         )
-        fonts += b" /F3 %d 0 R" % italic
+        identity = (
+            b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Identity8 def /CMapType 2 def\n"
+            b"1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfrange <00> <FF> <0000> endbfrange\n"
+            b"endcmap CMapName currentdict /CMap defineresource pop end end"
+        )
+        mapped = _embedded_type1(
+            w, b"GHIJKL+CMSY10", MAPPED_SYMBOL_FONT_ENCODING, b" /ToUnicode %d 0 R" % _stream(w, identity)
+        )
+        run_fonts = fonts + b" /F2 %d 0 R /F3 %d 0 R /F4 %d 0 R" % (symbol, italic, mapped)
 
     kids: list[int] = []
     for page in page_objects:
+        resources = b"/Font << %s >>" % (fonts if page.runs_in_form else run_fonts)
+        if page.runs and page.runs_in_form:
+            form_num = w.reserve()
+            form = _runs_content(page)
+            if enc is not None:
+                form = _rc4(_object_key(enc, form_num), form)
+            w.set(
+                form_num,
+                b"<< /Type /XObject /Subtype /Form /BBox [0 0 %.2f %.2f] /Resources << /Font << %s >> >> /Length %d >>"
+                b"\nstream\n" % (page.width, page.height, run_fonts, len(form)) + form + b"\nendstream",
+            )
+            resources += b" /XObject << /Fm1 %d 0 R >>" % form_num
         content_num = w.reserve()
         stream = _content(page)
         if enc is not None:
@@ -235,8 +322,8 @@ def build_pdf(
         page_num = w.reserve()
         w.set(
             page_num,
-            b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /Font << %s >> >> "
-            b"/Rotate %d /Contents %d 0 R >>" % (tree, page.width, page.height, fonts, page.rotate, content_num),
+            b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Resources << %s >> "
+            b"/Rotate %d /Contents %d 0 R >>" % (tree, page.width, page.height, resources, page.rotate, content_num),
         )
         kids.append(page_num)
 

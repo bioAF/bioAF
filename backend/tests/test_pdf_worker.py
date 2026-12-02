@@ -453,3 +453,63 @@ async def test_waiting_input_beyond_its_cap_is_refused_at_once(monkeypatch, tmp_
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
     assert pdf_worker.waiting_input_bytes() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_form", [False, True], ids=["page-resources", "form-xobject"])
+async def test_the_parse_worker_corrects_each_font_by_its_own_identity(in_form):
+    runs = (
+        ("text", "p"),
+        ("symbol", "0"),
+        ("text", " and genuine zero: "),
+        ("symbol_mapped", "0"),
+        ("text", " d(z)"),
+        ("symbol", ">"),
+        ("text", "q(x)"),
+    )
+    text = (await upload_service.parse_in_worker(build_pdf(Page(runs=runs, runs_in_form=in_form))))["full_text"]
+    assert "p\u2032 and genuine zero: 0 d(z)\u22a4q(x)" in text
+
+
+@pytest.mark.asyncio
+async def test_input_waiting_for_memory_still_counts_against_the_waiting_cap(monkeypatch, tmp_path):
+    small = len(b"%PDF-1.4")
+    monkeypatch.setattr(pdf_worker, "MAX_WAITING_INPUT_BYTES", 8)
+    monkeypatch.setattr(pdf_worker, "MAX_WORKER_MEMORY_BYTES", pdf_worker.worker_memory_limit(small) + small)
+    holder_pool = _pool((*_SLOW, str(tmp_path / "pid")))
+    holder = asyncio.create_task(holder_pool.run(b"%PDF-1.4"))
+    await _started(tmp_path / "pid")
+
+    other = _pool(_ECHO, max_concurrent=2, queue_wait_seconds=5)  # free slots, but no memory
+    first = asyncio.create_task(other.run(b"12345678"))
+    await asyncio.sleep(0.2)
+    assert not first.done()
+    assert pdf_worker.waiting_input_bytes() == 8
+    started = time.monotonic()
+    with pytest.raises(pdf_worker.PdfWorkerBusy):
+        await other.run(b"abcdefgh")
+    assert time.monotonic() - started < 1
+
+    holder.cancel()
+    await asyncio.gather(holder, return_exceptions=True)
+    assert await asyncio.wait_for(first, 5) == b"87654321"
+    assert pdf_worker.waiting_input_bytes() == 0
+    assert pdf_worker.reserved_memory() == 0
+    assert await other.run(b"ab") == b"ba"
+
+
+@pytest.mark.asyncio
+async def test_a_caller_cancelled_while_waiting_for_memory_releases_its_waiting_charge(monkeypatch, tmp_path):
+    small = len(b"%PDF-1.4")
+    monkeypatch.setattr(pdf_worker, "MAX_WORKER_MEMORY_BYTES", pdf_worker.worker_memory_limit(small) + small)
+    holder = asyncio.create_task(_pool((*_SLOW, str(tmp_path / "pid"))).run(b"%PDF-1.4"))
+    await _started(tmp_path / "pid")
+    waiter = asyncio.create_task(_pool(_ECHO, queue_wait_seconds=5).run(b"12345678"))
+    await asyncio.sleep(0.2)
+    assert pdf_worker.waiting_input_bytes() == 8
+    waiter.cancel()
+    await asyncio.gather(waiter, return_exceptions=True)
+    assert pdf_worker.waiting_input_bytes() == 0
+    holder.cancel()
+    await asyncio.gather(holder, return_exceptions=True)
+    assert pdf_worker.reserved_memory() == 0

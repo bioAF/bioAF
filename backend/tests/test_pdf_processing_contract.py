@@ -141,6 +141,30 @@ def test_math_symbols_after_a_character_outside_the_bmp_keep_their_meaning():
     assert "\U0001d465 and p\u2032x" in text
 
 
+_SAME_NAMED_SUBSETS = (
+    ("text", "p"),
+    ("symbol", "0"),
+    ("text", " and genuine zero: "),
+    ("symbol_mapped", "0"),
+    ("text", " d(z)"),
+    ("symbol", ">"),
+    ("text", "q(x)"),
+)
+
+
+def test_a_same_named_subset_with_its_own_unicode_map_is_not_corrected():
+    # Two embedded CMSY10 subsets: one has only a built-in encoding (code 48 = prime), the other maps code 48 to the
+    # digit zero through /ToUnicode. Each keeps its own meaning.
+    text = extract_pdf_metadata(build_pdf(Page(runs=_SAME_NAMED_SUBSETS)))["full_text"]
+    assert "p\u2032 and genuine zero: 0 d(z)\u22a4q(x)" in text
+
+
+def test_math_symbols_inside_a_form_xobject_keep_their_meaning():
+    # The fonts are only in the Form XObject's own /Resources, not the page's.
+    text = extract_pdf_metadata(build_pdf(Page(runs=_SAME_NAMED_SUBSETS, runs_in_form=True)))["full_text"]
+    assert "p\u2032 and genuine zero: 0 d(z)\u22a4q(x)" in text
+
+
 def test_genuine_zeros_and_comparisons_beside_math_symbols_are_unchanged():
     text = extract_pdf_metadata(build_pdf(_MATH))["full_text"]
     assert "Genuine values: a > 0 and b = 10 > 9" in text

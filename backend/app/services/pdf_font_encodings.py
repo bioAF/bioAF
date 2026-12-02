@@ -10,13 +10,15 @@ font is left alone. Runs inside the PDF worker processes, on untrusted PDFs: eve
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import re
 
 logger = logging.getLogger("bioaf.pdf_font_encodings")
 
-_SUBSET_PREFIX = re.compile(r"^[A-Z]{6}\+")
+MAX_FORM_DEPTH = 8
+MAX_FONTS = 2000
 _BUILTIN_ENTRY = re.compile(rb"dup\s+(\d{1,3})\s*/([^\s/\[\]{}()<>%]+)\s+put")
 _UNI_NAME = re.compile(r"^(?:uni([0-9A-F]{4})|u([0-9A-F]{4,6}))$")
 
@@ -143,42 +145,75 @@ def _program_encoding(clear_text: bytes) -> dict[int, str]:
     return mapping
 
 
-def builtin_encodings(pdf_bytes: bytes, *, max_pages: int) -> dict[str, dict[int, str]]:
-    """Base font name (subset prefix removed) -> {code: Unicode} for the simple Type 1 fonts on the first
-    ``max_pages`` pages that have an embedded program and neither /Encoding nor /ToUnicode."""
-    from pdfminer.pdfdocument import PDFDocument
+def program_digest(program: bytes) -> str:
+    """The identity of an embedded font program: SHA-256 of its decoded bytes (PDFium's FPDFFont_GetFontData and
+    pdfminer's FontFile stream data are the same bytes)."""
+    return hashlib.sha256(program).hexdigest()
+
+
+def _font_dictionaries(document, max_pages: int, resolve1):
+    """Every font dictionary reachable from the first ``max_pages`` pages' resources, including Form XObjects'
+    own /Resources (to MAX_FORM_DEPTH levels, each resource dictionary once), at most MAX_FONTS."""
     from pdfminer.pdfpage import PDFPage
+
+    visited: set[int] = set()
+    fonts_seen: set[int] = set()
+
+    def walk(resources, depth):
+        resources = resolve1(resources)
+        if not isinstance(resources, dict) or id(resources) in visited or depth > MAX_FORM_DEPTH:
+            return
+        visited.add(id(resources))
+        for ref in (resolve1(resources.get("Font")) or {}).values():
+            font = resolve1(ref)
+            if isinstance(font, dict) and id(font) not in fonts_seen:
+                fonts_seen.add(id(font))
+                if len(fonts_seen) > MAX_FONTS:
+                    raise ValueError(f"more than {MAX_FONTS} fonts")
+                yield font
+        for ref in (resolve1(resources.get("XObject")) or {}).values():
+            xobject = resolve1(ref)
+            attrs = getattr(xobject, "attrs", None)
+            if isinstance(attrs, dict) and getattr(attrs.get("Subtype"), "name", None) == "Form":
+                yield from walk(attrs.get("Resources"), depth + 1)
+
+    for number, page in enumerate(PDFPage.create_pages(document)):
+        if number >= max_pages:
+            break
+        yield from walk(page.resources or {}, 0)
+
+
+def builtin_encodings(pdf_bytes: bytes, *, max_pages: int) -> dict[str, dict[int, str]]:
+    """Font program digest (program_digest) -> {code: Unicode} for the simple Type 1 fonts reachable from the first
+    ``max_pages`` pages that have an embedded program and neither /Encoding nor /ToUnicode.
+
+    Keyed by the program itself, not the font name: separate subsets can share a name with different encodings. A
+    program that any other font dictionary uses with its own /Encoding or /ToUnicode gets no corrections."""
+    from pdfminer.pdfdocument import PDFDocument
     from pdfminer.pdfparser import PDFParser
     from pdfminer.pdftypes import PDFStream, resolve1
 
     found: dict[str, dict[int, str]] = {}
+    mapped_elsewhere: set[str] = set()
     try:
         document = PDFDocument(PDFParser(io.BytesIO(pdf_bytes)))
-        seen: set[int] = set()
-        for number, page in enumerate(PDFPage.create_pages(document)):
-            if number >= max_pages:
-                break
-            fonts = resolve1(resolve1(page.resources or {}).get("Font")) or {}
-            for ref in fonts.values():
-                font = resolve1(ref)
-                if not isinstance(font, dict) or id(font) in seen:
-                    continue
-                seen.add(id(font))
-                subtype = getattr(font.get("Subtype"), "name", None)
-                if subtype not in ("Type1", "MMType1") or "Encoding" in font or "ToUnicode" in font:
-                    continue
-                descriptor = resolve1(font.get("FontDescriptor")) or {}
-                program = resolve1(descriptor.get("FontFile")) if isinstance(descriptor, dict) else None
-                base = getattr(font.get("BaseFont"), "name", None)
-                if not isinstance(program, PDFStream) or not base:
-                    continue
-                data = program.get_data()
-                clear_length = resolve1(program.attrs.get("Length1"))
-                clear = data[:clear_length] if isinstance(clear_length, int) and clear_length > 0 else data
-                mapping = _program_encoding(clear)
-                if mapping:
-                    found.setdefault(_SUBSET_PREFIX.sub("", base), {}).update(mapping)
+        for font in _font_dictionaries(document, max_pages, resolve1):
+            subtype = getattr(font.get("Subtype"), "name", None)
+            descriptor = resolve1(font.get("FontDescriptor")) or {}
+            program = resolve1(descriptor.get("FontFile")) if isinstance(descriptor, dict) else None
+            if subtype not in ("Type1", "MMType1") or not isinstance(program, PDFStream):
+                continue
+            data = program.get_data()
+            digest = program_digest(data)
+            if "Encoding" in font or "ToUnicode" in font:
+                mapped_elsewhere.add(digest)
+                continue
+            clear_length = resolve1(program.attrs.get("Length1"))
+            clear = data[:clear_length] if isinstance(clear_length, int) and clear_length > 0 else data
+            mapping = _program_encoding(clear)
+            if mapping:
+                found[digest] = mapping
     except Exception as exc:  # untrusted input: an unreadable font table means no corrections
         logger.info("Font encodings not read: %s", exc)
         return {}
-    return found
+    return {digest: mapping for digest, mapping in found.items() if digest not in mapped_elsewhere}

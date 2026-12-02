@@ -10,15 +10,15 @@ from __future__ import annotations
 
 import ctypes
 import io
-import re
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 import pypdfium2
 
+from app.services.pdf_font_encodings import program_digest
+
 _PDFIUM_LOCK = threading.Lock()
-_SUBSET_PREFIX = re.compile(r"^[A-Z]{6}\+")
 
 # PDFium reports a hyphen that ends a line as U+FFFE (some builds use U+0002) with no line break after it, and ends
 # lines with CRLF. Restore the visible hyphen and break, and plain newlines, as the text appears on the page.
@@ -39,27 +39,29 @@ def open_pdf(pdf_bytes: bytes) -> Iterator[pypdfium2.PdfDocument]:
             document.close()
 
 
-def _font_name(font: object) -> str:
-    length = pypdfium2.raw.FPDFFont_GetBaseFontName(font, None, 0)
-    if length <= 0:
-        return ""
-    buffer = ctypes.create_string_buffer(length)
-    pypdfium2.raw.FPDFFont_GetBaseFontName(font, buffer, length)
-    # PDFium returns the base name with or without the subset tag ("ABCDEF+"); encodings are keyed without it.
-    return _SUBSET_PREFIX.sub("", buffer.value.decode("latin-1"))
+def _font_digest(font: object) -> str | None:
+    """program_digest of the font's embedded program, or None when PDFium has no program for it."""
+    size = ctypes.c_size_t()
+    if not pypdfium2.raw.FPDFFont_GetFontData(font, None, 0, ctypes.byref(size)) or not size.value:
+        return None
+    buffer = (ctypes.c_uint8 * size.value)()
+    if not pypdfium2.raw.FPDFFont_GetFontData(font, buffer, size.value, ctypes.byref(size)):
+        return None
+    return program_digest(bytes(buffer))
 
 
 def _apply_font_encodings(textpage: pypdfium2.PdfTextPage, text: str, encodings: dict[str, dict[int, str]]) -> str:
     """The page text with characters of fonts that have a built-in encoding (pdf_font_encodings) corrected.
 
-    Only characters whose font is one of ``encodings`` change; the same code in any other font is kept. Built
+    Only characters drawn in a font whose embedded program is one of ``encodings`` change; the same code in any
+    other font (including a same-named subset) is kept. Built
     from PDFium's per-character codes, because get_text_range drops NUL characters and counts characters outside
     the BMP once where PDFium counts two, so its indexes do not line up with PDFium's."""
     candidates = {code for mapping in encodings.values() for code in mapping}
     units = [pypdfium2.raw.FPDFText_GetUnicode(textpage.raw, index) for index in range(textpage.count_chars())]
     if not candidates.intersection(units):
         return text
-    names: dict[int | None, str] = {}
+    digests: dict[int | None, str | None] = {}
     pieces: list[str] = []
     for index, unit in enumerate(units):
         replacement = None
@@ -68,9 +70,10 @@ def _apply_font_encodings(textpage: pypdfium2.PdfTextPage, text: str, encodings:
             if text_object:  # PDFium-generated spaces and line breaks have none
                 font = pypdfium2.raw.FPDFTextObj_GetFont(text_object)
                 key = ctypes.cast(font, ctypes.c_void_p).value
-                if key not in names:
-                    names[key] = _font_name(font) if font else ""
-                replacement = encodings.get(names[key], {}).get(unit)
+                if key not in digests:
+                    digests[key] = _font_digest(font) if font else None
+                digest = digests[key]
+                replacement = encodings.get(digest, {}).get(unit) if digest else None
         if replacement:
             pieces.append(replacement)
         elif 0 < unit <= 0x10FFFF:  # NUL and out-of-range codes from malformed fonts carry no text
