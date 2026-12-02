@@ -50,6 +50,7 @@ jobs:
         with:
           context: ./backend
           file: docker/Dockerfile.backend
+          build-args: SECURITY_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           target: serving
           platforms: linux/amd64
           push: false
@@ -64,6 +65,7 @@ jobs:
         with:
           context: ./backend
           file: docker/Dockerfile.backend
+          build-args: SECURITY_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           target: maintenance
           platforms: linux/amd64
           push: false
@@ -184,7 +186,9 @@ jobs:
           file: docker/Dockerfile.frontend
           push: false
           load: true
-          build-args: NEXT_PUBLIC_API_URL=
+          build-args: |
+            NEXT_PUBLIC_API_URL=
+            SECURITY_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           tags: bioaf/bioaf-frontend:pr-${{ github.event.pull_request.number }}
           cache-from: type=gha,scope=frontend
           cache-to: type=gha,mode=max,scope=frontend

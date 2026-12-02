@@ -37,9 +37,8 @@ LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 
 # System dependencies: weasyprint rendering libraries and the PostgreSQL 16 client.
 #
-# Debian security updates published after the pinned base digest are applied here (`apt-get upgrade`), so every
-# build carries the current stable-security packages (tests/integration/service_image_packages.sh checks reviewed
-# floors). WeasyPrint renders through pango, harfbuzz and fontconfig and loads neither cairo nor gdk-pixbuf, so
+# Debian security updates published after the pinned base digest are applied in a later layer (below). WeasyPrint
+# renders through pango, harfbuzz and fontconfig and loads neither cairo nor gdk-pixbuf, so
 # neither is installed; libpango pulls the rest.
 #
 # PostgreSQL client 16 from the PostgreSQL project's apt repository, matching the
@@ -51,8 +50,7 @@ LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 # The repository key is trusted only after its fingerprint matches the reviewed one
 # (docker/image-inputs.json); apt then verifies every package against it.
 ARG PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
-RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
-    apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates gnupg \
     libpango-1.0-0 libpangoft2-1.0-0 libffi-dev && \
     install -d /usr/share/postgresql-common/pgdg && \
@@ -96,6 +94,16 @@ ENV UV_PYTHON_DOWNLOADS=never \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev
 ENV PATH="/app/.venv/bin:$PATH"
+
+# Debian security updates published after the pinned base digest (stable-security, and the PostgreSQL repository).
+# Docker would reuse an unchanged RUN layer indefinitely, so this one consumes SECURITY_REFRESH, which every build
+# path sets to a value unique to that build: the Build and Release workflows pass the run, ./bioaf passes the build
+# (docker-compose.yml). A build without it still upgrades, but may reuse a cached layer.
+# tests/integration/service_image_packages.sh checks the reviewed floors.
+ARG SECURITY_REFRESH=
+RUN echo "security refresh: ${SECURITY_REFRESH:-unset}" && \
+    apt-get update && apt-get upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/*
 
 COPY app/ app/
 COPY alembic/ alembic/

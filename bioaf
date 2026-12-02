@@ -739,6 +739,8 @@ for v in cfg.get('volumes', {}).values():
     # --local-build short-circuits the registry lookup entirely.
     if [ "$local_build" = true ]; then
         export BIOAF_IMAGE_TAG="v$(get_current_version)"
+        BIOAF_SECURITY_REFRESH="$(security_refresh_token)"
+        export BIOAF_SECURITY_REFRESH
         step "Build images from local source (--local-build)" -- $DC_BUILD
     else
         step "Resolve and pull bioAF images" -- resolve_and_pull_images "$setup_version"
@@ -2068,6 +2070,12 @@ cmd_update() {
     green "=================================================="
 }
 
+# A value unique to this build. docker-compose.yml passes it to the service images as SECURITY_REFRESH, which their
+# apt/apk upgrade layers consume, so a local build never reuses a cached layer with stale distribution packages.
+security_refresh_token() {
+    printf '%s-%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$$" "$RANDOM"
+}
+
 cmd_build() {
     # `build` is the local-dev counterpart to `update` -- it produces a new
     # image at the worktree's version and pins it as the deployed tag, so the
@@ -2078,6 +2086,8 @@ cmd_build() {
     local tag service="${1:-}"
     host_python_require || return 1
     tag="v$(get_current_version)"
+    export BIOAF_SECURITY_REFRESH
+    BIOAF_SECURITY_REFRESH="$(security_refresh_token)"
     deploy_begin build "$tag" || return $?
     deploy_retention_before_staging || { red "ERROR: Not enough free disk space to build. Free space on the host, then build again."; return 1; }
     if [ -n "$service" ]; then

@@ -2068,6 +2068,23 @@ run_waiter() {
     python3 -c "import json; c=json.load(open('$tmp/host-state/deployments.json'))['candidate']; assert c['operation']=='build' and c['tag']=='v2.0.0', c"
 }
 
+@test "each build passes a fresh security refresh value to the image builds" {
+    # The service images' apt/apk upgrade layers consume SECURITY_REFRESH (docker-compose.yml passes
+    # BIOAF_SECURITY_REFRESH), so a cached layer cannot ship stale distribution packages.
+    tmp="$(mktemp -d)"
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/.env"
+    printf '#!/bin/sh\necho "${BIOAF_SECURITY_REFRESH}" >> "%s/refresh"\n' "$tmp" > "$tmp/fake-build"
+    chmod +x "$tmp/fake-build"
+    for _ in 1 2; do
+        run bash -c "source '$BIOAF_SCRIPT' >/dev/null; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'
+            get_current_version() { echo 2.0.0; }; DC_BUILD='$tmp/fake-build'; cmd_build"
+        [ "$status" -eq 0 ]
+    done
+    [ "$(wc -l < "$tmp/refresh")" -eq 2 ]
+    [ -n "$(sed -n 1p "$tmp/refresh")" ]
+    [ "$(sed -n 1p "$tmp/refresh")" != "$(sed -n 2p "$tmp/refresh")" ]
+}
+
 # ---------------------------------------------------------------------------
 # Update operation identity and the installation metrics hook (ADR-075)
 #
