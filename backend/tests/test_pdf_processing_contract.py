@@ -134,6 +134,13 @@ def test_math_symbols_from_a_font_built_in_encoding_keep_their_meaning():
     assert "p\u2032x and d(z)\u22a4q(x) > 0" in text
 
 
+def test_math_symbols_after_a_character_outside_the_bmp_keep_their_meaning():
+    # U+1D465 is one Python character but two PDFium character slots; the correction must not lose its place.
+    pdf = build_pdf(Page(runs=(("math_italic", "A"), ("text", " and p"), ("symbol", "0"), ("text", "x"))))
+    text = extract_pdf_metadata(pdf)["full_text"]
+    assert "\U0001d465 and p\u2032x" in text
+
+
 def test_genuine_zeros_and_comparisons_beside_math_symbols_are_unchanged():
     text = extract_pdf_metadata(build_pdf(_MATH))["full_text"]
     assert "Genuine values: a > 0 and b = 10 > 9" in text

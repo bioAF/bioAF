@@ -39,6 +39,7 @@ class Page:
     # One line of mixed runs below the text: ("text", s) in Helvetica, ("symbol", s) in an embedded Type1 symbol
     # font whose glyph names exist only in its built-in encoding (SYMBOL_FONT_ENCODING), with no /Encoding and no
     # ToUnicode, as TeX's Computer Modern math fonts are embedded. A symbol run's characters are its raw codes.
+    # ("math_italic", s) draws each "A" as MATHEMATICAL ITALIC SMALL X (U+1D465, outside the BMP) via ToUnicode.
     runs: tuple[tuple[str, str], ...] = ()
 
 
@@ -145,7 +146,8 @@ def _content(page: Page) -> bytes:
         for font, run in page.runs:
             raw = run.encode("latin-1") if font == "symbol" else run.encode("cp1252")
             escaped = raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
-            parts.append(b"/%s %.2f Tf (%s) Tj" % (b"F2" if font == "symbol" else b"F1", page.font_size, escaped))
+            key = {"symbol": b"F2", "math_italic": b"F3"}.get(font, b"F1")
+            parts.append(b"/%s %.2f Tf (%s) Tj" % (key, page.font_size, escaped))
         parts.append(b"ET")
     return b"\n".join(parts)
 
@@ -208,6 +210,20 @@ def build_pdf(
             b"/Widths [" + b" ".join(b"500" for _ in range(64)) + b"] /FontDescriptor %d 0 R >>" % descriptor,
         )
         fonts += b" /F2 %d 0 R" % symbol
+        cmap = (
+            b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Test def /CMapType 2 def\n"
+            b"1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfchar <41> <D835DC65> endbfchar\n"
+            b"endcmap CMapName currentdict /CMap defineresource pop end end"
+        )
+        to_unicode = w.reserve()
+        w.set(to_unicode, b"<< /Length %d >>\nstream\n" % len(cmap) + cmap + b"\nendstream")
+        italic = w.reserve()
+        w.set(
+            italic,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding "
+            b"/ToUnicode %d 0 R >>" % to_unicode,
+        )
+        fonts += b" /F3 %d 0 R" % italic
 
     kids: list[int] = []
     for page in page_objects:
