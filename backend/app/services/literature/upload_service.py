@@ -1,7 +1,7 @@
 """PDF upload + async metadata extraction.
 
-The endpoint path: accept the PDF, run the cheap synchronous part (DOI +
-title from the PDF metadata) so the user lands on a pre-filled form, then
+The endpoint path: accept the PDF, extract its metadata in a worker thread
+(DOI + title from the PDF metadata) so the user lands on a pre-filled form, then
 queue the full-text extraction as an asyncio background task that updates
 the literature_papers row when it completes.
 

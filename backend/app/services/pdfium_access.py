@@ -1,8 +1,8 @@
 """Serialized access to PDFium (pypdfium2) for literature extraction and plot thumbnails.
 
 PDFium is not thread-safe: two threads in one process may not call it at the same time, even on different
-documents. Thumbnails render in worker threads while uploads extract on the event loop thread, so every use goes
-through ``open_pdf``, which holds one process-wide lock from opening the document until it and everything derived
+documents. Plot thumbnails and literature uploads both parse in worker threads, so every use goes through
+``open_pdf``, which holds one process-wide lock from opening the document until it and everything derived
 from it (pages, text pages, bitmaps) are closed. Callers finish with PDFium inside the ``with`` block.
 """
 
