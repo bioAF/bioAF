@@ -212,6 +212,12 @@ def test_a_wide_page_is_capped_at_1280_pixels_wide_and_keeps_its_aspect():
     assert abs(image.size[1] - 640) <= 1
 
 
+def test_a_rotated_page_renders_in_its_displayed_orientation():
+    image = _image(ThumbnailService.render_pdf_thumbnail(build_pdf(Page(width=200, height=100, rotate=90))))
+    assert abs(image.size[0] - 208) <= 1
+    assert abs(image.size[1] - 417) <= 1
+
+
 def test_the_thumbnail_is_opaque_and_shows_the_first_page_drawing():
     pdf = build_pdf(Page(width=200, height=200, drawing=black_square(50, 50, 100)), Page(width=200, height=200))
     image = _image(ThumbnailService.render_pdf_thumbnail(pdf))

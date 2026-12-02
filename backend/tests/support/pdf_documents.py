@@ -32,6 +32,7 @@ class Page:
     drawing: str = ""
     font_size: float = 11.0
     origin: tuple[float, float] = (72.0, 72.0)
+    rotate: int = 0
 
 
 @dataclass
@@ -158,7 +159,7 @@ def build_pdf(
         w.set(
             page_num,
             b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /Font << /F1 %d 0 R >> >> "
-            b"/Contents %d 0 R >>" % (tree, page.width, page.height, font, content_num),
+            b"/Rotate %d /Contents %d 0 R >>" % (tree, page.width, page.height, font, page.rotate, content_num),
         )
         kids.append(page_num)
 
