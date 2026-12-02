@@ -8,7 +8,9 @@ version = "2026.12.5"
 description = "bioAF control plane backend"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.110",
+    # Floor raised to 0.163.2: extracting unused query, header and form fields rescanned every
+    # parameter per key, quadratic CPU in distinct keys (GHSA-f56c-v883-vx8r).
+    "fastapi>=0.163.2",
     # Starlette ships under FastAPI. Floor raised to 1.3.1 to pull the fixes for the
     # request.form() limit-bypass DoS (GHSA-82w8-qh3p-5jfq) and the Host-header path
     # poisoning that the auth/rate-limit middleware path checks rely on

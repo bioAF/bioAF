@@ -96,6 +96,7 @@ def test_the_lock_keeps_artifact_hashes():
 
 RUNTIME_FLOORS = {
     # name: (minimum, why)
+    "fastapi": ("0.163.2", "GHSA-f56c-v883-vx8r"),
     "starlette": ("1.3.1", "GHSA-82w8-qh3p-5jfq, GHSA-86qp-5c8j-p5mr"),
     "cryptography": ("50.0.0", "GHSA-537c-gmf6-5ccf, GHSA-g6cj-pr64-35w5"),
     "pydantic-settings": ("2.14.2", "GHSA-4xgf-cpjx-pc3j"),

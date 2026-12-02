@@ -53,7 +53,7 @@ selections are current or free of known vulnerabilities.
 
 ### Floors, caps and pins
 
-Security floors (`starlette`, `cryptography`, `pydantic-settings`, `python-multipart`, `PyJWT`, `pyasn1`), the
+Security floors (`fastapi`, `starlette`, `cryptography`, `pydantic-settings`, `python-multipart`, `PyJWT`, `pyasn1`), the
 `boto3` and `kubernetes` major caps, and the exact `ruff` and `mypy` pins carry their reasons as comments in
 `pyproject.toml`. Raise a floor when an advisory requires it; move a cap or pin only after the re-test its comment
 describes. Never relax one to make a resolution succeed: diagnose the conflict instead.
