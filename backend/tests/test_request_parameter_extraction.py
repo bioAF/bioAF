@@ -6,7 +6,6 @@ contract the patched release must keep; the isolated app pins the advisory's sha
 """
 
 import asyncio
-import io
 import time
 
 import pytest
