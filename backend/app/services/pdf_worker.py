@@ -91,11 +91,21 @@ async def run_worker(args: Sequence[str], data: bytes, *, timeout_seconds: float
     try:
         try:
             async with asyncio.timeout(timeout_seconds):
-                # None of these raise for a misbehaving worker; cancelling the gather cancels all three.
-                _, out, err = await asyncio.gather(
-                    _feed(proc, data), _read_capped(proc, max_output_bytes), _read_tail(proc)
-                )
-                await proc.wait()
+                # stdin and stderr move in owned children while stdout is read here, so neither pipe can block
+                # the other. None of them raise for a misbehaving worker.
+                children = [
+                    runtime.spawn(_feed(proc, data), role="pdf-worker-stdin"),
+                    runtime.spawn(_read_tail(proc), role="pdf-worker-stderr"),
+                ]
+                try:
+                    out = await _read_capped(proc, max_output_bytes)
+                    await proc.wait()
+                    err = await children[1]
+                finally:
+                    for child in children:
+                        if not child.done():
+                            child.cancel()
+                    await asyncio.gather(*children, return_exceptions=True)
         except TimeoutError:
             raise PdfWorkerError(f"worker exceeded its {timeout_seconds:g}s time limit and was killed") from None
     finally:
