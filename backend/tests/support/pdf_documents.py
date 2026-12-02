@@ -66,15 +66,117 @@ _RUN_FONTS = {
 class _Encryption:
     user_password: bytes
     owner_password: bytes
+    method: str = "rc4"  # "rc4" (V1 R2), "aes128" (V4 R4 AESV2) or "aes256" (V5 R6 AESV3)
     key: bytes = b""
     owner_entry: bytes = b""
     user_entry: bytes = b""
+    extra: bytes = b""  # further /Encrypt entries (OE, UE, Perms, CF, ...)
     permissions: int = -4  # all permissions granted
+
+    def encrypt(self, num: int, data: bytes) -> bytes:
+        """``data`` encrypted for object ``num`` (generation 0)."""
+        if self.method == "rc4":
+            return _rc4(_object_key(self, num), data)
+        if self.method == "aes128":
+            key = hashlib.md5(self.key + struct.pack("<i", num)[:3] + b"\x00\x00" + b"sAlT").digest()[:16]
+        else:
+            key = self.key
+        iv = hashlib.md5(b"iv" + struct.pack("<i", num) + data).digest()  # deterministic fixtures
+        return iv + _aes_cbc(key, iv, _pkcs7(data))
+
+    def dictionary(self) -> bytes:
+        version = {
+            "rc4": b"/V 1 /R 2 /Length 40",
+            "aes128": b"/V 4 /R 4 /Length 128",
+            "aes256": b"/V 5 /R 6 /Length 256",
+        }
+        return b"<< /Filter /Standard %s /O <%s> /U <%s> /P %d%s >>" % (
+            version[self.method],
+            self.owner_entry.hex().encode(),
+            self.user_entry.hex().encode(),
+            self.permissions,
+            self.extra,
+        )
+
+
+def _pkcs7(data: bytes) -> bytes:
+    pad = 16 - len(data) % 16
+    return data + bytes([pad]) * pad
+
+
+def _aes_cbc(key: bytes, iv: bytes, data: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return encryptor.update(data) + encryptor.finalize()
+
+
+def _aes_ecb(key: bytes, data: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return encryptor.update(data) + encryptor.finalize()
+
+
+def _hash_2b(password: bytes, salt: bytes, udata: bytes) -> bytes:
+    """ISO 32000-2 algorithm 2.B (revision 6 password hash)."""
+    k = hashlib.sha256(password + salt + udata).digest()
+    i = 0
+    while True:
+        e = _aes_cbc(k[:16], k[16:32], (password + k + udata) * 64)
+        k = (hashlib.sha256, hashlib.sha384, hashlib.sha512)[int.from_bytes(e[:16], "big") % 3](e).digest()
+        i += 1
+        if i >= 64 and e[-1] <= i - 32:
+            return k[:32]
+
+
+def _setup_aes(user_password: str, owner_password: str, method: str) -> _Encryption:
+    user, owner = user_password.encode("latin-1"), (owner_password or user_password).encode("latin-1")
+    enc = _Encryption(user, owner, method)
+    perms = struct.pack("<i", enc.permissions)
+    if method == "aes128":  # revision 4: the revision 3 key and password entries
+        owner_key = hashlib.md5(_padded(owner)).digest()
+        for _ in range(50):
+            owner_key = hashlib.md5(owner_key).digest()
+        entry = _rc4(owner_key, _padded(user))
+        for i in range(1, 20):
+            entry = _rc4(bytes(b ^ i for b in owner_key), entry)
+        enc.owner_entry = entry
+        key = hashlib.md5(_padded(user) + enc.owner_entry + perms + _FILE_ID).digest()
+        for _ in range(50):
+            key = hashlib.md5(key).digest()
+        enc.key = key
+        check = _rc4(key, hashlib.md5(_PAD + _FILE_ID).digest())
+        for i in range(1, 20):
+            check = _rc4(bytes(b ^ i for b in key), check)
+        enc.user_entry = check + bytes(16)
+        enc.extra = b" /CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV2 /Length 16 >> >> /StmF /StdCF /StrF /StdCF"
+        return enc
+    # revision 6
+    enc.key = hashlib.sha256(b"bioaf-file-key").digest()
+    uvs, uks, ovs, oks = b"uvsaltuv", b"uksaltuk", b"ovsaltov", b"oksaltok"
+    enc.user_entry = _hash_2b(user, uvs, b"") + uvs + uks
+    ue = _aes_cbc(_hash_2b(user, uks, b""), bytes(16), enc.key)
+    enc.owner_entry = _hash_2b(owner, ovs, enc.user_entry) + ovs + oks
+    oe = _aes_cbc(_hash_2b(owner, oks, enc.user_entry), bytes(16), enc.key)
+    perms_block = _aes_ecb(enc.key, perms + b"\xff\xff\xff\xffTadb" + b"perm")
+    enc.extra = (
+        b" /CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF"
+        b" /OE <%s> /UE <%s> /Perms <%s>" % (oe.hex().encode(), ue.hex().encode(), perms_block.hex().encode())
+    )
+    return enc
 
 
 @dataclass
 class _Writer:
     objects: list[bytes] = field(default_factory=list)
+    enc: "_Encryption | None" = None
+
+    def stream(self, num: int, data: bytes, extra: bytes = b"") -> None:
+        """Set object ``num`` to a stream of ``data``, encrypted when the document is."""
+        if self.enc is not None:
+            data = self.enc.encrypt(num, data)
+        self.set(num, b"<< /Length %d%s >>\nstream\n" % (len(data), extra) + data + b"\nendstream")
 
     def reserve(self) -> int:
         self.objects.append(b"")
@@ -127,7 +229,7 @@ def _text_string(value: str, enc: _Encryption | None, num: int) -> bytes:
     except UnicodeEncodeError:
         raw = b"\xfe\xff" + value.encode("utf-16-be")
     if enc is not None:
-        raw = _rc4(_object_key(enc, num), raw)
+        raw = enc.encrypt(num, raw)
     return b"<" + raw.hex().encode() + b">"
 
 
@@ -236,13 +338,7 @@ def _embedded_type1(
         clear, binary, trailer = _type1_program("CMSY10", encoding)
         program = clear + binary + trailer
         file_num = w.reserve()
-        w.set(
-            file_num,
-            b"<< /Length %d /Length1 %d /Length2 %d /Length3 %d >>\nstream\n"
-            % (len(program), len(clear), len(binary), len(trailer))
-            + program
-            + b"\nendstream",
-        )
+        w.stream(file_num, program, b" /Length1 %d /Length2 %d /Length3 %d" % (len(clear), len(binary), len(trailer)))
     descriptor = w.reserve()
     w.set(
         descriptor,
@@ -261,7 +357,7 @@ def _embedded_type1(
 
 def _stream(w: "_Writer", data: bytes, extra: bytes = b"") -> int:
     num = w.reserve()
-    w.set(num, b"<< /Length %d%s >>\nstream\n" % (len(data), extra) + data + b"\nendstream")
+    w.stream(num, data, extra)
     return num
 
 
@@ -270,18 +366,23 @@ def build_pdf(
     metadata: dict[str, str] | None = None,
     user_password: str | None = None,
     owner_password: str | None = None,
+    encryption: str = "rc4",
 ) -> bytes:
     """Return the bytes of a PDF with the given pages.
 
     ``metadata`` keys are Info dictionary names without the slash (``Title``, ``Author``, ``CreationDate``).
     ``user_password`` / ``owner_password`` encrypt the document; an owner password alone (empty user password)
-    yields a document anyone can open, as many published PDFs are.
+    yields a document anyone can open, as many published PDFs are. ``encryption`` is "rc4" (40-bit, revision 2),
+    "aes128" (revision 4) or "aes256" (revision 6).
     """
     enc = None
     if user_password is not None or owner_password is not None:
-        enc = _setup_encryption(user_password or "", owner_password or "")
+        if encryption == "rc4":
+            enc = _setup_encryption(user_password or "", owner_password or "")
+        else:
+            enc = _setup_aes(user_password or "", owner_password or "", encryption)
 
-    w = _Writer()
+    w = _Writer(enc=enc)
     catalog = w.reserve()
     tree = w.reserve()
     font = w.reserve()
@@ -336,7 +437,7 @@ def build_pdf(
             form_num = w.reserve()
             form = _runs_content(page)
             if enc is not None:
-                form = _rc4(_object_key(enc, form_num), form)
+                form = enc.encrypt(form_num, form)
             w.set(
                 form_num,
                 b"<< /Type /XObject /Subtype /Form /BBox [0 0 %.2f %.2f] /Resources << /Font << %s >> >> /Length %d >>"
@@ -346,7 +447,7 @@ def build_pdf(
         content_num = w.reserve()
         stream = _content(page)
         if enc is not None:
-            stream = _rc4(_object_key(enc, content_num), stream)
+            stream = enc.encrypt(content_num, stream)
         w.set(content_num, b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
         page_num = w.reserve()
         w.set(
@@ -373,11 +474,7 @@ def build_pdf(
     encrypt = None
     if enc is not None:
         encrypt = w.reserve()
-        w.set(
-            encrypt,
-            b"<< /Filter /Standard /V 1 /R 2 /Length 40 /O <%s> /U <%s> /P %d >>"
-            % (enc.owner_entry.hex().encode(), enc.user_entry.hex().encode(), enc.permissions),
-        )
+        w.set(encrypt, enc.dictionary())
 
     out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = []

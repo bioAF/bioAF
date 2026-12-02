@@ -530,3 +530,29 @@ async def test_font_dictionaries_sharing_one_program_each_keep_their_own_mapping
     runs = (("text", "p"), ("symbol", "0"), ("text", " and other: "), (other_font, "0"))
     text = (await upload_service.parse_in_worker(build_pdf(Page(runs=runs, runs_in_form=in_form))))["full_text"]
     assert expected in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encryption", ["rc4", "aes128", "aes256"])
+@pytest.mark.parametrize("in_form", [False, True], ids=["page-resources", "form-xobject"])
+async def test_math_symbols_survive_in_documents_encrypted_with_an_owner_password_only(encryption, in_form):
+    # Readable without a password, as many published PDFs are; the font update must be encrypted like the rest.
+    runs = (("text", "p"), ("symbol", "0"), ("text", " and genuine zero: "), ("symbol_mapped", "0"))
+    pdf = build_pdf(
+        Page(text="encrypted", runs=runs, runs_in_form=in_form),
+        metadata={"Title": "Owner only"},
+        owner_password="owner",
+        encryption=encryption,
+    )
+    result = await upload_service.parse_in_worker(pdf)
+    assert result["title"] == "Owner only"
+    assert "p′ and genuine zero: 0" in result["full_text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encryption", ["rc4", "aes128", "aes256"])
+async def test_a_password_locked_document_with_math_fonts_still_yields_nothing(encryption):
+    runs = (("text", "p"), ("symbol", "0"))
+    pdf = build_pdf(Page(text="locked", runs=runs), user_password="user", encryption=encryption)
+    result = await upload_service.parse_in_worker(pdf)
+    assert result["full_text"] is None and result["title"] is None

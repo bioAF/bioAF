@@ -212,8 +212,9 @@ def _generation(document, objid: int) -> int:
     return 0
 
 
-def _pdf_value(document, value) -> bytes:
-    """PDF syntax for a value of a parsed (unresolved) pdfminer object."""
+def _pdf_value(document, value, encrypt_string=None) -> bytes:
+    """PDF syntax for a value of a parsed (unresolved) pdfminer object. ``encrypt_string`` re-encrypts strings
+    (pdfminer decrypts them on load) for the object being written."""
     from pdfminer.pdftypes import PDFObjRef
     from pdfminer.psparser import LIT, PSKeyword, PSLiteral
 
@@ -230,21 +231,69 @@ def _pdf_value(document, value) -> bytes:
         return b"/" + b"".join(bytes([c]) if c in _NAME_SAFE else b"#%02X" % c for c in name)
     if isinstance(value, PSKeyword):
         raise ValueError("keyword in a font dictionary")
-    if isinstance(value, bytes):
-        return b"<" + value.hex().encode() + b">"
-    if isinstance(value, str):
-        return b"<" + value.encode("latin-1").hex().encode() + b">"
+    if isinstance(value, (bytes, str)):
+        raw = value if isinstance(value, bytes) else value.encode("latin-1")
+        return b"<" + (encrypt_string(raw) if encrypt_string else raw).hex().encode() + b">"
     if isinstance(value, PDFObjRef):
         return b"%d %d R" % (value.objid, _generation(document, value.objid))
     if isinstance(value, list):
-        return b"[" + b" ".join(_pdf_value(document, v) for v in value) + b"]"
+        return b"[" + b" ".join(_pdf_value(document, v, encrypt_string) for v in value) + b"]"
     if isinstance(value, dict):
         return (
             b"<<"
-            + b"".join(_pdf_value(document, LIT(k)) + b" " + _pdf_value(document, v) for k, v in value.items())
+            + b"".join(
+                _pdf_value(document, LIT(k)) + b" " + _pdf_value(document, v, encrypt_string) for k, v in value.items()
+            )
             + b">>"
         )
     raise ValueError(f"unsupported value {type(value).__name__}")
+
+
+def _encryptor(document):
+    """(objid, generation, data) -> encrypted data for objects added to ``document``, using its own security
+    handler (the inverse of pdfminer's decrypt); identity for unencrypted documents; None when the method is not
+    supported (no update is made then)."""
+    import os
+    import struct
+    from hashlib import md5
+
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from pdfminer.pdfdocument import PDFStandardSecurityHandlerV4, PDFStandardSecurityHandlerV5
+
+    if not document.encryption:
+        return lambda objid, generation, data: data
+    handler = getattr(document.decipher, "__self__", None)
+    if handler is None or handler.key is None:
+        return None
+
+    def aes(key: bytes, data: bytes) -> bytes:
+        iv = os.urandom(16)
+        pad = 16 - len(data) % 16
+        encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+        return iv + encryptor.update(data + bytes([pad]) * pad) + encryptor.finalize()
+
+    if isinstance(handler, PDFStandardSecurityHandlerV4):
+        method = handler.cfm.get(handler.strf)
+        name = getattr(method, "__name__", "")
+        if name == "decrypt_identity":
+            return lambda objid, generation, data: data
+        if name == "decrypt_rc4":  # RC4 is its own inverse
+            return handler.decrypt_rc4
+        if name == "decrypt_aes128":
+            file_key: bytes = handler.key
+
+            def aes128(objid: int, generation: int, data: bytes) -> bytes:
+                extended = file_key + struct.pack("<L", objid)[:3] + struct.pack("<L", generation)[:2] + b"sAlT"
+                return aes(md5(extended).digest()[: min(len(extended), 16)], data)
+
+            return aes128
+        if name == "decrypt_aes256" and isinstance(handler, PDFStandardSecurityHandlerV5):
+            aes256_key: bytes = handler.key
+            return lambda objid, generation, data: aes(aes256_key, data)
+        return None
+    if hasattr(handler, "decrypt_rc4"):  # revisions 2 and 3
+        return handler.decrypt_rc4
+    return None
 
 
 def _to_unicode_cmap(mapping: dict[int, str]) -> bytes:
@@ -267,13 +316,15 @@ def _to_unicode_cmap(mapping: dict[int, str]) -> bytes:
 def add_unicode_maps(pdf_bytes: bytes, *, max_pages: int) -> bytes:
     """``pdf_bytes`` with an incremental update giving each eligible font dictionary (see module doc) reachable from
     the first ``max_pages`` pages its own /ToUnicode; the original bytes when there is none, or on any failure
-    (including encrypted documents and fonts that are not indirect objects)."""
+    (including fonts that are not indirect objects and encryption methods it cannot write). In an encrypted document
+    that opens without a password, the added objects are encrypted with the document's own key and method."""
     from pdfminer.pdfdocument import PDFDocument
     from pdfminer.pdfparser import PDFParser
 
     try:
         document = PDFDocument(PDFParser(io.BytesIO(pdf_bytes)))
-        if document.encryption:
+        encrypt = _encryptor(document)
+        if encrypt is None:
             return pdf_bytes
         patches: dict[int, tuple[dict, dict[int, str]]] = {}
         for objid, font in _font_references(document, max_pages):
@@ -292,8 +343,8 @@ def add_unicode_maps(pdf_bytes: bytes, *, max_pages: int) -> bytes:
         out = bytearray(pdf_bytes if pdf_bytes.endswith(b"\n") else pdf_bytes + b"\n")
         offsets: dict[int, tuple[int, int]] = {}
         for objid, (font, mapping) in sorted(patches.items()):
-            cmap = _to_unicode_cmap(mapping)
             cmap_id, next_id = next_id, next_id + 1
+            cmap = encrypt(cmap_id, 0, _to_unicode_cmap(mapping))
             offsets[cmap_id] = (len(out), 0)
             out += b"%d 0 obj\n<< /Length %d >>\nstream\n" % (cmap_id, len(cmap)) + cmap + b"\nendstream\nendobj\n"
             generation = _generation(document, objid)
@@ -301,7 +352,7 @@ def add_unicode_maps(pdf_bytes: bytes, *, max_pages: int) -> bytes:
             offsets[objid] = (len(out), generation)
             out += (
                 b"%d %d obj\n" % (objid, generation)
-                + _pdf_value(document, body)[:-2]
+                + _pdf_value(document, body, lambda raw, o=objid, g=generation: encrypt(o, g, raw))[:-2]
                 + b" /ToUnicode %d 0 R>>\nendobj\n" % cmap_id
             )
         xref_at = len(out)
@@ -311,7 +362,7 @@ def add_unicode_maps(pdf_bytes: bytes, *, max_pages: int) -> bytes:
             out += b"%d 1\n%010d %05d n \n" % (objid, offset, generation)
         extra = b"".join(
             b" /" + key.encode() + b" " + _pdf_value(document, trailer[key])
-            for key in ("Root", "Info", "ID")
+            for key in ("Root", "Info", "ID", "Encrypt")
             if key in trailer
         )
         out += b"trailer\n<< /Size %d /Prev %s%s >>\nstartxref\n%d\n%%%%EOF\n" % (next_id, previous[-1], extra, xref_at)
