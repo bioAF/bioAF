@@ -55,7 +55,7 @@ async def test_no_thumbnail_is_written_while_writes_are_paused(session):
     adapter.build_uri = MagicMock(return_value="gs://bioaf-results/_thumbnails/plot_1.png")
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
-        patch.object(ThumbnailService, "render_pdf_thumbnail", return_value=b"png"),
+        patch.object(ThumbnailService, "render_in_worker", AsyncMock(return_value=b"png")),
     ):
         assert await ThumbnailService.generate_and_upload(session, "gs://bioaf-results/plots/a.pdf", 1) is None
     adapter.write_bytes.assert_not_awaited()
@@ -252,7 +252,7 @@ async def test_thumbnail_remains_a_writer_until_its_sdk_thread_stops(session):
         patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
         patch.object(GcsStorageProvider, "is_local", property(lambda self: False)),
         patch.object(adapter, "read_bytes", AsyncMock(return_value=b"pdf")),
-        patch.object(ThumbnailService, "render_pdf_thumbnail", return_value=b"png"),
+        patch.object(ThumbnailService, "render_in_worker", AsyncMock(return_value=b"png")),
         patch.object(adapter, "_get_credentials", AsyncMock(return_value=None)),
         patch.object(adapter, "_gcs_write_bytes", side_effect=call),
     ):

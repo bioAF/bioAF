@@ -58,6 +58,26 @@ Security floors (`fastapi`, `starlette`, `cryptography`, `pydantic-settings`, `p
 `pyproject.toml`. Raise a floor when an advisory requires it; move a cap or pin only after the re-test its comment
 describes. Never relax one to make a resolution succeed: diagnose the conflict instead.
 
+### PDF libraries and licensing
+
+Literature PDF text/metadata and Plot Archive thumbnails use **pypdfium2** (wrapper Apache-2.0/BSD-3-Clause; PDFium
+BSD-3-Clause), always through `app/services/pdfium_access.py`, which serializes PDFium process-wide because PDFium is
+not thread-safe. Pillow encodes the thumbnail PNG. The wheel installs its own licence texts, including those of
+PDFium's bundled libraries (FreeType, ICU, libjpeg-turbo, OpenJPEG, libpng, libtiff, Little CMS, zlib and others),
+under `pypdfium2-*.dist-info/licenses/` in the image's `/app/.venv`; keep them there.
+
+Two pure-Python helpers support it, inside the PDF worker processes only: **pdfminer.six** (MIT) reads the built-in
+encodings of embedded TeX math fonts so they can be given /ToUnicode maps (`app/services/pdf_font_encodings.py`), and
+**pypdf** (BSD-3-Clause) writes an unencrypted copy of a PDF that opens without a password when PDFium cannot read it
+or before that font update (`app/services/pdf_compat.py`). All PDF parsing and rendering runs in bounded worker
+processes (`app/services/pdf_worker.py`), never in the API process.
+
+PyMuPDF (with MuPDF) is licensed AGPL-3.0 or under a commercial Artifex licence, and from 2.x it requires
+`pymupdf4llm` and `pymupdf-layout`. The project replaced the whole stack rather than distribute under either
+licence, so none of these may be declared, locked or imported, in the application or the tests
+(`tests/test_dependency_authority.py`). Test PDFs are built without a PDF library by `tests/support/pdf_documents.py`.
+Check the licence of any new PDF or document library before adding it.
+
 ## Automated updates
 
 Dependabot (`.github/dependabot.yml`) opens weekly pull requests against `uv.lock` for the `/backend` project. It

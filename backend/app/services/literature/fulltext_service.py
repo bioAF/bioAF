@@ -14,15 +14,12 @@ fall back to a pasted-in body. Network egress lives only here.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 import httpx
-from app import runtime
+from app.services.pdf_worker import PdfWorkerBusy, PdfWorkerError, run_worker
 from app.services.literature import source_policy, source_xml
 
 logger = logging.getLogger("bioaf.literature.fulltext")
@@ -154,12 +151,14 @@ class FullTextFetchService:
 _VERSION_PREFERENCE = ("publishedVersion", "acceptedVersion", "submittedVersion")
 MAX_OPEN_ACCESS_ATTEMPTS = 3
 
-# PyMuPDF does not support multithreaded use, so each acquired copy is parsed in its own
-# process, which is killed if the caller stops waiting (a deadline or a cancelled request). At
+# Parsing runs native PDFium code on untrusted downloads, so each acquired copy is parsed in its own
+# process (app/services/pdf_worker.run_worker), which is killed if the caller stops waiting (a deadline or
+# a cancelled request), after PARSE_TIMEOUT_SECONDS, or once its output passes PARSE_MAX_OUTPUT_BYTES. At
 # most MAX_CONCURRENT_PDF_PARSES run at once; a parse beyond that is refused, never queued.
 MAX_CONCURRENT_PDF_PARSES = 2
+PARSE_TIMEOUT_SECONDS = 60
+PARSE_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 _PARSE_WORKER_ARGS: tuple[str, ...] = ("-m", "app.services.literature.pdf_parse_worker")
-_BACKEND_ROOT = Path(__file__).resolve().parents[3]
 _parses_running = 0
 
 
@@ -178,24 +177,18 @@ async def parse_pdf(pdf_bytes: bytes) -> dict:
         raise PdfParserBusy
     _parses_running += 1
     try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            *_PARSE_WORKER_ARGS,
-            cwd=_BACKEND_ROOT,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        out = await run_worker(
+            _PARSE_WORKER_ARGS,
+            pdf_bytes,
+            timeout_seconds=PARSE_TIMEOUT_SECONDS,
+            max_output_bytes=PARSE_MAX_OUTPUT_BYTES,
         )
-        try:
-            out, err = await proc.communicate(pdf_bytes)
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await runtime.shielded(proc.wait(), role="pdf-parse-reap")
+    except PdfWorkerBusy as exc:
+        raise PdfParserBusy from exc
+    except PdfWorkerError as exc:
+        raise PdfParseError(str(exc)) from exc
     finally:
         _parses_running -= 1
-    if proc.returncode != 0:
-        raise PdfParseError(f"exit {proc.returncode}: {err.decode(errors='replace')[-500:]}")
     try:
         return json.loads(out)
     except ValueError as exc:

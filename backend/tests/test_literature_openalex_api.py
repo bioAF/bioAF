@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from app.services.literature.sources import openalex
+from tests.support.pdf_documents import build_pdf
 
 _WORK = {
     "id": "https://openalex.org/W99",
@@ -420,15 +421,7 @@ async def test_fetch_refuses_internal_addresses_with_the_real_downloader(
 
 
 def _pdf(*pages: str) -> bytes:
-    pytest.importorskip("fitz")
-    import fitz  # type: ignore
-
-    doc = fitz.open()
-    for text in pages:
-        doc.new_page().insert_text((72, 72), text)
-    out = doc.tobytes()
-    doc.close()
-    return out
+    return build_pdf(*pages)
 
 
 async def _unchanged(client, token, pid):

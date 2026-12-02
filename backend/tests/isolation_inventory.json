@@ -3047,6 +3047,7 @@
     "fixture:client",
     "fixture:db_engine",
     "fixture:session",
+    "create_task",
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
@@ -3809,6 +3810,18 @@
     "fixture:db_engine",
     "fixture:session",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_pdf_processing_contract.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_pdf_worker.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
    ],
    "route": "committed_reset_candidate"
   },

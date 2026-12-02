@@ -161,7 +161,7 @@ async def upload_paper_pdf_endpoint(
     if not await storage.get_literature_bucket(session):
         raise HTTPException(503, _NO_LITERATURE_STORAGE)
 
-    extracted = upload_service.synchronous_extract_basic(pdf_bytes)
+    extracted = await upload_service.extract_basic(pdf_bytes)
 
     import json as _json
 
@@ -285,7 +285,7 @@ async def upload_pdf_to_paper_endpoint(
     if not await storage.get_literature_bucket(session):
         raise HTTPException(503, _NO_LITERATURE_STORAGE)
 
-    extracted = upload_service.synchronous_extract_basic(pdf_bytes)
+    extracted = await upload_service.extract_basic(pdf_bytes)
     await _attach_pdf(
         session,
         paper=paper,

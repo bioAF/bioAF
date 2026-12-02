@@ -1,6 +1,6 @@
 """PDF parsing for open-access copies runs in a separate, killable process, a bounded number at a time.
 
-PyMuPDF does not support multithreaded use, so each parse gets its own short-lived process. These
+Parsing runs native PDFium code on untrusted downloads, so each parse gets its own short-lived process. These
 tests use real small PDFs for the library path and small stand-in worker scripts for the slow,
 crashing and overrunning cases."""
 
