@@ -204,14 +204,10 @@ async def test_content_endpoint_returns_pdf_content_type(client, admin_token, sa
 async def test_render_pdf_thumbnail_returns_png_bytes():
     """ThumbnailService.render_pdf_thumbnail produces valid PNG bytes from a simple PDF."""
     from app.services.thumbnail_service import ThumbnailService
-    import fitz
+    from tests.support.pdf_documents import Page, build_pdf
 
     # Create a minimal one-page PDF in memory
-    doc = fitz.open()
-    page = doc.new_page(width=200, height=200)
-    page.insert_text((50, 100), "Test")
-    pdf_bytes = doc.tobytes()
-    doc.close()
+    pdf_bytes = build_pdf(Page(text="Test", width=200, height=200, origin=(50, 100)))
 
     result = ThumbnailService.render_pdf_thumbnail(pdf_bytes)
     assert result is not None

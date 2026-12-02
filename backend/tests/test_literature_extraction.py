@@ -1,16 +1,15 @@
 """Unit tests for PDF metadata extraction helpers.
 
 The full PDF stack pull is heavy; these tests target the parser and DOI
-regex with synthetic strings and a minimal in-memory PDF built via
-PyMuPDF. PyMuPDF is already a dependency of the project (thumbnail_service).
+regex with synthetic strings and a minimal in-memory PDF built by
+tests.support.pdf_documents.
 """
 
 from __future__ import annotations
 
 
-import pytest
-
 from app.services.literature import extraction
+from tests.support.pdf_documents import build_pdf
 
 
 def test_find_doi_simple():
@@ -39,11 +38,6 @@ def test_parse_authors_and_separator():
 
 
 def test_extract_pdf_metadata_round_trip():
-    pytest.importorskip("fitz")
-    import fitz  # type: ignore
-
-    doc = fitz.open()
-    page = doc.new_page()
     abstract = (
         "Abstract: This study explores tumour heterogeneity in pancreatic ductal "
         "adenocarcinoma using single-cell RNA sequencing on 24 patient samples. "
@@ -51,10 +45,7 @@ def test_extract_pdf_metadata_round_trip():
         "signalling, suggesting therapeutic windows for combination targeting."
     )
     body = f"Title page contents.\ndoi.org/10.1038/s41592-2026-test\n{abstract}\nIntroduction follows here..."
-    page.insert_text((72, 72), body)
-    doc.set_metadata({"title": "Tumour heterogeneity in PDAC", "author": "Chen, Sarah; Mills, Brent"})
-    out = doc.tobytes()
-    doc.close()
+    out = build_pdf(body, metadata={"Title": "Tumour heterogeneity in PDAC", "Author": "Chen, Sarah; Mills, Brent"})
 
     result = extraction.extract_pdf_metadata(out)
     assert result["title"] == "Tumour heterogeneity in PDAC"
@@ -72,18 +63,11 @@ def test_extract_pdf_metadata_round_trip():
 
 
 def test_extract_pdf_metadata_inserts_page_markers_per_page():
-    pytest.importorskip("fitz")
-    import fitz  # type: ignore
-
-    doc = fitz.open()
-    p1 = doc.new_page()
-    p1.insert_text((72, 72), "First page content about alpha results.")
-    p2 = doc.new_page()
-    p2.insert_text((72, 72), "Second page content about beta results.")
-    p3 = doc.new_page()
-    p3.insert_text((72, 72), "Third page content about gamma results.")
-    out = doc.tobytes()
-    doc.close()
+    out = build_pdf(
+        "First page content about alpha results.",
+        "Second page content about beta results.",
+        "Third page content about gamma results.",
+    )
 
     result = extraction.extract_pdf_metadata(out)
     assert result["page_count"] == 3

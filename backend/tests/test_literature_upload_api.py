@@ -6,26 +6,21 @@ from __future__ import annotations
 
 import pytest
 
+from tests.support.pdf_documents import build_pdf
+
 
 def _build_test_pdf() -> bytes:
-    """Make a small in-memory PDF with embedded metadata. PyMuPDF (fitz) is
-    already a project dependency."""
-    pytest.importorskip("fitz")
-    import fitz  # type: ignore
-
-    doc = fitz.open()
-    page = doc.new_page()
+    """Make a small in-memory PDF with embedded metadata."""
     abstract = (
         "Abstract: Pancreatic ductal adenocarcinoma exhibits heterogeneity in "
         "TGF-beta signalling that suggests new therapeutic windows for "
         "combination targeting. We profile 24 patient samples and identify "
         "subclonal populations with distinct response profiles."
     )
-    page.insert_text((72, 72), f"doi.org/10.1038/s41592-uptest-1\n{abstract}\nIntroduction follows.")
-    doc.set_metadata({"title": "Embedded PDAC Study", "author": "Chen, Sarah"})
-    out = doc.tobytes()
-    doc.close()
-    return out
+    return build_pdf(
+        f"doi.org/10.1038/s41592-uptest-1\n{abstract}\nIntroduction follows.",
+        metadata={"Title": "Embedded PDAC Study", "Author": "Chen, Sarah"},
+    )
 
 
 @pytest.fixture
