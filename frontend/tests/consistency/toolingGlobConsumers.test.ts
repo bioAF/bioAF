@@ -9,16 +9,30 @@
  * each consumer's own copy is resolved from where the consumer lives and called the way it calls it.
  */
 
+import * as fs from "fs";
 import * as path from "path";
 
 const ROOT = path.join(__dirname, "..", "..");
 const KNOWN = "src/lib/experimentOptions.ts";
 
+/** The directory of package `name` as resolved from `base`, even when its `exports` hide `package.json`. */
+function packageDir(name: string, base: string): string {
+  try {
+    return path.dirname(require.resolve(`${name}/package.json`, { paths: [base] }));
+  } catch {
+    let dir = path.dirname(require.resolve(name, { paths: [base] }));
+    while (!fs.existsSync(path.join(dir, "package.json")) || JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")).name !== name) {
+      dir = path.dirname(dir);
+    }
+    return dir;
+  }
+}
+
 /** Require `request` as `consumer` sees it; `consumer` is a chain of packages, each resolved from the last. */
 function requireFrom(consumer: string, request: string) {
   let base = ROOT;
   for (const name of consumer.split(" > ")) {
-    base = path.dirname(require.resolve(`${name}/package.json`, { paths: [base] }));
+    base = packageDir(name, base);
   }
   return require(require.resolve(request, { paths: [base] }));
 }
@@ -44,7 +58,7 @@ describe("glob consumers selected by the overrides", () => {
 describe("minimatch consumer selected by the overrides", () => {
   it("typescript-estree's minimatch matches its default-project patterns", () => {
     // useProgramFromProjectService: minimatch(filePath, pattern, { dot: true }).
-    const { minimatch } = requireFrom("eslint-config-next > @typescript-eslint/parser > @typescript-eslint/typescript-estree", "minimatch");
+    const { minimatch } = requireFrom("eslint-config-next > typescript-eslint > @typescript-eslint/parser > @typescript-eslint/typescript-estree", "minimatch");
     expect(minimatch("src/lib/experimentOptions.ts", "src/**/*.ts", { dot: true })).toBe(true);
     expect(minimatch(".eslintrc.js", "*.js", { dot: true })).toBe(true);
     expect(minimatch("src/lib/experimentOptions.ts", "tests/**/*.ts", { dot: true })).toBe(false);

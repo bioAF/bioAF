@@ -235,8 +235,8 @@ describe("disable, unmount, and session end", () => {
 
   test("React's development remount commits only the final setup's answer", async () => {
     const onSuccess = jest.fn();
-    const wrapper = ({ children }: { children: React.ReactNode }) => <React.StrictMode>{children}</React.StrictMode>;
-    const { result } = renderHook(() => useResource("k", controlledLoader("k"), { onSuccess }), { wrapper });
+    // React 19 simulates the development remount only for a strict root, not a nested <StrictMode>.
+    const { result } = renderHook(() => useResource("k", controlledLoader("k"), { onSuccess }), { reactStrictMode: true });
 
     expect(calls.length).toBe(2);
     expect(calls[0].signal.aborted).toBe(true);

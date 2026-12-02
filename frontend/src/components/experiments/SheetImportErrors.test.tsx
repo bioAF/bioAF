@@ -6,6 +6,7 @@
  * that the message shown is that text: not "Unknown error", not raw Google output, and not a
  * session teardown.
  */
+import type { JSX } from "react";
 import { fireEvent, render, screen } from "@/testing/renderWithProviders";
 import { setToken, getToken } from "@/lib/auth";
 import { CsvUploadModal } from "./CsvUploadModal";

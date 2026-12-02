@@ -60,9 +60,13 @@ const MARKDOWN_ESM_PACKAGES = [
 
 module.exports = async () => {
   const resolved = await createJestConfig(config)();
-  const nextDefault = "/node_modules/(?!.pnpm)(?!(geist)/)";
-  const index = resolved.transformIgnorePatterns.indexOf(nextDefault);
+  // next/jest ignores node_modules except the packages it lists itself (geist, and from Next 16 its own client
+  // and shared modules). Keep that list and add the Markdown packages to it.
+  const nextDefault = /^\/node_modules\/\(\?!\.pnpm\)\(\?!\(([^()]+)\)\/\)$/;
+  const index = resolved.transformIgnorePatterns.findIndex((p) => nextDefault.test(p));
   if (index === -1) throw new Error("next/jest changed its node_modules transform pattern; update jest.config.js");
-  resolved.transformIgnorePatterns[index] = `/node_modules/(?!.pnpm)(?!(geist|${MARKDOWN_ESM_PACKAGES.join("|")})/)`;
+  const nextPackages = resolved.transformIgnorePatterns[index].match(nextDefault)[1];
+  resolved.transformIgnorePatterns[index] =
+    `/node_modules/(?!.pnpm)(?!(${nextPackages}|${MARKDOWN_ESM_PACKAGES.join("|")})/)`;
   return resolved;
 };

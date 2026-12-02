@@ -40,8 +40,8 @@ test("loads and renders current automation settings", async () => {
   mockGet.mockResolvedValue(settings);
   render(<AutoLitReviewSection />);
 
-  await waitFor(() => expect(mockGet).toHaveBeenCalled());
-  expect(screen.getByText("Automated AI Literature Review")).toBeInTheDocument();
+  expect(await screen.findByText("Automated AI Literature Review")).toBeInTheDocument();
+  expect(mockGet).toHaveBeenCalled();
   const checkbox = screen.getByRole("checkbox") as HTMLInputElement;
   expect(checkbox.checked).toBe(false);
   expect((screen.getByDisplayValue("Weekly") as HTMLOptionElement)).toBeTruthy();
@@ -57,7 +57,7 @@ test("saving sends the edited enable, cadence, cap, and first_run", async () => 
     next_run: "2099-01-02T09:30:00+00:00",
   });
   render(<AutoLitReviewSection />);
-  await waitFor(() => expect(mockGet).toHaveBeenCalled());
+  await screen.findByText("Automated AI Literature Review");
 
   await userEvent.click(screen.getByRole("checkbox"));
   await userEvent.selectOptions(screen.getByRole("combobox"), "daily");
@@ -81,14 +81,14 @@ test("saving sends the edited enable, cadence, cap, and first_run", async () => 
 test("renders a first-run datetime picker", async () => {
   mockGet.mockResolvedValue({ ...settings, auto_enabled: true });
   render(<AutoLitReviewSection />);
-  await waitFor(() => expect(mockGet).toHaveBeenCalled());
-  expect(screen.getByText("First run")).toBeInTheDocument();
+  expect(await screen.findByText("First run")).toBeInTheDocument();
+  expect(mockGet).toHaveBeenCalled();
 });
 
 test("rejects a cap below 1 without calling the API", async () => {
   mockGet.mockResolvedValue({ ...settings, auto_enabled: true });
   render(<AutoLitReviewSection />);
-  await waitFor(() => expect(mockGet).toHaveBeenCalled());
+  await screen.findByText("First run");
 
   const capInput = screen.getByRole("spinbutton");
   await userEvent.clear(capInput);
