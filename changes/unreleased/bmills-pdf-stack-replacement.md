@@ -5,9 +5,9 @@
   commercially, and are no longer installed in the backend image; `onnxruntime` and three other packages that only
   they required are gone too.
 - Keep the extracted title, authors, DOI, publication date, page count, `[Page N]` markers and first-20-page text
-  limit, and the thumbnail size (150 DPI, longest edge at most 1280 pixels). Extracted text can differ slightly in
-  whitespace and in a few symbols: ligatures such as "ﬁ" now read as "fi", a symbol the PDF does not map to a
-  character shows as "�" where it was previously dropped, and some rare math symbols (for example "⊤") are lost.
+  limit, and the thumbnail size (150 DPI, longest edge at most 1280 pixels). Math symbols in LaTeX papers (such as
+  "′", "⊤", "∑") are kept. Extracted text can differ slightly in whitespace, ligatures such as "ﬁ" now read as "fi",
+  and a symbol the PDF itself maps to no character shows as "�" where it was previously dropped.
 
 ### Fixes
 
