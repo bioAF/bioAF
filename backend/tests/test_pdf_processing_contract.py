@@ -171,6 +171,22 @@ def test_an_abstract_spanning_lines_is_joined_into_one_paragraph():
     )
 
 
+@pytest.mark.parametrize("heading", ["1 Introduction", "1. Introduction", "2 Background", "Keywords: tumour"])
+def test_an_abstract_ends_at_a_numbered_section_heading(heading):
+    # LaTeX papers set the section number and title on one line ("1 Introduction").
+    body = (
+        "Abstract\nSingle-cell profiling of 24 pancreatic tumours shows that subclonal populations differ in\n"
+        f"their response to TGF-beta signalling, suggesting therapeutic windows.\n{heading}\n"
+        + "Body text continues for a long while. "
+        * 100
+    )
+    result = extract_pdf_metadata(build_pdf(body))
+    assert result["abstract"] == (
+        "Single-cell profiling of 24 pancreatic tumours shows that subclonal populations differ in their response "
+        "to TGF-beta signalling, suggesting therapeutic windows."
+    )
+
+
 def test_a_page_without_text_keeps_its_marker_and_counts():
     result = extract_pdf_metadata(build_pdf(Page(drawing=black_square(50, 50, 100)), "text on page two"))
     assert result["page_count"] == 2

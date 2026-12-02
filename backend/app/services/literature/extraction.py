@@ -129,8 +129,11 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
     return result
 
 
+# The abstract ends at the next section heading, which may carry a number on the same line ("1 Introduction",
+# "2. Background"), or at the end of the scanned text.
 _ABSTRACT_RE = re.compile(
-    r"\b(?:abstract|summary)\b\s*[:\n]\s*(.{120,3000}?)(?:\n\s*(?:keywords|introduction|background|1\.|key words)\b|\Z)",
+    r"\b(?:abstract|summary)\b\s*[:\n]\s*(.{120,3000}?)"
+    r"(?:\n\s*(?:\d+\.?\s*)?(?:keywords|introduction|background|1\.|key words)\b|\Z)",
     re.IGNORECASE | re.DOTALL,
 )
 
