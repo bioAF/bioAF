@@ -5,11 +5,11 @@ installer uses the lock strictly:
 
 | Consumer | Command |
 | --- | --- |
-| Frontend image (`docker/Dockerfile.frontend`) | `npm ci` on `node:20-alpine` |
-| CI lint, contracts, types and tests (`.github/workflows/ci.yml`) | `npm ci` on Node 20 |
-| Manual development | `npm ci` on Node 20 |
+| Frontend image (`docker/Dockerfile.frontend`) | `npm ci` on `node:24.22.3-alpine3.24` (pinned by digest in `docker/image-inputs.json`) |
+| CI lint, contracts, types and tests (`.github/workflows/ci.yml`) | `npm ci` on Node 24 (`actions/setup-node` selects the latest 24.x) |
+| Manual development | `npm ci` on Node 24 |
 
-`npm ci` fails when the lock does not match `package.json`; it never rewrites the lock. Use Node 20 locally too: a
+`npm ci` fails when the lock does not match `package.json`; it never rewrites the lock. Use Node 24 locally too: a
 newer npm can rewrite the lock's format without changing any selection.
 
 ## Changing dependencies
@@ -71,8 +71,7 @@ publisher papers); 6.3.289 and 6.4.299 fix CSS injection through font family nam
 and cyclic `Parent` walks (Aikido AIKIDO-2026-169371, AIKIDO-2026-990697), and 6.2.108 already closed
 GHSA-hq66-cqwq-w95j. Its optional `@napi-rs/canvas` `^1.0.13` keeps the canvas parent and every platform binary at
 one version above the 1.0.7 fix (AIKIDO-2026-687599); canvas is only loaded when pdf.js runs in Node, never in the
-browser. pdf.js 6.5 declares Node `>=22.13.0`; the Node 20 runtime still installs and builds it because npm does not
-enforce engines here, and the browser build needs nothing Node 20 lacks.
+browser. pdf.js 6.5 declares Node `>=22.13.0 || >=24`, which the Node 24 build and runtime satisfy.
 `src/__tests__/pdf-parser-bounds.test.ts` runs the real parser against malformed files with a deadline.
 
 The direct `recharts` declaration is held at `^3.11.1` (AIKIDO-2026-172842, Sankey depth recursion, fixed in
