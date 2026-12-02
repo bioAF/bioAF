@@ -113,6 +113,9 @@ dependencies = [
     # (tests/test_dependency_authority.py). pypdfium2 bundles PDFium (BSD-3-Clause/Apache-2.0); Pillow encodes the PNG.
     "pypdfium2>=5.15",
     "Pillow>=12",
+    # Reads the built-in encodings of embedded Type 1 fonts (TeX math) that PDFium cannot map
+    # (app/services/pdf_font_encodings.py). Also arrives through pdfplumber.
+    "pdfminer.six>=20260107",
 ]
 
 [dependency-groups]

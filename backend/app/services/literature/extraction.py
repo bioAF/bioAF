@@ -13,6 +13,7 @@ import re
 from datetime import date
 from typing import Any
 
+from app.services.pdf_font_encodings import builtin_encodings
 from app.services.pdfium_access import open_pdf, page_text
 
 logger = logging.getLogger("bioaf.literature.extraction")
@@ -130,8 +131,9 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
             # cite the page when full text is included (ADR-057 / spec-automation).
             head_pages = []
             marked_pages = []
+            font_encodings = builtin_encodings(pdf_bytes, max_pages=MAX_TEXT_PAGES) if page_count else {}
             for i in range(min(page_count, MAX_TEXT_PAGES)):
-                text = page_text(doc, i)
+                text = page_text(doc, i, font_encodings)
                 head_pages.append(text)
                 marked_pages.append(f"[Page {i + 1}]\n{text}")
             head_text = "\n".join(head_pages)

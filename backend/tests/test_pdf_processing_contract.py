@@ -121,6 +121,24 @@ def test_words_typeset_with_kerning_gaps_keep_their_spaces():
     assert "that is not quite significant, it can tempt" in result["full_text"]
 
 
+_MATH = Page(
+    text="Genuine values: a > 0 and b = 10 > 9",
+    runs=(("text", "p"), ("symbol", "0"), ("text", "x and d(z)"), ("symbol", ">"), ("text", "q(x) > 0")),
+)
+
+
+def test_math_symbols_from_a_font_built_in_encoding_keep_their_meaning():
+    # TeX's math fonts carry glyph names (prime, latticetop) only in the embedded font's own encoding; the raw codes
+    # are those of "0" and ">". Reading the codes as text would turn p′x into p0x and d(z)⊤q(x) into d(z)>q(x).
+    text = extract_pdf_metadata(build_pdf(_MATH))["full_text"]
+    assert "p\u2032x and d(z)\u22a4q(x) > 0" in text
+
+
+def test_genuine_zeros_and_comparisons_beside_math_symbols_are_unchanged():
+    text = extract_pdf_metadata(build_pdf(_MATH))["full_text"]
+    assert "Genuine values: a > 0 and b = 10 > 9" in text
+
+
 def test_lines_on_a_page_keep_their_order():
     result = extract_pdf_metadata(build_pdf("first line alpha\nsecond line beta\nthird line gamma"))
     text = result["full_text"]

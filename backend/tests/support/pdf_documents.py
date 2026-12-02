@@ -36,6 +36,14 @@ class Page:
     # Typeset spaces as 0.2 em kerning gaps (TJ offsets) instead of space characters, as tightly justified
     # journal layouts often do. A text extractor must infer the word breaks from the gaps.
     kerned_spaces: bool = False
+    # One line of mixed runs below the text: ("text", s) in Helvetica, ("symbol", s) in an embedded Type1 symbol
+    # font whose glyph names exist only in its built-in encoding (SYMBOL_FONT_ENCODING), with no /Encoding and no
+    # ToUnicode, as TeX's Computer Modern math fonts are embedded. A symbol run's characters are its raw codes.
+    runs: tuple[tuple[str, str], ...] = ()
+
+
+# Built-in encoding of the test symbol font (a subset of TeX's CMSY layout): code -> glyph name.
+SYMBOL_FONT_ENCODING = {0x30: "prime", 0x3E: "latticetop", 0x3F: "perpendicular", 0x00: "minus", 0x31: "infinity"}
 
 
 @dataclass
@@ -129,7 +137,28 @@ def _content(page: Page) -> bytes:
             else:
                 parts.append((b"T* " if i else b"") + b"(" + _escape(line) + b") Tj")
         parts.append(b"ET")
+    if page.runs:
+        x, top = page.origin
+        lines_above = page.text.count("\n") + 1 if page.text else 0
+        y = page.height - top - page.font_size - lines_above * page.font_size * 1.2
+        parts.append(b"BT %.2f %.2f Td" % (x, y))
+        for font, run in page.runs:
+            raw = run.encode("latin-1") if font == "symbol" else run.encode("cp1252")
+            escaped = raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+            parts.append(b"/%s %.2f Tf (%s) Tj" % (b"F2" if font == "symbol" else b"F1", page.font_size, escaped))
+        parts.append(b"ET")
     return b"\n".join(parts)
+
+
+def _symbol_font_program() -> bytes:
+    """A Type 1 font file whose clear-text part carries the built-in encoding; the encrypted part is a stub."""
+    entries = "".join(f"dup {code} /{name} put\n" for code, name in sorted(SYMBOL_FONT_ENCODING.items()))
+    clear = (
+        "%!PS-AdobeFont-1.0: CMSY10 003.002\n12 dict begin\n/FontName /CMSY10 def\n/FontType 1 def\n"
+        "/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n"
+        f"{entries}readonly def\n/FontBBox {{0 0 1000 1000}} readonly def\ncurrentdict end\ncurrentfile eexec\n"
+    ).encode("ascii")
+    return clear + bytes(64)
 
 
 def build_pdf(
@@ -153,10 +182,35 @@ def build_pdf(
     tree = w.reserve()
     font = w.reserve()
     w.set(font, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    page_objects = [item if isinstance(item, Page) else Page(text=item) for item in pages]
+    fonts = b"/F1 %d 0 R" % font
+    if any(page.runs for page in page_objects):
+        program = _symbol_font_program()
+        clear_len = program.index(b"eexec\n") + len(b"eexec\n")
+        file_num = w.reserve()
+        w.set(
+            file_num,
+            b"<< /Length %d /Length1 %d /Length2 %d /Length3 0 >>\nstream\n"
+            % (len(program), clear_len, len(program) - clear_len)
+            + program
+            + b"\nendstream",
+        )
+        descriptor = w.reserve()
+        w.set(
+            descriptor,
+            b"<< /Type /FontDescriptor /FontName /ABCDEF+CMSY10 /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 "
+            b"/Ascent 750 /Descent -250 /CapHeight 700 /StemV 80 /FontFile %d 0 R >>" % file_num,
+        )
+        symbol = w.reserve()
+        w.set(
+            symbol,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+CMSY10 /FirstChar 0 /LastChar 63 "
+            b"/Widths [" + b" ".join(b"500" for _ in range(64)) + b"] /FontDescriptor %d 0 R >>" % descriptor,
+        )
+        fonts += b" /F2 %d 0 R" % symbol
 
     kids: list[int] = []
-    for item in pages:
-        page = item if isinstance(item, Page) else Page(text=item)
+    for page in page_objects:
         content_num = w.reserve()
         stream = _content(page)
         if enc is not None:
@@ -165,8 +219,8 @@ def build_pdf(
         page_num = w.reserve()
         w.set(
             page_num,
-            b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /Font << /F1 %d 0 R >> >> "
-            b"/Rotate %d /Contents %d 0 R >>" % (tree, page.width, page.height, font, page.rotate, content_num),
+            b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /Font << %s >> >> "
+            b"/Rotate %d /Contents %d 0 R >>" % (tree, page.width, page.height, fonts, page.rotate, content_num),
         )
         kids.append(page_num)
 

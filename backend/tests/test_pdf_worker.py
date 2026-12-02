@@ -350,3 +350,16 @@ async def test_a_finite_oversized_output_falls_back_and_the_next_job_succeeds(mo
     monkeypatch.setattr(upload_service.UPLOAD_PARSES, "max_output_bytes", 16 * 1024 * 1024)
     assert (await upload_service.extract_basic(_article()))["title"] == "Worker Study"
     assert pool.running == 0 and upload_service.UPLOAD_PARSES.running == 0
+
+
+@pytest.mark.asyncio
+async def test_the_parse_worker_keeps_math_symbols_and_genuine_operators():
+    pdf = build_pdf(
+        Page(
+            text="Genuine values: a > 0 and b = 10 > 9",
+            runs=(("text", "p"), ("symbol", "0"), ("text", "x and d(z)"), ("symbol", ">"), ("text", "q(x) > 0")),
+        )
+    )
+    text = (await upload_service.parse_in_worker(pdf))["full_text"]
+    assert "Genuine values: a > 0 and b = 10 > 9" in text
+    assert "p\u2032x and d(z)\u22a4q(x) > 0" in text
