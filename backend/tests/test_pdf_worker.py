@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import sys
 import time
 from datetime import date
 
@@ -363,3 +364,92 @@ async def test_the_parse_worker_keeps_math_symbols_and_genuine_operators():
     text = (await upload_service.parse_in_worker(pdf))["full_text"]
     assert "Genuine values: a > 0 and b = 10 > 9" in text
     assert "p\u2032x and d(z)\u22a4q(x) > 0" in text
+
+
+# -- memory --
+
+_ALLOCATE = ("-c", "import sys; sys.stdin.buffer.read(); data = bytearray(1536 * 1024 * 1024); print(len(data))")
+_LINUX = sys.platform.startswith("linux")
+
+
+def test_memory_limits_are_concrete():
+    mib = 1024 * 1024
+    assert pdf_worker.worker_memory_limit(0) == 192 * mib
+    assert pdf_worker.worker_memory_limit(10 * mib) == 222 * mib
+    assert pdf_worker.MAX_WORKER_MEMORY_BYTES == 768 * mib
+    # The largest permitted input still fits the budget on its own.
+    largest = pdf_worker.MAX_PDF_INPUT_BYTES
+    assert pdf_worker.worker_memory_limit(largest) + largest <= pdf_worker.MAX_WORKER_MEMORY_BYTES
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not _LINUX, reason="RLIMIT_AS can only be lowered on Linux (production and CI)")
+async def test_a_worker_that_exceeds_its_memory_limit_fails_and_capacity_recovers():
+    pool = _pool(_ALLOCATE, timeout_seconds=30)
+    started = time.monotonic()
+    with pytest.raises(pdf_worker.PdfWorkerError):
+        await pool.run(b"%PDF-1.4")
+    assert time.monotonic() - started < 10, "the allocation must fail at the limit, not at the deadline"
+    assert pool.running == 0
+    assert pdf_worker.reserved_memory() == 0
+    pool.args = _ECHO
+    assert await pool.run(b"ok") == b"ko"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not _LINUX, reason="RLIMIT_AS can only be lowered on Linux (production and CI)")
+async def test_the_real_parse_worker_runs_within_its_memory_limit():
+    assert (await upload_service.parse_in_worker(_article()))["title"] == "Worker Study"
+
+
+@pytest.mark.asyncio
+async def test_work_beyond_the_memory_budget_waits_then_is_refused(monkeypatch, tmp_path):
+    mib = 1024 * 1024
+    monkeypatch.setattr(pdf_worker, "MAX_WORKER_MEMORY_BYTES", pdf_worker.worker_memory_limit(0) + 1 * mib)
+    first_pool = _pool((*_SLOW, str(tmp_path / "pid")))
+    second_pool = _pool(_ECHO, queue_wait_seconds=0.3)
+    first = asyncio.create_task(first_pool.run(b"%PDF-1.4"))
+    await _started(tmp_path / "pid")
+    started = time.monotonic()
+    with pytest.raises(pdf_worker.PdfWorkerBusy):
+        await second_pool.run(b"%PDF-1.4")
+    assert 0.25 < time.monotonic() - started < 3
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert pdf_worker.reserved_memory() == 0
+    assert await second_pool.run(b"ab") == b"ba"
+
+
+@pytest.mark.asyncio
+async def test_open_access_parsing_is_refused_when_the_memory_budget_is_spent(monkeypatch, tmp_path):
+    from app.services.literature import fulltext_service
+
+    small = len(b"%PDF-1.4")
+    budget = pdf_worker.MAX_WORKER_MEMORY_BYTES
+    monkeypatch.setattr(pdf_worker, "MAX_WORKER_MEMORY_BYTES", pdf_worker.worker_memory_limit(small) + small)
+    holder = _pool((*_SLOW, str(tmp_path / "pid")))
+    held = asyncio.create_task(holder.run(b"%PDF-1.4"))
+    await _started(tmp_path / "pid")
+    with pytest.raises(fulltext_service.PdfParserBusy):
+        await fulltext_service.parse_pdf(_article())
+    held.cancel()
+    await asyncio.gather(held, return_exceptions=True)
+    assert fulltext_service._parses_running == 0
+    assert pdf_worker.reserved_memory() == 0
+    monkeypatch.setattr(pdf_worker, "MAX_WORKER_MEMORY_BYTES", budget)
+    assert (await fulltext_service.parse_pdf(_article()))["doi"] == "10.5555/worker-1"
+
+
+@pytest.mark.asyncio
+async def test_waiting_input_beyond_its_cap_is_refused_at_once(monkeypatch, tmp_path):
+    monkeypatch.setattr(pdf_worker, "MAX_WAITING_INPUT_BYTES", 10)
+    pool = _pool((*_SLOW, str(tmp_path / "pid")), max_concurrent=1, queue_wait_seconds=5)
+    first = asyncio.create_task(pool.run(b"%PDF-1.4"))
+    await _started(tmp_path / "pid")
+    started = time.monotonic()
+    with pytest.raises(pdf_worker.PdfWorkerBusy):
+        await pool.run(b"x" * 11)
+    assert time.monotonic() - started < 1
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    assert pdf_worker.waiting_input_bytes() == 0

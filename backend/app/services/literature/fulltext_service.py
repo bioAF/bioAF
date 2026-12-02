@@ -19,7 +19,7 @@ import logging
 import re
 from dataclasses import dataclass
 import httpx
-from app.services.pdf_worker import PdfWorkerError, run_worker
+from app.services.pdf_worker import PdfWorkerBusy, PdfWorkerError, run_worker
 from app.services.literature import source_policy, source_xml
 
 logger = logging.getLogger("bioaf.literature.fulltext")
@@ -183,6 +183,8 @@ async def parse_pdf(pdf_bytes: bytes) -> dict:
             timeout_seconds=PARSE_TIMEOUT_SECONDS,
             max_output_bytes=PARSE_MAX_OUTPUT_BYTES,
         )
+    except PdfWorkerBusy as exc:
+        raise PdfParserBusy from exc
     except PdfWorkerError as exc:
         raise PdfParseError(str(exc)) from exc
     finally:

@@ -10,6 +10,13 @@ reads the PDF on stdin and writes its result on stdout. A ``PdfWorkerPool`` boun
 - output above ``max_output_bytes``, a run past ``timeout_seconds``, a non-zero exit or death by signal is a
   ``PdfWorkerError``, and the worker is killed;
 - a cancelled caller kills the worker. The worker is always reaped before the slot is released.
+
+Memory: each worker starts through pdf_worker_boot with an address-space limit of ``worker_memory_limit(input)``,
+so an oversized allocation fails inside the worker (a PdfWorkerError) rather than exhausting the container the API
+shares. Every job also reserves that limit plus its input (the copy the API holds) from MAX_WORKER_MEMORY_BYTES
+before its worker starts, waiting at most its pool's wait and then refused; callers already waiting may hold at
+most MAX_WAITING_INPUT_BYTES of input between them. Together they bound PDF memory to half the backend container's
+1536 MiB (docker/docker-compose.yml), leaving the rest to the API.
 """
 
 from __future__ import annotations
@@ -25,15 +32,37 @@ from app import runtime
 
 logger = logging.getLogger("bioaf.pdf_worker")
 
+_MIB = 1024 * 1024
 # Matches the URL download cap (lab_document_upload_service.MAX_URL_DOWNLOAD_BYTES).
-MAX_PDF_INPUT_BYTES = 100 * 1024 * 1024
+MAX_PDF_INPUT_BYTES = 100 * _MIB
+# Per worker: interpreter, PDFium and pdfminer need under 100 MiB of address space for typical papers on Linux;
+# the input is held as bytes and again by PDFium, with room for decoding.
+WORKER_MEMORY_BASE_BYTES = 192 * _MIB
+WORKER_MEMORY_PER_INPUT_BYTE = 3
+MAX_WORKER_MEMORY_BYTES = 768 * _MIB
+MAX_WAITING_INPUT_BYTES = 256 * _MIB
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 _STDERR_TAIL_BYTES = 2000
 _SLOT_POLL_SECONDS = 0.05
 
-# Workers running per pool name. Module state (not on the pool) so the test lifecycle can reset it.
+# Workers running per pool name, bytes reserved from MAX_WORKER_MEMORY_BYTES, and input bytes of callers still
+# waiting. Module state (not on the pool) so the test lifecycle can reset it.
 _running: dict[str, int] = {}
+_memory: dict[str, int] = {"reserved": 0, "waiting_input": 0}
+
+
+def worker_memory_limit(input_bytes: int) -> int:
+    """The address-space limit of a worker given ``input_bytes`` of PDF."""
+    return WORKER_MEMORY_BASE_BYTES + WORKER_MEMORY_PER_INPUT_BYTE * input_bytes
+
+
+def reserved_memory() -> int:
+    return _memory["reserved"]
+
+
+def waiting_input_bytes() -> int:
+    return _memory["waiting_input"]
 
 
 class PdfWorkerError(Exception):
@@ -78,13 +107,48 @@ async def _read_tail(proc: asyncio.subprocess.Process) -> bytes:
     return tail
 
 
-async def run_worker(args: Sequence[str], data: bytes, *, timeout_seconds: float, max_output_bytes: int) -> bytes:
-    """Run ``python <args>`` with ``data`` on stdin; return its stdout.
+async def _reserve_memory(amount: int, wait_seconds: float) -> None:
+    deadline = time.monotonic() + wait_seconds
+    while _memory["reserved"] + amount > MAX_WORKER_MEMORY_BYTES:
+        if time.monotonic() >= deadline:
+            raise PdfWorkerBusy(f"PDF worker memory budget of {MAX_WORKER_MEMORY_BYTES} bytes is in use")
+        await asyncio.sleep(_SLOT_POLL_SECONDS)
+    _memory["reserved"] += amount
 
-    Raises ``PdfWorkerError`` on a deadline overrun, oversized output, non-zero exit or signal. Cancelling the
-    caller kills the worker. In every case the worker has exited and been reaped when this returns or raises."""
+
+async def run_worker(
+    args: Sequence[str],
+    data: bytes,
+    *,
+    timeout_seconds: float,
+    max_output_bytes: int,
+    memory_wait_seconds: float = 0.0,
+) -> bytes:
+    """Run ``python <args>`` with ``data`` on stdin, under its memory limit; return its stdout.
+
+    Reserves the worker's memory first (``PdfWorkerBusy`` if the budget stays spent for ``memory_wait_seconds``).
+    Raises ``PdfWorkerError`` on a deadline overrun, oversized output, non-zero exit or signal (including an
+    allocation past the limit). Cancelling the caller kills the worker. In every case the worker has exited and
+    been reaped, and its reservation released, when this returns or raises."""
+    limit = worker_memory_limit(len(data))
+    reservation = limit + len(data)
+    await _reserve_memory(reservation, memory_wait_seconds)
+    try:
+        return await _run_reserved(
+            args, data, limit, timeout_seconds=timeout_seconds, max_output_bytes=max_output_bytes
+        )
+    finally:
+        _memory["reserved"] -= reservation
+
+
+async def _run_reserved(
+    args: Sequence[str], data: bytes, limit: int, *, timeout_seconds: float, max_output_bytes: int
+) -> bytes:
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
+        "-m",
+        "app.services.pdf_worker_boot",
+        str(limit),
         *args,
         cwd=_BACKEND_ROOT,
         stdin=asyncio.subprocess.PIPE,
@@ -164,10 +228,22 @@ class PdfWorkerPool:
         """The worker's stdout for ``data``. Raises ``PdfWorkerBusy`` or ``PdfWorkerError`` (see module doc)."""
         if len(data) > self.max_input_bytes:
             raise PdfWorkerError(f"{self.name}: input of {len(data)} bytes exceeds {self.max_input_bytes}")
-        await self._claim_slot(self.queue_wait_seconds if queue_wait_seconds is None else queue_wait_seconds)
+        if _memory["waiting_input"] + len(data) > MAX_WAITING_INPUT_BYTES:
+            raise PdfWorkerBusy(f"{self.name}: {MAX_WAITING_INPUT_BYTES} bytes of PDF input already waiting")
+        wait = self.queue_wait_seconds if queue_wait_seconds is None else queue_wait_seconds
+        deadline = time.monotonic() + wait
+        _memory["waiting_input"] += len(data)
+        try:
+            await self._claim_slot(wait)
+        finally:
+            _memory["waiting_input"] -= len(data)
         try:
             return await run_worker(
-                self.args, data, timeout_seconds=self.timeout_seconds, max_output_bytes=self.max_output_bytes
+                self.args,
+                data,
+                timeout_seconds=self.timeout_seconds,
+                max_output_bytes=self.max_output_bytes,
+                memory_wait_seconds=max(0.0, deadline - time.monotonic()),
             )
         finally:
             _running[self.name] = self.running - 1
