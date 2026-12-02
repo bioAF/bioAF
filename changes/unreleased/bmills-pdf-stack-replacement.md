@@ -6,7 +6,8 @@
   they required are gone too.
 - Keep the extracted title, authors, DOI, publication date, page count, `[Page N]` markers and first-20-page text
   limit, and the thumbnail size (150 DPI, longest edge at most 1280 pixels). Extracted text can differ slightly in
-  whitespace, and ligatures such as "ﬁ" now read as "fi".
+  whitespace and in a few symbols: ligatures such as "ﬁ" now read as "fi", a symbol the PDF does not map to a
+  character shows as "�" where it was previously dropped, and some rare math symbols (for example "⊤") are lost.
 
 ### Fixes
 
