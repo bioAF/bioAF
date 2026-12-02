@@ -18,6 +18,18 @@ DC="docker compose -f $COMPOSE_FILE --env-file $ENV_FILE"
 # Use the fancy TTY display when stdout is a real terminal, plain text otherwise.
 [ -t 1 ] && _progress="auto" || _progress="plain"
 DC_BUILD="docker compose --progress=$_progress -f $COMPOSE_FILE --env-file $ENV_FILE build"
+
+# Every image build goes through dc_build. It gives the build a value of its own for BIOAF_SECURITY_REFRESH, which
+# docker-compose.yml passes to the service images as SECURITY_REFRESH; their apt/apk upgrade layers consume it, so no
+# build (build, setup --local-build, or setup's fallback when no release image can be pulled) reuses a cached layer
+# with stale distribution packages.
+security_refresh_token() {
+    printf '%s-%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$$" "$RANDOM"
+}
+
+dc_build() {
+    BIOAF_SECURITY_REFRESH="$(security_refresh_token)" $DC_BUILD "$@"
+}
 DC_PULL="docker compose -f $COMPOSE_FILE --env-file $ENV_FILE pull"
 
 # ---------------------------------------------------------------------------
@@ -739,9 +751,7 @@ for v in cfg.get('volumes', {}).values():
     # --local-build short-circuits the registry lookup entirely.
     if [ "$local_build" = true ]; then
         export BIOAF_IMAGE_TAG="v$(get_current_version)"
-        BIOAF_SECURITY_REFRESH="$(security_refresh_token)"
-        export BIOAF_SECURITY_REFRESH
-        step "Build images from local source (--local-build)" -- $DC_BUILD
+        step "Build images from local source (--local-build)" -- dc_build
     else
         step "Resolve and pull bioAF images" -- resolve_and_pull_images "$setup_version"
     fi
@@ -1497,7 +1507,7 @@ resolve_and_pull_images() {
             return 0
         fi
         yellow "Pre-built images not available for v${explicit_version}, building from source..."
-        $DC_BUILD
+        dc_build
         return 0
     fi
 
@@ -1507,7 +1517,7 @@ resolve_and_pull_images() {
         -H "Accept: application/vnd.github+json" \
         "https://api.github.com/repos/bioAF/bioAF/releases?per_page=5" 2>/dev/null) || {
         yellow "Could not reach GitHub to check for images, building from source..."
-        $DC_BUILD
+        dc_build
         return 0
     }
 
@@ -1522,7 +1532,7 @@ for r in json.load(sys.stdin):
 
     if [ -z "$versions" ]; then
         yellow "No releases found, building from source..."
-        $DC_BUILD
+        dc_build
         return 0
     fi
 
@@ -1536,7 +1546,7 @@ for r in json.load(sys.stdin):
     done
 
     yellow "No pre-built images available, building from source..."
-    $DC_BUILD
+    dc_build
 }
 
 get_latest_github_version() {
@@ -2070,12 +2080,6 @@ cmd_update() {
     green "=================================================="
 }
 
-# A value unique to this build. docker-compose.yml passes it to the service images as SECURITY_REFRESH, which their
-# apt/apk upgrade layers consume, so a local build never reuses a cached layer with stale distribution packages.
-security_refresh_token() {
-    printf '%s-%s-%s' "$(date -u +%Y%m%dT%H%M%SZ)" "$$" "$RANDOM"
-}
-
 cmd_build() {
     # `build` is the local-dev counterpart to `update` -- it produces a new
     # image at the worktree's version and pins it as the deployed tag, so the
@@ -2086,17 +2090,15 @@ cmd_build() {
     local tag service="${1:-}"
     host_python_require || return 1
     tag="v$(get_current_version)"
-    export BIOAF_SECURITY_REFRESH
-    BIOAF_SECURITY_REFRESH="$(security_refresh_token)"
     deploy_begin build "$tag" || return $?
     deploy_retention_before_staging || { red "ERROR: Not enough free disk space to build. Free space on the host, then build again."; return 1; }
     if [ -n "$service" ]; then
         bold "=== Building $service ==="
-        BIOAF_IMAGE_TAG="$tag" $DC_BUILD "$service"
+        BIOAF_IMAGE_TAG="$tag" dc_build "$service"
         green "$service built."
     else
         bold "=== Building All Services ==="
-        BIOAF_IMAGE_TAG="$tag" $DC_BUILD
+        BIOAF_IMAGE_TAG="$tag" dc_build
         green "All services built."
     fi
     pin_image_tag "$tag"

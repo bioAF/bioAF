@@ -2085,6 +2085,40 @@ run_waiter() {
     [ "$(sed -n 1p "$tmp/refresh")" != "$(sed -n 2p "$tmp/refresh")" ]
 }
 
+# Setup falls back to building from source when no release image can be pulled. Each fallback build must also
+# carry a fresh security refresh value, or a cached upgrade layer could ship stale distribution packages.
+fallback_build_refresh() {
+    # fallback_build_refresh <tmp> <curl body...>: run resolve_and_pull_images twice with every pull failing.
+    local tmp="$1" curl_fn="$2" version="${3:-}"
+    printf '#!/bin/sh\necho "${BIOAF_SECURITY_REFRESH}" >> "%s/refresh"\n' "$tmp" > "$tmp/fake-build"
+    chmod +x "$tmp/fake-build"
+    for _ in 1 2; do
+        run bash -c "source '$BIOAF_SCRIPT' >/dev/null; unset BIOAF_SECURITY_REFRESH
+            $curl_fn
+            DC_PULL=false; DC_BUILD='$tmp/fake-build'; resolve_and_pull_images $version"
+        [ "$status" -eq 0 ]
+    done
+    [ "$(wc -l < "$tmp/refresh")" -eq 2 ]
+    [ -n "$(sed -n 1p "$tmp/refresh")" ]
+    [ "$(sed -n 1p "$tmp/refresh")" != "$(sed -n 2p "$tmp/refresh")" ]
+}
+
+@test "a setup fallback build for an explicit version without images passes a fresh security refresh" {
+    fallback_build_refresh "$(mktemp -d)" ":" "2026.11.21"
+}
+
+@test "a setup fallback build when GitHub is unreachable passes a fresh security refresh" {
+    fallback_build_refresh "$(mktemp -d)" "curl() { return 7; }"
+}
+
+@test "a setup fallback build when no releases exist passes a fresh security refresh" {
+    fallback_build_refresh "$(mktemp -d)" "curl() { echo '[]'; }"
+}
+
+@test "a setup fallback build when no release has images passes a fresh security refresh" {
+    fallback_build_refresh "$(mktemp -d)" "curl() { echo '[{\"tag_name\": \"v2026.11.21\"}, {\"tag_name\": \"v2026.11.20\"}]'; }"
+}
+
 # ---------------------------------------------------------------------------
 # Update operation identity and the installation metrics hook (ADR-075)
 #

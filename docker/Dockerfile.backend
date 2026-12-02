@@ -97,8 +97,8 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 # Debian security updates published after the pinned base digest (stable-security, and the PostgreSQL repository).
 # Docker would reuse an unchanged RUN layer indefinitely, so this one consumes SECURITY_REFRESH, which every build
-# path sets to a value unique to that build: the Build and Release workflows pass the run, ./bioaf passes the build
-# (docker-compose.yml). A build without it still upgrades, but may reuse a cached layer.
+# path sets to a value unique to that build: the Build and Release workflows pass the run, every ./bioaf build
+# (dc_build, including setup's fallback) passes its own through docker-compose.yml. A build without it still upgrades, but may reuse a cached layer.
 # tests/integration/service_image_packages.sh checks the reviewed floors.
 ARG SECURITY_REFRESH=
 RUN echo "security refresh: ${SECURITY_REFRESH:-unset}" && \

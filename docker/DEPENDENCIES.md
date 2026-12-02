@@ -80,8 +80,9 @@ request.
 A pinned base digest freezes its Debian or Alpine packages at the base's build date. The backend application stage
 runs `apt-get upgrade` and the frontend runner runs `apk upgrade`. Docker reuses an unchanged RUN layer from its cache
 indefinitely, so each upgrade consumes a `SECURITY_REFRESH` build argument that every supported build path sets to a
-value unique to that build: the Build and Release workflows pass the workflow run, and `./bioaf build` and
-`./bioaf setup --local-build` pass one through `docker-compose.yml`. Those builds always fetch the current updates
+value unique to that build: the Build and Release workflows pass the workflow run, and every `./bioaf` build
+(`build`, `setup --local-build`, and setup's build from source when no release image can be pulled) passes one
+through `docker-compose.yml` (its `dc_build` wrapper). Those builds always fetch the current updates
 (`backend/tests/test_security_refresh.py`). A plain `docker build` without the argument still upgrades, but may reuse
 an older cached layer. `tests/integration/service_image_packages.sh` (Build workflow) checks floors for fixes known to be
 newer than the pinned bases; raise a floor when a reviewed fix lands, and drop it once the base itself carries the
