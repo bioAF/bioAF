@@ -961,7 +961,22 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_create_admin_retired.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_create_only_write.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_credential_admission.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_credential_admission_entrypoints.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -2677,6 +2692,15 @@
    "evidence": [],
    "route": "none"
   },
+  "test_keyring_recovery.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_lab_document_service.py": {
    "category": "single_connection",
    "evidence": [
@@ -2813,6 +2837,11 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_legacy_key_validators.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_legacy_null_timestamps_api.py": {
    "category": "real_commit",
@@ -3110,6 +3139,11 @@
    "route": "none"
   },
   "test_maintenance_mounts.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_maintenance_recovery.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"

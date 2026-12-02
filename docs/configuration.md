@@ -25,12 +25,33 @@ projects it read-only, and the API, gateway and one-off commands read the projec
 `BIOAF_ENCRYPTION_KEYS_FILE`. Processes load the keyring once at startup; see
 [encryption key rotation](operations/encryption-key-rotation.md) for changing it.
 
+## Credential Admission
+
+The signing key (`BIOAF_JWT_SECRET_KEY`, which production Compose fills from `SECRET_KEY`) and every key in the
+Fernet keyring are checked before the API or notebook gateway serves, before backend-init prepares mounts or the
+schema, and before `python -m app.schema_upgrade run`, a schema-changing `alembic` command or
+`./bioaf rotate-encryption-keys` touches the database. Refusals exit 78 from the settings check and name the
+setting and keyring position, never a value.
+
+- **Refused in every environment:** an unset, default or placeholder signing key, a signing key shorter than 32
+  characters, and a missing or malformed keyring.
+- **Refused unless `BIOAF_ENVIRONMENT` is exactly `development`:** any value published with bioAF's development,
+  test or integration files (the `.env.example` and development Compose signing key, every signing key and Fernet key
+  in the test suites and integration harnesses), in any keyring position. `production`, an unset value, `staging`,
+  `Development` and `development` with surrounding spaces all get the strict check.
+- **Secret Manager:** `BIOAF_USE_SECRET_MANAGER=true` is refused outside exact `development`; production Compose
+  always sets it to `false`. Supply the signing key locally.
+
+A refused signing key is replaced in `SECRET_KEY` (or `BIOAF_JWT_SECRET_KEY` for a direct launch); every user is
+signed out. A refused Fernet key must not be deleted or regenerated: run `./bioaf recover-encryption-keys`
+([runbook](operations/encryption-key-rotation.md#recover-from-a-published-key)).
+
 ## Execution and Logging
 
 | Backend setting | Default or accepted values | Meaning |
 | --- | --- | --- |
 | `BIOAF_COMPUTE_MODE` | Required by the application: `local`, `kubernetes`/`k8s`, legacy `slurm` | Simulate mode-aware providers or use real execution; invalid/empty values fail startup |
-| `BIOAF_ENVIRONMENT` | `development` enables internal interactive docs/schema | Production disables internal `/docs` and `/openapi.json` |
+| `BIOAF_ENVIRONMENT` | Default `production`; exactly `development` enables internal interactive docs/schema and accepts the published development keys | Every other value disables internal `/docs` and `/openapi.json` and gets strict credential admission |
 | `BIOAF_LOG_DELIVERY` | `stdout` or `direct`; default `stdout` | Choose one centralized log delivery path |
 | `BIOAF_DEBUG` | Application default `false`; production Compose hardcodes `false` | Enables DEBUG-level application records and SQLAlchemy SQL echo when passed as `true`; changing `docker/.env` alone does not override production Compose |
 | `BIOAF_ENCRYPTION_KEYS` | Required (directly, or through the file below): one or more valid, comma-separated Fernet keys | Encrypt sensitive stored fields and read earlier ciphertext; model imports fail when the keyring is missing/invalid |

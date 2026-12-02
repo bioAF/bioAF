@@ -43,8 +43,10 @@ as_root() { docker run --rm -v "$RUN-host:/h" -v "$RUN-keys:/k" -v "$RUN-adv:/a"
 as_uid() { local uid=$1; shift; docker run --rm -v "$RUN-host:/h" --user "$uid:$uid" --entrypoint sh "$BACKEND_IMAGE" -c "$1"; }
 
 DB_URL="postgresql+asyncpg://bioaf:initpw@$RUN-db:5432/bioaf"
+# Generated per run: credential admission refuses any signing key published in the repository.
+JWT_SECRET=$(python3 -c "import secrets; print(secrets.token_hex(32))")
 COMMON=(--network "$RUN" -e "BIOAF_DATABASE_URL=$DB_URL" -e BIOAF_COMPUTE_MODE=local
-  -e BIOAF_JWT_SECRET_KEY=integration-check-0123456789abcdef0123456789abcdef
+  -e "BIOAF_JWT_SECRET_KEY=$JWT_SECRET"
   -e BIOAF_INSTALL_METRICS_DISABLED=1 -e BIOAF_ENCRYPTION_KEYS_FILE=/run/bioaf/keys/encryption-keys)
 SHARED_MOUNTS=(
   --mount "type=volume,src=$RUN-host,dst=/app/update-requests,volume-subpath=update-requests"

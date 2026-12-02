@@ -23,6 +23,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tarfile
@@ -30,14 +31,18 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cryptography.fernet import Fernet
+
 from tests.support.releases import REPO
 
 UNREACHABLE_URL = "postgresql+asyncpg://refused:refused@127.0.0.1:9/historical_env_must_not_use_this"
 
 # Disposable keys for the subprocess only. 076 encrypts with the installation's key at runtime; the
 # matrix supplies its own so ciphertext can be checked after the candidate takes over.
-TEST_ENCRYPTION_KEY = "eBw4UgwPgLbUxEFsTZ74cefV1Vemr73qHGhZl0rAE8k="
-TEST_JWT_SECRET = "historical-upgrade-matrix-not-a-real-secret-0123456789"
+# Generated per process, never fixed: credential admission (nov_sec plan 08) refuses any key published in the
+# repository, and the earlier fixed values here were.
+TEST_ENCRYPTION_KEY = Fernet.generate_key().decode()
+TEST_JWT_SECRET = "historical-upgrade-matrix-" + secrets.token_hex(24)
 
 ENV_PY = '''"""Test-owned Alembic environment for building a released schema. Imports no app module."""
 import asyncio

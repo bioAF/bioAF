@@ -495,8 +495,13 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+EX_CONFIG = 78
+
+
 def main(argv: list[str]) -> int:
-    """``python -m app.schema_upgrade run|status``: run the lifecycle to head, or print the record."""
+    """``python -m app.schema_upgrade run|status``: run the lifecycle to head, or print the record.
+
+    ``run`` applies credential admission first and exits 78 on a refusal, before any lock, backup or record."""
     if argv[:1] == ["status"]:
         # "settled": this image's own verdict, so a record left by an older image is never mistaken
         # for this one's upgrade (./bioaf update reads it to decide whether to retry).
@@ -507,6 +512,15 @@ def main(argv: list[str]) -> int:
     if argv[:1] != ["run"]:
         print("usage: python -m app.schema_upgrade run|status", file=sys.stderr)
         return 2
+    from app.credential_admission import admit
+    from app.settings_contract import SettingsError
+
+    try:
+        admit(settings)
+    except SettingsError as exc:
+        print(f"bioAF configuration error. {exc}", file=sys.stderr)
+        print("The database was not changed.", file=sys.stderr)
+        return EX_CONFIG
     from alembic import command
     from alembic.config import Config
 

@@ -868,8 +868,39 @@ print(json.dumps(result))
     if declare -F io_finish >/dev/null 2>&1; then io_finish; fi
 }
 
+lifecycle_lock() {
+    # lifecycle_lock <verb>: start, stop and restart take the deployment lock (installer/deployments.sh), so they never
+    # run inside an update, build, setup or keyring operation. Held until this shell exits; a nested call (restart's
+    # stop and start) reuses it.
+    [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" = 1 ] && return 0
+    local status=0
+    deploy_lock || status=$?
+    if [ "$status" = "$DEPLOY_BUSY" ]; then
+        red "Another bioAF update, build, setup or key recovery is running; nothing was $1. Try again when it finishes."
+        return 1
+    fi
+    if [ "$status" != 0 ]; then
+        red "The deployment lock (host-state/deployment.lock) could not be taken; nothing was $1."
+        return 1
+    fi
+    _BIOAF_DEPLOY_LOCK_HELD=1
+}
+
+key_recovery_marker() { echo "$(deploy_state_dir)/key-recovery-in-progress"; }
+
+refuse_during_key_recovery() {
+    # A keyring recovery that stopped part way leaves the backend and gateway stopped on purpose: starting them could
+    # serve with a published key, or with the installed release's projection of a half-recovered ring.
+    [ -e "$(key_recovery_marker)" ] || return 0
+    red "ERROR: A keyring recovery has not finished, so the services were not started."
+    red "Run ./bioaf recover-encryption-keys to finish it (it resumes where it stopped)."
+    return 1
+}
+
 cmd_start() {
     host_python_require || exit 1
+    lifecycle_lock started || exit 1
+    refuse_during_key_recovery || exit 1
     if [ -e "$(release_unknown_marker)" ]; then
         # An interrupted update resumed a backend whose release could not be read; starting with the
         # pinned release could replace it, and any older work node keys it holds, without the update gate.
@@ -897,10 +928,8 @@ cmd_start() {
         yellow "WARNING: The update agent could not be configured; in-app updates will not run until this is fixed."
     fi
 
-    # A backend frozen by an update that was killed mid-gate resumes (never while an update holds the lock).
-    if [ -d "$(deploy_state_dir)" ]; then
-        ( deploy_lock >/dev/null 2>&1 && $DC unpause backend >/dev/null 2>&1 ) || true
-    fi
+    # A backend frozen by an update that was killed mid-gate resumes (this start holds the lock, so no update runs).
+    $DC unpause backend >/dev/null 2>&1 || true
 
     for svc in db backend frontend nginx; do
         echo "Starting $svc..."
@@ -922,15 +951,13 @@ cmd_start() {
         fi
     done
 
-    # A build's images become the current generation once they run. Skipped while an update, build or setup
-    # holds the deployment lock: that operation records what it runs.
+    # A build's images become the current generation once they run. This start holds the deployment lock, so no
+    # update, build or setup is recording its own generation.
     local pinned
     pinned="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)" || pinned=""
-    if [ -d "$(deploy_state_dir)" ]; then
-        ( deploy_lock >/dev/null 2>&1 && deploy_finish "${pinned:-unpinned}" ) || true
-        # No update holds the lock, so a Work Node launch gate marker left by an interrupted one is stale.
-        ( deploy_lock >/dev/null 2>&1 && reopen_work_node_launches ) || true
-    fi
+    ( deploy_finish "${pinned:-unpinned}" ) || true
+    # No update holds the lock, so a Work Node launch gate marker left by an interrupted one is stale.
+    ( reopen_work_node_launches ) || true
 
     # Fresh fixed SSH recovery diagnostics for the backend's preflight (plan 03B); never blocks start.
     # Fd 9 (the deployment lock) is closed so the background refresh never holds it.
@@ -941,7 +968,44 @@ cmd_start() {
     cmd_status
 }
 
+stop_lock() {
+    # The deployment lock for stop, which must also work on a host whose python3 is missing or unsupported (the
+    # escape hatch). Another process can hold the lock through a supported interpreter this shell does not see, so
+    # stop always takes it: through deploy_lock when this shell's python3 is usable, otherwise as the same flock(2)
+    # lock on the same file with flock(1) or perl. Refuses when no tool can take it.
+    [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" = 1 ] && return 0
+    if declare -F host_python_check >/dev/null && host_python_check >/dev/null 2>&1; then
+        lifecycle_lock stopped
+        return
+    fi
+    local dir status=0
+    dir="$(deploy_state_dir)"
+    { [ -d "$dir" ] || mkdir -m 700 "$dir"; } && exec 9>>"$dir/deployment.lock" || {
+        red "The deployment lock (host-state/deployment.lock) could not be opened; nothing was stopped."
+        return 1
+    }
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 9 || status=$DEPLOY_BUSY
+    elif command -v perl >/dev/null 2>&1; then
+        perl -e 'use Fcntl ":flock"; open(my $f, ">&=", 9) or exit 1; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 75)' \
+            || status=$?
+    else
+        red "Without a usable python3, flock or perl the deployment lock cannot be checked; nothing was stopped."
+        return 1
+    fi
+    if [ "$status" = "$DEPLOY_BUSY" ]; then
+        red "Another bioAF update, build, setup or key recovery is running; nothing was stopped. Try again when it finishes."
+        return 1
+    fi
+    if [ "$status" != 0 ]; then
+        red "The deployment lock (host-state/deployment.lock) could not be taken; nothing was stopped."
+        return 1
+    fi
+    _BIOAF_DEPLOY_LOCK_HELD=1
+}
+
 cmd_stop() {
+    stop_lock || exit 1
     bold "=== Stopping Services ==="
 
     for svc in nginx frontend backend db; do
@@ -955,6 +1019,8 @@ cmd_stop() {
 
 cmd_restart() {
     host_python_require || exit 1
+    lifecycle_lock restarted || exit 1
+    refuse_during_key_recovery || exit 1
     cmd_stop
     echo ""
     cmd_start
@@ -1322,8 +1388,12 @@ verify_release_images() {
 deploy_begin() {
     # deploy_begin <operation> <tag>: take the install-wide deployment lock (held until this shell exits), report
     # an operation an earlier run left unfinished, and record this one as the candidate (installer/deployments.sh).
+    # A caller that already holds the lock in this process (keyring recovery handing off to the update) keeps it:
+    # deploy_lock reopens fd 9, which would release the held lock before taking it again.
     local status=0 earlier
-    deploy_lock || status=$?
+    if [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" != 1 ]; then
+        deploy_lock || status=$?
+    fi
     if [ "$status" = "$DEPLOY_BUSY" ]; then
         red "Another bioAF update, build or setup is running. Try again when it finishes."
         return "$DEPLOY_BUSY"
@@ -1331,6 +1401,7 @@ deploy_begin() {
         red "ERROR: Could not take the deployment lock (host-state/deployment.lock)."
         return "$status"
     fi
+    _BIOAF_DEPLOY_LOCK_HELD=1
     if earlier="$(deploy_interrupted)"; then
         yellow "An earlier $earlier did not finish; this $1 replaces it."
     fi
@@ -1546,7 +1617,7 @@ update_settings_preflight() {
     BIOAF_IMAGE_TAG="v${target}" check_backend_settings || check_status=$?
     case "$check_status" in
         0) green "Backend configuration is valid." ;;
-        78) update_failed settings_preflight "The v${target} backend rejected its configuration (for example BIOAF_COMPUTE_MODE in docker/.env). The running services were not changed. Correct the configuration, then run ./bioaf update ${target} again." ;;
+        78) update_failed settings_preflight "The v${target} backend rejected its configuration (for example BIOAF_COMPUTE_MODE in docker/.env). The running services were not changed. Correct the configuration, then run ./bioaf update ${target} again. If it refused a published encryption key, run ./bioaf recover-encryption-keys first (no data is lost)." ;;
         *) update_failed settings_preflight "The v${target} backend configuration could not be checked (Docker failed, or the image predates the check). The running services were not changed. Fix the cause, then run ./bioaf update ${target} again." ;;
     esac
 }
@@ -1613,6 +1684,8 @@ cmd_release_stale_update_gate() {
     [ -e "$(launch_gate_marker)" ] || return 0
     # A frozen backend was resumed without knowing its release: only support resolves that.
     if [ -e "$(release_unknown_marker)" ]; then return 0; fi
+    # An unfinished keyring recovery stopped the backend on purpose; only ./bioaf recover-encryption-keys restarts it.
+    if [ -e "$(key_recovery_marker)" ]; then return 0; fi
     (
         DEPLOY_LOCK_WAIT=0
         deploy_lock >/dev/null 2>&1 || exit 0
@@ -1699,10 +1772,16 @@ update_restart_warning() {
     fi
 }
 
+# The Work Node gate's hooks: the update records each step and fails through update_failed; keyring recovery reuses
+# the same gate with its own failure and no update status (cmd_recover_encryption_keys).
+_gate_fail=update_failed
+_gate_status=write_update_status
+_gate_warn=1
+
 check_work_node_readiness() {
     # check_work_node_readiness <target> <step>: the target's checker in a one-off container (no server,
     # no database upgrade), under a tag scoped to this call. 0 ready, 3 older nodes, other: unchecked.
-    write_update_status in_progress "$2"
+    "$_gate_status" in_progress "$2"
     BIOAF_IMAGE_TAG="v$1" $DC run --rm --no-deps -T backend python -m app.cli.check_work_node_readiness
 }
 
@@ -1710,8 +1789,8 @@ work_node_readiness_outcome() {
     # work_node_readiness_outcome <status>: stop the update unless the check said ready.
     case "$1" in
         0) green "No older work nodes need the running backend." ;;
-        3) reopen_work_node_launches; update_failed work_node_readiness "$OLDER_NODES_MESSAGE" ;;
-        *) reopen_work_node_launches; update_failed work_node_readiness "$READINESS_UNAVAILABLE_MESSAGE" ;;
+        3) reopen_work_node_launches; "$_gate_fail" work_node_readiness "$OLDER_NODES_MESSAGE" ;;
+        *) reopen_work_node_launches; "$_gate_fail" work_node_readiness "$READINESS_UNAVAILABLE_MESSAGE" ;;
     esac
 }
 
@@ -1729,21 +1808,21 @@ update_work_node_gate() {
 
     # nginx alone is recreated with the target's config and the update-gate mount (it carries no
     # application state); the backend holding any older keys keeps running.
-    write_update_status in_progress work_node_admission
+    "$_gate_status" in_progress work_node_admission
     ensure_update_gate_dir
     if ! $DC up -d --no-deps nginx; then
-        update_failed work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
+        "$_gate_fail" work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
     fi
     printf '%s\n' "${_update_operation:-update}" > "$(launch_gate_marker)" \
-        || update_failed work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
+        || "$_gate_fail" work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
     trap release_update_gate EXIT
 
-    update_restart_warning
+    [ "$_gate_warn" = 1 ] && update_restart_warning
 
-    write_update_status in_progress work_node_admission
+    "$_gate_status" in_progress work_node_admission
     _update_backend_frozen=1
     if ! $DC pause backend; then
-        update_failed work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
+        "$_gate_fail" work_node_admission "Work node launches could not be paused for the update. The running services were not changed. Try again shortly."
     fi
     # A provider request the backend sent before it froze becomes visible in the inventory.
     sleep "${BIOAF_LAUNCH_DRAIN_SECONDS:-30}"
@@ -1976,6 +2055,9 @@ cmd_update() {
         _update_operation_completed_at="$(deploy_operation_complete "v${target_version}")" \
             || yellow "WARNING: This update's completion could not be recorded in host-state/deployments.json."
     fi
+    # The target passed the strict settings preflight and serves, so a keyring recovery that handed off to this
+    # update (or whose handoff failed and was retried here) is complete.
+    rm -f "$(key_recovery_marker)"
     write_update_status completed done
     record_upgrade_metric
     record_infrastructure_notice
@@ -2122,13 +2204,15 @@ cmd_reset_install_metrics_identity() {
 
 encryption_keys_lock() {
     # The deployment lock (installer/deployments.sh) serializes key activation with updates, builds and setup.
+    [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" = 1 ] && return 0
     local status=0
     deploy_lock || status=$?
     if [ "$status" = "$DEPLOY_BUSY" ]; then
         red "Another bioAF update, build or setup is running. Try again when it finishes."
         return 1
     fi
-    [ "$status" = 0 ]
+    [ "$status" = 0 ] || return 1
+    _BIOAF_DEPLOY_LOCK_HELD=1
 }
 
 activate_encryption_keys() {
@@ -2197,6 +2281,241 @@ cmd_rotate_encryption_keys() {
     green "Every sensitive column is encrypted under the new primary key."
     echo "  Verify, then retire old readers from docker/.env and run ./bioaf activate-encryption-keys."
     echo "  Keep any retired key that recovery backups still need (docs/operations/encryption-key-rotation.md)."
+}
+
+_recovery_active=0
+
+recovery_stop_services() {
+    # Stop the backend and gateway once for this failed or interrupted recovery (the EXIT trap and an explicit
+    # failure must not both run it).
+    [ "$_recovery_active" = 1 ] || return 0
+    _recovery_active=0
+    $DC stop backend notebook-gateway >/dev/null 2>&1 \
+        || red "  The backend and gateway could not be confirmed stopped; stop them before anything else."
+    # With the backend down nothing can accept a launch; a paused gate left behind would only invite the stale-gate
+    # agent, which an unfinished recovery's marker keeps from restarting anything.
+    reopen_work_node_launches
+}
+
+recovery_gate_failed() {
+    # The Work Node gate's failure in keyring recovery: nothing has changed yet. The gate's EXIT trap resumes the
+    # frozen backend and reopens launches.
+    red "ERROR: $2"
+    echo "  Keyring recovery stopped before changing anything; the running services keep running."
+    echo "  Run ./bioaf recover-encryption-keys again once this is resolved."
+    exit 1
+}
+
+recovery_interrupted() {
+    red "Keyring recovery was interrupted."
+    recovery_stop_services
+    echo "  The backend and notebook gateway were stopped. Rerun ./bioaf recover-encryption-keys: it resumes where it"
+    echo "  stopped. Until it completes, ./bioaf start refuses."
+    exit 130
+}
+
+recovery_stopped() {
+    # A failed keyring recovery step: the backend and gateway are stopped again (never serve with a published key or a
+    # half-activated ring), the in-progress marker stays so ./bioaf start refuses, and a rerun resumes.
+    red "$1"
+    recovery_stop_services
+    echo "  The backend and notebook gateway stay stopped. Every key still needed is in docker/.env, the keyring as it"
+    echo "  was is in backups/bioaf_encryption_keyring_*.env, and the database backup taken first is in backups/."
+    echo "  Fix the cause and rerun ./bioaf recover-encryption-keys: it resumes where it stopped. Until it completes,"
+    echo "  ./bioaf start refuses. Do not regenerate secrets: data would be lost."
+    exit 1
+}
+
+# Run in both recovery images before anything changes: they must have the recovery admission, the backend-init
+# recovery-prepare operation and the rotation's unpublished-reader verification. Imports nothing that reads settings.
+RECOVERY_IMAGE_PROBE='
+import importlib.util as u, sys
+def has(module, text):
+    spec = u.find_spec(module)
+    return bool(spec and spec.origin and text in open(spec.origin).read())
+ok = (u.find_spec("app.credential_admission") is not None and has("app.maintenance", "recovery-prepare")
+      and has("app.cli.rotate_encryption_keys", "--verify-unpublished")
+      and has("app.cli.check_settings", "--signing-key") and has("app.maintenance", "recovery-project"))
+sys.exit(0 if ok else 3)
+'
+
+recovery_images_capable() {
+    # recovery_images_capable <tag>: the backend and backend-init images at <tag> (pulled if missing) can recover.
+    BIOAF_IMAGE_TAG="$1" $DC run --rm --no-deps -T backend python -c "$RECOVERY_IMAGE_PROBE" \
+        && BIOAF_IMAGE_TAG="$1" $DC run --rm --no-deps -T --entrypoint python backend-init -c "$RECOVERY_IMAGE_PROBE"
+}
+
+cmd_recover_encryption_keys() {
+    # recover-encryption-keys (docs/operations/encryption-key-rotation.md, nov_sec plan 08B.3): replace a key published
+    # with bioAF's development or test files without losing data. Offline: the backend and gateway stop first and
+    # start again only after strict admission accepts the recovered keyring.
+    #
+    # The recovery steps run in this checkout's release images (checked first: an upgrade refused for a published
+    # key leaves docker/.env pinned to the installed release, whose images predate recovery). Before anything
+    # changes: those images, the signing key and, for an older installed release, that this release's images are
+    # published; then the update's full Work Node gate before the backend stops. Under the deployment lock (held
+    # throughout, including the upgrade handoff): back up the database, back up the ring and prepend
+    # a fresh primary (every reader kept), project it for recovery, re-encrypt every sensitive value (dry run first),
+    # verify every value opens with the unpublished keys alone, only then retire the published readers and check
+    # strictly. Activation: the same release starts again; an older installed release (possibly from before
+    # backend-init) never runs again, and the update to this release, run in this process, brings the services back.
+    #
+    # host-state/key-recovery-in-progress marks an unfinished recovery: ./bioaf start refuses while it exists, and a
+    # rerun after the readers were retired resumes at activation. Every failure stops the backend and gateway again.
+    host_python_require || exit 1
+    if [ $# -gt 0 ]; then
+        red "recover-encryption-keys takes no arguments."
+        exit 64
+    fi
+    bold "=== Recover the encryption keyring from a published key ==="
+    if ! has_backend_init; then
+        red "This checkout's Compose file has no backend-init; this release cannot recover the keyring offline."
+        exit 1
+    fi
+    encryption_keys_lock || exit 1
+    local version stamp phase rtag pinned prepare_status=0
+    local keyring_program="$SCRIPT_DIR/backend/app/platform/keyring_file.py"
+
+    phase="$(python3 -I "$keyring_program" recover-status --env-file "$ENV_FILE")" \
+        || { red "The keyring in docker/.env could not be read (above); nothing was changed."; exit 1; }
+    if [ "$phase" != published ] && [ ! -e "$(key_recovery_marker)" ]; then
+        green "No key in docker/.env is a published key, so there is nothing to recover."
+        echo "  For an ordinary rotation use ./bioaf rotate-encryption-keys."
+        exit 0
+    fi
+
+    version="$(get_current_version)"
+    if ! echo "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+        red "The checked-out release could not be read from backend/pyproject.toml; nothing was changed."
+        exit 1
+    fi
+    rtag="v${version}"
+    pinned="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)" || pinned=""
+    [ -n "$pinned" ] || pinned="$rtag"
+
+    wait_for_db
+    echo "Checking that the $rtag images can recover the keyring..."
+    if ! recovery_images_capable "$rtag"; then
+        red "The $rtag backend images cannot run keyring recovery (they predate it, or could not be pulled); nothing was changed."
+        echo "  Check out a bioAF release that includes ./bioaf recover-encryption-keys, make sure its images can be"
+        echo "  pulled, and run it again."
+        exit 1
+    fi
+    # The signing key is checked now, not after the data is rewritten: the strict activation would refuse it.
+    local signing_status=0
+    BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.check_settings --signing-key \
+        || signing_status=$?
+    if [ "$signing_status" = 78 ]; then
+        red "The signing key cannot be used (above); nothing was changed. Set a new SECRET_KEY in docker/.env"
+        echo "  (openssl rand -hex 32; every user is signed out), then run ./bioaf recover-encryption-keys again."
+        exit 1
+    elif [ "$signing_status" != 0 ]; then
+        red "The signing key could not be checked; nothing was changed."
+        exit 1
+    fi
+    # An older installed release is never restarted: it may predate backend-init and keyring projection. Activation
+    # is the upgrade to this release instead, so its images must be published before anything changes.
+    if [ "$pinned" != "$rtag" ]; then
+        local published=0
+        verify_release_images "$version" || published=$?
+        if [ "$published" != 0 ]; then
+            red "The $rtag release images could not be confirmed as published; nothing was changed. Try again shortly."
+            exit 1
+        fi
+    fi
+    # The Work Node checker loads settings from the projected keyring, which an older installation (valid keys in
+    # docker/.env, no projection yet) does not have. backend-init's recovery-project projects the ring as it is,
+    # published entries included, without admitting or generating anything: a read-only view of docker/.env.
+    ensure_host_dirs || { red "The host directories could not be prepared; nothing was changed."; exit 1; }
+    BIOAF_IMAGE_TAG="$rtag" maintenance_op recovery-project \
+        || { red "The keyring in docker/.env could not be projected for recovery's checks (above); nothing was changed."; exit 1; }
+
+    # A running backend may hold older Work Nodes' keys only in memory, so it is stopped only through the update's
+    # Work Node gate (with the recovery release's checker: older releases have none): check, close launches at the
+    # proxy, freeze the backend, let the provider settle, check again. A failure resumes it and changes nothing.
+    # A backend an earlier recovery already stopped has nothing left to protect.
+    local backend_up=false
+    [ -n "$($DC ps -q backend 2>/dev/null)" ] && backend_up=true
+    if [ "$backend_up" = true ]; then
+        trap 'exit 130' INT TERM HUP
+        _gate_fail=recovery_gate_failed _gate_status=: _gate_warn=0
+        update_work_node_gate "$version"
+    fi
+
+    mkdir -p "$(deploy_state_dir)" && echo "$rtag" > "$(key_recovery_marker)" \
+        || recovery_gate_failed marker "The recovery marker (host-state/) could not be written."
+    # From here an interruption (or any exit before completion) stops the backend and gateway again.
+    _recovery_active=1
+    trap recovery_interrupted INT TERM HUP
+    trap recovery_stop_services EXIT
+    echo "Stopping the backend and notebook gateway (they stay stopped until recovery completes)..."
+    if [ "$_update_backend_frozen" = 1 ]; then
+        # The frozen backend is killed, never resumed: a launch it accepted must not reach the provider.
+        $DC kill backend || recovery_stopped "The frozen backend could not be stopped."
+        _update_backend_frozen=0
+    fi
+    $DC stop backend notebook-gateway || recovery_stopped "The backend and gateway could not be stopped."
+    # Nothing can accept a launch while the backend is down, and the stale-gate agent must have no pause to undo.
+    reopen_work_node_launches
+
+    if [ "$phase" = published ]; then
+        stamp=$(date +%Y%m%d_%H%M%S)
+        backup_database "$SCRIPT_DIR/backups/bioaf_${stamp}_before_key_recovery.sql.gz" \
+            || recovery_stopped "The database backup failed; the keyring was not changed."
+        python3 -I "$keyring_program" recover-begin --env-file "$ENV_FILE" --backup-dir "$SCRIPT_DIR/backups" \
+            || recovery_stopped "The keyring could not be prepared for recovery (above)."
+        BIOAF_IMAGE_TAG="$rtag" maintenance_op recovery-prepare \
+            || recovery_stopped "The recovery keyring was not projected (above)."
+        BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --recovery --dry-run \
+            || recovery_stopped "The dry run found values the keyring cannot open (above); nothing was rewritten."
+        BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --recovery \
+            || recovery_stopped "Re-encryption did not complete; nothing was committed."
+        BIOAF_IMAGE_TAG="$rtag" $DC run --rm --no-deps -T backend python -m app.cli.rotate_encryption_keys --verify-unpublished \
+            || recovery_stopped "Some values still need a published reader key (above); no reader was retired."
+        python3 -I "$keyring_program" recover-retire --env-file "$ENV_FILE" \
+            || recovery_stopped "The published reader keys could not be retired (above)."
+    else
+        yellow "Resuming: the published keys were already retired; finishing activation."
+    fi
+
+    # Strict admission in the recovery release, then the installed release's own projection when it differs.
+    BIOAF_IMAGE_TAG="$rtag" maintenance_op prepare || prepare_status=$?
+    if [ "$prepare_status" != 0 ]; then
+        red "The recovered keyring is in docker/.env, but the strict settings check refused the configuration (above)."
+        if [ "$prepare_status" = 78 ]; then
+            echo "  A common cause is a published signing key: set a new SECRET_KEY in docker/.env (openssl rand -hex 32;"
+            echo "  every user is signed out), then rerun ./bioaf recover-encryption-keys."
+        fi
+        recovery_stopped "The services were not started."
+    fi
+    if [ "$pinned" != "$rtag" ]; then
+        # The keyring is clean and strictly accepted. The upgrade to this release brings the services back, in this
+        # process: it keeps the deployment lock (deploy_begin sees it held) and recovery's protection (a failed
+        # update exits through the EXIT trap, which stops the services and keeps the marker, so start refuses and a
+        # rerun resumes here). With the backend stopped and this checkout at the target, it takes the update's
+        # retry path: settings preflight, backup, pin, start, schema upgrade, readiness.
+        green "The keyring is recovered: every sensitive value is encrypted under a new key."
+        echo "  Keep backups/bioaf_encryption_keyring_*.env with the database backups taken before recovery;"
+        echo "  they can only be restored with those keys."
+        echo "  Completing the upgrade from $pinned to $rtag..."
+        _gate_fail=update_failed _gate_status=write_update_status _gate_warn=1
+        cmd_update "$version" --yes
+        _recovery_active=0
+        trap - INT TERM HUP EXIT
+        rm -f "$(key_recovery_marker)"
+        green "Recovered and upgraded to $rtag: no published key remains in use."
+        return 0
+    fi
+    $DC up -d --no-deps --force-recreate backend notebook-gateway \
+        || recovery_stopped "The backend and gateway could not be started with the recovered keyring."
+    wait_for_backend_ready \
+        || recovery_stopped "The backend did not report ready with the recovered keyring. Check ./bioaf logs backend."
+    _recovery_active=0
+    trap - INT TERM HUP EXIT
+    rm -f "$(key_recovery_marker)"
+    green "Recovered: every sensitive value is encrypted under a new key and no published key remains in use."
+    echo "  Keep backups/bioaf_encryption_keyring_*.env with the database backups taken before recovery;"
+    echo "  they can only be restored with those keys."
 }
 
 cmd_geo_association_report() {
@@ -2373,6 +2692,9 @@ cmd_help() {
     echo "  activate-encryption-keys"
     echo "                      Apply docker/.env's keyring to the backend and gateway"
     echo "                      (for example after retiring an old reader key)."
+    echo "  recover-encryption-keys"
+    echo "                      Offline: replace a published development key in the keyring"
+    echo "                      and re-encrypt the data under a new key (services stopped)."
     echo "  geo-association-report <report> --output <file>"
     echo "                      Save a private GEO file association advisory report."
     echo "  contain-notebook-exposure [--apply]"
@@ -2442,6 +2764,7 @@ case "$command" in
     reset-db) cmd_reset_db ;;
     register-outputs) cmd_register_outputs "$@" ;;
     rotate-encryption-keys) cmd_rotate_encryption_keys "$@" ;;
+    recover-encryption-keys) cmd_recover_encryption_keys "$@" ;;
     activate-encryption-keys) cmd_activate_encryption_keys ;;
     prepare-backend-init) cmd_prepare_backend_init "$@" ;;
     geo-association-report) cmd_geo_association_report "$@" ;;

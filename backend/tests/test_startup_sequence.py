@@ -9,8 +9,10 @@ and its task owner shut down. Repeated lifespans do not accumulate subscribers.
 
 import asyncio
 import logging
+import secrets
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 
 import app.main as main_module
@@ -32,7 +34,11 @@ def startup(db_engine, monkeypatch):
     """The real lifespan on this test's engine, with an open gate, and a call recorder."""
     from app.config import settings
 
-    monkeypatch.setattr(settings, "jwt_secret_key", "startup-sequence-test-secret-0123456789abcdef")
+    # Generated, never fixed: startup admission refuses any signing key or keyring entry published in the
+    # repository, the suite's shared test keyring included (nov_sec plan 08). The encryption service keeps the
+    # shared ring it loaded at import; only the settings that admission reads change.
+    monkeypatch.setattr(settings, "jwt_secret_key", secrets.token_hex(32))
+    monkeypatch.setattr(settings, "encryption_keys", Fernet.generate_key().decode())
 
     async def _open(_engine):
         return OPEN

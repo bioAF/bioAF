@@ -8,8 +8,10 @@ so it comes up normally. A probe that only says "unhealthy" while the app keeps 
 """
 
 import asyncio
+import secrets
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi import FastAPI
 
 import app.main as main_module
@@ -29,7 +31,11 @@ def real_secrets(monkeypatch):
     """The lifespan refuses the default JWT secret, as production must."""
     from app.config import settings
 
-    monkeypatch.setattr(settings, "jwt_secret_key", "startup-gate-test-secret-0123456789abcdef")
+    # Generated, never fixed: startup admission refuses any signing key or keyring entry published in the
+    # repository, the suite's shared test keyring included (nov_sec plan 08). The encryption service keeps the
+    # shared ring it loaded at import; only the settings that admission reads change.
+    monkeypatch.setattr(settings, "jwt_secret_key", secrets.token_hex(32))
+    monkeypatch.setattr(settings, "encryption_keys", Fernet.generate_key().decode())
 
 
 @pytest.fixture

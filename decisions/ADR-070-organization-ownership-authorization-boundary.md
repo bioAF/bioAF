@@ -15,7 +15,8 @@ Organization-wide (`projects:view` covers every Project in the caller's Organiza
 cannot stop a caller from naming a record ID that belongs to another Organization.
 
 Today every supported install runs one Organization, but an install can already hold several
-(`backend/app/cli/create_admin.py` creates an Organization per invocation), and a future multi-organization SaaS
+(`create_admin_user` in `backend/app/cli/create_admin.py` creates an Organization per call; its command-line
+entrypoint is retired in favor of the setup wizard, but the helper remains), and a future multi-organization SaaS
 version of bioAF will depend on the boundary. Retrofitting ownership checks after records from several
 Organizations share a database is far more expensive and error-prone than enforcing them as each route is written.
 

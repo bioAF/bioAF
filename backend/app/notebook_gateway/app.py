@@ -413,6 +413,12 @@ def create_app():
 
     @asynccontextmanager
     async def lifespan(app):
+        # The gateway signs and verifies access credentials with the signing key and bypasses the launcher's
+        # settings check, so it admits its own credentials before adapters or requests (nov_sec plan 08B).
+        from app.config import settings
+        from app.credential_admission import admit
+
+        admit(settings)
         async with async_session_factory() as session:
             await initialize_adapters(session, session_factory=async_session_factory)
         logger.info("Notebook gateway ready")
