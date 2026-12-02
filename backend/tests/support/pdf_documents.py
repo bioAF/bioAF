@@ -1,0 +1,209 @@
+"""Build small, deterministic PDFs for tests without a PDF library.
+
+Tests need real PDF bytes (metadata, several pages, text, a drawn shape, encryption) to exercise the parser and the
+thumbnail renderer. Writing the bytes directly keeps the fixtures independent of whichever PDF library the
+application uses, so swapping that library cannot silently change or skip the fixtures.
+
+Text uses the standard Helvetica font with WinAnsiEncoding, so any character in cp1252 (accents, en-dash, micro
+sign) round-trips. Metadata strings outside Latin-1 are written as UTF-16BE with a byte-order mark, as the PDF
+specification allows for text strings.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import struct
+from dataclasses import dataclass, field
+
+LETTER = (612.0, 792.0)
+
+# Standard security handler padding string (PDF 1.7, 7.6.3.3).
+_PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+_FILE_ID = hashlib.md5(b"bioaf-test-pdf").digest()
+
+
+@dataclass
+class Page:
+    """One page: lines of text from the top-left margin, plus optional raw drawing operators."""
+
+    text: str = ""
+    width: float = LETTER[0]
+    height: float = LETTER[1]
+    drawing: str = ""
+    font_size: float = 11.0
+    origin: tuple[float, float] = (72.0, 72.0)
+
+
+@dataclass
+class _Encryption:
+    user_password: bytes
+    owner_password: bytes
+    key: bytes = b""
+    owner_entry: bytes = b""
+    user_entry: bytes = b""
+    permissions: int = -4  # all permissions granted
+
+
+@dataclass
+class _Writer:
+    objects: list[bytes] = field(default_factory=list)
+
+    def reserve(self) -> int:
+        self.objects.append(b"")
+        return len(self.objects)
+
+    def set(self, num: int, body: bytes) -> None:
+        self.objects[num - 1] = body
+
+
+def _rc4(key: bytes, data: bytes) -> bytes:
+    s = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + s[i] + key[i % len(key)]) % 256
+        s[i], s[j] = s[j], s[i]
+    out = bytearray()
+    i = j = 0
+    for byte in data:
+        i = (i + 1) % 256
+        j = (j + s[i]) % 256
+        s[i], s[j] = s[j], s[i]
+        out.append(byte ^ s[(s[i] + s[j]) % 256])
+    return bytes(out)
+
+
+def _padded(password: bytes) -> bytes:
+    return (password + _PAD)[:32]
+
+
+def _setup_encryption(user_password: str, owner_password: str) -> _Encryption:
+    """Revision 2 (40-bit RC4) standard security handler."""
+    enc = _Encryption(user_password.encode("latin-1"), (owner_password or user_password).encode("latin-1"))
+    owner_key = hashlib.md5(_padded(enc.owner_password)).digest()[:5]
+    enc.owner_entry = _rc4(owner_key, _padded(enc.user_password))
+    digest = hashlib.md5(
+        _padded(enc.user_password) + enc.owner_entry + struct.pack("<i", enc.permissions) + _FILE_ID
+    ).digest()
+    enc.key = digest[:5]
+    enc.user_entry = _rc4(enc.key, _PAD)
+    return enc
+
+
+def _object_key(enc: _Encryption, num: int) -> bytes:
+    return hashlib.md5(enc.key + struct.pack("<i", num)[:3] + b"\x00\x00").digest()[:10]
+
+
+def _text_string(value: str, enc: _Encryption | None, num: int) -> bytes:
+    try:
+        raw = value.encode("latin-1")
+    except UnicodeEncodeError:
+        raw = b"\xfe\xff" + value.encode("utf-16-be")
+    if enc is not None:
+        raw = _rc4(_object_key(enc, num), raw)
+    return b"<" + raw.hex().encode() + b">"
+
+
+def _escape(line: str) -> bytes:
+    raw = line.encode("cp1252")
+    return raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+
+
+def _content(page: Page) -> bytes:
+    parts: list[bytes] = []
+    if page.drawing:
+        parts.append(page.drawing.encode("ascii"))
+    if page.text:
+        x, top = page.origin
+        leading = page.font_size * 1.2
+        parts.append(
+            b"BT /F1 %.2f Tf %.2f TL %.2f %.2f Td" % (page.font_size, leading, x, page.height - top - page.font_size)
+        )
+        for i, line in enumerate(page.text.split("\n")):
+            parts.append((b"T* " if i else b"") + b"(" + _escape(line) + b") Tj")
+        parts.append(b"ET")
+    return b"\n".join(parts)
+
+
+def build_pdf(
+    *pages: str | Page,
+    metadata: dict[str, str] | None = None,
+    user_password: str | None = None,
+    owner_password: str | None = None,
+) -> bytes:
+    """Return the bytes of a PDF with the given pages.
+
+    ``metadata`` keys are Info dictionary names without the slash (``Title``, ``Author``, ``CreationDate``).
+    ``user_password`` / ``owner_password`` encrypt the document; an owner password alone (empty user password)
+    yields a document anyone can open, as many published PDFs are.
+    """
+    enc = None
+    if user_password is not None or owner_password is not None:
+        enc = _setup_encryption(user_password or "", owner_password or "")
+
+    w = _Writer()
+    catalog = w.reserve()
+    tree = w.reserve()
+    font = w.reserve()
+    w.set(font, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+
+    kids: list[int] = []
+    for item in pages:
+        page = item if isinstance(item, Page) else Page(text=item)
+        content_num = w.reserve()
+        stream = _content(page)
+        if enc is not None:
+            stream = _rc4(_object_key(enc, content_num), stream)
+        w.set(content_num, b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+        page_num = w.reserve()
+        w.set(
+            page_num,
+            b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /Font << /F1 %d 0 R >> >> "
+            b"/Contents %d 0 R >>" % (tree, page.width, page.height, font, content_num),
+        )
+        kids.append(page_num)
+
+    w.set(catalog, b"<< /Type /Catalog /Pages %d 0 R >>" % tree)
+    w.set(
+        tree,
+        b"<< /Type /Pages /Kids [" + b" ".join(b"%d 0 R" % k for k in kids) + b"] /Count %d >>" % len(kids),
+    )
+
+    info = None
+    if metadata:
+        info = w.reserve()
+        entries = b" ".join(
+            b"/" + key.encode("ascii") + b" " + _text_string(value, enc, info) for key, value in metadata.items()
+        )
+        w.set(info, b"<< " + entries + b" >>")
+
+    encrypt = None
+    if enc is not None:
+        encrypt = w.reserve()
+        w.set(
+            encrypt,
+            b"<< /Filter /Standard /V 1 /R 2 /Length 40 /O <%s> /U <%s> /P %d >>"
+            % (enc.owner_entry.hex().encode(), enc.user_entry.hex().encode(), enc.permissions),
+        )
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for num, body in enumerate(w.objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % num + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(w.objects) + 1)
+    for offset in offsets:
+        out += b"%010d 00000 n \n" % offset
+    trailer = b"<< /Size %d /Root %d 0 R" % (len(w.objects) + 1, catalog)
+    if info is not None:
+        trailer += b" /Info %d 0 R" % info
+    if encrypt is not None:
+        trailer += b" /Encrypt %d 0 R" % encrypt
+    trailer += b" /ID [<%s> <%s>] >>" % (_FILE_ID.hex().encode(), _FILE_ID.hex().encode())
+    out += b"trailer\n" + trailer + b"\nstartxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out)
+
+
+def black_square(x: float, y: float, size: float) -> str:
+    """Drawing operators for a filled black square with its lower-left corner at (x, y) in PDF coordinates."""
+    return f"0 0 0 rg {x:.2f} {y:.2f} {size:.2f} {size:.2f} re f"

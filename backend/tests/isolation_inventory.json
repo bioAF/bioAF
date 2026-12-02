@@ -3812,6 +3812,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_pdf_processing_contract.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_periodic.py": {
    "category": "real_commit",
    "evidence": [
