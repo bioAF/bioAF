@@ -13,6 +13,8 @@ on:
       - "docker/nginx.conf"
       - "docker/executable-evidence/**"
       - "scripts/executable_evidence.py"
+      - "tests/integration/service_image_packages.sh"
+      - ".github/workflows/build.yml"
 
 permissions:
   contents: read
