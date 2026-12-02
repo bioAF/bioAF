@@ -128,6 +128,62 @@ describe("third-party notices", () => {
     expect(buildNotices(dir)).not.toContain("secret outside text");
   });
 
+  it("includes notices a package vendors in its subdirectories, labeled by path", () => {
+    const dir = makeApp(
+      { "node_modules/next": { version: "16.0.0", license: "MIT" } },
+      {
+        "node_modules/next/package.json": "{}",
+        "node_modules/next/license.md": "next license",
+        "node_modules/next/dist/compiled/send/LICENSE": "send license text",
+        "node_modules/next/dist/compiled/@hapi/accept/LICENSE": "accept license text",
+        "node_modules/next/dist/compiled/compression/index.js": "module.exports = {}",
+      },
+    );
+    const out = buildNotices(dir);
+    expect(out).toContain("--- dist/compiled/send/LICENSE ---\nsend license text");
+    expect(out).toContain("--- dist/compiled/@hapi/accept/LICENSE ---\naccept license text");
+    expect(out).toContain("next license");
+  });
+
+  it("leaves nested node_modules to their own entries and skips code files named like licenses", () => {
+    const dir = makeApp(
+      {
+        "node_modules/next": { version: "16.0.0", license: "MIT" },
+        "node_modules/next/node_modules/postcss": { version: "8.4.31", license: "MIT" },
+      },
+      {
+        "node_modules/next/package.json": "{}",
+        "node_modules/next/dist/license.js": "export const notALicense = 1;",
+        "node_modules/next/node_modules/postcss/package.json": "{}",
+        "node_modules/next/node_modules/postcss/LICENSE": "postcss license text",
+      },
+    );
+    const out = buildNotices(dir);
+    expect(out.split("postcss license text").length - 1).toBe(1);
+    expect(out).not.toContain("notALicense");
+  });
+
+  it("does not follow a symlinked package directory out of the app", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "outside-"));
+    fs.writeFileSync(path.join(outside, "LICENSE"), "secret outside text");
+    const dir = makeApp({ "node_modules/evil": { version: "1.0.0", license: "MIT" } }, {});
+    fs.mkdirSync(path.join(dir, "node_modules"), { recursive: true });
+    fs.symlinkSync(outside, path.join(dir, "node_modules", "evil"));
+    expect(buildNotices(dir)).not.toContain("secret outside text");
+  });
+
+  it("does not follow symlinked files or directories inside a package", () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "outside-"));
+    fs.writeFileSync(path.join(outside, "LICENSE"), "secret outside text");
+    const dir = makeApp(
+      { "node_modules/pkg": { version: "1.0.0", license: "MIT" } },
+      { "node_modules/pkg/package.json": "{}" },
+    );
+    fs.symlinkSync(path.join(outside, "LICENSE"), path.join(dir, "node_modules/pkg/LICENSE"));
+    fs.symlinkSync(outside, path.join(dir, "node_modules/pkg/vendored"));
+    expect(buildNotices(dir)).not.toContain("secret outside text");
+  });
+
   it("writes the notices file from the command line", () => {
     const dir = makeApp({ "node_modules/a": { version: "1.0.0", license: "MIT" } }, { "node_modules/a/package.json": "{}" });
     const outFile = path.join(dir, "THIRD_PARTY_NOTICES.txt");
