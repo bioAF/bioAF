@@ -316,3 +316,37 @@ async def test_thumbnail_limits_are_concrete():
     assert pool.timeout_seconds == 60
     assert pool.max_input_bytes == pdf_worker.MAX_PDF_INPUT_BYTES
     assert pool.max_output_bytes == 16 * 1024 * 1024
+
+
+_FINITE_OUTPUT = ("-c", "import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'y' * 1024)")
+
+
+@pytest.mark.asyncio
+async def test_oversized_output_from_an_already_exited_worker_is_the_output_error():
+    """The worker can exit before its buffered output is read; reaching the cap then must not raise."""
+    import sys
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        *_FINITE_OUTPUT,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    proc.stdin.close()
+    await proc.wait()
+    assert await pdf_worker._read_capped(proc, 128) is None
+
+
+@pytest.mark.asyncio
+async def test_a_finite_oversized_output_falls_back_and_the_next_job_succeeds(monkeypatch):
+    pool = _pool(_FINITE_OUTPUT, max_output_bytes=128)
+    with pytest.raises(pdf_worker.PdfWorkerError, match="output"):
+        await pool.run(b"%PDF-1.4")
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "args", _FINITE_OUTPUT)
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "max_output_bytes", 128)
+    assert (await upload_service.extract_basic(_article()))["page_count"] == 0
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "args", upload_service.UPLOAD_PARSES_ARGS)
+    monkeypatch.setattr(upload_service.UPLOAD_PARSES, "max_output_bytes", 16 * 1024 * 1024)
+    assert (await upload_service.extract_basic(_article()))["title"] == "Worker Study"
+    assert pool.running == 0 and upload_service.UPLOAD_PARSES.running == 0

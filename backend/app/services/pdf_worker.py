@@ -62,7 +62,10 @@ async def _read_capped(proc: asyncio.subprocess.Process, cap: int) -> bytes | No
     while chunk := await proc.stdout.read(65536):
         out += chunk
         if len(out) > cap:
-            proc.kill()
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass  # already exited; the caller still reaps it
             return None
     return bytes(out)
 
