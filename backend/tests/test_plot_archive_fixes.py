@@ -529,5 +529,5 @@ async def test_generate_and_upload_publishes_a_real_first_page_png(session):
     assert storage.objects["gs://bioaf-results/plots/run1/umap.pdf"] == pdf_bytes
     image = Image.open(io.BytesIO(storage.objects[uri]))
     assert abs(image.size[0] - 625) <= 1 and abs(image.size[1] - 417) <= 1
-    gray = image.convert("L")
-    assert gray.getpixel((image.size[0] // 2, image.size[1] // 2)) < 50
+    centre = image.convert("L").getpixel((image.size[0] // 2, image.size[1] // 2))
+    assert isinstance(centre, int) and centre < 50

@@ -220,6 +220,12 @@ def _image(png: bytes) -> Image.Image:
     return image
 
 
+def _gray_at(image: Image.Image, xy: tuple[int, int]) -> int:
+    value = image.convert("L").getpixel(xy)
+    assert isinstance(value, int)
+    return value
+
+
 def test_a_small_page_renders_at_150_dpi():
     image = _image(ThumbnailService.render_pdf_thumbnail(build_pdf(Page(width=200, height=100))))
     # 200 x 100 points at 150/72 scale.
@@ -255,18 +261,17 @@ def test_the_thumbnail_is_opaque_and_shows_the_first_page_drawing():
     pdf = build_pdf(Page(width=200, height=200, drawing=black_square(50, 50, 100)), Page(width=200, height=200))
     image = _image(ThumbnailService.render_pdf_thumbnail(pdf))
     assert image.mode in ("RGB", "L")
-    gray = image.convert("L")
-    width, height = gray.size
+    width, height = image.size
     # The square covers the centre; the corners stay white.
-    assert gray.getpixel((width // 2, height // 2)) < 50
-    assert gray.getpixel((5, 5)) > 200
-    assert gray.getpixel((width - 5, height - 5)) > 200
+    assert _gray_at(image, (width // 2, height // 2)) < 50
+    assert _gray_at(image, (5, 5)) > 200
+    assert _gray_at(image, (width - 5, height - 5)) > 200
 
 
 def test_only_the_first_page_is_rendered():
     pdf = build_pdf(Page(width=200, height=200), Page(width=200, height=200, drawing=black_square(0, 0, 200)))
-    gray = _image(ThumbnailService.render_pdf_thumbnail(pdf)).convert("L")
-    assert gray.getextrema()[0] > 200
+    darkest, _ = _image(ThumbnailService.render_pdf_thumbnail(pdf)).convert("L").getextrema()
+    assert isinstance(darkest, int) and darkest > 200
 
 
 def test_an_owner_password_only_document_renders():
