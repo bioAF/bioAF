@@ -24,6 +24,13 @@ test.each(["dev", "build"])("`npm run %s` selects Webpack explicitly", (script) 
   expect(args).not.toContain("--turbo");
 });
 
+test("`next dev` does not write agent instruction files into the frontend", () => {
+  // Next 16 writes and restores frontend/AGENTS.md on every `next dev` unless agentRules is false.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const nextConfig = require("../../next.config.js") as { agentRules?: boolean };
+  expect(nextConfig.agentRules).toBe(false);
+});
+
 test("`npm run lint` runs the ESLint CLI, not the removed `next lint`", () => {
   const args = argv("lint");
   expect(args[0]).toBe("eslint");
