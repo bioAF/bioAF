@@ -3,14 +3,17 @@
 TeX (pdfTeX) embeds its Computer Modern math fonts (CMSY, CMMI, CMEX, ...) as Type 1 fonts with no /Encoding and no
 /ToUnicode: the code-to-glyph-name table is the font program's own built-in encoding (``dup 48 /prime put``).
 PDFium does not read those names and reports the raw codes, so a prime (code 48) reads as "0" and a transpose sign
-(latticetop, code 62) as ">". ``builtin_encodings`` reads the built-in encodings of such fonts and maps their glyph
-names to Unicode, per font, so only characters actually drawn in those fonts are corrected; a "0" or ">" in any other
-font is left alone. Runs inside the PDF worker processes, on untrusted PDFs: every failure yields no corrections.
+(latticetop, code 62) as ">".
+
+``add_unicode_maps`` gives each such font dictionary its own /ToUnicode, derived from its program's built-in encoding
+(glyph names through TeX names, the Adobe Glyph List and uniXXXX), in an incremental update appended to the PDF. PDFium
+then maps every character natively, per font dictionary: a dictionary that already has /ToUnicode or /Encoding is
+never changed, and a "0" or ">" in any other font is untouched, even where several dictionaries share one program.
+Runs inside the PDF worker processes, on untrusted PDFs: every failure leaves the PDF unchanged.
 """
 
 from __future__ import annotations
 
-import hashlib
 import io
 import logging
 import re
@@ -19,6 +22,7 @@ logger = logging.getLogger("bioaf.pdf_font_encodings")
 
 MAX_FORM_DEPTH = 8
 MAX_FONTS = 2000
+_NAME_SAFE = set(range(0x21, 0x7F)) - set(b"#()<>[]{}/%")
 _BUILTIN_ENTRY = re.compile(rb"dup\s+(\d{1,3})\s*/([^\s/\[\]{}()<>%]+)\s+put")
 _UNI_NAME = re.compile(r"^(?:uni([0-9A-F]{4})|u([0-9A-F]{4,6}))$")
 
@@ -135,26 +139,22 @@ def glyph_unicode(name: str) -> str | None:
 
 
 def _program_encoding(clear_text: bytes) -> dict[int, str]:
-    """code -> Unicode from a Type 1 program's clear-text built-in encoding, where it differs from the raw code."""
+    """code -> Unicode for every code of a Type 1 program's clear-text built-in encoding with a known glyph name."""
     mapping = {}
     for code_text, name in _BUILTIN_ENTRY.findall(clear_text):
         code = int(code_text)
         text = glyph_unicode(name.decode("latin-1"))
-        if code < 256 and text and text != chr(code):
+        if code < 256 and text:
             mapping[code] = text
     return mapping
 
 
-def program_digest(program: bytes) -> str:
-    """The identity of an embedded font program: SHA-256 of its decoded bytes (PDFium's FPDFFont_GetFontData and
-    pdfminer's FontFile stream data are the same bytes)."""
-    return hashlib.sha256(program).hexdigest()
-
-
-def _font_dictionaries(document, max_pages: int, resolve1):
-    """Every font dictionary reachable from the first ``max_pages`` pages' resources, including Form XObjects'
-    own /Resources (to MAX_FORM_DEPTH levels, each resource dictionary once), at most MAX_FONTS."""
+def _font_references(document, max_pages: int):
+    """(object number or None, font dictionary) for every font reachable from the first ``max_pages`` pages'
+    resources, including Form XObjects' own /Resources (to MAX_FORM_DEPTH levels, each resource dictionary once),
+    at most MAX_FONTS."""
     from pdfminer.pdfpage import PDFPage
+    from pdfminer.pdftypes import PDFObjRef, resolve1
 
     visited: set[int] = set()
     fonts_seen: set[int] = set()
@@ -170,7 +170,7 @@ def _font_dictionaries(document, max_pages: int, resolve1):
                 fonts_seen.add(id(font))
                 if len(fonts_seen) > MAX_FONTS:
                     raise ValueError(f"more than {MAX_FONTS} fonts")
-                yield font
+                yield (ref.objid if isinstance(ref, PDFObjRef) else None), font
         for ref in (resolve1(resources.get("XObject")) or {}).values():
             xobject = resolve1(ref)
             attrs = getattr(xobject, "attrs", None)
@@ -183,37 +183,139 @@ def _font_dictionaries(document, max_pages: int, resolve1):
         yield from walk(page.resources or {}, 0)
 
 
-def builtin_encodings(pdf_bytes: bytes, *, max_pages: int) -> dict[str, dict[int, str]]:
-    """Font program digest (program_digest) -> {code: Unicode} for the simple Type 1 fonts reachable from the first
-    ``max_pages`` pages that have an embedded program and neither /Encoding nor /ToUnicode.
-
-    Keyed by the program itself, not the font name: separate subsets can share a name with different encodings. A
-    program that any other font dictionary uses with its own /Encoding or /ToUnicode gets no corrections."""
-    from pdfminer.pdfdocument import PDFDocument
-    from pdfminer.pdfparser import PDFParser
+def _needs_unicode_map(font: dict) -> dict[int, str] | None:
+    """The built-in encoding to map for a simple Type 1 font with an embedded program and neither /Encoding nor
+    /ToUnicode, when some code's glyph is not the character of its raw code; otherwise None."""
     from pdfminer.pdftypes import PDFStream, resolve1
 
-    found: dict[str, dict[int, str]] = {}
-    mapped_elsewhere: set[str] = set()
+    if getattr(resolve1(font.get("Subtype")), "name", None) not in ("Type1", "MMType1"):
+        return None
+    if "Encoding" in font or "ToUnicode" in font:
+        return None
+    descriptor = resolve1(font.get("FontDescriptor"))
+    program = resolve1(descriptor.get("FontFile")) if isinstance(descriptor, dict) else None
+    if not isinstance(program, PDFStream):
+        return None
+    data = program.get_data()
+    clear_length = resolve1(program.attrs.get("Length1"))
+    mapping = _program_encoding(data[:clear_length] if isinstance(clear_length, int) and clear_length > 0 else data)
+    return mapping if any(text != chr(code) for code, text in mapping.items()) else None
+
+
+def _generation(document, objid: int) -> int:
+    for xref in document.xrefs:
+        try:
+            _, _, generation = xref.get_pos(objid)
+            return int(generation or 0)
+        except KeyError:
+            continue
+    return 0
+
+
+def _pdf_value(document, value) -> bytes:
+    """PDF syntax for a value of a parsed (unresolved) pdfminer object."""
+    from pdfminer.pdftypes import PDFObjRef
+    from pdfminer.psparser import LIT, PSKeyword, PSLiteral
+
+    if isinstance(value, bool):
+        return b"true" if value else b"false"
+    if value is None:
+        return b"null"
+    if isinstance(value, int):
+        return b"%d" % value
+    if isinstance(value, float):
+        return (b"%.6f" % value).rstrip(b"0").rstrip(b".") or b"0"
+    if isinstance(value, PSLiteral):
+        name = value.name if isinstance(value.name, bytes) else str(value.name).encode("latin-1")
+        return b"/" + b"".join(bytes([c]) if c in _NAME_SAFE else b"#%02X" % c for c in name)
+    if isinstance(value, PSKeyword):
+        raise ValueError("keyword in a font dictionary")
+    if isinstance(value, bytes):
+        return b"<" + value.hex().encode() + b">"
+    if isinstance(value, str):
+        return b"<" + value.encode("latin-1").hex().encode() + b">"
+    if isinstance(value, PDFObjRef):
+        return b"%d %d R" % (value.objid, _generation(document, value.objid))
+    if isinstance(value, list):
+        return b"[" + b" ".join(_pdf_value(document, v) for v in value) + b"]"
+    if isinstance(value, dict):
+        return (
+            b"<<"
+            + b"".join(_pdf_value(document, LIT(k)) + b" " + _pdf_value(document, v) for k, v in value.items())
+            + b">>"
+        )
+    raise ValueError(f"unsupported value {type(value).__name__}")
+
+
+def _to_unicode_cmap(mapping: dict[int, str]) -> bytes:
+    entries = sorted(mapping.items())
+    blocks = []
+    for start in range(0, len(entries), 100):
+        chunk = entries[start : start + 100]
+        lines = b"\n".join(
+            b"<%02X> <%s>" % (code, text.encode("utf-16-be").hex().upper().encode()) for code, text in chunk
+        )
+        blocks.append(b"%d beginbfchar\n" % len(chunk) + lines + b"\nendbfchar")
+    return (
+        b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /BioafBuiltin def\n/CMapType 2 def\n"
+        b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+        + b"\n".join(blocks)
+        + b"\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    )
+
+
+def add_unicode_maps(pdf_bytes: bytes, *, max_pages: int) -> bytes:
+    """``pdf_bytes`` with an incremental update giving each eligible font dictionary (see module doc) reachable from
+    the first ``max_pages`` pages its own /ToUnicode; the original bytes when there is none, or on any failure
+    (including encrypted documents and fonts that are not indirect objects)."""
+    from pdfminer.pdfdocument import PDFDocument
+    from pdfminer.pdfparser import PDFParser
+
     try:
         document = PDFDocument(PDFParser(io.BytesIO(pdf_bytes)))
-        for font in _font_dictionaries(document, max_pages, resolve1):
-            subtype = getattr(font.get("Subtype"), "name", None)
-            descriptor = resolve1(font.get("FontDescriptor")) or {}
-            program = resolve1(descriptor.get("FontFile")) if isinstance(descriptor, dict) else None
-            if subtype not in ("Type1", "MMType1") or not isinstance(program, PDFStream):
-                continue
-            data = program.get_data()
-            digest = program_digest(data)
-            if "Encoding" in font or "ToUnicode" in font:
-                mapped_elsewhere.add(digest)
-                continue
-            clear_length = resolve1(program.attrs.get("Length1"))
-            clear = data[:clear_length] if isinstance(clear_length, int) and clear_length > 0 else data
-            mapping = _program_encoding(clear)
-            if mapping:
-                found[digest] = mapping
-    except Exception as exc:  # untrusted input: an unreadable font table means no corrections
-        logger.info("Font encodings not read: %s", exc)
-        return {}
-    return {digest: mapping for digest, mapping in found.items() if digest not in mapped_elsewhere}
+        if document.encryption:
+            return pdf_bytes
+        patches: dict[int, tuple[dict, dict[int, str]]] = {}
+        for objid, font in _font_references(document, max_pages):
+            mapping = _needs_unicode_map(font)
+            if mapping and objid is not None:
+                patches[objid] = (font, mapping)
+        if not patches:
+            return pdf_bytes
+        trailer = document.xrefs[0].get_trailer() if document.xrefs else {}
+        previous = re.findall(rb"startxref\s+(\d+)", pdf_bytes[-2048:])
+        if not previous or "Root" not in trailer:
+            return pdf_bytes
+        next_id = max(
+            [int(trailer.get("Size", 0))] + [objid + 1 for xref in document.xrefs for objid in xref.get_objids()]
+        )
+        out = bytearray(pdf_bytes if pdf_bytes.endswith(b"\n") else pdf_bytes + b"\n")
+        offsets: dict[int, tuple[int, int]] = {}
+        for objid, (font, mapping) in sorted(patches.items()):
+            cmap = _to_unicode_cmap(mapping)
+            cmap_id, next_id = next_id, next_id + 1
+            offsets[cmap_id] = (len(out), 0)
+            out += b"%d 0 obj\n<< /Length %d >>\nstream\n" % (cmap_id, len(cmap)) + cmap + b"\nendstream\nendobj\n"
+            generation = _generation(document, objid)
+            body = dict(font)
+            offsets[objid] = (len(out), generation)
+            out += (
+                b"%d %d obj\n" % (objid, generation)
+                + _pdf_value(document, body)[:-2]
+                + b" /ToUnicode %d 0 R>>\nendobj\n" % cmap_id
+            )
+        xref_at = len(out)
+        out += b"xref\n"
+        for objid in sorted(offsets):
+            offset, generation = offsets[objid]
+            out += b"%d 1\n%010d %05d n \n" % (objid, offset, generation)
+        extra = b"".join(
+            b" /" + key.encode() + b" " + _pdf_value(document, trailer[key])
+            for key in ("Root", "Info", "ID")
+            if key in trailer
+        )
+        out += b"trailer\n<< /Size %d /Prev %s%s >>\nstartxref\n%d\n%%%%EOF\n" % (next_id, previous[-1], extra, xref_at)
+        return bytes(out)
+    except Exception as exc:  # untrusted input: anything unexpected leaves the PDF as it was
+        logger.info("Font Unicode maps not added: %s", exc)
+        return pdf_bytes

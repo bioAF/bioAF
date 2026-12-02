@@ -13,7 +13,7 @@ import re
 from datetime import date
 from typing import Any
 
-from app.services.pdf_font_encodings import builtin_encodings
+from app.services.pdf_font_encodings import add_unicode_maps
 from app.services.pdfium_access import open_pdf, page_text
 
 logger = logging.getLogger("bioaf.literature.extraction")
@@ -94,6 +94,21 @@ def metadata_from_worker(raw: bytes) -> dict[str, Any]:
     return decoded
 
 
+def _with_unicode_maps(pdf_bytes: bytes) -> bytes:
+    """The PDF with /ToUnicode maps for TeX math fonts (pdf_font_encodings), or the original when the update adds
+    nothing or PDFium cannot open the result."""
+    readable = add_unicode_maps(pdf_bytes, max_pages=MAX_TEXT_PAGES)
+    if readable is pdf_bytes:
+        return pdf_bytes
+    try:
+        with open_pdf(readable) as doc:
+            len(doc)
+    except Exception as e:
+        logger.info("Font Unicode update not readable, using the original PDF: %s", e)
+        return pdf_bytes
+    return readable
+
+
 def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
     """Open a PDF in-memory and return a metadata dict with the keys this
     feature consumes. All keys are optional; missing fields return None.
@@ -106,7 +121,7 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
     """
     result = empty_metadata()
     try:
-        with open_pdf(pdf_bytes) as doc:
+        with open_pdf(_with_unicode_maps(pdf_bytes)) as doc:
             page_count = len(doc)
             result["page_count"] = page_count
             meta = doc.get_metadata_dict()
@@ -131,9 +146,8 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
             # cite the page when full text is included (ADR-057 / spec-automation).
             head_pages = []
             marked_pages = []
-            font_encodings = builtin_encodings(pdf_bytes, max_pages=MAX_TEXT_PAGES) if page_count else {}
             for i in range(min(page_count, MAX_TEXT_PAGES)):
-                text = page_text(doc, i, font_encodings)
+                text = page_text(doc, i)
                 head_pages.append(text)
                 marked_pages.append(f"[Page {i + 1}]\n{text}")
             head_text = "\n".join(head_pages)

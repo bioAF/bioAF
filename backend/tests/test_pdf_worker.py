@@ -513,3 +513,20 @@ async def test_a_caller_cancelled_while_waiting_for_memory_releases_its_waiting_
     holder.cancel()
     await asyncio.gather(holder, return_exceptions=True)
     assert pdf_worker.reserved_memory() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_form", [False, True], ids=["page-resources", "form-xobject"])
+@pytest.mark.parametrize(
+    ("other_font", "expected"),
+    [
+        ("symbol_shared_prime", "p\u2032 and other: \u2032"),
+        ("symbol_shared_zero", "p\u2032 and other: 0"),
+    ],
+    ids=["explicit-prime", "genuine-zero"],
+)
+async def test_font_dictionaries_sharing_one_program_each_keep_their_own_mapping(in_form, other_font, expected):
+    # Both dictionaries embed the same program (code 48 = prime); only the other one has a /ToUnicode.
+    runs = (("text", "p"), ("symbol", "0"), ("text", " and other: "), (other_font, "0"))
+    text = (await upload_service.parse_in_worker(build_pdf(Page(runs=runs, runs_in_form=in_form))))["full_text"]
+    assert expected in text

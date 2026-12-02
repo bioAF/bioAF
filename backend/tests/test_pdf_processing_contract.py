@@ -165,6 +165,15 @@ def test_math_symbols_inside_a_form_xobject_keep_their_meaning():
     assert "p\u2032 and genuine zero: 0 d(z)\u22a4q(x)" in text
 
 
+def test_an_unreadable_font_update_falls_back_to_the_original_pdf(monkeypatch):
+    from app.services.literature import extraction
+
+    monkeypatch.setattr(extraction, "add_unicode_maps", lambda pdf_bytes, max_pages: b"%PDF-1.4 broken")
+    result = extract_pdf_metadata(build_pdf("Still readable text", metadata={"Title": "Fallback"}))
+    assert result["title"] == "Fallback"
+    assert "Still readable text" in result["full_text"]
+
+
 def test_genuine_zeros_and_comparisons_beside_math_symbols_are_unchanged():
     text = extract_pdf_metadata(build_pdf(_MATH))["full_text"]
     assert "Genuine values: a > 0 and b = 10 > 9" in text

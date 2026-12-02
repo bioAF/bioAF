@@ -51,7 +51,15 @@ class Page:
 SYMBOL_FONT_ENCODING = {0x30: "prime", 0x3E: "latticetop", 0x3F: "perpendicular", 0x00: "minus", 0x31: "infinity"}
 # The second CMSY10 subset: a different program (different glyph set) that also carries its own /ToUnicode.
 MAPPED_SYMBOL_FONT_ENCODING = {0x30: "prime", 0x31: "infinity"}
-_RUN_FONTS = {"symbol": b"F2", "math_italic": b"F3", "symbol_mapped": b"F4"}
+# "symbol_shared_prime" / "symbol_shared_zero": two more font dictionaries sharing the "symbol" font's embedded program
+# (same FontFile stream), whose own /ToUnicode maps code 48 to the prime (F5) or to the digit zero (F6).
+_RUN_FONTS = {
+    "symbol": b"F2",
+    "math_italic": b"F3",
+    "symbol_mapped": b"F4",
+    "symbol_shared_prime": b"F5",
+    "symbol_shared_zero": b"F6",
+}
 
 
 @dataclass
@@ -220,17 +228,21 @@ def _type1_program(name: str, encoding: dict[int, str]) -> tuple[bytes, bytes, b
     return clear, _t1_encrypt(b"\0\0\0\0" + private, 55665), (b"0" * 64 + b"\n") * 8 + b"cleartomark\n"
 
 
-def _embedded_type1(w: "_Writer", subset_name: bytes, encoding: dict[int, str], extra: bytes = b"") -> int:
-    clear, binary, trailer = _type1_program("CMSY10", encoding)
-    program = clear + binary + trailer
-    file_num = w.reserve()
-    w.set(
-        file_num,
-        b"<< /Length %d /Length1 %d /Length2 %d /Length3 %d >>\nstream\n"
-        % (len(program), len(clear), len(binary), len(trailer))
-        + program
-        + b"\nendstream",
-    )
+def _embedded_type1(
+    w: "_Writer", subset_name: bytes, encoding: dict[int, str], extra: bytes = b"", file_num: int | None = None
+) -> tuple[int, int]:
+    """(font dictionary, FontFile stream) objects; ``file_num`` shares an existing program instead of embedding one."""
+    if file_num is None:
+        clear, binary, trailer = _type1_program("CMSY10", encoding)
+        program = clear + binary + trailer
+        file_num = w.reserve()
+        w.set(
+            file_num,
+            b"<< /Length %d /Length1 %d /Length2 %d /Length3 %d >>\nstream\n"
+            % (len(program), len(clear), len(binary), len(trailer))
+            + program
+            + b"\nendstream",
+        )
     descriptor = w.reserve()
     w.set(
         descriptor,
@@ -244,7 +256,7 @@ def _embedded_type1(w: "_Writer", subset_name: bytes, encoding: dict[int, str], 
         + b" ".join(b"500" for _ in range(64))
         + b"] /FontDescriptor %d 0 R%s >>" % (descriptor, extra),
     )
-    return font
+    return font, file_num
 
 
 def _stream(w: "_Writer", data: bytes, extra: bytes = b"") -> int:
@@ -278,7 +290,7 @@ def build_pdf(
     fonts = b"/F1 %d 0 R" % font
     run_fonts = fonts
     if any(page.runs for page in page_objects):
-        symbol = _embedded_type1(w, b"ABCDEF+CMSY10", SYMBOL_FONT_ENCODING)
+        symbol, symbol_program = _embedded_type1(w, b"ABCDEF+CMSY10", SYMBOL_FONT_ENCODING)
         cmap = (
             b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Test def /CMapType 2 def\n"
             b"1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfchar <41> <D835DC65> endbfchar\n"
@@ -295,10 +307,27 @@ def build_pdf(
             b"1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfrange <00> <FF> <0000> endbfrange\n"
             b"endcmap CMapName currentdict /CMap defineresource pop end end"
         )
-        mapped = _embedded_type1(
+        mapped, _ = _embedded_type1(
             w, b"GHIJKL+CMSY10", MAPPED_SYMBOL_FONT_ENCODING, b" /ToUnicode %d 0 R" % _stream(w, identity)
         )
-        run_fonts = fonts + b" /F2 %d 0 R /F3 %d 0 R /F4 %d 0 R" % (symbol, italic, mapped)
+        prime_map = (
+            b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Prime def /CMapType 2 def\n"
+            b"1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfchar <30> <2032> endbfchar\n"
+            b"endcmap CMapName currentdict /CMap defineresource pop end end"
+        )
+        shared_prime, _ = _embedded_type1(
+            w, b"ABCDEF+CMSY10", {}, b" /ToUnicode %d 0 R" % _stream(w, prime_map), file_num=symbol_program
+        )
+        shared_zero, _ = _embedded_type1(
+            w, b"ABCDEF+CMSY10", {}, b" /ToUnicode %d 0 R" % _stream(w, identity), file_num=symbol_program
+        )
+        run_fonts = fonts + b" /F2 %d 0 R /F3 %d 0 R /F4 %d 0 R /F5 %d 0 R /F6 %d 0 R" % (
+            symbol,
+            italic,
+            mapped,
+            shared_prime,
+            shared_zero,
+        )
 
     kids: list[int] = []
     for page in page_objects:
