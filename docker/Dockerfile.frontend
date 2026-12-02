@@ -9,6 +9,8 @@ COPY . .
 ARG NEXT_PUBLIC_API_URL=""
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 RUN npm run build
+# The build compiles dependencies into its chunks and drops their license files; the image ships their notices instead.
+RUN node scripts/third-party-notices.js /app /app/THIRD_PARTY_NOTICES.txt
 
 # Development target (docker/docker-compose.dev.yml): npm, a shell and the full source tree for `npm run dev`.
 # Never the production image; it runs as the base image's unprivileged node user.
@@ -42,6 +44,7 @@ RUN echo "security refresh: ${SECURITY_REFRESH:-unset}" && apk upgrade --no-cach
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public* ./public/
+COPY --from=builder /app/THIRD_PARTY_NOTICES.txt ./THIRD_PARTY_NOTICES.txt
 
 # The only path the server writes: the Next.js cache, private to the service identity.
 RUN install -d -o 65532 -g 65532 -m 0700 /app/.next/cache

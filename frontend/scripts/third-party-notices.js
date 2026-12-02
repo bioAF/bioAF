@@ -52,7 +52,8 @@ function buildNotices(appDir) {
   });
   const header =
     "bioAF frontend: third-party software notices\n\n" +
-    "The bioAF web frontend includes the following third-party packages, each under its own license.\n" +
+    "The bioAF web frontend is built from the following third-party packages, each under its own license.\n" +
+    "Parts of them are compiled into this image; packages the build does not use may also be listed.\n" +
     `Packages: ${packages.length}\n`;
   return `${header}\n${sections.join("\n")}`;
 }
