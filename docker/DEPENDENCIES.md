@@ -75,6 +75,16 @@ recorded pin. Dependabot also proposes Dockerfile and Compose updates; such a pu
 the upstream release notes and changelog, run the image builds and smoke checks, and record the evidence in the pull
 request.
 
+### Distribution packages in service images
+
+A pinned base digest freezes its Debian or Alpine packages at the base's build date. The backend application stage
+runs `apt-get upgrade` and the frontend runner runs `apk upgrade`, so every build carries the security updates
+published since. `tests/integration/service_image_packages.sh` (Build workflow) checks floors for fixes known to be
+newer than the pinned bases; raise a floor when a reviewed fix lands, and drop it once the base itself carries the
+fix. The same script keeps the service images free of package managers their processes never run (global pip in the
+backend, npm/npx/corepack/yarn in the frontend runner) and of cairo and gdk-pixbuf, which WeasyPrint does not load.
+Work node and notebook/analysis images are user machines and keep their tools.
+
 Terraform is verified twice before extraction: `SHA256SUMS` must carry a valid signature whose primary key is
 HashiCorp Security's `C874011F0AB405110D02105534365D9472D7468F` (committed as
 `backend/release-keys/hashicorp-security.asc`), and the archive must match both that list and the recorded hash.
