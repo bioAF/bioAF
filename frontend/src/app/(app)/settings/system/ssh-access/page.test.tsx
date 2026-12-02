@@ -96,6 +96,7 @@ test("Save changes sends the draft with its version; Apply changes applies that 
       base_version: 2,
     }),
   );
+  await within(section).findByText("Changes saved. They take effect when you apply them.");
   fireEvent.click(within(section).getByRole("button", { name: "Apply changes" }));
   await waitFor(() =>
     // The draft just saved (version 3) is what gets applied.

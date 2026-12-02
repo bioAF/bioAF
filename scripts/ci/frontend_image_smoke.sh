@@ -82,6 +82,37 @@ for target in "direct $direct" "ingress $ingress"; do
   expect "$base" "$label" /login 200
 done
 
+# Both PDF viewers start pdf.js's worker from new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url), which
+# the Webpack build emits under /_next/static/media (frontend/DEPENDENCIES.md). The client bundle must name the
+# emitted file, and the server and nginx must serve it as JavaScript from this origin: a bundler that handles the
+# URL differently fails here rather than only in a browser.
+workers=$(docker exec "$run-frontend" sh -c 'cd /app/.next/static/media && ls pdf.worker.min.*.mjs' 2>/dev/null || true)
+if [ -z "$workers" ]; then
+  echo "::error::the build emitted no pdf.js worker under /_next/static/media"
+  failed=1
+fi
+for worker in $workers; do
+  if docker exec "$run-frontend" grep -rqF "$worker" /app/.next/static/chunks; then
+    echo "ok   the client bundle loads the pdf.js worker $worker"
+  else
+    echo "::error::no client chunk references the emitted pdf.js worker $worker"
+    failed=1
+  fi
+  for target in "direct $direct" "ingress $ingress"; do
+    label=${target%% *}
+    base=${target#* }
+    path="/_next/static/media/$worker"
+    got=$(curl -sk -o /dev/null -w '%{http_code} %{content_type}' --max-time 10 "$base$path" || echo 000)
+    case "$got" in
+      "200 application/javascript"* | "200 text/javascript"*) echo "ok   $label $path -> $got" ;;
+      *)
+        echo "::error::$label $path returned '$got', expected 200 with a JavaScript content type"
+        failed=1
+        ;;
+    esac
+  done
+done
+
 # The serving process (the container's only one; Next renames it next-server) runs as the service identity
 # (plan 05), read from the kernel, not the image config.
 identity=$(docker top "$run-frontend" -o pid,uid,gid,args | awk 'NR == 2 {print $2 ":" $3}')

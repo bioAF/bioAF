@@ -5,12 +5,51 @@ installer uses the lock strictly:
 
 | Consumer | Command |
 | --- | --- |
-| Frontend image (`docker/Dockerfile.frontend`) | `npm ci` on `node:20-alpine` |
-| CI lint, contracts, types and tests (`.github/workflows/ci.yml`) | `npm ci` on Node 20 |
-| Manual development | `npm ci` on Node 20 |
+| Frontend image (`docker/Dockerfile.frontend`) | `npm ci` on `node:24.22.3-alpine3.24` (pinned by digest in `docker/image-inputs.json`) |
+| CI lint, contracts, types and tests (`.github/workflows/ci.yml`) | `npm ci` on Node 24 (`actions/setup-node` selects the latest 24.x) |
+| Manual development | `npm ci` on Node 24 |
 
-`npm ci` fails when the lock does not match `package.json`; it never rewrites the lock. Use Node 20 locally too: a
+`npm ci` fails when the lock does not match `package.json`; it never rewrites the lock. Use Node 24 locally too: a
 newer npm can rewrite the lock's format without changing any selection.
+
+## Framework, React and lint
+
+Next.js 16 (Active LTS since 2025-10-21; its policy keeps a major in Maintenance LTS for two years after release) with
+React and React DOM 19, `@types/react`/`@types/react-dom` 19, ESLint 10 and `eslint-config-next` 16. Next.js 15
+security releases end 2027-01-31 ([support policy](https://nextjs.org/support-policy)). Next.js 16 requires Node
+`>=20.9.0`; the image and CI run Node 24.
+
+- **Bundler.** `npm run dev` and `npm run build` pass `--webpack`. Next.js 16 defaults to Turbopack, and both PDF
+  viewers resolve their pdf.js worker with `new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url)`, which
+  Webpack emits as `.next/static/media/pdf.worker.min.<hash>.mjs`. Changing bundler needs its own proof that both
+  viewers still load that worker (`scripts/ci/frontend_image_smoke.sh` checks the emitted asset is served).
+- **React.** The App Router renders with the React canary bundled in `next`, so the declared React matches it (19).
+  `react-is` is declared at the same version: it is a Recharts peer, Recharts uses it to flatten fragments among
+  chart children, and the copy hoisted for `prop-types` (16) does not recognize React 19 elements, so fragment-wrapped
+  children such as `<Cell>` were dropped. Keep `react-is` on React's major
+  (`tests/consistency/rechartsReactIs.test.tsx`).
+- **Lint.** `next lint` no longer exists, and `next build` no longer lints; `npm run lint` runs `eslint src` with
+  `eslint.config.mjs` (Next core-web-vitals flat config). eslint-plugin-react-hooks 7 recommends the React Compiler
+  rules; they are off until adopting them is its own change, so the hook rules match those before the upgrade.
+
+### ESLint peer allowance
+
+`eslint-config-next` 16.4.6 depends on three plugins whose declared `eslint` peer range stops before 10:
+
+| Plugin (under `eslint-config-next`) | Declared `eslint` peer |
+| --- | --- |
+| `eslint-plugin-react` 7.37.5 | `^3 \|\| ^4 \|\| ^5 \|\| ^6 \|\| ^7 \|\| ^8 \|\| ^9.7` |
+| `eslint-plugin-jsx-a11y` 6.10.2 | `^3 \|\| ^4 \|\| ^5 \|\| ^6 \|\| ^7 \|\| ^8 \|\| ^9` |
+| `eslint-plugin-import` 2.32.0 | `^2 \|\| ^3 \|\| ^4 \|\| ^5 \|\| ^6 \|\| ^7.2.0 \|\| ^8 \|\| ^9` |
+
+npm resolves them against ESLint 10 with `npm warn ERESOLVE overriding peer dependency` (no `--force` or
+`legacy-peer-deps`), and `npm ls --all` exits 1 listing exactly these three edges as invalid. Next documents the gap
+and wraps the plugins' rules for ESLint 10. This is the only accepted peer conflict (owner approval 2026-12-01; ESLint
+9 reached end of life 2026-08-06): any other invalid edge, or an install failure, is a defect.
+`tests/consistency/lintRules.test.ts` runs the real CLI and fails if a rule from any of these plugins stops reporting.
+It is not a security exception and does not appear in `.github/security-exceptions.json`. Review it whenever ESLint,
+`eslint-config-next` or one of these plugins changes, and remove this section when their releases declare the
+installed ESLint and `npm ls --all` exits 0.
 
 ## Changing dependencies
 
@@ -41,38 +80,38 @@ Remove a floor only when every parent's declared range excludes the vulnerable v
 | Override | Advisories it closes | Parent whose range permits the vulnerable version |
 | --- | --- | --- |
 | `handlebars` `^4.7.10` | GHSA-8r5x-fm3f-whwj, GHSA-p8wg-vrv2-v86f, GHSA-xw65-4hp5-5hc7 and the 4.7.9 set | `ts-jest` (development) |
-| `flatted` `^3.4.2` | GHSA-rf6f-7fwh-wjgh | `eslint` via `flat-cache` (development) |
+| `flatted` `^3.4.2` | GHSA-rf6f-7fwh-wjgh | `eslint` via `flat-cache`; `flat-cache` 6 (ESLint 10) now declares `^3.4.2` itself, so this floor can go once no other parent admits an older release (development) |
 | `picomatch@^2.0.0` `^2.3.2`, `picomatch@^4.0.0` `^4.0.4` | GHSA-c2c7-rcm5-vvqj, GHSA-3v7f-55p6-f55p | `jest`, `micromatch`, `fdir` (development) |
 | `glob@^10.0.0` `^10.5.0` | GHSA-5j98-mcp5-4vw2 | none today; kept for any future glob 10 consumer (development) |
 | `@jest/reporters`, `jest-config`, `jest-runtime`: `glob` `^14.0.2` | GHSA-3g3m-2fjr-6pw4, and GHSA-g3hv-75wg-m249 through glob 13's `minimatch ^10.2.2` | Jest 30.5 declares `glob ^13.0.6` (development) |
 | `test-exclude`: `glob` `^14.0.2`, `minimatch` `^11.0.1` | GHSA-3g3m-2fjr-6pw4, GHSA-g3hv-75wg-m249 | `test-exclude` 7 declares `glob ^10.4.1`, `minimatch ^10.2.2` (development) |
 | `@typescript-eslint/typescript-estree`: `minimatch` `^11.0.1` | GHSA-g3hv-75wg-m249 | `typescript-estree` 8.x declares `minimatch ^10.2.2` (development) |
-| `postcss@<8.5.23` `^8.5.23` | GHSA-fxqj-rqcc-2cmp | `next` pins `postcss` 8.4.31 exactly (runtime build) |
+| `postcss@<8.5.23` `^8.5.23` | GHSA-fxqj-rqcc-2cmp | Next.js 15 pinned `postcss` 8.4.31 exactly; Next.js 16.4 pins 8.5.23, so the floor now matches no `next` copy and only guards peer ranges such as `autoprefixer` `^8.1.0` (runtime build) |
 | `dompurify` `^3.4.18` | GHSA-cg2g-xh64-v4q7, GHSA-mrv2-3pqr-j5jr, GHSA-c6gr-qvv4-5v3f, GHSA-6688-9rhm-gjv2, GHSA-55q2-fjhq-7xh7 | `jspdf` optional `^3.3.1` (runtime) |
 | `fflate` `^0.8.3` | GHSA-px8p-9vwx-vf98 | `jspdf` `^0.8.1` (runtime) |
 | `sharp` `^0.35.5` | GHSA-wq5f-xc86-pv6w, GHSA-rgj7-g3m4-5g8c | `next` optional `^0.34.3 \|\| ^0.35.5` (runtime) |
 | `source-map-js` `^1.2.2` | GHSA-68fv-2mgg-jv7q | `postcss` `^1.2.0` on older 8.5 releases, which the `postcss` floor still admits (runtime build) |
 | `ws` `^8.21.0` | GHSA-96hv-2xvq-fx4p, GHSA-58qx-3vcg-4xpx | `jsdom` (development) |
 | `brace-expansion@^1.1.7` `^1.1.21`, `@^2.0.2` `^2.1.7`, `@^5.0.2` `^5.0.12` | GHSA-q2hr-2g5m-vwhr | `minimatch` 3.x, 5.x/9.x, 10.x (development) |
-| `js-yaml@^3.13.1` `^3.15.2`, `js-yaml@^4.1.0` `^4.3.2` | GHSA-2883-xcg3-v3hh | `@istanbuljs/load-nyc-config`, `@eslint/eslintrc`, `@redocly/openapi-core` (development) |
+| `js-yaml@^3.13.1` `^3.15.2`, `js-yaml@^4.1.0` `^4.3.2` | GHSA-2883-xcg3-v3hh | `@istanbuljs/load-nyc-config`, `@redocly/openapi-core` (development) |
 | `browserslist` `^4.28.9` | GHSA-73wf-gq98-2v4g | `autoprefixer`, `@babel/helper-compilation-targets` (development build) |
 | `baseline-browser-mapping` `^2.11.0` | GHSA-w5vr-8v7q-w6rv | `browserslist` `^2.10.44` (development build) |
 | `postcss-selector-parser@<6.1.5` `^6.1.5` | GHSA-rj75-hqrm-r3gf, GHSA-w9m9-85wc-3x92 | `@tailwindcss/typography` pins `6.0.10` exactly; `tailwindcss` and `postcss-nested` `^6.1.1` (development build) |
 | `es-toolkit` `^1.51.0` | GHSA-9qjg-mfqr-5gqq (AIKIDO-2026-523264, `es-toolkit/compat` path writes through `constructor.prototype`) | `recharts` `^1.39.3` (runtime) |
-| `@ungap/structured-clone` `^1.3.1` | AIKIDO-2026-11068 (`deserialize` constructs any global by name) | `mdast-util-to-hast` `^1.0.0` under `react-markdown` (runtime); `jest-worker` `^1.3.0` (test tooling); `eslint` 8 `^1.2.0` (development) |
+| `@ungap/structured-clone` `^1.3.1` | AIKIDO-2026-11068 (`deserialize` constructs any global by name) | `mdast-util-to-hast` `^1.0.0` under `react-markdown` (runtime); `jest-worker` `^1.3.0` (test tooling) |
 | `style-to-object@1.0.14`: `inline-style-parser` `^0.2.9` | AIKIDO-2026-866435 (comment-stripping regular expression) | `style-to-object` 1.0.14 pins `0.2.7` exactly, and `style-to-js` 1.1.21 pins that `style-to-object` exactly, under `react-markdown` > `hast-util-to-jsx-runtime` (runtime) |
 
-The direct `next` and `eslint-config-next` declarations are held at `^15.5.29` (GHSA-2464-fhr4-w9xw,
-GHSA-p3m5-59mp-jv5r, GHSA-2xp9-vwfh-vxw4, GHSA-p293-qw3h-jr36, GHSA-4jqv-mc3x-m676, GHSA-mcj8-r9mp-w47p), and the direct
-`postcss` declaration at `^8.5.33`, whose own range requires `source-map-js` `^1.2.2`.
+The direct `next` and `eslint-config-next` declarations are held at `^16.4.6`, a supported major (below), above every
+advisory 15.5.29 closed (GHSA-2464-fhr4-w9xw, GHSA-p3m5-59mp-jv5r, GHSA-2xp9-vwfh-vxw4, GHSA-p293-qw3h-jr36,
+GHSA-4jqv-mc3x-m676, GHSA-mcj8-r9mp-w47p). The direct `postcss` declaration is held at `^8.5.33`, whose own range
+requires `source-map-js` `^1.2.2`.
 
 The direct `pdfjs-dist` declaration is held at `^6.5.438`. Both viewers parse untrusted PDFs (user uploads and
 publisher papers); 6.3.289 and 6.4.299 fix CSS injection through font family names, super-linear regular expressions
 and cyclic `Parent` walks (Aikido AIKIDO-2026-169371, AIKIDO-2026-990697), and 6.2.108 already closed
 GHSA-hq66-cqwq-w95j. Its optional `@napi-rs/canvas` `^1.0.13` keeps the canvas parent and every platform binary at
 one version above the 1.0.7 fix (AIKIDO-2026-687599); canvas is only loaded when pdf.js runs in Node, never in the
-browser. pdf.js 6.5 declares Node `>=22.13.0`; the Node 20 runtime still installs and builds it because npm does not
-enforce engines here, and the browser build needs nothing Node 20 lacks.
+browser. pdf.js 6.5 declares Node `>=22.13.0 || >=24`, which the Node 24 build and runtime satisfy.
 `src/__tests__/pdf-parser-bounds.test.ts` runs the real parser against malformed files with a deadline.
 
 The direct `recharts` declaration is held at `^3.11.1` (AIKIDO-2026-172842, Sankey depth recursion, fixed in

@@ -187,6 +187,7 @@ test("a late template detail for an earlier choice never sets the version", asyn
 
   fireEvent.change(within(dialog).getByRole("combobox", { name: "Experiment" }), { target: { value: "43" } });
   await within(dialog).findByText("b43.h5ad");
+  await within(dialog).findByText(/1 file selected/);
   fireEvent.click(within(dialog).getByRole("button", { name: "Launch Jupyter" }));
   await waitFor(() => expect(mockPost).toHaveBeenCalled());
   expect(lastPost()).toMatchObject({ environment_version_id: 21, image_uri: "img:2:21" });

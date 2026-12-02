@@ -3,6 +3,8 @@ const { version } = require("./package.json");
 
 const nextConfig = {
   output: "standalone",
+  // Next 16's `next dev` otherwise writes and keeps restoring a generated AGENTS.md in this directory.
+  agentRules: false,
   // No page uses next/image, so the server-side optimizer (/_next/image, which fetches and decodes images with
   // sharp) is attack surface with no consumer. Disabled, the server answers it 404 before reading any parameter.
   // scripts/ci/frontend_image_smoke.sh checks that directly and through nginx.
