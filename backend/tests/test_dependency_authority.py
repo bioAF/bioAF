@@ -160,6 +160,29 @@ def test_development_tools_are_not_runtime_dependencies():
     assert not set(_dev()) & set(_runtime())
 
 
+# ── the AGPL/commercial PyMuPDF stack is not distributed ──
+
+# PyMuPDF (with its bundled MuPDF) is licensed AGPL-3.0 or under an Artifex commercial licence, and from 2.x it
+# requires pymupdf4llm and pymupdf-layout. The owner chose to replace the whole stack: pdfplumber/pdfminer.six
+# extract literature text and pypdfium2 renders plot thumbnails. None of these may return through a declaration,
+# a transitive selection or an import.
+PYMUPDF_STACK = {"pymupdf", "pymupdf4llm", "pymupdf-layout", "pymupdfb"}
+PYMUPDF_MODULES = {"fitz", "pymupdf", "pymupdf4llm", "pymupdf_layout"}
+
+
+def test_the_pymupdf_stack_is_neither_declared_nor_locked():
+    declared = set(_runtime()) | set(_dev())
+    locked = {canonicalize_name(p["name"]) for p in _lock()["package"]}
+    assert not declared & PYMUPDF_STACK
+    assert not locked & PYMUPDF_STACK
+
+
+def test_nothing_imports_the_pymupdf_stack():
+    roots = [BACKEND / "app", BACKEND / "alembic", BACKEND / "tests", BACKEND / "scripts"]
+    imported = {m.split(".", 1)[0] for m in _imported_modules([r for r in roots if r.is_dir()])}
+    assert not imported & PYMUPDF_MODULES
+
+
 # ── every direct import is declared where it runs ──
 
 

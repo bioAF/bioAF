@@ -118,6 +118,17 @@ def test_lines_on_a_page_keep_their_order():
     assert text.index("alpha") < text.index("beta") < text.index("gamma")
 
 
+def test_a_hyphenated_line_break_keeps_its_hyphen_and_break():
+    result = extract_pdf_metadata(build_pdf("an excess of false posi-\ntives which can\nreduce reproducibility"))
+    assert "posi-\ntives which can\nreduce reproducibility" in result["full_text"]
+
+
+def test_extracted_text_uses_plain_newlines_and_no_marker_characters():
+    result = extract_pdf_metadata(build_pdf("line one\nline two-\nwrapped", "page two"))
+    for unwanted in ("\r", "\ufffe", "\x02", "\x00"):
+        assert unwanted not in result["full_text"]
+
+
 def test_only_the_first_twenty_pages_are_kept_but_all_are_counted():
     pages = [f"Content unique to page number {n} here." for n in range(1, 26)]
     result = extract_pdf_metadata(build_pdf(*pages))
@@ -216,6 +227,12 @@ def test_a_rotated_page_renders_in_its_displayed_orientation():
     image = _image(ThumbnailService.render_pdf_thumbnail(build_pdf(Page(width=200, height=100, rotate=90))))
     assert abs(image.size[0] - 208) <= 1
     assert abs(image.size[1] - 417) <= 1
+
+
+def test_a_rotated_large_page_is_capped_on_its_displayed_long_edge():
+    image = _image(ThumbnailService.render_pdf_thumbnail(build_pdf(Page(width=2000, height=1000, rotate=90))))
+    assert abs(image.size[0] - 640) <= 1
+    assert abs(image.size[1] - 1280) <= 1
 
 
 def test_the_thumbnail_is_opaque_and_shows_the_first_page_drawing():

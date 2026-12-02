@@ -9,11 +9,13 @@ blocking the async event loop.
 """
 
 import asyncio
+import io
 import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.platform.platform_config_service import PlatformConfigService
+from app.services.pdfium_access import open_pdf
 
 logger = logging.getLogger("bioaf.thumbnail_service")
 
@@ -30,22 +32,24 @@ class ThumbnailService:
         Returns PNG bytes, or None if rendering fails.
         """
         try:
-            import fitz
-
-            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-            if doc.page_count == 0:
-                doc.close()
-                return None
-
-            page = doc[0]
-            # Scale so the longest edge fits THUMBNAIL_MAX_DIM
-            rect = page.rect
-            scale = min(THUMBNAIL_MAX_DIM / rect.width, THUMBNAIL_MAX_DIM / rect.height, THUMBNAIL_DPI / 72.0)
-            mat = fitz.Matrix(scale, scale)
-            pixmap = page.get_pixmap(matrix=mat, alpha=False)
-            png_bytes = pixmap.tobytes("png")
-            doc.close()
-            return png_bytes
+            with open_pdf(pdf_bytes) as doc:
+                if len(doc) == 0:
+                    return None
+                page = doc[0]
+                try:
+                    # Displayed size in points (PDFium applies the page's rotation). Scale so the longest edge
+                    # fits THUMBNAIL_MAX_DIM, never above THUMBNAIL_DPI.
+                    width, height = page.get_size()
+                    scale = min(THUMBNAIL_MAX_DIM / width, THUMBNAIL_MAX_DIM / height, THUMBNAIL_DPI / 72.0)
+                    bitmap = page.render(scale=scale, fill_color=(255, 255, 255, 255))
+                    try:
+                        out = io.BytesIO()
+                        bitmap.to_pil().convert("RGB").save(out, format="PNG")
+                        return out.getvalue()
+                    finally:
+                        bitmap.close()
+                finally:
+                    page.close()
         except Exception as e:
             logger.warning("Failed to render PDF thumbnail: %s", e)
             return None

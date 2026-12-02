@@ -1,12 +1,12 @@
 """PDF upload + async metadata extraction.
 
 The endpoint path: accept the PDF, run the cheap synchronous part (DOI +
-title from PyMuPDF metadata) so the user lands on a pre-filled form, then
+title from the PDF metadata) so the user lands on a pre-filled form, then
 queue the full-text extraction as an asyncio background task that updates
 the literature_papers row when it completes.
 
 GCS writes happen synchronously in the upload path because v1 does not have
-chunked upload for Papers. The PDF is held in memory; PyMuPDF reads it from
+chunked upload for Papers. The PDF is held in memory; PDFium reads it from
 a bytes buffer.
 """
 

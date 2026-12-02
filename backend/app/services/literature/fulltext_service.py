@@ -154,7 +154,7 @@ class FullTextFetchService:
 _VERSION_PREFERENCE = ("publishedVersion", "acceptedVersion", "submittedVersion")
 MAX_OPEN_ACCESS_ATTEMPTS = 3
 
-# PyMuPDF does not support multithreaded use, so each acquired copy is parsed in its own
+# Parsing runs native PDFium code on untrusted downloads, so each acquired copy is parsed in its own
 # process, which is killed if the caller stops waiting (a deadline or a cancelled request). At
 # most MAX_CONCURRENT_PDF_PARSES run at once; a parse beyond that is refused, never queued.
 MAX_CONCURRENT_PDF_PARSES = 2

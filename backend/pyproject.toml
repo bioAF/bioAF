@@ -108,8 +108,11 @@ dependencies = [
     # Provenance report generation
     "weasyprint>=60",
     "markdown>=3.5",
-    # PDF thumbnail generation for plot archive
-    "PyMuPDF>=1.24",
+    # Literature PDF text/metadata and plot-archive PDF thumbnails (app/services/pdfium_access.py). Replaces
+    # PyMuPDF, whose AGPL-or-commercial licence the project does not distribute under; do not reintroduce it
+    # (tests/test_dependency_authority.py). pypdfium2 bundles PDFium (BSD-3-Clause/Apache-2.0); Pillow encodes the PNG.
+    "pypdfium2>=5.15",
+    "Pillow>=12",
 ]
 
 [dependency-groups]

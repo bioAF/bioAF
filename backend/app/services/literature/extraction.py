@@ -1,4 +1,4 @@
-"""PDF metadata extraction using PyMuPDF.
+"""PDF metadata extraction using PDFium (pypdfium2).
 
 Pure helpers operate on raw PDF bytes. Network I/O lives in upload_service.
 Extraction never modifies the input PDF; it returns a dict the caller writes
@@ -12,7 +12,12 @@ import re
 from datetime import date
 from typing import Any
 
+from app.services.pdfium_access import open_pdf, page_text
+
 logger = logging.getLogger("bioaf.literature.extraction")
+
+# Full text keeps the first MAX_TEXT_PAGES pages; page_count still reports them all.
+MAX_TEXT_PAGES = 20
 
 
 # Match a DOI of the form 10.xxxx/yyyy. We do not chase encoded forms in v1.
@@ -39,7 +44,7 @@ def find_dois(text: str) -> list[str]:
 
 def parse_authors(pdf_authors: str | None) -> list[dict]:
     """Convert a free-form 'Doe, John; Smith, Jane' string into ordered author
-    dicts. PyMuPDF's metadata['author'] field is unstructured, so we accept
+    dicts. The PDF Author field is unstructured, so we accept
     semicolons or 'and' as separators and split family/given names on commas
     or whitespace."""
     if not pdf_authors:
@@ -82,18 +87,17 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
         "page_count": 0,
     }
     try:
-        import fitz  # type: ignore
-
-        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
-            result["page_count"] = doc.page_count
-            meta = doc.metadata or {}
-            if meta.get("title"):
-                result["title"] = meta["title"].strip()
-            if meta.get("author"):
-                result["authors"] = parse_authors(meta["author"])
-            if meta.get("creationDate"):
+        with open_pdf(pdf_bytes) as doc:
+            page_count = len(doc)
+            result["page_count"] = page_count
+            meta = doc.get_metadata_dict()
+            if meta.get("Title"):
+                result["title"] = meta["Title"].strip()
+            if meta.get("Author"):
+                result["authors"] = parse_authors(meta["Author"])
+            if meta.get("CreationDate"):
                 # Format like "D:20240512..."
-                m = re.search(r"D:(\d{4})(\d{2})(\d{2})", meta["creationDate"])
+                m = re.search(r"D:(\d{4})(\d{2})(\d{2})", meta["CreationDate"])
                 if m:
                     y, mo, d = (int(x) for x in m.groups())
                     try:
@@ -108,12 +112,10 @@ def extract_pdf_metadata(pdf_bytes: bytes) -> dict[str, Any]:
             # cite the page when full text is included (ADR-057 / spec-automation).
             head_pages = []
             marked_pages = []
-            for i, page in enumerate(doc):
-                page_text = page.get_text("text") or ""
-                head_pages.append(page_text)
-                marked_pages.append(f"[Page {i + 1}]\n{page_text}")
-                if i >= 19:
-                    break
+            for i in range(min(page_count, MAX_TEXT_PAGES)):
+                text = page_text(doc, i)
+                head_pages.append(text)
+                marked_pages.append(f"[Page {i + 1}]\n{text}")
             head_text = "\n".join(head_pages)
             if not result["doi"]:
                 doi = find_doi(head_text[:50_000])
