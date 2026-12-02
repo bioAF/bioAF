@@ -486,3 +486,48 @@ def test_filter_matches_whole_segments_only():
     # Case does not matter, and the directory can sit at any depth.
     assert is_report_asset("experiments/1/CSS/icon.png")
     assert is_report_asset("a/b/c/d/_static/sphinx/arrow.png")
+
+
+@pytest.mark.asyncio
+async def test_generate_and_upload_publishes_a_real_first_page_png(session):
+    """The whole thumbnail path with the real renderer: read the PDF from storage, render page 1, write the PNG
+    under _thumbnails/, and leave the source PDF untouched."""
+    import io
+
+    from PIL import Image
+
+    from app.services.thumbnail_service import ThumbnailService
+    from tests.support.pdf_documents import Page, black_square, build_pdf
+
+    pdf_bytes = build_pdf(Page(width=300, height=200, drawing=black_square(100, 50, 100)), "second page")
+
+    class MemoryStorage:
+        def __init__(self):
+            self.objects = {"gs://bioaf-results/plots/run1/umap.pdf": pdf_bytes}
+            self.content_types = {}
+
+        async def read_bytes(self, uri):
+            return self.objects[uri]
+
+        def parse_uri(self, uri):
+            bucket, _, path = uri.removeprefix("gs://").partition("/")
+            return bucket, path
+
+        def build_uri(self, bucket, path):
+            return f"gs://{bucket}/{path}"
+
+        async def write_bytes(self, uri, data, content_type=None):
+            self.objects[uri] = data
+            self.content_types[uri] = content_type
+
+    storage = MemoryStorage()
+    with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
+        uri = await ThumbnailService.generate_and_upload(session, "gs://bioaf-results/plots/run1/umap.pdf", 42)
+
+    assert uri == "gs://bioaf-results/_thumbnails/plot_42.png"
+    assert storage.content_types[uri] == "image/png"
+    assert storage.objects["gs://bioaf-results/plots/run1/umap.pdf"] == pdf_bytes
+    image = Image.open(io.BytesIO(storage.objects[uri]))
+    assert abs(image.size[0] - 625) <= 1 and abs(image.size[1] - 417) <= 1
+    gray = image.convert("L")
+    assert gray.getpixel((image.size[0] // 2, image.size[1] // 2)) < 50
