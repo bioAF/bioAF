@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     grep -Eq "^\[GNUPG:\] VALIDSIG .* ${HASHICORP_FINGERPRINT}$" verify.status && \
     grep -E "  ${zip}$" "terraform_1.17.2_SHA256SUMS" | sha256sum -c - && \
     echo "${TERRAFORM_SHA256}  ${zip}" | sha256sum -c - && \
-    unzip "$zip" terraform -d /out
+    unzip "$zip" terraform LICENSE.txt -d /out
 
 # The application environment both targets share: system libraries, tools, the locked Python environment and the
 # source. Root-owned and read-only to the service identity.
@@ -66,6 +66,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=terraform /out/terraform /usr/local/bin/terraform
+# Terraform 1.6+ is under the Business Source License 1.1, which must be displayed with every copy of the binary.
+COPY --from=terraform /out/LICENSE.txt /usr/local/share/doc/terraform/LICENSE.txt
 
 # The base image's global pip (and ensurepip's bundled wheel) serves no process here: the application runs from the
 # uv-built /app/.venv, which has no pip, and every subprocess uses that interpreter. Removed so a package manager
