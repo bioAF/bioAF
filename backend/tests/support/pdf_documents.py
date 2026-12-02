@@ -67,6 +67,7 @@ class _Encryption:
     user_password: bytes
     owner_password: bytes
     method: str = "rc4"  # "rc4" (V1 R2), "aes128" (V4 R4 AESV2) or "aes256" (V5 R6 AESV3)
+    identity_strings: bool = False  # /StrF /Identity with /StmF /StdCF: strings stay plain, streams are encrypted
     key: bytes = b""
     owner_entry: bytes = b""
     user_entry: bytes = b""
@@ -228,7 +229,7 @@ def _text_string(value: str, enc: _Encryption | None, num: int) -> bytes:
         raw = value.encode("latin-1")
     except UnicodeEncodeError:
         raw = b"\xfe\xff" + value.encode("utf-16-be")
-    if enc is not None:
+    if enc is not None and not enc.identity_strings:
         raw = enc.encrypt(num, raw)
     return b"<" + raw.hex().encode() + b">"
 
@@ -373,14 +374,18 @@ def build_pdf(
     ``metadata`` keys are Info dictionary names without the slash (``Title``, ``Author``, ``CreationDate``).
     ``user_password`` / ``owner_password`` encrypt the document; an owner password alone (empty user password)
     yields a document anyone can open, as many published PDFs are. ``encryption`` is "rc4" (40-bit, revision 2),
-    "aes128" (revision 4) or "aes256" (revision 6).
+    "aes128" (revision 4) or "aes256" (revision 6); a "-identity-strings" suffix on an AES method leaves strings
+    unencrypted (/StrF /Identity) while streams stay encrypted (/StmF /StdCF).
     """
     enc = None
     if user_password is not None or owner_password is not None:
         if encryption == "rc4":
             enc = _setup_encryption(user_password or "", owner_password or "")
         else:
-            enc = _setup_aes(user_password or "", owner_password or "", encryption)
+            enc = _setup_aes(user_password or "", owner_password or "", encryption.removesuffix("-identity-strings"))
+            if encryption.endswith("-identity-strings"):
+                enc.identity_strings = True
+                enc.extra = enc.extra.replace(b"/StrF /StdCF", b"/StrF /Identity")
 
     w = _Writer(enc=enc)
     catalog = w.reserve()

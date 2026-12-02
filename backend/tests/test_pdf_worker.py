@@ -556,3 +556,22 @@ async def test_a_password_locked_document_with_math_fonts_still_yields_nothing(e
     pdf = build_pdf(Page(text="locked", runs=runs), user_password="user", encryption=encryption)
     result = await upload_service.parse_in_worker(pdf)
     assert result["full_text"] is None and result["title"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encryption", ["aes128-identity-strings", "aes256-identity-strings"])
+async def test_documents_with_different_string_and_stream_filters_are_read(encryption):
+    # PDFium refuses /StrF and /StmF that differ; the document still opens without a password elsewhere.
+    runs = (("text", "p"), ("symbol", "0"), ("text", " and genuine zero: "), ("symbol_mapped", "0"))
+    pdf = build_pdf(
+        Page(text="mixed filters", runs=runs, drawing=black_square(50, 50, 100)),
+        metadata={"Title": "Mixed filters"},
+        owner_password="owner",
+        encryption=encryption,
+    )
+    result = await upload_service.parse_in_worker(pdf)
+    assert result["title"] == "Mixed filters"
+    assert result["page_count"] == 1
+    assert "p\u2032 and genuine zero: 0" in result["full_text"]
+    png = await ThumbnailService.render_in_worker(pdf)
+    assert png is not None and Image.open(io.BytesIO(png)).size == (990, 1280)

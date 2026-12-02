@@ -14,7 +14,7 @@ from datetime import date
 from typing import Any
 
 from app.services.pdf_font_encodings import add_unicode_maps
-from app.services.pdfium_access import open_pdf, page_text
+from app.services.pdfium_access import open_pdf, page_text, readable_pdf
 
 logger = logging.getLogger("bioaf.literature.extraction")
 
@@ -95,8 +95,10 @@ def metadata_from_worker(raw: bytes) -> dict[str, Any]:
 
 
 def _with_unicode_maps(pdf_bytes: bytes) -> bytes:
-    """The PDF with /ToUnicode maps for TeX math fonts (pdf_font_encodings), or the original when the update adds
-    nothing or PDFium cannot open the result."""
+    """The PDF PDFium should read: decrypted when only that makes it readable (readable_pdf), with /ToUnicode maps
+    for TeX math fonts (pdf_font_encodings); without the maps when they add nothing or PDFium cannot open the
+    result."""
+    pdf_bytes = readable_pdf(pdf_bytes)
     readable = add_unicode_maps(pdf_bytes, max_pages=MAX_TEXT_PAGES)
     if readable is pdf_bytes:
         return pdf_bytes

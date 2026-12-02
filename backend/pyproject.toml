@@ -116,6 +116,10 @@ dependencies = [
     # Reads the built-in encodings of embedded Type 1 fonts (TeX math) that PDFium cannot map
     # (app/services/pdf_font_encodings.py). Also arrives through pdfplumber.
     "pdfminer.six>=20260107",
+    # Decrypts PDFs that open without a password when PDFium cannot (different /StrF and /StmF crypt filters) or
+    # before their TeX math fonts get /ToUnicode maps (app/services/pdf_compat.py). BSD-3-Clause; AES via
+    # cryptography.
+    "pypdf>=7.2",
 ]
 
 [dependency-groups]

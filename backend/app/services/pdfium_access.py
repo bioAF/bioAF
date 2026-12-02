@@ -37,6 +37,19 @@ def open_pdf(pdf_bytes: bytes) -> Iterator[pypdfium2.PdfDocument]:
             document.close()
 
 
+def readable_pdf(pdf_bytes: bytes) -> bytes:
+    """``pdf_bytes``, or an unencrypted copy when PDFium cannot open them but the document opens without a password
+    (pdf_compat.decrypted_copy: e.g. different string and stream crypt filters)."""
+    try:
+        with open_pdf(pdf_bytes) as document:
+            len(document)
+        return pdf_bytes
+    except pypdfium2.PdfiumError:
+        from app.services.pdf_compat import decrypted_copy
+
+        return decrypted_copy(pdf_bytes) or pdf_bytes
+
+
 def page_text(document: pypdfium2.PdfDocument, index: int) -> str:
     """The text of one page in reading order, with plain newlines. Call inside ``open_pdf``."""
     page = document[index]
@@ -53,8 +66,8 @@ def page_text(document: pypdfium2.PdfDocument, index: int) -> str:
 def render_first_page_png(pdf_bytes: bytes, *, max_dim: int, dpi: int) -> bytes | None:
     """Page 1 as an opaque PNG at ``dpi``, scaled down so its longest edge is at most ``max_dim`` pixels.
 
-    None for a document without pages. Raises for data PDFium cannot open or render."""
-    with open_pdf(pdf_bytes) as document:
+    None for a document without pages. Raises for data PDFium cannot open (see readable_pdf) or render."""
+    with open_pdf(readable_pdf(pdf_bytes)) as document:
         if len(document) == 0:
             return None
         page = document[0]
