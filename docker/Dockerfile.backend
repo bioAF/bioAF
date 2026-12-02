@@ -37,6 +37,11 @@ LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 
 # System dependencies: weasyprint rendering libraries and the PostgreSQL 16 client.
 #
+# Debian security updates published after the pinned base digest are applied here (`apt-get upgrade`), so every
+# build carries the current stable-security packages (tests/integration/service_image_packages.sh checks reviewed
+# floors). WeasyPrint renders through pango, harfbuzz and fontconfig and loads neither cairo nor gdk-pixbuf, so
+# neither is installed; libpango pulls the rest.
+#
 # PostgreSQL client 16 from the PostgreSQL project's apt repository, matching the
 # bundled postgres:16 server. Debian's floating `postgresql-client` follows the
 # distribution's major (15 on bookworm, 17 on trixie), and an older pg_dump refuses
@@ -46,9 +51,10 @@ LABEL org.opencontainers.image.source=https://github.com/bioAF/bioAF
 # The repository key is trusted only after its fingerprint matches the reviewed one
 # (docker/image-inputs.json); apt then verifies every package against it.
 ARG PGDG_FINGERPRINT=B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
+    apt-get install -y --no-install-recommends \
     curl ca-certificates gnupg \
-    libcairo2 libpango-1.0-0 libpangoft2-1.0-0 libgdk-pixbuf-2.0-0 libffi-dev && \
+    libpango-1.0-0 libpangoft2-1.0-0 libffi-dev && \
     install -d /usr/share/postgresql-common/pgdg && \
     curl -fsSL -o /tmp/pgdg.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc && \
     [ "$(gpg --show-keys --with-colons /tmp/pgdg.asc | awk -F: '/^fpr:/ {print $10; exit}')" = "$PGDG_FINGERPRINT" ] && \
@@ -62,6 +68,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=terraform /out/terraform /usr/local/bin/terraform
+
+# The base image's global pip (and ensurepip's bundled wheel) serves no process here: the application runs from the
+# uv-built /app/.venv, which has no pip, and every subprocess uses that interpreter. Removed so a package manager
+# with its own vendored certificate bundle and advisories does not ship in a service image. User-facing images
+# (work nodes, notebooks) keep theirs.
+RUN rm -rf /usr/local/lib/python3.12/site-packages/pip /usr/local/lib/python3.12/site-packages/pip-*.dist-info \
+        /usr/local/lib/python3.12/ensurepip/_bundled/pip-*.whl \
+        /usr/local/bin/pip /usr/local/bin/pip3 /usr/local/bin/pip3.12
 
 WORKDIR /app
 ENV PYTHONPATH=/app
