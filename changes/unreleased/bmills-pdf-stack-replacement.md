@@ -12,4 +12,6 @@
 
 - Find the abstract of papers whose next section heading carries its number on the same line ("1 Introduction"),
   as LaTeX papers do; those papers previously had no abstract, or one ending in a stray section number.
-- Parse uploaded literature PDFs in a worker thread, so an upload no longer pauses other requests while it is read.
+- Read and render every PDF in a separate, time-limited process (at most 60 seconds, a few at a time), so a slow or
+  broken PDF can no longer pause or crash the API. An upload whose PDF cannot be read in time still succeeds with
+  the details you enter, and a thumbnail that cannot be rendered is skipped.
