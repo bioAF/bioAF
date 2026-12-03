@@ -167,6 +167,20 @@ resource "aws_s3_bucket_cors_configuration" "ingest" {
   }
 }
 
+# Lab Document uploads: the browser PUTs each multipart part to its presigned link in the working
+# bucket and reads the part's ETag to report it at completion. The signed link is the grant; this
+# rule only lets the browser make the request. Origins match the rules above (owner decision).
+resource "aws_s3_bucket_cors_configuration" "working" {
+  bucket = aws_s3_bucket.store["working"].id
+  cors_rule {
+    allowed_origins = ["*"] # tighten to bioAF frontend origins post-MVP
+    allowed_methods = ["PUT"]
+    allowed_headers = ["*"]
+    expose_headers  = ["ETag"]
+    max_age_seconds = 3600
+  }
+}
+
 resource "aws_s3_bucket_cors_configuration" "references" {
   bucket = aws_s3_bucket.store["references"].id
   cors_rule {
