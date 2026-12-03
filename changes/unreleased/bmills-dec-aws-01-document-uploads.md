@@ -15,8 +15,9 @@
 ### Upgrade notes
 
 - AWS installations: run **Infrastructure > Components > Check for Infrastructure Updates** after
-  updating. It adds a CORS rule to the working bucket that browser document uploads need. No IAM
-  change is required. Pages loaded before the update are asked to reload before uploading a document.
+  updating. It adds a CORS rule to the working bucket that browser document uploads need; the rule
+  itself needs no IAM change. Pages loaded before the update are asked to reload before uploading a
+  document.
   See [Lab Document uploads](docs/operations/lab-document-uploads.md).
 - AWS installations: run `./install-aws.sh --reconcile-permissions` from this release to replace the
   `bioaf-app` policies. Until then, deploying compute fails with an `iam:PassRole` access denial. See
