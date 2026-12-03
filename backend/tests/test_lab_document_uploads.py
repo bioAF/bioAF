@@ -597,3 +597,57 @@ async def test_status_reports_transfer_then_filing_without_the_session(client, a
     doc = (await _file_new(client, admin_token, token)).json()
     final = await status()
     assert (final["stage"], final["document_id"], final["document_version"]) == ("filed", doc["id"], 1)
+
+
+# ---------------------------------------------------------------------------
+# Uploads the previous release started (in flight across the upgrade)
+# ---------------------------------------------------------------------------
+
+
+async def _legacy_checkpoint(session, admin_user, *, kind, handle, uri):
+    """What the previous release recorded: no declared size or type, filing data only in memory."""
+    from app.services.upload_service import _new_checkpoint
+
+    token = "legacy-" + kind
+    await _new_checkpoint(
+        id=token,
+        organization_id=admin_user.organization_id,
+        user_id=admin_user.id,
+        purpose="lab_document",
+        kind=kind,
+        stage="issued",
+        filename="sop.pdf",
+        source_uri=uri,
+        session_protocol="gcs_resumable" if kind == "session" else None,
+        session_handle=handle,
+    )
+    return token
+
+
+@pytest.mark.asyncio
+async def test_a_gcs_upload_started_before_the_upgrade_is_still_filed(client, admin_token, admin_user, session, gcs):
+    data = _bytes(4096)
+    grant = await gcs.begin_upload_session(f"gs://{WORKING}/lab-knowledge/documents/uploads/legacy-session/sop.pdf")
+    token = await _legacy_checkpoint(session, admin_user, kind="session", handle=grant.handle, uri=gcs.begun[0]["uri"])
+    gcs.send_file(grant.url, data)
+
+    filed = await _file_new(client, admin_token, token)
+    assert filed.status_code == 200, filed.text
+    body = filed.json()
+    assert (body["file_size_bytes"], body["md5_checksum"]) == (len(data), hashlib.md5(data).hexdigest())
+    assert body["mime_type"] is None  # never recorded by the previous release; not invented
+
+
+@pytest.mark.asyncio
+async def test_a_presigned_s3_upload_from_before_the_upgrade_is_never_filed(
+    client, admin_token, admin_user, session, s3
+):
+    adapter, fake = s3
+    uri = adapter.build_uri(WORKING, "lab-knowledge/documents/uploads/legacy-signed/sop.pdf")
+    token = await _legacy_checkpoint(session, admin_user, kind="signed", handle=None, uri=uri)
+    fake.put(WORKING, "lab-knowledge/documents/uploads/legacy-signed/sop.pdf", _bytes(8 * MIB))
+
+    filed = await _file_new(client, admin_token, token)
+    assert filed.status_code == 409, filed.text
+    assert "Upload the document again" in filed.json()["detail"]
+    assert (await session.execute(select(LabDocument))).scalars().all() == []
