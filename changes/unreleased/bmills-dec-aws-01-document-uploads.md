@@ -18,6 +18,9 @@
   updating. It adds a CORS rule to the working bucket that browser document uploads need. No IAM
   change is required. Pages loaded before the update are asked to reload before uploading a document.
   See [Lab Document uploads](docs/operations/lab-document-uploads.md).
+- AWS installations: run `./install-aws.sh --reconcile-permissions` from this release to replace the
+  `bioaf-app` policies. Until then, deploying compute fails with an `iam:PassRole` access denial. See
+  [AWS permissions reconciliation](docs/operations/aws-permissions-reconcile.md).
 
 ### Fixes
 
@@ -27,3 +30,7 @@
 - On AWS, **Infrastructure > Components** no longer keeps **Initialize Infrastructure** disabled with
   "AWS credentials must be configured" after setup configured them: it now checks the installation's
   own cloud, as the server's bootstrap check does.
+- On AWS, deploying compute no longer fails creating the image build project with an `iam:PassRole`
+  access denial. The installer's policies checked a role's ownership tag with a key AWS does not
+  evaluate for passing a role, so no role could be passed to EKS, EC2 or CodeBuild. A role tagged
+  `bioaf:protected=true` can no longer be passed either.

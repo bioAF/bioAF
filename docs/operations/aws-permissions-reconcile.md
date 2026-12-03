@@ -24,7 +24,10 @@ permissions.
   `*-node`, the EBS CSI policy to `*-ebs-csi`, the S3 policies to runners and Work Nodes,
   `bioaf-role-cluster-autoscaler` to `*-cluster-autoscaler`, and `bioaf-role-image-build` to the
   build role. Each role can be passed only to its own service (cluster, node and EBS CSI roles to
-  EKS, Work Node roles to EC2, the build role to CodeBuild). Every role also carries
+  EKS, Work Node roles to EC2, the build role to CodeBuild), and only when the role's `bioaf:installation` tag
+  names this installation. AWS reads that tag for passing a role as `iam:ResourceTag/...`, not
+  `aws:ResourceTag/...`; policies written before this release used the second key, so no role could
+  be passed until they are reconciled. Every role also carries
   `bioaf-app-created-role-boundary`, which lists only the actions those policies need and repeats
   the app's denials: no app-created role can terminate unrelated instances, delete unrelated
   volumes, images or log groups, write IAM or read secrets.

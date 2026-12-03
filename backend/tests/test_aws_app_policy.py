@@ -166,7 +166,7 @@ def test_the_installer_policies_themselves_are_off_limits(app):
 
 def test_roles_are_passed_only_when_owned_and_only_to_their_own_service(app):
     def pass_to(role, service, owned=True):
-        ctx = {"iam:PassedToService": service, **(OWNED if owned else {})}
+        ctx = {"iam:PassedToService": service, **(PASS_OWNED if owned else {})}
         return allowed(app, Request("iam:PassRole", role, ctx))
 
     assert pass_to(_new("bioaf-acme-1-cluster"), "eks.amazonaws.com")
@@ -566,3 +566,32 @@ def test_the_key_pair_tag_is_allowed_only_while_creating_a_packer_key(build_role
         build_role,
         Request("ec2:CreateTags", f"{EC2}:key-pair/operator", {**claim, "ec2:CreateAction": "CreateKeyPair"}),
     )
+
+
+# iam:PassRole is evaluated with the passed role's tags under iam:ResourceTag/...; it does not
+# evaluate aws:ResourceTag/... (proven on AWS 2026-12-03: the same role and policy were denied with
+# aws:ResourceTag and allowed with iam:ResourceTag). Ownership for PassRole must use the IAM key.
+PASS_OWNED = {"iam:ResourceTag/bioaf:installation": ID}
+
+
+@pytest.mark.parametrize(
+    ("role", "service"),
+    [
+        ("bioaf-codebuild-image-build", "codebuild.amazonaws.com"),
+        ("bioaf-acme-1-cluster", "eks.amazonaws.com"),
+        ("bioaf-acme-1-node", "eks.amazonaws.com"),
+        ("bioaf-acme-1-ebs-csi", "eks.amazonaws.com"),
+        ("bioaf-work-node-1", "ec2.amazonaws.com"),
+    ],
+)
+def test_passrole_ownership_is_read_from_the_roles_iam_tag(app, role, service):
+    with_iam_tag = {"iam:PassedToService": service, **PASS_OWNED}
+    assert allowed(app, Request("iam:PassRole", _new(role), with_iam_tag))
+    # The key IAM does not evaluate for PassRole grants nothing.
+    with_global_tag_only = {"iam:PassedToService": service, **OWNED}
+    assert not allowed(app, Request("iam:PassRole", _new(role), with_global_tag_only))
+
+
+def test_a_protected_role_cannot_be_passed_by_its_iam_tag(app):
+    ctx = {"iam:PassedToService": "eks.amazonaws.com", "iam:ResourceTag/bioaf:protected": "true", **PASS_OWNED}
+    assert decide(app, Request("iam:PassRole", _new("bioaf-acme-1-cluster"), ctx)) == "explicit_deny"
