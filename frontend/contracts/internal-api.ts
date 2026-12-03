@@ -2994,9 +2994,12 @@ export interface paths {
         put?: never;
         /**
          * Complete Upload
-         * @description Confirm storage holds the whole document the browser sent. Does not create the document:
-         *     file it with POST .../documents or .../versions. 409 ``upload_not_finished`` while storage is
-         *     still receiving it; 422 ``upload_incomplete`` (nothing saved) when the stored size differs.
+         * @description Confirm storage holds the whole document the browser sent and bioAF knows its MD5. Does not
+         *     create the document: file it with POST .../documents or .../versions. 409
+         *     ``upload_not_finished`` while storage is still receiving it; 409 ``upload_verifying`` while bioAF
+         *     reads the stored bytes' MD5 (keep checking); 422 ``upload_incomplete`` (nothing saved) when the
+         *     stored size differs; 422 ``upload_checksum_failed`` (nothing saved) when the stored bytes could
+         *     not be confirmed. 200 means ``checksum`` is ``verified`` on every provider.
          */
         post: operations["complete_upload_api_lab_knowledge_documents_uploads__upload_token__complete_post"];
         delete?: never;
@@ -12902,12 +12905,16 @@ export interface components {
          * @description Where a browser document upload stands. Never includes its storage session.
          */
         LabDocumentUploadStatusResponse: {
+            /** Checksum */
+            checksum?: string | null;
             /** Document Id */
             document_id?: number | null;
             /** Document Version */
             document_version?: number | null;
             /** Expected Size */
             expected_size?: number | null;
+            /** Md5 */
+            md5?: string | null;
             /** Received Size */
             received_size?: number | null;
             /** Reference */

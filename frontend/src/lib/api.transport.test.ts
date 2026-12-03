@@ -897,6 +897,35 @@ describe("direct uploads through a provider session (storage lifecycle 11F)", ()
     await expect(call).resolves.toEqual({ id: 7 });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
+
+  test("stopping while bioAF is still confirming cancels the session instead of leaving it behind", async () => {
+    jest.useFakeTimers();
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce(
+        fakeResponse(200, {
+          json: { upload_id: "u8", signed_url: "https://s/1", upload: { protocol: "gcs_resumable", url: "https://s/1", part_size: null } },
+        }),
+      )
+      .mockResolvedValueOnce(
+        fakeResponse(409, { json: { detail: "The upload has not finished sending.", code: "upload_not_finished" } }),
+      )
+      .mockResolvedValueOnce(fakeResponse(204));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const controller = new AbortController();
+
+    const call = api.uploadSigned(file(), { signal: controller.signal }).catch((e) => e);
+    await jest.advanceTimersByTimeAsync(0);
+    lastXhr().respond(200, "");
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    controller.abort();
+    expect(isAbortError(await call)).toBe(true);
+    await jest.advanceTimersByTimeAsync(0);
+    const [url, init] = fetchMock.mock.calls[2];
+    expect(String(url)).toContain("/api/files/uploads/u8/cancel");
+    expect(JSON.parse(String(init.body))).toEqual({ reason: "cancelled" });
+  });
 });
 
 describe("idempotency keys", () => {

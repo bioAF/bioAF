@@ -683,28 +683,40 @@ async function sessionUpload<T>(
     throw error;
   }
 
-  // Confirm with the backend: it checks the provider has the whole object. Until storage confirms
-  // the last bytes, bioAF keeps checking rather than reporting a failure (W8).
+  // Confirm with the backend: it checks the provider has the whole object (and, for a document,
+  // that it knows the stored bytes' MD5). Until storage confirms the last bytes, or while bioAF is
+  // still reading them, the page keeps checking rather than reporting a failure (W8).
   let confirming = false;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await fetchJson<T>(routes.completePath(id), {
-        method: "POST",
-        json: routes.completeBody(id, parts),
-        signal: owner.signal,
-      });
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.code !== "upload_not_finished") throw error;
-      if (!confirming) {
-        confirming = true;
-        options.onConfirming?.();
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await fetchJson<T>(routes.completePath(id), {
+          method: "POST",
+          json: routes.completeBody(id, parts),
+          signal: owner.signal,
+        });
+      } catch (error) {
+        if (!(error instanceof ApiError) || !STILL_CONFIRMING.has(error.code ?? "")) throw error;
+        if (!confirming) {
+          confirming = true;
+          options.onConfirming?.();
+        }
+        await sleep(CONFIRM_DELAYS_MS[Math.min(attempt, CONFIRM_DELAYS_MS.length - 1)], owner.signal);
       }
-      await sleep(CONFIRM_DELAYS_MS[Math.min(attempt, CONFIRM_DELAYS_MS.length - 1)], owner.signal);
     }
+  } catch (error) {
+    // The page stops waiting on an upload bioAF still holds: cancel it, as during sending, so it
+    // does not stay received (or keep its checksum read running) with nobody to save it. An answer
+    // from bioAF (an ApiError) is bioAF's own decision about the upload and needs no cancel.
+    if (isAbortError(error)) cancelUploadSession(routes.cancelPath(id), "cancelled");
+    else if (!(error instanceof ApiError)) cancelUploadSession(routes.cancelPath(id), "interrupted");
+    throw error;
   }
 }
 
 const CONFIRM_DELAYS_MS = [5_000, 10_000, 15_000, 30_000];
+// Answers that mean "not yet": storage is still receiving, or bioAF is still reading the MD5.
+const STILL_CONFIRMING = new Set(["upload_not_finished", "upload_verifying"]);
 
 
 const ONE_GIB = 1024 * 1024 * 1024;

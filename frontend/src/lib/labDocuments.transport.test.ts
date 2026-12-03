@@ -225,3 +225,84 @@ test("a part storage kept without an ETag interrupts the upload and cancels it",
     body: { reason: "interrupted" },
   });
 });
+
+test("while bioAF reads the stored document's checksum the page keeps confirming, then resolves", async () => {
+  jest.useFakeTimers();
+  try {
+    const verifying = {
+      detail: "bioAF is checking the stored document. Nothing is saved yet; try again in a moment.",
+      code: "upload_verifying",
+    };
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce(fakeResponse(200, { upload_token: "t6", signed_url: null, gcs_uri: "s3://w/x", upload: S3 }))
+      .mockResolvedValueOnce(fakeResponse(200, { urls: { "1": "https://s3.example/p1" } }))
+      .mockResolvedValueOnce(fakeResponse(409, verifying))
+      .mockResolvedValueOnce(fakeResponse(409, verifying))
+      .mockResolvedValueOnce(fakeResponse(200, { ...RECEIVED, upload_token: "t6", checksum: "verified" }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const onConfirming = jest.fn();
+
+    const call = uploadDocumentFile(pdf(2), { onConfirming });
+    await jest.advanceTimersByTimeAsync(0);
+    lastXhr().respond(200, { ETag: '"e1"' });
+    await jest.advanceTimersByTimeAsync(60_000);
+    await expect(call).resolves.toBe("t6");
+    expect(onConfirming).toHaveBeenCalledTimes(1);
+    const completions = calls(fetchMock).filter((c) => c.url.endsWith("/uploads/t6/complete"));
+    expect(completions).toHaveLength(3);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("a document whose stored bytes cannot be confirmed fails with bioAF's message and is not filed", async () => {
+  const fetchMock = jest
+    .fn()
+    .mockResolvedValueOnce(fakeResponse(200, { upload_token: "t7", signed_url: GCS.url, gcs_uri: "gs://w/x", upload: GCS }))
+    .mockResolvedValueOnce(
+      fakeResponse(422, {
+        detail: "bioAF could not confirm the stored document is the file that was sent. Nothing was saved.",
+        code: "upload_checksum_failed",
+      }),
+    );
+  global.fetch = fetchMock as unknown as typeof fetch;
+
+  const call = uploadDocumentFile(pdf(3)).catch((e) => e);
+  await tick();
+  lastXhr().respond(200);
+  const error = await call;
+  expect(error).toBeInstanceOf(ApiError);
+  expect((error as ApiError).code).toBe("upload_checksum_failed");
+  expect(calls(fetchMock)).toHaveLength(2);
+});
+
+test("stopping while bioAF is reading the document's checksum cancels the upload on the server", async () => {
+  jest.useFakeTimers();
+  try {
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce(fakeResponse(200, { upload_token: "t8", signed_url: GCS.url, gcs_uri: "gs://w/x", upload: GCS }))
+      .mockResolvedValueOnce(fakeResponse(409, { detail: "bioAF is checking the stored document.", code: "upload_verifying" }))
+      .mockResolvedValueOnce(fakeResponse(200, { ...RECEIVED, upload_token: "t8", stage: "cancelled" }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const controller = new AbortController();
+
+    const call = uploadDocumentFile(pdf(3), { signal: controller.signal }).catch((e) => e);
+    await jest.advanceTimersByTimeAsync(0);
+    lastXhr().respond(200);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    controller.abort();
+    expect(isAbortError(await call)).toBe(true);
+    await jest.advanceTimersByTimeAsync(0);
+    const cancel = calls(fetchMock)[2];
+    expect(cancel).toEqual({
+      url: expect.stringContaining("/api/lab-knowledge/documents/uploads/t8/cancel"),
+      method: "POST",
+      body: { reason: "cancelled" },
+    });
+  } finally {
+    jest.useRealTimers();
+  }
+});

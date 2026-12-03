@@ -155,6 +155,30 @@ test("device upload requests a sized upload session for the file, then files it"
   });
 });
 
+test("cancelling a device upload stops it and never files the document", async () => {
+  const mockUpload = api.uploadToSession as jest.Mock;
+  mockUpload.mockReset();
+  let finish!: (value: unknown) => void;
+  mockUpload.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+  mockPost.mockResolvedValue({ id: 1 });
+  render(<LabDocumentBrowser />);
+  await waitFor(() => screen.getByText("No documents found."));
+  fireEvent.click(screen.getByRole("button", { name: /upload document/i }));
+  const file = new File(["hello"], "manual.pdf", { type: "application/pdf" });
+  fireEvent.change(screen.getByLabelText(/document file/i), { target: { files: [file] } });
+  fireEvent.click(screen.getByRole("button", { name: /^upload$/i }));
+  await waitFor(() => expect(mockUpload).toHaveBeenCalled());
+  const signal = (mockUpload.mock.calls[0][2] as { signal?: AbortSignal }).signal;
+  expect(signal?.aborted).toBe(false);
+
+  fireEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
+  // The upload is stopped (the shared driver then cancels it on the server)...
+  expect(signal?.aborted).toBe(true);
+  // ...and even a transfer that finishes anyway is never filed.
+  await act(async () => finish({ upload_token: "tok", reference: "UPL-1", stage: "received" }));
+  expect(mockPost).not.toHaveBeenCalledWith("/api/lab-knowledge/documents", expect.anything());
+});
+
 test("URL import enqueues a job and polls it to completion", async () => {
   mockPost.mockResolvedValue({ id: 99, status: "pending", document_id: null, error_message: null });
   mockGet.mockImplementation((url: string) => {
