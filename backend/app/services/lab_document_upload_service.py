@@ -810,12 +810,14 @@ class LabDocumentUploadService:
             return await adapter.object_identity(checkpoint.source_uri)
         except StorageObjectNotFound:
             pass
-        if checkpoint.planned_destination:
+        for uri in (checkpoint.planned_destination, checkpoint.previous_destination):
+            if not uri:
+                continue
             try:
-                observed = await adapter.inspect_object(checkpoint.planned_destination)
+                observed = await adapter.inspect_object(uri)
             except StorageObjectNotFound:
-                observed = None
-            if observed is not None and LabDocumentUploadService.is_owned_copy(observed, checkpoint):
+                continue
+            if LabDocumentUploadService.is_owned_copy(observed, checkpoint):
                 return observed.identity
         raise StorageObjectNotFound(checkpoint.source_uri)
 
@@ -861,9 +863,10 @@ class LabDocumentUploadService:
         checkpoint.document_intent = intent or ("new_document" if version == 1 else "new_version")
         checkpoint.next_reconcile_at = None
         checkpoint.next_attempt_at = None
-        # Storage reported no trustworthy MD5 for these bytes (an S3 multipart object): stream it.
-        trusted = checkpoint.source_native_md5 or published.native_md5
-        checkpoint.digest_due_at = None if trusted else datetime.now(UTC)
+        # The records carry the received object's trusted MD5 when storage reported one. Otherwise
+        # (an S3 multipart upload) the digest job records the published copy's trusted MD5, or
+        # streams it from that copy.
+        checkpoint.digest_due_at = None if checkpoint.source_native_md5 else datetime.now(UTC)
         await session.flush()
         return dest_uri
 
@@ -880,9 +883,13 @@ class LabDocumentUploadService:
             raise StateError(f"The uploaded document is missing from storage. Reference {checkpoint.reference}.")
         if source.uri == dest_uri:
             return source
-        # A copy an earlier attempt published elsewhere (its reply lost) is removed once this one exists.
-        earlier = checkpoint.planned_destination
+        # Every place an earlier attempt may have published a copy: removed once this one exists.
+        earlier = {checkpoint.planned_destination, checkpoint.previous_destination} - {None}
         updates: dict = {"planned_destination": dest_uri}
+        if source.uri != checkpoint.source_uri:
+            # The bytes now live only at an earlier attempt's copy: keep its location durable while
+            # this attempt copies them on, so a failure here never makes them unreachable.
+            updates["previous_destination"] = source.uri
         if checkpoint.source_observed_size is None and source.uri == checkpoint.source_uri:
             updates.update(
                 source_observed_size=source.size_bytes,
@@ -923,8 +930,8 @@ class LabDocumentUploadService:
             await adapter.delete_if_unchanged(source)
         except ObjectChanged:
             logger.warning("Document upload %s: its earlier copy changed; kept", checkpoint.reference)
-        if earlier and earlier not in (dest_uri, source.uri):
-            await LabDocumentUploadService._remove_owned_copy(adapter, checkpoint, earlier)
+        for uri in sorted(earlier - {dest_uri, source.uri}):
+            await LabDocumentUploadService._remove_owned_copy(adapter, checkpoint, uri)
         return published
 
     @staticmethod
@@ -1014,7 +1021,8 @@ class LabDocumentUploadService:
                 checkpoint.digest_due_at = None
                 await session.commit()
             return 0
-        digest = await adapter.stream_md5(identity)
+        # The published copy's own trusted MD5 when storage reports one; read the bytes only otherwise.
+        md5_hex = identity.native_md5 or (await adapter.stream_md5(identity)).hex
         from sqlalchemy import update
 
         async with session_factory() as session:
@@ -1029,7 +1037,7 @@ class LabDocumentUploadService:
                     LabDocumentVersion.storage_uri == uri,
                     LabDocumentVersion.md5_checksum.is_(None),
                 )
-                .values(md5_checksum=digest.hex)
+                .values(md5_checksum=md5_hex)
             )
             await session.execute(
                 update(LabDocument)
@@ -1039,7 +1047,7 @@ class LabDocumentUploadService:
                     LabDocument.storage_uri == uri,
                     LabDocument.md5_checksum.is_(None),
                 )
-                .values(md5_checksum=digest.hex)
+                .values(md5_checksum=md5_hex)
             )
             checkpoint.digest_due_at = None
             await session.commit()

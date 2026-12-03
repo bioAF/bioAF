@@ -11,7 +11,7 @@ from alembic.operations import Operations
 from sqlalchemy import text
 
 _PATH = Path(__file__).resolve().parent.parent / "alembic" / "versions" / "155_lab_document_upload_checkpoints.py"
-_COLUMNS = ("mime_type", "document_intent", "document_id", "document_version", "digest_due_at")
+_COLUMNS = ("mime_type", "document_intent", "document_id", "document_version", "digest_due_at", "previous_destination")
 
 
 def _run(sync_conn, step):
@@ -34,7 +34,10 @@ async def _insert(session, upload_id, org_id, purpose="lab_document", extra_cols
 
 async def _columns(session) -> set[str]:
     rows = await session.execute(
-        text("SELECT column_name FROM information_schema.columns WHERE table_name = 'upload_checkpoints'")
+        text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'upload_checkpoints' AND table_schema = current_schema()"
+        )
     )
     return {r[0] for r in rows}
 

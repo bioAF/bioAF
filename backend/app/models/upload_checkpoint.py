@@ -123,6 +123,8 @@ class UploadCheckpoint(Base):
     document_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     document_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     digest_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Where an earlier filing attempt published a document's bytes, kept while a retry copies them on.
+    previous_destination: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False

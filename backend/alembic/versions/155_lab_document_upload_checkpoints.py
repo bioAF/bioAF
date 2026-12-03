@@ -8,8 +8,10 @@ A document upload was finished from an in-process dictionary, so a restart betwe
 filing lost it. The checkpoint now carries the declared MIME type, and once filed, which document
 and version the upload became (``document_id``, ``document_version``) and what it was filed as
 (``document_intent``: ``new_document`` or ``new_version``), so a repeated filing returns the same
-result and a different one is refused. ``digest_due_at`` marks a filed version whose MD5 the
-provider did not report (an S3 multipart object): bioAF streams it from the stored version.
+result and a different one is refused. ``digest_due_at`` marks a filed version whose MD5 is not
+yet on its records: bioAF records the published copy's trusted MD5, or streams it from the stored
+version. ``previous_destination`` keeps where an earlier filing attempt published the bytes while a
+retry copies them to a new destination, so a second failure never loses the surviving copy.
 
 Every column is nullable. Existing checkpoints (data files, references, earlier documents) carry
 none, and nothing is backfilled or invented.
@@ -32,6 +34,7 @@ def upgrade() -> None:
     op.add_column("upload_checkpoints", sa.Column("document_id", sa.Integer(), nullable=True))
     op.add_column("upload_checkpoints", sa.Column("document_version", sa.Integer(), nullable=True))
     op.add_column("upload_checkpoints", sa.Column("digest_due_at", sa.DateTime(timezone=True), nullable=True))
+    op.add_column("upload_checkpoints", sa.Column("previous_destination", sa.Text(), nullable=True))
     op.create_check_constraint(
         "ck_upload_checkpoints_document_intent",
         "upload_checkpoints",
@@ -48,5 +51,12 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_upload_checkpoints_digest_due", table_name="upload_checkpoints")
     op.drop_constraint("ck_upload_checkpoints_document_intent", "upload_checkpoints", type_="check")
-    for column in ("digest_due_at", "document_version", "document_id", "document_intent", "mime_type"):
+    for column in (
+        "previous_destination",
+        "digest_due_at",
+        "document_version",
+        "document_id",
+        "document_intent",
+        "mime_type",
+    ):
         op.drop_column("upload_checkpoints", column)

@@ -767,3 +767,46 @@ def test_document_digests_run_on_their_own_schedule_not_in_upload_settlement():
     by_role = {job.role: job for job in jobs.PERIODIC_JOBS}
     assert (by_role["lab-document-digests"].first_delay, by_role["lab-document-digests"].interval) == (60, 60)
     assert "record_due_digests" not in inspect.getsource(jobs._upload_session_reconcile)
+
+
+@pytest.mark.asyncio
+async def test_a_second_failed_filing_keeps_the_surviving_copy_findable(client, admin_token, session, gcs):
+    data = _bytes(4096)
+    upload_token = await _upload_gcs(client, admin_token, gcs, data)
+    # First attempt: published, staging removed, then the reply is lost.
+    _lose_reply_once(gcs, "delete_if_unchanged")
+    with pytest.raises(RuntimeError):
+        await _file_new(client, admin_token, upload_token)
+    cp = await _checkpoint(session, upload_token)
+    only_copy = cp.planned_destination
+    assert cp.source_uri not in gcs.objects and gcs.objects[only_copy].data == data
+
+    # Second attempt: the copy to its new destination fails before anything is written.
+    gcs.fail("copy_create_only", exc=RuntimeError("transport failure before the copy"))
+    with pytest.raises(RuntimeError):
+        await _file_new(client, admin_token, upload_token)
+    assert gcs.objects[only_copy].data == data
+
+    retried = await _file_new(client, admin_token, upload_token)
+    assert retried.status_code == 200, retried.text
+    [version] = await _versions(session, retried.json()["id"])
+    assert gcs.objects[version.storage_uri].data == data
+    assert [uri for uri in gcs.objects if f"/{upload_token}/" in uri] == [version.storage_uri]
+
+
+@pytest.mark.asyncio
+async def test_an_s3_version_records_the_digest_its_published_copy_reports(client, admin_token, session, s3):
+    from app import database
+    from app.services.lab_document_upload_service import LabDocumentUploadService
+
+    adapter, _fake = s3
+    data = _bytes(5 * 1024)  # one multipart part: the staged object has no MD5, the published copy does
+    filed = await _file_new(client, admin_token, await _upload_s3(client, admin_token, s3, data))
+    assert filed.status_code == 200, filed.text
+    [version] = await _versions(session, filed.json()["id"])
+    assert (await adapter.object_identity(version.storage_uri)).native_md5 == hashlib.md5(data).hexdigest()
+
+    await LabDocumentUploadService.record_due_digests(database.async_session_factory)
+    [version] = await _versions(session, filed.json()["id"])
+    assert version.md5_checksum == hashlib.md5(data).hexdigest()
+    assert (await session.get(LabDocument, filed.json()["id"])).md5_checksum == hashlib.md5(data).hexdigest()
