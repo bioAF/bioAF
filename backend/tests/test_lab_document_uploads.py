@@ -164,7 +164,7 @@ async def test_gcs_document_is_filed_with_exactly_the_bytes_sent(client, admin_t
     doc = filed.json()
     [version] = await _versions(session, doc["id"])
     assert gcs.objects[version.storage_uri].data == data
-    assert version.storage_uri == f"gs://{WORKING}/lab-knowledge/documents/{doc['id']}/v1/sop.pdf"
+    assert version.storage_uri == f"gs://{WORKING}/lab-knowledge/documents/{doc['id']}/v1/{upload_token}/sop.pdf"
     assert (doc["file_size_bytes"], doc["md5_checksum"]) == (size, hashlib.md5(data).hexdigest())
 
 
@@ -180,7 +180,7 @@ async def test_s3_document_is_filed_with_exactly_the_bytes_sent(client, admin_to
     [version] = await _versions(session, doc["id"])
     bucket, key = adapter.parse_uri(version.storage_uri)
     assert fake.objects[(bucket, key)].data == data
-    assert key == f"lab-knowledge/documents/{doc['id']}/v1/sop.pdf"
+    assert key == f"lab-knowledge/documents/{doc['id']}/v1/{upload_token}/sop.pdf"
     assert doc["file_size_bytes"] == size
 
 
@@ -406,30 +406,29 @@ async def test_a_legacy_gcs_client_that_skips_completion_is_still_filed(client, 
 
 
 @pytest.mark.asyncio
-async def test_a_lost_move_reply_is_recovered_without_a_second_copy(client, admin_token, session, gcs):
+async def test_a_lost_copy_reply_is_recovered_without_a_second_copy(client, admin_token, session, gcs):
     data = _bytes(4096)
     upload_token = await _upload_gcs(client, admin_token, gcs, data)
-    original_move = gcs.move
-
-    async def move_then_lose_reply(src, dst):
-        await original_move(src, dst)
-        raise RuntimeError("connection reset after the copy")
-
-    gcs.move = move_then_lose_reply
+    _lose_reply_once(gcs, "copy_create_only")
     with pytest.raises(RuntimeError):
         await _file_new(client, admin_token, upload_token)
-    gcs.move = original_move
 
     filed = await _file_new(client, admin_token, upload_token)
     assert filed.status_code == 200, filed.text
     [version] = await _versions(session, filed.json()["id"])
     assert gcs.objects[version.storage_uri].data == data
     assert len((await session.execute(select(LabDocument))).scalars().all()) == 1
+    assert [uri for uri in gcs.objects if f"/{upload_token}/" in uri] == [version.storage_uri]
 
 
 @pytest.mark.asyncio
-async def test_an_s3_multipart_document_gets_its_md5_streamed_from_the_stored_version(client, admin_token, session, s3):
+async def test_an_s3_multipart_document_gets_its_md5_streamed_from_the_stored_version(
+    client, admin_token, session, s3, monkeypatch
+):
     from app import database
+
+    # Above S3's single-copy limit (5 GiB live) the published copy is multipart and has no MD5.
+    monkeypatch.setattr("app.adapters.storage.s3._SINGLE_COPY_MAX", MIB)
     from app.services.lab_document_upload_service import LabDocumentUploadService
 
     data = _bytes(16 * MIB + 3)
@@ -651,3 +650,120 @@ async def test_a_presigned_s3_upload_from_before_the_upgrade_is_never_filed(
     assert filed.status_code == 409, filed.text
     assert "Upload the document again" in filed.json()["detail"]
     assert (await session.execute(select(LabDocument))).scalars().all() == []
+
+
+# ---------------------------------------------------------------------------
+# Review findings: ownership, admission, checksum races, cancellation, scheduling
+# ---------------------------------------------------------------------------
+
+
+def _lose_reply_once(store, op):
+    """The operation succeeds in storage, then its reply is lost (raised) once."""
+    state = {"left": 1}
+
+    def hook(*_args):
+        if state["left"]:
+            state["left"] -= 1
+            raise RuntimeError("connection reset after the storage call")
+
+    store.after[op] = hook
+
+
+@pytest.mark.asyncio
+async def test_recovery_never_adopts_another_uploads_version(client, admin_token, session, gcs):
+    doc = (await _file_new(client, admin_token, await _upload_gcs(client, admin_token, gcs, _bytes(10)))).json()
+    a_bytes, b_bytes = _bytes(20), _bytes(30)
+    a = await _upload_gcs(client, admin_token, gcs, a_bytes)
+    b = await _upload_gcs(client, admin_token, gcs, b_bytes)
+
+    # A's bytes are published for v2, then its request fails before the version is saved.
+    _lose_reply_once(gcs, "delete_if_unchanged")
+    with pytest.raises(RuntimeError):
+        await _file_version(client, admin_token, doc["id"], a)
+    # B then saves v2.
+    assert (await _file_version(client, admin_token, doc["id"], b)).status_code == 200
+    # A's retry becomes v3 and never takes B's object.
+    assert (await _file_version(client, admin_token, doc["id"], a)).status_code == 200
+
+    versions = await _versions(session, doc["id"])
+    assert [v.version_number for v in versions] == [1, 2, 3]
+    assert gcs.objects[versions[1].storage_uri].data == b_bytes
+    assert gcs.objects[versions[2].storage_uri].data == a_bytes
+    assert versions[1].storage_uri != versions[2].storage_uri
+
+
+@pytest.mark.asyncio
+async def test_filing_is_refused_while_storage_writes_are_paused(client, admin_token, session, gcs):
+    from app.services import storage_write_admission
+
+    upload_token = await _upload_gcs(client, admin_token, gcs, _bytes(4096))
+    staged = (await _checkpoint(session, upload_token)).source_uri
+    await storage_write_admission.pause_writes(session, None)
+    await session.commit()
+    before = dict(gcs.objects)
+
+    filed = await _file_new(client, admin_token, upload_token)
+    assert filed.status_code == 409, filed.text
+    assert filed.json()["code"] in ("storage_writes_paused", "uploads_paused")
+    assert (await session.execute(select(LabDocument))).scalars().all() == []
+    assert gcs.objects.keys() == before.keys() and staged in gcs.objects
+    assert (await _checkpoint(session, upload_token)).stage == "received"
+
+
+@pytest.mark.asyncio
+async def test_an_old_versions_digest_never_lands_on_the_current_version(client, admin_token, session, s3, monkeypatch):
+    from app import database
+
+    monkeypatch.setattr("app.adapters.storage.s3._SINGLE_COPY_MAX", MIB)
+    from app.services.lab_document_upload_service import LabDocumentUploadService
+
+    adapter, _fake = s3
+    v1 = _bytes(16 * MIB + 1)
+    doc = (await _file_new(client, admin_token, await _upload_s3(client, admin_token, s3, v1))).json()
+    v2_token = await _upload_s3(client, admin_token, s3, _bytes(9 * MIB))
+    original = adapter.stream_md5
+
+    async def stream_while_v2_is_saved(identity, **kw):
+        digest = await original(identity, **kw)
+        # v2 is saved while v1's digest is being read.
+        assert (await _file_version(client, admin_token, doc["id"], v2_token)).status_code == 200
+        return digest
+
+    adapter.stream_md5 = stream_while_v2_is_saved
+    await LabDocumentUploadService.record_due_digests(database.async_session_factory)
+    adapter.stream_md5 = original
+
+    first, second = await _versions(session, doc["id"])
+    assert first.md5_checksum == hashlib.md5(v1).hexdigest()
+    current = await session.get(LabDocument, doc["id"])
+    assert current.current_version == 2
+    assert current.md5_checksum != hashlib.md5(v1).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_after_a_failed_filing_removes_every_copy_it_owns(client, admin_token, session, gcs):
+    from app import database
+    from app.services.upload_settlement import reconcile_due
+
+    upload_token = await _upload_gcs(client, admin_token, gcs, _bytes(4096))
+    _lose_reply_once(gcs, "delete_if_unchanged")
+    with pytest.raises(RuntimeError):
+        await _file_new(client, admin_token, upload_token)
+    owned = [uri for uri in gcs.objects if f"/{upload_token}/" in uri]
+    assert owned  # the staged bytes and the copy the failed filing published
+
+    cancel = await client.post(f"{BASE}/documents/uploads/{upload_token}/cancel", json={}, headers=_auth(admin_token))
+    assert cancel.status_code == 200, cancel.text
+    await reconcile_due(database.async_session_factory)
+    assert (await _checkpoint(session, upload_token)).stage == "cancelled"
+    assert [uri for uri in gcs.objects if f"/{upload_token}/" in uri] == []
+
+
+def test_document_digests_run_on_their_own_schedule_not_in_upload_settlement():
+    import inspect
+
+    from app.tasks import jobs
+
+    by_role = {job.role: job for job in jobs.PERIODIC_JOBS}
+    assert (by_role["lab-document-digests"].first_delay, by_role["lab-document-digests"].interval) == (60, 60)
+    assert "record_due_digests" not in inspect.getsource(jobs._upload_session_reconcile)

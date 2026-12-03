@@ -280,6 +280,15 @@ async def _referenced_elsewhere(session: AsyncSession, cp: UploadCheckpoint, uri
     )
     if files:
         return True
+    from app.models.lab_document import LabDocument, LabDocumentVersion
+
+    documents = await session.scalar(
+        select(func.count(LabDocumentVersion.id)).where(
+            or_(LabDocumentVersion.storage_uri == uri, LabDocumentVersion.gcs_uri == uri)
+        )
+    ) or await session.scalar(select(func.count(LabDocument.id)).where(LabDocument.storage_uri == uri))
+    if documents:
+        return True
     other = await session.scalar(
         select(func.count(UploadCheckpoint.id)).where(
             UploadCheckpoint.id != cp.id,
@@ -298,6 +307,24 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
 
     adapter = get_storage_adapter()
     async with admitted(session, error=StorageWritesPaused):
+        # The version-path copy an interrupted Lab Document filing published: removed only when its
+        # owner tags name this upload and no saved version points at it.
+        if cp.purpose == "lab_document" and cp.planned_destination:
+            from app.services.lab_document_upload_service import LabDocumentUploadService
+
+            try:
+                observed = await adapter.inspect_object(cp.planned_destination)
+            except StorageObjectNotFound:
+                observed = None
+            if (
+                observed is not None
+                and LabDocumentUploadService.is_owned_copy(observed, cp)
+                and not await _referenced_elsewhere(session, cp, cp.planned_destination)
+            ):
+                try:
+                    await adapter.delete_if_unchanged(observed.identity)
+                except ObjectChanged:
+                    logger.warning("Upload %s: its published document copy changed; kept", cp.reference)
         # The organized copy an interrupted filing may have published.
         if cp.planned_destination and not UploadService._is_legacy_plan(cp) and cp.file_uuid is not None:
             try:

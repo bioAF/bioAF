@@ -762,7 +762,7 @@ class LabDocumentUploadService:
             checkpoint = await LabDocumentUploadService._load(session, org_id, upload_token)
         adapter = get_storage_adapter()
         try:
-            identity = await adapter.object_identity(await LabDocumentUploadService._stored_copy(adapter, checkpoint))
+            identity = await LabDocumentUploadService._current_copy(adapter, checkpoint)
         except StorageObjectNotFound:
             raise StateError(f"The uploaded document is missing from storage. Reference {checkpoint.reference}.")
         expected = checkpoint.expected_size
@@ -778,13 +778,46 @@ class LabDocumentUploadService:
         }
 
     @staticmethod
-    async def _stored_copy(adapter, checkpoint: UploadCheckpoint) -> str:
-        """Where the received bytes are now: the upload's own path, or the destination an earlier
-        filing attempt moved them to before its reply was lost."""
-        if checkpoint.planned_destination and not await adapter.exists(checkpoint.source_uri):
-            if await adapter.exists(checkpoint.planned_destination):
-                return checkpoint.planned_destination
-        return checkpoint.source_uri
+    def _owner_metadata(checkpoint: UploadCheckpoint) -> dict[str, str]:
+        """The server-owned tags a published copy of this upload carries (never client values)."""
+        return {"bioaf-organization-id": str(checkpoint.organization_id), "bioaf-upload-id": checkpoint.id}
+
+    @staticmethod
+    def is_owned_copy(observation, checkpoint: UploadCheckpoint) -> bool:
+        """Whether a published object is this upload's own copy: its server-owned tags, its size, and
+        any comparable trusted MD5 all agree. A path, a name or a size alone never establishes it."""
+        tags = observation.metadata or {}
+        identity = observation.identity
+        if any(tags.get(k) != v for k, v in LabDocumentUploadService._owner_metadata(checkpoint).items()):
+            return False
+        size = (
+            checkpoint.source_observed_size if checkpoint.source_observed_size is not None else checkpoint.received_size
+        )
+        if size is not None and identity.size_bytes != size:
+            return False
+        if checkpoint.source_native_md5 and identity.native_md5 and identity.native_md5 != checkpoint.source_native_md5:
+            return False
+        return True
+
+    @staticmethod
+    async def _current_copy(adapter, checkpoint: UploadCheckpoint):
+        """The received bytes now: at the upload's own staging path, or (after a filing whose reply
+        was lost) the copy it published, proven by its owner tags. Never an object another upload
+        wrote. Raises StorageObjectNotFound when neither exists."""
+        from app.adapters.models import StorageObjectNotFound
+
+        try:
+            return await adapter.object_identity(checkpoint.source_uri)
+        except StorageObjectNotFound:
+            pass
+        if checkpoint.planned_destination:
+            try:
+                observed = await adapter.inspect_object(checkpoint.planned_destination)
+            except StorageObjectNotFound:
+                observed = None
+            if observed is not None and LabDocumentUploadService.is_owned_copy(observed, checkpoint):
+                return observed.identity
+        raise StorageObjectNotFound(checkpoint.source_uri)
 
     @staticmethod
     async def place(
@@ -796,34 +829,119 @@ class LabDocumentUploadService:
         version: int,
         intent: str | None = None,
     ) -> str:
-        """Move the received bytes into the version's path and mark the upload filed as it.
+        """Publish the received bytes at the version's own path and mark the upload filed as it.
 
-        The destination is recorded (committed) before the move, so a filing whose reply is lost
-        finds its bytes there next time. The filed state is written in the caller's transaction:
-        it commits with the document record or not at all."""
+        The path carries the upload's token, so two uploads filed as one version number never share
+        an object. The copy is create-only and tagged with this upload's identity; the destination is
+        recorded (committed) before the copy, so a filing whose reply is lost finds its own copy next
+        time and never adopts another upload's. Publication is an admitted storage writer, refused
+        while writes are paused. The filed state is written in the caller's transaction: it commits
+        with the document record or not at all."""
         from app.adapters.registry import get_storage_adapter
-        from app.services.upload_service import _update_checkpoint
+        from app.services.storage_write_admission import (
+            STORAGE_PAUSED,
+            StorageWritesPaused,
+            admitted,
+            require_store_usable,
+        )
 
         checkpoint = await LabDocumentUploadService._load(session, org_id, upload_token)
         adapter = get_storage_adapter()
         bucket = await LabDocumentUploadService._get_working_bucket(session)
-        dest_uri = adapter.build_uri(bucket, f"{PREFIX}/{document_id}/v{version}/{checkpoint.filename}")
-        source = await LabDocumentUploadService._stored_copy(adapter, checkpoint)
-        if source != dest_uri:
-            await _update_checkpoint(upload_token, planned_destination=dest_uri)
-            await adapter.move(source, dest_uri)
+        dest_uri = adapter.build_uri(bucket, f"{PREFIX}/{document_id}/v{version}/{checkpoint.id}/{checkpoint.filename}")
+        async with admitted(session, error=StorageWritesPaused, message=STORAGE_PAUSED):
+            await require_store_usable(session, "working")
+            published = await LabDocumentUploadService._publish(session, adapter, checkpoint, dest_uri)
         checkpoint = await LabDocumentUploadService._load(session, org_id, upload_token)
         checkpoint.stage = "filed"
         checkpoint.planned_destination = dest_uri
+        checkpoint.destination_version = published.version
         checkpoint.document_id = document_id
         checkpoint.document_version = version
         checkpoint.document_intent = intent or ("new_document" if version == 1 else "new_version")
         checkpoint.next_reconcile_at = None
         checkpoint.next_attempt_at = None
         # Storage reported no trustworthy MD5 for these bytes (an S3 multipart object): stream it.
-        checkpoint.digest_due_at = None if checkpoint.source_native_md5 else datetime.now(UTC)
+        trusted = checkpoint.source_native_md5 or published.native_md5
+        checkpoint.digest_due_at = None if trusted else datetime.now(UTC)
         await session.flush()
         return dest_uri
+
+    @staticmethod
+    async def _publish(session: AsyncSession, adapter, checkpoint: UploadCheckpoint, dest_uri: str):
+        """Copy the upload's bytes to ``dest_uri`` (create-only, owner-tagged), then remove the copy
+        it came from. Returns the published identity."""
+        from app.adapters.models import DestinationExists, ObjectChanged, StorageObjectNotFound
+        from app.services.upload_service import _update_checkpoint
+
+        try:
+            source = await LabDocumentUploadService._current_copy(adapter, checkpoint)
+        except StorageObjectNotFound:
+            raise StateError(f"The uploaded document is missing from storage. Reference {checkpoint.reference}.")
+        if source.uri == dest_uri:
+            return source
+        # A copy an earlier attempt published elsewhere (its reply lost) is removed once this one exists.
+        earlier = checkpoint.planned_destination
+        updates: dict = {"planned_destination": dest_uri}
+        if checkpoint.source_observed_size is None and source.uri == checkpoint.source_uri:
+            updates.update(
+                source_observed_size=source.size_bytes,
+                source_version=source.version,
+                source_native_md5=source.native_md5,
+            )
+        await _update_checkpoint(checkpoint.id, **updates)
+        await session.refresh(checkpoint)
+        published = None
+        for _attempt in range(2):
+            try:
+                observed = await adapter.inspect_object(dest_uri)
+            except StorageObjectNotFound:
+                observed = None
+            if observed is None:
+                try:
+                    published = await adapter.copy_create_only(
+                        source.uri,
+                        dest_uri,
+                        source_identity=source,
+                        metadata=LabDocumentUploadService._owner_metadata(checkpoint),
+                    )
+                except DestinationExists:
+                    continue  # created meanwhile: decide from what is actually there
+                except ObjectChanged:
+                    raise StateError(
+                        f"The uploaded document changed in storage. Upload it again. Reference {checkpoint.reference}."
+                    ) from None
+            elif LabDocumentUploadService.is_owned_copy(observed, checkpoint):
+                published = observed.identity  # an earlier attempt's copy
+            else:
+                raise ConflictError("Another upload is stored where this version belongs. Try again.")
+            break
+        if published is None:
+            raise ConflictError("Another upload is stored where this version belongs. Try again.")
+        try:
+            # Only this upload's own copy is removed, and only the exact version observed.
+            await adapter.delete_if_unchanged(source)
+        except ObjectChanged:
+            logger.warning("Document upload %s: its earlier copy changed; kept", checkpoint.reference)
+        if earlier and earlier not in (dest_uri, source.uri):
+            await LabDocumentUploadService._remove_owned_copy(adapter, checkpoint, earlier)
+        return published
+
+    @staticmethod
+    async def _remove_owned_copy(adapter, checkpoint: UploadCheckpoint, uri: str) -> None:
+        """Delete the object at ``uri`` only if its owner tags name this upload (exact version)."""
+        from app.adapters.models import ObjectChanged, StorageObjectNotFound
+
+        try:
+            observed = await adapter.inspect_object(uri)
+        except StorageObjectNotFound:
+            return
+        if not LabDocumentUploadService.is_owned_copy(observed, checkpoint):
+            return
+        try:
+            await adapter.delete_if_unchanged(observed.identity)
+        except ObjectChanged:
+            logger.warning("Document upload %s: an earlier published copy changed; kept", checkpoint.reference)
 
     # --- MD5 of filed versions storage did not report -------------------------
 
@@ -897,21 +1015,32 @@ class LabDocumentUploadService:
                 await session.commit()
             return 0
         digest = await adapter.stream_md5(identity)
+        from sqlalchemy import update
+
         async with session_factory() as session:
             checkpoint = await session.get(UploadCheckpoint, token)
-            version = (
-                await session.execute(
-                    select(LabDocumentVersion).where(
-                        LabDocumentVersion.document_id == checkpoint.document_id,
-                        LabDocumentVersion.version_number == checkpoint.document_version,
-                    )
+            # Each write is one conditional statement, so it re-checks its condition against the row
+            # as committed: a newer version saved meanwhile keeps its own checksum.
+            await session.execute(
+                update(LabDocumentVersion)
+                .where(
+                    LabDocumentVersion.document_id == checkpoint.document_id,
+                    LabDocumentVersion.version_number == checkpoint.document_version,
+                    LabDocumentVersion.storage_uri == uri,
+                    LabDocumentVersion.md5_checksum.is_(None),
                 )
-            ).scalar_one_or_none()
-            if version is not None and version.storage_uri == uri and not version.md5_checksum:
-                version.md5_checksum = digest.hex
-                doc = await session.get(LabDocument, checkpoint.document_id)
-                if doc is not None and doc.current_version == version.version_number and doc.storage_uri == uri:
-                    doc.md5_checksum = digest.hex
+                .values(md5_checksum=digest.hex)
+            )
+            await session.execute(
+                update(LabDocument)
+                .where(
+                    LabDocument.id == checkpoint.document_id,
+                    LabDocument.current_version == checkpoint.document_version,
+                    LabDocument.storage_uri == uri,
+                    LabDocument.md5_checksum.is_(None),
+                )
+                .values(md5_checksum=digest.hex)
+            )
             checkpoint.digest_due_at = None
             await session.commit()
         return 1

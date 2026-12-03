@@ -68,9 +68,11 @@ async def test_a_lab_document_session_is_a_writer_until_it_is_placed(session, ad
     assert (cp.id, cp.kind, cp.stage, cp.session_handle) == (result["upload_token"], "session", "issued", GCS_SESSION)
     assert await _writers(session) == {cp.id}
 
-    adapter = AsyncMock()
-    adapter.build_uri = lambda bucket, key: f"gs://{bucket}/{key}"
-    with patch("app.adapters.registry.get_storage_adapter", return_value=adapter):
+    from tests.support.document_uploads import GcsSessionStore
+
+    store = GcsSessionStore("bioaf-working-test")
+    store.put(cp.source_uri, b"%PDF-1.4 sop")  # the bytes the browser sent
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
         await LabDocumentUploadService.place(
             session, upload_token=result["upload_token"], org_id=org_id, document_id=7, version=1
         )
