@@ -11,7 +11,14 @@ from alembic.operations import Operations
 from sqlalchemy import text
 
 _PATH = Path(__file__).resolve().parent.parent / "alembic" / "versions" / "155_lab_document_upload_checkpoints.py"
-_COLUMNS = ("mime_type", "document_intent", "document_id", "document_version", "digest_due_at", "previous_destination")
+_COLUMNS = (
+    "mime_type",
+    "document_intent",
+    "document_id",
+    "document_version",
+    "digest_due_at",
+    "published_destinations",
+)
 
 
 def _run(sync_conn, step):

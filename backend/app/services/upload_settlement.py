@@ -309,10 +309,10 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
     async with admitted(session, error=StorageWritesPaused):
         # The version-path copies interrupted Lab Document filings published: each removed only when
         # its owner tags name this upload and no saved version points at it.
-        published = (cp.planned_destination, cp.previous_destination) if cp.purpose == "lab_document" else ()
-        for uri in dict.fromkeys(u for u in published if u):
-            from app.services.lab_document_upload_service import LabDocumentUploadService
+        from app.services.lab_document_upload_service import LabDocumentUploadService
 
+        published = LabDocumentUploadService.published_locations(cp) if cp.purpose == "lab_document" else []
+        for uri in published:
             try:
                 observed = await adapter.inspect_object(uri)
             except StorageObjectNotFound:

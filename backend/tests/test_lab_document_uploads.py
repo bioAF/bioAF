@@ -810,3 +810,42 @@ async def test_an_s3_version_records_the_digest_its_published_copy_reports(clien
     [version] = await _versions(session, filed.json()["id"])
     assert version.md5_checksum == hashlib.md5(data).hexdigest()
     assert (await session.get(LabDocument, filed.json()["id"])).md5_checksum == hashlib.md5(data).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_repeated_failed_filings_removes_every_published_copy(client, admin_token, session, gcs):
+    """Every place a copy may have been published stays tracked until cleanup confirms it is gone."""
+    upload_token = await _upload_gcs(client, admin_token, gcs, _bytes(4096))
+    # First attempt: the copy is written, its reply is lost before the staged bytes are removed.
+    _lose_reply_once(gcs, "copy_create_only")
+    with pytest.raises(RuntimeError):
+        await _file_new(client, admin_token, upload_token)
+    first_copy = (await _checkpoint(session, upload_token)).planned_destination
+    assert first_copy in gcs.objects
+    # Second attempt (a new document, so a new destination) fails before anything is written.
+    gcs.fail("copy_create_only", exc=RuntimeError("transport failure before the copy"))
+    with pytest.raises(RuntimeError):
+        await _file_new(client, admin_token, upload_token)
+
+    cancel = await client.post(f"{BASE}/documents/uploads/{upload_token}/cancel", json={}, headers=_auth(admin_token))
+    assert cancel.status_code == 200, cancel.text
+    assert cancel.json()["stage"] == "cancelled"
+    assert [uri for uri in gcs.objects if f"/{upload_token}/" in uri] == []
+
+
+@pytest.mark.asyncio
+async def test_a_filing_after_repeated_failures_leaves_only_the_saved_copy(client, admin_token, session, gcs):
+    data = _bytes(4096)
+    upload_token = await _upload_gcs(client, admin_token, gcs, data)
+    _lose_reply_once(gcs, "copy_create_only")
+    with pytest.raises(RuntimeError):
+        await _file_new(client, admin_token, upload_token)
+    gcs.fail("copy_create_only", exc=RuntimeError("transport failure before the copy"))
+    with pytest.raises(RuntimeError):
+        await _file_new(client, admin_token, upload_token)
+
+    filed = await _file_new(client, admin_token, upload_token)
+    assert filed.status_code == 200, filed.text
+    [version] = await _versions(session, filed.json()["id"])
+    assert gcs.objects[version.storage_uri].data == data
+    assert [uri for uri in gcs.objects if f"/{upload_token}/" in uri] == [version.storage_uri]

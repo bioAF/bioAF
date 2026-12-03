@@ -800,6 +800,12 @@ class LabDocumentUploadService:
         return True
 
     @staticmethod
+    def published_locations(checkpoint: UploadCheckpoint) -> list[str]:
+        """Every location a filing attempt of this upload may have published a copy to."""
+        listed = [checkpoint.planned_destination, *(checkpoint.published_destinations or [])]
+        return list(dict.fromkeys(uri for uri in listed if uri))
+
+    @staticmethod
     async def _current_copy(adapter, checkpoint: UploadCheckpoint):
         """The received bytes now: at the upload's own staging path, or (after a filing whose reply
         was lost) the copy it published, proven by its owner tags. Never an object another upload
@@ -810,9 +816,7 @@ class LabDocumentUploadService:
             return await adapter.object_identity(checkpoint.source_uri)
         except StorageObjectNotFound:
             pass
-        for uri in (checkpoint.planned_destination, checkpoint.previous_destination):
-            if not uri:
-                continue
+        for uri in LabDocumentUploadService.published_locations(checkpoint):
             try:
                 observed = await adapter.inspect_object(uri)
             except StorageObjectNotFound:
@@ -853,10 +857,12 @@ class LabDocumentUploadService:
         dest_uri = adapter.build_uri(bucket, f"{PREFIX}/{document_id}/v{version}/{checkpoint.id}/{checkpoint.filename}")
         async with admitted(session, error=StorageWritesPaused, message=STORAGE_PAUSED):
             await require_store_usable(session, "working")
-            published = await LabDocumentUploadService._publish(session, adapter, checkpoint, dest_uri)
+            published, tracked = await LabDocumentUploadService._publish(session, adapter, checkpoint, dest_uri)
         checkpoint = await LabDocumentUploadService._load(session, org_id, upload_token)
         checkpoint.stage = "filed"
         checkpoint.planned_destination = dest_uri
+        # Every other tracked copy confirmed gone is dropped; the saved copy and any not confirmed stay.
+        checkpoint.published_destinations = tracked
         checkpoint.destination_version = published.version
         checkpoint.document_id = document_id
         checkpoint.document_version = version
@@ -873,7 +879,7 @@ class LabDocumentUploadService:
     @staticmethod
     async def _publish(session: AsyncSession, adapter, checkpoint: UploadCheckpoint, dest_uri: str):
         """Copy the upload's bytes to ``dest_uri`` (create-only, owner-tagged), then remove the copy
-        it came from. Returns the published identity."""
+        it came from. Returns the published identity and the locations still to track."""
         from app.adapters.models import DestinationExists, ObjectChanged, StorageObjectNotFound
         from app.services.upload_service import _update_checkpoint
 
@@ -882,14 +888,12 @@ class LabDocumentUploadService:
         except StorageObjectNotFound:
             raise StateError(f"The uploaded document is missing from storage. Reference {checkpoint.reference}.")
         if source.uri == dest_uri:
-            return source
-        # Every place an earlier attempt may have published a copy: removed once this one exists.
-        earlier = {checkpoint.planned_destination, checkpoint.previous_destination} - {None}
-        updates: dict = {"planned_destination": dest_uri}
-        if source.uri != checkpoint.source_uri:
-            # The bytes now live only at an earlier attempt's copy: keep its location durable while
-            # this attempt copies them on, so a failure here never makes them unreachable.
-            updates["previous_destination"] = source.uri
+            return source, LabDocumentUploadService.published_locations(checkpoint)
+        # The destination joins the tracked locations before the copy (committed), and no location
+        # leaves the list until its copy is confirmed gone: however attempts fail, every copy that may
+        # exist stays known to recovery and cancellation.
+        earlier = LabDocumentUploadService.published_locations(checkpoint)
+        updates: dict = {"planned_destination": dest_uri, "published_destinations": [*earlier, dest_uri]}
         if checkpoint.source_observed_size is None and source.uri == checkpoint.source_uri:
             updates.update(
                 source_observed_size=source.size_bytes,
@@ -930,25 +934,33 @@ class LabDocumentUploadService:
             await adapter.delete_if_unchanged(source)
         except ObjectChanged:
             logger.warning("Document upload %s: its earlier copy changed; kept", checkpoint.reference)
-        for uri in sorted(earlier - {dest_uri, source.uri}):
-            await LabDocumentUploadService._remove_owned_copy(adapter, checkpoint, uri)
-        return published
+        kept = [dest_uri]
+        for uri in earlier:
+            if uri not in (dest_uri, source.uri) and not await LabDocumentUploadService._remove_owned_copy(
+                adapter, checkpoint, uri
+            ):
+                kept.append(uri)
+        return published, kept
 
     @staticmethod
-    async def _remove_owned_copy(adapter, checkpoint: UploadCheckpoint, uri: str) -> None:
-        """Delete the object at ``uri`` only if its owner tags name this upload (exact version)."""
+    async def _remove_owned_copy(adapter, checkpoint: UploadCheckpoint, uri: str) -> bool:
+        """Delete the object at ``uri`` only if its owner tags name this upload (exact version).
+
+        True when no copy of this upload is left there; False when one may remain (keep tracking it)."""
         from app.adapters.models import ObjectChanged, StorageObjectNotFound
 
         try:
             observed = await adapter.inspect_object(uri)
         except StorageObjectNotFound:
-            return
+            return True
         if not LabDocumentUploadService.is_owned_copy(observed, checkpoint):
-            return
+            return True
         try:
             await adapter.delete_if_unchanged(observed.identity)
         except ObjectChanged:
             logger.warning("Document upload %s: an earlier published copy changed; kept", checkpoint.reference)
+            return False
+        return True
 
     # --- MD5 of filed versions storage did not report -------------------------
 
