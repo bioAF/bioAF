@@ -477,7 +477,7 @@ async function openStream(path: string, options: StreamRequest = {}): Promise<Re
 
 // --- XHR adapter (upload progress) ---------------------------------------------------------
 
-interface SignedUploadOptions extends RequestControls {
+export interface SignedUploadOptions extends RequestControls {
   projectId?: number;
   experimentId?: number;
   sampleId?: number;
@@ -584,16 +584,49 @@ async function uploadFileSigned<T>(
   return owned(options.signal, (owner) => signedUpload<T>(file, options, owner));
 }
 
-interface UploadSessionView {
+export interface UploadSessionView {
   protocol: "gcs_resumable" | "s3_multipart";
   url: string | null;
   part_size: number | null;
 }
 
-interface UploadedPart {
+export interface UploadedPart {
   number: number;
   etag: string;
 }
+
+/**
+ * Where one kind of direct upload starts, gets its S3 part links, is confirmed, and is cancelled.
+ * Data files and Lab Documents send their bytes the same way and differ only in these routes.
+ */
+export interface StorageSessionRoutes {
+  /** POST that records the upload and opens its provider session. */
+  initiatePath: string;
+  initiateBody: Record<string, unknown>;
+  /** The upload's identifier in the initiate answer. */
+  idOf: (answer: StorageSessionStart) => string;
+  partsPath: (id: string) => string;
+  completePath: (id: string) => string;
+  /** The completion body; `parts` only for an S3 multipart upload. */
+  completeBody: (id: string, parts?: UploadedPart[]) => Record<string, unknown>;
+  cancelPath: (id: string) => string;
+}
+
+/** What an initiate answer carries for the browser: the typed session, or a legacy GCS URL. */
+export interface StorageSessionStart {
+  signed_url?: string | null;
+  upload?: UploadSessionView | null;
+  [key: string]: unknown;
+}
+
+const FILE_ROUTES = {
+  initiatePath: "/api/files/upload/initiate",
+  idOf: (answer: StorageSessionStart) => String(answer.upload_id),
+  partsPath: (id: string) => `/api/files/uploads/${encodeURIComponent(id)}/parts`,
+  completePath: () => "/api/files/upload/complete",
+  completeBody: (id: string, parts?: UploadedPart[]) => (parts ? { upload_id: id, parts } : { upload_id: id }),
+  cancelPath: (id: string) => `/api/files/uploads/${encodeURIComponent(id)}/cancel`,
+};
 
 async function signedUpload<T>(file: File, options: SignedUploadOptions, owner: Owner): Promise<T> {
   const initiateBody: Record<string, unknown> = {
@@ -612,43 +645,52 @@ async function signedUpload<T>(file: File, options: SignedUploadOptions, owner: 
   if (options.isGlobal) {
     initiateBody.is_global = true;
   }
-  const { upload_id, signed_url, upload } = await fetchJson<{
-    upload_id: string;
-    signed_url: string | null;
-    gcs_uri: string;
-    storage_uri: string;
-    upload?: UploadSessionView;
-  }>("/api/files/upload/initiate", {
+  return sessionUpload<T>(file, { ...FILE_ROUTES, initiateBody }, options, owner);
+}
+
+// Send a file through a provider session and confirm it: initiate, send the bytes (GCS chunks or
+// S3 parts), then complete. A stop or failure after the session exists cancels it, so it stops
+// counting as a running upload. The completion answer, not the last PUT, is what says the upload
+// arrived whole: a storage reply can end the sending early.
+async function sessionUpload<T>(
+  file: File,
+  routes: StorageSessionRoutes,
+  options: SignedUploadOptions,
+  owner: Owner,
+): Promise<T> {
+  const answer = await fetchJson<StorageSessionStart>(routes.initiatePath, {
     method: "POST",
-    json: initiateBody,
+    json: routes.initiateBody,
     signal: owner.signal,
   });
+  const id = routes.idOf(answer);
+  const upload = answer.upload ?? null;
 
   let parts: UploadedPart[] | undefined;
   try {
     if (upload?.protocol === "s3_multipart") {
-      parts = await sendParts(upload_id, file, upload.part_size ?? file.size, options, owner);
+      parts = await sendParts(routes.partsPath(id), file, upload.part_size ?? file.size, options, owner);
     } else {
       // The session URL is the credential: no bioAF session token is sent, and the storage
       // service's answer never ends the bioAF session.
-      const url = upload?.url ?? signed_url;
+      const url = upload?.url ?? answer.signed_url;
       if (!url) throw new ApiError(502, "Storage did not provide an upload link.");
       await sendChunks(url, file, options, owner);
     }
   } catch (error) {
     // A stop the person asked for is a cancellation; anything else interrupted the upload.
-    cancelUploadSession(upload_id, isAbortError(error) ? "cancelled" : "interrupted");
+    cancelUploadSession(routes.cancelPath(id), isAbortError(error) ? "cancelled" : "interrupted");
     throw error;
   }
 
-  // Confirm with the backend: it checks the provider has the whole object, then files it. Until
-  // storage confirms the last bytes, bioAF keeps checking rather than reporting a failure (W8).
+  // Confirm with the backend: it checks the provider has the whole object. Until storage confirms
+  // the last bytes, bioAF keeps checking rather than reporting a failure (W8).
   let confirming = false;
   for (let attempt = 0; ; attempt++) {
     try {
-      return await fetchJson<T>("/api/files/upload/complete", {
+      return await fetchJson<T>(routes.completePath(id), {
         method: "POST",
-        json: parts ? { upload_id, parts } : { upload_id },
+        json: routes.completeBody(id, parts),
         signal: owner.signal,
       });
     } catch (error) {
@@ -713,7 +755,7 @@ async function sendChunks(url: string, file: File, options: SignedUploadOptions,
 const PART_LINK_BATCH = 100;
 
 async function sendParts(
-  uploadId: string,
+  partsPath: string,
   file: File,
   partSize: number,
   options: SignedUploadOptions,
@@ -725,7 +767,7 @@ async function sendParts(
   for (let first = 1; first <= count; first += PART_LINK_BATCH) {
     const numbers = Array.from({ length: Math.min(PART_LINK_BATCH, count - first + 1) }, (_, i) => first + i);
     const { urls } = await fetchJson<{ urls: Record<string, string> }>(
-      `/api/files/uploads/${encodeURIComponent(uploadId)}/parts`,
+      partsPath,
       { method: "POST", json: { part_numbers: numbers }, signal: owner.signal },
     );
     for (const number of numbers) {
@@ -758,8 +800,8 @@ async function sendParts(
 
 /** Ask bioAF to cancel a session this browser stopped using. Best effort: bioAF also settles
  * abandoned sessions in the background. Not tied to the stopped upload's signal. */
-function cancelUploadSession(uploadId: string, reason: "cancelled" | "interrupted"): void {
-  fetchJson(`/api/files/uploads/${encodeURIComponent(uploadId)}/cancel`, { method: "POST", json: { reason } }).catch((error) =>
+function cancelUploadSession(cancelPath: string, reason: "cancelled" | "interrupted"): void {
+  fetchJson(cancelPath, { method: "POST", json: { reason } }).catch((error) =>
     logError("cancelling a stopped upload session (bioAF settles it later)", error),
   );
 }
@@ -850,6 +892,9 @@ export const api = {
   ) => uploadFile<T>(path, file, extraFields, controls),
   uploadSigned: <T>(file: File, options?: SignedUploadOptions) =>
     uploadFileSigned<T>(file, options),
+  /** A direct upload through a provider session with its own routes (Lab Documents). */
+  uploadToSession: <T>(file: File, routes: StorageSessionRoutes, options: SignedUploadOptions = {}) =>
+    owned(options.signal, (owner) => sessionUpload<T>(file, routes, options, owner)),
   uploadProxied: <T>(file: File, options?: SignedUploadOptions) =>
     uploadFileProxied<T>(file, options),
   download: (
