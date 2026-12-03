@@ -506,7 +506,10 @@ async def _seed_config(session, rows):
     ("rows", "expected"),
     [
         # An AWS install has no GCP flag: its account identity is what bootstrap requires.
-        ([("cloud_provider", "aws"), ("aws_account_id", "123456789012"), ("gcp_credentials_configured", "false")], True),
+        (
+            [("cloud_provider", "aws"), ("aws_account_id", "123456789012"), ("gcp_credentials_configured", "false")],
+            True,
+        ),
         ([("cloud_provider", "aws"), ("gcp_credentials_configured", "true")], False),
         ([("cloud_provider", "gcp"), ("gcp_credentials_configured", "true")], True),
         ([("cloud_provider", "gcp"), ("gcp_credentials_configured", "false")], False),
