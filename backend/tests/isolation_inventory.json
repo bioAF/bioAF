@@ -2229,6 +2229,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_image_notices.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_image_registry_provider.py": {
    "category": "no_database",
    "evidence": [],

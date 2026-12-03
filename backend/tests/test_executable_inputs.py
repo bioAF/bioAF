@@ -67,6 +67,18 @@ def test_the_backend_image_fetches_the_recorded_terraform_release():
     assert versions == {entry["version"]}, f"Dockerfile.backend names Terraform {sorted(versions)}"
 
 
+def test_the_backend_image_ships_terraforms_license_beside_the_binary():
+    # Terraform 1.6+ is under the Business Source License 1.1, which requires the license to be conspicuously
+    # displayed on each copy. HashiCorp's release zip carries it as LICENSE.txt; the image must keep it.
+    dockerfile = (REPO / "docker" / "Dockerfile.backend").read_text()
+    unzip = re.search(r'unzip "\$zip" ([^\n\\]+?)\s+-d /out', dockerfile)
+    assert unzip, "Dockerfile.backend no longer extracts Terraform with unzip into /out"
+    assert set(unzip.group(1).split()) == {"terraform", "LICENSE.txt"}
+    copies = re.findall(r"^COPY --from=terraform (\S+) (\S+)$", dockerfile, re.MULTILINE)
+    assert ("/out/terraform", "/usr/local/bin/terraform") in copies
+    assert ("/out/LICENSE.txt", "/usr/local/share/doc/terraform/LICENSE.txt") in copies
+
+
 def test_ci_validates_with_the_same_terraform_release():
     entry = _download("terraform")
     ci = (REPO / ".github" / "workflows" / "ci.yml").read_text()
