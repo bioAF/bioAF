@@ -159,3 +159,8 @@ class LabDocumentUploadStatusResponse(BaseModel):
     received_size: int | None = None
     document_id: int | None = None
     document_version: int | None = None
+    # verified (the MD5 of exactly the stored bytes is known; it is what the saved document
+    # carries), pending (bioAF is reading it), failed (nothing will be saved), or null before the
+    # bytes are received. The same on every storage provider.
+    checksum: str | None = None
+    md5: str | None = None

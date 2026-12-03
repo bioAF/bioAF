@@ -10524,6 +10524,17 @@
       "LabDocumentUploadStatusResponse": {
         "description": "Where a browser document upload stands. Never includes its storage session.",
         "properties": {
+          "checksum": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checksum"
+          },
           "document_id": {
             "anyOf": [
               {
@@ -10556,6 +10567,17 @@
               }
             ],
             "title": "Expected Size"
+          },
+          "md5": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Md5"
           },
           "received_size": {
             "anyOf": [
@@ -36735,7 +36757,7 @@
     },
     "/api/lab-knowledge/documents/uploads/{upload_token}/complete": {
       "post": {
-        "description": "Confirm storage holds the whole document the browser sent. Does not create the document:\nfile it with POST .../documents or .../versions. 409 ``upload_not_finished`` while storage is\nstill receiving it; 422 ``upload_incomplete`` (nothing saved) when the stored size differs.",
+        "description": "Confirm storage holds the whole document the browser sent and bioAF knows its MD5. Does not\ncreate the document: file it with POST .../documents or .../versions. 409\n``upload_not_finished`` while storage is still receiving it; 409 ``upload_verifying`` while bioAF\nreads the stored bytes' MD5 (keep checking); 422 ``upload_incomplete`` (nothing saved) when the\nstored size differs; 422 ``upload_checksum_failed`` (nothing saved) when the stored bytes could\nnot be confirmed. 200 means ``checksum`` is ``verified`` on every provider.",
         "operationId": "complete_upload_api_lab_knowledge_documents_uploads__upload_token__complete_post",
         "parameters": [
           {

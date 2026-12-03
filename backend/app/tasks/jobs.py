@@ -461,8 +461,9 @@ def _upload_session_reconcile() -> Iteration:
 
 
 def _lab_document_digests() -> Iteration:
-    """Record the MD5 of filed Lab Document versions storage did not report (an S3 multipart object),
-    streamed from the stored version. Its own job: reading a large document never delays settlement."""
+    """Read the MD5 of received Lab Document uploads storage reported none for (an S3 multipart
+    object), from the received version, so they can be saved. Its own job: reading a large document
+    never delays settlement."""
     from app.services.lab_document_upload_service import LabDocumentUploadService
 
     factory = _factory()

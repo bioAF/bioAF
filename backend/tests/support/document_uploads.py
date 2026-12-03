@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
+    ObjectChanged,
     ObjectDigest,
     ObjectIdentity,
     StorageObjectNotFound,
@@ -37,11 +38,15 @@ class GcsSessionStore(MemoryObjectStore):
         super().__init__(ingest_bucket=bucket)
         self.sessions: dict[str, dict] = {}
         self.begun: list[dict] = []
+        # False models an object storage reports no md5Hash for: bioAF must read the bytes.
+        self.reports_md5 = True
 
     # -- adapter surface ------------------------------------------------------------------------
 
     def _identity(self, uri: str) -> ObjectIdentity:
         identity = super()._identity(uri)
+        if not self.reports_md5:
+            return identity.model_copy(update={"native_md5": None})
         return identity.model_copy(update={"native_md5": hashlib.md5(self.objects[uri].data).hexdigest()})
 
     async def begin_upload_session(self, uri, *, content_type="application/octet-stream", size_bytes=None, origin=None):
@@ -71,6 +76,8 @@ class GcsSessionStore(MemoryObjectStore):
         obj = self.objects.get(identity.uri)
         if obj is None:
             raise StorageObjectNotFound(identity.uri)
+        if obj.version != identity.version or len(obj.data) != identity.size_bytes:
+            raise ObjectChanged(identity.uri)
         return ObjectDigest(
             uri=identity.uri,
             hex=hashlib.md5(obj.data).hexdigest(),

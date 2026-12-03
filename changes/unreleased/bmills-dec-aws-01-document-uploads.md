@@ -6,8 +6,11 @@
   stays as it was. Empty files are refused before anything is sent.
 - An upload survives a server restart between sending and saving, and saving it twice returns the
   same document or version.
-- On AWS, a multipart document's MD5 is read from the stored object and recorded shortly after it
-  is saved.
+- Cancelling a document upload stops it and saves nothing, including while bioAF is still confirming
+  or checking it. Stopping a data file upload while bioAF confirms it also cancels it.
+- Every saved document and version carries its MD5 on every storage provider. When storage does
+  not report one (every AWS browser upload), bioAF reads the stored bytes before saving, and the
+  upload keeps confirming until it has. Stored bytes that change or cannot be read are not saved.
 
 ### Upgrade notes
 

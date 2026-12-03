@@ -173,15 +173,19 @@ async def complete_upload(
     current_user: dict = require_permission("lab_documents", "manage"),
     session: AsyncSession = Depends(get_session),
 ):
-    """Confirm storage holds the whole document the browser sent. Does not create the document:
-    file it with POST .../documents or .../versions. 409 ``upload_not_finished`` while storage is
-    still receiving it; 422 ``upload_incomplete`` (nothing saved) when the stored size differs."""
+    """Confirm storage holds the whole document the browser sent and bioAF knows its MD5. Does not
+    create the document: file it with POST .../documents or .../versions. 409
+    ``upload_not_finished`` while storage is still receiving it; 409 ``upload_verifying`` while bioAF
+    reads the stored bytes' MD5 (keep checking); 422 ``upload_incomplete`` (nothing saved) when the
+    stored size differs; 422 ``upload_checksum_failed`` (nothing saved) when the stored bytes could
+    not be confirmed. 200 means ``checksum`` is ``verified`` on every provider."""
     from app.adapters.models import UploadedPart
 
     parts = None if body.parts is None else [UploadedPart(number=p.number, etag=p.etag) for p in body.parts]
     org_id, user_id = int(current_user["org_id"]), int(current_user["sub"])
     await LabDocumentUploadService.complete(session, org_id, user_id, upload_token, parts)
     await session.commit()
+    await LabDocumentUploadService.confirm_checksum(async_session_factory, org_id, user_id, upload_token)
     result = await LabDocumentUploadService.status(session, org_id, user_id, upload_token)
     return LabDocumentUploadStatusResponse(**result)
 

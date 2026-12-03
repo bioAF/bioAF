@@ -20,11 +20,12 @@ when an upload fails.
   the document again."* with an upload reference (`UPL-...`). The previous version of the document
   is unchanged.
 - **Empty files are refused** before anything is sent.
-- **Checksums.** On GCP the version's MD5 is the one Cloud Storage reports, as before. On AWS a
-  saved version under 5 GiB is a single-part copy and S3 reports its MD5. A larger version is a
-  multipart copy with no MD5 from S3: bioAF reads the stored version and records its MD5 afterwards
-  (the `lab-document-digests` job, every minute, on its own schedule so it never delays upload
-  settlement). Until then the version shows no checksum.
+- **Checksums, the same on every provider.** A document or version is saved only with the MD5 of
+  exactly the bytes stored. Where storage reports a trustworthy MD5 when the upload lands (GCP), that
+  is used. Where it does not (every AWS browser upload is multipart), bioAF reads the stored version
+  before saving: at once for a file up to 64 MiB, otherwise in the `lab-document-digests` job (every
+  minute, on its own schedule so it never delays upload settlement). Until then the page keeps
+  confirming, and nothing is saved. No saved version ever waits for its checksum.
 - **Where versions are stored.** A new version is saved at
   `lab-knowledge/documents/{document}/v{n}/{upload}/{file name}`: the upload's own path, written
   only if nothing is there, and tagged with the upload's identity. Two uploads saved as the same
@@ -76,6 +77,8 @@ resumable session is created, as data file uploads do.
 | --- | --- | --- |
 | *The upload did not finish ... Nothing was saved.* (`upload_incomplete`) | Storage holds a different size than the file. | Upload again. The stored bytes are removed automatically. |
 | *The upload has not finished sending.* (`upload_not_finished`) | Storage has not confirmed the last bytes yet. | The page keeps checking. Nothing to do. |
+| *bioAF is checking the stored document ...* (`upload_verifying`) | bioAF is reading the stored bytes' MD5. | The page keeps checking. Nothing to do. |
+| *bioAF could not confirm the stored document ... Nothing was saved.* (`upload_checksum_failed`) | The stored bytes changed, vanished, or could not be read after 5 attempts. | Upload again. The stored bytes are removed automatically. |
 | *This page is out of date ...* (`client_upgrade_required`) | A page loaded before the upgrade, on AWS. | Reload the page. |
 | A network error during upload on AWS | Usually the working-bucket CORS rule is missing. | Run **Check for Infrastructure Updates** (above). |
 

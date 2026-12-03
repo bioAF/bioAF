@@ -422,27 +422,16 @@ async def test_a_lost_copy_reply_is_recovered_without_a_second_copy(client, admi
 
 
 @pytest.mark.asyncio
-async def test_an_s3_multipart_document_gets_its_md5_streamed_from_the_stored_version(
-    client, admin_token, session, s3, monkeypatch
-):
-    from app import database
-
-    # Above S3's single-copy limit (5 GiB live) the published copy is multipart and has no MD5.
+async def test_an_s3_document_copied_in_parts_is_saved_with_its_md5(client, admin_token, session, s3, monkeypatch):
+    # Above S3's single-copy limit (5 GiB live) the published copy is multipart and reports no MD5.
+    # The MD5 bioAF read from the received version is what the saved records carry, at once.
     monkeypatch.setattr("app.adapters.storage.s3._SINGLE_COPY_MAX", MIB)
-    from app.services.lab_document_upload_service import LabDocumentUploadService
-
     data = _bytes(16 * MIB + 3)
     filed = await _file_new(client, admin_token, await _upload_s3(client, admin_token, s3, data))
     assert filed.status_code == 200, filed.text
-    assert filed.json()["md5_checksum"] is None  # a multipart object has no native MD5
-
-    recorded = await LabDocumentUploadService.record_due_digests(database.async_session_factory)
-    assert recorded == 1
+    assert filed.json()["md5_checksum"] == hashlib.md5(data).hexdigest()
     [version] = await _versions(session, filed.json()["id"])
     assert version.md5_checksum == hashlib.md5(data).hexdigest()
-    doc = await session.get(LabDocument, filed.json()["id"])
-    assert doc.md5_checksum == hashlib.md5(data).hexdigest()
-    assert await LabDocumentUploadService.record_due_digests(database.async_session_factory) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -711,33 +700,34 @@ async def test_filing_is_refused_while_storage_writes_are_paused(client, admin_t
 
 
 @pytest.mark.asyncio
-async def test_an_old_versions_digest_never_lands_on_the_current_version(client, admin_token, session, s3, monkeypatch):
+async def test_a_read_that_finishes_after_cancellation_never_revives_the_upload(
+    client, admin_token, session, s3, monkeypatch
+):
     from app import database
-
-    monkeypatch.setattr("app.adapters.storage.s3._SINGLE_COPY_MAX", MIB)
     from app.services.lab_document_upload_service import LabDocumentUploadService
 
-    adapter, _fake = s3
-    v1 = _bytes(16 * MIB + 1)
-    doc = (await _file_new(client, admin_token, await _upload_s3(client, admin_token, s3, v1))).json()
-    v2_token = await _upload_s3(client, admin_token, s3, _bytes(9 * MIB))
+    monkeypatch.setattr("app.services.lab_document_upload_service.INLINE_DIGEST_MAX_BYTES", 1024)
+    adapter, fake = s3
+    init = (await _initiate(client, admin_token, 4096)).json()
+    token = init["upload_token"]
+    parts = await _send_s3(client, admin_token, fake, token, _bytes(4096), init["upload"]["part_size"])
+    assert (await _complete(client, admin_token, token, parts)).status_code == 409
     original = adapter.stream_md5
 
-    async def stream_while_v2_is_saved(identity, **kw):
+    async def cancelled_while_reading(identity, **kw):
         digest = await original(identity, **kw)
-        # v2 is saved while v1's digest is being read.
-        assert (await _file_version(client, admin_token, doc["id"], v2_token)).status_code == 200
+        answer = await client.post(
+            f"{BASE}/documents/uploads/{token}/cancel", json={"reason": "cancelled"}, headers=_auth(admin_token)
+        )
+        assert answer.status_code == 200, answer.text
         return digest
 
-    adapter.stream_md5 = stream_while_v2_is_saved
-    await LabDocumentUploadService.record_due_digests(database.async_session_factory)
+    adapter.stream_md5 = cancelled_while_reading
+    assert await LabDocumentUploadService.record_due_digests(database.async_session_factory) == 0
     adapter.stream_md5 = original
-
-    first, second = await _versions(session, doc["id"])
-    assert first.md5_checksum == hashlib.md5(v1).hexdigest()
-    current = await session.get(LabDocument, doc["id"])
-    assert current.current_version == 2
-    assert current.md5_checksum != hashlib.md5(v1).hexdigest()
+    cp = await _checkpoint(session, token)
+    assert cp.stage in ("cancelling", "cancelled") and cp.source_streamed_md5 is None
+    assert (await _file_new(client, admin_token, token)).status_code != 200
 
 
 @pytest.mark.asyncio
@@ -795,7 +785,7 @@ async def test_a_second_failed_filing_keeps_the_surviving_copy_findable(client, 
 
 
 @pytest.mark.asyncio
-async def test_an_s3_version_records_the_digest_its_published_copy_reports(client, admin_token, session, s3):
+async def test_an_s3_version_is_saved_with_the_md5_its_published_copy_reports(client, admin_token, session, s3):
     from app import database
     from app.services.lab_document_upload_service import LabDocumentUploadService
 
@@ -805,9 +795,8 @@ async def test_an_s3_version_records_the_digest_its_published_copy_reports(clien
     assert filed.status_code == 200, filed.text
     [version] = await _versions(session, filed.json()["id"])
     assert (await adapter.object_identity(version.storage_uri)).native_md5 == hashlib.md5(data).hexdigest()
-
-    await LabDocumentUploadService.record_due_digests(database.async_session_factory)
-    [version] = await _versions(session, filed.json()["id"])
+    # Saved with its MD5: nothing is left for a later job.
+    assert await LabDocumentUploadService.record_due_digests(database.async_session_factory) == 0
     assert version.md5_checksum == hashlib.md5(data).hexdigest()
     assert (await session.get(LabDocument, filed.json()["id"])).md5_checksum == hashlib.md5(data).hexdigest()
 

@@ -8,9 +8,10 @@ A document upload was finished from an in-process dictionary, so a restart betwe
 filing lost it. The checkpoint now carries the declared MIME type, and once filed, which document
 and version the upload became (``document_id``, ``document_version``) and what it was filed as
 (``document_intent``: ``new_document`` or ``new_version``), so a repeated filing returns the same
-result and a different one is refused. ``digest_due_at`` marks a filed version whose MD5 is not
-yet on its records: bioAF records the published copy's trusted MD5, or streams it from the stored
-version. ``published_destinations`` lists every location a filing attempt may have published a copy to,
+result and a different one is refused. A document is saved only with its MD5: when storage reports
+no trustworthy MD5 for a received upload, ``digest_due_at`` marks it for a pinned read of the stored
+bytes and ``source_streamed_md5`` records the result (kept apart from the provider's own
+``source_native_md5``). ``published_destinations`` lists every location a filing attempt may have published a copy to,
 recorded before the copy: an entry stays until the copy there is confirmed gone, so recovery and
 cancellation always know every copy, however many attempts failed.
 
@@ -37,6 +38,7 @@ def upgrade() -> None:
     op.add_column("upload_checkpoints", sa.Column("document_version", sa.Integer(), nullable=True))
     op.add_column("upload_checkpoints", sa.Column("digest_due_at", sa.DateTime(timezone=True), nullable=True))
     op.add_column("upload_checkpoints", sa.Column("published_destinations", postgresql.JSONB(), nullable=True))
+    op.add_column("upload_checkpoints", sa.Column("source_streamed_md5", sa.String(64), nullable=True))
     op.create_check_constraint(
         "ck_upload_checkpoints_document_intent",
         "upload_checkpoints",
@@ -54,6 +56,7 @@ def downgrade() -> None:
     op.drop_index("ix_upload_checkpoints_digest_due", table_name="upload_checkpoints")
     op.drop_constraint("ck_upload_checkpoints_document_intent", "upload_checkpoints", type_="check")
     for column in (
+        "source_streamed_md5",
         "published_destinations",
         "digest_due_at",
         "document_version",

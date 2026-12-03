@@ -28,8 +28,9 @@ not confirm.
 
 A Lab Document upload (``purpose='lab_document'``) also keeps its declared ``mime_type`` and, once
 filed, the document and version it became (``document_id``, ``document_version``) and how it was
-filed (``document_intent``), so filing it again returns the same result. ``digest_due_at`` marks a
-filed version whose MD5 the provider did not report; bioAF streams it from the stored version.
+filed (``document_intent``), so filing it again returns the same result. A document is saved only
+with its MD5: ``digest_due_at`` marks a received upload whose MD5 storage did not report, and
+``source_streamed_md5`` holds the MD5 bioAF read from exactly the stored version.
 """
 
 import uuid as uuid_pkg
@@ -126,6 +127,8 @@ class UploadCheckpoint(Base):
     # Every location a document filing attempt may have published a copy to, recorded before the copy
     # and kept until that copy is confirmed gone. None for checkpoints that never published.
     published_destinations: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # MD5 bioAF read from the received object's pinned version (never the provider's own report).
+    source_streamed_md5: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False

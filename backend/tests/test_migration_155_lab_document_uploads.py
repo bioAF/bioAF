@@ -18,6 +18,7 @@ _COLUMNS = (
     "document_version",
     "digest_due_at",
     "published_destinations",
+    "source_streamed_md5",
 )
 
 
