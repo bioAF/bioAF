@@ -24,3 +24,6 @@
 - AWS Lab Document uploads no longer send to a single presigned PUT link with an uploader that could
   treat a larger file as finished after its first 8 MiB.
 - Data file upload routes no longer accept a Lab Document or reference upload's ID.
+- On AWS, **Infrastructure > Components** no longer keeps **Initialize Infrastructure** disabled with
+  "AWS credentials must be configured" after setup configured them: it now checks the installation's
+  own cloud, as the server's bootstrap check does.

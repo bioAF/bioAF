@@ -17690,6 +17690,11 @@ export interface components {
             active_run_id?: number | null;
             /** Active Run Status */
             active_run_status?: string | null;
+            /**
+             * Credentials Configured
+             * @default false
+             */
+            credentials_configured: boolean;
             /** Gcp Credentials Configured */
             gcp_credentials_configured: boolean;
             /** Last Completed Module */

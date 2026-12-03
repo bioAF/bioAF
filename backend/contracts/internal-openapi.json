@@ -25986,6 +25986,11 @@
             ],
             "title": "Active Run Status"
           },
+          "credentials_configured": {
+            "default": false,
+            "title": "Credentials Configured",
+            "type": "boolean"
+          },
           "gcp_credentials_configured": {
             "title": "Gcp Credentials Configured",
             "type": "boolean"

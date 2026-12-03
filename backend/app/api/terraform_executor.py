@@ -83,6 +83,9 @@ class TerraformStatusResponse(BaseModel):
     terraform_initialized: bool
     terraform_state_bucket: str
     gcp_credentials_configured: bool
+    # Whether the active cloud's deploy identity is configured: the same check the bootstrap endpoint
+    # makes (GCP: the credentials flag; AWS: the account identity, its instance profile is ambient).
+    credentials_configured: bool = False
     active_run_id: int | None = None
     active_run_status: str | None = None
     last_completed_module: str | None = None
@@ -314,8 +317,11 @@ async def get_terraform_status(
         "terraform_initialized",
         "terraform_state_bucket",
         "gcp_credentials_configured",
+        # Only the keys the per-cloud gate reads (never a stored credential).
+        "aws_account_id",
     ]
     config = await PlatformConfigService.get_many(session, keys)
+    cloud = get_terraform_cloud(await get_cloud_provider(session))
 
     # Check for active run (includes awaiting_confirmation since those hold GCS locks)
     active_result = await session.execute(
@@ -337,6 +343,7 @@ async def get_terraform_status(
         terraform_initialized=config.get("terraform_initialized", "false") == "true",
         terraform_state_bucket=config.get("terraform_state_bucket", ""),
         gcp_credentials_configured=config.get("gcp_credentials_configured", "false") == "true",
+        credentials_configured=cloud.is_configured(config),
         active_run_id=active_run.id if active_run else None,
         active_run_status=active_run.status if active_run else None,
         last_completed_module=last_completed.module_name if last_completed else None,
