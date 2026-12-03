@@ -69,17 +69,20 @@ async def test_upload_url_returns_resumable_session_scoped_to_request_origin(cli
     # to GCS, so the upload URL must be a resumable session created with the
     # request Origin (otherwise the cross-origin PUT preflight is rejected and
     # nothing reaches the backend). Mirrors the references upload flow.
+    from app.adapters.models import UploadSessionGrant
+
     captured: dict = {}
 
-    def fake_session(bucket_name, blob_path, *, content_type, size_bytes, origin=None):
+    def fake_session(adapter, uri, *, content_type, size_bytes, origin=None):
         captured["origin"] = origin
         captured["content_type"] = content_type
         captured["size_bytes"] = size_bytes
-        return "https://storage.example/resumable/session"
+        url = "https://storage.example/resumable/session"
+        return UploadSessionGrant(protocol="gcs_resumable", handle=url, url=url)
 
     with (
         patch(f"{UPLOAD}._get_working_bucket", new_callable=AsyncMock, return_value="wb"),
-        patch(f"{UPLOAD}._create_resumable_session", new_callable=AsyncMock, side_effect=fake_session),
+        patch(f"{UPLOAD}._begin_session", new_callable=AsyncMock, side_effect=fake_session),
     ):
         resp = await client.post(
             "/api/lab-knowledge/documents/upload-url",

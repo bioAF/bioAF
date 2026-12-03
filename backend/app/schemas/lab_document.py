@@ -1,8 +1,11 @@
 from datetime import datetime
 
-from pydantic import BaseModel, Field, computed_field
+from typing import Literal
+
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 from app.schemas.experiment import UserSummary
+from app.schemas.file import UploadedPartRef, UploadSessionView
 
 
 class LabDocumentTagResponse(BaseModel):
@@ -57,14 +60,28 @@ class LabDocumentListResponse(BaseModel):
 
 class LabDocumentUploadUrlRequest(BaseModel):
     file_name: str = Field(..., max_length=500)
-    mime_type: str | None = None
-    size_bytes: int | None = Field(default=None, ge=0)
+    mime_type: str | None = Field(default=None, max_length=255)
+    # The size of the file the browser will send. A document holds at least one byte. The stored
+    # object must match it before the upload can be filed.
+    size_bytes: int | None = Field(default=None, ge=1)
+    # 2: the page follows the typed ``upload`` descriptor (GCS resumable or S3 multipart) and sends
+    # its size. Absent (1): an older page that can only send to one GCS session URL.
+    contract_version: Literal[1, 2] = 1
+
+    @model_validator(mode="after")
+    def _size_is_declared(self) -> "LabDocumentUploadUrlRequest":
+        if self.contract_version >= 2 and self.size_bytes is None:
+            raise ValueError("size_bytes is required")
+        return self
 
 
 class LabDocumentUploadUrlResponse(BaseModel):
     upload_token: str
-    signed_url: str
+    # The GCS session URL, kept for older pages. None for an S3 multipart upload: its parts are
+    # signed one batch at a time, and its upload handle never leaves the server.
+    signed_url: str | None
     gcs_uri: str
+    upload: UploadSessionView | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -109,3 +126,36 @@ class LabDocumentUpdate(BaseModel):
 
 class LabDocumentTagCreate(BaseModel):
     name: str = Field(..., max_length=100)
+
+
+class LabDocumentUploadPartsRequest(BaseModel):
+    part_numbers: list[int] = Field(min_length=1, max_length=100)
+
+
+class LabDocumentUploadPartsResponse(BaseModel):
+    urls: dict[int, str]
+
+
+class LabDocumentUploadCompleteRequest(BaseModel):
+    # The parts of an S3 multipart upload, as storage acknowledged them (ETag per part). A GCS
+    # session sends none: storage already has the object when its last chunk is accepted.
+    parts: list[UploadedPartRef] | None = Field(default=None, max_length=10_000)
+
+
+class LabDocumentUploadCancelRequest(BaseModel):
+    # "interrupted" when the browser stops an upload after a failure rather than at the uploader's request.
+    reason: Literal["cancelled", "interrupted"] = "cancelled"
+
+
+class LabDocumentUploadStatusResponse(BaseModel):
+    """Where a browser document upload stands. Never includes its storage session."""
+
+    upload_token: str
+    reference: str
+    # issued (being sent), received (stored, not yet saved as a document), filed, cancelling,
+    # cancelled, or failed.
+    stage: str
+    expected_size: int | None = None
+    received_size: int | None = None
+    document_id: int | None = None
+    document_version: int | None = None

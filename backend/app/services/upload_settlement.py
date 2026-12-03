@@ -320,7 +320,7 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
         # observation, never by what an earlier pass saw), and the upload settles only once nothing
         # is readable; otherwise it stays cancelling and the next pass continues from what is there.
         _bucket, key = adapter.parse_uri(cp.source_uri)
-        if not key.startswith(f"uploads/{cp.id}/") or await _referenced_elsewhere(session, cp, cp.source_uri):
+        if not key.startswith(_own_upload_prefix(cp)) or await _referenced_elsewhere(session, cp, cp.source_uri):
             return
         for _ in range(_MAX_EXPOSED_VERSIONS):
             try:
@@ -332,6 +332,16 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
             except ObjectChanged:
                 continue  # replaced between the read and the delete: observe again
         raise RuntimeError("Versions of a cancelled upload are still readable")
+
+
+def _own_upload_prefix(cp: UploadCheckpoint) -> str:
+    """The key prefix only this upload was ever given: a data file's intake path, or a Lab
+    Document's staging path in the working bucket."""
+    if cp.purpose == "lab_document":
+        from app.services.lab_document_upload_service import PREFIX
+
+        return f"{PREFIX}/uploads/{cp.id}/"
+    return f"uploads/{cp.id}/"
 
 
 def _ended_category(cp: UploadCheckpoint) -> str:

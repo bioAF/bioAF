@@ -449,13 +449,18 @@ def _upload_filing_retries() -> Iteration:
 
 
 def _upload_session_reconcile() -> Iteration:
-    """Settle direct uploads with the provider: cancellations, abandoned sessions, unreported completions."""
+    """Settle direct uploads with the provider: cancellations, abandoned sessions, unreported completions.
+
+    Then record the MD5 of filed Lab Document versions storage did not report (an S3 multipart
+    object), streamed from the stored version."""
+    from app.services.lab_document_upload_service import LabDocumentUploadService
     from app.services.upload_settlement import reconcile_due
 
     factory = _factory()
 
     async def iteration() -> None:
         await reconcile_due(factory)
+        await LabDocumentUploadService.record_due_digests(factory)
 
     return iteration
 

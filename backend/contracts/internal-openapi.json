@@ -10451,8 +10451,155 @@
         "title": "LabDocumentUpdate",
         "type": "object"
       },
+      "LabDocumentUploadCancelRequest": {
+        "properties": {
+          "reason": {
+            "default": "cancelled",
+            "enum": [
+              "cancelled",
+              "interrupted"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "LabDocumentUploadCancelRequest",
+        "type": "object"
+      },
+      "LabDocumentUploadCompleteRequest": {
+        "properties": {
+          "parts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UploadedPartRef"
+                },
+                "maxItems": 10000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parts"
+          }
+        },
+        "title": "LabDocumentUploadCompleteRequest",
+        "type": "object"
+      },
+      "LabDocumentUploadPartsRequest": {
+        "properties": {
+          "part_numbers": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Part Numbers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "part_numbers"
+        ],
+        "title": "LabDocumentUploadPartsRequest",
+        "type": "object"
+      },
+      "LabDocumentUploadPartsResponse": {
+        "properties": {
+          "urls": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Urls",
+            "type": "object"
+          }
+        },
+        "required": [
+          "urls"
+        ],
+        "title": "LabDocumentUploadPartsResponse",
+        "type": "object"
+      },
+      "LabDocumentUploadStatusResponse": {
+        "description": "Where a browser document upload stands. Never includes its storage session.",
+        "properties": {
+          "document_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Id"
+          },
+          "document_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Version"
+          },
+          "expected_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Size"
+          },
+          "received_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Received Size"
+          },
+          "reference": {
+            "title": "Reference",
+            "type": "string"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          },
+          "upload_token": {
+            "title": "Upload Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "upload_token",
+          "reference",
+          "stage"
+        ],
+        "title": "LabDocumentUploadStatusResponse",
+        "type": "object"
+      },
       "LabDocumentUploadUrlRequest": {
         "properties": {
+          "contract_version": {
+            "default": 1,
+            "enum": [
+              1,
+              2
+            ],
+            "title": "Contract Version",
+            "type": "integer"
+          },
           "file_name": {
             "maxLength": 500,
             "title": "File Name",
@@ -10461,6 +10608,7 @@
           "mime_type": {
             "anyOf": [
               {
+                "maxLength": 255,
                 "type": "string"
               },
               {
@@ -10472,7 +10620,7 @@
           "size_bytes": {
             "anyOf": [
               {
-                "minimum": 0.0,
+                "minimum": 1.0,
                 "type": "integer"
               },
               {
@@ -10495,14 +10643,31 @@
             "type": "string"
           },
           "signed_url": {
-            "title": "Signed Url",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Signed Url"
           },
           "storage_uri": {
             "description": "Neutral alias of gcs_uri (retained legacy mirror); read storage_uri.",
             "readOnly": true,
             "title": "Storage Uri",
             "type": "string"
+          },
+          "upload": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadSessionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "upload_token": {
             "title": "Upload Token",
@@ -36460,6 +36625,215 @@
           }
         },
         "summary": "Create Upload Url",
+        "tags": [
+          "lab-knowledge"
+        ]
+      }
+    },
+    "/api/lab-knowledge/documents/uploads/{upload_token}": {
+      "get": {
+        "description": "Where the caller's own document upload stands, and which document it became once filed.",
+        "operationId": "get_upload_status_api_lab_knowledge_documents_uploads__upload_token__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "upload_token",
+            "required": true,
+            "schema": {
+              "title": "Upload Token",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabDocumentUploadStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Upload Status",
+        "tags": [
+          "lab-knowledge"
+        ]
+      }
+    },
+    "/api/lab-knowledge/documents/uploads/{upload_token}/cancel": {
+      "post": {
+        "description": "Cancel the caller's own unfiled upload. It keeps counting as a storage writer until the\nprovider confirms nothing more can arrive; stored bytes are removed by settlement.",
+        "operationId": "cancel_upload_api_lab_knowledge_documents_uploads__upload_token__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "upload_token",
+            "required": true,
+            "schema": {
+              "title": "Upload Token",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LabDocumentUploadCancelRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabDocumentUploadStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Upload",
+        "tags": [
+          "lab-knowledge"
+        ]
+      }
+    },
+    "/api/lab-knowledge/documents/uploads/{upload_token}/complete": {
+      "post": {
+        "description": "Confirm storage holds the whole document the browser sent. Does not create the document:\nfile it with POST .../documents or .../versions. 409 ``upload_not_finished`` while storage is\nstill receiving it; 422 ``upload_incomplete`` (nothing saved) when the stored size differs.",
+        "operationId": "complete_upload_api_lab_knowledge_documents_uploads__upload_token__complete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "upload_token",
+            "required": true,
+            "schema": {
+              "title": "Upload Token",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LabDocumentUploadCompleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabDocumentUploadStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Complete Upload",
+        "tags": [
+          "lab-knowledge"
+        ]
+      }
+    },
+    "/api/lab-knowledge/documents/uploads/{upload_token}/parts": {
+      "post": {
+        "description": "Signed links for parts of the caller's own S3 document upload that is still being sent.",
+        "operationId": "sign_upload_parts_api_lab_knowledge_documents_uploads__upload_token__parts_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "upload_token",
+            "required": true,
+            "schema": {
+              "title": "Upload Token",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LabDocumentUploadPartsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabDocumentUploadPartsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sign Upload Parts",
         "tags": [
           "lab-knowledge"
         ]

@@ -19,13 +19,15 @@ import logging
 import os
 import socket
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import unquote, urljoin, urlparse
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.exceptions import ValidationError
+from app.adapters.models import UploadedPart, UploadSessionGrant
+from app.exceptions import ConflictError, DomainError, NotFoundError, StateError, ValidationError
+from app.models.upload_checkpoint import UploadCheckpoint
 from app.services.outbound_destination import is_public_address
 from app.platform.platform_config_service import PlatformConfigService
 
@@ -129,41 +131,38 @@ def _assert_public_url(url: str) -> None:
             raise ValidationError(_NON_PUBLIC)
 
 
-# token -> pending upload metadata. In-memory, consistent with UploadService;
-# a process restart abandons in-flight tokens (the GCS object is simply unused).
-_pending: dict[str, dict] = {}
+# The browser upload contract this server speaks. Version 2 clients send the declared size and
+# follow the typed provider descriptor (a GCS resumable session or S3 multipart parts). A request
+# without a version is an older page that can only PUT to one GCS session URL.
+DOCUMENT_UPLOAD_CONTRACT = 2
+
+# A filed version whose MD5 the provider did not report is streamed; a failed attempt waits this long.
+DIGEST_RETRY = timedelta(minutes=15)
+
+_UNKNOWN_UPLOAD = "Upload not found"
 
 
-async def _record_writer(
-    token: str, org_id: int, user_id: int | None, file_name: str, uri: str, upload_url: str
-) -> None:
-    """Record a lab document upload as an upload checkpoint, so it counts as a storage writer.
+class ClientUpgradeRequired(DomainError):
+    """An out-of-date page asked for an upload this storage cannot take from it."""
 
-    A GCS resumable session is settled with the provider; any other link (an S3 presigned PUT)
-    settles like a presigned upload, after its expiry plus one hour.
-    """
-    from datetime import timedelta
+    status_code = 409
+    code = "client_upgrade_required"
 
-    from app.services.upload_service import SIGNED_URL_SECONDS, _new_checkpoint
-    from app.services.upload_settlement import first_check
 
-    now = datetime.now(UTC)
-    session_url = "uploadType=resumable" in upload_url
-    await _new_checkpoint(
-        id=token,
-        organization_id=org_id,
-        user_id=user_id,
-        purpose="lab_document",
-        kind="session" if session_url else "signed",
-        stage="issued",
-        filename=file_name,
-        source_uri=uri,
-        session_protocol="gcs_resumable" if session_url else None,
-        session_handle=upload_url if session_url else None,
-        grant_expires_at=None if session_url else now + timedelta(seconds=SIGNED_URL_SECONDS),
-        progress_at=now,
-        next_reconcile_at=first_check(),
-    )
+class UploadIncomplete(DomainError):
+    """Storage holds a different number of bytes than the browser declared: nothing is filed."""
+
+    status_code = 422
+    code = "upload_incomplete"
+
+
+class UploadAlreadyFiled(Exception):
+    """This upload is already the named document version: filing it again returns that result."""
+
+    def __init__(self, document_id: int, version: int) -> None:
+        super().__init__(f"already filed as document {document_id} v{version}")
+        self.document_id = document_id
+        self.version = version
 
 
 def _filename_from_response(parsed_url, content_disposition: str | None) -> str:
@@ -189,30 +188,14 @@ class LabDocumentUploadService:
         return name
 
     @staticmethod
-    async def _create_resumable_session(
-        bucket_name: str,
-        blob_path: str,
-        *,
-        content_type: str,
-        size_bytes: int | None,
-        origin: str | None = None,
-    ) -> str:
-        """Create a resumable upload session and return its session URL.
+    async def _begin_session(
+        adapter, uri: str, *, content_type: str, size_bytes: int | None, origin: str | None
+    ) -> UploadSessionGrant:
+        """Open the provider session the browser sends the document to (GCS resumable or S3 multipart).
 
-        The browser PUTs bytes directly against this URL. Passing ``origin`` lets
-        the backend accept the cross-origin upload without bucket-level CORS
-        config (the fix for the "Failed to fetch" upload bug). Tests monkey-patch
-        this to avoid real storage calls.
-        """
-        from app.adapters.registry import get_storage_adapter
-
-        adapter = get_storage_adapter()
-        return await adapter.create_resumable_upload_url(
-            adapter.build_uri(bucket_name, blob_path),
-            content_type=content_type,
-            size_bytes=size_bytes,
-            origin=origin,
-        )
+        ``origin`` is forwarded so a GCS session accepts the browser's cross-origin requests, as it
+        does for data file uploads. Patch point in tests."""
+        return await adapter.begin_upload_session(uri, content_type=content_type, size_bytes=size_bytes, origin=origin)
 
     @staticmethod
     @admits_writes
@@ -225,38 +208,223 @@ class LabDocumentUploadService:
         size_bytes: int | None = None,
         origin: str | None = None,
         user_id: int | None = None,
+        contract_version: int = 1,
     ) -> dict:
-        from app.adapters.registry import get_storage_adapter
+        """Start a browser upload: record it, then open a provider session for it.
 
-        # Admitted (registered, then refused while storage writes are paused) before any upload
-        # session is created (D5).
+        The checkpoint is written before the session exists, so the upload counts as a storage
+        writer from the moment bytes may arrive and everything needed to finish it survives a
+        restart. An out-of-date page (no ``contract_version``) can only send one GCS session; on S3
+        it is refused and its multipart upload is aborted, never handed out."""
+        from app.adapters.registry import get_storage_adapter
+        from app.services.file_organization import validate_object_filename
+        from app.services.storage_write_admission import require_store_usable
+        from app.services.upload_service import _new_checkpoint, _update_checkpoint
+        from app.services.upload_settlement import first_check
+
+        file_name = validate_object_filename(file_name)
+        if size_bytes is not None and size_bytes < 1:
+            raise ValidationError("A document must contain at least one byte.")
+        if contract_version >= DOCUMENT_UPLOAD_CONTRACT and size_bytes is None:
+            raise ValidationError("The document's size is required.")
         token = str(uuid.uuid4())
         bucket = await LabDocumentUploadService._get_working_bucket(session)
-        from app.services.storage_write_admission import require_store_usable
-
         await require_store_usable(session, "working")
-        gcs_path = f"{PREFIX}/uploads/{token}/{file_name}"
-        gcs_uri = get_storage_adapter().build_uri(bucket, gcs_path)
-        signed_url = await LabDocumentUploadService._create_resumable_session(
-            bucket,
-            gcs_path,
-            content_type=mime_type or "application/octet-stream",
-            size_bytes=size_bytes,
-            origin=origin,
+        adapter = get_storage_adapter()
+        uri = adapter.build_uri(bucket, f"{PREFIX}/uploads/{token}/{file_name}")
+        await _new_checkpoint(
+            id=token,
+            organization_id=org_id,
+            user_id=user_id,
+            purpose="lab_document",
+            kind="session",
+            stage="issued",
+            filename=file_name,
+            source_uri=uri,
+            expected_size=size_bytes,
+            mime_type=mime_type,
+            progress_at=datetime.now(UTC),
         )
-        # A writer to the working bucket until it is placed or the provider confirms it ended
-        # (storage lifecycle 11G). No byte can arrive before this is recorded: the browser only
-        # learns the URL from this response.
-        await _record_writer(token, org_id, user_id, file_name, gcs_uri, signed_url)
-        _pending[token] = {
-            "org_id": org_id,
-            "file_name": file_name,
-            "mime_type": mime_type,
-            "bucket": bucket,
-            "gcs_path": gcs_path,
-            "gcs_uri": gcs_uri,
+        try:
+            grant = await LabDocumentUploadService._begin_session(
+                adapter,
+                uri,
+                content_type=mime_type or "application/octet-stream",
+                size_bytes=size_bytes,
+                origin=origin,
+            )
+        except Exception:
+            # No session exists, so nothing can arrive: the upload settles as not sent.
+            await _update_checkpoint(token, stage="failed", last_error_category="signing_failed")
+            raise
+        if contract_version < DOCUMENT_UPLOAD_CONTRACT and grant.protocol != "gcs_resumable":
+            await LabDocumentUploadService._withdraw(token, grant)
+            raise ClientUpgradeRequired(
+                "This page is out of date and cannot upload documents to this storage. "
+                "Reload bioAF, then upload the document again."
+            )
+        await _update_checkpoint(
+            token, session_protocol=grant.protocol, session_handle=grant.handle, next_reconcile_at=first_check()
+        )
+        return {
+            "upload_token": token,
+            # Kept for pages that predate the typed descriptor: a GCS session URL, never an S3 handle.
+            "signed_url": grant.url,
+            "gcs_uri": uri,
+            "storage_uri": uri,
+            "upload": {"protocol": grant.protocol, "url": grant.url, "part_size": grant.part_size},
         }
-        return {"upload_token": token, "signed_url": signed_url, "gcs_uri": gcs_uri}
+
+    @staticmethod
+    async def _withdraw(token: str, grant: UploadSessionGrant) -> None:
+        """Cancel a session nobody was given; settlement keeps trying if the provider does not confirm."""
+        from app.services.upload_service import _session_factory, _update_checkpoint
+        from app.services.upload_settlement import settle
+
+        now = datetime.now(UTC)
+        await _update_checkpoint(
+            token,
+            session_protocol=grant.protocol,
+            session_handle=grant.handle,
+            stage="cancelling",
+            last_error_category="cancelled",
+            cancel_requested_at=now,
+            next_reconcile_at=now,
+        )
+        try:
+            await settle(_session_factory(), token)
+        except Exception as exc:  # the background settlement keeps trying
+            logger.warning("Withdrawn document upload not confirmed yet (error_type=%s)", type(exc).__name__)
+
+    # --- Browser transfer lifecycle (document routes) -------------------------
+
+    @staticmethod
+    async def _load(session: AsyncSession, org_id: int, token: str, user_id: int | None = None) -> UploadCheckpoint:
+        """This Organization's document upload, and (when given) only the uploader's own.
+
+        Another purpose (a data file or reference upload), another Organization, or another user's
+        upload is answered exactly like an unknown token."""
+        checkpoint = await session.get(UploadCheckpoint, token, populate_existing=True)
+        if (
+            checkpoint is None
+            or checkpoint.purpose != "lab_document"
+            or checkpoint.organization_id != org_id
+            or (user_id is not None and checkpoint.user_id != user_id)
+        ):
+            raise NotFoundError(_UNKNOWN_UPLOAD)
+        return checkpoint
+
+    @staticmethod
+    async def sign_parts(
+        session: AsyncSession, org_id: int, user_id: int, token: str, part_numbers: list[int]
+    ) -> dict[int, str]:
+        """Signed links for parts of the uploader's own S3 document upload that is still being sent."""
+        from app.adapters.registry import get_storage_adapter
+
+        checkpoint = await LabDocumentUploadService._load(session, org_id, token, user_id)
+        if checkpoint.kind != "session" or checkpoint.stage != "issued":
+            raise StateError("Only an upload that is still being sent can get part links.")
+        if checkpoint.session_protocol != "s3_multipart" or not checkpoint.session_handle:
+            raise StateError("This upload is not sent in parts.")
+        numbers = sorted(set(part_numbers))
+        if not numbers or numbers[0] < 1 or numbers[-1] > 10_000:
+            raise ValidationError("Part numbers must be between 1 and 10000.")
+        return await get_storage_adapter().sign_upload_parts(checkpoint.source_uri, checkpoint.session_handle, numbers)
+
+    @staticmethod
+    async def complete(
+        session: AsyncSession, org_id: int, user_id: int, token: str, parts: list[UploadedPart] | None
+    ) -> UploadCheckpoint:
+        """The browser says it sent everything: confirm the provider has the whole object.
+
+        Received only when storage holds exactly the declared number of bytes. A repeated
+        completion of a received or filed upload changes nothing."""
+        from app.services.upload_service import lock_upload
+
+        await lock_upload(session, token)
+        checkpoint = await LabDocumentUploadService._load(session, org_id, token, user_id)
+        if checkpoint.stage in ("cancelling", "cancelled", "failed"):
+            raise StateError("This upload was cancelled or did not finish. Upload the document again.")
+        if checkpoint.stage == "issued":
+            await LabDocumentUploadService._ensure_received(session, checkpoint, parts)
+        return await LabDocumentUploadService._load(session, org_id, token)
+
+    @staticmethod
+    async def _ensure_received(
+        session: AsyncSession, checkpoint: UploadCheckpoint, parts: list[UploadedPart] | None
+    ) -> None:
+        """Move an issued upload to received once the provider confirms the whole object.
+
+        An S3 upload is assembled once (a lost reply is resolved from the provider's state, never by
+        assembling again); a GCS session finishes itself. A stored object whose size differs from
+        the declaration is refused and removed by settlement: it is never filed."""
+        from app.adapters.models import UploadSessionState
+        from app.adapters.registry import get_storage_adapter
+        from app.services.upload_service import UploadNotFinished, UploadService, _update_checkpoint
+
+        if checkpoint.kind != "session" or not checkpoint.session_handle:
+            raise StateError("This upload cannot be confirmed with storage. Upload the document again.")
+        adapter = get_storage_adapter()
+        uri, handle = checkpoint.source_uri, checkpoint.session_handle
+        if checkpoint.session_protocol == "s3_multipart":
+            status = await UploadService._assemble_once(adapter, checkpoint.id, checkpoint, parts)
+        else:
+            status = await adapter.inspect_upload_session(uri, handle)
+        if status.state is UploadSessionState.ENDED:
+            raise StateError("This upload expired before it finished. Upload the document again.")
+        if status.state is not UploadSessionState.COMPLETED:
+            raise UploadNotFinished("The upload has not finished sending. Try again in a moment.")
+        identity = await adapter.object_identity(uri)
+        if checkpoint.expected_size is not None and identity.size_bytes != checkpoint.expected_size:
+            now = datetime.now(UTC)
+            # The stored bytes are this upload's own: settlement removes them. Nothing is filed.
+            await _update_checkpoint(
+                checkpoint.id,
+                stage="cancelling",
+                cancel_from_stage="received",
+                last_error_category="size_mismatch",
+                cancel_requested_at=now,
+                received_size=identity.size_bytes,
+                next_reconcile_at=now,
+            )
+            logger.warning(
+                "Document upload %s: storage holds a different size than declared; not filed", checkpoint.reference
+            )
+            raise UploadIncomplete(
+                "The upload did not finish: storage holds a different amount of data than the file that "
+                f"was sent. Nothing was saved. Upload the document again. Reference {checkpoint.reference}."
+            )
+        await _update_checkpoint(
+            checkpoint.id,
+            stage="received",
+            received_size=identity.size_bytes,
+            source_observed_size=identity.size_bytes,
+            source_version=identity.version,
+            source_native_md5=identity.native_md5,
+            next_reconcile_at=None,
+        )
+
+    @staticmethod
+    async def status(session: AsyncSession, org_id: int, user_id: int, token: str) -> dict:
+        """Where the uploader's own upload stands, without its provider session."""
+        checkpoint = await LabDocumentUploadService._load(session, org_id, token, user_id)
+        return {
+            "upload_token": checkpoint.id,
+            "reference": checkpoint.reference,
+            "stage": checkpoint.stage,
+            "expected_size": checkpoint.expected_size,
+            "received_size": checkpoint.received_size,
+            "document_id": checkpoint.document_id,
+            "document_version": checkpoint.document_version,
+        }
+
+    @staticmethod
+    async def cancel(session: AsyncSession, org_id: int, user_id: int, token: str, *, reason: str) -> str:
+        """Cancel the uploader's own unfiled upload through the shared settlement lifecycle."""
+        from app.services.upload_service import UploadService
+
+        await LabDocumentUploadService._load(session, org_id, token, user_id)
+        return await UploadService.cancel_upload(session, org_id, token, user_id, reason=reason)
 
     # --- URL import (server-side fetch) --------------------------------------
 
@@ -441,13 +609,9 @@ class LabDocumentUploadService:
     ) -> int:
         """Fetch the URL (SSRF-guarded), store the bytes in GCS, and create the v1
         document. Returns the new document id."""
-        from sqlalchemy import update as sa_update
-
         from app.adapters.registry import get_storage_adapter
-        from app.models.lab_document import LabDocumentVersion
-        from app.services.lab_document_service import LabDocumentService
-
         from app.services.storage_write_admission import require_store_usable
+        from app.services.upload_service import _new_checkpoint, _update_checkpoint
 
         await require_store_usable(session, "working")
         fetch = fetch_override or LabDocumentUploadService._fetch_url
@@ -458,15 +622,66 @@ class LabDocumentUploadService:
         bucket = await LabDocumentUploadService._get_working_bucket(session)
         gcs_path = f"{PREFIX}/uploads/{token}/{name}"
         gcs_uri = adapter.build_uri(bucket, gcs_path)
-        await LabDocumentUploadService._upload_bytes(bucket, gcs_path, content, mime_type)
-        _pending[token] = {
-            "org_id": org_id,
-            "file_name": name,
-            "mime_type": mime_type,
-            "bucket": bucket,
-            "gcs_path": gcs_path,
-            "gcs_uri": gcs_uri,
-        }
+        # Recorded before the bytes are written: a server-side writer to the working bucket, and
+        # everything filing needs, held in the database rather than in this process.
+        await _new_checkpoint(
+            id=token,
+            organization_id=org_id,
+            user_id=user_id,
+            purpose="lab_document",
+            kind="proxied",
+            stage="transferring",
+            filename=name,
+            source_uri=gcs_uri,
+            mime_type=mime_type,
+        )
+        try:
+            await LabDocumentUploadService._upload_bytes(bucket, gcs_path, content, mime_type)
+        except Exception:
+            await _update_checkpoint(token, stage="failed", last_error_category="transfer_failed")
+            raise
+        await _update_checkpoint(token, stage="received", received_size=len(content))
+        try:
+            return await LabDocumentUploadService._file_imported(
+                session,
+                org_id=org_id,
+                user_id=user_id,
+                token=token,
+                title=title,
+                description=description,
+                tag_ids=tag_ids,
+            )
+        except Exception:
+            # Nothing was filed: settlement removes the imported bytes from their staging path.
+            now = datetime.now(UTC)
+            await _update_checkpoint(
+                token,
+                stage="cancelling",
+                cancel_from_stage="received",
+                last_error_category="cancelled",
+                cancel_requested_at=now,
+                next_reconcile_at=now,
+            )
+            raise
+
+    @staticmethod
+    async def _file_imported(
+        session: AsyncSession,
+        *,
+        org_id: int,
+        user_id: int,
+        token: str,
+        title: str | None,
+        description: str | None,
+        tag_ids: list[int],
+    ) -> int:
+        from sqlalchemy import update as sa_update
+
+        from app.adapters.registry import get_storage_adapter
+        from app.models.lab_document import LabDocumentVersion
+        from app.services.lab_document_service import LabDocumentService
+
+        adapter = get_storage_adapter()
         meta = await LabDocumentUploadService.read_metadata(session, upload_token=token, org_id=org_id)
         doc = await LabDocumentService.create_document(
             session,
@@ -513,43 +728,190 @@ class LabDocumentUploadService:
             logger.exception("failed to mark URL import failed: import_id=%d", import_id)
 
     @staticmethod
-    def _peek(token: str, org_id: int) -> dict:
-        pending = _pending.get(token)
-        if not pending or pending["org_id"] != org_id:
-            raise ValidationError("Invalid or expired upload_token")
-        return pending
+    async def read_metadata(
+        session: AsyncSession,
+        *,
+        upload_token: str,
+        org_id: int,
+        user_id: int | None = None,
+        intent: str | None = None,
+        document_id: int | None = None,
+    ) -> dict:
+        """Name, type, observed size and trusted MD5 of a received upload, ready to file.
 
-    @staticmethod
-    async def read_metadata(session: AsyncSession, *, upload_token: str, org_id: int) -> dict:
-        """Read size + GCS-computed md5 of the uploaded object. Leaves the token
-        pending so the caller can still place() it after creating the record."""
-        pending = LabDocumentUploadService._peek(upload_token, org_id)
+        Serializes filing of this upload for the caller's transaction. An upload still issued is
+        confirmed with the provider first (a page that never called completion). A filed upload
+        raises UploadAlreadyFiled when filed the same way again (``intent`` and, for a version,
+        ``document_id``), and is refused for anything else. ``md5`` is None when storage reported no
+        trustworthy whole-object MD5; it is then streamed after filing."""
         from app.adapters.models import StorageObjectNotFound
         from app.adapters.registry import get_storage_adapter
+        from app.services.upload_service import lock_upload
 
+        await lock_upload(session, upload_token)
+        checkpoint = await LabDocumentUploadService._load(session, org_id, upload_token, user_id)
+        if checkpoint.stage == "filed":
+            same = checkpoint.document_id is not None and (intent is None or checkpoint.document_intent == intent)
+            if same and (document_id is None or checkpoint.document_id == document_id):
+                raise UploadAlreadyFiled(checkpoint.document_id, checkpoint.document_version or 1)
+            raise ConflictError("This upload was already saved as another document or version.")
+        if checkpoint.stage in ("cancelling", "cancelled", "failed"):
+            raise StateError("This upload was cancelled or did not finish. Upload the document again.")
+        if checkpoint.stage == "issued":
+            await LabDocumentUploadService._ensure_received(session, checkpoint, None)
+            checkpoint = await LabDocumentUploadService._load(session, org_id, upload_token)
+        adapter = get_storage_adapter()
         try:
-            metadata = await get_storage_adapter().get_object_metadata(pending["gcs_uri"])
+            identity = await adapter.object_identity(await LabDocumentUploadService._stored_copy(adapter, checkpoint))
         except StorageObjectNotFound:
-            raise ValidationError("Uploaded object not found in storage")
+            raise StateError(f"The uploaded document is missing from storage. Reference {checkpoint.reference}.")
+        expected = checkpoint.expected_size
+        if expected is not None and identity.size_bytes != expected:
+            raise UploadIncomplete(
+                f"The stored document is not the file that was sent. Nothing was saved. Reference {checkpoint.reference}."
+            )
         return {
-            "file_name": pending["file_name"],
-            "mime_type": pending["mime_type"],
-            "size_bytes": metadata.size_bytes,
-            "md5": metadata.md5_hash,
+            "file_name": checkpoint.filename,
+            "mime_type": checkpoint.mime_type,
+            "size_bytes": identity.size_bytes,
+            "md5": checkpoint.source_native_md5 or identity.native_md5,
         }
 
     @staticmethod
-    async def place(session: AsyncSession, *, upload_token: str, org_id: int, document_id: int, version: int) -> str:
-        """Move the uploaded object into its versioned path and return the dest URI."""
-        pending = LabDocumentUploadService._peek(upload_token, org_id)
-        dest_path = f"{PREFIX}/{document_id}/v{version}/{pending['file_name']}"
-        from app.adapters.registry import get_storage_adapter
+    async def _stored_copy(adapter, checkpoint: UploadCheckpoint) -> str:
+        """Where the received bytes are now: the upload's own path, or the destination an earlier
+        filing attempt moved them to before its reply was lost."""
+        if checkpoint.planned_destination and not await adapter.exists(checkpoint.source_uri):
+            if await adapter.exists(checkpoint.planned_destination):
+                return checkpoint.planned_destination
+        return checkpoint.source_uri
 
-        adapter = get_storage_adapter()
-        dest_uri = adapter.build_uri(pending["bucket"], dest_path)
-        await adapter.move(pending["gcs_uri"], dest_uri)
-        _pending.pop(upload_token, None)
+    @staticmethod
+    async def place(
+        session: AsyncSession,
+        *,
+        upload_token: str,
+        org_id: int,
+        document_id: int,
+        version: int,
+        intent: str | None = None,
+    ) -> str:
+        """Move the received bytes into the version's path and mark the upload filed as it.
+
+        The destination is recorded (committed) before the move, so a filing whose reply is lost
+        finds its bytes there next time. The filed state is written in the caller's transaction:
+        it commits with the document record or not at all."""
+        from app.adapters.registry import get_storage_adapter
         from app.services.upload_service import _update_checkpoint
 
-        await _update_checkpoint(upload_token, stage="filed", next_reconcile_at=None)
+        checkpoint = await LabDocumentUploadService._load(session, org_id, upload_token)
+        adapter = get_storage_adapter()
+        bucket = await LabDocumentUploadService._get_working_bucket(session)
+        dest_uri = adapter.build_uri(bucket, f"{PREFIX}/{document_id}/v{version}/{checkpoint.filename}")
+        source = await LabDocumentUploadService._stored_copy(adapter, checkpoint)
+        if source != dest_uri:
+            await _update_checkpoint(upload_token, planned_destination=dest_uri)
+            await adapter.move(source, dest_uri)
+        checkpoint = await LabDocumentUploadService._load(session, org_id, upload_token)
+        checkpoint.stage = "filed"
+        checkpoint.planned_destination = dest_uri
+        checkpoint.document_id = document_id
+        checkpoint.document_version = version
+        checkpoint.document_intent = intent or ("new_document" if version == 1 else "new_version")
+        checkpoint.next_reconcile_at = None
+        checkpoint.next_attempt_at = None
+        # Storage reported no trustworthy MD5 for these bytes (an S3 multipart object): stream it.
+        checkpoint.digest_due_at = None if checkpoint.source_native_md5 else datetime.now(UTC)
+        await session.flush()
         return dest_uri
+
+    # --- MD5 of filed versions storage did not report -------------------------
+
+    @staticmethod
+    async def record_due_digests(session_factory, *, limit: int = 5) -> int:
+        """Stream the MD5 of filed versions whose provider reported none, and record it.
+
+        The digest is of exactly the stored version read (pinned by its identity), so a replaced
+        object is never vouched for. A failure is retried later; it never blocks the document."""
+        from app.adapters.registry import get_storage_adapter
+
+        now = datetime.now(UTC)
+        async with session_factory() as session:
+            due = (
+                (
+                    await session.execute(
+                        select(UploadCheckpoint.id)
+                        .where(
+                            UploadCheckpoint.purpose == "lab_document",
+                            UploadCheckpoint.stage == "filed",
+                            UploadCheckpoint.digest_due_at.is_not(None),
+                            UploadCheckpoint.digest_due_at <= now,
+                        )
+                        .order_by(UploadCheckpoint.digest_due_at)
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        recorded = 0
+        adapter = get_storage_adapter()
+        for token in due:
+            try:
+                recorded += await LabDocumentUploadService._record_digest(session_factory, adapter, token)
+            except Exception as exc:
+                logger.warning("Document digest deferred (error_type=%s)", type(exc).__name__)
+                async with session_factory() as session:
+                    checkpoint = await session.get(UploadCheckpoint, token)
+                    if checkpoint is not None and checkpoint.digest_due_at is not None:
+                        checkpoint.digest_due_at = datetime.now(UTC) + DIGEST_RETRY
+                        await session.commit()
+        return recorded
+
+    @staticmethod
+    async def _record_digest(session_factory, adapter, token: str) -> int:
+        from app.models.lab_document import LabDocument, LabDocumentVersion
+
+        async with session_factory() as session:
+            checkpoint = await session.get(UploadCheckpoint, token)
+            version = (
+                await session.execute(
+                    select(LabDocumentVersion).where(
+                        LabDocumentVersion.document_id == checkpoint.document_id,
+                        LabDocumentVersion.version_number == checkpoint.document_version,
+                    )
+                )
+            ).scalar_one_or_none()
+            if version is None or version.md5_checksum or not version.storage_uri:
+                checkpoint.digest_due_at = None
+                await session.commit()
+                return 0
+            uri, size = version.storage_uri, version.file_size_bytes
+        # No session is held while the object is read.
+        identity = await adapter.object_identity(uri)
+        if size is not None and identity.size_bytes != size:
+            logger.warning("Document version %s changed size in storage; its MD5 is not recorded", token)
+            async with session_factory() as session:
+                checkpoint = await session.get(UploadCheckpoint, token)
+                checkpoint.digest_due_at = None
+                await session.commit()
+            return 0
+        digest = await adapter.stream_md5(identity)
+        async with session_factory() as session:
+            checkpoint = await session.get(UploadCheckpoint, token)
+            version = (
+                await session.execute(
+                    select(LabDocumentVersion).where(
+                        LabDocumentVersion.document_id == checkpoint.document_id,
+                        LabDocumentVersion.version_number == checkpoint.document_version,
+                    )
+                )
+            ).scalar_one_or_none()
+            if version is not None and version.storage_uri == uri and not version.md5_checksum:
+                version.md5_checksum = digest.hex
+                doc = await session.get(LabDocument, checkpoint.document_id)
+                if doc is not None and doc.current_version == version.version_number and doc.storage_uri == uri:
+                    doc.md5_checksum = digest.hex
+            checkpoint.digest_due_at = None
+            await session.commit()
+        return 1

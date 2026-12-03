@@ -151,6 +151,8 @@ async def upload_part_links(
     checkpoint = await session.get(UploadCheckpoint, upload_id)
     if (
         checkpoint is None
+        # A Lab Document or reference upload belongs to its own routes and permissions.
+        or checkpoint.purpose != "file"
         or checkpoint.organization_id != int(current_user["org_id"])
         or checkpoint.user_id != int(current_user["sub"])
     ):
@@ -270,7 +272,8 @@ async def _can_manage_all_uploads(session: AsyncSession, user: dict) -> bool:
 
 async def _pending_checkpoint(session: AsyncSession, user: dict, upload_id: str) -> UploadCheckpoint:
     checkpoint = await session.get(UploadCheckpoint, upload_id)
-    if checkpoint is None or checkpoint.organization_id != int(user["org_id"]):
+    # A Lab Document or reference upload belongs to its own routes and permissions.
+    if checkpoint is None or checkpoint.purpose != "file" or checkpoint.organization_id != int(user["org_id"]):
         raise HTTPException(404, "Upload not found")
     if checkpoint.user_id != int(user["sub"]) and not await _can_manage_all_uploads(session, user):
         raise HTTPException(404, "Upload not found")

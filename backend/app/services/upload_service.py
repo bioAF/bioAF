@@ -451,7 +451,12 @@ class UploadService:
 
         await lock_upload(session, upload_id)
         checkpoint = await _load_checkpoint(session, org_id, upload_id)
-        if checkpoint is None or checkpoint.stage in ("cancelling", "cancelled", "failed", "transferring"):
+        if (
+            checkpoint is None
+            # A Lab Document or reference upload is completed and filed by its own flow, never as a File.
+            or checkpoint.purpose != "file"
+            or checkpoint.stage in ("cancelling", "cancelled", "failed", "transferring")
+        ):
             raise ValidationError("Invalid or expired upload_id")
         if checkpoint.stage == "filed" and checkpoint.file_id is not None:
             existing = await FileService.get_file(session, checkpoint.file_id, org_id)
@@ -1009,6 +1014,7 @@ class UploadService:
                     select(UploadCheckpoint.id, UploadCheckpoint.organization_id)
                     .where(
                         UploadCheckpoint.stage == "received",
+                        UploadCheckpoint.purpose == "file",
                         UploadCheckpoint.next_attempt_at.is_not(None),
                         UploadCheckpoint.next_attempt_at <= now,
                     )
@@ -1108,7 +1114,17 @@ async def reconcile_transfers_on_startup(session: AsyncSession) -> dict[str, int
         except Exception as exc:
             logger.warning("Could not check an interrupted upload (error_type=%s)", type(exc).__name__)
             continue
-        if stored:
+        if stored and checkpoint.purpose != "file":
+            # A server-side document import the restart cut off: nothing will file it, so its own
+            # staged bytes are removed (settlement), never filed as a data file.
+            now = datetime.now(timezone.utc)
+            checkpoint.stage = "cancelling"
+            checkpoint.cancel_from_stage = "received"
+            checkpoint.last_error_category = "interrupted"
+            checkpoint.cancel_requested_at = now
+            checkpoint.next_reconcile_at = now
+            counts["failed"] += 1
+        elif stored:
             checkpoint.stage = "received"
             checkpoint.next_attempt_at = datetime.now(timezone.utc)
             counts["received"] += 1
