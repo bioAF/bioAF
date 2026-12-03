@@ -13,7 +13,7 @@ jest.mock("next/navigation", () => ({
 }));
 
 jest.mock("@/lib/api", () => ({
-  api: { get: jest.fn(), post: jest.fn(), patch: jest.fn(), delete: jest.fn() },
+  api: { get: jest.fn(), post: jest.fn(), patch: jest.fn(), delete: jest.fn(), uploadToSession: jest.fn() },
 }));
 
 import { api } from "@/lib/api";
@@ -124,23 +124,13 @@ test("upload modal offers both device and URL sources", async () => {
   expect(screen.getByRole("button", { name: /from url/i })).toBeInTheDocument();
 });
 
-test("device upload requests a sized resumable URL and PUTs to the session", async () => {
-  // Regression for the "Failed to fetch" bug: the upload-url request now carries
-  // size_bytes, and the bytes go to the returned resumable session URL via PUT.
-  const realFetch = global.fetch;
-  global.fetch = jest
-    .fn()
-    .mockResolvedValue({ status: 200, ok: true, headers: { get: () => null } });
-  mockPost.mockImplementation((url: string) => {
-    if (url.includes("/documents/upload-url"))
-      return Promise.resolve({
-        upload_token: "tok",
-        signed_url: "https://storage.example/session",
-        gcs_uri: "gs://wb/x",
-        storage_uri: "gs://wb/x",
-      });
-    return Promise.resolve({ id: 1 });
-  });
+test("device upload requests a sized upload session for the file, then files it", async () => {
+  // Regression for the "Failed to fetch" bug: the upload-url request carries size_bytes, and
+  // the bytes go straight to storage through the shared provider-session driver (its transfer
+  // is covered in labDocuments.transport.test.ts).
+  const mockUpload = api.uploadToSession as jest.Mock;
+  mockUpload.mockResolvedValue({ upload_token: "tok", reference: "UPL-1", stage: "received" });
+  mockPost.mockResolvedValue({ id: 1 });
   render(<LabDocumentBrowser />);
   await waitFor(() => screen.getByText("No documents found."));
   fireEvent.click(screen.getByRole("button", { name: /upload document/i }));
@@ -148,18 +138,21 @@ test("device upload requests a sized resumable URL and PUTs to the session", asy
   fireEvent.change(screen.getByLabelText(/document file/i), { target: { files: [file] } });
   fireEvent.click(screen.getByRole("button", { name: /^upload$/i }));
   await waitFor(() => {
-    expect(mockPost).toHaveBeenCalledWith(
-      "/api/lab-knowledge/documents/upload-url",
-      expect.objectContaining({ file_name: "manual.pdf", size_bytes: 5 }),
+    expect(mockUpload).toHaveBeenCalledWith(
+      file,
+      expect.objectContaining({
+        initiatePath: "/api/lab-knowledge/documents/upload-url",
+        initiateBody: expect.objectContaining({ file_name: "manual.pdf", size_bytes: 5 }),
+      }),
+      expect.anything(),
     );
   });
   await waitFor(() => {
-    expect(global.fetch as jest.Mock).toHaveBeenCalledWith(
-      "https://storage.example/session",
-      expect.objectContaining({ method: "PUT" }),
+    expect(mockPost).toHaveBeenCalledWith(
+      "/api/lab-knowledge/documents",
+      expect.objectContaining({ upload_token: "tok" }),
     );
   });
-  global.fetch = realFetch;
 });
 
 test("URL import enqueues a job and polls it to completion", async () => {
