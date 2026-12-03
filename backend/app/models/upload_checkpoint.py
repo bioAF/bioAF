@@ -25,6 +25,12 @@ listing.
 ``reconcile_attempts`` / ``next_reconcile_at`` drive background settlement with the provider;
 ``released_*`` records an administrator's audited release of a writer whose outcome bioAF could
 not confirm.
+
+A Lab Document upload (``purpose='lab_document'``) also keeps its declared ``mime_type`` and, once
+filed, the document and version it became (``document_id``, ``document_version``) and how it was
+filed (``document_intent``), so filing it again returns the same result. A document is saved only
+with its MD5: ``digest_due_at`` marks a received upload whose MD5 storage did not report, and
+``source_streamed_md5`` holds the MD5 bioAF read from exactly the stored version.
 """
 
 import uuid as uuid_pkg
@@ -112,6 +118,17 @@ class UploadCheckpoint(Base):
         Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     release_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    mime_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    document_intent: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # Not a foreign key: the checkpoint records what the upload became, and outlives nothing it owns.
+    document_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    document_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    digest_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Every location a document filing attempt may have published a copy to, recorded before the copy
+    # and kept until that copy is confirmed gone. None for checkpoints that never published.
+    published_destinations: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # MD5 bioAF read from the received object's pinned version (never the provider's own report).
+    source_streamed_md5: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
@@ -124,6 +141,11 @@ class UploadCheckpoint(Base):
         ),
         CheckConstraint("kind IN ('signed', 'proxied', 'session')", name="ck_upload_checkpoints_kind"),
         CheckConstraint("purpose IN ('file', 'lab_document', 'reference')", name="ck_upload_checkpoints_purpose"),
+        CheckConstraint(
+            "document_intent IS NULL OR document_intent IN ('new_document', 'new_version')",
+            name="ck_upload_checkpoints_document_intent",
+        ),
         Index("ix_upload_checkpoints_org_stage", "organization_id", "stage"),
         Index("uq_upload_checkpoints_file_uuid", "file_uuid", unique=True),
+        Index("ix_upload_checkpoints_digest_due", "digest_due_at", postgresql_where=text("digest_due_at IS NOT NULL")),
     )

@@ -280,6 +280,15 @@ async def _referenced_elsewhere(session: AsyncSession, cp: UploadCheckpoint, uri
     )
     if files:
         return True
+    from app.models.lab_document import LabDocument, LabDocumentVersion
+
+    documents = await session.scalar(
+        select(func.count(LabDocumentVersion.id)).where(
+            or_(LabDocumentVersion.storage_uri == uri, LabDocumentVersion.gcs_uri == uri)
+        )
+    ) or await session.scalar(select(func.count(LabDocument.id)).where(LabDocument.storage_uri == uri))
+    if documents:
+        return True
     other = await session.scalar(
         select(func.count(UploadCheckpoint.id)).where(
             UploadCheckpoint.id != cp.id,
@@ -298,6 +307,23 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
 
     adapter = get_storage_adapter()
     async with admitted(session, error=StorageWritesPaused):
+        # The version-path copies interrupted Lab Document filings published: each removed only when
+        # its owner tags name this upload and no saved version points at it.
+        from app.services.lab_document_upload_service import LabDocumentUploadService
+
+        published = LabDocumentUploadService.published_locations(cp) if cp.purpose == "lab_document" else []
+        for uri in published:
+            try:
+                observed = await adapter.inspect_object(uri)
+            except StorageObjectNotFound:
+                continue
+            if LabDocumentUploadService.is_owned_copy(observed, cp) and not await _referenced_elsewhere(
+                session, cp, uri
+            ):
+                try:
+                    await adapter.delete_if_unchanged(observed.identity)
+                except ObjectChanged:
+                    logger.warning("Upload %s: its published document copy changed; kept", cp.reference)
         # The organized copy an interrupted filing may have published.
         if cp.planned_destination and not UploadService._is_legacy_plan(cp) and cp.file_uuid is not None:
             try:
@@ -320,7 +346,7 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
         # observation, never by what an earlier pass saw), and the upload settles only once nothing
         # is readable; otherwise it stays cancelling and the next pass continues from what is there.
         _bucket, key = adapter.parse_uri(cp.source_uri)
-        if not key.startswith(f"uploads/{cp.id}/") or await _referenced_elsewhere(session, cp, cp.source_uri):
+        if not key.startswith(_own_upload_prefix(cp)) or await _referenced_elsewhere(session, cp, cp.source_uri):
             return
         for _ in range(_MAX_EXPOSED_VERSIONS):
             try:
@@ -332,6 +358,16 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
             except ObjectChanged:
                 continue  # replaced between the read and the delete: observe again
         raise RuntimeError("Versions of a cancelled upload are still readable")
+
+
+def _own_upload_prefix(cp: UploadCheckpoint) -> str:
+    """The key prefix only this upload was ever given: a data file's intake path, or a Lab
+    Document's staging path in the working bucket."""
+    if cp.purpose == "lab_document":
+        from app.services.lab_document_upload_service import PREFIX
+
+        return f"{PREFIX}/uploads/{cp.id}/"
+    return f"uploads/{cp.id}/"
 
 
 def _ended_category(cp: UploadCheckpoint) -> str:

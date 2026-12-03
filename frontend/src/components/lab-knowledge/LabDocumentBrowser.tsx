@@ -303,7 +303,11 @@ function UploadDocumentModal({
         setBusy(false);
         return;
       }
-      const uploadToken = await uploadDocumentFile(file);
+      // The upload belongs to this dialog: Cancel (or leaving) stops it, the shared driver cancels
+      // it on the server, and a dialog that is gone never files a document.
+      const signal = watchRef.current.signal;
+      const uploadToken = await uploadDocumentFile(file, { signal });
+      if (signal.aborted) return;
       await api.post(`${API_BASE}/documents`, {
         upload_token: uploadToken,
         title: title || file.name,

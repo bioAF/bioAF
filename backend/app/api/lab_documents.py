@@ -1,9 +1,12 @@
 """Lab Documents API (ADR-059, ADR-060, ADR-061).
 
-Endpoints under /api/lab-knowledge. Upload uses the signed-URL flow: the client
-asks for an upload URL, PUTs bytes to GCS, then calls POST .../documents with the
-returned token, at which point the server reads the GCS checksum, moves the object
-into its versioned path, and creates the record.
+Endpoints under /api/lab-knowledge. A browser upload goes straight to storage through a provider
+session, the same protocol data files use: the client asks for an upload (``upload-url``), sends
+the bytes to the GCS resumable session or the S3 parts it asks for (``uploads/{token}/parts``),
+reports completion (``uploads/{token}/complete``), then files the upload with POST .../documents
+or .../versions. The server files it only once storage holds exactly the declared number of bytes,
+then moves the object into its versioned path and creates the record. Filing the same upload again
+returns the same result.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -24,6 +27,11 @@ from app.schemas.lab_document import (
     LabDocumentTagCreate,
     LabDocumentTagResponse,
     LabDocumentUpdate,
+    LabDocumentUploadCancelRequest,
+    LabDocumentUploadCompleteRequest,
+    LabDocumentUploadPartsRequest,
+    LabDocumentUploadPartsResponse,
+    LabDocumentUploadStatusResponse,
     LabDocumentUploadUrlRequest,
     LabDocumentUploadUrlResponse,
     LabDocumentUrlImportRequest,
@@ -42,6 +50,7 @@ from app.services.lab_document_service import (
 )
 from app.services.lab_document_upload_service import (
     LabDocumentUploadService,
+    UploadAlreadyFiled,
     _assert_public_url,
 )
 from app import runtime
@@ -122,10 +131,92 @@ async def create_upload_url(
         file_name=body.file_name,
         mime_type=body.mime_type,
         size_bytes=body.size_bytes,
+        # Forwarded so a GCS session accepts the browser's cross-origin requests.
         origin=request.headers.get("origin"),
         user_id=int(current_user["sub"]),
+        contract_version=body.contract_version,
     )
     return LabDocumentUploadUrlResponse(**result)
+
+
+@router.get("/documents/uploads/{upload_token}", response_model=LabDocumentUploadStatusResponse)
+async def get_upload_status(
+    upload_token: str,
+    current_user: dict = require_permission("lab_documents", "manage"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Where the caller's own document upload stands, and which document it became once filed."""
+    result = await LabDocumentUploadService.status(
+        session, int(current_user["org_id"]), int(current_user["sub"]), upload_token
+    )
+    return LabDocumentUploadStatusResponse(**result)
+
+
+@router.post("/documents/uploads/{upload_token}/parts", response_model=LabDocumentUploadPartsResponse)
+async def sign_upload_parts(
+    upload_token: str,
+    body: LabDocumentUploadPartsRequest,
+    current_user: dict = require_permission("lab_documents", "manage"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Signed links for parts of the caller's own S3 document upload that is still being sent."""
+    urls = await LabDocumentUploadService.sign_parts(
+        session, int(current_user["org_id"]), int(current_user["sub"]), upload_token, body.part_numbers
+    )
+    return LabDocumentUploadPartsResponse(urls=urls)
+
+
+@router.post("/documents/uploads/{upload_token}/complete", response_model=LabDocumentUploadStatusResponse)
+async def complete_upload(
+    upload_token: str,
+    body: LabDocumentUploadCompleteRequest,
+    current_user: dict = require_permission("lab_documents", "manage"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Confirm storage holds the whole document the browser sent and bioAF knows its MD5. Does not
+    create the document: file it with POST .../documents or .../versions. 409
+    ``upload_not_finished`` while storage is still receiving it; 409 ``upload_verifying`` while bioAF
+    reads the stored bytes' MD5 (keep checking); 422 ``upload_incomplete`` (nothing saved) when the
+    stored size differs; 422 ``upload_checksum_failed`` (nothing saved) when the stored bytes could
+    not be confirmed. 200 means ``checksum`` is ``verified`` on every provider."""
+    from app.adapters.models import UploadedPart
+
+    parts = None if body.parts is None else [UploadedPart(number=p.number, etag=p.etag) for p in body.parts]
+    org_id, user_id = int(current_user["org_id"]), int(current_user["sub"])
+    await LabDocumentUploadService.complete(session, org_id, user_id, upload_token, parts)
+    await session.commit()
+    await LabDocumentUploadService.confirm_checksum(async_session_factory, org_id, user_id, upload_token)
+    result = await LabDocumentUploadService.status(session, org_id, user_id, upload_token)
+    return LabDocumentUploadStatusResponse(**result)
+
+
+@router.post("/documents/uploads/{upload_token}/cancel", response_model=LabDocumentUploadStatusResponse)
+async def cancel_upload(
+    upload_token: str,
+    body: LabDocumentUploadCancelRequest | None = None,
+    current_user: dict = require_permission("lab_documents", "manage"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Cancel the caller's own unfiled upload. It keeps counting as a storage writer until the
+    provider confirms nothing more can arrive; stored bytes are removed by settlement."""
+    import logging
+
+    from app.services.upload_settlement import settle
+
+    org_id, user_id = int(current_user["org_id"]), int(current_user["sub"])
+    stage = await LabDocumentUploadService.cancel(
+        session, org_id, user_id, upload_token, reason=(body or LabDocumentUploadCancelRequest()).reason
+    )
+    await session.commit()
+    if stage == "cancelling":
+        try:
+            await settle(async_session_factory, upload_token)
+        except Exception as exc:  # the background settlement keeps trying
+            logging.getLogger("bioaf.lab_documents").warning(
+                "Document upload cancellation not confirmed yet (error_type=%s)", type(exc).__name__
+            )
+    result = await LabDocumentUploadService.status(session, org_id, user_id, upload_token)
+    return LabDocumentUploadStatusResponse(**result)
 
 
 async def _finalize_document_from_token(
@@ -138,12 +229,17 @@ async def _finalize_document_from_token(
     description: str | None,
     tag_ids: list[int],
 ):
-    """Shared finalize path for both the browser-upload and URL-import flows:
-    read the stored object's checksum/size, create the v1 record, then move the
-    object into its versioned path and point the record at it."""
+    """File a browser upload as a new document: read the stored object's size and checksum,
+    create the v1 record, then move the object into its versioned path and point the record at
+    it. Filing the same upload again returns the document it already became."""
     from app.adapters.registry import get_storage_adapter
 
-    meta = await LabDocumentUploadService.read_metadata(session, upload_token=upload_token, org_id=org_id)
+    try:
+        meta = await LabDocumentUploadService.read_metadata(
+            session, upload_token=upload_token, org_id=org_id, user_id=user_id, intent="new_document"
+        )
+    except UploadAlreadyFiled as filed:
+        return filed.document_id
     doc = await LabDocumentService.create_document(
         session,
         org_id=org_id,
@@ -160,7 +256,7 @@ async def _finalize_document_from_token(
         tag_ids=tag_ids,
     )
     dest_uri = await LabDocumentUploadService.place(
-        session, upload_token=upload_token, org_id=org_id, document_id=doc.id, version=1
+        session, upload_token=upload_token, org_id=org_id, document_id=doc.id, version=1, intent="new_document"
     )
     doc.storage_uri = dest_uri
     await session.execute(
@@ -317,20 +413,41 @@ async def upload_version(
     current_user: dict = require_permission("lab_documents", "manage"),
     session: AsyncSession = Depends(get_session),
 ):
+    from sqlalchemy import select
+
+    from app.models.lab_document import LabDocument
+
     org_id = int(current_user["org_id"])
     user_id = int(current_user["sub"])
+    # One version filing per document at a time: each takes the next number, none overwrites another.
+    locked = await session.scalar(
+        select(LabDocument.id)
+        .where(LabDocument.id == document_id, LabDocument.organization_id == org_id)
+        .with_for_update()
+    )
     doc = await LabDocumentService.get_document(session, document_id=document_id, org_id=org_id)
-    if doc is None:
+    if locked is None or doc is None:
         raise HTTPException(404, "Document not found")
     if doc.is_archived:
         raise HTTPException(400, "Cannot upload a new version of an archived document")
-    meta = await LabDocumentUploadService.read_metadata(session, upload_token=body.upload_token, org_id=org_id)
+    try:
+        meta = await LabDocumentUploadService.read_metadata(
+            session,
+            upload_token=body.upload_token,
+            org_id=org_id,
+            user_id=user_id,
+            intent="new_version",
+            document_id=doc.id,
+        )
+    except UploadAlreadyFiled:
+        return _doc_response(doc)
     dest_uri = await LabDocumentUploadService.place(
         session,
         upload_token=body.upload_token,
         org_id=org_id,
         document_id=doc.id,
         version=doc.current_version + 1,
+        intent="new_version",
     )
     await LabDocumentService.add_version(
         session,

@@ -154,9 +154,46 @@ class FakeS3:
         self.uploads[UploadId]["parts"][PartNumber] = src.data[start : end + 1]
         return {"CopyPartResult": {"ETag": f'"p{PartNumber}"'}}
 
+    def generate_presigned_url(self, ClientMethod, Params=None, ExpiresIn=None, **_kw):
+        """A link that names exactly what was signed, so the test browser can PUT to it."""
+        from urllib.parse import urlencode
+
+        return f"https://fake-s3.test/{ClientMethod}?{urlencode(Params or {})}"
+
+    def upload_part(self, Bucket, Key, UploadId, PartNumber, Body):
+        """What a browser PUT to a presigned part link does: store the part, answer its ETag."""
+        upload = self.uploads.get(UploadId)
+        if upload is None or upload["key"] != (Bucket, Key):
+            raise _error("NoSuchUpload", 404, "UploadPart")
+        data = Body if isinstance(Body, bytes) else Body.read()
+        etag = f'"{hashlib.md5(data).hexdigest()}"'
+        upload["parts"][PartNumber] = data
+        upload.setdefault("etags", {})[PartNumber] = etag
+        return {"ETag": etag}
+
+    def list_parts(self, Bucket, Key, UploadId, PartNumberMarker=None, **_kw):
+        upload = self.uploads.get(UploadId)
+        if upload is None:
+            raise _error("NoSuchUpload", 404, "ListParts")
+        return {
+            "Parts": [{"PartNumber": n, "Size": len(d)} for n, d in sorted(upload["parts"].items())],
+            "IsTruncated": False,
+        }
+
+    def copy(self, CopySource, Bucket, Key, **_kw):
+        """The managed transfer: a copy of 8 MiB or more is multipart (no MD5 ETag), as boto3's is."""
+        src = self._source(CopySource, None, "CopyObject")
+        self.put(Bucket, Key, src.data, src.metadata, src.content_type, multipart=len(src.data) >= 8 * 1024 * 1024)
+
     def complete_multipart_upload(self, Bucket, Key, UploadId, MultipartUpload, IfNoneMatch=None):
         self.calls.append(("complete_multipart_upload", {"Key": Key, "IfNoneMatch": IfNoneMatch}))
-        upload = self.uploads[UploadId]
+        upload = self.uploads.get(UploadId)
+        if upload is None:
+            raise _error("NoSuchUpload", 404, "CompleteMultipartUpload")
+        for p in MultipartUpload["Parts"]:
+            etag = upload.get("etags", {}).get(p["PartNumber"])
+            if p["PartNumber"] not in upload["parts"] or (etag is not None and etag != p["ETag"]):
+                raise _error("InvalidPart", 400, "CompleteMultipartUpload")
         if callable(self.before_publish):
             self.before_publish()
         if IfNoneMatch == "*" and (Bucket, Key) in self.objects:

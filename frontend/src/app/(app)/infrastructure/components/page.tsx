@@ -424,7 +424,8 @@ function InfraComponentsContent() {
             {tfStatus && !tfInitialized && (
               <BootstrapCard
                 terraformInitialized={false}
-                gcpCredentialsConfigured={tfStatus.gcp_credentials_configured}
+                // The active cloud's answer (AWS has no GCP flag); older servers send only the GCP flag.
+                gcpCredentialsConfigured={tfStatus.credentials_configured ?? tfStatus.gcp_credentials_configured}
                 onBootstrapStart={() => {
                   // The progress dialog sends terraform/bootstrap as it opens.
                   if (actions.allowed("create")) setShowBootstrapModal(true);

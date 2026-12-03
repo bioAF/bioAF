@@ -21,7 +21,6 @@ from app.services import storage_write_admission
 
 UPLOAD = "app.services.lab_document_upload_service.LabDocumentUploadService"
 GCS_SESSION = "https://storage.googleapis.com/upload/storage/v1/b/w/o?uploadType=resumable&upload_id=LAB"
-S3_PUT = "https://bioaf-working.s3.amazonaws.com/lab?X-Amz-Signature=abc"
 
 
 @pytest_asyncio.fixture
@@ -49,9 +48,11 @@ async def _writers(session):
 
 
 async def _initiate_lab(session, admin_user, url=GCS_SESSION):
+    from app.adapters.models import UploadSessionGrant
     from app.services.lab_document_upload_service import LabDocumentUploadService
 
-    with patch(f"{UPLOAD}._create_resumable_session", new_callable=AsyncMock, return_value=url):
+    grant = UploadSessionGrant(protocol="gcs_resumable", handle=url, url=url)
+    with patch(f"{UPLOAD}._begin_session", new_callable=AsyncMock, return_value=grant):
         return await LabDocumentUploadService.initiate(
             session, admin_user.organization_id, file_name="sop.pdf", user_id=admin_user.id
         )
@@ -67,9 +68,11 @@ async def test_a_lab_document_session_is_a_writer_until_it_is_placed(session, ad
     assert (cp.id, cp.kind, cp.stage, cp.session_handle) == (result["upload_token"], "session", "issued", GCS_SESSION)
     assert await _writers(session) == {cp.id}
 
-    adapter = AsyncMock()
-    adapter.build_uri = lambda bucket, key: f"gs://{bucket}/{key}"
-    with patch("app.adapters.registry.get_storage_adapter", return_value=adapter):
+    from tests.support.document_uploads import GcsSessionStore
+
+    store = GcsSessionStore("bioaf-working-test")
+    store.put(cp.source_uri, b"%PDF-1.4 sop")  # the bytes the browser sent
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
         await LabDocumentUploadService.place(
             session, upload_token=result["upload_token"], org_id=org_id, document_id=7, version=1
         )
@@ -80,11 +83,28 @@ async def test_a_lab_document_session_is_a_writer_until_it_is_placed(session, ad
 
 
 @pytest.mark.asyncio
-async def test_a_presigned_lab_document_link_settles_like_any_presigned_upload(session, admin_user, buckets):
-    await _initiate_lab(session, admin_user, url=S3_PUT)
+async def test_an_out_of_date_page_on_s3_gets_no_document_upload_link(session, admin_user, buckets):
+    """The single presigned PUT an old page would send to is the truncating path: it is refused, and
+    the multipart upload opened for it is cancelled and settled, never handed out."""
+    from app.adapters.models import UploadSessionGrant
+    from app.services.lab_document_upload_service import ClientUpgradeRequired, LabDocumentUploadService
+
+    adapter = AsyncMock()
+    adapter.build_uri = lambda bucket, key: f"s3://{bucket}/{key}"
+    adapter.cancel_upload_session.return_value = UploadSessionStatus(state=UploadSessionState.ENDED)
+    grant = UploadSessionGrant(protocol="s3_multipart", handle="MPU-1", part_size=8 * 1024 * 1024)
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
+        patch(f"{UPLOAD}._begin_session", new_callable=AsyncMock, return_value=grant),
+        pytest.raises(ClientUpgradeRequired),
+    ):
+        await LabDocumentUploadService.initiate(
+            session, admin_user.organization_id, file_name="sop.pdf", user_id=admin_user.id
+        )
     [cp] = await _checkpoints(session, "lab_document")
-    assert cp.kind == "signed"
-    assert cp.grant_expires_at is not None
+    assert cp.stage == "cancelled"
+    assert adapter.cancel_upload_session.await_count == 1
+    assert await _writers(session) == set()
 
 
 @pytest.mark.asyncio

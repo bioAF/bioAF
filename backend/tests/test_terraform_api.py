@@ -483,3 +483,46 @@ async def test_abandon_run_409_on_completed(client, session):
             headers={"Authorization": f"Bearer {admin_token}"},
         )
     assert resp.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# Status reports the active cloud's credentials, as bootstrap checks them
+# ---------------------------------------------------------------------------
+
+
+async def _seed_config(session, rows):
+    for key, value in rows:
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ).bindparams(k=key, v=value)
+        )
+    await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        # An AWS install has no GCP flag: its account identity is what bootstrap requires.
+        (
+            [("cloud_provider", "aws"), ("aws_account_id", "123456789012"), ("gcp_credentials_configured", "false")],
+            True,
+        ),
+        ([("cloud_provider", "aws"), ("gcp_credentials_configured", "true")], False),
+        ([("cloud_provider", "gcp"), ("gcp_credentials_configured", "true")], True),
+        ([("cloud_provider", "gcp"), ("gcp_credentials_configured", "false")], False),
+    ],
+)
+async def test_status_reports_whether_the_active_clouds_credentials_are_configured(client, session, rows, expected):
+    _, admin_token = await _seed_user_and_token(client, session)
+    await _seed_config(session, [*rows, ("terraform_initialized", "false")])
+
+    resp = await client.get(
+        "/api/v1/infrastructure/terraform/status",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert resp.status_code == 200, resp.text
+    # The same answer the bootstrap endpoint's own precondition gives.
+    assert resp.json()["credentials_configured"] is expected

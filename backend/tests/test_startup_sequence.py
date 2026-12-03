@@ -121,8 +121,9 @@ async def test_startup_runs_its_steps_in_order_and_starts_owned_workers(startup)
         # removal of moved files' superseded objects (project 12B.1c). Owner-approved (2026-11-24): 35 once
         # the unsupported SLURM job-status poll was retired; 36 with the notebook gateway port
         # reconciliation (plan 03.5A, owner-approved 2026-11-26); 37 with the foundation bucket
-        # public-access guard moved off the startup path (plan 04A, owner-approved 2026-11-28).
-        assert len(roles) == 37
+        # public-access guard moved off the startup path (plan 04A, owner-approved 2026-11-28); 38 with
+        # the Lab Document checksum reads (lab-document-digests, owner-approved 2026-12-02).
+        assert len(roles) == 38
         assert {
             "pipeline-monitor",
             "pubsub-listener",

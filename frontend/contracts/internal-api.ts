@@ -2942,6 +2942,92 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/lab-knowledge/documents/uploads/{upload_token}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Upload Status
+         * @description Where the caller's own document upload stands, and which document it became once filed.
+         */
+        get: operations["get_upload_status_api_lab_knowledge_documents_uploads__upload_token__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/lab-knowledge/documents/uploads/{upload_token}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Upload
+         * @description Cancel the caller's own unfiled upload. It keeps counting as a storage writer until the
+         *     provider confirms nothing more can arrive; stored bytes are removed by settlement.
+         */
+        post: operations["cancel_upload_api_lab_knowledge_documents_uploads__upload_token__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/lab-knowledge/documents/uploads/{upload_token}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Complete Upload
+         * @description Confirm storage holds the whole document the browser sent and bioAF knows its MD5. Does not
+         *     create the document: file it with POST .../documents or .../versions. 409
+         *     ``upload_not_finished`` while storage is still receiving it; 409 ``upload_verifying`` while bioAF
+         *     reads the stored bytes' MD5 (keep checking); 422 ``upload_incomplete`` (nothing saved) when the
+         *     stored size differs; 422 ``upload_checksum_failed`` (nothing saved) when the stored bytes could
+         *     not be confirmed. 200 means ``checksum`` is ``verified`` on every provider.
+         */
+        post: operations["complete_upload_api_lab_knowledge_documents_uploads__upload_token__complete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/lab-knowledge/documents/uploads/{upload_token}/parts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sign Upload Parts
+         * @description Signed links for parts of the caller's own S3 document upload that is still being sent.
+         */
+        post: operations["sign_upload_parts_api_lab_knowledge_documents_uploads__upload_token__parts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/lab-knowledge/documents/url-imports/{import_id}": {
         parameters: {
             query?: never;
@@ -12788,8 +12874,64 @@ export interface components {
             /** Title */
             title?: string | null;
         };
+        /** LabDocumentUploadCancelRequest */
+        LabDocumentUploadCancelRequest: {
+            /**
+             * Reason
+             * @default cancelled
+             * @enum {string}
+             */
+            reason: "cancelled" | "interrupted";
+        };
+        /** LabDocumentUploadCompleteRequest */
+        LabDocumentUploadCompleteRequest: {
+            /** Parts */
+            parts?: components["schemas"]["UploadedPartRef"][] | null;
+        };
+        /** LabDocumentUploadPartsRequest */
+        LabDocumentUploadPartsRequest: {
+            /** Part Numbers */
+            part_numbers: number[];
+        };
+        /** LabDocumentUploadPartsResponse */
+        LabDocumentUploadPartsResponse: {
+            /** Urls */
+            urls: {
+                [key: string]: string;
+            };
+        };
+        /**
+         * LabDocumentUploadStatusResponse
+         * @description Where a browser document upload stands. Never includes its storage session.
+         */
+        LabDocumentUploadStatusResponse: {
+            /** Checksum */
+            checksum?: string | null;
+            /** Document Id */
+            document_id?: number | null;
+            /** Document Version */
+            document_version?: number | null;
+            /** Expected Size */
+            expected_size?: number | null;
+            /** Md5 */
+            md5?: string | null;
+            /** Received Size */
+            received_size?: number | null;
+            /** Reference */
+            reference: string;
+            /** Stage */
+            stage: string;
+            /** Upload Token */
+            upload_token: string;
+        };
         /** LabDocumentUploadUrlRequest */
         LabDocumentUploadUrlRequest: {
+            /**
+             * Contract Version
+             * @default 1
+             * @enum {integer}
+             */
+            contract_version: 1 | 2;
             /** File Name */
             file_name: string;
             /** Mime Type */
@@ -12802,12 +12944,13 @@ export interface components {
             /** Gcs Uri */
             gcs_uri: string;
             /** Signed Url */
-            signed_url: string;
+            signed_url: string | null;
             /**
              * Storage Uri
              * @description Neutral alias of gcs_uri (retained legacy mirror); read storage_uri.
              */
             readonly storage_uri: string;
+            upload?: components["schemas"]["UploadSessionView"] | null;
             /** Upload Token */
             upload_token: string;
         };
@@ -17547,6 +17690,11 @@ export interface components {
             active_run_id?: number | null;
             /** Active Run Status */
             active_run_status?: string | null;
+            /**
+             * Credentials Configured
+             * @default false
+             */
+            credentials_configured: boolean;
             /** Gcp Credentials Configured */
             gcp_credentials_configured: boolean;
             /** Last Completed Module */
@@ -23780,6 +23928,142 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LabDocumentUploadUrlResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_upload_status_api_lab_knowledge_documents_uploads__upload_token__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                upload_token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LabDocumentUploadStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_upload_api_lab_knowledge_documents_uploads__upload_token__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                upload_token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["LabDocumentUploadCancelRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LabDocumentUploadStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    complete_upload_api_lab_knowledge_documents_uploads__upload_token__complete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                upload_token: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LabDocumentUploadCompleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LabDocumentUploadStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sign_upload_parts_api_lab_knowledge_documents_uploads__upload_token__parts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                upload_token: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LabDocumentUploadPartsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LabDocumentUploadPartsResponse"];
                 };
             };
             /** @description Validation Error */

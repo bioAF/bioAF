@@ -1,25 +1,47 @@
-import { api, ApiError } from "./api";
-import { uploadFileResumable } from "./resumableUpload";
+import { api, ApiError, type SignedUploadOptions, type StorageSessionStart } from "./api";
 const BASE = "/api/lab-knowledge";
 
-interface UploadUrlResponse {
+/** The browser document upload contract this page speaks (typed provider descriptor + declared size). */
+const DOCUMENT_UPLOAD_CONTRACT = 2;
+
+interface DocumentUploadStatus {
   upload_token: string;
-  signed_url: string;
-  gcs_uri: string;
-  storage_uri: string;
+  reference: string;
+  stage: string;
 }
 
-// Origin-aware resumable upload to GCS (fixes the cross-origin "Failed to fetch"
-// that a plain signed PUT hit). Returns the token the create/version endpoints
-// finalize against.
-export async function uploadDocumentFile(file: File): Promise<string> {
-  const init = await api.post<UploadUrlResponse>(`${BASE}/documents/upload-url`, {
-    file_name: file.name,
-    mime_type: file.type || null,
-    size_bytes: file.size,
-  });
-  await uploadFileResumable(init.signed_url, file);
-  return init.upload_token;
+const documentUpload = (token: string) => `${BASE}/documents/uploads/${encodeURIComponent(token)}`;
+
+// Send a document straight to storage through the same provider session as data files (a GCS
+// resumable session in chunks, or S3 parts each to its own signed link), then have bioAF confirm
+// storage holds the whole document. Returns the token the create/version endpoints file. A storage
+// reply that ends the sending early is not success: bioAF's confirmation decides.
+export async function uploadDocumentFile(
+  file: File,
+  options: Pick<SignedUploadOptions, "signal" | "onProgress" | "chunkSize" | "onConfirming"> = {},
+): Promise<string> {
+  if (file.size === 0) {
+    throw new Error("This file is empty. Choose a document that has content.");
+  }
+  const status = await api.uploadToSession<DocumentUploadStatus>(
+    file,
+    {
+      initiatePath: `${BASE}/documents/upload-url`,
+      initiateBody: {
+        file_name: file.name,
+        mime_type: file.type || null,
+        size_bytes: file.size,
+        contract_version: DOCUMENT_UPLOAD_CONTRACT,
+      },
+      idOf: (answer: StorageSessionStart) => String(answer.upload_token),
+      partsPath: (token) => `${documentUpload(token)}/parts`,
+      completePath: (token) => `${documentUpload(token)}/complete`,
+      completeBody: (_token, parts) => (parts ? { parts } : {}),
+      cancelPath: (token) => `${documentUpload(token)}/cancel`,
+    },
+    options,
+  );
+  return status.upload_token;
 }
 
 export interface LabDocumentNote {

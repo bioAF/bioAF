@@ -6,6 +6,8 @@ export interface TerraformStatus {
   terraform_initialized: boolean;
   terraform_state_bucket: string;
   gcp_credentials_configured: boolean;
+  // Whether the active cloud's credentials are configured, as the bootstrap endpoint checks them.
+  credentials_configured?: boolean;
   active_run_id: number | null;
   active_run_status: string | null;
 }

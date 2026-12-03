@@ -349,6 +349,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_aws_storage_cors_terraform.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_aws_validation_adapter.py": {
    "category": "no_database",
    "evidence": [],
@@ -2706,6 +2711,18 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_lab_document_checksum_contract.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "create_task",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_lab_document_service.py": {
    "category": "single_connection",
    "evidence": [
@@ -2713,6 +2730,17 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_lab_document_uploads.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_lab_documents_api.py": {
    "category": "real_commit",
@@ -3294,6 +3322,15 @@
    "route": "dedicated_schema"
   },
   "test_migration_145_upload_file_identity.py": {
+   "category": "schema",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "alembic"
+   ],
+   "route": "dedicated_schema"
+  },
+  "test_migration_155_lab_document_uploads.py": {
    "category": "schema",
    "evidence": [
     "fixture:db_engine",
