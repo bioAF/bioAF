@@ -21,9 +21,17 @@ when an upload fails.
   is unchanged.
 - **Empty files are refused** before anything is sent.
 - **Checksums.** On GCP the version's MD5 is the one Cloud Storage reports, as before. On AWS a
-  multipart object has no MD5 from S3. bioAF reads the stored version and records its MD5 within a
-  few minutes of saving (the upload settlement job, every minute). Until then the version shows no
-  checksum.
+  saved version under 5 GiB is a single-part copy and S3 reports its MD5. A larger version is a
+  multipart copy with no MD5 from S3: bioAF reads the stored version and records its MD5 afterwards
+  (the `lab-document-digests` job, every minute, on its own schedule so it never delays upload
+  settlement). Until then the version shows no checksum.
+- **Where versions are stored.** A new version is saved at
+  `lab-knowledge/documents/{document}/v{n}/{upload}/{file name}`: the upload's own path, written
+  only if nothing is there, and tagged with the upload's identity. Two uploads saved as the same
+  version number never share an object, and recovery after a failed save only reuses a copy tagged
+  with that same upload. Existing versions are not moved.
+- **Paused storage.** Saving a document copies bytes, so it is refused while an administrator has
+  paused storage writes (for example during Destroy Storage), like data file filing.
 - **Pages loaded before the upgrade.** On GCP they keep working. On AWS they are refused with *"This
   page is out of date ... Reload bioAF, then upload the document again."* They are never given the
   old single-PUT link, which could save a truncated document.
