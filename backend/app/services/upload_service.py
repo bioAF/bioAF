@@ -1109,6 +1109,13 @@ async def reconcile_transfers_on_startup(session: AsyncSession) -> dict[str, int
         .all()
     )
     for checkpoint in rows:
+        if checkpoint.purpose == "reference" and checkpoint.kind == "proxied" and checkpoint.reference_operation:
+            # An imported Reference Dataset output belongs to its import operation, which reconciles it
+            # when it resumes: a restart alone never cancels, fails, purges or promotes it.
+            from app.services.reference_imports import handoff_on_startup
+
+            await handoff_on_startup(session, checkpoint)
+            continue
         try:
             stored = await adapter.exists(checkpoint.source_uri)
         except Exception as exc:

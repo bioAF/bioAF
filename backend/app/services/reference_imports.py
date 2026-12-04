@@ -377,6 +377,69 @@ def _output(cp: UploadCheckpoint) -> Output:
     )
 
 
+# --- Startup handoff ------------------------------------------------------------------------------
+
+
+async def handoff_on_startup(session: AsyncSession, checkpoint: UploadCheckpoint) -> None:
+    """Hand an imported output a restart interrupted to its import operation (idempotent; the caller
+    commits). The operation's lease lapses so ``resume_due`` claims it; its worker reconciles the
+    output against storage before writing again. A missing or mismatched binding is marked as needing
+    recovery and left in place: it keeps counting as a writer and authorizes no deletion."""
+    op = await session.get(ReferenceTransferOperation, checkpoint.reference_operation)
+    if (
+        op is None
+        or op.kind != "import"
+        or op.organization_id != checkpoint.organization_id
+        or op.reference_dataset_id != checkpoint.reference_dataset_id
+    ):
+        if checkpoint.last_error_category != "recovery_required":
+            logger.warning(
+                "Imported output %s has no matching import operation; it needs recovery", checkpoint.reference
+            )
+        checkpoint.last_error_category = "recovery_required"
+        return
+    if op.state in ("running", "verifying", "cancel_requested"):
+        op.lease_token = None
+        op.lease_until = None
+
+
+async def outstanding_import_writers(session: AsyncSession) -> list:
+    """Import operations that may still write, whether or not this process is running them: a running
+    (or interrupted, not yet resumed) import, one needing recovery, or a cancelled one whose worker
+    is still draining."""
+    from app.services.storage_write_admission import OutstandingWriter
+
+    now = _now()
+    rows = (
+        (
+            await session.execute(
+                select(ReferenceTransferOperation).where(
+                    ReferenceTransferOperation.kind == "import",
+                    or_(
+                        ReferenceTransferOperation.state.in_(("running", "recovery_required")),
+                        (ReferenceTransferOperation.state == "cancel_requested")
+                        & (ReferenceTransferOperation.lease_until > now),
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        OutstandingWriter(
+            f"reference-import:{op.id}",
+            op.user_id,
+            None,
+            "reference import",
+            op.created_at,
+            "reference_import",
+            state="stopping" if op.state == "cancel_requested" else "sending",
+        )
+        for op in rows
+    ]
+
+
 # --- The service ----------------------------------------------------------------------------------
 
 

@@ -358,8 +358,13 @@ async def outstanding_writers(session: AsyncSession) -> list[OutstandingWriter]:
             settles_after=settles_after(r),
         )
         for r in rows
-        if r.stage != "transferring" or r.id in _in_flight
+        # A proxied transfer counts while this process runs it; an imported Reference Dataset output
+        # counts until its import operation settles it, whatever this process remembers.
+        if r.stage != "transferring" or r.id in _in_flight or (r.purpose == "reference" and r.reference_operation)
     ]
+    from app.services.reference_imports import outstanding_import_writers
+
+    writers.extend(await outstanding_import_writers(session))
     # A proxied transfer this process is running but whose checkpoint is not visible yet.
     known = {w.upload_id for w in writers}
     for upload_id, started in list(_in_flight.items()):

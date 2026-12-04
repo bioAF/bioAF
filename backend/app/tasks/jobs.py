@@ -449,13 +449,16 @@ def _upload_filing_retries() -> Iteration:
 
 
 def _upload_session_reconcile() -> Iteration:
-    """Settle direct uploads with the provider: cancellations, abandoned sessions, unreported completions."""
+    """Settle direct uploads with the provider: cancellations, abandoned sessions, unreported completions.
+    Also resumes Reference Dataset imports nobody holds (after a restart): it only schedules them."""
+    from app.services.reference_imports import ReferenceImports
     from app.services.upload_settlement import reconcile_due
 
     factory = _factory()
 
     async def iteration() -> None:
         await reconcile_due(factory)
+        await ReferenceImports.resume_due()
 
     return iteration
 
