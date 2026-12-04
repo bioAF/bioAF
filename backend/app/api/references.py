@@ -329,7 +329,9 @@ async def recover_finalize(
     """
     org_id = int(current_user["org_id"])
     try:
-        await ReferenceDataService.recover_finalize(session, reference_id=reference_id, org_id=org_id)
+        await ReferenceDataService.recover_finalize(
+            session, reference_id=reference_id, org_id=org_id, user_id=int(current_user["sub"])
+        )
         await session.commit()
     except ValueError as e:
         await session.rollback()

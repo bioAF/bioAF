@@ -435,3 +435,72 @@ async def test_two_racing_finalizations_save_the_dataset_once(client, comp_bio_t
     ).scalars()
     assert len(list(saved)) == 1
     assert (await _dataset(session, reference_id)).status == "active"
+
+
+# ---------------------------------------------------------------------------
+# Recovery (Finalize import) of a browser upload follows the upload's own completion rules
+# ---------------------------------------------------------------------------
+
+
+async def _send_one(client, token, store, body, filename, data):
+    _name, _adapter, send = store
+    slot = next(s for s in body["uploads"] if s["filename"] == filename)
+    parts = await send(client, token, body["reference_id"], slot, data)
+    for _ in range(3):
+        done = await _complete_file(client, token, body["reference_id"], slot["upload_token"], parts)
+        if done.status_code == 200:
+            return
+        assert done.status_code == 409 and done.json()["code"] == "upload_verifying", done.text
+        await run_digests()
+    raise AssertionError("never verified")
+
+
+@pytest.mark.asyncio
+async def test_recovery_never_saves_a_browser_upload_missing_a_declared_file(client, comp_bio_token, session, store):
+    files = {"first.fa": b"AAAA", "second.gtf": b"required annotation"}
+    init = await _init(client, comp_bio_token, files)
+    body = init.json()
+    await _send_one(client, comp_bio_token, store, body, "first.fa", files["first.fa"])
+
+    reply = await client.post(f"{BASE}/{body['reference_id']}/recover-finalize", headers=auth(comp_bio_token))
+
+    assert reply.status_code in (400, 409, 422), reply.text
+    assert (await _dataset(session, body["reference_id"])).status == "uploading"
+    assert set(await _files(session, body["reference_id"])) == set(files)  # the declared rows, nothing added
+
+
+@pytest.mark.asyncio
+async def test_recovery_refuses_a_browser_upload_whose_declared_md5_differs(client, comp_bio_token, session, store):
+    data = b"AAAA"
+    init = await _init(client, comp_bio_token, {"first.fa": data}, **{"first.fa": {"md5_checksum": "0" * 32}})
+    body = init.json()
+    await _send_one(client, comp_bio_token, store, body, "first.fa", data)
+
+    reply = await client.post(f"{BASE}/{body['reference_id']}/recover-finalize", headers=auth(comp_bio_token))
+
+    assert reply.status_code == 422 and reply.json()["code"] == "upload_checksum_failed", reply.text
+    assert (await _dataset(session, body["reference_id"])).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_recovery_of_a_complete_browser_upload_saves_each_declared_file_once(
+    client, comp_bio_token, session, store
+):
+    files = {"first.fa": b"AAAA", "second.gtf": b"required annotation"}
+    reference_id = await _send_and_confirm(client, comp_bio_token, store, files)
+
+    reply = await client.post(f"{BASE}/{reference_id}/recover-finalize", headers=auth(comp_bio_token))
+
+    assert reply.status_code == 200, reply.text
+    assert (await _dataset(session, reference_id)).status == "active"
+    rows = (
+        (
+            await session.execute(
+                select(ReferenceDatasetFile).where(ReferenceDatasetFile.reference_dataset_id == reference_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert sorted(f.filename for f in rows) == sorted(files)
+    assert {f.filename: f.md5_checksum for f in rows} == {n: hashlib.md5(d).hexdigest() for n, d in files.items()}

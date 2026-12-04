@@ -129,7 +129,10 @@ async def test_two_racing_recoveries_finalize_the_dataset_once(
             arrivals += 1
             if arrivals >= 2:
                 both_checked.set()
-            await asyncio.wait_for(both_checked.wait(), timeout=10)
+            try:  # meet the other request if it can get here; with recovery serialized it cannot
+                await asyncio.wait_for(both_checked.wait(), timeout=1)
+            except TimeoutError:
+                pass
         return value
 
     monkeypatch.setattr(adapter, "object_identity", meet_then_continue)
@@ -242,3 +245,148 @@ async def test_staging_cleanup_that_failed_is_retried_after_the_import_ended(
     scheduled.clear()
     await ReferenceImports.resume_due(schedule=scheduled.append)
     assert op.id not in scheduled
+
+
+@pytest.mark.asyncio
+async def test_recovery_never_saves_an_import_whose_recorded_output_is_missing(
+    client, comp_bio_token, session, store, no_schedule
+):
+    _name, adapter = store
+    reference_id = await _start(client, comp_bio_token, extract="tar.gz")
+    op = await _op(session, reference_id)
+    op.state = "verifying"
+    await session.commit()
+    await _stored_output(session, adapter, reference_id, op.id, "first.fa", b"AAAA", f"guard-a-{_name}")
+    uri = await _stored_output(session, adapter, reference_id, op.id, "second.gtf", b"required", f"guard-b-{_name}")
+    await adapter.delete_if_unchanged(await adapter.object_identity(uri))
+
+    reply = await client.post(f"{BASE}/{reference_id}/recover-finalize", headers=auth(comp_bio_token))
+
+    assert reply.status_code in (400, 409, 422), reply.text
+    assert (await _dataset(session, reference_id)).status == "uploading"
+    assert await _files(session, reference_id) == {}
+
+
+@pytest.mark.asyncio
+async def test_recovery_of_an_import_saves_its_recorded_outputs_not_whatever_is_listed(
+    client, comp_bio_token, session, store, no_schedule
+):
+    _name, adapter = store
+    reference_id = await _start(client, comp_bio_token, extract="tar.gz")
+    op = await _op(session, reference_id)
+    op.state = "verifying"
+    await session.commit()
+    await _stored_output(session, adapter, reference_id, op.id, "first.fa", b"AAAA", f"guard-c-{_name}")
+    dataset = await _dataset(session, reference_id)
+    await adapter.write_bytes_create_only(
+        adapter.build_uri("bioaf-references-test", dataset.gcs_prefix + "stray.txt"), b"not from this import"
+    )
+
+    reply = await client.post(f"{BASE}/{reference_id}/recover-finalize", headers=auth(comp_bio_token))
+
+    assert reply.status_code == 200, reply.text
+    assert set(await _files(session, reference_id)) == {"first.fa"}
+    assert (await _op(session, reference_id)).state == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_worker_that_lost_its_lease_stops_without_touching_the_new_owners_source(
+    client, comp_bio_token, session, store, no_schedule, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import update
+
+    from app import database
+    from app.models.reference_transfer import ReferenceTransferOperation
+
+    _name, adapter = store
+    data = b"AAAABBBBCCCC"
+    monkeypatch.setattr("app.workers.reference_importer.CHUNK_BYTES", 4)
+    _serve(monkeypatch, _Source(_Resp(200, data, {"content-length": str(len(data))})))
+    reference_id = await _start(client, comp_bio_token)
+    op_id = (await _op(session, reference_id)).id
+
+    real_progress = ReferenceImports._progress
+    takeover: dict = {}
+
+    async def lease_expires_and_another_worker_claims(dataset_id, **payload):
+        await real_progress(dataset_id, **payload)
+        if payload.get("status") == "downloading" and payload.get("bytes_downloaded") == 4 and not takeover:
+            async with database.async_session_factory() as fresh:
+                await fresh.execute(
+                    update(ReferenceTransferOperation)
+                    .where(ReferenceTransferOperation.id == op_id)
+                    .values(lease_until=datetime.now(UTC) - timedelta(seconds=1))
+                )
+                await fresh.commit()
+            takeover["token"] = await ReferenceImports._claim(op_id)
+            assert takeover["token"] is not None
+
+    monkeypatch.setattr(ReferenceImports, "_progress", staticmethod(lease_expires_and_another_worker_claims))
+    await ReferenceImports.run(op_id)  # the old worker
+
+    after_old = await _op(session, reference_id)
+    assert after_old.state == "running"  # neither failed nor cancelled by the worker that lost its lease
+    assert len(await _live_chunks(session, op_id)) == 1  # the committed chunk is still there
+
+    monkeypatch.setattr(ReferenceImports, "_progress", staticmethod(real_progress))
+    await ReferenceImports._release(op_id, takeover["token"])
+    _serve(monkeypatch, _Source(_Resp(206, data[4:], {"content-range": "bytes 4-11/12", "content-length": "8"})))
+    op = await _run(session, reference_id)
+
+    assert op.state == "completed", op.error_message
+    rows = await _files(session, reference_id)
+    assert await adapter.read_bytes(next(iter(rows.values())).storage_uri) == data
+
+
+@pytest.mark.asyncio
+async def test_a_resume_whose_committed_chunks_no_longer_cover_the_offset_starts_again(
+    client, comp_bio_token, session, store, no_schedule, monkeypatch
+):
+    """However the staged source lost a chunk, a resume never continues past a gap."""
+    from app.models.reference_transfer import ReferenceImportChunk
+
+    _name, adapter = store
+    data = b"AAAABBBBCCCC"
+    monkeypatch.setattr("app.workers.reference_importer.CHUNK_BYTES", 4)
+    _serve(monkeypatch, _Source(_Resp(200, data, {"content-length": str(len(data))}, crash_after=8)))
+    reference_id = await _start(client, comp_bio_token)
+    op_id = (await _op(session, reference_id)).id
+    with pytest.raises(_Crash):
+        await ReferenceImports.run(op_id)  # the process stops with 8 bytes staged
+    first = await session.scalar(
+        select(ReferenceImportChunk).where(
+            ReferenceImportChunk.operation_id == op_id, ReferenceImportChunk.ordinal == 0
+        )
+    )
+    first.state = "removed"  # the first chunk is gone
+    await session.commit()
+    source = _Source(_Resp(200, data, {"content-length": str(len(data))}))
+    _serve(monkeypatch, source)
+
+    op = await _run(session, reference_id)
+
+    assert op.state == "completed", op.error_message
+    assert "Range" not in source.requests[0][1]
+    rows = await _files(session, reference_id)
+    assert await adapter.read_bytes(next(iter(rows.values())).storage_uri) == data
+
+
+@pytest.mark.asyncio
+async def test_a_source_of_many_chunks_imports_with_the_manifest_read_in_small_pages(
+    client, comp_bio_token, session, store, no_schedule, monkeypatch
+):
+    data = bytes(range(40))
+    monkeypatch.setattr("app.workers.reference_importer.CHUNK_BYTES", 4)
+    monkeypatch.setattr("app.services.reference_imports.CHUNK_PAGE", 3)
+    _serve(monkeypatch, _Source(_Resp(200, data, {"content-length": str(len(data))})))
+    reference_id = await _start(client, comp_bio_token)
+
+    op = await _run(session, reference_id)
+
+    assert op.state == "completed", op.error_message
+    _name, adapter = store
+    rows = await _files(session, reference_id)
+    assert await adapter.read_bytes(next(iter(rows.values())).storage_uri) == data
+    assert not await _live_chunks(session, op.id)

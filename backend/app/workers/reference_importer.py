@@ -42,11 +42,13 @@ from __future__ import annotations
 import gzip
 import hashlib
 import io
+import itertools
 import logging
 import re
 import tarfile
 import time
 from dataclasses import dataclass, field
+from collections.abc import Iterable
 from typing import Callable, Literal, Protocol
 from urllib.parse import unquote, urlparse
 
@@ -104,6 +106,11 @@ _TRANSIENT_NETWORK_EXCEPTIONS = _build_transient_network_exceptions()
 
 class Md5MismatchError(Exception):
     pass
+
+
+class LeaseLost(Exception):
+    """Another worker owns this import now (this one's lease expired). Stop at once and touch
+    nothing: the new owner decides what to keep and what to remove."""
 
 
 class ImportCancelled(Exception):
@@ -209,9 +216,10 @@ class ImportStorage(Protocol):
 
 class ImportManifest(Protocol):
     def source(self) -> SourceState: ...
-    def chunks(self, attempt: int) -> list[Chunk]: ...
-    def stale_chunks(self, attempt: int) -> list[Chunk]: ...
+    def chunks(self, attempt: int) -> Iterable[Chunk]: ...
+    def stale_chunks(self, attempt: int) -> Iterable[Chunk]: ...
     def begin_attempt(self, attempt: int, *, length: int | None, validator: str | None) -> None: ...
+    def next_ordinal(self, attempt: int) -> int: ...
     def plan_chunk(self, chunk: Chunk) -> None: ...
     def chunk_written(self, chunk: Chunk, version: str) -> None: ...
     def chunk_removed(self, chunk: Chunk) -> None: ...
@@ -248,6 +256,9 @@ class InMemoryManifest:
         self.state.attempt, self.state.offset = attempt, 0
         self.state.length, self.state.validator = length, validator
         self.state.download_complete, self.state.source_md5 = False, None
+
+    def next_ordinal(self, attempt: int) -> int:
+        return 1 + max((c.ordinal for c in self._chunks if c.attempt == attempt), default=-1)
 
     def plan_chunk(self, chunk: Chunk) -> None:
         self._chunks.append(chunk)
@@ -364,12 +375,13 @@ class _CountingReader:
 class _ChunkReader(io.RawIOBase):
     """The staged source, read back in order from its pinned chunk versions. Holds one chunk."""
 
-    def __init__(self, storage: ImportStorage, chunks: list[Chunk], cancelled: Callable[[], bool]):
+    def __init__(self, storage: ImportStorage, chunks: Iterable[Chunk], cancelled: Callable[[], bool]):
         self._storage = storage
-        self._chunks = list(chunks)
+        self._chunks = iter(chunks)
         self._cancelled = cancelled
         self._buf = b""
         self._pos = 0
+        self._offset = 0  # the source offset the next chunk must start at
 
     def readable(self) -> bool:
         return True
@@ -378,12 +390,17 @@ class _ChunkReader(io.RawIOBase):
         return False
 
     def _next(self) -> bool:
-        if not self._chunks:
+        chunk = next(self._chunks, None)
+        if chunk is None:
             return False
         if self._cancelled():
             raise ImportCancelled()
-        chunk = self._chunks.pop(0)
+        if chunk.source_offset != self._offset:
+            raise ConnectionError(f"The staged source has a gap at byte {self._offset}")
         self._buf = self._storage.read_chunk(chunk.uri, chunk.version or "", chunk.size_bytes)
+        if len(self._buf) != chunk.size_bytes:
+            raise ConnectionError(f"A staged chunk at byte {self._offset} is not the size recorded")
+        self._offset += chunk.size_bytes
         self._pos = 0
         return True
 
@@ -419,12 +436,15 @@ class ReferenceImporter:
         self._storage = storage
         self._callback = callback
         self._manifest: ImportManifest = manifest if manifest is not None else InMemoryManifest()
+        self._ordinals: tuple[int, int] | None = None  # (attempt, next chunk ordinal)
 
     # --- entry point --------------------------------------------------------------------------
 
     def run(self) -> ImportResult:
         try:
             return self._run()
+        except LeaseLost:
+            raise  # no cleanup and no report: this worker no longer owns anything
         except ImportCancelled:
             self._remove_chunks(all_attempts=True)
             raise
@@ -471,13 +491,27 @@ class ReferenceImporter:
     # --- download -----------------------------------------------------------------------------
 
     def _restored_digest(self, state: SourceState):
-        """MD5 state of the bytes already staged in this attempt (read back after a restart)."""
+        """MD5 state of the bytes already staged in this attempt (read back after a restart), or None
+        when the written chunks do not cover exactly ``[0, offset)`` or one cannot be read back: then
+        the attempt cannot be continued."""
         digest = hashlib.md5(usedforsecurity=False)
+        covered = 0
         for chunk in self._manifest.chunks(state.attempt):
             if chunk.state != "written":
                 continue
-            digest.update(self._storage.read_chunk(chunk.uri, chunk.version or "", chunk.size_bytes))
-        return digest
+            if chunk.source_offset != covered:
+                return None
+            try:
+                data = self._storage.read_chunk(chunk.uri, chunk.version or "", chunk.size_bytes)
+            except (LeaseLost, ImportCancelled):
+                raise
+            except Exception:
+                return None
+            if len(data) != chunk.size_bytes:
+                return None
+            digest.update(data)
+            covered += chunk.size_bytes
+        return digest if covered == state.offset else None
 
     def _download(self) -> str:
         cfg = self._cfg
@@ -487,7 +521,15 @@ class ReferenceImporter:
             state = self._manifest.source()
         self._reconcile_planned(state)
         state = self._manifest.source()
-        self._digest = self._restored_digest(state)
+        restored = self._restored_digest(state)
+        if restored is None:
+            logger.warning(
+                "Reference import %s: staged chunks do not cover the offset; starting again", cfg.reference_id
+            )
+            self._restart_attempt()
+            state = self._manifest.source()
+            restored = hashlib.md5(usedforsecurity=False)
+        self._digest = restored
         failures = 0
         last_error: BaseException | None = None
         self._callback(status="downloading", progress_pct=0, bytes_downloaded=state.offset, total_bytes=state.length)
@@ -584,7 +626,10 @@ class ReferenceImporter:
         if self._manifest.cancelled():
             raise ImportCancelled()
         state = self._manifest.source()
-        ordinal = len(self._manifest.chunks(state.attempt))
+        if self._ordinals is None or self._ordinals[0] != state.attempt:
+            self._ordinals = (state.attempt, self._manifest.next_ordinal(state.attempt))
+        ordinal = self._ordinals[1]
+        self._ordinals = (state.attempt, ordinal + 1)
         uri = self._storage_uri(f"{self._cfg.staging()}{state.attempt}/{ordinal:08d}")
         chunk = Chunk(state.attempt, ordinal, offset, len(data), uri)
         self._manifest.plan_chunk(chunk)
@@ -629,10 +674,12 @@ class ReferenceImporter:
     def _remove_chunks(self, *, all_attempts: bool) -> None:
         """Remove staged chunks by their recorded versions: earlier attempts', or every one."""
         try:
+            self._manifest.heartbeat()  # only the owner removes anything (raises LeaseLost otherwise)
             state = self._manifest.source()
-            chunks = self._manifest.stale_chunks(state.attempt)
+            chunks: Iterable[Chunk] = self._manifest.stale_chunks(state.attempt)
             if all_attempts:
-                chunks += [c for c in self._manifest.chunks(state.attempt) if c.state != "removed"]
+                current = (c for c in self._manifest.chunks(state.attempt) if c.state != "removed")
+                chunks = itertools.chain(chunks, current)
             for chunk in chunks:
                 if chunk.version:
                     self._storage.remove(chunk.uri, chunk.version)
@@ -656,7 +703,7 @@ class ReferenceImporter:
         total = state.offset
         reader = _ChunkReader(
             self._storage,
-            [c for c in self._manifest.chunks(state.attempt) if c.state == "written"],
+            (c for c in self._manifest.chunks(state.attempt) if c.state == "written"),
             self._manifest.cancelled,
         )
         names = ReferencePathSet()

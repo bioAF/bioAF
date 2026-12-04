@@ -749,6 +749,7 @@ class ReferenceDataService:
         *,
         reference_id: int,
         org_id: int,
+        user_id: int | None = None,
     ) -> ReferenceDataset:
         """Recover a dataset stuck in 'uploading' whose bytes are already stored (reference_imports.
         ReferenceRecovery): lists the prefix through the storage adapter, binds each object to one
@@ -758,7 +759,7 @@ class ReferenceDataService:
         dataset = await ReferenceDataService.get_reference(session, reference_id, org_id)
         if dataset is None:
             raise NotFoundError("Reference dataset not found")
-        return await ReferenceRecovery.recover(session, dataset)
+        return await ReferenceRecovery.recover(session, dataset, user_id)
 
     @staticmethod
     async def lock_for_publication(session: AsyncSession, reference_id: int) -> ReferenceDataset | None:

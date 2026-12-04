@@ -30,10 +30,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Iterator
 from urllib.parse import urlsplit
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.reference_dataset import ReferenceDataset, ReferenceDatasetFile
@@ -53,6 +54,8 @@ logger = logging.getLogger("bioaf.reference_imports")
 
 # A worker owns its operation for this long, renewed with every chunk and output.
 LEASE = timedelta(minutes=10)
+# Chunk records are read this many at a time (a 100 GB source at 8 MiB per chunk is ~12,800 rows).
+CHUNK_PAGE = 500
 # How often a run waiting for the checksum owner checks again.
 VERIFY_POLL_SECONDS = (5.0, 10.0, 15.0, 30.0)
 # Imports running at once in this process (each holds at most one chunk in memory).
@@ -161,35 +164,79 @@ class DbImportManifest(_Bridge):
 
         return self._call(read())
 
-    def _chunks(self, where) -> list[Chunk]:
-        async def read():
-            async with _factory()() as session:
-                rows = (
-                    (
-                        await session.execute(
-                            select(ReferenceImportChunk)
-                            .where(ReferenceImportChunk.operation_id == self._op, *where)
-                            .order_by(ReferenceImportChunk.attempt, ReferenceImportChunk.ordinal)
+    async def _fence(self, session) -> None:
+        """Every manifest write first proves (in its own transaction) that this worker still holds the
+        lease, and extends it. A worker whose lease expired and was taken over gets LeaseLost and writes
+        nothing; after a successful write it holds the lease for at least ``LEASE``."""
+        from app.workers.reference_importer import LeaseLost
+
+        held = await session.scalar(
+            update(ReferenceTransferOperation)
+            .where(ReferenceTransferOperation.id == self._op, ReferenceTransferOperation.lease_token == self._lease)
+            .values(lease_until=_now() + LEASE)
+            .returning(ReferenceTransferOperation.id)
+        )
+        if held is None:
+            await session.rollback()
+            raise LeaseLost()
+
+    def _chunks(self, where) -> Iterator[Chunk]:
+        """The operation's chunk records in (attempt, ordinal) order, read one page at a time so a very
+        large source never loads its whole manifest at once."""
+        last: tuple[int, int] = (-1, -1)
+        while True:
+
+            async def read(after=last):
+                async with _factory()() as session:
+                    rows = (
+                        (
+                            await session.execute(
+                                select(ReferenceImportChunk)
+                                .where(
+                                    ReferenceImportChunk.operation_id == self._op,
+                                    tuple_(ReferenceImportChunk.attempt, ReferenceImportChunk.ordinal) > tuple_(*after),
+                                    *where,
+                                )
+                                .order_by(ReferenceImportChunk.attempt, ReferenceImportChunk.ordinal)
+                                .limit(CHUNK_PAGE)
+                            )
                         )
+                        .scalars()
+                        .all()
                     )
-                    .scalars()
-                    .all()
-                )
-                return [
-                    Chunk(r.attempt, r.ordinal, r.source_offset, r.size_bytes, r.uri, r.version, r.state) for r in rows
-                ]
+                    return [
+                        Chunk(r.attempt, r.ordinal, r.source_offset, r.size_bytes, r.uri, r.version, r.state)
+                        for r in rows
+                    ]
 
-        return self._call(read())
+            page = self._call(read())
+            yield from page
+            if len(page) < CHUNK_PAGE:
+                return
+            last = (page[-1].attempt, page[-1].ordinal)
 
-    def chunks(self, attempt: int) -> list[Chunk]:
+    def chunks(self, attempt: int) -> Iterator[Chunk]:
         return self._chunks((ReferenceImportChunk.attempt == attempt,))
 
-    def stale_chunks(self, attempt: int) -> list[Chunk]:
+    def stale_chunks(self, attempt: int) -> Iterator[Chunk]:
         return self._chunks((ReferenceImportChunk.attempt != attempt, ReferenceImportChunk.state != "removed"))
+
+    def next_ordinal(self, attempt: int) -> int:
+        async def read():
+            async with _factory()() as session:
+                top = await session.scalar(
+                    select(func.max(ReferenceImportChunk.ordinal)).where(
+                        ReferenceImportChunk.operation_id == self._op, ReferenceImportChunk.attempt == attempt
+                    )
+                )
+                return 0 if top is None else top + 1
+
+        return self._call(read())
 
     def _update_op(self, **values) -> None:
         async def write():
             async with _factory()() as session:
+                await self._fence(session)
                 await session.execute(
                     update(ReferenceTransferOperation).where(ReferenceTransferOperation.id == self._op).values(**values)
                 )
@@ -210,6 +257,7 @@ class DbImportManifest(_Bridge):
     def plan_chunk(self, chunk: Chunk) -> None:
         async def write():
             async with _factory()() as session:
+                await self._fence(session)
                 session.add(
                     ReferenceImportChunk(
                         operation_id=self._op,
@@ -228,6 +276,7 @@ class DbImportManifest(_Bridge):
     def _set_chunk(self, chunk: Chunk, **values) -> None:
         async def write():
             async with _factory()() as session:
+                await self._fence(session)
                 await session.execute(
                     update(ReferenceImportChunk)
                     .where(
@@ -265,6 +314,7 @@ class DbImportManifest(_Bridge):
 
         async def write():
             async with _factory()() as session:
+                await self._fence(session)
                 result = await session.execute(
                     update(ReferenceTransferOperation)
                     .where(
@@ -285,6 +335,8 @@ class DbImportManifest(_Bridge):
             from app.services.upload_service import _reference as upload_reference
 
             async with _factory()() as session:
+                await self._fence(session)
+                await session.commit()
                 op = await self._op_row(session)
                 existing = await session.scalar(
                     select(UploadCheckpoint).where(
@@ -330,6 +382,7 @@ class DbImportManifest(_Bridge):
 
         async def write():
             async with _factory()() as session:
+                await self._fence(session)
                 await session.execute(
                     update(UploadCheckpoint)
                     .where(UploadCheckpoint.id == output.token, UploadCheckpoint.stage == "transferring")
@@ -363,23 +416,23 @@ class DbImportManifest(_Bridge):
         return self._call(read())
 
     def cancelled(self) -> bool:
+        """True when the import was cancelled. A lost lease is not a cancellation: it raises LeaseLost,
+        so the worker stops without removing anything."""
+        from app.workers.reference_importer import LeaseLost
+
         async def read():
             async with _factory()() as session:
                 op = await self._op_row(session)
-                return op is None or op.state in ("cancel_requested", "cancelled") or op.lease_token != self._lease
+                if op is not None and op.lease_token != self._lease:
+                    raise LeaseLost()
+                return op is None or op.state in ("cancel_requested", "cancelled")
 
         return self._call(read())
 
     def heartbeat(self) -> None:
         async def write():
             async with _factory()() as session:
-                await session.execute(
-                    update(ReferenceTransferOperation)
-                    .where(
-                        ReferenceTransferOperation.id == self._op, ReferenceTransferOperation.lease_token == self._lease
-                    )
-                    .values(lease_until=_now() + LEASE)
-                )
+                await self._fence(session)
                 await session.commit()
 
         self._call(write())
@@ -642,7 +695,7 @@ class ReferenceImports:
 
     @staticmethod
     async def _run_claimed(op_id: str, token: str) -> None:
-        from app.workers.reference_importer import ImportCancelled
+        from app.workers.reference_importer import ImportCancelled, LeaseLost
 
         op = await ReferenceImports._state(op_id)
         if op is None:
@@ -672,11 +725,16 @@ class ReferenceImports:
                 # An admitted background write: while storage writes are paused nothing is written and
                 # the import fails with the reason (so it never holds Destroy Storage waiting).
                 ran = await ReferenceDataService._run_admitted_import(op.reference_dataset_id or 0, work)
+            except LeaseLost:
+                logger.warning("Reference import %s: lease taken over by another worker; stopping", op_id)
+                return
             except ImportCancelled:
-                await ReferenceImports._settle_cancel(op_id)
+                if await ReferenceImports._renew(op_id, token):
+                    await ReferenceImports._settle_cancel(op_id)
                 return
             except Exception as exc:
-                await ReferenceImports._fail(op_id, str(exc) or type(exc).__name__)
+                if await ReferenceImports._renew(op_id, token):  # only the owner fails it
+                    await ReferenceImports._fail(op_id, str(exc) or type(exc).__name__)
                 return
             if not ran:
                 await ReferenceImports._fail(op_id, "Storage writes were paused; nothing was imported.")
@@ -931,44 +989,54 @@ class ReferenceImports:
 
     @staticmethod
     async def _remove_staged(op_id: str) -> bool:
-        """Remove the operation's staged chunks by their recorded versions. True when none remain."""
-        from app.adapters.models import ObjectChanged, ObjectIdentity, StorageObjectNotFound
+        """Remove the operation's staged chunks by their recorded versions, one page of records at a
+        time. True when none remain."""
+        from app.adapters.models import ObjectIdentity, StorageObjectNotFound
         from app.adapters.registry import get_storage_adapter
 
         adapter = get_storage_adapter()
-        async with _factory()() as session:
-            rows = (
-                (
-                    await session.execute(
-                        select(ReferenceImportChunk).where(
-                            ReferenceImportChunk.operation_id == op_id, ReferenceImportChunk.state != "removed"
+        clean = True
+        last: tuple[int, int] = (-1, -1)
+        while True:
+            async with _factory()() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(ReferenceImportChunk)
+                            .where(
+                                ReferenceImportChunk.operation_id == op_id,
+                                ReferenceImportChunk.state != "removed",
+                                tuple_(ReferenceImportChunk.attempt, ReferenceImportChunk.ordinal) > tuple_(*last),
+                            )
+                            .order_by(ReferenceImportChunk.attempt, ReferenceImportChunk.ordinal)
+                            .limit(CHUNK_PAGE)
                         )
                     )
+                    .scalars()
+                    .all()
                 )
-                .scalars()
-                .all()
-            )
-            clean = True
-            for row in rows:
-                try:
-                    if row.version:
-                        await adapter.delete_if_unchanged(
-                            ObjectIdentity(uri=row.uri, size_bytes=0, version=row.version)
-                        )
-                    else:
-                        # Recorded but never confirmed: remove what is there only at this chunk's own key.
-                        try:
-                            current = await adapter.object_identity(row.uri)
-                        except StorageObjectNotFound:
-                            current = None
-                        if current is not None:
-                            await adapter.delete_if_unchanged(current)
-                    row.state = "removed"
-                except (ObjectChanged, Exception) as exc:  # retried by the next pass
-                    clean = False
-                    logger.warning("Reference import staging not removed yet (error_type=%s)", type(exc).__name__)
-            await session.commit()
-        return clean
+                for row in rows:
+                    try:
+                        if row.version:
+                            await adapter.delete_if_unchanged(
+                                ObjectIdentity(uri=row.uri, size_bytes=0, version=row.version)
+                            )
+                        else:
+                            # Recorded but never confirmed: remove what is there only at this chunk's key.
+                            try:
+                                current = await adapter.object_identity(row.uri)
+                            except StorageObjectNotFound:
+                                current = None
+                            if current is not None:
+                                await adapter.delete_if_unchanged(current)
+                        row.state = "removed"
+                    except Exception as exc:  # retried by the next pass
+                        clean = False
+                        logger.warning("Reference import staging not removed yet (error_type=%s)", type(exc).__name__)
+                await session.commit()
+            if len(rows) < CHUNK_PAGE:
+                return clean
+            last = (rows[-1].attempt, rows[-1].ordinal)
 
     @staticmethod
     async def cancel(session: AsyncSession, dataset: ReferenceDataset, user_id: int) -> None:
@@ -1050,8 +1118,15 @@ class ReferenceImports:
 
 class ReferenceRecovery:
     @staticmethod
-    async def recover(session: AsyncSession, dataset: ReferenceDataset) -> ReferenceDataset:
-        """Finalize a dataset stuck in ``uploading`` from what storage actually holds under its prefix.
+    async def recover(session: AsyncSession, dataset: ReferenceDataset, user_id: int | None = None) -> ReferenceDataset:
+        """Finalize a dataset stuck in ``uploading``, by the same rules as its own transfer.
+
+        - A browser upload (declared files) goes through the upload's own completion: every declared
+          file received and verified, unchanged, and equal to any MD5 the page declared.
+        - An import is finalized from the outputs its operation recorded, only after extraction
+          finished (``verifying``); a running import is refused (it continues by itself).
+        - A dataset with neither (stuck before the upgrade) is finalized from what storage holds under
+          its prefix.
 
         A denied or failed listing raises (it never reads as "no files"). Every listed name passes the
         reference path policy. Each object gets (or keeps) one checkpoint bound to the dataset and a
@@ -1063,9 +1138,7 @@ class ReferenceRecovery:
         from app.adapters.registry import get_storage_adapter
         from app.exceptions import StateError, ValidationError
         from app.services.reference_data_service import ReferenceDataService
-        from app.services.reference_paths import ReferencePathSet
         from app.services.reference_uploads import INLINE_DIGEST_MAX_BYTES
-        from app.services.upload_service import _reference as upload_reference
         from app.services.upload_sessions import ChecksumPending
         from app.workers.reference_importer import ImportedFile, ImportResult
 
@@ -1076,13 +1149,111 @@ class ReferenceRecovery:
                 f"(currently '{locked.status if locked else 'removed'}'); nothing to recover."
             )
         dataset = locked
-        if dataset.transfer_operation:
-            running = await session.get(ReferenceTransferOperation, dataset.transfer_operation)
-            if running is not None and running.kind == "import" and running.state in ("running", "cancel_requested"):
-                # Its outputs are not all stored yet: publishing what is listed now would save a subset.
-                raise StateError("The import is still running. Wait for it to finish, or cancel it and import again.")
-        bucket = await ReferenceDataService._get_references_bucket(session)
+        op = (
+            await session.get(ReferenceTransferOperation, dataset.transfer_operation)
+            if dataset.transfer_operation
+            else None
+        )
+        declared = await session.scalar(
+            select(func.count(ReferenceDatasetFile.id)).where(ReferenceDatasetFile.reference_dataset_id == dataset.id)
+        )
+        if declared:
+            # A browser upload: its declared files and MD5s are the contract, so the upload's own
+            # completion decides (every declared file received, verified, unchanged, declared MD5 equal).
+            from app.services.reference_uploads import ReferenceUploads
+
+            return await ReferenceUploads.finalize(session, dataset, user_id or dataset.uploaded_by_user_id)
         adapter = get_storage_adapter()
+        if op is not None and op.kind == "import":
+            # An import: its recorded outputs are the contract, never whatever a listing shows.
+            checkpoints = await ReferenceRecovery._import_outputs(session, op)
+        else:
+            _op_id, checkpoints = await ReferenceRecovery._listed(session, dataset, adapter)
+        op_id = dataset.transfer_operation
+
+        factory = _factory()
+        for cp in checkpoints:
+            if (
+                not upload_digests.trusted_md5(cp)
+                and upload_digests.is_due(cp)
+                and (cp.source_observed_size or 0) <= INLINE_DIGEST_MAX_BYTES
+            ):
+                await upload_digests.record_digest(factory, adapter, cp.id)
+        for cp in checkpoints:
+            await session.refresh(cp)
+        if any(cp.last_error_category == "checksum_failed" for cp in checkpoints):
+            raise ValidationError("A stored file could not be read back as it was received; cancel and re-import.")
+        if any(not upload_digests.trusted_md5(cp) for cp in checkpoints):
+            raise ChecksumPending("bioAF is checking the stored reference files. Try recovery again in a moment.")
+        for cp in checkpoints:
+            try:
+                current = await adapter.object_identity(cp.source_uri)
+            except StorageObjectNotFound:
+                current = None
+            if current is None or current.version != cp.source_version:
+                raise ValidationError(
+                    f"{cp.filename} is missing from storage or changed since it was stored; nothing was saved."
+                )
+        result = ImportResult(
+            files=[
+                ImportedFile(
+                    filename=cp.filename,
+                    gcs_uri=cp.source_uri,
+                    size_bytes=cp.source_observed_size or 0,
+                    md5=upload_digests.trusted_md5(cp),
+                )
+                for cp in checkpoints
+            ]
+        )
+        finalized = await ReferenceDataService.finalize_import(session, reference_id=dataset.id, result=result)
+        if finalized is None:
+            raise StateError("The reference dataset was cancelled.")
+        for cp in checkpoints:
+            cp.stage = "filed"
+            cp.digest_due_at = None
+        # The operation that stored the files is done (an import's staged chunks, if any are left, are
+        # removed by its cleanup retry).
+        await session.execute(
+            update(ReferenceTransferOperation)
+            .where(
+                ReferenceTransferOperation.id == op_id,
+                or_(
+                    ReferenceTransferOperation.kind == "recovery",
+                    ReferenceTransferOperation.state.in_(("verifying", "recovery_required")),
+                ),
+            )
+            .values(state="completed")
+        )
+        await session.flush()
+        return finalized
+
+    @staticmethod
+    async def _import_outputs(session: AsyncSession, op: ReferenceTransferOperation) -> list[UploadCheckpoint]:
+        """The outputs an import recorded, once it finished extracting (``verifying``). Every one must
+        be fully stored; a running import continues by itself and is never published from a listing."""
+        from app.exceptions import StateError, ValidationError
+
+        if op.state != "verifying":
+            raise StateError("The import is still running. Wait for it to finish, or cancel it and import again.")
+        outputs = await ReferenceImports._outputs(session, op.id)
+        if not outputs:
+            raise ValidationError("The import recorded no files; cancel and import again.")
+        unfinished = [cp.filename for cp in outputs if cp.stage != "received"]
+        if unfinished:
+            raise StateError(f"{', '.join(unfinished)} was not completely stored; cancel and import again.")
+        return outputs
+
+    @staticmethod
+    async def _listed(session: AsyncSession, dataset: ReferenceDataset, adapter) -> tuple[str, list[UploadCheckpoint]]:
+        """A dataset with no declared files and no import operation (stuck before the upgrade): what
+        storage holds under its prefix, each object bound to one checkpoint of a recovery operation."""
+        from app.adapters.models import StorageObjectNotFound
+        from app.exceptions import StateError, ValidationError
+        from app.services.reference_data_service import ReferenceDataService
+        from app.services.reference_paths import ReferencePathSet
+        from app.services.upload_service import _reference as upload_reference
+
+        bucket = await ReferenceDataService._get_references_bucket(session)
         prefix_uri = adapter.build_uri(bucket, dataset.gcs_prefix)
         listed = await adapter.list_objects(prefix_uri, recursive=True)
         if not listed:
@@ -1156,57 +1327,4 @@ class ReferenceRecovery:
                 cp.digest_due_at = now
             checkpoints.append(cp)
         await session.commit()
-
-        factory = _factory()
-        for cp in checkpoints:
-            if (
-                not upload_digests.trusted_md5(cp)
-                and upload_digests.is_due(cp)
-                and (cp.source_observed_size or 0) <= INLINE_DIGEST_MAX_BYTES
-            ):
-                await upload_digests.record_digest(factory, adapter, cp.id)
-        for cp in checkpoints:
-            await session.refresh(cp)
-        if any(cp.last_error_category == "checksum_failed" for cp in checkpoints):
-            raise ValidationError("A stored file could not be read back as it was received; cancel and re-import.")
-        if any(not upload_digests.trusted_md5(cp) for cp in checkpoints):
-            raise ChecksumPending("bioAF is checking the stored reference files. Try recovery again in a moment.")
-        for cp in checkpoints:
-            try:
-                current = await adapter.object_identity(cp.source_uri)
-            except StorageObjectNotFound:
-                current = None
-            if current is None or current.version != cp.source_version:
-                raise ValidationError(f"{cp.filename} changed in storage during recovery; try again.")
-        result = ImportResult(
-            files=[
-                ImportedFile(
-                    filename=cp.filename,
-                    gcs_uri=cp.source_uri,
-                    size_bytes=cp.source_observed_size or 0,
-                    md5=upload_digests.trusted_md5(cp),
-                )
-                for cp in checkpoints
-            ]
-        )
-        finalized = await ReferenceDataService.finalize_import(session, reference_id=dataset.id, result=result)
-        if finalized is None:
-            raise StateError("The reference dataset was cancelled.")
-        for cp in checkpoints:
-            cp.stage = "filed"
-            cp.digest_due_at = None
-        # The operation that stored the files is done (an import's staged chunks, if any are left, are
-        # removed by its cleanup retry).
-        await session.execute(
-            update(ReferenceTransferOperation)
-            .where(
-                ReferenceTransferOperation.id == op_id,
-                or_(
-                    ReferenceTransferOperation.kind == "recovery",
-                    ReferenceTransferOperation.state.in_(("verifying", "recovery_required")),
-                ),
-            )
-            .values(state="completed")
-        )
-        await session.flush()
-        return finalized
+        return op_id, checkpoints

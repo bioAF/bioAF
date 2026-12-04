@@ -438,3 +438,67 @@ def test_the_staged_source_reader_fills_every_read_across_chunk_boundaries_for_a
     client.upload_fileobj(reader, "b", "k", Config=TransferConfig(multipart_chunksize=8 * 1024 * 1024))
     assert b"".join(sent) == b"".join(pieces.values())
     assert reader.tell() == 300_000
+
+
+# ---------------------------------------------------------------------------
+# Bounded manifest work and ownership
+# ---------------------------------------------------------------------------
+
+
+class _CountingManifest(InMemoryManifest):
+    """Counts the chunk records each manifest read hands the worker."""
+
+    def __init__(self):
+        super().__init__()
+        self.rows_read = 0
+
+    def _counted(self, rows):
+        for row in rows:
+            self.rows_read += 1
+            yield row
+
+    def chunks(self, attempt):
+        return self._counted(super().chunks(attempt))
+
+    def stale_chunks(self, attempt):
+        return self._counted(super().stale_chunks(attempt))
+
+
+def test_staging_many_chunks_reads_the_chunk_manifest_a_bounded_number_of_times_per_chunk():
+    """Registering each chunk must not reread the whole manifest (that is quadratic in its size)."""
+    n = 200
+    data = bytes(range(200)) * 4
+    manifest = _CountingManifest()
+    _run(_Script(_Resp(200, data, {"content-length": str(len(data))})), manifest=manifest, chunk_bytes=4)
+    assert len(InMemoryManifest.chunks(manifest, 1)) == n
+    assert manifest.rows_read <= 5 * n
+
+
+def test_a_resume_whose_staged_chunks_have_a_gap_starts_the_source_again():
+    data = b"AAAABBBBCCCC"
+    manifest = InMemoryManifest()
+    storage = FakeImportStorage()
+    with pytest.raises(Exception):
+        _run(
+            _Script(_Resp(200, data, {"content-length": "12"}, drop_after=8), *[_Resp(500)] * 10),
+            storage=storage,
+            manifest=manifest,
+            chunk_bytes=4,
+        )
+    # Rebuild the staged state as a crash would leave it: two chunks written, the first one lost.
+    manifest = InMemoryManifest()
+    manifest.begin_attempt(1, length=12, validator=None)
+    for ordinal, (offset, piece) in enumerate(((0, b"AAAA"), (4, b"BBBB"))):
+        uri = f"gs://{BUCKET}/_staging/reference-imports/op123/1/{ordinal:08d}"
+        chunk = Chunk(1, ordinal, offset, 4, uri)
+        manifest.plan_chunk(chunk)
+        manifest.chunk_written(chunk, storage.write_chunk(uri, piece))
+    first = InMemoryManifest.chunks(manifest, 1)[0]
+    storage.remove(first.uri, first.version)
+    manifest.chunk_removed(first)
+
+    http = _Script(_Resp(200, data, {"content-length": "12"}))
+    result, storage, _ = _run(http, storage=storage, manifest=manifest, chunk_bytes=4)
+
+    assert "Range" not in http.requests[0][1]  # never resumed past the gap
+    assert _outputs(storage)[PREFIX + "genome.fa"] == data
