@@ -77,7 +77,7 @@ export default function InfraComponentsPage() {
 function InfraComponentsContent() {
   // Provider-appropriate stack labels (GCP -> GKE+GCS, AWS -> EKS+S3); fails safe
   // to GCP defaults so a GCP install renders unchanged.
-  const { kubernetesOption, cloudProvider } = useStackOptions();
+  const { kubernetesOption, cloudProvider, providerKnown } = useStackOptions();
   const isAws = cloudProvider === "aws";
   const k8sStackLabel = kubernetesOption?.label ?? "Kubernetes + GCS";
   const storageLabel = storageDisplay(kubernetesOption?.storage_backend).label;
@@ -591,6 +591,7 @@ function InfraComponentsContent() {
                     stale: cluster.stale,
                     retry: () => void cluster.refresh(),
                   }}
+                  cloudProvider={providerKnown ? cloudProvider : null}
                   onApplied={() => reloadAll()}
                 />
 

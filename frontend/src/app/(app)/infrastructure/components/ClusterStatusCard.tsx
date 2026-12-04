@@ -21,13 +21,28 @@ import { applyIsBlocked, describePoolCapacity, describeVerdict, type QuotaVerdic
 import type { ClusterConfig, StackStatus } from "./infrastructureTypes";
 import { Card } from "@/components/ui/Card";
 
-const CLUSTER_UNAVAILABLE: Record<NonNullable<StackStatus["cluster_unavailable"]>, string> = {
-  cluster_location_unknown:
-    "bioAF cannot find this cluster in Google Cloud, so its status is not shown. Ask an administrator to re-apply the compute stack.",
-  provider_denied:
-    "Google Cloud refused bioAF's request for this cluster's status. Ask an administrator to review bioAF's cloud access.",
-  provider_unavailable: "bioAF could not reach Google Cloud for this cluster's status. Try again in a moment.",
-};
+/** The provider's name for an install whose provider is known; neutral wording otherwise. */
+function providerName(cloudProvider: string | null | undefined): string {
+  if (cloudProvider === "aws") return "AWS";
+  if (cloudProvider === "gcp") return "Google Cloud";
+  return "the cloud provider";
+}
+
+function clusterUnavailableMessage(
+  reason: NonNullable<StackStatus["cluster_unavailable"]>,
+  cloudProvider: string | null | undefined,
+): string {
+  const name = providerName(cloudProvider);
+  const subject = name.charAt(0).toUpperCase() + name.slice(1);
+  switch (reason) {
+    case "cluster_location_unknown":
+      return `bioAF cannot find this cluster in ${name}, so its status is not shown. Ask an administrator to re-apply the compute stack.`;
+    case "provider_denied":
+      return `${subject} refused bioAF's request for this cluster's status. Ask an administrator to review bioAF's cloud access.`;
+    case "provider_unavailable":
+      return `bioAF could not reach ${name} for this cluster's status. Try again in a moment.`;
+  }
+}
 
 /**
  * The deployed cluster's status and its configuration panel: pending edits, the live quota
@@ -38,6 +53,7 @@ export function ClusterStatusCard({
   stackStatus,
   clusterConfig,
   configRead,
+  cloudProvider,
   onApplied,
 }: {
   stackStatus: StackStatus | null;
@@ -47,6 +63,8 @@ export function ClusterStatusCard({
    * applied are this card's and survive it.
    */
   configRead: { loading: boolean; failed: boolean; stale: boolean; retry: () => void };
+  /** The install's provider ("gcp", "aws") when known; null or absent while unknown. */
+  cloudProvider?: string | null;
   /** The redeploy started; the page shows its progress. */
   onApplied: () => void;
 }) {
@@ -145,7 +163,7 @@ export function ClusterStatusCard({
       <Card className="mb-6">
         <h3 className="font-semibold mb-2">Cluster Status</h3>
         <p className="text-sm text-gray-600" data-testid="cluster-unavailable">
-          {CLUSTER_UNAVAILABLE[stackStatus.cluster_unavailable]}
+          {clusterUnavailableMessage(stackStatus.cluster_unavailable, cloudProvider)}
         </p>
       </Card>
     )}
@@ -316,7 +334,7 @@ export function ClusterStatusCard({
                     </button>
                     {showSpotTooltip && (
                       <div className="absolute left-6 top-1/2 -translate-y-1/2 z-10 w-72 p-3 bg-gray-800 text-white text-xs rounded-lg shadow-lg">
-                        Spot instances cost 60-70% less than standard VMs but can be reclaimed by Google Cloud with 30 seconds notice. bioAF automatically retries interrupted pipeline tasks without re-requesting additional resources. Recommended for most workloads. Disable only if your pipelines cannot tolerate any interruption.
+                        Spot instances cost 60-70% less than standard VMs but can be reclaimed by the cloud provider at short notice. bioAF automatically retries interrupted pipeline tasks without re-requesting additional resources. Recommended for most workloads. Disable only if your pipelines cannot tolerate any interruption.
                         <button
                           type="button"
                           onClick={(e) => { e.stopPropagation(); setShowSpotTooltip(false); }}

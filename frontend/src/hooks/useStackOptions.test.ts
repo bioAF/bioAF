@@ -81,4 +81,24 @@ describe("useStackOptions", () => {
     expect(result.current.cloudProvider).toBe("gcp");
     expect(result.current.kubernetesOption?.label).toBe("Kubernetes + GCS");
   });
+
+  it("reports the provider as known only after the endpoint answered", async () => {
+    mockApiGet.mockResolvedValue({ cloud_provider: "aws", options: [] });
+
+    const { result } = renderHook(() => useStackOptions());
+    expect(result.current.providerKnown).toBe(false);
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.providerKnown).toBe(true);
+    expect(result.current.cloudProvider).toBe("aws");
+  });
+
+  it("does not treat the GCP fallback as a known provider when the fetch errors", async () => {
+    mockApiGet.mockRejectedValue(new Error("network down"));
+
+    const { result } = renderHook(() => useStackOptions());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.providerKnown).toBe(false);
+  });
 });

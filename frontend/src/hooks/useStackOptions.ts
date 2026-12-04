@@ -52,11 +52,14 @@ export const DEFAULT_STACK_OPTIONS: StackOptionsResponse = {
 
 /** Module-level cache so navigation doesn't re-fetch or flash loading. */
 let cached: StackOptionsResponse | null = null;
+// True only when `cached` is the endpoint's answer, not the GCP fallback.
+let cachedFromServer = false;
 let fetchPromise: Promise<void> | null = null;
 
 /** Invalidate the module-level cache so the next render re-fetches. */
 export function invalidateStackOptionsCache() {
   cached = null;
+  cachedFromServer = false;
   fetchPromise = null;
 }
 
@@ -72,15 +75,18 @@ onSessionReset(invalidateStackOptionsCache);
 export function useStackOptions() {
   const [data, setData] = useState<StackOptionsResponse>(cached ?? DEFAULT_STACK_OPTIONS);
   const [loading, setLoading] = useState(!cached);
+  const [providerKnown, setProviderKnown] = useState(cached !== null && cachedFromServer);
 
   useEffect(() => {
     if (!isAuthenticated()) {
       setData(DEFAULT_STACK_OPTIONS);
+      setProviderKnown(false);
       setLoading(false);
       return;
     }
     if (cached) {
       setData(cached);
+      setProviderKnown(cachedFromServer);
       setLoading(false);
       return;
     }
@@ -90,21 +96,31 @@ export function useStackOptions() {
       fetchPromise = api
         .get<StackOptionsResponse>("/api/v1/infrastructure/stack-options")
         .then((resp) => {
-          if (current()) cached = resp;
+          if (current()) {
+            cached = resp;
+            cachedFromServer = true;
+          }
         })
         .catch(() => {
-          if (current()) cached = DEFAULT_STACK_OPTIONS;
+          if (current()) {
+            cached = DEFAULT_STACK_OPTIONS;
+            cachedFromServer = false;
+          }
         });
     }
     fetchPromise.then(() => {
       if (!current()) return;
       setData(cached!);
+      setProviderKnown(cachedFromServer);
       setLoading(false);
     });
   }, []);
 
   return {
     cloudProvider: data.cloud_provider,
+    // False while loading, signed out, or after a failed fetch: `cloudProvider` is then the GCP
+    // fallback, which must not be presented as the install's actual provider.
+    providerKnown,
     options: data.options,
     // The kubernetes (object-store) option is the one the setup UI features as
     // the recommended choice; expose it directly for label rendering.
