@@ -26,7 +26,11 @@ to do when a transfer fails.
 - **URL imports no longer use the server's disk.** The download is staged in the references bucket in
   chunks of at most 8 MiB under `_staging/reference-imports/{operation}/`, which is removed once the
   import finishes, fails, or is cancelled. Memory holds one chunk; there is no size limit on the source
-  or the extracted files.
+  or the extracted files beyond the provider's own (5 TiB per object on S3). On AWS an extracted file
+  is written in parts that start at 8 MiB and double every 1,000 parts, so it always fits S3's 10,000
+  parts; one part is in memory at a time (64 MiB once a file passes about 117 GiB).
+- **Cancel stops an import promptly**, also while a compressed file is expanding: the import checks
+  for a cancel every 8 MiB it writes.
 - **URL imports only reach public addresses.** `http(s)` only, no user name or password in the URL,
   every address the host resolves to must be public (private, loopback, link-local and cloud metadata
   addresses are refused), every redirect is checked the same way (at most five), a credential the user
