@@ -228,3 +228,34 @@ async def test_a_resumed_import_that_finds_storage_writes_paused_writes_nothing_
     assert dataset.status == "failed"
     assert len([k for k in getattr(adapter, "objects", {})]) <= uploads_before
     assert f"reference-import:{op_id}" not in await _writers(session)
+
+
+@pytest.mark.asyncio
+async def test_an_administrator_can_release_an_output_needing_recovery_and_nothing_is_deleted(
+    session, admin_user, refs_bucket
+):
+    from app.services.upload_service import _new_checkpoint
+    from app.services.upload_settlement import release
+
+    await _new_checkpoint(
+        id="orphan-release",
+        organization_id=admin_user.organization_id,
+        user_id=admin_user.id,
+        purpose="reference",
+        kind="proxied",
+        stage="transferring",
+        filename="genome.fa",
+        source_uri="gs://bioaf-references-test/genome/x/v1/ghost2/genome.fa",
+        reference_dataset_id=999_998,
+        reference_operation="ghost2",
+    )
+    await _restart(session)
+    writers = await storage_write_admission.outstanding_writers(session)
+    [writer] = [w for w in writers if w.upload_id == "orphan-release"]
+    assert writer.needs_release
+    cp = await release(
+        session, admin_user.organization_id, "orphan-release", admin_user.id, reason="bucket checked", acknowledged=True
+    )
+    await session.commit()
+    assert cp.stage == "cancelled"
+    assert "orphan-release" not in await _writers(session)

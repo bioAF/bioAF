@@ -45,8 +45,9 @@ UNANSWERED_BACKOFF = (
     timedelta(minutes=30),
 )
 NEEDS_RELEASE_AFTER = len(UNANSWERED_BACKOFF)
-# Categories whose writer bioAF could not settle: an administrator may release them.
-UNCONFIRMED = frozenset({"outcome_unknown"})
+# Categories whose writer bioAF could not settle: an administrator may release them. An imported
+# Reference Dataset output whose import operation cannot be found after a restart needs recovery.
+UNCONFIRMED = frozenset({"outcome_unknown", "recovery_required"})
 # An issued session whose handle was never recorded (the server stopped mid-issue).
 _HANDLE_GRACE = timedelta(minutes=10)
 
@@ -472,7 +473,8 @@ async def release(
     cp = await session.get(UploadCheckpoint, upload_id, populate_existing=True)
     if cp is None or cp.organization_id != org_id:
         raise NotFoundError("Upload not found")
-    if cp.stage not in SETTLING_STAGES:
+    orphaned_output = cp.stage == "transferring" and cp.last_error_category == "recovery_required"
+    if cp.stage not in SETTLING_STAGES and not orphaned_output:
         raise ConflictError(SETTLED_MEANWHILE)
     if not needs_release(cp):
         raise ConflictError(STILL_UPLOADING if cp.stage == "issued" else CHECKING_STOPPED)
