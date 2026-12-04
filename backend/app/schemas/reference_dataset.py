@@ -1,8 +1,10 @@
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, computed_field, field_validator
+from pydantic import BaseModel, Field, computed_field, field_validator
 
 from app.models.reference_dataset import REFERENCE_CATEGORIES, REFERENCE_SCOPES
+from app.schemas.file import UploadedPartRef, UploadSessionView
 from app.schemas.user_summary import UserSummary
 
 
@@ -66,6 +68,9 @@ class ReferenceUploadInitRequest(BaseModel):
     source_url: str | None = None
     description: str | None = None
     files: list[ReferenceUploadFileSpec]
+    # 2: the page follows each file's typed provider descriptor (GCS session or S3 parts) and
+    # confirms each file. Absent: an older page that can only PUT to a GCS session URL.
+    contract_version: int = 1
 
     @field_validator("category")
     @classmethod
@@ -84,8 +89,45 @@ class ReferenceUploadInitRequest(BaseModel):
 
 class ReferenceUploadSlot(BaseModel):
     filename: str
-    session_url: str
+    # The GCS session URL, kept for older pages. None for an S3 multipart upload: its parts are
+    # signed one batch at a time and its upload handle never leaves the server.
+    session_url: str | None = None
     expires_at: datetime
+    upload_token: str | None = None
+    upload: UploadSessionView | None = None
+
+
+class ReferenceUploadPartsRequest(BaseModel):
+    part_numbers: list[int] = Field(min_length=1, max_length=100)
+
+
+class ReferenceUploadPartsResponse(BaseModel):
+    urls: dict[int, str]
+
+
+class ReferenceUploadCompleteRequest(BaseModel):
+    # The parts of an S3 multipart upload, as storage acknowledged them. A GCS session sends none.
+    parts: list[UploadedPartRef] | None = Field(default=None, max_length=10_000)
+
+
+class ReferenceUploadCancelRequest(BaseModel):
+    reason: Literal["cancelled", "interrupted"] = "cancelled"
+
+
+class ReferenceUploadStatusResponse(BaseModel):
+    """Where one file of a browser reference upload stands. Never includes its storage session."""
+
+    upload_token: str
+    reference: str
+    filename: str
+    # issued (being sent), received (stored, not yet part of an active dataset), filed, cancelling,
+    # cancelled, or failed.
+    stage: str
+    expected_size: int | None = None
+    received_size: int | None = None
+    # verified (MD5 of exactly the stored bytes known), pending (being read), failed, or None.
+    checksum: str | None = None
+    md5: str | None = None
 
 
 class ReferenceUploadInitResponse(BaseModel):

@@ -13,10 +13,11 @@ GCS calls are stubbed via monkeypatching `_create_resumable_session`,
 `_list_uploaded_blobs`, and `_delete_blobs`.
 """
 
-from unittest.mock import patch
-
 import pytest
 import pytest_asyncio
+from contextlib import nullcontext
+
+from tests.support.reference_transfers import landed, stub_reference_store
 from sqlalchemy import select, text
 
 from app.models.reference_dataset import ReferenceDataset, ReferenceDatasetFile
@@ -81,12 +82,19 @@ async def _init(session, user, **overrides):
             ReferenceUploadFileSpec(filename="metadata.json", size_bytes=512),
         ],
     )
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with nullcontext():
         dataset, _ = await ReferenceDataService.init_upload(
             session, org_id=user.organization_id, user_id=user.id, request=payload
         )
         await session.commit()
     return dataset
+
+
+@pytest.fixture(autouse=True)
+def refs_store():
+    """The references bucket: stateful GCS-style sessions (stub-only swap, owner-approved 2026-12-04)."""
+    with stub_reference_store() as store:
+        yield store
 
 
 @pytest.mark.asyncio
@@ -115,7 +123,7 @@ async def test_upload_complete_internal_flips_to_active(session, comp_bio_user, 
         _StubBlob(name=f"{dataset.gcs_prefix}markers.csv", size=4096, md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         _StubBlob(name=f"{dataset.gcs_prefix}metadata.json", size=512, md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
     ]
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=blobs):
+    with landed(blobs):
         result = await ReferenceDataService.upload_complete(
             session, reference_id=dataset.id, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id
         )
@@ -151,7 +159,7 @@ async def test_upload_complete_public_goes_pending_approval(session, comp_bio_us
         _StubBlob(name=f"{dataset.gcs_prefix}markers.csv", size=4096, md5="aaaa1111aaaa1111aaaa1111aaaa1111"),
         _StubBlob(name=f"{dataset.gcs_prefix}metadata.json", size=512, md5="bbbb2222bbbb2222bbbb2222bbbb2222"),
     ]
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=blobs):
+    with landed(blobs):
         result = await ReferenceDataService.upload_complete(
             session, reference_id=dataset.id, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id
         )
@@ -167,7 +175,7 @@ async def test_upload_complete_missing_file_keeps_status_uploading(session, comp
     blobs = [
         _StubBlob(name=f"{dataset.gcs_prefix}markers.csv", size=4096, md5="aa" * 16),
     ]
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=blobs):
+    with landed(blobs):
         with pytest.raises(ValidationError, match="metadata.json"):
             await ReferenceDataService.upload_complete(
                 session, reference_id=dataset.id, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id
@@ -190,7 +198,7 @@ async def test_upload_complete_client_md5_mismatch_marks_failed(session, comp_bi
             ReferenceUploadFileSpec(filename="markers.csv", size_bytes=4096, md5_checksum="cc" * 16),
         ],
     )
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with nullcontext():
         dataset, _ = await ReferenceDataService.init_upload(
             session, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id, request=payload
         )
@@ -199,8 +207,8 @@ async def test_upload_complete_client_md5_mismatch_marks_failed(session, comp_bi
     # Bucket-reported md5 differs from the client-declared one
     blobs = [_StubBlob(name=f"{dataset.gcs_prefix}markers.csv", size=4096, md5="dd" * 16)]
     with (
-        patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=blobs),
-        patch.object(ReferenceDataService, "_delete_blobs", return_value=None),
+        landed(blobs),
+        nullcontext(),
     ):
         with pytest.raises(ValidationError, match="md5 mismatch"):
             await ReferenceDataService.upload_complete(
@@ -220,7 +228,7 @@ async def test_upload_complete_only_works_in_uploading_status(session, comp_bio_
         _StubBlob(name=f"{dataset.gcs_prefix}markers.csv", size=4096, md5="aa" * 16),
         _StubBlob(name=f"{dataset.gcs_prefix}metadata.json", size=512, md5="bb" * 16),
     ]
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=blobs):
+    with landed(blobs):
         await ReferenceDataService.upload_complete(
             session, reference_id=dataset.id, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id
         )
@@ -233,22 +241,37 @@ async def test_upload_complete_only_works_in_uploading_status(session, comp_bio_
 
 
 @pytest.mark.asyncio
-async def test_abort_upload_deletes_blobs_and_row(session, comp_bio_user, configured_refs_bucket):
+async def test_abort_upload_deletes_blobs_and_row(session, comp_bio_user, configured_refs_bucket, refs_store):
+    """Abort hands every file to settlement (owner-approved assertion change, 2026-12-04): the
+    uploaded objects are removed by settling the upload's own checkpoints, then the row is gone."""
+    from app.models.upload_checkpoint import UploadCheckpoint
+    from tests.support.reference_transfers import settle_all
+
     dataset = await _init(session, comp_bio_user)
     dataset_id = dataset.id
+    blobs = [_StubBlob(name=f"{dataset.gcs_prefix}markers.csv", size=4096, md5="aa" * 16)]
+    with landed(blobs):
+        pass
+    uploaded = f"gs://bioaf-references-test/{dataset.gcs_prefix}markers.csv"
+    assert await refs_store.exists(uploaded)
 
-    deleted_calls: list[tuple[str, str]] = []
-
-    def _capture_delete(bucket_name, prefix, credentials=None):
-        deleted_calls.append((bucket_name, prefix))
-
-    with patch.object(ReferenceDataService, "_delete_blobs", side_effect=_capture_delete):
-        await ReferenceDataService.abort_upload(
-            session, reference_id=dataset_id, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id
+    await ReferenceDataService.abort_upload(
+        session, reference_id=dataset_id, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id
+    )
+    await session.commit()
+    stages = (
+        (
+            await session.execute(
+                select(UploadCheckpoint.stage).where(UploadCheckpoint.reference_dataset_id == dataset_id)
+            )
         )
-        await session.commit()
+        .scalars()
+        .all()
+    )
+    assert set(stages) == {"cancelling"}
 
-    assert deleted_calls == [("bioaf-references-test", dataset.gcs_prefix)]
+    await settle_all()
+    assert not await refs_store.exists(uploaded)
     fresh = await session.get(ReferenceDataset, dataset_id)
     assert fresh is None
 
@@ -256,7 +279,7 @@ async def test_abort_upload_deletes_blobs_and_row(session, comp_bio_user, config
 @pytest.mark.asyncio
 async def test_abort_upload_idempotent_on_missing_row(session, comp_bio_user, configured_refs_bucket):
     """Aborting a reference that doesn't exist should not error (idempotent per spec §2)."""
-    with patch.object(ReferenceDataService, "_delete_blobs", return_value=None):
+    with nullcontext():
         # Should not raise even when row is gone
         await ReferenceDataService.abort_upload(
             session, reference_id=999_999, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id

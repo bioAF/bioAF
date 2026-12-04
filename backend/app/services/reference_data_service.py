@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import re
-import uuid
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, cast
 from app import runtime
@@ -453,32 +452,6 @@ class ReferenceDataService:
         return name
 
     @staticmethod
-    def _create_resumable_session(
-        bucket_name: str,
-        blob_path: str,
-        content_type: str,
-        size_bytes: int,
-        origin: str | None = None,
-        credentials=None,
-    ) -> str:
-        """Create a GCS resumable upload session and return its session URL.
-
-        Tests monkey-patch this to avoid real GCS calls; production mints the
-        session via the storage adapter's raw client (the resumable-session API
-        has no neutral object-store analog yet).
-        """
-        from app.adapters.registry import get_storage_adapter
-
-        client = get_storage_adapter().native_upload_client(credentials)
-        bucket = client.bucket(bucket_name)
-        blob = bucket.blob(blob_path)
-        return blob.create_resumable_upload_session(
-            content_type=content_type,
-            size=size_bytes,
-            origin=origin,
-        )
-
-    @staticmethod
     @admits_writes
     async def init_upload(
         session: AsyncSession,
@@ -488,130 +461,11 @@ class ReferenceDataService:
         *,
         request_origin: str | None = None,
     ) -> tuple[ReferenceDataset, list[dict]]:
-        """Initiate a multi-file resumable upload to the references bucket.
+        """Initiate a multi-file browser upload to the references bucket (one provider session per
+        file; see reference_uploads)."""
+        from app.services.reference_uploads import ReferenceUploads
 
-        Creates the ReferenceDataset row in status='uploading' and returns
-        per-file resumable session URLs the browser can PUT chunks against.
-        See spec §2 for the state machine.
-        """
-        if not request.files:
-            raise ValidationError("init_upload requires at least one file in `files`")
-        from app.services.storage_write_admission import require_store_usable
-
-        # Admitted (registered, then refused while writes are paused) before any session exists.
-
-        # Up-front uniqueness check so we don't create a GCS session before failing
-        existing = await session.execute(
-            select(ReferenceDataset.id).where(
-                ReferenceDataset.organization_id == org_id,
-                ReferenceDataset.name == request.name,
-                ReferenceDataset.version == request.version,
-            )
-        )
-        if existing.scalar_one_or_none() is not None:
-            raise ConflictError(f"Reference '{request.name}' version '{request.version}' already exists")
-
-        bucket_name = await ReferenceDataService._get_references_bucket(session)
-        await require_store_usable(session, "references")
-
-        # GCS prefix: {category}/{slug-name}/{slug-version}/{upload}/. The last segment is unique to
-        # this upload, so an aborted upload's session (still settling with the provider) and a new
-        # upload of the same name and version never share an object path: settling the old one
-        # can only ever find and remove its own object.
-        gcs_prefix = f"{request.category}/{_slugify(request.name)}/{_slugify(request.version)}/{uuid.uuid4().hex[:8]}/"
-
-        dataset = ReferenceDataset(
-            organization_id=org_id,
-            name=request.name,
-            category=request.category,
-            scope=request.scope,
-            version=request.version,
-            source_url=request.source_url,
-            gcs_prefix=gcs_prefix,
-            file_count=len(request.files),
-            uploaded_by_user_id=user_id,
-            status="uploading",
-        )
-        session.add(dataset)
-        await session.flush()
-
-        from app.adapters.registry import get_storage_adapter
-        from app.services.upload_service import UploadService
-        from app.services.upload_service import _reference as upload_reference
-        from app.services.upload_settlement import first_check
-
-        adapter = get_storage_adapter()
-        credentials = await UploadService._get_gcs_credentials(session)
-
-        uploads: list[dict] = []
-        expires_at = datetime.now(timezone.utc) + RESUMABLE_SESSION_TTL
-        for spec in request.files:
-            blob_path = f"{gcs_prefix}{spec.filename}"
-            # Persist skeleton file row so upload_complete can verify each
-            # declared file arrived. md5/size are filled in at finalize.
-            session.add(
-                ReferenceDatasetFile(
-                    reference_dataset_id=dataset.id,
-                    filename=spec.filename,
-                    storage_uri=adapter.build_uri(bucket_name, blob_path),
-                    size_bytes=spec.size_bytes,
-                    md5_checksum=spec.md5_checksum,
-                )
-            )
-            session_url = ReferenceDataService._create_resumable_session(
-                bucket_name=bucket_name,
-                blob_path=blob_path,
-                content_type=spec.content_type or "application/octet-stream",
-                size_bytes=spec.size_bytes,
-                origin=request_origin,
-                credentials=credentials,
-            )
-            # A writer to the references bucket until finalized, aborted and confirmed, or ended
-            # (storage lifecycle 11G). Committed with the dataset, before the browser has the URL.
-            session.add(
-                UploadCheckpoint(
-                    id=str(uuid.uuid4()),
-                    organization_id=org_id,
-                    user_id=user_id,
-                    purpose="reference",
-                    kind="session",
-                    stage="issued",
-                    filename=spec.filename,
-                    source_uri=adapter.build_uri(bucket_name, blob_path),
-                    expected_size=spec.size_bytes,
-                    reference=upload_reference(),
-                    session_protocol="gcs_resumable",
-                    session_handle=session_url,
-                    progress_at=datetime.now(timezone.utc),
-                    next_reconcile_at=first_check(),
-                )
-            )
-            uploads.append(
-                {
-                    "filename": spec.filename,
-                    "session_url": session_url,
-                    "expires_at": expires_at,
-                }
-            )
-
-        await log_action(
-            session,
-            user_id=user_id,
-            entity_type="reference_dataset",
-            entity_id=dataset.id,
-            action="upload_initiated",
-            details={
-                "name": request.name,
-                "version": request.version,
-                "category": request.category,
-                "scope": request.scope,
-                "file_count": len(request.files),
-                "bucket": bucket_name,
-                "gcs_prefix": gcs_prefix,
-            },
-        )
-
-        return dataset, uploads
+        return await ReferenceUploads.initiate(session, org_id, user_id, request, origin=request_origin)
 
     # --- Upload finalize / abort -----------------------------------------------
 
@@ -640,121 +494,25 @@ class ReferenceDataService:
         )
 
     @staticmethod
-    def _list_uploaded_blobs(bucket_name: str, prefix: str, credentials=None):
-        """List blobs under `prefix`. Tests monkey-patch this."""
-        from app.adapters.registry import get_storage_adapter
-
-        client = get_storage_adapter().native_upload_client(credentials)
-        bucket = client.bucket(bucket_name)
-        return list(bucket.list_blobs(prefix=prefix))
-
-    @staticmethod
-    def _delete_blobs(bucket_name: str, prefix: str, credentials=None) -> None:
-        """Delete every blob under `prefix`. Tests monkey-patch this."""
-        from app.adapters.registry import get_storage_adapter
-
-        client = get_storage_adapter().native_upload_client(credentials)
-        bucket = client.bucket(bucket_name)
-        for blob in bucket.list_blobs(prefix=prefix):
-            try:
-                blob.delete()
-            except Exception as e:
-                logger.warning("Failed to delete blob %s: %s", blob.name, e)
-
-    @staticmethod
     async def upload_complete(
         session: AsyncSession,
         reference_id: int,
         org_id: int,
         user_id: int,
     ) -> ReferenceDataset:
-        """Finalize a resumable upload: list GCS, verify, persist files, flip status.
+        """Finalize a browser upload once every file is received and verified (reference_uploads).
 
         Lifecycle (spec §2):
-          - status='uploading' → 'active' (internal scope)
-          - status='uploading' → 'pending_approval' (public scope)
-          - status='uploading' → 'failed' on md5 mismatch (objects purged)
+          - status='uploading' -> 'active' (internal scope)
+          - status='uploading' -> 'pending_approval' (public scope)
+          - status='uploading' -> 'failed' when a file's stored bytes cannot be confirmed
         """
+        from app.services.reference_uploads import ReferenceUploads
+
         dataset = await ReferenceDataService.get_reference(session, reference_id, org_id)
         if not dataset:
             raise NotFoundError("Reference dataset not found")
-        if dataset.status != "uploading":
-            raise StateError(f"Cannot finalize: status is '{dataset.status}', expected 'uploading'")
-
-        bucket_name = await ReferenceDataService._get_references_bucket(session)
-        from app.services.upload_service import UploadService
-
-        credentials = await UploadService._get_gcs_credentials(session)
-
-        blobs = ReferenceDataService._list_uploaded_blobs(bucket_name, dataset.gcs_prefix, credentials=credentials)
-        # Index blobs by their basename (relative to gcs_prefix)
-        blob_by_name: dict[str, object] = {}
-        for b in blobs:
-            base = b.name[len(dataset.gcs_prefix) :] if b.name.startswith(dataset.gcs_prefix) else b.name
-            blob_by_name[base] = b
-
-        expected = list(dataset.files)
-        missing = [f.filename for f in expected if f.filename not in blob_by_name]
-        if missing:
-            raise ValidationError(f"Upload incomplete: missing files in GCS: {', '.join(missing)}")
-
-        # MD5 verification: compare client-supplied md5 (if any) to GCS metadata
-        manifest: dict[str, str] = {}
-        total_size = 0
-        for file_row in expected:
-            blob = blob_by_name[file_row.filename]
-            gcs_md5 = getattr(blob, "md5_hash", None)
-            gcs_size = int(getattr(blob, "size", 0) or 0)
-            if file_row.md5_checksum and gcs_md5 and file_row.md5_checksum != gcs_md5:
-                # Mark failed and purge objects, then raise.
-                dataset.status = "failed"
-                dataset.deprecation_note = (
-                    f"md5 mismatch for {file_row.filename}: declared {file_row.md5_checksum}, bucket reports {gcs_md5}"
-                )
-                await session.flush()
-                await ReferenceDataService.settle_upload_sessions(session, dataset, stage="cancelling")
-                try:
-                    ReferenceDataService._delete_blobs(bucket_name, dataset.gcs_prefix, credentials=credentials)
-                except Exception as e:
-                    logger.warning("Failed to purge blobs for failed upload %s: %s", dataset.id, e)
-                await log_action(
-                    session,
-                    user_id=user_id,
-                    entity_type="reference_dataset",
-                    entity_id=dataset.id,
-                    action="upload_failed",
-                    details={"reason": "md5_mismatch", "filename": file_row.filename},
-                )
-                raise ValidationError(dataset.deprecation_note)
-            file_row.md5_checksum = gcs_md5
-            file_row.size_bytes = gcs_size
-            if gcs_md5:
-                manifest[file_row.filename] = gcs_md5
-            total_size += gcs_size
-
-        dataset.md5_manifest_json = manifest
-        dataset.total_size_bytes = total_size
-        dataset.status = "pending_approval" if dataset.scope == "public" else "active"
-        await ReferenceDataService.settle_upload_sessions(session, dataset, stage="filed")
-        await session.flush()
-
-        await log_action(
-            session,
-            user_id=user_id,
-            entity_type="reference_dataset",
-            entity_id=dataset.id,
-            action="upload_completed",
-            details={
-                "name": dataset.name,
-                "version": dataset.version,
-                "scope": dataset.scope,
-                "file_count": len(expected),
-                "total_size_bytes": total_size,
-                "final_status": dataset.status,
-            },
-        )
-
-        return dataset
+        return await ReferenceUploads.finalize(session, dataset, user_id)
 
     @staticmethod
     async def abort_upload(
@@ -763,33 +521,13 @@ class ReferenceDataService:
         org_id: int,
         user_id: int,
     ) -> None:
-        """Idempotent abort: purge GCS objects under prefix and delete the row."""
+        """Idempotent abort of an unfinished upload: its files go to settlement, the row is removed."""
+        from app.services.reference_uploads import ReferenceUploads
+
         dataset = await ReferenceDataService.get_reference(session, reference_id, org_id)
         if not dataset:
             return  # idempotent
-
-        bucket_name = await ReferenceDataService._get_references_bucket(session)
-        from app.services.upload_service import UploadService
-
-        credentials = await UploadService._get_gcs_credentials(session)
-        # Deleting objects does not stop a session still sending: cancel each with the provider.
-        await ReferenceDataService.settle_upload_sessions(session, dataset, stage="cancelling")
-        try:
-            ReferenceDataService._delete_blobs(bucket_name, dataset.gcs_prefix, credentials=credentials)
-        except Exception as e:
-            logger.warning("Failed to purge blobs while aborting %s: %s", reference_id, e)
-
-        await log_action(
-            session,
-            user_id=user_id,
-            entity_type="reference_dataset",
-            entity_id=dataset.id,
-            action="upload_aborted",
-            details={"name": dataset.name, "version": dataset.version},
-        )
-
-        await session.delete(dataset)
-        await session.flush()
+        await ReferenceUploads.abort(session, dataset, user_id)
 
     # --- Import-from-URL (in-process background task) -------------------------
 

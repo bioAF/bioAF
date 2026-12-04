@@ -151,25 +151,12 @@ _digest_retry_delay = _shared_digests.digest_retry_delay
 _UNKNOWN_UPLOAD = "Upload not found"
 
 
-class ClientUpgradeRequired(DomainError):
-    """An out-of-date page asked for an upload this storage cannot take from it."""
-
-    status_code = 409
-    code = "client_upgrade_required"
+# Shared with every session upload (one class, one code each).
+from app.services.upload_sessions import ChecksumPending, ClientUpgradeRequired  # noqa: E402
 
 
-class UploadIncomplete(DomainError):
-    """Storage holds a different number of bytes than the browser declared: nothing is filed."""
-
-    status_code = 422
-    code = "upload_incomplete"
-
-
-class ChecksumPending(DomainError):
-    """bioAF is still reading the stored document's MD5: nothing is saved yet. Try again shortly."""
-
-    status_code = 409
-    code = "upload_verifying"
+# Shared with every session upload (one class, one code).
+from app.services.upload_sessions import UploadIncomplete  # noqa: E402
 
 
 class ChecksumFailed(DomainError):
@@ -440,58 +427,11 @@ class LabDocumentUploadService:
     async def _ensure_received(
         session: AsyncSession, checkpoint: UploadCheckpoint, parts: list[UploadedPart] | None
     ) -> None:
-        """Move an issued upload to received once the provider confirms the whole object.
+        """Move an issued upload to received once the provider confirms the whole object (shared
+        rules: app/services/upload_sessions.py)."""
+        from app.services.upload_sessions import ensure_received
 
-        An S3 upload is assembled once (a lost reply is resolved from the provider's state, never by
-        assembling again); a GCS session finishes itself. A stored object whose size differs from
-        the declaration is refused and removed by settlement: it is never filed."""
-        from app.adapters.models import UploadSessionState
-        from app.adapters.registry import get_storage_adapter
-        from app.services.upload_service import UploadNotFinished, UploadService, _update_checkpoint
-
-        if checkpoint.kind != "session" or not checkpoint.session_handle:
-            raise StateError("This upload cannot be confirmed with storage. Upload the document again.")
-        adapter = get_storage_adapter()
-        uri, handle = checkpoint.source_uri, checkpoint.session_handle
-        if checkpoint.session_protocol == "s3_multipart":
-            status = await UploadService._assemble_once(adapter, checkpoint.id, checkpoint, parts)
-        else:
-            status = await adapter.inspect_upload_session(uri, handle)
-        if status.state is UploadSessionState.ENDED:
-            raise StateError("This upload expired before it finished. Upload the document again.")
-        if status.state is not UploadSessionState.COMPLETED:
-            raise UploadNotFinished("The upload has not finished sending. Try again in a moment.")
-        identity = await adapter.object_identity(uri)
-        if checkpoint.expected_size is not None and identity.size_bytes != checkpoint.expected_size:
-            now = datetime.now(UTC)
-            # The stored bytes are this upload's own: settlement removes them. Nothing is filed.
-            await _update_checkpoint(
-                checkpoint.id,
-                stage="cancelling",
-                cancel_from_stage="received",
-                last_error_category="size_mismatch",
-                cancel_requested_at=now,
-                received_size=identity.size_bytes,
-                next_reconcile_at=now,
-            )
-            logger.warning(
-                "Document upload %s: storage holds a different size than declared; not filed", checkpoint.reference
-            )
-            raise UploadIncomplete(
-                "The upload did not finish: storage holds a different amount of data than the file that "
-                f"was sent. Nothing was saved. Upload the document again. Reference {checkpoint.reference}."
-            )
-        await _update_checkpoint(
-            checkpoint.id,
-            stage="received",
-            received_size=identity.size_bytes,
-            source_observed_size=identity.size_bytes,
-            source_version=identity.version,
-            source_native_md5=identity.native_md5,
-            # No trustworthy MD5 from storage: bioAF reads the received version before it is saved.
-            digest_due_at=None if identity.native_md5 else datetime.now(UTC),
-            next_reconcile_at=None,
-        )
+        await ensure_received(session, checkpoint, parts, noun="document")
 
     @staticmethod
     async def status(session: AsyncSession, org_id: int, user_id: int, token: str) -> dict:

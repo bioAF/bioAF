@@ -18813,6 +18813,42 @@
         "title": "ReferenceImportStatusResponse",
         "type": "object"
       },
+      "ReferenceUploadCancelRequest": {
+        "properties": {
+          "reason": {
+            "default": "cancelled",
+            "enum": [
+              "cancelled",
+              "interrupted"
+            ],
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "title": "ReferenceUploadCancelRequest",
+        "type": "object"
+      },
+      "ReferenceUploadCompleteRequest": {
+        "properties": {
+          "parts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/UploadedPartRef"
+                },
+                "maxItems": 10000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parts"
+          }
+        },
+        "title": "ReferenceUploadCompleteRequest",
+        "type": "object"
+      },
       "ReferenceUploadFileSpec": {
         "properties": {
           "content_type": {
@@ -18858,6 +18894,11 @@
           "category": {
             "title": "Category",
             "type": "string"
+          },
+          "contract_version": {
+            "default": 1,
+            "title": "Contract Version",
+            "type": "integer"
           },
           "description": {
             "anyOf": [
@@ -18937,6 +18978,40 @@
         "title": "ReferenceUploadInitResponse",
         "type": "object"
       },
+      "ReferenceUploadPartsRequest": {
+        "properties": {
+          "part_numbers": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Part Numbers",
+            "type": "array"
+          }
+        },
+        "required": [
+          "part_numbers"
+        ],
+        "title": "ReferenceUploadPartsRequest",
+        "type": "object"
+      },
+      "ReferenceUploadPartsResponse": {
+        "properties": {
+          "urls": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Urls",
+            "type": "object"
+          }
+        },
+        "required": [
+          "urls"
+        ],
+        "title": "ReferenceUploadPartsResponse",
+        "type": "object"
+      },
       "ReferenceUploadSlot": {
         "properties": {
           "expires_at": {
@@ -18949,16 +19024,116 @@
             "type": "string"
           },
           "session_url": {
-            "title": "Session Url",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Url"
+          },
+          "upload": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UploadSessionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "upload_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upload Token"
           }
         },
         "required": [
           "filename",
-          "session_url",
           "expires_at"
         ],
         "title": "ReferenceUploadSlot",
+        "type": "object"
+      },
+      "ReferenceUploadStatusResponse": {
+        "description": "Where one file of a browser reference upload stands. Never includes its storage session.",
+        "properties": {
+          "checksum": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checksum"
+          },
+          "expected_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Size"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "md5": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Md5"
+          },
+          "received_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Received Size"
+          },
+          "reference": {
+            "title": "Reference",
+            "type": "string"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          },
+          "upload_token": {
+            "title": "Upload Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "upload_token",
+          "reference",
+          "filename",
+          "stage"
+        ],
+        "title": "ReferenceUploadStatusResponse",
         "type": "object"
       },
       "RegistryInstallRequest": {
@@ -45476,6 +45651,258 @@
           }
         },
         "summary": "Upload Complete",
+        "tags": [
+          "references"
+        ]
+      }
+    },
+    "/api/references/{reference_id}/uploads/{upload_token}": {
+      "get": {
+        "description": "Where one file of the caller's own reference upload stands.",
+        "operationId": "get_upload_status_api_references__reference_id__uploads__upload_token__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference_id",
+            "required": true,
+            "schema": {
+              "title": "Reference Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "upload_token",
+            "required": true,
+            "schema": {
+              "title": "Upload Token",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReferenceUploadStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Upload Status",
+        "tags": [
+          "references"
+        ]
+      }
+    },
+    "/api/references/{reference_id}/uploads/{upload_token}/cancel": {
+      "post": {
+        "description": "Cancel one file of the caller's own unsaved upload; settlement confirms it stopped.",
+        "operationId": "cancel_upload_file_api_references__reference_id__uploads__upload_token__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference_id",
+            "required": true,
+            "schema": {
+              "title": "Reference Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "upload_token",
+            "required": true,
+            "schema": {
+              "title": "Upload Token",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReferenceUploadCancelRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReferenceUploadStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Upload File",
+        "tags": [
+          "references"
+        ]
+      }
+    },
+    "/api/references/{reference_id}/uploads/{upload_token}/complete": {
+      "post": {
+        "description": "Confirm storage holds exactly the file the page sent and bioAF knows its MD5. 409\n``upload_not_finished`` while storage is still receiving it; 409 ``upload_verifying`` while bioAF\nreads the stored bytes (keep checking); 422 ``upload_incomplete`` or ``upload_checksum_failed``\nwhen nothing can be saved. 200 means ``checksum`` is ``verified`` on every provider.",
+        "operationId": "complete_upload_file_api_references__reference_id__uploads__upload_token__complete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference_id",
+            "required": true,
+            "schema": {
+              "title": "Reference Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "upload_token",
+            "required": true,
+            "schema": {
+              "title": "Upload Token",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReferenceUploadCompleteRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReferenceUploadStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Complete Upload File",
+        "tags": [
+          "references"
+        ]
+      }
+    },
+    "/api/references/{reference_id}/uploads/{upload_token}/parts": {
+      "post": {
+        "description": "Signed links for parts of one file of the caller's own S3 reference upload.",
+        "operationId": "sign_upload_parts_api_references__reference_id__uploads__upload_token__parts_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference_id",
+            "required": true,
+            "schema": {
+              "title": "Reference Id",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "upload_token",
+            "required": true,
+            "schema": {
+              "title": "Upload Token",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReferenceUploadPartsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReferenceUploadPartsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sign Upload Parts",
         "tags": [
           "references"
         ]

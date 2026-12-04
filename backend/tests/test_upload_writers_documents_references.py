@@ -18,6 +18,7 @@ from sqlalchemy import select, text
 from app.adapters.models import UploadSessionState, UploadSessionStatus
 from app.models.upload_checkpoint import UploadCheckpoint
 from app.services import storage_write_admission
+from tests.support.reference_transfers import stub_reference_store
 
 UPLOAD = "app.services.lab_document_upload_service.LabDocumentUploadService"
 GCS_SESSION = "https://storage.googleapis.com/upload/storage/v1/b/w/o?uploadType=resumable&upload_id=LAB"
@@ -134,10 +135,6 @@ async def test_a_finished_lab_document_nobody_placed_stops_counting_and_is_never
 # ---------------------------------------------------------------------------
 
 
-def _stub_session_url(bucket_name, blob_path, content_type, size_bytes, origin=None, credentials=None):
-    return f"https://storage.googleapis.com/upload?uploadType=resumable&upload_id=ref-{blob_path.replace('/', '-')}"
-
-
 def _request():
     from app.schemas.reference_dataset import ReferenceUploadFileSpec, ReferenceUploadInitRequest
 
@@ -156,7 +153,7 @@ def _request():
 async def _init_reference(session, admin_user):
     from app.services.reference_data_service import ReferenceDataService
 
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with stub_reference_store():  # stub-only swap, owner-approved 2026-12-04
         dataset, _ = await ReferenceDataService.init_upload(
             session, admin_user.organization_id, admin_user.id, _request()
         )
@@ -189,7 +186,7 @@ async def test_aborting_a_reference_upload_cancels_its_sessions_with_the_provide
     from app.services.reference_data_service import ReferenceDataService
 
     dataset = await _init_reference(session, admin_user)
-    with patch.object(ReferenceDataService, "_delete_blobs"):
+    with stub_reference_store():  # stub-only swap, owner-approved 2026-12-04
         await ReferenceDataService.abort_upload(session, dataset.id, admin_user.organization_id, admin_user.id)
     await session.commit()
 
@@ -219,7 +216,7 @@ async def test_a_reference_uploaded_again_after_an_abort_gets_its_own_object_pat
     org_id, user_id = admin_user.organization_id, admin_user.id
     first = await _init_reference(session, admin_user)
     first_id = first.id
-    with patch.object(ReferenceDataService, "_delete_blobs"):
+    with stub_reference_store():  # stub-only swap, owner-approved 2026-12-04
         await ReferenceDataService.abort_upload(session, first_id, org_id, user_id)
     await session.commit()
     await _init_reference(session, admin_user)

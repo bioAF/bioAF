@@ -289,6 +289,22 @@ async def _referenced_elsewhere(session: AsyncSession, cp: UploadCheckpoint, uri
     ) or await session.scalar(select(func.count(LabDocument.id)).where(LabDocument.storage_uri == uri))
     if documents:
         return True
+    from app.models.reference_dataset import ReferenceDataset, ReferenceDatasetFile
+
+    # A reference file row of a saved dataset, or of any dataset other than this upload's own.
+    references = await session.scalar(
+        select(func.count(ReferenceDatasetFile.id))
+        .join(ReferenceDataset, ReferenceDataset.id == ReferenceDatasetFile.reference_dataset_id)
+        .where(
+            or_(ReferenceDatasetFile.storage_uri == uri, ReferenceDatasetFile.gcs_uri == uri),
+            or_(
+                ReferenceDataset.id != (cp.reference_dataset_id or -1),
+                ReferenceDataset.status.not_in(("uploading", "failed")),
+            ),
+        )
+    )
+    if references:
+        return True
     other = await session.scalar(
         select(func.count(UploadCheckpoint.id)).where(
             UploadCheckpoint.id != cp.id,
@@ -346,7 +362,8 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
         # observation, never by what an earlier pass saw), and the upload settles only once nothing
         # is readable; otherwise it stays cancelling and the next pass continues from what is there.
         _bucket, key = adapter.parse_uri(cp.source_uri)
-        if not key.startswith(_own_upload_prefix(cp)) or await _referenced_elsewhere(session, cp, cp.source_uri):
+        own = _own_upload_prefix(cp, key)
+        if own is None or not key.startswith(own) or await _referenced_elsewhere(session, cp, cp.source_uri):
             return
         for _ in range(_MAX_EXPOSED_VERSIONS):
             try:
@@ -360,13 +377,24 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
         raise RuntimeError("Versions of a cancelled upload are still readable")
 
 
-def _own_upload_prefix(cp: UploadCheckpoint) -> str:
-    """The key prefix only this upload was ever given: a data file's intake path, or a Lab
-    Document's staging path in the working bucket."""
+def _own_upload_prefix(cp: UploadCheckpoint, key: str | None = None) -> str | None:
+    """The key prefix only this upload was ever given: a data file's intake path, a Lab Document's
+    staging path in the working bucket, or (a Reference Dataset file) its transfer operation's own
+    prefix, whose last segment is the operation token. None when ownership of anything beyond the
+    upload's own exact object is unknown (a reference checkpoint recorded before bindings existed,
+    or one whose object is not under its operation's prefix, such as a recovered historical file)."""
     if cp.purpose == "lab_document":
         from app.services.lab_document_upload_service import PREFIX
 
         return f"{PREFIX}/uploads/{cp.id}/"
+    if cp.purpose == "reference":
+        if not cp.reference_operation or key is None:
+            return None
+        marker = f"/{cp.reference_operation}/"
+        at = key.find(marker)
+        if at < 0 or not key.endswith(f"{marker}{cp.filename}"):
+            return None
+        return key[: at + len(marker)]
     return f"uploads/{cp.id}/"
 
 
