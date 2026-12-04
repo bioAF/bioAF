@@ -5,7 +5,7 @@
  * unknown until the recorded deployments are read; only a refusal the server answered means
  * nothing was created, and a resend after an unknown answer cannot start a second deployment.
  */
-import { render, screen, waitFor } from "@/testing/renderWithProviders";
+import { render, screen, waitFor, within } from "@/testing/renderWithProviders";
 import userEvent from "@testing-library/user-event";
 import { fakeServer, type FakeReply, type RecordedRequest } from "@/testing/fakeServer";
 
@@ -267,4 +267,64 @@ test("a deploy whose answer was lost but which was recorded as failed is present
 
   expect(await screen.findByText(/didn't finish \(Failed\)/)).toBeInTheDocument();
   expect(screen.queryByText(/couldn't confirm whether/)).not.toBeInTheDocument();
+});
+
+test("Check again settles the unconfirmed request with its own key, never from an empty history", async () => {
+  const user = userEvent.setup();
+  let posts = 0;
+  const { requests } = server([
+    [
+      "/api/v1/infrastructure/stack/deploy-background",
+      () => {
+        posts += 1;
+        // The first request is still on its way to admission: its answer is lost and the history
+        // shows nothing yet. Sent again with the same key, the server answers with that deployment.
+        if (posts === 1) throw new TypeError("Failed to fetch");
+        return { json: { message: "Deployment started", operation_id: 77 } };
+      },
+    ],
+    ["/api/v1/infrastructure/operations/77", { json: op("running") }],
+    ["/api/v1/infrastructure/operations", { json: { operations: [] } }],
+  ]);
+  render(<SetupWizard mode="resume" onComplete={() => {}} />);
+  await requestDeployment(user);
+  await screen.findByText(/couldn't confirm whether infrastructure deployment started/);
+  await user.click(screen.getByRole("button", { name: "Back" }));
+  await screen.findByTestId("deployment-unconfirmed");
+
+  await user.click(screen.getByRole("button", { name: "Check again" }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Check again" }));
+
+  expect(await screen.findByText(/Deployment already in progress/)).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /do this later/i })).not.toBeInTheDocument();
+  expect(screen.queryByText(/Nothing has been deployed/)).not.toBeInTheDocument();
+  const [first, second] = deployRequests(requests);
+  expect(idempotencyKey(second)).toBe(idempotencyKey(first));
+  expect(second.body).toBe(first.body);
+});
+
+test("a refusal of the resent request settles it as not started, and deferral is offered again", async () => {
+  const user = userEvent.setup();
+  let posts = 0;
+  server([
+    [
+      "/api/v1/infrastructure/stack/deploy-background",
+      () => {
+        posts += 1;
+        if (posts === 1) throw new TypeError("Failed to fetch");
+        return { status: 409, json: { detail: "Another operation is running" } };
+      },
+    ],
+    ["/api/v1/infrastructure/operations", { json: { operations: [] } }],
+  ]);
+  render(<SetupWizard mode="resume" onComplete={() => {}} />);
+  await requestDeployment(user);
+  await screen.findByText(/couldn't confirm whether infrastructure deployment started/);
+  await user.click(screen.getByRole("button", { name: "Back" }));
+  await user.click(await screen.findByRole("button", { name: "Check again" }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Check again" }));
+
+  expect(await screen.findByText(/could not be started, so nothing has been created/)).toBeInTheDocument();
+  expect(screen.queryByTestId("deployment-unconfirmed")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /do this later/i })).toBeInTheDocument();
 });

@@ -66,6 +66,12 @@ function plainDetail(detail: unknown, fallback: string, context: string): string
   return fallback;
 }
 
+/** A deploy request whose outcome is unknown: resent only with the same key and body. */
+interface UnresolvedDeploy {
+  key: string;
+  body: { stack_type: string };
+}
+
 interface SetupWizardProps {
   onComplete: () => void;
   /** ``resume``: an authorized administrator reviewing an unfinished installation's saved setup. */
@@ -544,6 +550,8 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
   // The deploy request's idempotency key, kept while its answer is unknown so a resend cannot start a
   // second deployment, and the operation the server accepted.
   const deployKey = useRef<string | null>(null);
+  // A deploy request whose outcome is unknown, kept (key and body) until it is settled.
+  const unresolved = useRef<UnresolvedDeploy | null>(null);
   const [deployOperationId, setDeployOperationId] = useState<number | null>(null);
 
   /** The server accepted a deployment: record it as this session's known deployment. */
@@ -600,7 +608,7 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         { stack_type: computeStack },
         { idempotencyKey: deployKey.current },
       );
-      deployKey.current = null;
+      settleRequest();
       acceptDeployment(accepted);
       // Bootstrap completion is deferred until after the user has submitted
       // their component selections, so an interrupted wizard does not look
@@ -608,7 +616,8 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
       setStep(7);
     } catch (e) {
       logError("starting the cloud stack deployment", e);
-      if (await reconcileDeployment(e, sent)) setStep(7);
+      const request = { key: deployKey.current!, body: { stack_type: computeStack } };
+      if (await reconcileDeployment(e, sent, request)) setStep(7);
     } finally {
       setStackDeploying(false);
     }
@@ -622,13 +631,16 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
    * The request's idempotency key is kept while the answer is unknown, so sending it again cannot
    * start a second deployment. Returns true when a deployment is recorded and the wizard may go on.
    */
-  const reconcileDeployment = async (error: unknown, sent: boolean): Promise<boolean> => {
+  const reconcileDeployment = async (
+    error: unknown,
+    sent: boolean,
+    request: UnresolvedDeploy,
+  ): Promise<boolean> => {
     // An ApiError carries the status the server answered with; a network failure has none.
     const status = (error as { status?: unknown } | null)?.status;
     const refused = typeof status === "number" && status >= 400 && status < 500;
     if (!sent || refused) {
-      deployKey.current = null;
-      retryKey.current = null;
+      settleRequest();
       setError(
         "Infrastructure could not be started, so nothing has been created. The technical detail is in the application logs.",
       );
@@ -639,8 +651,7 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
       const known = deployment?.id ?? null;
       if (recorded && recorded.id !== known) {
         // The request was recorded: its state is known, whatever it is.
-        deployKey.current = null;
-        retryKey.current = null;
+        settleRequest();
         setDeployOperationId(recorded.id);
         setRecordedDeployment(recorded);
         saved.refresh();
@@ -651,6 +662,9 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     } catch (readError) {
       logError("reading the deployment history after a failed deploy request", readError);
     }
+    // Only this request's own key can settle it: an empty history does not prove the request will
+    // not still be admitted.
+    unresolved.current = request;
     setRecordedDeployment("unknown");
     setError(
       "bioAF couldn't confirm whether infrastructure deployment started. Trying again is safe: it won't start a second deployment. You can also check Infrastructure.",
@@ -658,15 +672,66 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     return false;
   };
 
-  /** Read the recorded deployment again after an unconfirmed outcome. */
+  /**
+   * Settle an unconfirmed deploy request through the operation owner, by sending that same request
+   * again with its kept idempotency key: the server answers with the deployment it already admitted
+   * for the key, or admits it now (the key admits at most one). A refusal settles it as not started.
+   * Any other failure leaves it unknown. Never decided from a history snapshot alone.
+   */
   const recheckDeployment = async () => {
+    const request = unresolved.current;
+    if (request === null) {
+      // No request of this session is unsettled: only the recorded deployment is in question.
+      try {
+        const recorded = await readDeployment(undefined, null);
+        if (recorded) setRecordedDeployment(recorded);
+      } catch (readError) {
+        logError("rereading the deployment history", readError);
+      }
+      return;
+    }
+    const ok = await confirm({
+      title: "Check your infrastructure request?",
+      message:
+        "bioAF sends your original request again with the same key. If it already started, bioAF shows it; if it never arrived, it starts now and starts incurring charges. It cannot start a second deployment.",
+      confirmLabel: "Check again",
+    });
+    if (!ok) return;
     setError("");
     try {
-      setRecordedDeployment(await readDeployment(undefined, null));
-    } catch (readError) {
-      logError("rereading the deployment history", readError);
-      setError("bioAF still couldn't read the deployment history. Try again, or check Infrastructure.");
+      const accepted = await api.post<{ operation_id?: number } | undefined>(
+        "/api/v1/infrastructure/stack/deploy-background",
+        request.body,
+        { idempotencyKey: request.key },
+      );
+      settleRequest();
+      acceptDeployment(accepted);
+      saved.refresh();
+    } catch (e) {
+      logError("settling an unconfirmed deploy request", e);
+      const status = (e as { status?: unknown } | null)?.status;
+      if (typeof status === "number" && status >= 400 && status < 500) {
+        settleRequest();
+        try {
+          setRecordedDeployment(await readDeployment(undefined, null));
+        } catch (readError) {
+          logError("rereading the deployment history", readError);
+          setRecordedDeployment(deployment);
+        }
+        setError(
+          "Infrastructure could not be started, so nothing has been created. The technical detail is in the application logs.",
+        );
+        return;
+      }
+      setError("bioAF still couldn't confirm whether infrastructure deployment started. Try again, or check Infrastructure.");
     }
+  };
+
+  /** The unconfirmed request is settled: its key is no longer needed. */
+  const settleRequest = () => {
+    unresolved.current = null;
+    deployKey.current = null;
+    retryKey.current = null;
   };
 
   // One key per explicit retry, kept while its answer is unknown so a resend cannot start another.
@@ -687,14 +752,15 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         { stack_type: computeStack },
         { idempotencyKey: retryKey.current },
       );
-      retryKey.current = null;
+      settleRequest();
       acceptDeployment(accepted);
       saved.refresh();
       setStep(7);
     } catch (e) {
       logError("retrying the cloud stack deployment", e);
       saved.refresh(); // decide from what the server now records before offering another attempt
-      if (await reconcileDeployment(e, true)) setStep(7);
+      const request = { key: retryKey.current!, body: { stack_type: computeStack } };
+      if (await reconcileDeployment(e, true, request)) setStep(7);
     }
   };
 
