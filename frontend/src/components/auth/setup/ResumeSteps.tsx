@@ -1,6 +1,7 @@
 "use client";
 
 import { Button } from "@/components/ui/Button";
+import { api } from "@/lib/api";
 import { usePermissionGate } from "@/hooks/useInfrastructureActions";
 import type { DeployComponentStatus } from "./InfrastructureSteps";
 
@@ -36,6 +37,46 @@ export function deploymentStateLabel(status: string): string {
 /** Work that still holds or is about to hold the installation's infrastructure exclusion. */
 export function isActiveOperation(status: string): boolean {
   return status === "accepted" || status === "running" || status === "stopping";
+}
+
+/** One sentence for a recorded compute deployment's state, shared by every setup view of it. */
+export function deploymentSummary(op: SetupOperation): string {
+  if (op.status === "succeeded") return "The last infrastructure deployment finished.";
+  if (isActiveOperation(op.status)) {
+    return `An infrastructure deployment is ${deploymentStateLabel(op.status).toLowerCase()}.`;
+  }
+  return `The last infrastructure deployment didn't finish (${deploymentStateLabel(op.status)}).`;
+}
+
+function isOperation(value: unknown): value is SetupOperation {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    typeof (value as SetupOperation).id === "number" &&
+    typeof (value as SetupOperation).status === "string"
+  );
+}
+
+/**
+ * The compute deployment as the operation owner records it: operation ``id`` when known, otherwise
+ * the latest compute deployment (null when none is recorded). An answer that is not an operation
+ * record is a failed read, never "nothing exists".
+ */
+export async function readDeployment(signal: AbortSignal | undefined, id: number | null): Promise<SetupOperation | null> {
+  if (id !== null) {
+    const op = await api.get<unknown>(`/api/v1/infrastructure/operations/${id}`, { signal });
+    if (!isOperation(op)) throw new Error("The deployment's status could not be read.");
+    return op;
+  }
+  const history = await api.get<{ operations?: unknown }>(
+    "/api/v1/infrastructure/operations?action=compute_deploy&limit=1",
+    { signal },
+  );
+  if (!history || !Array.isArray(history.operations)) throw new Error("The deployment history could not be read.");
+  const latest: unknown = history.operations[0];
+  if (latest === undefined) return null;
+  if (!isOperation(latest)) throw new Error("The deployment history could not be read.");
+  return latest;
 }
 
 export function ResumeSummary({

@@ -25,6 +25,7 @@ import {
   ResumeSummary,
   deploymentStateLabel,
   isActiveOperation,
+  readDeployment,
   type SetupOperation,
 } from "@/components/auth/setup/ResumeSteps";
 import type { PickerComponent } from "@/components/components/ComponentPicker";
@@ -202,11 +203,7 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     let deployment: SetupOperation | null = null;
     let historyKnown = true;
     try {
-      const history = await api.get<{ operations: SetupOperation[] }>(
-        "/api/v1/infrastructure/operations?action=compute_deploy&limit=1",
-        { signal },
-      );
-      deployment = history.operations[0] ?? null;
+      deployment = await readDeployment(signal, null);
     } catch (e) {
       logError("reading the deployment history", e);
       historyKnown = false;
@@ -526,6 +523,11 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     }
   };
 
+  // The deploy request's idempotency key, kept while its answer is unknown so a resend cannot start a
+  // second deployment, and the operation the server accepted.
+  const deployKey = useRef<string | null>(null);
+  const [deployOperationId, setDeployOperationId] = useState<number | null>(null);
+
   const handleSelectStack = async () => {
     if (deploymentUnknown) return; // never start infrastructure without knowing what exists
     // The most expensive and least reversible action in the product, and it was
@@ -552,6 +554,8 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
 
     setError("");
     setStackDeploying(true);
+    let sent = false;
+    deployKey.current ??= crypto.randomUUID();
     try {
       await api.post("/api/v1/infrastructure/terraform/init");
       // This POST used to be wrapped in a bare `catch {}` and the wizard advanced
@@ -559,21 +563,63 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
       // whether or not it had. A user whose deploy never started would wait 15
       // minutes and then go hunting in Infrastructure for something that was
       // never queued. If it did not start, say so and stay put.
-      await api.post("/api/v1/infrastructure/stack/deploy-background", {
-        stack_type: computeStack,
-      });
+      sent = true;
+      const accepted = await api.post<{ operation_id?: number } | undefined>(
+        "/api/v1/infrastructure/stack/deploy-background",
+        { stack_type: computeStack },
+        { idempotencyKey: deployKey.current },
+      );
+      deployKey.current = null;
+      setDeployOperationId(typeof accepted?.operation_id === "number" ? accepted.operation_id : null);
       // Bootstrap completion is deferred until after the user has submitted
       // their component selections, so an interrupted wizard does not look
       // "complete" while still half-configured.
       setStep(7);
     } catch (e) {
       logError("starting the cloud stack deployment", e);
-      setError(
-        "Infrastructure could not be started, so nothing has been created. The technical detail is in the application logs.",
-      );
+      if (await reconcileDeployment(e, sent)) setStep(7);
     } finally {
       setStackDeploying(false);
     }
+  };
+
+  /**
+   * After a deploy request failed: whether a deployment exists, decided by the operation owner. A
+   * refusal the server answered, or a request never sent, created nothing. Any other failure (no
+   * answer, a server error) is unknown until the recorded deployments are read: an active or
+   * finished deployment is followed; an unreadable record is said, never taken as "nothing".
+   * The request's idempotency key is kept while the answer is unknown, so sending it again cannot
+   * start a second deployment. Returns true when a deployment is recorded and the wizard may go on.
+   */
+  const reconcileDeployment = async (error: unknown, sent: boolean): Promise<boolean> => {
+    // An ApiError carries the status the server answered with; a network failure has none.
+    const status = (error as { status?: unknown } | null)?.status;
+    const refused = typeof status === "number" && status >= 400 && status < 500;
+    if (!sent || refused) {
+      deployKey.current = null;
+      retryKey.current = null;
+      setError(
+        "Infrastructure could not be started, so nothing has been created. The technical detail is in the application logs.",
+      );
+      return false;
+    }
+    try {
+      const recorded = await readDeployment(undefined, null);
+      const known = deployment?.id ?? null;
+      if (recorded && recorded.id !== known && (isActiveOperation(recorded.status) || recorded.status === "succeeded")) {
+        deployKey.current = null;
+        retryKey.current = null;
+        setDeployOperationId(recorded.id);
+        saved.refresh();
+        return true;
+      }
+    } catch (readError) {
+      logError("reading the deployment history after a failed deploy request", readError);
+    }
+    setError(
+      "bioAF couldn't confirm whether infrastructure deployment started. Trying again is safe: it won't start a second deployment. You can also check Infrastructure.",
+    );
+    return false;
   };
 
   // One key per explicit retry, kept while its answer is unknown so a resend cannot start another.
@@ -589,20 +635,19 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     setError("");
     retryKey.current ??= crypto.randomUUID();
     try {
-      await api.post(
+      const accepted = await api.post<{ operation_id?: number } | undefined>(
         "/api/v1/infrastructure/stack/deploy-background",
         { stack_type: computeStack },
         { idempotencyKey: retryKey.current },
       );
       retryKey.current = null;
+      setDeployOperationId(typeof accepted?.operation_id === "number" ? accepted.operation_id : null);
       saved.refresh();
       setStep(7);
     } catch (e) {
       logError("retrying the cloud stack deployment", e);
       saved.refresh(); // decide from what the server now records before offering another attempt
-      setError(
-        "Infrastructure could not be started, so nothing has been created. The technical detail is in the application logs.",
-      );
+      if (await reconcileDeployment(e, true)) setStep(7);
     }
   };
 
@@ -671,6 +716,16 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
       [],
     ),
     { poll: 8000 },
+  );
+  // The deployment the Deploying step reports, as the operation owner records it: the one this
+  // session started, else the latest compute deployment. Polled while it is queued or running (or
+  // unread), and released once it settles or the step is left.
+  const deploymentRead = useResource<SetupOperation | null>(
+    step === 8 && !infraDeferred ? `deploy-operation:${deployOperationId ?? "latest"}` : null,
+    useCallback((signal: AbortSignal) => readDeployment(signal, deployOperationId), [deployOperationId]),
+    {
+      poll: ({ data }) => (data === undefined || (data !== null && isActiveOperation(data.status)) ? 8000 : false),
+    },
   );
   // The selected components' statuses from the latest answer (kept through a failed refresh).
   const deployStatus = useMemo(() => {
@@ -910,6 +965,8 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
 
       {step === 8 && !infraDeferred && (
         <DeployingStep
+          operation={deploymentRead.data}
+          operationUnavailable={deploymentRead.error != null && deploymentRead.data === undefined}
           statusUnavailable={deployPoll.error !== null}
           deployStatus={deployStatus}
           onContinue={() => setStep(9)}
