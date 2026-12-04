@@ -46,6 +46,7 @@ import { SmtpStep, type SmtpFields } from "@/components/auth/setup/SmtpStep";
 import {
   ComponentsStep,
   DeployingStep,
+  InfrastructureDeferredStep,
   GettingStartedStep,
   InfrastructureDecisionStep,
   StackStep,
@@ -515,8 +516,14 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     }
   };
 
+  // Setup completed through "Do this later": the next view reports the recorded infrastructure
+  // state instead of announcing a deployment.
+  const [infraDeferred, setInfraDeferred] = useState(false);
   const handleDoInfraLater = async () => {
-    if (await completeSetup()) setStep(8);
+    if (await completeSetup()) {
+      setInfraDeferred(true);
+      setStep(8);
+    }
   };
 
   const handleSelectStack = async () => {
@@ -653,7 +660,9 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
   // only while this step owns it. Each read starts 8 s after the previous one
   // settles; a failed read is said, and the next tick retries.
   const deployPoll = useResource(
-    step === 8 || (step === 5 && deployment) ? `deploy-status:${step}:${selectedComponents.join(",")}` : null,
+    (step === 8 && !infraDeferred) || (step === 5 && deployment)
+      ? `deploy-status:${step}:${selectedComponents.join(",")}`
+      : null,
     useCallback(
       (signal: AbortSignal) =>
         api.get<{
@@ -739,7 +748,9 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         )
       ) : (
       <>
-      <h2 className="text-xl font-semibold mb-4">{displaySteps[step]}</h2>
+      <h2 className="text-xl font-semibold mb-4">
+        {step === 8 && infraDeferred ? "Infrastructure" : displaySteps[step]}
+      </h2>
 
       {/* Back / Forward: allowed only on steps 1-6 (everything before TF deploy
           fires). Once Select Stack -> Continue triggers terraform/init and
@@ -893,7 +904,11 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         />
       )}
 
-      {step === 8 && (
+      {step === 8 && infraDeferred && (
+        <InfrastructureDeferredStep operation={deployment} onContinue={() => setStep(9)} />
+      )}
+
+      {step === 8 && !infraDeferred && (
         <DeployingStep
           statusUnavailable={deployPoll.error !== null}
           deployStatus={deployStatus}

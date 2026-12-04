@@ -2,7 +2,9 @@
 
 import { Button } from "@/components/ui/Button";
 import { ComponentPicker, type PickerComponent } from "@/components/components/ComponentPicker";
+import Link from "next/link";
 import { DEFAULT_SELECTED_COMPONENTS } from "./setupConstants";
+import { deploymentStateLabel, isActiveOperation, type SetupOperation } from "./ResumeSteps";
 
 /**
  * Setup's infrastructure steps. Views only: the wizard decides when a deployment starts, and
@@ -261,6 +263,51 @@ export function GettingStartedStep({ onComplete }: { onComplete: () => void }) {
       </div>
       <Button className="w-full" onClick={onComplete}>
         Go to Dashboard
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * After "Do this later" completed setup: what the recorded infrastructure state is. With no
+ * deployment ever recorded, infrastructure was deferred; otherwise the saved deployment's state is
+ * shown. Nothing here starts, polls or claims a deployment.
+ */
+export function InfrastructureDeferredStep({
+  operation,
+  onContinue,
+}: {
+  operation: SetupOperation | null;
+  onContinue: () => void;
+}) {
+  const infrastructureLink = (
+    <Link href="/infrastructure/components" className="font-medium underline">
+      Infrastructure
+    </Link>
+  );
+  return (
+    <div className="space-y-4">
+      {operation === null ? (
+        <div data-testid="infrastructure-deferred" className="p-4 bg-gray-50 border border-gray-200 rounded">
+          <p className="text-sm text-gray-800">
+            Infrastructure setup was deferred. Nothing has been deployed. When you are ready, set it
+            up from {infrastructureLink}.
+          </p>
+        </div>
+      ) : (
+        <div data-testid="infrastructure-recorded" className="p-4 bg-gray-50 border border-gray-200 rounded">
+          <p className="text-sm text-gray-800">
+            {operation.status === "succeeded"
+              ? "The last infrastructure deployment finished."
+              : isActiveOperation(operation.status)
+                ? `An infrastructure deployment is ${deploymentStateLabel(operation.status).toLowerCase()}.`
+                : `The last infrastructure deployment didn't finish (${deploymentStateLabel(operation.status)}).`}{" "}
+            See {infrastructureLink} for its details.
+          </p>
+        </div>
+      )}
+      <Button className="w-full" onClick={onContinue}>
+        Continue to Getting Started
       </Button>
     </div>
   );

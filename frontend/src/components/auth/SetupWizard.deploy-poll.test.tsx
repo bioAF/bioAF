@@ -34,10 +34,20 @@ beforeEach(() => {
   mockApiPost.mockReset();
   mockApiGet.mockReset();
   global.fetch = mockFetch as unknown as typeof fetch;
-  mockApiPost.mockResolvedValue({});
+  mockApiPost.mockImplementation((url: string) =>
+    Promise.resolve(url.endsWith("/validate") ? { passed: true, checks: [], permission_details: [] } : {}),
+  );
   mockApiGet.mockImplementation((url: string) => {
     if (url === "/api/components") {
       return new Promise((resolve, reject) => componentReads.push({ resolve, reject }));
+    }
+    if (url.includes("/api/v1/infrastructure/stack/components")) {
+      return Promise.resolve({
+        compute_stack: "kubernetes",
+        components: [
+          { key: "nextflow", name: "Nextflow", description: ".", category: "pipeline_orchestration", dependencies: [], cost_estimate: "$0", status: "disabled", configurable: false },
+        ],
+      });
     }
     return Promise.resolve({});
   });
@@ -50,7 +60,11 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-/** Setup code, admin, organization, then "Do this later" three times lands on Deploying. */
+/**
+ * Setup code, admin, organization, validated credentials, then the real deploy path (Set up
+ * infrastructure, confirm, Select Components) lands on Deploying. ("Do this later" no longer does:
+ * a deferral starts nothing, so it does not show or poll a deployment.)
+ */
 async function toDeployingStep() {
   const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
   render(<SetupWizard onComplete={jest.fn()} />);
@@ -69,11 +83,18 @@ async function toDeployingStep() {
   await user.click(screen.getByRole("radio", { name: "Do not share" }));
   await user.click(screen.getByRole("button", { name: /save organization/i }));
   await screen.findByRole("heading", { name: "GCP Credentials" });
-  await user.click(screen.getByRole("button", { name: /do this later/i }));
+  await user.type(screen.getByLabelText("GCP Project ID"), "proj");
+  await user.click(screen.getByRole("button", { name: "Save & Validate" }));
   await screen.findByRole("heading", { name: "SMTP Settings" });
   await user.click(screen.getByRole("button", { name: /do this later/i }));
   await screen.findByRole("heading", { name: "Infrastructure" });
-  await user.click(screen.getByRole("button", { name: /do this later/i }));
+  await user.click(screen.getByRole("button", { name: /set up infrastructure/i }));
+  await screen.findByRole("heading", { name: "Select Stack" });
+  await user.click(screen.getByRole("button", { name: /Continue with Kubernetes/i }));
+  await screen.findByText(/Create cloud infrastructure now\?/i);
+  await user.click(screen.getByRole("button", { name: /Create infrastructure/i }));
+  await screen.findByRole("heading", { name: "Select Components" });
+  await user.click(await screen.findByRole("button", { name: /Continue/i }));
   await screen.findByRole("heading", { name: "Deploying" });
   return user;
 }
