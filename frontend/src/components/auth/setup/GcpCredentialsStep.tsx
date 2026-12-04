@@ -1,7 +1,9 @@
 "use client";
 
+import { useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { GCP_REGIONS, SETUP_APP_ROLES, SETUP_BOOTSTRAP_ROLES, SETUP_REQUIRED_APIS, zonesForRegion } from "./setupConstants";
+import { CredentialsReview } from "./CredentialsReview";
 import type { GcpCredentials } from "./useCloudCredentials";
 
 /** The GCP credentials step's view; the fields and save-and-validate are the wizard's. */
@@ -9,10 +11,13 @@ export function GcpCredentialsStep({
   gcp,
   onSave,
   onSkip,
+  resume = false,
 }: {
   gcp: GcpCredentials;
   onSave: () => void;
   onSkip: () => void;
+  /** Resuming a saved setup: saved settings that cannot be read are unknown, not defaults. */
+  resume?: boolean;
 }) {
   const {
     gcpProjectId,
@@ -33,7 +38,28 @@ export function GcpCredentialsStep({
     gcpPrefilled,
     gcpSaving,
     gcpValidation,
+    gcpConfigured,
+    settingsRead,
   } = gcp;
+  const [editing, setEditing] = useState(false);
+  const review = (
+    <CredentialsReview
+      cloudLabel="GCP"
+      read={resume ? settingsRead : { ...settingsRead, failed: false }}
+      configured={gcpConfigured}
+      editing={editing}
+      saved={[
+    ["Project", gcpProjectId],
+    ["Region", gcpRegion],
+    ["Zone", gcpZone],
+    ["Organization slug", gcpOrgSlug],
+  ]}
+      onContinue={onSave}
+      onEdit={() => setEditing(true)}
+      onSkip={onSkip}
+    />
+  );
+  if ((resume && settingsRead.failed) || (gcpConfigured && !editing)) return review;
   return (
     <div className="space-y-4">
       <p className="text-sm text-gray-600 mb-2">

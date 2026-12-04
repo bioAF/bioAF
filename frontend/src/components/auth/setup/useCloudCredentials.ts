@@ -32,6 +32,24 @@ function savedChecks(raw: string | null | undefined): ProbeCheck[] | null {
   }
 }
 
+/**
+ * Whether the saved settings have been read. Until they have (loading) or when the read failed,
+ * the form's values are defaults, not the installation's, and must not be offered for saving.
+ */
+export interface SettingsRead {
+  loading: boolean;
+  failed: boolean;
+  retry: () => void;
+}
+
+function readState(read: { data: unknown; error: unknown; loading: boolean; refresh: () => Promise<void> }): SettingsRead {
+  return {
+    loading: read.loading && read.data === undefined,
+    failed: read.data === undefined && read.error != null,
+    retry: () => void read.refresh(),
+  };
+}
+
 /** A stable comparison key for a set of field values. */
 function valuesKey(values: Record<string, string>): string {
   return JSON.stringify(Object.keys(values).sort().map((k) => [k, values[k] ?? ""]));
@@ -115,7 +133,7 @@ export function useGcpCredentials(prefillKey: string | null) {
   // install-gcp.sh's prefill path writes project/region/zone/credential-source/bootstrap-email to
   // platform_config, and the metadata-server fallback writes the bootstrap email on first backend
   // startup. Before auth the read fails, which is expected and ignored.
-  useResource<GcpSettings>(prefillKey, (signal) => api.get<GcpSettings>("/api/v1/settings/gcp", { signal }), {
+  const gcpRead = useResource<GcpSettings>(prefillKey, (signal) => api.get<GcpSettings>("/api/v1/settings/gcp", { signal }), {
     onSuccess: (cfg) => {
       let prefilled = false;
       if (cfg.gcp_project_id && !typed.current.gcpProjectId) {
@@ -212,6 +230,7 @@ export function useGcpCredentials(prefillKey: string | null) {
     gcpSaving,
     gcpConfigured,
     gcpValidation,
+    settingsRead: readState(gcpRead),
     /** What the step commits, for the unchanged-resubmit comparison. */
     committedValues,
     saveAndValidate,
@@ -260,7 +279,7 @@ export function useAwsCredentials(prefillKey: string | null) {
   const typed = useRef({ awsAccountId, awsAppRoleArn, awsBootstrapRoleArn, awsOrgSlug });
   typed.current = { awsAccountId, awsAppRoleArn, awsBootstrapRoleArn, awsOrgSlug };
 
-  useResource<AwsSettings>(prefillKey, (signal) => api.get<AwsSettings>("/api/v1/settings/aws", { signal }), {
+  const awsRead = useResource<AwsSettings>(prefillKey, (signal) => api.get<AwsSettings>("/api/v1/settings/aws", { signal }), {
     onSuccess: (cfg) => {
       let prefilled = false;
       if (cfg.aws_account_id && !typed.current.awsAccountId) {
@@ -337,6 +356,7 @@ export function useAwsCredentials(prefillKey: string | null) {
     awsSaving,
     awsConfigured,
     awsValidation,
+    settingsRead: readState(awsRead),
     committedValues,
     saveAndValidate,
   };

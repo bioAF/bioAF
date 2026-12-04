@@ -155,8 +155,8 @@ test("review opens the organization step with the saved name, and unchanged sett
   expect(screen.queryByRole("button", { name: "Back" })).not.toBeInTheDocument();
 
   await continueTo(user, "GCP Credentials", /save|continue/i);
-  await waitFor(() => expect(screen.getByDisplayValue("lab-north")).toBeInTheDocument());
-  await continueTo(user, "SMTP Settings", /save & validate/i);
+  expect(await screen.findByTestId("credentials-configured")).toHaveTextContent("lab-north");
+  await continueTo(user, "SMTP Settings", /^continue$/i);
   expect(screen.getByDisplayValue("smtp.north")).toBeInTheDocument();
   expect(screen.getByLabelText(/password/i)).toHaveValue(""); // the masked secret never comes back
   await continueTo(user, "Infrastructure", /save/i);
@@ -200,6 +200,7 @@ test("changed credentials are saved and validated", async () => {
   render(<SetupWizard mode="resume" onComplete={() => {}} />);
   await reviewSavedSetup(user);
   await continueTo(user, "GCP Credentials", /save|continue/i);
+  await user.click(await screen.findByRole("button", { name: "Edit" }));
   const project = await screen.findByDisplayValue("lab-north");
   await user.clear(project);
   await user.type(project, "lab-south");
@@ -213,8 +214,8 @@ test("a changed SMTP field keeps the saved encryption and the stored password", 
   render(<SetupWizard mode="resume" onComplete={() => {}} />);
   await reviewSavedSetup(user);
   await continueTo(user, "GCP Credentials", /save|continue/i);
-  await waitFor(() => expect(screen.getByDisplayValue("lab-north")).toBeInTheDocument());
-  await continueTo(user, "SMTP Settings", /save & validate/i);
+  expect(await screen.findByTestId("credentials-configured")).toHaveTextContent("lab-north");
+  await continueTo(user, "SMTP Settings", /^continue$/i);
   const host = screen.getByDisplayValue("smtp.north");
   await user.clear(host);
   await user.type(host, "smtp.south");
@@ -229,8 +230,8 @@ test("a changed SMTP field keeps the saved encryption and the stored password", 
 async function toInfrastructure(user: ReturnType<typeof userEvent.setup>) {
   await reviewSavedSetup(user);
   await continueTo(user, "GCP Credentials", /save|continue/i);
-  await waitFor(() => expect(screen.getByDisplayValue("lab-north")).toBeInTheDocument());
-  await continueTo(user, "SMTP Settings", /save & validate/i);
+  expect(await screen.findByTestId("credentials-configured")).toHaveTextContent("lab-north");
+  await continueTo(user, "SMTP Settings", /^continue$/i);
   await continueTo(user, "Infrastructure", /save/i);
 }
 
