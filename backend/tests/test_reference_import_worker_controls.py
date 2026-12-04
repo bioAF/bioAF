@@ -502,3 +502,41 @@ def test_a_resume_whose_staged_chunks_have_a_gap_starts_the_source_again():
 
     assert "Range" not in http.requests[0][1]  # never resumed past the gap
     assert _outputs(storage)[PREFIX + "genome.fa"] == data
+
+
+def test_cancellation_stops_a_high_expansion_output_within_one_staging_chunk_of_reads():
+    """A small compressed source can expand to a huge file: cancellation is checked while the output
+    streams to storage, not only between source chunks and archive members."""
+    import gzip
+
+    chunk = 1024 * 1024
+    source = gzip.compress(b"A" * (24 * chunk))
+    manifest = InMemoryManifest()
+
+    class Store(FakeImportStorage):
+        bytes_sent = 0
+
+        def upload_output(self, uri, reader, metadata):
+            real_read = reader.read
+
+            def read(size=-1):
+                piece = real_read(size)
+                self.bytes_sent += len(piece)
+                if self.bytes_sent >= 2 * chunk:
+                    manifest.cancel = True
+                return piece
+
+            reader.read = read
+            return super().upload_output(uri, reader, metadata)
+
+    store = Store(upload_read_size=chunk)
+    with pytest.raises(ImportCancelled):
+        _run(
+            _Script(_Resp(200, source, {"content-length": str(len(source))})),
+            storage=store,
+            manifest=manifest,
+            chunk_bytes=chunk,
+            extract_mode="gzip",
+            source_url="https://ftp.example.org/genome.fa.gz",
+        )
+    assert store.bytes_sent <= 4 * chunk

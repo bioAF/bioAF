@@ -351,11 +351,16 @@ def _read_full(read: Callable[[int], bytes], size: int | None) -> bytes:
 
 
 class _CountingReader:
-    """Wrap a forward-only file-like: full reads, ``tell()``, and a count of the bytes read."""
+    """Wrap a forward-only file-like: full reads, ``tell()``, a count of the bytes read, and an owner
+    check (cancellation, lease) at least every ``every`` bytes, so an output that expands far beyond
+    its compressed source still stops within one check interval of a cancel."""
 
-    def __init__(self, inner):
+    def __init__(self, inner, *, check: Callable[[], None] | None = None, every: int = 0):
         self._inner = inner
         self.bytes_read = 0
+        self._check = check
+        self._every = every
+        self._checked_at = 0
 
     def readable(self) -> bool:
         return True
@@ -367,6 +372,13 @@ class _CountingReader:
         return self.bytes_read
 
     def read(self, size: int | None = -1) -> bytes:
+        if self._check is not None and self._every > 0:
+            if size is None or size < 0:
+                return b"".join(iter(lambda: self.read(self._every), b""))
+            if self.bytes_read - self._checked_at >= self._every:
+                self._check()
+                self._checked_at = self.bytes_read
+            size = min(size, self._every)
         chunk = _read_full(self._inner.read, size)
         self.bytes_read += len(chunk)
         return chunk
@@ -738,21 +750,28 @@ class ReferenceImporter:
             raise ValidationError("The source contained no files to import")
         return written
 
+    def _check_owner(self) -> None:
+        """Between bounded reads of an output: stop when cancelled (LeaseLost when another worker took
+        the import over), otherwise extend the lease."""
+        if self._manifest.cancelled():
+            raise ImportCancelled()
+        self._manifest.heartbeat()
+
     def _write_output(self, path: str, source) -> Output:
         """Register the output (committed), stream it to its own key, then observe what is stored.
         An output an earlier run already stored is kept, and its bytes are only consumed."""
         cfg = self._cfg
         uri = self._storage_uri(f"{cfg.gcs_prefix}{path}")
         output = self._manifest.output(path, uri)
+        owned = _CountingReader(source, check=self._check_owner, every=cfg.chunk_bytes)
         if output.stage == "received":
-            while source.read(_READ_BYTES):
-                if self._manifest.cancelled():
-                    raise ImportCancelled()
+            while owned.read(cfg.chunk_bytes):
+                pass
             return output
         metadata = {"bioaf-upload-id": output.token}
         if cfg.organization_id is not None:
             metadata["bioaf-organization-id"] = str(cfg.organization_id)
-        stored = self._storage.upload_output(uri, _CountingReader(source), metadata)
+        stored = self._storage.upload_output(uri, owned, metadata)
         if stored is None:
             stored = self._storage.inspect(uri)
         if stored is None:

@@ -74,10 +74,7 @@ async def test_s3_streams_a_forward_only_source_with_its_metadata(mode_adapter_f
     assert await adapter.read_bytes("s3://refs/genome/op/g.fa") == data
     observed = await adapter.inspect_object("s3://refs/genome/op/g.fa")
     assert observed.metadata["bioaf-upload-id"] == "u1"
-    call = next(c for c in adapter.fake.calls if c[0] == "upload_fileobj")
-    config = call[1]["Config"]
-    assert config is not None and config.max_concurrency <= 2
-    assert source.largest <= 8 * 1024 * 1024
+    assert source.largest <= 8 * 1024 * 1024  # one part at a time, never the whole stream
 
 
 # --- GCS --------------------------------------------------------------------------------------
@@ -179,12 +176,15 @@ async def test_the_real_boto3_transfer_stores_every_byte_of_a_short_reading_stre
     client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
     sent: dict[int, bytes] = {}
 
+    def _bytes(body):
+        return body.read() if hasattr(body, "read") else body
+
     def put_object(**kw):
-        sent[1] = kw["Body"].read()
+        sent[1] = _bytes(kw["Body"])
         return {"ETag": '"e"'}
 
     def upload_part(**kw):
-        sent[kw["PartNumber"]] = kw["Body"].read()
+        sent[kw["PartNumber"]] = _bytes(kw["Body"])
         return {"ETag": f'"e{kw["PartNumber"]}"'}
 
     client.put_object = put_object
@@ -246,3 +246,110 @@ async def test_the_real_gcs_resumable_upload_stores_every_byte_of_a_short_readin
     with patch.object(gcs_adapter, "_get_gcs_client", return_value=client):
         await gcs_adapter.upload_file("gs://refs/g.fa", _ShortReads(_LARGE))
     assert bytes(received) == _LARGE
+
+
+def _recording_boto3_client(sent: dict, calls: list):
+    import boto3
+
+    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+
+    def put_object(**kw):
+        calls.append(("put_object", kw))
+        sent[1] = kw["Body"].read() if hasattr(kw["Body"], "read") else kw["Body"]
+        return {"ETag": '"e"'}
+
+    def create_multipart_upload(**kw):
+        calls.append(("create_multipart_upload", kw))
+        return {"UploadId": "u"}
+
+    def upload_part(**kw):
+        if kw["PartNumber"] > 10_000:
+            raise AssertionError(f"S3 refuses part {kw['PartNumber']}: at most 10,000 parts")
+        body = kw["Body"]
+        sent[kw["PartNumber"]] = body.read() if hasattr(body, "read") else body
+        return {"ETag": f'"e{kw["PartNumber"]}"'}
+
+    def complete_multipart_upload(**kw):
+        calls.append(("complete_multipart_upload", kw))
+        return {}
+
+    def abort_multipart_upload(**kw):
+        calls.append(("abort_multipart_upload", kw))
+        return {}
+
+    client.put_object = put_object
+    client.create_multipart_upload = create_multipart_upload
+    client.upload_part = upload_part
+    client.complete_multipart_upload = complete_multipart_upload
+    client.abort_multipart_upload = abort_multipart_upload
+    return client
+
+
+def _s3_with_client(mode_adapter_factory, monkeypatch, client):
+    from app.adapters.storage.s3 import S3StorageProvider
+
+    adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+    adapter._region = "us-east-1"
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None: client)
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_a_forward_only_s3_upload_grows_its_parts_to_stay_within_the_part_limit(
+    mode_adapter_factory, monkeypatch
+):
+    """S3 allows 10,000 parts. A stream of unknown size starts with small parts and grows them, so a
+    file far larger than 10,000 first-size parts still fits (scaled down: 1-byte first parts)."""
+    from app.adapters.storage import s3
+
+    monkeypatch.setattr(s3, "STREAM_FIRST_PART_BYTES", 1)
+    sent: dict[int, bytes] = {}
+    calls: list = []
+    adapter = _s3_with_client(mode_adapter_factory, monkeypatch, _recording_boto3_client(sent, calls))
+    data = bytes(range(256)) * 3_900  # 998,400 bytes: ~100x more than 10,000 first-size parts
+    await adapter.upload_file(
+        "s3://refs/g.fa", _ShortReads(data, step=777), content_type="text/plain", metadata={"bioaf-upload-id": "u1"}
+    )
+
+    assert max(sent) <= 10_000
+    assert b"".join(sent[k] for k in sorted(sent)) == data
+    created = next(kw for name, kw in calls if name == "create_multipart_upload")
+    assert created["Metadata"] == {"bioaf-upload-id": "u1"} and created["ContentType"] == "text/plain"
+    done = next(kw for name, kw in calls if name == "complete_multipart_upload")
+    assert [p["PartNumber"] for p in done["MultipartUpload"]["Parts"]] == sorted(sent)
+
+
+@pytest.mark.asyncio
+async def test_a_small_forward_only_s3_upload_is_one_object_write(mode_adapter_factory, monkeypatch):
+    sent: dict[int, bytes] = {}
+    calls: list = []
+    adapter = _s3_with_client(mode_adapter_factory, monkeypatch, _recording_boto3_client(sent, calls))
+    await adapter.upload_file("s3://refs/g.fa", _ShortReads(b"small", step=2), metadata={"bioaf-upload-id": "u1"})
+    assert [name for name, _ in calls] == ["put_object"]
+    assert sent[1] == b"small"
+
+
+@pytest.mark.asyncio
+async def test_a_forward_only_s3_upload_that_fails_mid_stream_is_aborted(mode_adapter_factory, monkeypatch):
+    from app.adapters.storage import s3
+
+    monkeypatch.setattr(s3, "STREAM_FIRST_PART_BYTES", 4)
+    sent: dict[int, bytes] = {}
+    calls: list = []
+    adapter = _s3_with_client(mode_adapter_factory, monkeypatch, _recording_boto3_client(sent, calls))
+
+    class Failing(_ShortReads):
+        def read(self, n=-1):
+            if self._pos >= 10:
+                raise ConnectionError("source dropped")
+            return super().read(n)
+
+    with pytest.raises(ConnectionError):
+        await adapter.upload_file("s3://refs/g.fa", Failing(b"x" * 40, step=4))
+    assert "abort_multipart_upload" in [name for name, _ in calls]
+    assert "complete_multipart_upload" not in [name for name, _ in calls]

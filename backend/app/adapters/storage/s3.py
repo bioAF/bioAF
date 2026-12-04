@@ -202,6 +202,22 @@ def _summarize_s3_lifecycle(rules) -> list[str]:
     return summaries
 
 
+# A forward-only stream of unknown size is uploaded in parts whose size grows: the first
+# STREAM_PARTS_PER_SIZE parts are STREAM_FIRST_PART_BYTES each, the next as many twice that, and so on, so
+# 10,000 parts (S3's limit) reach S3's 5 TiB object limit. One part is held in memory at a time: 8 MiB for
+# the first ~7.8 GiB of an object, 64 MiB once it passes ~117 GiB, 512 MiB only past ~3.9 TiB.
+S3_MAX_PARTS = 10_000
+S3_MAX_PART_BYTES = 5 * 1024**3
+STREAM_FIRST_PART_BYTES = 8 * 1024 * 1024
+STREAM_PARTS_PER_SIZE = 1_000
+
+
+def stream_part_bytes(part_number: int) -> int:
+    """The size of part ``part_number`` (1-based) of a forward-only stream."""
+    doublings = (part_number - 1) // STREAM_PARTS_PER_SIZE
+    return min(STREAM_FIRST_PART_BYTES << doublings, S3_MAX_PART_BYTES)
+
+
 def _extra_args(content_type: str | None, metadata: dict[str, str] | None) -> dict | None:
     """boto3 ExtraArgs for an upload; Metadata applies to single-part and multipart uploads alike."""
     extra: dict = {}
@@ -1041,21 +1057,47 @@ class S3StorageProvider(StorageProvider):
 
     def _s3_upload_file(self, uri: str, file_obj, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)
-        config = None
-        if _seekable(file_obj):
-            try:
-                file_obj.seek(0)
-            except (OSError, ValueError):
-                pass
-        else:
-            # A forward-only stream: boto3 buffers each part it reads ahead, so bound how many.
-            from boto3.s3.transfer import TransferConfig
+        if not _seekable(file_obj):
+            self._s3_upload_stream(bucket, key, ForwardStream(file_obj), content_type, creds, metadata)
+            return
+        try:
+            file_obj.seek(0)
+        except (OSError, ValueError):
+            pass
+        self._get_s3_client(creds).upload_fileobj(file_obj, bucket, key, ExtraArgs=_extra_args(content_type, metadata))
 
-            config = TransferConfig(multipart_chunksize=8 * 1024 * 1024, max_concurrency=2)
-            file_obj = ForwardStream(file_obj)
-        self._get_s3_client(creds).upload_fileobj(
-            file_obj, bucket, key, ExtraArgs=_extra_args(content_type, metadata), Config=config
-        )
+    def _s3_upload_stream(self, bucket: str, key: str, stream: ForwardStream, content_type, creds, metadata) -> None:
+        """A forward-only stream of unknown size, read once, one part in memory at a time. Part sizes
+        grow (``stream_part_bytes``) so any object up to S3's 5 TiB fits in 10,000 parts. A stream that
+        ends within its first part is one ``put_object``; a failure aborts the multipart upload."""
+        client = self._get_s3_client(creds)
+        extra = _extra_args(content_type, metadata) or {}
+        first = stream.read(stream_part_bytes(1))
+        if len(first) < stream_part_bytes(1):
+            client.put_object(Bucket=bucket, Key=key, Body=first, **extra)
+            return
+        upload_id = client.create_multipart_upload(Bucket=bucket, Key=key, **extra)["UploadId"]
+        try:
+            parts = []
+            number, body = 1, first
+            while body:
+                if number > S3_MAX_PARTS:
+                    raise ValueError(f"{key} is larger than S3 allows for one object")
+                reply = client.upload_part(Bucket=bucket, Key=key, UploadId=upload_id, PartNumber=number, Body=body)
+                parts.append({"PartNumber": number, "ETag": reply["ETag"]})
+                number += 1
+                body = stream.read(stream_part_bytes(number))
+            client.complete_multipart_upload(
+                Bucket=bucket, Key=key, UploadId=upload_id, MultipartUpload={"Parts": parts}
+            )
+        except BaseException:
+            try:
+                client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+            except Exception:
+                logger.warning(
+                    "S3 multipart upload %s could not be aborted; its parts remain until it is aborted", upload_id
+                )
+            raise
 
     def _s3_upload_filename(self, uri: str, local_path: str, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)
