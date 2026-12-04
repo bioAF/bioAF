@@ -123,9 +123,11 @@ test.each([
   ["recovery_required", /didn't finish \(Needs recovery\)\./],
 ])("the Deploying step shows the accepted operation's recorded state: %s", async (status, text) => {
   const user = userEvent.setup();
+  let reads = 0;
   const { requests } = server([
     ["/api/v1/infrastructure/stack/deploy-background", { json: { message: "Deployment started", operation_id: 77 } }],
-    ["/api/v1/infrastructure/operations/77", { json: op(status) }],
+    // Read at acceptance (queued), then by the Deploying step in the tested state.
+    ["/api/v1/infrastructure/operations/77", () => ({ json: op(reads++ === 0 ? "accepted" : status) })],
     ["/api/v1/infrastructure/operations", { json: { operations: [] } }],
   ]);
   render(<SetupWizard mode="resume" onComplete={() => {}} />);
@@ -155,19 +157,22 @@ test("an unreadable operation status is unknown, not a claim that deployment sta
   expect(state).not.toHaveTextContent(/has started|is queued|is running/);
 });
 
-test("a deploy answer lost on the way back is reconciled from the recorded deployment", async () => {
+test("a deploy answer lost on the way back is settled by its own key", async () => {
   const user = userEvent.setup();
-  let applied = false;
+  let posts = 0;
   const { requests } = server([
     [
       "/api/v1/infrastructure/stack/deploy-background",
       () => {
-        applied = true; // the server accepted it; the answer never arrives
-        throw new TypeError("Failed to fetch");
+        posts += 1;
+        // The server admitted it; the answer never arrives. Sent again with the same key, the
+        // server answers with the deployment it admitted for that key.
+        if (posts === 1) throw new TypeError("Failed to fetch");
+        return { json: { message: "Deployment started", operation_id: 77 } };
       },
     ],
     ["/api/v1/infrastructure/operations/77", { json: op("running") }],
-    ["/api/v1/infrastructure/operations", () => ({ json: { operations: applied ? [op("running")] : [] } })],
+    ["/api/v1/infrastructure/operations", { json: { operations: [] } }],
   ]);
   render(<SetupWizard mode="resume" onComplete={() => {}} />);
   await toDeploying(user);
@@ -175,7 +180,9 @@ test("a deploy answer lost on the way back is reconciled from the recorded deplo
   const state = await screen.findByTestId("deployment-state");
   await waitFor(() => expect(state).toHaveTextContent(/is running/));
   expect(screen.queryByText(/nothing has been created/)).not.toBeInTheDocument();
-  expect(deployRequests(requests)).toHaveLength(1);
+  const sent = deployRequests(requests);
+  expect(sent).toHaveLength(2);
+  expect(idempotencyKey(sent[1])).toBe(idempotencyKey(sent[0]));
 });
 
 test("an unknown deploy answer with unreadable history is said, and a resend reuses its key", async () => {
@@ -204,10 +211,11 @@ test("an unknown deploy answer with unreadable history is said, and a resend reu
   await user.click(screen.getByRole("button", { name: /Continue with Kubernetes/i }));
   await screen.findByText(/Create cloud infrastructure now\?/i);
   await user.click(screen.getByRole("button", { name: /Create infrastructure/i }));
-  await waitFor(() => expect(deployRequests(requests)).toHaveLength(2));
-  const [first, second] = deployRequests(requests);
-  expect(idempotencyKey(first)).toBeTruthy();
-  expect(idempotencyKey(second)).toBe(idempotencyKey(first));
+  // Each press sends the request and, its answer still unknown, once more with the same key.
+  await waitFor(() => expect(deployRequests(requests)).toHaveLength(4));
+  const keys = deployRequests(requests).map(idempotencyKey);
+  expect(keys[0]).toBeTruthy();
+  expect(new Set(keys).size).toBe(1);
 });
 
 test("a refusal the server answered means nothing was created", async () => {
@@ -251,16 +259,18 @@ test("after an unconfirmed deploy, going back never offers a deferral that claim
 
 test("a deploy whose answer was lost but which was recorded as failed is presented as failed", async () => {
   const user = userEvent.setup();
-  let applied = false;
+  let posts = 0;
   server([
     [
       "/api/v1/infrastructure/stack/deploy-background",
       () => {
-        applied = true;
-        throw new TypeError("Failed to fetch");
+        posts += 1;
+        if (posts === 1) throw new TypeError("Failed to fetch");
+        return { json: { message: "Deployment started", operation_id: 77 } };
       },
     ],
-    ["/api/v1/infrastructure/operations", () => ({ json: { operations: applied ? [op("failed")] : [] } })],
+    ["/api/v1/infrastructure/operations/77", { json: op("failed") }],
+    ["/api/v1/infrastructure/operations", { json: { operations: [] } }],
   ]);
   render(<SetupWizard mode="resume" onComplete={() => {}} />);
   await requestDeployment(user);
@@ -277,9 +287,9 @@ test("Check again settles the unconfirmed request with its own key, never from a
       "/api/v1/infrastructure/stack/deploy-background",
       () => {
         posts += 1;
-        // The first request is still on its way to admission: its answer is lost and the history
-        // shows nothing yet. Sent again with the same key, the server answers with that deployment.
-        if (posts === 1) throw new TypeError("Failed to fetch");
+        // The request is still on its way to admission: its answer (and the automatic resend's) is
+        // lost and the history shows nothing yet. Check again, with the same key, gets the answer.
+        if (posts <= 2) throw new TypeError("Failed to fetch");
         return { json: { message: "Deployment started", operation_id: 77 } };
       },
     ],
@@ -298,9 +308,10 @@ test("Check again settles the unconfirmed request with its own key, never from a
   expect(await screen.findByText(/Deployment already in progress/)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /do this later/i })).not.toBeInTheDocument();
   expect(screen.queryByText(/Nothing has been deployed/)).not.toBeInTheDocument();
-  const [first, second] = deployRequests(requests);
-  expect(idempotencyKey(second)).toBe(idempotencyKey(first));
-  expect(second.body).toBe(first.body);
+  const sent = deployRequests(requests);
+  expect(sent).toHaveLength(3);
+  expect(new Set(sent.map(idempotencyKey)).size).toBe(1);
+  expect(sent[2].body).toBe(sent[0].body);
 });
 
 test("a refusal of the resent request settles it as not started, and deferral is offered again", async () => {
@@ -311,7 +322,7 @@ test("a refusal of the resent request settles it as not started, and deferral is
       "/api/v1/infrastructure/stack/deploy-background",
       () => {
         posts += 1;
-        if (posts === 1) throw new TypeError("Failed to fetch");
+        if (posts <= 2) throw new TypeError("Failed to fetch");
         return { status: 409, json: { detail: "Another operation is running" } };
       },
     ],
@@ -327,4 +338,55 @@ test("a refusal of the resent request settles it as not started, and deferral is
   expect(await screen.findByText(/could not be started, so nothing has been created/)).toBeInTheDocument();
   expect(screen.queryByTestId("deployment-unconfirmed")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: /do this later/i })).toBeInTheDocument();
+});
+
+test("another administrator's deployment never settles this request", async () => {
+  const user = userEvent.setup();
+  let sent = false;
+  server([
+    [
+      "/api/v1/infrastructure/stack/deploy-background",
+      () => {
+        sent = true;
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+    // Someone else's failed deployment is now the latest one recorded.
+    ["/api/v1/infrastructure/operations/91", { json: op("failed", 91) }],
+    ["/api/v1/infrastructure/operations", () => ({ json: { operations: sent ? [op("failed", 91)] : [] } })],
+  ]);
+  render(<SetupWizard mode="resume" onComplete={() => {}} />);
+  await requestDeployment(user);
+
+  expect(await screen.findByText(/couldn't confirm whether infrastructure deployment started/)).toBeInTheDocument();
+  expect(screen.queryByText(/didn't finish/)).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Back" }));
+  expect(await screen.findByTestId("deployment-unconfirmed")).toBeInTheDocument();
+});
+
+test("a replayed operation that already failed shows its failure and retry guidance, not 'in progress'", async () => {
+  const user = userEvent.setup();
+  let posts = 0;
+  server([
+    [
+      "/api/v1/infrastructure/stack/deploy-background",
+      () => {
+        posts += 1;
+        if (posts <= 2) throw new TypeError("Failed to fetch");
+        return { json: { message: "Deployment started", operation_id: 77 } };
+      },
+    ],
+    ["/api/v1/infrastructure/operations/77", { json: op("failed") }],
+    ["/api/v1/infrastructure/operations", { json: { operations: [] } }],
+  ]);
+  render(<SetupWizard mode="resume" onComplete={() => {}} />);
+  await requestDeployment(user);
+  await screen.findByText(/couldn't confirm whether infrastructure deployment started/);
+  await user.click(screen.getByRole("button", { name: "Back" }));
+  await user.click(await screen.findByRole("button", { name: "Check again" }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Check again" }));
+
+  expect(await screen.findByText(/The last deployment didn't finish/)).toBeInTheDocument();
+  expect(screen.queryByText(/Deployment already in progress/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /Retry deployment/i })).toBeInTheDocument();
 });
