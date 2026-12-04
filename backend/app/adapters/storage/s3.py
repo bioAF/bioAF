@@ -30,6 +30,7 @@ from app.adapters.base import StorageProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ValidationError
 from app.adapters.storage import s3_signing
+from app.adapters.storage.digest import ForwardStream
 from app.adapters.storage.digest import is_seekable as _seekable
 from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
@@ -1051,6 +1052,7 @@ class S3StorageProvider(StorageProvider):
             from boto3.s3.transfer import TransferConfig
 
             config = TransferConfig(multipart_chunksize=8 * 1024 * 1024, max_concurrency=2)
+            file_obj = ForwardStream(file_obj)
         self._get_s3_client(creds).upload_fileobj(
             file_obj, bucket, key, ExtraArgs=_extra_args(content_type, metadata), Config=config
         )

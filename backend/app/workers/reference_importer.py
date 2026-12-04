@@ -318,15 +318,39 @@ def _validator(headers) -> str | None:
     return headers.get("last-modified")
 
 
+def _read_full(read: Callable[[int], bytes], size: int | None) -> bytes:
+    """``read(size)`` with file semantics an SDK can rely on: exactly ``size`` bytes unless the source
+    ends (a short read means the end), and every remaining byte for a negative or missing size."""
+    parts: list[bytes] = []
+    got = 0
+    want = -1 if size is None or size < 0 else size
+    while want < 0 or got < want:
+        piece = read(_READ_BYTES if want < 0 else want - got)
+        if not piece:
+            break
+        parts.append(piece)
+        got += len(piece)
+    return b"".join(parts)
+
+
 class _CountingReader:
-    """Wrap a file-like and count the bytes read through it."""
+    """Wrap a forward-only file-like: full reads, ``tell()``, and a count of the bytes read."""
 
     def __init__(self, inner):
         self._inner = inner
         self.bytes_read = 0
 
-    def read(self, size: int = -1) -> bytes:
-        chunk = self._inner.read(size if size is not None and size >= 0 else _READ_BYTES)
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self.bytes_read
+
+    def read(self, size: int | None = -1) -> bytes:
+        chunk = _read_full(self._inner.read, size)
         self.bytes_read += len(chunk)
         return chunk
 
@@ -357,15 +381,16 @@ class _ChunkReader(io.RawIOBase):
         self._pos = 0
         return True
 
-    def read(self, size: int = -1) -> bytes:
-        if size is None or size < 0:
-            size = _READ_BYTES
+    def _read_some(self, size: int) -> bytes:
         while self._pos >= len(self._buf):
             if not self._next():
                 return b""
         piece = self._buf[self._pos : self._pos + size]
         self._pos += len(piece)
         return piece
+
+    def read(self, size: int | None = -1) -> bytes:
+        return _read_full(self._read_some, size)
 
     def readinto(self, b) -> int:
         piece = self.read(len(b))

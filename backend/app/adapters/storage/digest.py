@@ -119,3 +119,44 @@ def is_seekable(file_obj) -> bool:
         return bool(probe())
     except (OSError, ValueError):
         return False
+
+
+class ForwardStream:
+    """A forward-only upload source as the provider SDKs require it.
+
+    Both SDKs read with ``read(n)`` and take a short read as the end of the object (boto3 sends it as
+    the last part; the GCS resumable upload finalizes), and GCS asks for ``tell()``. A decompressor, an
+    archive member, or a chunked reader returns short reads at its own boundaries, so each ``read(n)``
+    here keeps reading until it has ``n`` bytes or the source is exhausted, and ``tell()`` is the number
+    of bytes handed out. Never rewinds."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._pos = 0
+        self._eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def read(self, size: int | None = -1) -> bytes:
+        parts: list[bytes] = []
+        want = -1 if size is None or size < 0 else size
+        got = 0
+        while not self._eof and (want < 0 or got < want):
+            piece = self._inner.read(DIGEST_CHUNK_BYTES if want < 0 else want - got)
+            if not piece:
+                self._eof = True
+                break
+            parts.append(piece)
+            got += len(piece)
+        self._pos += got
+        return b"".join(parts)
+
+    def close(self) -> None:
+        return None

@@ -140,3 +140,109 @@ async def test_local_mode_reads_a_pinned_version_and_refuses_a_replaced_one(monk
     await adapter.write_bytes("gs://refs/stage/0", b"other bytes")
     with pytest.raises(ObjectChanged):
         await adapter.read_version(identity, max_bytes=1024)
+
+
+# --- the real provider SDKs, not fakes --------------------------------------------------------
+#
+# The SDKs read a forward-only stream with plain ``read(n)`` calls and treat a short read as the end
+# of the object (S3 sends what it has as the last part; GCS finalizes the resumable session), and
+# GCS asks the stream for ``tell()``. A decompressor, an archive member, or the staged-chunk reader
+# returns short reads whenever a read crosses its own internal boundary.
+
+
+class _ShortReads(_Stream):
+    """Forward-only, no ``tell``, and never returns more than ``step`` bytes per read."""
+
+    def __init__(self, data: bytes, step: int = 100_000):
+        super().__init__(data)
+        self._step = step
+
+    def read(self, n=-1):
+        n = len(self._data) - self._pos if n is None or n < 0 else n
+        return super().read(min(n, self._step))
+
+    def tell(self):  # io.RawIOBase.tell would seek; a forward-only reader has no position API
+        raise io.UnsupportedOperation("tell")
+
+
+_LARGE = bytes(range(256)) * 80_000  # ~20 MB: three 8 MiB parts / resumable chunks
+
+
+@pytest.mark.asyncio
+async def test_the_real_boto3_transfer_stores_every_byte_of_a_short_reading_stream(mode_adapter_factory, monkeypatch):
+    import boto3
+
+    from app.adapters.storage.s3 import S3StorageProvider
+
+    adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+    adapter._region = "us-east-1"
+    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+    sent: dict[int, bytes] = {}
+
+    def put_object(**kw):
+        sent[1] = kw["Body"].read()
+        return {"ETag": '"e"'}
+
+    def upload_part(**kw):
+        sent[kw["PartNumber"]] = kw["Body"].read()
+        return {"ETag": f'"e{kw["PartNumber"]}"'}
+
+    client.put_object = put_object
+    client.create_multipart_upload = lambda **kw: {"UploadId": "u"}
+    client.upload_part = upload_part
+    client.complete_multipart_upload = lambda **kw: {}
+    client.abort_multipart_upload = lambda **kw: {}
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None: client)
+    await adapter.upload_file("s3://refs/g.fa", _ShortReads(_LARGE))
+    assert b"".join(sent[k] for k in sorted(sent)) == _LARGE
+
+
+def _gcs_transport(received: bytearray):
+    """The resumable-upload HTTP exchange, answered as Cloud Storage answers it."""
+    import json as _json
+
+    import requests
+
+    def reply(status, *, headers=None, body=b""):
+        r = requests.Response()
+        r.status_code, r._content = status, body
+        r.headers.update(headers or {})
+        return r
+
+    class Transport(requests.Session):
+        is_mtls = False
+
+        def request(self, method, url, data=None, headers=None, timeout=None, **_k):
+            if method == "POST":
+                return reply(200, headers={"Location": "https://storage.example/upload?upload_id=1"})
+            payload = data.read() if hasattr(data, "read") else (data or b"")
+            received.extend(payload)
+            total = (headers or {}).get("content-range", "").rsplit("/", 1)[-1]
+            if total == "*":
+                return reply(308, headers={"Range": f"bytes=0-{len(received) - 1}"})
+            import base64
+
+            import google_crc32c
+
+            crc = base64.b64encode(google_crc32c.Checksum(bytes(received)).digest()).decode()
+            body = {"name": "g.fa", "bucket": "refs", "generation": "1", "size": str(len(received)), "crc32c": crc}
+            return reply(200, body=_json.dumps(body).encode())
+
+    return Transport()
+
+
+@pytest.mark.asyncio
+async def test_the_real_gcs_resumable_upload_stores_every_byte_of_a_short_reading_stream(gcs_adapter):
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import storage
+
+    received = bytearray()
+    client = storage.Client(project="p", credentials=AnonymousCredentials(), _http=_gcs_transport(received))
+    with patch.object(gcs_adapter, "_get_gcs_client", return_value=client):
+        await gcs_adapter.upload_file("gs://refs/g.fa", _ShortReads(_LARGE))
+    assert bytes(received) == _LARGE

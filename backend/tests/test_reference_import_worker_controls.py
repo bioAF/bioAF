@@ -404,3 +404,37 @@ def test_cancellation_during_extraction_stops_before_the_next_member():
         _run(http, storage, manifest, source_url="https://ftp.example.org/pack.tar", extract_mode="tar")
     assert set(_outputs(storage)) == {f"{PREFIX}a.txt"}  # nothing written after the cancellation
     assert _staged(storage) == []
+
+
+def test_the_staged_source_reader_fills_every_read_across_chunk_boundaries_for_a_real_boto3_transfer():
+    """boto3 takes a short read as the last part: a read that crosses a staged-chunk boundary must
+    still return everything asked for, or an S3 import would store a truncated file."""
+    import boto3
+    from boto3.s3.transfer import TransferConfig
+
+    from app.workers.reference_importer import Chunk, _ChunkReader, _CountingReader
+
+    pieces = {"first": b"A" * 100_000, "second": b"B" * 200_000}
+
+    class Store:
+        def read_chunk(self, uri, version, size):
+            return pieces[uri]
+
+    reader = _CountingReader(
+        _ChunkReader(
+            Store(),
+            [Chunk(1, 0, 0, 100_000, "first", "v1"), Chunk(1, 1, 100_000, 200_000, "second", "v2")],
+            lambda: False,
+        )
+    )
+    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+    sent = []
+
+    def put_object(**kwargs):
+        sent.append(kwargs["Body"].read())
+        return {"ETag": '"e"'}
+
+    client.put_object = put_object
+    client.upload_fileobj(reader, "b", "k", Config=TransferConfig(multipart_chunksize=8 * 1024 * 1024))
+    assert b"".join(sent) == b"".join(pieces.values())
+    assert reader.tell() == 300_000

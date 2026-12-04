@@ -16,6 +16,7 @@ from app.settings_contract import ComputeMode, is_simulated
 from app.adapters.base import StorageProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ValidationError
+from app.adapters.storage.digest import ForwardStream
 from app.adapters.storage.digest import is_seekable as _seekable
 from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
@@ -846,6 +847,7 @@ class GcsStorageProvider(StorageProvider):
         if not seekable:
             # A forward-only stream: a resumable upload in bounded chunks, never rewound.
             blob.chunk_size = STREAM_UPLOAD_CHUNK_BYTES
+            file_obj = ForwardStream(file_obj)
         blob.upload_from_file(file_obj, content_type=content_type, rewind=seekable)
 
     def _gcs_upload_filename(self, uri: str, local_path: str, content_type, creds, metadata=None) -> None:
