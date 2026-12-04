@@ -195,7 +195,12 @@ async def test_invitation_token_never_appears_in_responses_or_audit(
 ):
     links: list[str] = []
     monkeypatch.setattr(EmailService, "is_configured", staticmethod(lambda: True))
-    monkeypatch.setattr(EmailService, "send_invitation", staticmethod(lambda to, link, org: links.append(link) or True))
+
+    def send(to, link, org) -> bool:
+        links.append(link)
+        return True
+
+    monkeypatch.setattr(EmailService, "send_invitation", staticmethod(send))
 
     resp = await _invite(client, admin_token, "second@test.com", admin_user._test_role_map["bench"])
     await _resend(client, admin_token, resp.json()["id"])
