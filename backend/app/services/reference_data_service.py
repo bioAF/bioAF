@@ -1,10 +1,9 @@
 """Reference data service: CRUD, governance, and impact assessment for reference datasets."""
 
-import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 from app import runtime
 
 if TYPE_CHECKING:
@@ -14,7 +13,7 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.exceptions import ConflictError, NotFoundError, StateError, ValidationError
+from app.exceptions import NotFoundError, StateError, ValidationError
 from app.models.experiment import Experiment
 from app.models.pipeline_run import PipelineRun
 from app.models.pipeline_run_review import PipelineRunReview
@@ -537,14 +536,14 @@ class ReferenceDataService:
         dataset_id: int,
         request: ReferenceImportRequest,
     ) -> str:
-        """Schedule the in-process import as an asyncio background task.
+        """Schedule the import's run as owned background work (reference_imports).
 
-        Returns a sentinel job id stored on the progress row purely for
-        UI traceability; there is no external job to manage. Tests
-        monkey-patch this to avoid running the real importer.
-        """
+        Returns a sentinel job id stored on the progress row for UI traceability; there is no
+        external job. Tests monkey-patch this to avoid running the real importer."""
+        from app.services.reference_imports import ReferenceImports
+
         job_id = f"refimport-{dataset_id}-inproc"
-        runtime.spawn(ReferenceDataService._run_import_inproc(dataset_id, request), role="reference-import")
+        runtime.spawn(ReferenceImports.run_for_dataset(dataset_id), role="reference-import")
         return job_id
 
     @staticmethod
@@ -564,126 +563,6 @@ class ReferenceDataService:
             )
             return False
         return True
-
-    @staticmethod
-    async def _run_import_inproc(dataset_id: int, request: ReferenceImportRequest) -> None:
-        """Run a single URL import to completion in the backend process.
-
-        Streams the source URL straight into GCS via the existing
-        ReferenceImporter worker, opening a fresh AsyncSession per progress
-        update so writes are committed promptly and visible to the
-        polling import-status endpoint. The blocking parts of the import
-        (httpx stream + GCS upload) run in a worker thread via
-        asyncio.to_thread so the event loop stays responsive.
-        """
-        from app.database import async_session_factory
-        from app.workers.reference_importer import ImporterConfig, ReferenceImporter
-
-        loop = asyncio.get_running_loop()
-
-        # Pull bucket name + GCS credentials once, in the current event loop.
-        async with async_session_factory() as setup_session:
-            try:
-                bucket_name = await ReferenceDataService._get_references_bucket(setup_session)
-            except Exception:
-                logger.exception("Reference import %s: bucket lookup failed", dataset_id)
-                await ReferenceDataService._record_progress_in_new_session(
-                    dataset_id,
-                    status="failed",
-                    error_message="References bucket not configured.",
-                )
-                return
-            from app.services.upload_service import UploadService
-
-            credentials = await UploadService._get_gcs_credentials(setup_session)
-            dataset_row = await setup_session.get(ReferenceDataset, dataset_id)
-            if dataset_row is None:
-                logger.info("Reference import %s: dataset gone before start, abandoning", dataset_id)
-                return
-            gcs_prefix = dataset_row.gcs_prefix
-
-        cfg = ImporterConfig(
-            reference_id=dataset_id,
-            source_url=request.source_url,
-            gcs_bucket=bucket_name,
-            gcs_prefix=gcs_prefix,
-            # Unused in-process (callback writes straight to the DB) but the
-            # ImporterConfig contract still requires them.
-            callback_url="",
-            internal_token="",
-            source_md5_url=request.source_md5_url,
-            auth_header=request.auth_header,
-            extract_mode=request.extract,
-        )
-
-        owner = runtime.current_owner()
-
-        def _on_progress(**payload: object) -> None:
-            # Runs on the importer's worker thread. Schedule the DB write
-            # back on the main event loop, owned like the import, and wait
-            # until it commits so progress is durable before the next chunk
-            # callback fires. A shutting-down owner refuses the write.
-            future = runtime.spawn_threadsafe(
-                ReferenceDataService._record_progress_in_new_session(dataset_id, **payload),  # type: ignore[arg-type]
-                role="reference-import-progress",
-                loop=loop,
-                owner=owner,
-            )
-            try:
-                future.result(timeout=15)
-            except Exception:
-                logger.exception("Reference import %s: progress write failed", dataset_id)
-
-        def _build_and_run() -> None:
-            import httpx
-
-            from app.adapters.registry import get_storage_adapter
-
-            with httpx.Client(timeout=httpx.Timeout(connect=30.0, read=None, write=60.0, pool=None)) as http_client:
-                # The half-built importer streams resumable uploads from this
-                # worker thread via the raw client; the storage adapter owns the
-                # SDK import (transitional escape hatch).
-                storage_client = get_storage_adapter().native_upload_client(credentials)
-                # Capture the worker's ImportResult so the service can
-                # finalize the dataset (write file rows + flip status)
-                # once the bytes are safely in GCS.
-                result_holder["result"] = ReferenceImporter(
-                    cfg,
-                    http_client=http_client,
-                    storage_client=storage_client,
-                    callback=_on_progress,
-                ).run()
-
-        result_holder: dict[str, object] = {}
-        try:
-            if not await ReferenceDataService._run_admitted_import(dataset_id, _build_and_run):
-                return
-        except Exception:
-            # ReferenceImporter already emitted a 'failed' callback before
-            # raising; log and exit. Pod-style re-raise would only matter
-            # for k8s backoff, which no longer applies.
-            logger.exception("Reference import %s failed", dataset_id)
-            return
-
-        result = result_holder.get("result")
-        if result is None:
-            logger.error("Reference import %s: worker returned no result", dataset_id)
-            return
-        async with async_session_factory() as finalize_session:
-            try:
-                await ReferenceDataService.finalize_import(
-                    finalize_session,
-                    reference_id=dataset_id,
-                    result=cast(Any, result),
-                )
-                await finalize_session.commit()
-            except Exception:
-                logger.exception("Reference import %s: finalization failed", dataset_id)
-                await ReferenceDataService._record_progress_in_new_session(
-                    dataset_id,
-                    status="failed",
-                    error_message="Import finalization failed; see backend logs.",
-                )
 
     @staticmethod
     async def _record_progress_in_new_session(
@@ -727,54 +606,13 @@ class ReferenceDataService:
         user_id: int,
         request: ReferenceImportRequest,
     ) -> tuple[ReferenceDataset, str]:
-        """Create the dataset, progress row, and launch the importer GKE Job."""
-        # Up-front uniqueness check
+        """Create the dataset, its import operation and progress row, then schedule the import."""
         runtime.require_admission("reference import")
-        from app.services.storage_write_admission import require_writes_open
+        from app.services.reference_imports import ReferenceImports
 
-        # Refused before anything is written while storage is being changed (11G).
-        await require_writes_open(session)
-        existing = await session.execute(
-            select(ReferenceDataset.id).where(
-                ReferenceDataset.organization_id == org_id,
-                ReferenceDataset.name == request.name,
-                ReferenceDataset.version == request.version,
-            )
+        dataset, job_id, bucket = await ReferenceImports.start(
+            session, org_id, user_id, request, schedule=ReferenceDataService._schedule_import
         )
-        if existing.scalar_one_or_none() is not None:
-            raise ConflictError(f"Reference '{request.name}' version '{request.version}' already exists")
-
-        bucket_name = await ReferenceDataService._get_references_bucket(session)
-        gcs_prefix = f"{request.category}/{_slugify(request.name)}/{_slugify(request.version)}/"
-
-        dataset = ReferenceDataset(
-            organization_id=org_id,
-            name=request.name,
-            category=request.category,
-            scope=request.scope,
-            version=request.version,
-            source_url=request.source_url,
-            gcs_prefix=gcs_prefix,
-            uploaded_by_user_id=user_id,
-            status="uploading",
-        )
-        session.add(dataset)
-        await session.flush()
-
-        # Persist the dataset + progress row before scheduling the background
-        # task so the task's first DB write finds the rows in place.
-        progress = ReferenceImportProgress(
-            reference_id=dataset.id,
-            status="pending",
-        )
-        session.add(progress)
-        await session.flush()
-        await session.commit()
-
-        job_id = ReferenceDataService._schedule_import(dataset_id=dataset.id, request=request)
-        progress.import_job_id = job_id
-        await session.flush()
-
         await log_action(
             session,
             user_id=user_id,
@@ -789,8 +627,8 @@ class ReferenceDataService:
                 "source_url": request.source_url,
                 "extract": request.extract,
                 "import_job_id": job_id,
-                "gcs_prefix": gcs_prefix,
-                "bucket": bucket_name,
+                "gcs_prefix": dataset.gcs_prefix,
+                "bucket": bucket,
             },
         )
         await session.flush()
@@ -847,15 +685,28 @@ class ReferenceDataService:
         org_id: int,
         user_id: int,
     ) -> None:
-        """Abort the in-flight reference: purge GCS objects and delete the row.
+        """Cancel an import: the operation is marked cancelled and the dataset row removed. A running
+        worker stops at its next chunk and only then are its outputs and staged chunks cleaned up;
+        with no live worker, the next scheduled run does that cleanup."""
+        from app.services.reference_imports import ReferenceImports
 
-        An in-process import task may still be running for a short window
-        after cancel returns; its remaining progress writes target a row
-        that no longer exists and become no-ops. Any GCS objects the task
-        writes after cancel become orphaned under the prefix; a future
-        cleanup pass can sweep them.
-        """
-        await ReferenceDataService.abort_upload(session, reference_id, org_id, user_id)
+        dataset = await ReferenceDataService.get_reference(session, reference_id, org_id)
+        if not dataset:
+            return  # idempotent
+        if not dataset.transfer_operation:
+            await ReferenceDataService.abort_upload(session, reference_id, org_id, user_id)
+            return
+        from app.models.reference_transfer import ReferenceTransferOperation
+
+        op = await session.get(ReferenceTransferOperation, dataset.transfer_operation)
+        if op is None or op.kind != "import":
+            await ReferenceDataService.abort_upload(session, reference_id, org_id, user_id)
+            return
+        await ReferenceImports.cancel(session, dataset, user_id)
+        try:
+            ReferenceImports._schedule(op.id)  # settles now when no worker holds the lease
+        except RuntimeError:
+            pass  # no running loop owner: the settlement job resumes it
 
     @staticmethod
     async def record_import_progress(
@@ -899,60 +750,15 @@ class ReferenceDataService:
         reference_id: int,
         org_id: int,
     ) -> ReferenceDataset:
-        """Recover a dataset stuck in 'uploading' whose bytes are already
-        in GCS.
+        """Recover a dataset stuck in 'uploading' whose bytes are already stored (reference_imports.
+        ReferenceRecovery): lists the prefix through the storage adapter, binds each object to one
+        checkpoint, verifies every MD5, then finalizes."""
+        from app.services.reference_imports import ReferenceRecovery
 
-        This is the cleanup path for any case where the URL-import
-        worker finished writing to the references bucket but the
-        backend never reached finalize_import: the pre-fix in-process
-        code path, a backend crash mid-finalize, etc. The recovery
-        lists the blobs that actually exist under the dataset's
-        gcs_prefix, builds an ImportResult from them (using whatever
-        size and md5 metadata GCS surfaces), and runs the regular
-        finalize_import. Bigger uploads use composite-object hashes so
-        md5_hash may be None on the blob; we surface that as-is in
-        md5_manifest_json rather than fabricating a checksum.
-        """
-        dataset = await session.execute(
-            select(ReferenceDataset).where(
-                ReferenceDataset.id == reference_id,
-                ReferenceDataset.organization_id == org_id,
-            )
-        )
-        ds = dataset.scalar_one_or_none()
-        if ds is None:
+        dataset = await ReferenceDataService.get_reference(session, reference_id, org_id)
+        if dataset is None:
             raise NotFoundError("Reference dataset not found")
-        if ds.status != "uploading":
-            raise StateError(
-                f"Reference dataset {reference_id} is not in 'uploading' status (currently '{ds.status}'); nothing to recover."
-            )
-
-        bucket_name = await ReferenceDataService._get_references_bucket(session)
-        from app.adapters.registry import get_storage_adapter
-        from app.services.upload_service import UploadService
-        from app.workers.reference_importer import ImportedFile, ImportResult
-
-        adapter = get_storage_adapter()
-        credentials = await UploadService._get_gcs_credentials(session)
-        blobs = ReferenceDataService._list_uploaded_blobs(bucket_name, ds.gcs_prefix, credentials=credentials)
-        if not blobs:
-            raise ValidationError(
-                f"Reference dataset {reference_id} has no files under "
-                f"{adapter.build_uri(bucket_name, ds.gcs_prefix)}; cancel and re-import."
-            )
-
-        prefix_len = len(ds.gcs_prefix)
-        files = [
-            ImportedFile(
-                filename=blob.name[prefix_len:] if blob.name.startswith(ds.gcs_prefix) else blob.name,
-                gcs_uri=adapter.build_uri(bucket_name, blob.name),
-                size_bytes=int(blob.size or 0),
-                md5=getattr(blob, "md5_hash", None) or None,
-            )
-            for blob in blobs
-        ]
-        result = ImportResult(files=files)
-        return await ReferenceDataService.finalize_import(session, reference_id=reference_id, result=result)
+        return await ReferenceRecovery.recover(session, dataset)
 
     @staticmethod
     async def finalize_import(
@@ -989,6 +795,14 @@ class ReferenceDataService:
             return dataset
 
         from app.services.file_type_utils import detect_reference_file_type
+        from app.services.upload_sessions import ChecksumPending
+
+        unverified = [f.filename for f in result.files if not f.md5]
+        if unverified:
+            # A dataset is saved only with the MD5 of every stored file (shared checksum contract).
+            raise ChecksumPending(
+                f"bioAF is still checking the stored reference files ({', '.join(unverified)}). Nothing is saved yet."
+            )
 
         manifest: dict[str, str] = {}
         total_size = 0

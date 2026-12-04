@@ -110,12 +110,25 @@ class StubReferenceStore(GcsSessionStore):
     def __init__(self, bucket: str = "bioaf-references-test"):
         super().__init__(bucket)
         self.native: dict[str, str] = {}
+        # Objects too large to hold in a test: their size only (they carry a native MD5).
+        self.sizes: dict[str, int] = {}
 
     def _identity(self, uri):
         identity = super()._identity(uri)
+        if uri in self.sizes:
+            identity = identity.model_copy(update={"size_bytes": self.sizes[uri]})
         if uri in self.native:
             return identity.model_copy(update={"native_md5": self.native[uri]})
         return identity
+
+    async def list_objects(self, uri_prefix, *, recursive=True, include_versions=False, max_results=None):
+        from app.adapters.models import StoredObject
+
+        return [
+            StoredObject(filename=uri.rsplit("/", 1)[-1], storage_uri=uri, size_bytes=self._identity(uri).size_bytes)
+            for uri in sorted(self.objects)
+            if uri.startswith(uri_prefix)
+        ]
 
     async def begin_upload_session(self, uri, *, content_type="application/octet-stream", size_bytes=None, origin=None):
         grant = await super().begin_upload_session(uri, content_type=content_type, size_bytes=size_bytes, origin=origin)
@@ -125,14 +138,19 @@ class StubReferenceStore(GcsSessionStore):
         return grant.model_copy(update={"handle": url, "url": url})
 
     def land(self, uri: str, size: int, md5: str | None) -> None:
-        """Storage now holds ``size`` bytes at ``uri`` (the session for it finished)."""
+        """Storage now holds ``size`` bytes at ``uri`` (the session for it finished). An object over
+        1 MiB is kept by size only and must carry a native MD5."""
+        held = size if size <= 1024 * 1024 else 1
         for url, session in self.sessions.items():
             if session["uri"] == uri:
-                session["data"] = bytearray(b"\0" * size)
+                session["data"] = bytearray(b"\0" * held)
                 self._store(url)
                 break
         else:
-            self.put(uri, b"\0" * size)
+            self.put(uri, b"\0" * held)
+        if held != size:
+            assert md5, "a size-only test object needs a native MD5"
+            self.sizes[uri] = size
         if md5:
             self.native[uri] = md5
 
@@ -153,3 +171,69 @@ def landed(blobs, bucket: str = "bioaf-references-test"):
     for blob in blobs:
         store.land(f"gs://{bucket}/{blob.name}", int(blob.size), getattr(blob, "md5_hash", None))
     yield store
+
+
+class ImportCapableStore(GcsSessionStore):
+    """A GCS-like references bucket with everything a URL import and recovery use: create-only
+    writes, pinned version reads, forward-only stream uploads, listing."""
+
+    def __init__(self, bucket: str = REFS):
+        super().__init__(bucket)
+        self.deny_listing = False
+
+    async def write_bytes_create_only(self, uri, data, *, content_type="application/octet-stream"):
+        from app.adapters.models import DestinationExists
+
+        if uri in self.objects:
+            raise DestinationExists(uri)
+        self.put(uri, bytes(data))
+        return await self.object_identity(uri)
+
+    async def read_version(self, identity, *, max_bytes):
+        from app.adapters.models import ObjectChanged
+
+        if identity.size_bytes > max_bytes:
+            raise ValueError("too large")
+        obj = self.objects.get(identity.uri)
+        if obj is None or obj.version != identity.version or len(obj.data) != identity.size_bytes:
+            raise ObjectChanged(identity.uri)
+        return obj.data
+
+    async def upload_file(self, uri, file_obj, *, content_type=None, metadata=None):
+        import asyncio
+
+        def read_all() -> bytes:  # off the event loop, as every real adapter reads its source
+            parts = []
+            while True:
+                piece = file_obj.read(64 * 1024)
+                if not piece:
+                    break
+                parts.append(piece)
+            return b"".join(parts)
+
+        self.put(uri, await asyncio.to_thread(read_all), metadata)
+
+    async def list_objects(self, uri_prefix, *, recursive=True, include_versions=False, max_results=None):
+        from app.adapters.models import StoredObject
+
+        if self.deny_listing:
+            raise PermissionError("403 storage.objects.list denied")
+        return [
+            StoredObject(filename=uri.rsplit("/", 1)[-1], storage_uri=uri, size_bytes=len(obj.data))
+            for uri, obj in sorted(self.objects.items())
+            if uri.startswith(uri_prefix)
+        ]
+
+
+@contextmanager
+def import_provider(name: str, mode_adapter_factory, monkeypatch):
+    """Yields an adapter for URL import tests: GCS-like with or without a native MD5, or real S3."""
+    if name.startswith("gcs"):
+        store = ImportCapableStore(REFS)
+        store.reports_md5 = name == "gcs_native"
+        with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+            yield store
+        return
+    s3 = s3_adapter(mode_adapter_factory, monkeypatch)
+    with patch("app.adapters.registry.get_storage_adapter", return_value=s3):
+        yield s3

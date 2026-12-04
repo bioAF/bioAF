@@ -4,6 +4,9 @@ from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
+from contextlib import nullcontext
+
+from tests.support.reference_transfers import landed, stub_reference_store
 from sqlalchemy import text
 
 from app.services.auth_service import AuthService
@@ -70,6 +73,14 @@ VALID_IMPORT = {
     "source_url": "https://ftp.example/gencode.v45.annotation.gtf.gz",
     "extract": "gzip",
 }
+
+
+@pytest.fixture(autouse=True)
+def refs_store(monkeypatch):
+    """The references bucket and no background runs (stub-only swap, owner-approved 2026-12-04)."""
+    monkeypatch.setattr("app.services.reference_imports.ReferenceImports._schedule", staticmethod(lambda op_id: None))
+    with stub_reference_store() as store:
+        yield store
 
 
 @pytest.mark.asyncio
@@ -153,7 +164,7 @@ async def test_import_cancel_route_purges(client, comp_bio_token, configured_ref
         )
     ref_id = init.json()["reference_id"]
 
-    with patch.object(ReferenceDataService, "_delete_blobs", return_value=None):
+    with nullcontext():
         response = await client.post(
             f"/api/references/{ref_id}/import-cancel",
             headers={"Authorization": f"Bearer {comp_bio_token}"},
@@ -182,10 +193,12 @@ async def test_recover_finalize_route_finalizes_stuck_dataset(client, comp_bio_t
             self.size = size
             self.md5_hash = md5_hash
 
-    # The import fixture creates the dataset with gcs_prefix
-    # 'annotation/gencode/v45/' (slugified name+version).
-    fake_blobs = [_FakeBlob(name="annotation/gencode/v45/file.gz", size=10, md5_hash=None)]
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=fake_blobs):
+    # The dataset's gcs_prefix (slugified name+version, then its transfer operation).
+    prefix = (
+        await session.execute(text("SELECT gcs_prefix FROM reference_datasets WHERE id = :id"), {"id": ref_id})
+    ).scalar_one()
+    fake_blobs = [_FakeBlob(name=f"{prefix}file.gz", size=10, md5_hash=None)]
+    with landed(fake_blobs):
         response = await client.post(
             f"/api/references/{ref_id}/recover-finalize",
             headers={"Authorization": f"Bearer {comp_bio_token}"},

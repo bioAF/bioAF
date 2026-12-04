@@ -17,6 +17,9 @@ from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
+from contextlib import nullcontext
+
+from tests.support.reference_transfers import landed, stub_reference_store
 from sqlalchemy import text
 
 from app.models.reference_dataset import ReferenceDataset
@@ -60,6 +63,14 @@ async def configured_refs_bucket(session):
 def _stub_schedule(*, dataset_id, request):
     """Drop-in for the live background scheduler. Returns the sentinel job id."""
     return f"refimport-{dataset_id}-inproc"
+
+
+@pytest.fixture(autouse=True)
+def refs_store(monkeypatch):
+    """The references bucket and no background runs (stub-only swap, owner-approved 2026-12-04)."""
+    monkeypatch.setattr("app.services.reference_imports.ReferenceImports._schedule", staticmethod(lambda op_id: None))
+    with stub_reference_store() as store:
+        yield store
 
 
 @pytest.mark.asyncio
@@ -195,7 +206,7 @@ async def test_cancel_import_purges_reference(session, comp_bio_user, configured
         await session.commit()
     dataset_id = dataset.id
 
-    with patch.object(ReferenceDataService, "_delete_blobs", return_value=None):
+    with nullcontext():
         await ReferenceDataService.cancel_import(
             session, reference_id=dataset_id, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id
         )
@@ -381,7 +392,7 @@ async def test_recover_finalize_lists_gcs_and_finalizes_a_stuck_dataset(session,
             md5_hash="deadbeef" * 4,
         ),
     ]
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=fake_blobs):
+    with landed(fake_blobs):
         result_ds = await ReferenceDataService.recover_finalize(
             session, reference_id=dataset_id, org_id=comp_bio_user.organization_id
         )
@@ -452,7 +463,7 @@ async def test_recover_finalize_raises_when_no_blobs_exist(session, comp_bio_use
         )
         await session.commit()
 
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=[]):
+    with landed([]):
         with pytest.raises(ValidationError, match="no files"):
             await ReferenceDataService.recover_finalize(
                 session, reference_id=dataset.id, org_id=comp_bio_user.organization_id

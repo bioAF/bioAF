@@ -199,6 +199,7 @@ class SourceState:
 
 
 class ImportStorage(Protocol):
+    def build_uri(self, bucket: str, key: str) -> str: ...
     def write_chunk(self, uri: str, data: bytes) -> str: ...
     def read_chunk(self, uri: str, version: str, size: int) -> bytes: ...
     def remove(self, uri: str, version: str) -> None: ...
@@ -609,10 +610,7 @@ class ReferenceImporter:
             logger.warning("Reference import staging cleanup deferred (error_type=%s)", type(exc).__name__)
 
     def _storage_uri(self, key: str) -> str:
-        build = getattr(self._storage, "build_uri", None)
-        if build is not None:
-            return build(self._cfg.gcs_bucket, key)
-        return f"gs://{self._cfg.gcs_bucket}/{key}"
+        return self._storage.build_uri(self._cfg.gcs_bucket, key)
 
     # --- extraction ---------------------------------------------------------------------------
 
