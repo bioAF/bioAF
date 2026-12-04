@@ -3760,6 +3760,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_object_versions.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_observability_provider.py": {
    "category": "no_database",
    "evidence": [],
@@ -5566,6 +5571,15 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_storage_destroy_versions.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_storage_digests.py": {
    "category": "real_commit",
    "evidence": [
@@ -5983,6 +5997,16 @@
     "fixture:db_engine",
     "fixture:session",
     "async_session_factory",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_user_onboarding_without_smtp.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"

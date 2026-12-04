@@ -1074,14 +1074,14 @@ async def _queue_file_checks(record: AsyncSession, bucket_name: str, uris) -> No
         await record.execute(_QUEUE_FILE_CHECKS.bindparams(bucket=bucket_name, uris=sorted(set(uris))))
 
 
-async def _reconcile_files(adapter, bucket_name: str, deadline: float) -> None:
+async def _reconcile_files(adapter, bucket_name: str, deadline: float, uris: list[str] | None = None) -> None:
     """Bring each queued File's ``storage_deleted`` in line with what is readable at its key now.
 
     Nothing readable: the Files still recorded as stored are marked deleted, and remembered as marked
     by this teardown. Readable again (a later deletion exposed a retained version): exactly the Files
     this teardown marked are unmarked. A check that cannot be answered stays pending and is retried
     by a later pass or run; it is never recorded as loss. Works a bounded chunk at a time within the
-    attempt's deadline.
+    attempt's deadline. With ``uris``, only those keys' checks are worked (one deletion unit's own).
     """
     from sqlalchemy import select, update
 
@@ -1097,7 +1097,12 @@ async def _reconcile_files(adapter, bucket_name: str, deadline: float) -> None:
                 (
                     await record.execute(
                         select(Check)
-                        .where(Check.bucket_name == bucket_name, Check.state == "pending", Check.id > last_id)
+                        .where(
+                            Check.bucket_name == bucket_name,
+                            Check.state == "pending",
+                            Check.id > last_id,
+                            *([Check.storage_uri.in_(uris)] if uris is not None else []),
+                        )
                         .order_by(Check.id)
                         .limit(_DELETE_CHUNK)
                     )
@@ -1313,6 +1318,11 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
         await _record_intent(bucket_name, entries, pass_token, operation_id)
         results = await adapter.delete_object_versions(entries)
         await _record_outcomes(bucket_name, results)
+        # The unit's own byte loss is recorded before it ends, so a cancelled destroy never settles
+        # between a confirmed deletion and its File record. Unanswered checks stay pending.
+        deleted = sorted({r.version.uri for r in results if r.outcome is VersionDeleteOutcome.DELETED})
+        if deleted:
+            await _reconcile_files(adapter, bucket_name, deadline, deleted)
         return results
 
     deleted = 0
@@ -1338,7 +1348,6 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
                             refused += 1
                         else:
                             unknown += 1
-                    await _reconcile_files(adapter, bucket_name, deadline)
                 if page.next_page_token is not None and page.next_page_token == token:
                     # A listing that does not advance would loop forever: an error, never "empty".
                     raise RuntimeError("the provider's version listing did not advance")

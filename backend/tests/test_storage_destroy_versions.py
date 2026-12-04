@@ -53,8 +53,7 @@ async def deployed(session, admin_user):
     return admin_user
 
 
-@pytest.fixture
-def s3(mode_adapter_factory, monkeypatch):
+def _s3_store(mode_adapter_factory, monkeypatch):
     adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
     adapter._region = "us-east-1"
     fake = FakeS3(versioning=True)
@@ -67,8 +66,7 @@ def s3(mode_adapter_factory, monkeypatch):
     return adapter, fake, "s3"
 
 
-@pytest.fixture
-def gcs(mode_adapter_factory, monkeypatch):
+def _gcs_store(mode_adapter_factory, monkeypatch):
     adapter = mode_adapter_factory(GcsStorageProvider, mode=ComputeMode.KUBERNETES)
     fake = FakeGcs(versioning=True)
 
@@ -80,9 +78,20 @@ def gcs(mode_adapter_factory, monkeypatch):
     return adapter, fake, "gs"
 
 
+@pytest.fixture
+def s3(mode_adapter_factory, monkeypatch):
+    return _s3_store(mode_adapter_factory, monkeypatch)
+
+
+@pytest.fixture
+def gcs(mode_adapter_factory, monkeypatch):
+    return _gcs_store(mode_adapter_factory, monkeypatch)
+
+
 @pytest.fixture(params=["s3", "gcs"])
-def store(request):
-    return request.getfixturevalue(request.param)
+def store(request, mode_adapter_factory, monkeypatch):
+    make = _s3_store if request.param == "s3" else _gcs_store
+    return make(mode_adapter_factory, monkeypatch)
 
 
 @pytest.fixture(autouse=True)
