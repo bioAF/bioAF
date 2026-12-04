@@ -2,6 +2,7 @@
 
 import { Button } from "@/components/ui/Button";
 import { api } from "@/lib/api";
+import { useResource } from "@/hooks/useResource";
 import { usePermissionGate } from "@/hooks/useInfrastructureActions";
 import type { DeployComponentStatus } from "./InfrastructureSteps";
 
@@ -175,6 +176,55 @@ export function ExistingDeploymentStep({
       <Button className="w-full" onClick={onRetry} disabled={!retryAvailable}>
         Retry deployment
       </Button>
+    </div>
+  );
+}
+
+function isOperationList(value: unknown): value is { operations: SetupOperation[] } {
+  return !!value && typeof value === "object" && Array.isArray((value as { operations?: unknown }).operations);
+}
+
+/**
+ * Recovery inside setup while a deployment request is unconfirmed: the recorded compute deployments,
+ * each opened in the existing operation viewer (same endpoints and permissions as Infrastructure,
+ * which setup cannot reach until it is complete). Listing them never settles the request.
+ */
+export function RecentDeployments({ onView }: { onView: (operationId: number) => void }) {
+  const recent = useResource<{ operations: SetupOperation[] }>("setup:recent-deployments", async (signal) => {
+    const answer = await api.get<unknown>("/api/v1/infrastructure/operations?action=compute_deploy&limit=5", {
+      signal,
+    });
+    if (!isOperationList(answer)) throw new Error("The deployment history could not be read.");
+    return answer;
+  });
+  return (
+    <div data-testid="recent-deployments" className="space-y-2">
+      <p className="text-sm font-medium text-gray-700">Recent deployments</p>
+      {recent.data === undefined && recent.error != null ? (
+        <div className="space-y-2">
+          <p className="text-sm text-gray-600">The deployment history couldn&apos;t be read.</p>
+          <button type="button" onClick={() => void recent.refresh()} className="text-sm text-bioaf-600 hover:underline">
+            Try again
+          </button>
+        </div>
+      ) : recent.data === undefined ? (
+        <p className="text-sm text-gray-500">Loading deployment history.</p>
+      ) : recent.data.operations.length === 0 ? (
+        <p className="text-sm text-gray-600">No deployment is recorded yet.</p>
+      ) : (
+        <ul className="border border-gray-200 rounded divide-y">
+          {recent.data.operations.map((op) => (
+            <li key={op.id} className="flex items-center justify-between px-3 py-2 text-sm">
+              <span>
+                {deploymentStateLabel(op.status)}, {startedAt(op)}
+              </span>
+              <button type="button" onClick={() => onView(op.id)} className="text-bioaf-600 hover:underline">
+                View details
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

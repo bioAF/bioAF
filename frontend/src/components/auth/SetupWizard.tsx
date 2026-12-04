@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import {
   ExistingDeploymentStep,
+  RecentDeployments,
   ResumeSummary,
   deploymentStateLabel,
   isActiveOperation,
@@ -621,14 +622,14 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
       setRecordedDeployment("unknown");
       setError(
         outcome.refusedAttempt
-          ? "This attempt was refused, so bioAF still can't confirm whether your original request started. Check again later, or check Infrastructure."
-          : "bioAF couldn't confirm whether infrastructure deployment started. Trying again is safe: it won't start a second deployment. You can also check Infrastructure.",
+          ? "This attempt was refused, so bioAF still can't confirm whether your original request started. Go Back to review recent deployments and check again."
+          : "bioAF couldn't confirm whether infrastructure deployment started. Trying again is safe: it won't start a second deployment. Go Back to review recent deployments.",
       );
       return false;
     }
     const op = outcome.operation;
     if (op === null || isActiveOperation(op.status) || op.status === "succeeded") return true;
-    setError(`${deploymentSummary(op)} See Infrastructure for what happened before trying again.`);
+    setError(`${deploymentSummary(op)} Go Back to see its details and retry.`);
     return false;
   };
 
@@ -710,7 +711,7 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         setRecordedDeployment(await readDeployment(undefined, deployOperationId));
       } catch (readError) {
         logError("rereading the accepted deployment", readError);
-        setError("bioAF still couldn't read the deployment's status. Try again, or check Infrastructure.");
+        setError("bioAF still couldn't read the deployment's status. Try again, or review the recent deployments below.");
       }
       return;
     }
@@ -1042,9 +1043,10 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         <div data-testid="deployment-unconfirmed" className="space-y-4">
           <p className="text-sm text-gray-700">
             bioAF couldn&apos;t confirm whether an infrastructure deployment was started, so it won&apos;t
-            say nothing was deployed. Check again, or see Infrastructure.
+            say nothing was deployed. Check again, or review the recent deployments below.
           </p>
           <Button onClick={submit(recheckDeployment)}>Check again</Button>
+          <RecentDeployments onView={setViewingOperation} />
         </div>
       )}
 

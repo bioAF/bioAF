@@ -426,3 +426,33 @@ test("a later attempt whose Terraform initialization would fail never discards t
   await waitFor(() => expect(deployRequests(requests)).toHaveLength(5));
   expect(new Set(deployRequests(requests).map(idempotencyKey)).size).toBe(1);
 });
+
+test("while a request is unconfirmed, recent deployments open in the operation viewer inside setup", async () => {
+  const user = userEvent.setup();
+  let sent = false;
+  const { requests } = server([
+    [
+      "/api/v1/infrastructure/stack/deploy-background",
+      () => {
+        sent = true;
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+    ["/api/v1/infrastructure/operations/91", { json: op("failed", 91) }],
+    ["/api/v1/infrastructure/operations", () => ({ json: { operations: sent ? [op("failed", 91)] : [] } })],
+  ]);
+  render(<SetupWizard mode="resume" onComplete={() => {}} />);
+  await requestDeployment(user);
+  await screen.findByText(/Go Back to review recent deployments/);
+  expect(screen.queryByText(/check Infrastructure/i)).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Back" }));
+
+  const recent = await screen.findByTestId("recent-deployments");
+  await waitFor(() => expect(recent).toHaveTextContent(/Failed/));
+  await user.click(within(recent).getByRole("button", { name: "View details" }));
+
+  expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  expect(requests.some((r) => r.url.includes("/api/v1/infrastructure/operations/91"))).toBe(true);
+  // Viewing history never settles the request.
+  expect(screen.getByTestId("deployment-unconfirmed")).toBeInTheDocument();
+});
