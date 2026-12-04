@@ -907,11 +907,6 @@ class S3StorageProvider(StorageProvider):
         creds = await self._get_credentials()
         await storage_workers.run("bucket delete", self._s3_delete_bucket, bucket_name, creds)
 
-    def native_upload_client(self, credentials=None):
-        """Raw synchronous boto3 S3 client (transitional escape hatch), mirroring the
-        GCS adapter's native_upload_client for the reference-data upload helpers."""
-        return self._get_s3_client(credentials)
-
     async def list_lifecycle_policies(self, prefix: str) -> list[dict]:
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._s3_list_lifecycle_policies, prefix, creds)

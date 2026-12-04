@@ -10,7 +10,6 @@ import { getToken } from "@/lib/auth";
 import { endSession, startSession } from "@/lib/session";
 import { clearMaintenance, getMaintenance } from "@/lib/maintenance";
 import { permissionsCache } from "@/hooks/permissionsCache";
-import { uploadFileResumable } from "@/lib/resumableUpload";
 
 const realFetch = global.fetch;
 const realXhr = global.XMLHttpRequest;
@@ -670,18 +669,6 @@ describe("external uploads keep their own protocol", () => {
     await new Promise((r) => setTimeout(r, 0));
     lastXhr().respond(401, "<Error>AccessDenied</Error>");
     expect(await call).toBeInstanceOf(Error);
-    expect(getToken()).toBe("live.jwt");
-    expect(mockNavigateToLogin).not.toHaveBeenCalled();
-  });
-
-  test("a resumable session PUT carries no bioAF credential and a storage 401 keeps the session", async () => {
-    global.fetch = jest.fn(async () => ({
-      status: 401,
-      statusText: "Unauthorized",
-      headers: { get: () => null },
-    })) as unknown as typeof fetch;
-    await expect(uploadFileResumable("https://storage.example.com/session", file())).rejects.toThrow();
-    expect(headersOf(lastFetch().init).Authorization).toBeUndefined();
     expect(getToken()).toBe("live.jwt");
     expect(mockNavigateToLogin).not.toHaveBeenCalled();
   });
