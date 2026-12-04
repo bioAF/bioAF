@@ -293,6 +293,8 @@ async def test_a_refused_destination_fails_the_import_with_a_plain_reason(
     [
         {"source_url": "https://user:pw@ftp.example.org/x.fa"},
         {"source_url": "file:///etc/passwd"},
+        {"source_url": "https:no-host"},
+        {"source_url": "https://[bad-ipv6/x"},
         {"expected_files": ["../escape"]},
         {"expected_files": ["a.fa", "A.FA"]},
     ],

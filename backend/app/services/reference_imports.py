@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from urllib.parse import urlsplit
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import or_, select, update
@@ -464,7 +465,11 @@ class ReferenceImports:
         await require_writes_open(session)
         for url in filter(None, (request.source_url, request.source_md5_url)):
             origin = origin_of(url)
-            if origin is None or origin[0] not in ("http", "https") or not origin[1] or "@" in url.split("/")[2]:
+            try:
+                userinfo = urlsplit(url).username is not None or urlsplit(url).password is not None
+            except ValueError:
+                userinfo = True
+            if origin is None or origin[0] not in ("http", "https") or not origin[1] or userinfo:
                 raise FetchRefused("Only public http:// or https:// URLs without credentials in them can be imported.")
         if request.extract in ("none", "gzip"):
             name = _filename_from_url(request.source_url)
