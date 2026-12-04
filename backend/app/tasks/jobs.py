@@ -460,18 +460,18 @@ def _upload_session_reconcile() -> Iteration:
     return iteration
 
 
-def _lab_document_digests() -> Iteration:
-    """Read the MD5 of received Lab Document uploads storage reported none for (an S3 multipart
-    object), from the received version, so they can be saved. Its own job: reading a large document
-    never delays settlement."""
-    from app.services.lab_document_upload_service import LabDocumentUploadService
+def _upload_digests() -> Iteration:
+    """Read the MD5 of received Lab Document and Reference Dataset uploads storage reported none for
+    (an S3 multipart object), from the received version, so they can be saved. Its own job: reading
+    a large object never delays settlement, and each purpose reads in its own lane."""
+    from app.services.upload_digests import record_due_digests
 
     factory = _factory()
 
     async def iteration() -> None:
-        recorded = await LabDocumentUploadService.record_due_digests(factory)
+        recorded = await record_due_digests(factory)
         if recorded:
-            logger.info("Lab document digests: recorded %d", recorded)
+            logger.info("Upload digests: recorded %d", recorded)
 
     return iteration
 
@@ -589,7 +589,7 @@ PERIODIC_JOBS: list[PeriodicJob] = [
         MINUTE,
         "Upload settlement check error: %s",
     ),
-    _job("lab-document-digests", _lab_document_digests, MINUTE, MINUTE, "Lab document digest error: %s"),
+    _job("upload-digests", _upload_digests, MINUTE, MINUTE, "Upload digest error: %s"),
     # Soon after start (never on the startup path), then hourly so a failure is retried and stays visible.
     _job(
         "foundation-bucket-guard",

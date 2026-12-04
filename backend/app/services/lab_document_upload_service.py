@@ -19,7 +19,7 @@ import logging
 import os
 import socket
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import NoReturn
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.models import UploadedPart, UploadSessionGrant
 from app.exceptions import ConflictError, DomainError, NotFoundError, StateError, ValidationError
 from app.models.upload_checkpoint import UploadCheckpoint
+from app.services import upload_digests as _shared_digests
 from app.services.outbound_destination import is_public_address
 from app.platform.platform_config_service import PlatformConfigService
 
@@ -139,17 +140,12 @@ DOCUMENT_UPLOAD_CONTRACT = 2
 
 # A document is saved only with the MD5 of exactly the stored bytes. When storage reports none (an S3
 # multipart object, a GCS object without md5Hash), bioAF reads the received version: inline at
-# completion up to this size, otherwise in the lab-document-digests job while the page keeps checking.
+# completion up to this size, otherwise in the upload-digests job while the page keeps checking.
 INLINE_DIGEST_MAX_BYTES = 64 * 1024 * 1024
-# A read that fails is retried with growing waits; after this many attempts the upload ends unsaved.
-MAX_DIGEST_ATTEMPTS = 5
-# A reader owns an upload's MD5 read for this long, extended while the read makes progress. Another
-# reader may take over only once it lapses (a crashed process), and a stale reader's outcome is ignored.
-DIGEST_LEASE = timedelta(minutes=10)
-
-
-def _digest_retry_delay(attempts: int) -> timedelta:
-    return timedelta(minutes=min(2**attempts, 30))
+# Retry bound and reader lease: the shared checksum owner's (app/services/upload_digests.py).
+MAX_DIGEST_ATTEMPTS = _shared_digests.MAX_DIGEST_ATTEMPTS
+DIGEST_LEASE = _shared_digests.DIGEST_LEASE
+_digest_retry_delay = _shared_digests.digest_retry_delay
 
 
 _UNKNOWN_UPLOAD = "Upload not found"
@@ -404,18 +400,11 @@ class LabDocumentUploadService:
     @staticmethod
     def trusted_md5(checkpoint: UploadCheckpoint) -> str | None:
         """The MD5 of exactly the received bytes: storage's own trustworthy report, or bioAF's read."""
-        return checkpoint.source_native_md5 or checkpoint.source_streamed_md5
+        return _shared_digests.trusted_md5(checkpoint)
 
     @staticmethod
     def checksum_state(checkpoint: UploadCheckpoint) -> str | None:
-        # A failure outranks an MD5 recorded earlier: those bytes are not what would be saved.
-        if checkpoint.last_error_category == "checksum_failed":
-            return "failed"
-        if LabDocumentUploadService.trusted_md5(checkpoint):
-            return "verified"
-        if checkpoint.stage == "received":
-            return "pending"
-        return None
+        return _shared_digests.checksum_state(checkpoint)
 
     @staticmethod
     async def confirm_checksum(session_factory, org_id: int, user_id: int, token: str) -> None:
@@ -1111,189 +1100,42 @@ class LabDocumentUploadService:
         return True
 
     # --- MD5 of received uploads storage did not report ----------------------
+    #
+    # The shared checksum owner (app/services/upload_digests.py) holds the rules; these names stay
+    # for the document flow's callers.
 
     @staticmethod
     async def record_due_digests(session_factory, *, limit: int = 5) -> int:
-        """Read the MD5 of received document uploads whose storage reported none, from exactly the
-        version received, so they can be saved. A failed read is retried with growing waits; bytes
-        that changed or vanished, or a read that keeps failing, end the upload unsaved."""
-        from app.adapters.registry import get_storage_adapter
+        from app.services import upload_digests
 
-        now = datetime.now(UTC)
-        async with session_factory() as session:
-            due = (
-                (
-                    await session.execute(
-                        select(UploadCheckpoint.id)
-                        .where(
-                            UploadCheckpoint.purpose == "lab_document",
-                            UploadCheckpoint.stage == "received",
-                            UploadCheckpoint.digest_due_at.is_not(None),
-                            UploadCheckpoint.digest_due_at <= now,
-                        )
-                        .order_by(UploadCheckpoint.digest_due_at)
-                        .limit(limit)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-        recorded = 0
-        adapter = get_storage_adapter()
-        for token in due:
-            recorded += await LabDocumentUploadService._record_digest(session_factory, adapter, token)
-        return recorded
+        return await upload_digests.record_due_digests(session_factory, limit=limit)
 
     @staticmethod
     async def _claim_digest(session_factory, token: str) -> int | None:
-        """Take sole ownership of the next read of this upload's MD5, or None when it is not due,
-        already known, or another reader holds it. One conditional statement, so the background job
-        and an inline completion never read the same upload at once. Each claim counts as an
-        attempt and holds a lease that the read extends while it makes progress."""
-        from sqlalchemy import or_, update
+        from app.services import upload_digests
 
-        now = datetime.now(UTC)
-        async with session_factory() as session:
-            claimed = await session.scalar(
-                update(UploadCheckpoint)
-                .where(
-                    UploadCheckpoint.id == token,
-                    UploadCheckpoint.purpose == "lab_document",
-                    UploadCheckpoint.stage == "received",
-                    UploadCheckpoint.source_native_md5.is_(None),
-                    UploadCheckpoint.source_streamed_md5.is_(None),
-                    or_(UploadCheckpoint.digest_due_at.is_(None), UploadCheckpoint.digest_due_at <= now),
-                )
-                .values(attempts=UploadCheckpoint.attempts + 1, digest_due_at=now + DIGEST_LEASE)
-                .returning(UploadCheckpoint.attempts)
-            )
-            await session.commit()
-        return claimed
+        return await upload_digests.claim_digest(session_factory, token)
 
     @staticmethod
     def _owned_by(token: str, claim: int):
-        """The conditions under which a reader's outcome may still be written: its claim is the
-        current one and no MD5 has been recorded."""
-        return (
-            UploadCheckpoint.id == token,
-            UploadCheckpoint.stage == "received",
-            UploadCheckpoint.attempts == claim,
-            UploadCheckpoint.source_native_md5.is_(None),
-            UploadCheckpoint.source_streamed_md5.is_(None),
-        )
+        from app.services import upload_digests
+
+        return upload_digests.owned_by(token, claim)
 
     @staticmethod
     async def _record_digest(session_factory, adapter, token: str) -> int:
-        """Claim, read and record the MD5 of exactly the received version. Returns 1 when recorded.
+        from app.services import upload_digests
 
-        Reads with no session held. Every outcome (the MD5, a retry, a failure) is written by one
-        conditional statement that requires this reader's claim and no recorded MD5, so a stale
-        reader can neither overwrite nor invalidate a result another reader recorded."""
-        from sqlalchemy import update
-
-        from app.adapters.models import ObjectChanged, ObjectIdentity, StorageObjectNotFound
-
-        claim = await LabDocumentUploadService._claim_digest(session_factory, token)
-        if claim is None:
-            return 0
-        async with session_factory() as session:
-            checkpoint = await session.get(UploadCheckpoint, token)
-            uri, version = checkpoint.source_uri, checkpoint.source_version
-            size, expected = checkpoint.source_observed_size, checkpoint.expected_size
-        owned = LabDocumentUploadService._owned_by(token, claim)
-        last_renewal = datetime.now(UTC)
-
-        async def renew_lease(_bytes_done: int) -> None:
-            nonlocal last_renewal
-            now = datetime.now(UTC)
-            if now - last_renewal < DIGEST_LEASE / 10:
-                return
-            last_renewal = now
-            async with session_factory() as session:
-                await session.execute(update(UploadCheckpoint).where(*owned).values(digest_due_at=now + DIGEST_LEASE))
-                await session.commit()
-
-        native = None
-        try:
-            if version is None or size is None:
-                # Never observed (a server-side import): observe it now, then read that version.
-                identity = await adapter.object_identity(uri)
-                native = identity.native_md5
-            else:
-                identity = ObjectIdentity(uri=uri, size_bytes=size, version=version)
-            if expected is not None and identity.size_bytes != expected:
-                raise ObjectChanged(uri)
-            md5_hex = native or (await adapter.stream_md5(identity, on_progress=renew_lease)).hex
-        except (ObjectChanged, StorageObjectNotFound):
-            logger.warning("Document upload %s changed or vanished before it was read; not saved", token)
-            await LabDocumentUploadService._fail_checksum(session_factory, token, owned=owned)
-            return 0
-        except Exception as exc:
-            logger.warning("Document checksum read deferred (error_type=%s)", type(exc).__name__)
-            await LabDocumentUploadService._defer_digest(session_factory, token, claim)
-            return 0
-        values: dict = {
-            "source_observed_size": identity.size_bytes,
-            "source_version": identity.version,
-            "digest_due_at": None,
-        }
-        values["source_native_md5" if native else "source_streamed_md5"] = md5_hex
-        async with session_factory() as session:
-            # Any reader of the pinned version computes the same MD5, so a success needs only that
-            # none is recorded yet; failures, by contrast, need the current claim.
-            result = await session.execute(
-                update(UploadCheckpoint)
-                .where(
-                    UploadCheckpoint.id == token,
-                    UploadCheckpoint.stage == "received",
-                    UploadCheckpoint.source_version.is_(None) | (UploadCheckpoint.source_version == identity.version),
-                    UploadCheckpoint.source_native_md5.is_(None),
-                    UploadCheckpoint.source_streamed_md5.is_(None),
-                )
-                .values(**values)
-            )
-            await session.commit()
-        return result.rowcount or 0
+        return await upload_digests.record_digest(session_factory, adapter, token)
 
     @staticmethod
     async def _defer_digest(session_factory, token: str, claim: int) -> None:
-        """This reader's read failed for an operational reason: try again later, or end the upload
-        unsaved once it has used every attempt. Nothing happens if the claim is stale."""
-        from sqlalchemy import update
+        from app.services import upload_digests
 
-        if claim >= MAX_DIGEST_ATTEMPTS:
-            owned = LabDocumentUploadService._owned_by(token, claim)
-            await LabDocumentUploadService._fail_checksum(session_factory, token, owned=owned)
-            return
-        async with session_factory() as session:
-            await session.execute(
-                update(UploadCheckpoint)
-                .where(*LabDocumentUploadService._owned_by(token, claim))
-                .values(digest_due_at=datetime.now(UTC) + _digest_retry_delay(claim))
-            )
-            await session.commit()
+        await upload_digests.defer_digest(session_factory, token, claim)
 
     @staticmethod
     async def _fail_checksum(session_factory, token: str, *, owned=None) -> None:
-        """End a received upload unsaved: its bytes cannot be confirmed. Settlement removes them.
+        from app.services import upload_digests
 
-        A reader passes ``owned`` (its claim, and no MD5 recorded), so a stale read never fails an
-        upload another reader verified. Filing passes nothing: it found the verified bytes changed."""
-        from sqlalchemy import update
-
-        now = datetime.now(UTC)
-        where = owned or (UploadCheckpoint.id == token, UploadCheckpoint.stage == "received")
-        async with session_factory() as session:
-            await session.execute(
-                update(UploadCheckpoint)
-                .where(*where)
-                .values(
-                    stage="cancelling",
-                    cancel_from_stage="received",
-                    last_error_category="checksum_failed",
-                    cancel_requested_at=now,
-                    next_reconcile_at=now,
-                    digest_due_at=None,
-                )
-            )
-            await session.commit()
+        await upload_digests.fail_checksum(session_factory, token, owned=owned)
