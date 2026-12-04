@@ -44,8 +44,15 @@ beforeEach(() => {
   mockPost.mockResolvedValue({});
   mockPut.mockResolvedValue({});
   // The saved cloud settings are read (here: none saved) before the credentials step can save.
+  // A GCP install: the bootstrap status names its cloud (setup never assumes one).
   (api.get as jest.Mock).mockImplementation((url: string) =>
-    Promise.resolve(String(url).includes("/api/v1/settings/") ? {} : undefined),
+    Promise.resolve(
+      String(url).includes("/api/v1/settings/")
+        ? {}
+        : String(url).includes("/api/bootstrap/status")
+          ? { cloud_provider: "gcp" }
+          : undefined,
+    ),
   );
   localStorage.clear();
 });

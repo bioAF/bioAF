@@ -221,3 +221,50 @@ test("a refusal the server answered means nothing was created", async () => {
 
   expect(await screen.findByText(/could not be started, so nothing has been created/)).toBeInTheDocument();
 });
+
+test("after an unconfirmed deploy, going back never offers a deferral that claims nothing was deployed", async () => {
+  const user = userEvent.setup();
+  let sent = false;
+  server([
+    [
+      "/api/v1/infrastructure/stack/deploy-background",
+      () => {
+        sent = true;
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+    [
+      "/api/v1/infrastructure/operations",
+      () => (sent ? { status: 500, json: { detail: "boom" } } : { json: { operations: [] } }),
+    ],
+  ]);
+  render(<SetupWizard mode="resume" onComplete={() => {}} />);
+  await requestDeployment(user);
+  await screen.findByText(/couldn't confirm whether infrastructure deployment started/);
+
+  await user.click(screen.getByRole("button", { name: "Back" }));
+  await screen.findByRole("heading", { name: "Infrastructure" });
+  expect(screen.getByTestId("deployment-unconfirmed")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /do this later/i })).not.toBeInTheDocument();
+  expect(screen.queryByText(/Nothing has been deployed/)).not.toBeInTheDocument();
+});
+
+test("a deploy whose answer was lost but which was recorded as failed is presented as failed", async () => {
+  const user = userEvent.setup();
+  let applied = false;
+  server([
+    [
+      "/api/v1/infrastructure/stack/deploy-background",
+      () => {
+        applied = true;
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+    ["/api/v1/infrastructure/operations", () => ({ json: { operations: applied ? [op("failed")] : [] } })],
+  ]);
+  render(<SetupWizard mode="resume" onComplete={() => {}} />);
+  await requestDeployment(user);
+
+  expect(await screen.findByText(/didn't finish \(Failed\)/)).toBeInTheDocument();
+  expect(screen.queryByText(/couldn't confirm whether/)).not.toBeInTheDocument();
+});

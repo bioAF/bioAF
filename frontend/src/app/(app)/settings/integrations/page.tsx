@@ -7,7 +7,7 @@ import { SmtpSettingsContent } from "@/components/settings/SmtpSettingsContent";
 import { SlackSettingsContent } from "@/components/settings/SlackSettingsContent";
 import { LlmSettingsContent } from "@/components/settings/LlmSettingsContent";
 import { useStackOptions } from "@/hooks/useStackOptions";
-import { Button } from "@/components/ui/Button";
+import { ProviderUnknown } from "@/components/shared/ProviderUnknown";
 import { Card } from "@/components/ui/Card";
 
 type Tab = "cloud" | "gcp" | "aws" | "smtp" | "slack" | "seqera" | "llms";
@@ -80,19 +80,7 @@ export default function IntegrationsPage() {
 
       {activeTab === "cloud" && (
         <Card className="max-w-2xl">
-          <div data-testid="cloud-provider-unknown" className="space-y-3">
-            {providerFailed ? (
-              <>
-                <p className="text-sm text-gray-700">
-                  bioAF couldn&apos;t confirm which cloud this installation runs on, so its cloud
-                  settings are not shown.
-                </p>
-                <Button onClick={retry}>Retry</Button>
-              </>
-            ) : (
-              <p className="text-sm text-gray-500">Checking which cloud this installation runs on.</p>
-            )}
-          </div>
+          <ProviderUnknown failed={providerFailed} onRetry={retry} />
         </Card>
       )}
       {activeTab === "gcp" && <GcpSettingsContent />}

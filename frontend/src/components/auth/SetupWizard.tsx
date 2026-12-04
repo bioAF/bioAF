@@ -3,6 +3,8 @@
 import { useConfirm } from "@/hooks/useConfirm";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { knownProvider, providerLabel } from "@/lib/cloudProvider";
+import { ProviderUnknown } from "@/components/shared/ProviderUnknown";
 import { useResource } from "@/hooks/useResource";
 import { useSubmitGuard } from "@/hooks/useSubmitGuard";
 import { logError } from "@/lib/errorReporting";
@@ -25,6 +27,7 @@ import {
   ResumeSummary,
   deploymentStateLabel,
   isActiveOperation,
+  deploymentSummary,
   readDeployment,
   type SetupOperation,
 } from "@/components/auth/setup/ResumeSteps";
@@ -125,20 +128,23 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
   // useStackOptions here: that endpoint needs an authenticated, permissioned session and only
   // fetches once at mount, but during first-run setup there is no admin yet. bootstrap/status is
   // the unauthenticated gate the /setup page already hits, so it is available before the wizard
-  // creates an admin. Fails safe to "gcp", so a GCP install renders exactly as before.
+  // creates an admin. The shared provider policy applies: until it names a provider (still
+  // loading, or the read failed) the provider is unknown, never a default.
   const status = useResource<{ cloud_provider?: string }>("setup:bootstrap-status", (signal) =>
     api.get<{ cloud_provider?: string }>("/api/bootstrap/status", { signal }),
   );
-  const cloudProvider = status.data?.cloud_provider || "gcp";
+  const cloudProvider = knownProvider(status.data?.cloud_provider);
+  const providerUnknown = cloudProvider === null;
   // The credentials step (index 3) is the only cloud-specific step; everything else is shared.
   const isAws = cloudProvider === "aws";
-  const cloudLabel = isAws ? "AWS" : "GCP";
+  const isGcp = cloudProvider === "gcp";
+  const cloudLabel = providerLabel(cloudProvider);
   const credentialsStepLabel = `${cloudLabel} Credentials`;
   const displaySteps = STEPS.map((label, i) => (i === 3 ? credentialsStepLabel : label));
-  // Provider-appropriate stack labels (GCP -> GKE+GCS, AWS -> EKS+S3).
-  const k8sStackLabel = isAws ? "Kubernetes + S3" : "Kubernetes + GCS";
-  const k8sComputeLabel = isAws ? "Kubernetes (EKS)" : "Kubernetes (GKE)";
-  const k8sStorageLabel = isAws ? "S3" : "GCS";
+  // Provider-appropriate stack labels (GCP -> GKE+GCS, AWS -> EKS+S3); neutral while unknown.
+  const k8sStackLabel = isAws ? "Kubernetes + S3" : isGcp ? "Kubernetes + GCS" : "Kubernetes + object storage";
+  const k8sComputeLabel = isAws ? "Kubernetes (EKS)" : isGcp ? "Kubernetes (GKE)" : "Kubernetes";
+  const k8sStorageLabel = isAws ? "S3" : isGcp ? "GCS" : "object storage";
 
   // Steps the user has already moved past at least once, and the inputs each was last submitted
   // with: a Forward affordance, and a re-submit of unchanged values skips the backend call.
@@ -165,7 +171,7 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
   const [metricsChosenElsewhere, setMetricsChosenElsewhere] = useState(false);
 
   // Step 3: cloud credentials. Mirror what the installer persisted, read once authenticated.
-  const gcp = useGcpCredentials(step >= 3 && !isAws ? `setup:gcp-settings:${step}` : null);
+  const gcp = useGcpCredentials(step >= 3 && isGcp ? `setup:gcp-settings:${step}` : null);
   const aws = useAwsCredentials(step >= 3 && isAws ? `setup:aws-settings:${step}` : null);
 
   // Step 4: SMTP
@@ -248,7 +254,17 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
   }, [saved.data]);
 
   const [viewingOperation, setViewingOperation] = useState<number | null>(null);
-  const deployment = saved.data?.deployment ?? null;
+  // What this session has learned from the operation owner since the saved setup was read: a
+  // deployment it recorded (or none), or "unknown" when a deploy request's outcome could not be
+  // confirmed. It outranks the saved read, so navigating back can never turn an unconfirmed
+  // deployment into "nothing has been deployed".
+  const [recordedDeployment, setRecordedDeployment] = useState<SetupOperation | null | "unknown" | undefined>(
+    undefined,
+  );
+  const deployment =
+    recordedDeployment === undefined || recordedDeployment === "unknown"
+      ? (saved.data?.deployment ?? null)
+      : recordedDeployment;
   const enabledComponents = saved.data?.enabledComponents ?? [];
 
   // --- Completion: advances only once the server confirms it ---
@@ -259,7 +275,8 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
   const [queuedComponents, setQueuedComponents] = useState<string[]>([]);
   const batchSent = useRef(false);
   // Without the deployment history, whether infrastructure already exists is unknown.
-  const deploymentUnknown = resume && saved.data !== undefined && !saved.data.historyKnown;
+  const historyUnknown = resume && saved.data !== undefined && !saved.data.historyKnown;
+  const deploymentUnknown = historyUnknown || recordedDeployment === "unknown";
 
   const completeSetup = async (): Promise<boolean> => {
     setCompletionFailed(false);
@@ -517,6 +534,7 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
   // state instead of announcing a deployment.
   const [infraDeferred, setInfraDeferred] = useState(false);
   const handleDoInfraLater = async () => {
+    if (deploymentUnknown) return; // a deferral never claims nothing exists while that is unknown
     if (await completeSetup()) {
       setInfraDeferred(true);
       setStep(8);
@@ -528,8 +546,21 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
   const deployKey = useRef<string | null>(null);
   const [deployOperationId, setDeployOperationId] = useState<number | null>(null);
 
+  /** The server accepted a deployment: record it as this session's known deployment. */
+  const acceptDeployment = (accepted: { operation_id?: number } | undefined) => {
+    const id = typeof accepted?.operation_id === "number" ? accepted.operation_id : null;
+    setDeployOperationId(id);
+    setRecordedDeployment(
+      id === null
+        ? "unknown"
+        : { id, action: "compute_deploy", status: "accepted", accepted_at: new Date().toISOString() },
+    );
+  };
+
   const handleSelectStack = async () => {
-    if (deploymentUnknown) return; // never start infrastructure without knowing what exists
+    // Never start infrastructure without knowing what exists. After an unconfirmed request, sending
+    // it again with its kept idempotency key is safe: it cannot start a second deployment.
+    if (historyUnknown || (recordedDeployment === "unknown" && deployKey.current === null)) return;
     // The most expensive and least reversible action in the product, and it was
     // an ordinary primary button. Re-typing a six-character setup code, two steps
     // earlier, got a full confirmation dialog.
@@ -570,7 +601,7 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         { idempotencyKey: deployKey.current },
       );
       deployKey.current = null;
-      setDeployOperationId(typeof accepted?.operation_id === "number" ? accepted.operation_id : null);
+      acceptDeployment(accepted);
       // Bootstrap completion is deferred until after the user has submitted
       // their component selections, so an interrupted wizard does not look
       // "complete" while still half-configured.
@@ -606,20 +637,36 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     try {
       const recorded = await readDeployment(undefined, null);
       const known = deployment?.id ?? null;
-      if (recorded && recorded.id !== known && (isActiveOperation(recorded.status) || recorded.status === "succeeded")) {
+      if (recorded && recorded.id !== known) {
+        // The request was recorded: its state is known, whatever it is.
         deployKey.current = null;
         retryKey.current = null;
         setDeployOperationId(recorded.id);
+        setRecordedDeployment(recorded);
         saved.refresh();
-        return true;
+        if (isActiveOperation(recorded.status) || recorded.status === "succeeded") return true;
+        setError(`${deploymentSummary(recorded)} See Infrastructure for what happened before trying again.`);
+        return false;
       }
     } catch (readError) {
       logError("reading the deployment history after a failed deploy request", readError);
     }
+    setRecordedDeployment("unknown");
     setError(
       "bioAF couldn't confirm whether infrastructure deployment started. Trying again is safe: it won't start a second deployment. You can also check Infrastructure.",
     );
     return false;
+  };
+
+  /** Read the recorded deployment again after an unconfirmed outcome. */
+  const recheckDeployment = async () => {
+    setError("");
+    try {
+      setRecordedDeployment(await readDeployment(undefined, null));
+    } catch (readError) {
+      logError("rereading the deployment history", readError);
+      setError("bioAF still couldn't read the deployment history. Try again, or check Infrastructure.");
+    }
   };
 
   // One key per explicit retry, kept while its answer is unknown so a resend cannot start another.
@@ -641,7 +688,7 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         { idempotencyKey: retryKey.current },
       );
       retryKey.current = null;
-      setDeployOperationId(typeof accepted?.operation_id === "number" ? accepted.operation_id : null);
+      acceptDeployment(accepted);
       saved.refresh();
       setStep(7);
     } catch (e) {
@@ -889,7 +936,14 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         />
       )}
 
-      {step === 3 && !isAws && <GcpCredentialsStep gcp={gcp} onSave={submit(saveCredentials)} onSkip={() => setStep(4)} />}
+      {step === 3 && providerUnknown && (
+        <ProviderUnknown failed={status.error != null} onRetry={() => void status.refresh()}>
+          <button onClick={() => setStep(4)} className="w-full text-gray-500 text-sm hover:text-gray-700">
+            Do this later
+          </button>
+        </ProviderUnknown>
+      )}
+      {step === 3 && isGcp && <GcpCredentialsStep gcp={gcp} onSave={submit(saveCredentials)} onSkip={() => setStep(4)} />}
 
       {step === 3 && isAws && <AwsCredentialsStep aws={aws} onSave={submit(saveCredentials)} onSkip={() => setStep(4)} />}
 
@@ -918,17 +972,27 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         />
       )}
 
-      {step === 5 && deploymentUnknown && !deployment && (
+      {step === 5 && historyUnknown && !deployment && recordedDeployment !== "unknown" && (
         <div className="space-y-4">
           <p className="text-sm text-gray-700">Your saved setup couldn&apos;t be loaded.</p>
           <Button onClick={() => saved.refresh()}>Try again</Button>
         </div>
       )}
 
+      {step === 5 && recordedDeployment === "unknown" && (
+        <div data-testid="deployment-unconfirmed" className="space-y-4">
+          <p className="text-sm text-gray-700">
+            bioAF couldn&apos;t confirm whether an infrastructure deployment was started, so it won&apos;t
+            say nothing was deployed. Check again, or see Infrastructure.
+          </p>
+          <Button onClick={submit(recheckDeployment)}>Check again</Button>
+        </div>
+      )}
+
       {step === 5 && !deploymentUnknown && !(deployment && deployment.status !== "succeeded") && (
         <InfrastructureDecisionStep
           cloudLabel={cloudLabel}
-          configured={isAws ? aws.awsConfigured : gcp.gcpConfigured}
+          configured={isAws ? aws.awsConfigured : isGcp && gcp.gcpConfigured}
           // Compute already deployed: never create the stack again, go to the saved components.
           onSetUp={() => setStep(deployment?.status === "succeeded" ? 7 : 6)}
           onLater={submit(handleDoInfraLater)}

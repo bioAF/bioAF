@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { isAuthenticated } from "@/lib/auth";
 import { api } from "@/lib/api";
+import { knownProvider } from "@/lib/cloudProvider";
 import { onSessionReset, sessionGeneration } from "@/lib/session";
 
 // One selectable compute+storage stack with provider-appropriate labels. Mirrors
@@ -99,7 +100,7 @@ export function useStackOptions() {
       const request: Promise<boolean> = api
         .get<StackOptionsResponse>("/api/v1/infrastructure/stack-options")
         .then((resp) => {
-          if (current() && resp && typeof resp.cloud_provider === "string" && Array.isArray(resp.options)) {
+          if (current() && resp && knownProvider(resp.cloud_provider) !== null && Array.isArray(resp.options)) {
             cached = resp;
             return true;
           }

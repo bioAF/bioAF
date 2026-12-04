@@ -23,8 +23,13 @@ function mockFetchResponse(status: number, body: unknown) {
 beforeEach(() => {
   mockFetch.mockReset();
   // The saved cloud settings are read (here: none saved) before the credentials step can save.
+  // A GCP install: the bootstrap status names its cloud (setup never assumes one).
   mockFetch.mockImplementation((url: string) =>
-    String(url).includes("/api/v1/settings/") ? Promise.resolve(fakeResponse({ json: {} })) : undefined,
+    String(url).includes("/api/v1/settings/")
+      ? Promise.resolve(fakeResponse({ json: {} }))
+      : String(url).includes("/api/bootstrap/status")
+        ? Promise.resolve(fakeResponse({ json: { cloud_provider: "gcp" } }))
+        : undefined,
   );
   localStorage.clear();
 });
