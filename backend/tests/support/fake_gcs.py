@@ -93,10 +93,15 @@ class FakeBucket:
             blobs.sort(key=lambda b: (b.name, -(b.generation or 0)))
         if page_size is None:
             return blobs[:max_results] if max_results is not None else blobs
-        start = int(page_token or 0)
-        return _Pages(
-            blobs[start : start + page_size], str(start + page_size) if start + page_size < len(blobs) else None
-        )
+        # Like the service, a token resumes after the last entry returned, so entries deleted
+        # meanwhile never shift what the next page holds.
+        if page_token:
+            last_name, last_gen = page_token.rsplit("#", 1)
+            order = (last_name, -int(last_gen))
+            blobs = [b for b in blobs if (b.name, -(b.generation or 0)) > order]
+        page = blobs[:page_size]
+        more = len(blobs) > page_size
+        return _Pages(page, f"{page[-1].name}#{page[-1].generation}" if more else None)
 
 
 class _Pages(list):

@@ -1,0 +1,336 @@
+"""Destroy Storage removes every stored version, through the real adapters (versioned teardown).
+
+The reported AWS failure: emptying a versioned S3 bucket deleted only current keys (adding delete
+markers), left every historical version, and Terraform then failed with BucketNotEmpty. These run
+the normal destroy operation against stateful S3 and GCS fakes: historical versions, delete
+markers, null versions and several pages are all removed and emptiness is confirmed before
+Terraform. A refused or unconfirmed deletion stops with exact confirmed progress, uploads stay
+paused, and a File is marked deleted only when its current bytes were confirmed deleted.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import text
+
+from app.adapters.storage import versions as version_helpers
+from app.adapters.storage.gcs import GcsStorageProvider
+from app.adapters.storage.s3 import S3StorageProvider
+from app.services import storage_identity
+from app.services.storage_identity import StoreHealth, StoreReport
+from app.services.terraform_executor import TerraformProgressEvent
+from app.settings_contract import ComputeMode
+from tests.support.fake_gcs import FakeClient, FakeGcs
+from tests.support.fake_s3 import FakeS3
+
+RAW = "bioaf-raw-acme-abc123"
+
+
+async def _config(session, **kv):
+    for k, v in kv.items():
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ).bindparams(k=k, v=v)
+        )
+    await session.commit()
+
+
+@pytest_asyncio.fixture
+async def deployed(session, admin_user):
+    await _config(
+        session,
+        compute_deployed="false",
+        storage_deployed="true",
+        raw_bucket_name=RAW,
+        results_bucket_name="null",
+        storage_stack_uid="abc123",
+    )
+    return admin_user
+
+
+@pytest.fixture
+def s3(mode_adapter_factory, monkeypatch):
+    adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+    adapter._region = "us-east-1"
+    fake = FakeS3(versioning=True)
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None: fake)
+    return adapter, fake, "s3"
+
+
+@pytest.fixture
+def gcs(mode_adapter_factory, monkeypatch):
+    adapter = mode_adapter_factory(GcsStorageProvider, mode=ComputeMode.KUBERNETES)
+    fake = FakeGcs(versioning=True)
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_gcs_client", lambda credentials=None: FakeClient(fake))
+    return adapter, fake, "gs"
+
+
+@pytest.fixture(params=["s3", "gcs"])
+def store(request):
+    return request.getfixturevalue(request.param)
+
+
+@pytest.fixture(autouse=True)
+def small_pages(monkeypatch):
+    """Two entries per page, so every bucket here spans several pages."""
+    monkeypatch.setattr(version_helpers, "VERSION_PAGE_SIZE", 2)
+    from app.adapters.storage import gcs as gcs_module, s3 as s3_module
+
+    monkeypatch.setattr(gcs_module, "VERSION_PAGE_SIZE", 2)
+    monkeypatch.setattr(s3_module, "VERSION_PAGE_SIZE", 2)
+
+
+def _put(fake, key: str, data: bytes) -> None:
+    fake.put(RAW, key, data)
+
+
+def _delete_current(fake, key: str) -> None:
+    if isinstance(fake, FakeS3):
+        fake.delete_object(Bucket=RAW, Key=key)
+    else:
+        FakeClient(fake).bucket(RAW).blob(key).delete()
+
+
+def _stored(fake) -> int:
+    if isinstance(fake, FakeS3):
+        return len(fake.objects) + len(fake.noncurrent) + len(fake.markers)
+    return len(fake.objects) + len(fake.noncurrent)
+
+
+async def _file(session, org_id: int, scheme: str, key: str) -> None:
+    uri = f"{scheme}://{RAW}/{key}"
+    await session.execute(
+        text(
+            "INSERT INTO files (organization_id, filename, storage_uri, gcs_uri, file_type, storage_deleted, "
+            "source_type) VALUES (:org, :name, :uri, :uri, 'other', false, 'upload')"
+        ).bindparams(org=org_id, name=key, uri=uri)
+    )
+    await session.commit()
+
+
+async def _deleted_flags(session) -> dict[str, bool]:
+    return dict((await session.execute(text("SELECT filename, storage_deleted FROM files"))).all())
+
+
+async def _destroy_ok(*_a):
+    yield TerraformProgressEvent(event_type="apply_complete", message="done")
+
+
+async def _run(session, user_id, adapter):
+    from app.services.stack_deployment import destroy_storage
+
+    terraform = {"calls": 0}
+
+    async def tf(*a):
+        terraform["calls"] += 1
+        async for event in _destroy_ok(*a):
+            yield event
+
+    async def inspect(session, store, bucket):
+        return StoreReport(store, bucket, StoreHealth.AVAILABLE, "discovered")
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
+        patch.object(storage_identity, "inspect_bucket", side_effect=inspect),
+        patch("app.services.stack_deployment._run_destroy", side_effect=tf),
+        patch("app.services.storage_write_admission.drain", AsyncMock(return_value=[])),
+        patch("app.services.stack_deployment.asyncio.sleep", AsyncMock()),
+    ):
+        events = [e async for e in destroy_storage(session, user_id=user_id)]
+    await session.commit()
+    return events, terraform["calls"]
+
+
+async def _uploads_paused(session) -> bool:
+    from app.services.storage_write_admission import paused
+
+    return await paused(session) is not None
+
+
+def _history(fake) -> None:
+    """a: replaced twice (two historical versions); b: deleted (S3 adds a marker); c, d, e: current."""
+    _put(fake, "a", b"a1")
+    _put(fake, "a", b"a22")
+    _put(fake, "a", b"a333")
+    _put(fake, "b", b"bb")
+    _delete_current(fake, "b")
+    for key in ("c", "d", "e"):
+        _put(fake, key, key.encode())
+
+
+@pytest.mark.asyncio
+async def test_every_version_and_marker_is_removed_before_terraform(session, deployed, store):
+    adapter, fake, scheme = store
+    _history(fake)
+    await _file(session, deployed.organization_id, scheme, "a")
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].event_type != "stack_error", events[-1].message
+    assert _stored(fake) == 0
+    assert terraform_calls == 1
+    assert (await _deleted_flags(session)) == {"a": True}
+    assert not await _uploads_paused(session)
+
+
+@pytest.mark.asyncio
+async def test_s3_null_versions_from_before_versioning_are_removed(session, deployed, s3):
+    adapter, fake, _ = s3
+    fake.versioning = False
+    _put(fake, "legacy", b"old")
+    fake.versioning = True
+    _put(fake, "legacy", b"new")
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].event_type != "stack_error", events[-1].message
+    assert _stored(fake) == 0 and terraform_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_version_stops_with_confirmed_progress_and_uploads_paused(session, deployed, s3):
+    adapter, fake, scheme = s3
+    _history(fake)
+    for key in ("a", "c"):
+        await _file(session, deployed.organization_id, scheme, key)
+    # The current version of "a" is under Object Lock: S3 refuses it; its history can still go.
+    current_a = fake.objects[(RAW, "a")].version_id
+    fake.item_errors[("a", current_a)] = "AccessDenied"
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    error = events[-1]
+    assert error.event_type == "stack_error"
+    assert error.extra["category"] == "versions_refused"
+    assert "refused" in error.extra["step_detail"]
+    assert "Object Lock" in error.extra["step_detail"] or "retention" in error.extra["step_detail"]
+    assert terraform_calls == 0
+    assert await _uploads_paused(session)
+    # Only the locked current version remains; "a" is still readable, so it is not marked deleted.
+    assert _stored(fake) == 1 and fake.objects[(RAW, "a")].data == b"a333"
+    assert (await _deleted_flags(session)) == {"a": False, "c": True}
+    steps = {e.extra["key"]: e.extra for e in events if e.event_type == "step"}
+    assert steps[f"empty:{RAW}"]["state"] == "failed" or error.extra.get("effects") is not None
+
+
+@pytest.mark.asyncio
+async def test_rerunning_after_a_refusal_is_lifted_finishes_the_destroy(session, deployed, gcs):
+    adapter, fake, scheme = gcs
+    _history(fake)
+    held = fake.objects[(RAW, "c")].generation
+    fake.retained.add(("c", held))
+
+    first, _ = await _run(session, deployed.id, adapter)
+    assert first[-1].extra["category"] == "versions_refused"
+
+    fake.retained.clear()
+    second, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert second[-1].event_type != "stack_error", second[-1].message
+    assert _stored(fake) == 0 and terraform_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_outcome_is_reconciled_by_listing_again(session, deployed, s3):
+    adapter, fake, scheme = s3
+    _history(fake)
+    real = fake.delete_objects
+    calls = {"n": 0}
+
+    def lost_reply(Bucket, Delete):
+        # The first batch is applied but its answer is lost on the way back.
+        calls["n"] += 1
+        result = real(Bucket=Bucket, Delete=Delete)
+        if calls["n"] == 1:
+            raise ConnectionError("reply lost")
+        return result
+
+    fake.delete_objects = lost_reply
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].event_type != "stack_error", events[-1].message
+    assert _stored(fake) == 0 and terraform_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_entries_that_appear_while_emptying_are_removed_before_emptiness_is_declared(session, deployed, gcs):
+    adapter, fake, scheme = gcs
+    _history(fake)
+    real_list = adapter.list_object_versions
+    calls = {"n": 0}
+
+    async def listing(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            fake.put(RAW, "late", b"written meanwhile")
+        return await real_list(*a, **kw)
+
+    adapter.list_object_versions = listing
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].event_type != "stack_error", events[-1].message
+    assert _stored(fake) == 0 and terraform_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_bucket_that_never_confirms_empty_stops_after_bounded_passes(session, deployed, s3):
+    adapter, fake, scheme = s3
+    _put(fake, "stuck", b"x")
+    fake.item_errors[("stuck", fake.objects[(RAW, "stuck")].version_id)] = "InternalError"
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    error = events[-1]
+    assert error.event_type == "stack_error"
+    assert error.extra["category"] == "not_empty"
+    assert terraform_calls == 0
+    assert await _uploads_paused(session)
+    batches = sum(1 for c, _ in fake.calls if c == "delete_objects")
+    assert 1 < batches <= 4
+
+
+@pytest.mark.asyncio
+async def test_a_denied_listing_is_never_read_as_empty(session, deployed, s3):
+    adapter, fake, scheme = s3
+    _history(fake)
+    fake.list_error = "AccessDenied"
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].event_type == "stack_error"
+    assert terraform_calls == 0
+    assert _stored(fake) > 0
+
+
+@pytest.mark.asyncio
+async def test_a_listing_that_repeats_its_page_token_stops_instead_of_looping(session, deployed, s3):
+    adapter, fake, scheme = s3
+    _history(fake)
+    from app.adapters.models import ObjectVersionPage
+
+    async def stuck(*_a, **_kw):
+        return ObjectVersionPage(versions=[], next_page_token="same")
+
+    adapter.list_object_versions = stuck
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].event_type == "stack_error"
+    assert terraform_calls == 0

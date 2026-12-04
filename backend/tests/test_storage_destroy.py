@@ -284,7 +284,6 @@ async def test_a_failed_terraform_destroy_keeps_settings_and_uploads_paused(sess
 @pytest.mark.asyncio
 async def test_byte_loss_is_recorded_for_each_object_deleted_before_a_failure(session, deployed, admin_user):
     """Objects confirmed deleted stay recorded as deleted when a later object in the bucket fails."""
-    from types import SimpleNamespace
 
     from app.services.stack_deployment import destroy_storage
 
@@ -297,12 +296,33 @@ async def test_byte_loss_is_recorded_for_each_object_deleted_before_a_failure(se
             ).bindparams(org=admin_user.organization_id, name=name, uri=f"gs://{RAW}/{name}")
         )
     await session.commit()
+    from app.adapters.models import (
+        ObjectVersion,
+        ObjectVersionKind,
+        ObjectVersionPage,
+        VersionDeleteOutcome,
+        VersionDeleteResult,
+    )
+
+    def current(name):
+        return ObjectVersion(
+            uri=f"gs://{RAW}/{name}",
+            version="generation:1",
+            kind=ObjectVersionKind.OBJECT,
+            size_bytes=1,
+            is_latest=True,
+        )
+
     adapter = AsyncMock()
     adapter.build_uri = lambda bucket, key: f"gs://{bucket}/{key}"
-    adapter.list_objects.return_value = [
-        SimpleNamespace(storage_uri=f"gs://{RAW}/{name}", provider_details={"generation": 1}) for name in ("a", "b")
+    adapter.list_object_versions.side_effect = [
+        ObjectVersionPage(versions=[current("a")], next_page_token="b"),
+        ObjectVersionPage(versions=[current("b")], next_page_token=None),
     ]
-    adapter.delete.side_effect = [None, PermissionError("denied after the first object")]
+    adapter.delete_object_versions.side_effect = [
+        [VersionDeleteResult(version=current("a"), outcome=VersionDeleteOutcome.DELETED)],
+        PermissionError("denied after the first object"),
+    ]
 
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=adapter),

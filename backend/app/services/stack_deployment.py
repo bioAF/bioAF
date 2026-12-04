@@ -977,7 +977,7 @@ async def teardown_stack(
 
 
 class PartialEmptyError(Exception):
-    """Emptying a bucket stopped after ``deleted`` objects were confirmed deleted."""
+    """Emptying a bucket stopped after ``deleted`` stored entries were confirmed deleted."""
 
     def __init__(self, deleted: int, cause: BaseException):
         super().__init__(f"emptying stopped after {deleted} objects")
@@ -985,16 +985,45 @@ class PartialEmptyError(Exception):
         self.cause = cause
 
 
+class VersionsRefused(Exception):
+    """The provider declined to delete ``count`` stored entries (retention, object lock, permission)."""
+
+    def __init__(self, count: int):
+        super().__init__(f"{count} stored versions refused")
+        self.count = count
+
+
+class StillNotEmpty(Exception):
+    """Every pass still listed entries whose deletion could not be confirmed."""
+
+    def __init__(self, remaining: int):
+        super().__init__(f"{remaining} stored versions remained after the last pass")
+        self.remaining = remaining
+
+
+# Full listing passes per emptying attempt. A pass lists the bucket from its start and deletes every
+# entry listed; the bucket counts as empty only when a whole pass lists nothing. Normally that is
+# the second pass; the others re-list entries whose deletion was unconfirmed or that appeared since.
+_EMPTY_PASSES = 4
+
+
 async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
-    """Delete all objects (including noncurrent versions) from a bucket.
+    """Delete every stored entry from a bucket: current objects, historical versions and S3 delete markers.
 
-    Returns the number of objects deleted. Routes through the storage adapter,
-    which owns credential resolution; ``include_versions`` enumerates every
-    generation and each is deleted by its generation id (versioned-wipe).
+    Returns the number of entries confirmed deleted. Routes through the storage adapter's versioned
+    listing and targeted deletion, a page at a time, so memory stays bounded. Each listing pass
+    restarts from the beginning; emptiness is declared only when a full pass lists nothing.
 
-    Byte loss is recorded as each deletion is confirmed, so a failure part way through keeps an
-    accurate record of what is gone; it raises ``PartialEmptyError`` carrying the confirmed count.
+    Byte loss is recorded as it is confirmed, in the same tracked unit as the deletion: a File is
+    marked deleted when its key's current object version is confirmed deleted. Removing a historical
+    version or a marker never marks a File, since its current bytes are still stored. An unknown
+    outcome is never counted; the next pass lists the entry again or confirms it gone.
+
+    Raises ``PartialEmptyError`` carrying the confirmed count, with ``VersionsRefused`` when the
+    provider declined entries, ``StillNotEmpty`` after the last pass, or the listing's own error
+    (a denied listing is never an empty bucket).
     """
+    from app.adapters.models import ObjectVersionKind, VersionDeleteOutcome
     from app.adapters.registry import get_storage_adapter
 
     adapter = get_storage_adapter()
@@ -1003,29 +1032,67 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
     from app import database
     from app.adapters.storage import workers
 
-    async def delete_and_record(uri: str, generation) -> None:
-        # One unit: the deletion and its durable record finish together even if the destroy is
+    async def delete_and_record(entries):
+        # One unit: the deletions and their durable record finish together even if the destroy is
         # cancelled while the provider call runs, and the operation cannot settle in between.
-        await adapter.delete(uri, generation=generation)
-        async with database.async_session_factory() as record:
-            await record.execute(
-                text(
-                    "UPDATE files SET storage_deleted = true WHERE storage_deleted = false AND storage_uri = :uri"
-                ).bindparams(uri=uri)
-            )
-            await record.commit()
+        results = await adapter.delete_object_versions(entries)
+        current_gone = sorted(
+            {
+                r.version.uri
+                for r in results
+                if r.outcome is VersionDeleteOutcome.DELETED
+                and r.version.kind is ObjectVersionKind.OBJECT
+                and r.version.is_latest
+            }
+        )
+        if current_gone:
+            async with database.async_session_factory() as record:
+                await record.execute(
+                    text(
+                        "UPDATE files SET storage_deleted = true "
+                        "WHERE storage_deleted = false AND storage_uri = ANY(:uris)"
+                    ).bindparams(uris=current_gone)
+                )
+                await record.commit()
+        return results
 
     deleted = 0
     try:
-        for obj in await adapter.list_objects(uri_prefix, include_versions=True):
-            generation = obj.provider_details.get("generation")
-            await workers.track("delete and record", delete_and_record(obj.storage_uri, generation))
-            deleted += 1
+        listed = refused = 0
+        for attempt in range(_EMPTY_PASSES):
+            listed, refused, unknown, token = 0, 0, 0, None
+            while True:
+                page = await adapter.list_object_versions(uri_prefix, page_token=token)
+                listed += len(page.versions)
+                if page.versions:
+                    for result in await workers.track("delete and record", delete_and_record(page.versions)):
+                        if result.outcome is VersionDeleteOutcome.DELETED:
+                            deleted += 1
+                        elif result.outcome is VersionDeleteOutcome.REFUSED:
+                            refused += 1
+                        else:
+                            unknown += 1
+                if page.next_page_token is not None and page.next_page_token == token:
+                    # A listing that does not advance would loop forever: an error, never "empty".
+                    raise RuntimeError("the provider's version listing did not advance")
+                token = page.next_page_token
+                if token is None:
+                    break
+            if listed == 0:
+                await session.flush()
+                return deleted
+            if refused == listed:
+                # Everything still stored was refused: another pass would meet only those entries.
+                raise VersionsRefused(refused)
+            if unknown and attempt < _EMPTY_PASSES - 1:
+                # A throttled or failing provider: pause before listing again (1, 2, 4 s).
+                await asyncio.sleep(min(2**attempt, 10))
+        if refused:
+            raise VersionsRefused(refused)
+        raise StillNotEmpty(listed)
     except Exception as exc:
         await session.flush()
         raise PartialEmptyError(deleted, exc) from exc
-    await session.flush()
-    return deleted
 
 
 def _step(key: str, label: str, state: str, detail: str | None = None) -> TerraformProgressEvent:
@@ -1287,6 +1354,10 @@ async def destroy_storage(
                         type(cause).__name__,
                     )
                     await session.commit()
+                    if isinstance(cause, (VersionsRefused, StillNotEmpty)):
+                        # The provider answered: retrying now would meet the same entries.
+                        failure = cause
+                        break
                     health = (await storage_identity.inspect_bucket(session, store, bucket_name)).health
             failure = health
             if health is not StoreHealth.NOT_RESPONDING or attempt == _EMPTY_ATTEMPTS:
@@ -1299,6 +1370,37 @@ async def destroy_storage(
             await session.commit()
             removed_outside += 1
             continue
+        if isinstance(failure, VersionsRefused):
+            done = f"{count} stored version{'s were' if count != 1 else ' was'} deleted before that."
+            await session.commit()
+            yield _stopped(
+                f"Nothing else was changed. Remove the retention policy, Object Lock or hold on those objects "
+                f"in {provider}, or give bioAF permission to delete them, then run Destroy Storage again. {_RESUME}",
+                category="versions_refused",
+                step_detail=(
+                    f"{provider} refused to delete {failure.count} stored version"
+                    f"{'s' if failure.count != 1 else ''} in this bucket (retention, Object Lock, or permissions). {done}"
+                ),
+                emptied=emptied,
+                bucket=bucket_name,
+                deleted_versions=count,
+                refused_versions=failure.count,
+            )
+            return
+        if isinstance(failure, StillNotEmpty):
+            await session.commit()
+            yield _stopped(
+                f"Nothing else was changed. Run Destroy Storage again in a few minutes. {_RESUME}",
+                category="not_empty",
+                step_detail=(
+                    f"{provider} still listed stored versions after several passes, so bioAF could not confirm "
+                    f"the bucket is empty. {count} stored version{'s were' if count != 1 else ' was'} deleted."
+                ),
+                emptied=emptied,
+                bucket=bucket_name,
+                deleted_versions=count,
+            )
+            return
         if failure is not None:
             nothing = "Nothing was deleted from it." if count == 0 else "Nothing more was deleted from it."
             if failure is StoreHealth.NO_ACCESS:
