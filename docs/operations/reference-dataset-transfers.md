@@ -44,9 +44,15 @@ to do when a transfer fails.
   database. After a restart an interrupted import is picked up within about a minute by the upload
   settlement job and continues where it stopped. Until it finishes or is cancelled it counts as a
   storage writer, so **Destroy Storage** waits for it.
-- **Abort and cancel only remove the dataset's own unsaved files.** **Abort** is refused for a dataset
+- **Abort and cancel only remove the dataset's own unsaved files.** Both are refused for a dataset
   that is active, awaiting approval or deprecated (it may be in use). Cancelling an import stops the
   download first, then removes its files.
+- **A dataset is saved exactly once.** Every path that saves it (upload, import, recovery) and every
+  path that removes it (abort, cancel) takes a lock on the dataset row and re-checks its status.
+- **Recovery (Finalize import) is for datasets whose transfer has ended.** It is refused (409) while
+  the dataset's import is still running or being cancelled; that import continues by itself.
+- **Staging cleanup is retried.** If storage refuses to remove a staged chunk, bioAF retries the
+  removal about every minute after the import has completed or failed, until none remain.
 - **Existing datasets are unchanged.** Datasets created before the upgrade (their path ends in eight
   characters instead of the operation token) keep their files, aliases and MD5 manifests. MD5s in new
   manifests are hex; older ones may be base64, and bioAF compares both. Recovering an older dataset
