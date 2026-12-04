@@ -2560,6 +2560,76 @@
         "title": "BulkInvite",
         "type": "object"
       },
+      "BulkInviteResponse": {
+        "properties": {
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/BulkInviteResult"
+            },
+            "title": "Results",
+            "type": "array"
+          },
+          "total_invited": {
+            "title": "Total Invited",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "results",
+          "total_invited"
+        ],
+        "title": "BulkInviteResponse",
+        "type": "object"
+      },
+      "BulkInviteResult": {
+        "properties": {
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "invitation_email": {
+            "anyOf": [
+              {
+                "enum": [
+                  "sent",
+                  "not_configured",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Invitation Email"
+          },
+          "status": {
+            "enum": [
+              "invited",
+              "already_exists"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          }
+        },
+        "required": [
+          "email",
+          "status"
+        ],
+        "title": "BulkInviteResult",
+        "type": "object"
+      },
       "BulkReassignRequest": {
         "properties": {
           "file_ids": {
@@ -26901,6 +26971,95 @@
         "title": "UserInvite",
         "type": "object"
       },
+      "UserInviteResponse": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "invitation_email": {
+            "enum": [
+              "sent",
+              "not_configured",
+              "failed"
+            ],
+            "title": "Invitation Email",
+            "type": "string"
+          },
+          "last_login": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Login"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "organization_id": {
+            "title": "Organization Id",
+            "type": "integer"
+          },
+          "role_id": {
+            "title": "Role Id",
+            "type": "integer"
+          },
+          "role_name": {
+            "default": "",
+            "title": "Role Name",
+            "type": "string"
+          },
+          "session_credentials_configured": {
+            "default": false,
+            "title": "Session Credentials Configured",
+            "type": "boolean"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "name",
+          "role_id",
+          "status",
+          "organization_id",
+          "created_at",
+          "updated_at",
+          "invitation_email"
+        ],
+        "title": "UserInviteResponse",
+        "type": "object"
+      },
       "UserListResponse": {
         "properties": {
           "total": {
@@ -47681,7 +47840,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UserResponse"
+                  "$ref": "#/components/schemas/UserInviteResponse"
                 }
               }
             },
@@ -47760,7 +47919,9 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/BulkInviteResponse"
+                }
               }
             },
             "description": "Successful Response"

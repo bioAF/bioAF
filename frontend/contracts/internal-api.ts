@@ -10284,6 +10284,27 @@ export interface components {
             /** Invites */
             invites: components["schemas"]["UserInvite"][];
         };
+        /** BulkInviteResponse */
+        BulkInviteResponse: {
+            /** Results */
+            results: components["schemas"]["BulkInviteResult"][];
+            /** Total Invited */
+            total_invited: number;
+        };
+        /** BulkInviteResult */
+        BulkInviteResult: {
+            /** Email */
+            email: string;
+            /** Invitation Email */
+            invitation_email?: ("sent" | "not_configured" | "failed") | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "invited" | "already_exists";
+            /** User Id */
+            user_id?: number | null;
+        };
         /** BulkReassignRequest */
         BulkReassignRequest: {
             /** File Ids */
@@ -17994,6 +18015,48 @@ export interface components {
             name?: string | null;
             /** Role Id */
             role_id: number;
+        };
+        /** UserInviteResponse */
+        UserInviteResponse: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Email */
+            email: string;
+            /** Id */
+            id: number;
+            /**
+             * Invitation Email
+             * @enum {string}
+             */
+            invitation_email: "sent" | "not_configured" | "failed";
+            /** Last Login */
+            last_login?: string | null;
+            /** Name */
+            name: string | null;
+            /** Organization Id */
+            organization_id: number;
+            /** Role Id */
+            role_id: number;
+            /**
+             * Role Name
+             * @default
+             */
+            role_name: string;
+            /**
+             * Session Credentials Configured
+             * @default false
+             */
+            session_credentials_configured: boolean;
+            /** Status */
+            status: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
         };
         /** UserListResponse */
         UserListResponse: {
@@ -31404,7 +31467,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UserResponse"];
+                    "application/json": components["schemas"]["UserInviteResponse"];
                 };
             };
             /** @description Validation Error */
@@ -31470,7 +31533,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["BulkInviteResponse"];
                 };
             };
             /** @description Validation Error */

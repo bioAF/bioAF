@@ -71,7 +71,10 @@ async def login(body: LoginRequest, session: AsyncSession = Depends(get_session)
         raise HTTPException(status_code=403, detail="Account deactivated")
 
     if user.status == "invited":
-        raise HTTPException(status_code=403, detail="Please accept your invitation first")
+        raise HTTPException(
+            status_code=403,
+            detail="This account is not active yet. Accept your invitation, or ask an administrator to activate it.",
+        )
 
     user.last_login = datetime.now(timezone.utc)
     role = await role_service.get_role_by_id(session, user.role_id)
