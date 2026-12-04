@@ -36,6 +36,7 @@
   (queued, running, finished, or didn't finish) instead of always saying it has started. If the
   request's answer is lost, setup checks the recorded deployments instead of saying nothing was
   created, and trying again cannot start a second deployment. While that is still unconfirmed,
-  setup does not offer **Do this later**, so it never says nothing was deployed.
+  setup does not offer **Do this later**, so it never says nothing was deployed. Instead it offers
+  **Check again** and lists recent deployments, each with **View details**.
 - Setup no longer assumes Google Cloud when it cannot tell which cloud it runs on: the credentials
   step offers **Retry** and **Do this later** instead of a Google Cloud form.
