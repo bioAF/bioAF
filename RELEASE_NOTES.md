@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.11
+
+### Dependencies
+
+- Bump recharts from 3.11.1 to 3.11.2 in /frontend in the frontend-runtime group (frontend).
+
 ## v2026.12.10
 
 ### Fixes
