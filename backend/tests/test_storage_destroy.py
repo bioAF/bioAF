@@ -323,10 +323,14 @@ async def test_byte_loss_is_recorded_for_each_object_deleted_before_a_failure(se
         [VersionDeleteResult(version=current("a"), outcome=VersionDeleteOutcome.DELETED)],
         PermissionError("denied after the first object"),
     ]
+    from app.adapters.models import StorageObjectNotFound
+
+    adapter.object_identity.side_effect = StorageObjectNotFound("gone")
 
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
-        _health({RAW: [StoreHealth.AVAILABLE, StoreHealth.NO_ACCESS]}),
+        # Identity before destroying, and again before each deletion chunk; then the provider denies.
+        _health({RAW: [StoreHealth.AVAILABLE, StoreHealth.AVAILABLE, StoreHealth.AVAILABLE, StoreHealth.NO_ACCESS]}),
         patch("app.services.storage_write_admission.drain", AsyncMock(return_value=[])),
     ):
         events = [e async for e in destroy_storage(session, user_id=deployed)]
