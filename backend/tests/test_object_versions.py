@@ -1,0 +1,317 @@
+"""Listing and deleting every stored version of every object (versioned storage teardown).
+
+A provider-neutral contract: each entry has the object's URI, an opaque version the adapter alone
+interprets, its kind (an object version or an S3 delete marker), its size where known, and whether
+it is the current entry for its key. Deletion targets exactly the listed version and reports each
+one as deleted (gone, including already absent), refused (retention, lock, permission) or unknown
+(a failure whose effect is not known). A denied listing raises; it is never an empty bucket.
+"""
+
+from __future__ import annotations
+
+import pytest
+from botocore.exceptions import ClientError
+from google.api_core.exceptions import Forbidden
+
+from app.adapters.models import ObjectVersion, ObjectVersionKind, VersionDeleteOutcome
+from app.adapters.storage.gcs import GcsStorageProvider
+from app.adapters.storage.s3 import S3StorageProvider
+from app.settings_contract import ComputeMode
+from tests.support.fake_gcs import FakeClient, FakeGcs
+from tests.support.fake_s3 import FakeS3
+
+
+@pytest.fixture
+def s3(mode_adapter_factory, monkeypatch):
+    adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+    adapter._region = "us-east-1"
+    fake = FakeS3(versioning=True)
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None: fake)
+    return adapter, fake
+
+
+@pytest.fixture
+def gcs(mode_adapter_factory, monkeypatch):
+    adapter = mode_adapter_factory(GcsStorageProvider, mode=ComputeMode.KUBERNETES)
+    fake = FakeGcs(versioning=True)
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_gcs_client", lambda credentials=None: FakeClient(fake))
+    return adapter, fake
+
+
+async def _all(adapter, prefix: str, page_size: int = 1000) -> list[ObjectVersion]:
+    entries, token = [], None
+    while True:
+        page = await adapter.list_object_versions(prefix, page_token=token, page_size=page_size)
+        entries.extend(page.versions)
+        token = page.next_page_token
+        if token is None:
+            return entries
+
+
+def _s3_history(fake: FakeS3) -> None:
+    """a: two versions (one noncurrent); b: deleted (a delete marker over one version); c: current."""
+    fake.put("bk", "a", b"a-old")
+    fake.put("bk", "a", b"a-new!")
+    fake.put("bk", "b", b"bb")
+    fake.delete_object(Bucket="bk", Key="b")
+    fake.put("bk", "c", b"c")
+
+
+@pytest.mark.asyncio
+async def test_s3_lists_every_version_and_delete_marker_across_pages(s3):
+    adapter, fake = s3
+    _s3_history(fake)
+
+    entries = await _all(adapter, "s3://bk/", page_size=2)
+
+    summary = sorted((e.uri, e.kind, e.size_bytes, e.is_latest) for e in entries)
+    assert summary == [
+        ("s3://bk/a", ObjectVersionKind.OBJECT, 5, False),
+        ("s3://bk/a", ObjectVersionKind.OBJECT, 6, True),
+        ("s3://bk/b", ObjectVersionKind.DELETE_MARKER, None, True),
+        ("s3://bk/b", ObjectVersionKind.OBJECT, 2, False),
+        ("s3://bk/c", ObjectVersionKind.OBJECT, 1, True),
+    ]
+    assert len({e.version for e in entries}) == 5
+    assert sum(1 for c, _ in fake.calls if c == "list_object_versions") == 3
+
+
+@pytest.mark.asyncio
+async def test_s3_deleting_every_listed_entry_leaves_nothing(s3):
+    adapter, fake = s3
+    _s3_history(fake)
+
+    results = await adapter.delete_object_versions(await _all(adapter, "s3://bk/"))
+
+    assert {r.outcome for r in results} == {VersionDeleteOutcome.DELETED}
+    assert await _all(adapter, "s3://bk/") == []
+    assert not fake.objects and not fake.noncurrent and not fake.markers
+
+
+@pytest.mark.asyncio
+async def test_s3_deleting_a_historical_version_keeps_the_current_object(s3):
+    adapter, fake = s3
+    _s3_history(fake)
+    old = next(e for e in await _all(adapter, "s3://bk/a") if not e.is_latest)
+
+    [result] = await adapter.delete_object_versions([old])
+
+    assert result.outcome is VersionDeleteOutcome.DELETED
+    assert fake.objects[("bk", "a")].data == b"a-new!"
+    assert [e.is_latest for e in await _all(adapter, "s3://bk/a")] == [True]
+
+
+@pytest.mark.asyncio
+async def test_s3_unversioned_objects_are_the_null_version_and_deletable(s3):
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "plain", b"xyz")
+
+    [entry] = await _all(adapter, "s3://bk/")
+    assert (entry.kind, entry.is_latest, entry.size_bytes) == (ObjectVersionKind.OBJECT, True, 3)
+
+    [result] = await adapter.delete_object_versions([entry])
+    assert result.outcome is VersionDeleteOutcome.DELETED
+    assert fake.objects == {}
+
+
+@pytest.mark.asyncio
+async def test_s3_an_already_absent_version_counts_as_deleted(s3):
+    adapter, fake = s3
+    _s3_history(fake)
+    entries = await _all(adapter, "s3://bk/c")
+    await adapter.delete_object_versions(entries)
+
+    [again] = await adapter.delete_object_versions(entries)
+
+    assert again.outcome is VersionDeleteOutcome.DELETED
+
+
+@pytest.mark.asyncio
+async def test_s3_per_item_refusals_and_failures_are_reported_and_the_rest_deleted(s3):
+    adapter, fake = s3
+    _s3_history(fake)
+    entries = await _all(adapter, "s3://bk/")
+    locked = next(e for e in entries if e.uri.endswith("/a") and not e.is_latest)
+    flaky = next(e for e in entries if e.uri.endswith("/c"))
+    fake.item_errors[("a", locked.version.removeprefix("versionid:"))] = "AccessDenied"
+    fake.item_errors[("c", flaky.version.removeprefix("versionid:"))] = "InternalError"
+
+    results = {r.version.version: r for r in await adapter.delete_object_versions(entries)}
+
+    assert results[locked.version].outcome is VersionDeleteOutcome.REFUSED
+    assert results[locked.version].reason == "AccessDenied"
+    assert results[flaky.version].outcome is VersionDeleteOutcome.UNKNOWN
+    deleted = [v for v, r in results.items() if r.outcome is VersionDeleteOutcome.DELETED]
+    assert len(deleted) == 3
+    remaining = {e.version for e in await _all(adapter, "s3://bk/")}
+    assert remaining == {locked.version, flaky.version}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "outcome"), [("AccessDenied", "refused"), ("InternalError", "unknown")])
+async def test_s3_a_failed_batch_call_reports_every_entry(s3, code, outcome):
+    adapter, fake = s3
+    _s3_history(fake)
+    entries = await _all(adapter, "s3://bk/")
+    fake.batch_error = code
+
+    results = await adapter.delete_object_versions(entries)
+
+    assert {r.outcome.value for r in results} == {outcome}
+    assert len(results) == len(entries)
+
+
+@pytest.mark.asyncio
+async def test_s3_a_denied_listing_raises_rather_than_reading_as_empty(s3):
+    adapter, fake = s3
+    _s3_history(fake)
+    fake.list_error = "AccessDenied"
+
+    with pytest.raises(ClientError):
+        await adapter.list_object_versions("s3://bk/")
+
+
+@pytest.mark.asyncio
+async def test_s3_an_entry_without_a_version_is_refused_never_deleted_untargeted(s3):
+    adapter, fake = s3
+    fake.put("bk", "a", b"keep")
+    entry = ObjectVersion(uri="s3://bk/a", version='etag:"abc"', kind=ObjectVersionKind.OBJECT, is_latest=True)
+
+    [result] = await adapter.delete_object_versions([entry])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert fake.objects[("bk", "a")].data == b"keep"
+    assert not fake.markers
+
+
+@pytest.mark.asyncio
+async def test_s3_batches_stay_within_the_thousand_entry_limit(s3):
+    adapter, fake = s3
+    fake.versioning = False
+    for i in range(1001):
+        fake.put("bk", f"k{i:04d}", b"x")
+
+    results = await adapter.delete_object_versions(await _all(adapter, "s3://bk/"))
+
+    assert len(results) == 1001
+    batches = [len(kw["Objects"]) for c, kw in fake.calls if c == "delete_objects"]
+    assert batches == [1000, 1]
+
+
+def _gcs_history(fake: FakeGcs) -> None:
+    fake.put("bk", "a", b"a-old")
+    fake.put("bk", "a", b"a-new!")
+    fake.put("bk", "c", b"c")
+
+
+@pytest.mark.asyncio
+async def test_gcs_lists_live_and_noncurrent_generations_across_pages(gcs):
+    adapter, fake = gcs
+    _gcs_history(fake)
+
+    entries = await _all(adapter, "gs://bk/", page_size=2)
+
+    summary = sorted((e.uri, e.kind, e.size_bytes, e.is_latest) for e in entries)
+    assert summary == [
+        ("gs://bk/a", ObjectVersionKind.OBJECT, 5, False),
+        ("gs://bk/a", ObjectVersionKind.OBJECT, 6, True),
+        ("gs://bk/c", ObjectVersionKind.OBJECT, 1, True),
+    ]
+    assert all(e.version.startswith("generation:") for e in entries)
+
+
+@pytest.mark.asyncio
+async def test_gcs_targeted_deletes_remove_exactly_the_listed_generations(gcs):
+    adapter, fake = gcs
+    _gcs_history(fake)
+    entries = await _all(adapter, "gs://bk/")
+    old = next(e for e in entries if not e.is_latest)
+
+    [first] = await adapter.delete_object_versions([old])
+    assert first.outcome is VersionDeleteOutcome.DELETED
+    assert fake.get("bk", "a").data == b"a-new!"
+
+    rest = await adapter.delete_object_versions(await _all(adapter, "gs://bk/"))
+    assert {r.outcome for r in rest} == {VersionDeleteOutcome.DELETED}
+    assert await _all(adapter, "gs://bk/") == []
+    # Deleting a live generation by number never archives it.
+    assert fake.noncurrent == []
+
+
+@pytest.mark.asyncio
+async def test_gcs_retention_refuses_and_a_backend_error_is_unknown(gcs):
+    adapter, fake = gcs
+    _gcs_history(fake)
+    entries = await _all(adapter, "gs://bk/")
+    held = next(e for e in entries if not e.is_latest)
+    flaky = next(e for e in entries if e.uri.endswith("/c"))
+    fake.retained.add(("a", int(held.version.removeprefix("generation:"))))
+    fake.failing.add(("c", int(flaky.version.removeprefix("generation:"))))
+
+    results = {r.version.version: r for r in await adapter.delete_object_versions(entries)}
+
+    assert results[held.version].outcome is VersionDeleteOutcome.REFUSED
+    assert results[flaky.version].outcome is VersionDeleteOutcome.UNKNOWN
+    assert sum(r.outcome is VersionDeleteOutcome.DELETED for r in results.values()) == 1
+
+
+@pytest.mark.asyncio
+async def test_gcs_an_absent_generation_counts_as_deleted(gcs):
+    adapter, fake = gcs
+    _gcs_history(fake)
+    entries = await _all(adapter, "gs://bk/c")
+    await adapter.delete_object_versions(entries)
+
+    [again] = await adapter.delete_object_versions(entries)
+
+    assert again.outcome is VersionDeleteOutcome.DELETED
+
+
+@pytest.mark.asyncio
+async def test_gcs_a_denied_listing_raises(gcs):
+    adapter, fake = gcs
+    fake.list_error = Forbidden("no list")
+
+    with pytest.raises(Forbidden):
+        await adapter.list_object_versions("gs://bk/")
+
+
+@pytest.mark.asyncio
+async def test_gcs_an_entry_of_another_provider_is_refused(gcs):
+    adapter, fake = gcs
+    fake.put("bk", "a", b"keep")
+    entry = ObjectVersion(uri="gs://bk/a", version="versionid:xyz", kind=ObjectVersionKind.OBJECT, is_latest=True)
+
+    [result] = await adapter.delete_object_versions([entry])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert fake.get("bk", "a").data == b"keep"
+
+
+@pytest.mark.asyncio
+async def test_the_local_store_lists_each_file_as_its_only_version_and_deletes_it(monkeypatch, tmp_path):
+    monkeypatch.setenv("BIOAF_COMPUTE_MODE", "local")
+    from app.adapters.storage import gcs as gcs_module
+
+    monkeypatch.setattr(gcs_module, "LOCAL_DATA_ROOT", str(tmp_path))
+    adapter = GcsStorageProvider()
+    uri = adapter.build_uri("bk", "dir/a.txt")
+    await adapter.write_bytes(uri, b"abc")
+
+    [entry] = (await adapter.list_object_versions(adapter.build_uri("bk", ""))).versions
+    assert (entry.uri, entry.kind, entry.size_bytes, entry.is_latest) == (uri, ObjectVersionKind.OBJECT, 3, True)
+
+    [result] = await adapter.delete_object_versions([entry])
+    assert result.outcome is VersionDeleteOutcome.DELETED
+    assert not await adapter.exists(uri)

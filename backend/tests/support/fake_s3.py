@@ -41,6 +41,13 @@ class FakeS3:
     before_publish: object = None
     # Make the next N deletes fail with a 500.
     fail_deletes: int = 0
+    # Delete markers a versioned bucket keeps for keys deleted without a version: (bucket, key, version_id).
+    markers: list[tuple[str, str, str]] = field(default_factory=list)
+    # DeleteObjects answers for specific (key, version_id): an S3 error code per item.
+    item_errors: dict[tuple[str, str], str] = field(default_factory=dict)
+    # A whole-call error code for ListObjectVersions / DeleteObjects.
+    list_error: str | None = None
+    batch_error: str | None = None
 
     def put(self, bucket, key, data: bytes, metadata=None, content_type=None, multipart=False) -> S3Object:
         etag = f'"{hashlib.md5(data).hexdigest()}{"-2" if multipart else ""}"'
@@ -218,17 +225,25 @@ class FakeS3:
             raise _error("InternalError", 500, "DeleteObject")
         obj = self.objects.get((Bucket, Key))
         if VersionId is not None:
-            if obj is not None and obj.version_id == VersionId:
+
+            def own(o):
+                return o.version_id == VersionId or (VersionId == "null" and o.version_id is None)
+
+            marker = next((m for m in self.markers if m == (Bucket, Key, VersionId)), None)
+            if marker is not None:
+                # Removing the newest marker makes the newest noncurrent version current again.
+                self.markers.remove(marker)
+                if obj is None and not any((b, k) == (Bucket, Key) for b, k, _v in self.markers):
+                    older = [i for i, (b, k, _o) in enumerate(self.noncurrent) if (b, k) == (Bucket, Key)]
+                    if older:
+                        self.objects[(Bucket, Key)] = self.noncurrent.pop(older[-1])[2]
+            elif obj is not None and own(obj):
                 del self.objects[(Bucket, Key)]
                 older = [i for i, (b, k, _o) in enumerate(self.noncurrent) if (b, k) == (Bucket, Key)]
                 if older:
                     self.objects[(Bucket, Key)] = self.noncurrent.pop(older[-1])[2]
             else:
-                self.noncurrent = [
-                    (b, k, o)
-                    for b, k, o in self.noncurrent
-                    if not ((b, k) == (Bucket, Key) and o.version_id == VersionId)
-                ]
+                self.noncurrent = [(b, k, o) for b, k, o in self.noncurrent if not ((b, k) == (Bucket, Key) and own(o))]
             return {}
         if obj is None:
             return {}
@@ -236,5 +251,75 @@ class FakeS3:
             raise _error("PreconditionFailed", 412, "DeleteObject")
         if self.versioning:
             self.noncurrent.append((Bucket, Key, obj))
+            self.markers.append((Bucket, Key, f"v{next(_ids)}"))
         del self.objects[(Bucket, Key)]
         return {}
+
+    def list_object_versions(self, Bucket, Prefix="", MaxKeys=1000, KeyMarker=None, VersionIdMarker=None, **_kw):
+        """Every version and delete marker, by key then newest first, paged by key/version marker."""
+        self.calls.append(("list_object_versions", {"KeyMarker": KeyMarker, "VersionIdMarker": VersionIdMarker}))
+        if self.list_error:
+            raise _error(self.list_error, 403 if self.list_error == "AccessDenied" else 500, "ListObjectVersions")
+        rows: list[tuple[str, int, dict, bool]] = []
+
+        def seq(version_id):
+            return int(version_id[1:]) if version_id else 0
+
+        for (b, k), o in self.objects.items():
+            if b == Bucket and k.startswith(Prefix):
+                rows.append(
+                    (
+                        k,
+                        seq(o.version_id),
+                        {"Key": k, "VersionId": o.version_id or "null", "Size": len(o.data), "ETag": o.etag},
+                        False,
+                    )
+                )
+        for b, k, o in self.noncurrent:
+            if b == Bucket and k.startswith(Prefix):
+                rows.append(
+                    (
+                        k,
+                        seq(o.version_id),
+                        {"Key": k, "VersionId": o.version_id or "null", "Size": len(o.data), "ETag": o.etag},
+                        False,
+                    )
+                )
+        for b, k, v in self.markers:
+            if b == Bucket and k.startswith(Prefix):
+                rows.append((k, seq(v), {"Key": k, "VersionId": v}, True))
+        rows.sort(key=lambda r: (r[0], -r[1]))
+        newest = {}
+        for k, n, _e, _m in rows:
+            newest.setdefault(k, n)
+        start = 0
+        if KeyMarker is not None:
+            for i, (k, _n, e, _m) in enumerate(rows):
+                if k == KeyMarker and e["VersionId"] == VersionIdMarker:
+                    start = i + 1
+                    break
+            else:
+                start = next((i for i, r in enumerate(rows) if r[0] > KeyMarker), len(rows))
+        page = rows[start : start + MaxKeys]
+        resp: dict = {"Versions": [], "DeleteMarkers": [], "IsTruncated": start + MaxKeys < len(rows)}
+        for k, n, e, is_marker in page:
+            (resp["DeleteMarkers"] if is_marker else resp["Versions"]).append({**e, "IsLatest": newest[k] == n})
+        if resp["IsTruncated"]:
+            resp["NextKeyMarker"], resp["NextVersionIdMarker"] = page[-1][0], page[-1][2]["VersionId"]
+        return resp
+
+    def delete_objects(self, Bucket, Delete):
+        """Per-item results like S3: Deleted entries and Errors with a code; absent versions succeed."""
+        self.calls.append(("delete_objects", {"Objects": list(Delete["Objects"])}))
+        if self.batch_error:
+            raise _error(self.batch_error, 403 if self.batch_error == "AccessDenied" else 500, "DeleteObjects")
+        deleted, errors = [], []
+        for item in Delete["Objects"]:
+            key, version = item["Key"], item.get("VersionId")
+            code = self.item_errors.get((key, version))
+            if code:
+                errors.append({"Key": key, "VersionId": version, "Code": code, "Message": "refused"})
+                continue
+            self.delete_object(Bucket=Bucket, Key=key, VersionId=version)
+            deleted.append({"Key": key, "VersionId": version})
+        return {"Deleted": deleted, "Errors": errors}
