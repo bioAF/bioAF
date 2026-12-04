@@ -104,4 +104,66 @@ describe("InviteForm", () => {
       );
     });
   });
+
+  describe("reports the account and the invitation email separately", () => {
+    async function inviteAlice(response: unknown) {
+      mockApiPost.mockResolvedValue(response);
+      const onInvited = jest.fn();
+      render(<InviteForm roles={mockRoles} onInvited={onInvited} />);
+      fireEvent.change(screen.getByPlaceholderText("Email address"), { target: { value: "alice@bioaf.org" } });
+      fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+      await waitFor(() => expect(onInvited).toHaveBeenCalledTimes(1));
+      return onInvited;
+    }
+
+    it("without SMTP, says no email was sent and names the existing next steps", async () => {
+      await inviteAlice({ id: 7, email: "alice@bioaf.org", status: "invited", invitation_email: "not_configured" });
+      const line = screen.getByText(/alice@bioaf.org/);
+      expect(line).toHaveTextContent("Account created");
+      expect(line).toHaveTextContent("no invitation email was sent");
+      expect(line).toHaveTextContent("Set Password Manually");
+      expect(line).toHaveTextContent("Activate");
+      expect(line).not.toHaveTextContent(/email sent/i);
+    });
+
+    it("with SMTP, says the invitation email was sent", async () => {
+      await inviteAlice({ id: 7, email: "alice@bioaf.org", status: "invited", invitation_email: "sent" });
+      expect(screen.getByText(/alice@bioaf.org/)).toHaveTextContent("invitation email sent");
+    });
+
+    it("when the send fails, says so without claiming delivery", async () => {
+      await inviteAlice({ id: 7, email: "alice@bioaf.org", status: "invited", invitation_email: "failed" });
+      const line = screen.getByText(/alice@bioaf.org/);
+      expect(line).toHaveTextContent("could not be sent");
+      expect(line).toHaveTextContent("Set Password Manually");
+    });
+
+    it("tells the page to refresh after a bulk invite creates accounts", async () => {
+      mockApiPost.mockResolvedValue({
+        results: [
+          { email: "a@b.com", status: "invited", user_id: 5, invitation_email: "not_configured" },
+          { email: "c@d.com", status: "already_exists" },
+        ],
+        total_invited: 1,
+      });
+      const onInvited = jest.fn();
+      render(<InviteForm roles={mockRoles} onInvited={onInvited} />);
+      fireEvent.change(screen.getByLabelText(/Bulk invite/i), { target: { value: "a@b.com, c@d.com" } });
+      fireEvent.click(screen.getByRole("button", { name: "Bulk Invite" }));
+
+      await waitFor(() => expect(onInvited).toHaveBeenCalledTimes(1));
+      expect(screen.getByText(/a@b.com/)).toHaveTextContent("no invitation email was sent");
+      expect(screen.getByText(/c@d.com/)).toHaveTextContent("already exists");
+    });
+
+    it("does not refresh when the invite failed", async () => {
+      mockApiPost.mockRejectedValue(new Error("User already exists"));
+      const onInvited = jest.fn();
+      render(<InviteForm roles={mockRoles} onInvited={onInvited} />);
+      fireEvent.change(screen.getByPlaceholderText("Email address"), { target: { value: "x@y.com" } });
+      fireEvent.click(screen.getByRole("button", { name: "Invite" }));
+      await screen.findByText("User already exists");
+      expect(onInvited).not.toHaveBeenCalled();
+    });
+  });
 });
