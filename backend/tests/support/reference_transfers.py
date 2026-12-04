@@ -237,3 +237,14 @@ def import_provider(name: str, mode_adapter_factory, monkeypatch):
     s3 = s3_adapter(mode_adapter_factory, monkeypatch)
     with patch("app.adapters.registry.get_storage_adapter", return_value=s3):
         yield s3
+
+
+async def as_pre_upgrade(session, dataset_id: int) -> None:
+    """Make a dataset look like one stuck before transfer operations existed: no operation, so
+    recovery (not the import's own resume) is the way to finish it."""
+    from sqlalchemy import text
+
+    await session.execute(
+        text("UPDATE reference_datasets SET transfer_operation = NULL WHERE id = :id"), {"id": dataset_id}
+    )
+    await session.commit()

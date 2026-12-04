@@ -391,3 +391,47 @@ async def test_a_file_that_vanishes_before_its_md5_is_read_fails_the_dataset(
     done = await client.post(f"{BASE}/{reference_id}/upload-complete", headers=auth(comp_bio_token))
     assert (done.status_code, done.json()["code"]) == (422, "upload_checksum_failed"), done.text
     assert (await _dataset(session, reference_id)).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_two_racing_finalizations_save_the_dataset_once(client, comp_bio_token, session, store, monkeypatch):
+    import asyncio
+
+    from app.models.audit_log import AuditLog
+
+    _name, adapter, _send = store
+    files = {"genome.fa": data_of(4099)}
+    reference_id = await _send_and_confirm(client, comp_bio_token, store, files)
+
+    real_identity = adapter.object_identity
+    both_checked = asyncio.Event()
+    arrivals = 0
+
+    async def meet_then_continue(uri):
+        nonlocal arrivals
+        value = await real_identity(uri)
+        arrivals += 1
+        if arrivals >= 2:
+            both_checked.set()
+        await asyncio.wait_for(both_checked.wait(), timeout=10)
+        return value
+
+    monkeypatch.setattr(adapter, "object_identity", meet_then_continue)
+    replies = await asyncio.gather(
+        *(client.post(f"{BASE}/{reference_id}/upload-complete", headers=auth(comp_bio_token)) for _ in range(2))
+    )
+
+    assert all(r.status_code in (200, 409) for r in replies), [r.text for r in replies]
+    assert any(r.status_code == 200 for r in replies)
+    session.expire_all()
+    saved = (
+        await session.execute(
+            select(AuditLog).where(
+                AuditLog.entity_type == "reference_dataset",
+                AuditLog.entity_id == reference_id,
+                AuditLog.action == "upload_completed",
+            )
+        )
+    ).scalars()
+    assert len(list(saved)) == 1
+    assert (await _dataset(session, reference_id)).status == "active"

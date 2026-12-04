@@ -19,7 +19,7 @@ import pytest
 import pytest_asyncio
 from contextlib import nullcontext
 
-from tests.support.reference_transfers import landed, stub_reference_store
+from tests.support.reference_transfers import as_pre_upgrade, landed, stub_reference_store
 from sqlalchemy import text
 
 from app.models.reference_dataset import ReferenceDataset
@@ -378,6 +378,7 @@ async def test_recover_finalize_lists_gcs_and_finalizes_a_stuck_dataset(session,
         )
         await session.commit()
     dataset_id = dataset.id
+    await as_pre_upgrade(session, dataset_id)
 
     class _FakeBlob:
         def __init__(self, name, size, md5_hash=None):
@@ -462,6 +463,7 @@ async def test_recover_finalize_raises_when_no_blobs_exist(session, comp_bio_use
             session, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id, request=payload
         )
         await session.commit()
+    await as_pre_upgrade(session, dataset.id)
 
     with landed([]):
         with pytest.raises(ValidationError, match="no files"):

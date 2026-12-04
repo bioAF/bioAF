@@ -761,6 +761,23 @@ class ReferenceDataService:
         return await ReferenceRecovery.recover(session, dataset)
 
     @staticmethod
+    async def lock_for_publication(session: AsyncSession, reference_id: int) -> ReferenceDataset | None:
+        """Lock the dataset row until the caller's transaction ends and return its committed state.
+        Every path that saves a dataset (upload, import, recovery) takes this lock and re-checks
+        ``uploading`` under it, so concurrent finalizations save it exactly once. Only ``status`` and
+        ``transfer_operation`` are re-read, so loaded relationships stay loaded. None when it is gone."""
+        from sqlalchemy.exc import InvalidRequestError
+
+        dataset = await session.get(ReferenceDataset, reference_id)
+        if dataset is None:
+            return None
+        try:
+            await session.refresh(dataset, attribute_names=["status", "transfer_operation"], with_for_update=True)
+        except InvalidRequestError:  # removed by a concurrent cancel or abort
+            return None
+        return dataset
+
+    @staticmethod
     async def finalize_import(
         session: AsyncSession,
         *,
@@ -782,7 +799,7 @@ class ReferenceDataService:
         background task after a partial finalization doesn't double-add
         file rows.
         """
-        dataset = await session.get(ReferenceDataset, reference_id)
+        dataset = await ReferenceDataService.lock_for_publication(session, reference_id)
         if dataset is None:
             logger.info("Reference import %s: dataset gone before finalize, abandoning", reference_id)
             return cast(ReferenceDataset, None)

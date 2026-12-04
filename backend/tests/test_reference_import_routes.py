@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 from contextlib import nullcontext
 
-from tests.support.reference_transfers import landed, stub_reference_store
+from tests.support.reference_transfers import as_pre_upgrade, landed, stub_reference_store
 from sqlalchemy import text
 
 from app.services.auth_service import AuthService
@@ -186,6 +186,7 @@ async def test_recover_finalize_route_finalizes_stuck_dataset(client, comp_bio_t
             headers={"Authorization": f"Bearer {comp_bio_token}"},
         )
     ref_id = init.json()["reference_id"]
+    await as_pre_upgrade(session, ref_id)
 
     class _FakeBlob:
         def __init__(self, name, size, md5_hash=None):

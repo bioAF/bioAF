@@ -33,7 +33,7 @@ import uuid
 from urllib.parse import urlsplit
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.reference_dataset import ReferenceDataset, ReferenceDatasetFile
@@ -259,6 +259,25 @@ class DbImportManifest(_Bridge):
     def download_done(self, source_md5: str) -> None:
         self._update_op(download_complete=True, source_md5=source_md5)
 
+    def extraction_done(self) -> bool:
+        """Every output is stored: the operation moves to verification (committed) before the staged
+        source is removed. False when it was cancelled meanwhile."""
+
+        async def write():
+            async with _factory()() as session:
+                result = await session.execute(
+                    update(ReferenceTransferOperation)
+                    .where(
+                        ReferenceTransferOperation.id == self._op,
+                        ReferenceTransferOperation.state == "running",
+                    )
+                    .values(state="verifying")
+                )
+                await session.commit()
+                return result.rowcount == 1
+
+        return self._call(write())
+
     def output(self, path: str, uri: str) -> Output:
         async def write():
             from sqlalchemy.exc import IntegrityError
@@ -444,6 +463,23 @@ async def outstanding_import_writers(session: AsyncSession) -> list:
 # --- The service ----------------------------------------------------------------------------------
 
 
+def _needs_work():
+    """An import with work left: still running, verifying or being cancelled; or ended (completed or
+    failed) with staged chunks whose removal storage refused, so the cleanup is retried."""
+    staged_left = (
+        select(ReferenceImportChunk.operation_id)
+        .where(
+            ReferenceImportChunk.operation_id == ReferenceTransferOperation.id,
+            ReferenceImportChunk.state != "removed",
+        )
+        .exists()
+    )
+    return or_(
+        ReferenceTransferOperation.state.in_(("running", "verifying", "cancel_requested")),
+        and_(ReferenceTransferOperation.state.in_(("completed", "failed")), staged_left),
+    )
+
+
 class ReferenceImports:
     @staticmethod
     def _schedule(op_id: str) -> None:
@@ -543,7 +579,7 @@ class ReferenceImports:
                 .where(
                     ReferenceTransferOperation.id == op_id,
                     ReferenceTransferOperation.kind == "import",
-                    ReferenceTransferOperation.state.in_(("running", "verifying", "cancel_requested")),
+                    _needs_work(),
                     or_(ReferenceTransferOperation.lease_until.is_(None), ReferenceTransferOperation.lease_until < now),
                 )
                 .values(lease_token=token, lease_until=now + LEASE)
@@ -610,6 +646,9 @@ class ReferenceImports:
 
         op = await ReferenceImports._state(op_id)
         if op is None:
+            return
+        if op.state in ("completed", "failed"):
+            await ReferenceImports._remove_staged(op_id)  # a cleanup storage refused earlier
             return
         if op.state == "cancel_requested":
             await ReferenceImports._settle_cancel(op_id)
@@ -935,8 +974,18 @@ class ReferenceImports:
     async def cancel(session: AsyncSession, dataset: ReferenceDataset, user_id: int) -> None:
         """Cancel an import: record it, remove the dataset row (the caller commits). A running worker
         stops at its next chunk; otherwise the next run settles it."""
+        from app.exceptions import StateError
         from app.services.audit_service import log_action
 
+        from app.services.reference_data_service import ReferenceDataService
+
+        dataset = await ReferenceDataService.lock_for_publication(session, dataset.id) or dataset
+        if dataset.status not in ("uploading", "failed"):
+            # A saved dataset may be in use: cancel never deletes it (abort follows the same rule).
+            raise StateError(
+                f"Reference '{dataset.name}' version '{dataset.version}' is {dataset.status}; only an "
+                "unfinished import can be cancelled."
+            )
         op_id = dataset.transfer_operation
         await session.execute(
             update(ReferenceTransferOperation)
@@ -968,7 +1017,7 @@ class ReferenceImports:
                     await session.execute(
                         select(ReferenceTransferOperation.id).where(
                             ReferenceTransferOperation.kind == "import",
-                            ReferenceTransferOperation.state.in_(("running", "verifying", "cancel_requested")),
+                            _needs_work(),
                             or_(
                                 ReferenceTransferOperation.lease_until.is_(None),
                                 ReferenceTransferOperation.lease_until < now,
@@ -1020,11 +1069,18 @@ class ReferenceRecovery:
         from app.services.upload_sessions import ChecksumPending
         from app.workers.reference_importer import ImportedFile, ImportResult
 
-        if dataset.status != "uploading":
+        locked = await ReferenceDataService.lock_for_publication(session, dataset.id)
+        if locked is None or locked.status != "uploading":
             raise StateError(
-                f"Reference dataset {dataset.id} is not in 'uploading' status (currently '{dataset.status}'); "
-                "nothing to recover."
+                f"Reference dataset {dataset.id} is not in 'uploading' status "
+                f"(currently '{locked.status if locked else 'removed'}'); nothing to recover."
             )
+        dataset = locked
+        if dataset.transfer_operation:
+            running = await session.get(ReferenceTransferOperation, dataset.transfer_operation)
+            if running is not None and running.kind == "import" and running.state in ("running", "cancel_requested"):
+                # Its outputs are not all stored yet: publishing what is listed now would save a subset.
+                raise StateError("The import is still running. Wait for it to finish, or cancel it and import again.")
         bucket = await ReferenceDataService._get_references_bucket(session)
         adapter = get_storage_adapter()
         prefix_uri = adapter.build_uri(bucket, dataset.gcs_prefix)
@@ -1134,12 +1190,22 @@ class ReferenceRecovery:
             ]
         )
         finalized = await ReferenceDataService.finalize_import(session, reference_id=dataset.id, result=result)
+        if finalized is None:
+            raise StateError("The reference dataset was cancelled.")
         for cp in checkpoints:
             cp.stage = "filed"
             cp.digest_due_at = None
+        # The operation that stored the files is done (an import's staged chunks, if any are left, are
+        # removed by its cleanup retry).
         await session.execute(
             update(ReferenceTransferOperation)
-            .where(ReferenceTransferOperation.id == op_id, ReferenceTransferOperation.kind == "recovery")
+            .where(
+                ReferenceTransferOperation.id == op_id,
+                or_(
+                    ReferenceTransferOperation.kind == "recovery",
+                    ReferenceTransferOperation.state.in_(("verifying", "recovery_required")),
+                ),
+            )
             .values(state="completed")
         )
         await session.flush()

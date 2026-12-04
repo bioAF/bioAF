@@ -216,6 +216,7 @@ class ImportManifest(Protocol):
     def chunk_written(self, chunk: Chunk, version: str) -> None: ...
     def chunk_removed(self, chunk: Chunk) -> None: ...
     def download_done(self, source_md5: str) -> None: ...
+    def extraction_done(self) -> bool: ...
     def output(self, path: str, uri: str) -> Output: ...
     def output_stored(self, output: Output, stored: StoredOutput) -> None: ...
     def outputs(self) -> list[Output]: ...
@@ -231,6 +232,7 @@ class InMemoryManifest:
         self._chunks: list[Chunk] = []
         self._outputs: dict[str, Output] = {}
         self.cancel = False
+        self.extracted = False
         self._tokens = 0
 
     def source(self) -> SourceState:
@@ -259,6 +261,10 @@ class InMemoryManifest:
 
     def download_done(self, source_md5: str) -> None:
         self.state.download_complete, self.state.source_md5 = True, source_md5
+
+    def extraction_done(self) -> bool:
+        self.extracted = not self.cancel
+        return self.extracted
 
     def output(self, path: str, uri: str) -> Output:
         if path not in self._outputs:
@@ -442,6 +448,10 @@ class ReferenceImporter:
             if expected != state.source_md5:
                 raise Md5MismatchError(f"md5 mismatch: expected {expected} got {state.source_md5}")
         outputs = self._extract(state)
+        # Record that every output is stored before the staged source goes: a restart after this
+        # point verifies the outputs; a restart before it can still replay the source.
+        if not self._manifest.extraction_done():
+            raise ImportCancelled()
         self._remove_chunks(all_attempts=True)
         self._callback(status="finalizing", bytes_downloaded=total, total_bytes=total)
         return ImportResult(

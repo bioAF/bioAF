@@ -543,6 +543,14 @@ class ReferenceUploads:
                     f"md5 mismatch: declared {declared}, stored bytes {trusted}",
                 )
 
+        from app.services.reference_data_service import ReferenceDataService
+
+        locked = await ReferenceDataService.lock_for_publication(session, dataset.id)
+        if locked is None or locked.status != "uploading":
+            # A concurrent finalization saved (or removed) it first: nothing is saved twice.
+            if locked is None:
+                raise StateError("The reference upload was cancelled.")
+            return locked
         manifest: dict[str, str] = {}
         total = 0
         for f in files:
@@ -646,7 +654,11 @@ class ReferenceUploads:
         removed. The caller commits.
 
         A dataset already active, awaiting approval or deprecated is never aborted: its files may be
-        in use, and abort must never become a way to delete another dataset's objects."""
+        in use, and abort must never become a way to delete another dataset's objects. The row lock
+        orders abort against a concurrent finalization."""
+        from app.services.reference_data_service import ReferenceDataService
+
+        dataset = await ReferenceDataService.lock_for_publication(session, dataset.id) or dataset
         if dataset.status not in ("uploading", "failed"):
             raise StateError(
                 f"Reference '{dataset.name}' version '{dataset.version}' is {dataset.status}; only an "
