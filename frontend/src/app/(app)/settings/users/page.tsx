@@ -204,7 +204,11 @@ function SettingsUsersPageInner() {
         mode: "temporary",
         temporary_password: tempPassword,
       });
-      setSuccess(`Password changed for ${tempPasswordUser.email}`);
+      setSuccess(
+        tempPasswordUser.status === "invited"
+          ? `Password set for ${tempPasswordUser.email}. The account is still invited: Activate it before they can sign in.`
+          : `Password changed for ${tempPasswordUser.email}`,
+      );
       fetchUsers();
     } catch (e) {
       setError(e instanceof ApiError ? e.message : "Failed to set password");
@@ -280,7 +284,9 @@ function SettingsUsersPageInner() {
       case "activate":
         return {
           title: "Activate User",
-          message: `Activate ${pendingAction.user.email} without accepting their invitation? They can sign in once they have a password, so send a password reset if they do not know theirs.`,
+          message: smtpConfigured
+            ? `Activate ${pendingAction.user.email} without accepting their invitation? They can sign in once they have a password, so send a password reset if they do not know theirs.`
+            : `Activate ${pendingAction.user.email} without accepting their invitation? They can sign in once they have a password: use Set Password Manually and give it to them if they do not know theirs.`,
           variant: "default",
         };
       case "reactivate":
@@ -502,7 +508,13 @@ function SettingsUsersPageInner() {
       {showInvite && (
         <Card className="mb-6">
           <h2 className="text-lg font-semibold mb-4">Invite Users</h2>
-          <InviteForm roles={roles} />
+          <InviteForm
+            roles={roles}
+            onInvited={() => {
+              fetchUsers();
+              fetchNeverLoggedIn();
+            }}
+          />
         </Card>
       )}
 

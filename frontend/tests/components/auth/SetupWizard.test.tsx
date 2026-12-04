@@ -24,7 +24,11 @@ jest.mock("@/lib/api", () => ({
   api: {
     post: (...args: unknown[]) => mockApiPost(...args),
     put: (...args: unknown[]) => mockApiPut(...args),
-    get: (...args: unknown[]) => mockApiGet(...args),
+    // A GCP install: the bootstrap status names its cloud (setup never assumes one).
+    get: (...args: unknown[]) =>
+      String(args[0]).includes("/api/bootstrap/status")
+        ? Promise.resolve({ cloud_provider: "gcp" })
+        : mockApiGet(...args),
   },
 }));
 

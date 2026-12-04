@@ -58,9 +58,19 @@ from app.adapters.models import (
     StorageObjectNotFound,
     StorageStore,
     StoredObject,
+    ObjectVersion,
+    ObjectVersionKind,
+    ObjectVersionPage,
+    VersionDeleteOutcome,
+    VersionDeleteResult,
 )
 
 from app.adapters.storage import workers as storage_workers  # noqa: E402
+from app.adapters.storage.versions import (  # noqa: E402
+    VERSION_PAGE_SIZE,
+    delete_local_versions,
+    local_version_page,
+)
 
 logger = logging.getLogger("bioaf.adapters.storage.s3")
 
@@ -559,6 +569,20 @@ class S3StorageProvider(StorageProvider):
         return await asyncio.to_thread(
             self._s3_list_objects, uri_prefix, recursive, include_versions, max_results, creds
         )
+
+    async def list_object_versions(
+        self, uri_prefix: str, *, page_token: str | None = None, page_size: int = VERSION_PAGE_SIZE
+    ) -> ObjectVersionPage:
+        if self.is_local:
+            return await asyncio.to_thread(local_version_page, self._local_fs(), uri_prefix)
+        creds = await self._get_credentials()
+        return await asyncio.to_thread(self._s3_list_object_versions, uri_prefix, page_token, page_size, creds)
+
+    async def delete_object_versions(self, versions: list[ObjectVersion]) -> list[VersionDeleteResult]:
+        if self.is_local:
+            return await asyncio.to_thread(delete_local_versions, self._local_fs(), versions)
+        creds = await self._get_credentials()
+        return await storage_workers.run("storage version delete", self._s3_delete_object_versions, versions, creds)
 
     async def copy(
         self,
@@ -1107,6 +1131,112 @@ class S3StorageProvider(StorageProvider):
                 if max_results is not None and len(results) >= max_results:
                     return results
         return results
+
+    def _s3_list_object_versions(
+        self, uri_prefix: str, page_token: str | None, page_size: int, creds
+    ) -> ObjectVersionPage:
+        """One ListObjectVersions page: versions (the null version included) and delete markers.
+
+        The token is S3's own key/version-id marker pair, so a page continues after the last entry
+        it returned even when earlier entries have since been deleted.
+        """
+        import json
+
+        bucket, key_prefix = self._parse_uri(uri_prefix)
+        kwargs: dict = {"Bucket": bucket, "Prefix": key_prefix, "MaxKeys": min(page_size, VERSION_PAGE_SIZE)}
+        if page_token:
+            marker = json.loads(page_token)
+            kwargs["KeyMarker"], kwargs["VersionIdMarker"] = marker["key"], marker["version"]
+        resp = self._get_s3_client(creds).list_object_versions(**kwargs)
+        entries = [
+            ObjectVersion(
+                uri=f"s3://{bucket}/{v['Key']}",
+                version=f"versionid:{v.get('VersionId') or 'null'}",
+                kind=ObjectVersionKind.OBJECT,
+                size_bytes=v.get("Size"),
+                is_latest=bool(v.get("IsLatest")),
+            )
+            for v in resp.get("Versions", [])
+        ] + [
+            ObjectVersion(
+                uri=f"s3://{bucket}/{m['Key']}",
+                version=f"versionid:{m.get('VersionId') or 'null'}",
+                kind=ObjectVersionKind.DELETE_MARKER,
+                is_latest=bool(m.get("IsLatest")),
+            )
+            for m in resp.get("DeleteMarkers", [])
+        ]
+        token = None
+        if resp.get("IsTruncated"):
+            token = json.dumps({"key": resp.get("NextKeyMarker"), "version": resp.get("NextVersionIdMarker")})
+        return ObjectVersionPage(versions=entries, next_page_token=token)
+
+    # Codes for entries S3 reports gone: deleting an absent version succeeds.
+    _ABSENT_CODES = frozenset({"NoSuchVersion", "NoSuchKey"})
+    # Codes for a deletion S3 declined (Object Lock retention and legal hold answer AccessDenied).
+    _REFUSED_CODES = frozenset({"AccessDenied", "InvalidRequest", "MethodNotAllowed", "InvalidArgument"})
+
+    def _s3_delete_object_versions(self, versions: list[ObjectVersion], creds) -> list[VersionDeleteResult]:
+        """DeleteObjects per bucket in batches of at most 1000, each entry by its exact VersionId."""
+        from botocore.exceptions import ClientError
+
+        results: dict[int, VersionDeleteResult] = {}
+        batches: dict[str, list[tuple[int, ObjectVersion, str, str]]] = {}
+        for i, v in enumerate(versions):
+            kind, _, version_id = v.version.partition(":")
+            if kind != "versionid" or not version_id:
+                results[i] = VersionDeleteResult(
+                    version=v, outcome=VersionDeleteOutcome.REFUSED, reason="not_a_version"
+                )
+                continue
+            bucket, key = self._parse_uri(v.uri)
+            batches.setdefault(bucket, []).append((i, v, key, version_id))
+        client = self._get_s3_client(creds)
+        for bucket, items in batches.items():
+            for start in range(0, len(items), VERSION_PAGE_SIZE):
+                chunk = items[start : start + VERSION_PAGE_SIZE]
+                try:
+                    resp = client.delete_objects(
+                        Bucket=bucket,
+                        Delete={"Objects": [{"Key": k, "VersionId": vid} for _i, _v, k, vid in chunk], "Quiet": False},
+                    )
+                except ClientError as e:
+                    code, _status = self._error_code(e)
+                    outcome = (
+                        VersionDeleteOutcome.REFUSED if code in self._REFUSED_CODES else VersionDeleteOutcome.UNKNOWN
+                    )
+                    for i, v, _k, _vid in chunk:
+                        results[i] = VersionDeleteResult(version=v, outcome=outcome, reason=code or None)
+                    continue
+                except Exception as e:  # noqa: BLE001 - a lost answer: the effect is unknown
+                    for i, v, _k, _vid in chunk:
+                        results[i] = VersionDeleteResult(
+                            version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason=type(e).__name__
+                        )
+                    continue
+                by_entry = {(k, vid): (i, v) for i, v, k, vid in chunk}
+                for d in resp.get("Deleted", []):
+                    found = by_entry.pop((d.get("Key"), d.get("VersionId") or "null"), None)
+                    if found:
+                        results[found[0]] = VersionDeleteResult(version=found[1], outcome=VersionDeleteOutcome.DELETED)
+                for err in resp.get("Errors", []):
+                    found = by_entry.pop((err.get("Key"), err.get("VersionId") or "null"), None)
+                    if not found:
+                        continue
+                    code = err.get("Code") or ""
+                    if code in self._ABSENT_CODES:
+                        outcome = VersionDeleteOutcome.DELETED
+                    elif code in self._REFUSED_CODES:
+                        outcome = VersionDeleteOutcome.REFUSED
+                    else:
+                        outcome = VersionDeleteOutcome.UNKNOWN
+                    results[found[0]] = VersionDeleteResult(version=found[1], outcome=outcome, reason=code or None)
+                # S3 answered without naming an entry: its effect is unknown.
+                for i, v in by_entry.values():
+                    results[i] = VersionDeleteResult(
+                        version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason="no_answer"
+                    )
+        return [results[i] for i in range(len(versions))]
 
     def _s3_copy(self, source_uri: str, dest_uri: str, creds) -> None:
         src_bucket, src_key = self._parse_uri(source_uri)

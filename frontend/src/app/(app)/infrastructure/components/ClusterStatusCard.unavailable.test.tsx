@@ -48,7 +48,13 @@ test.each([
   ],
 ] as const)("%s keeps the card with a plain reason", (reason, message) => {
   render(
-    <ClusterStatusCard stackStatus={status(reason)} clusterConfig={null} configRead={configRead} onApplied={jest.fn()} />,
+    <ClusterStatusCard
+      stackStatus={status(reason)}
+      clusterConfig={null}
+      configRead={configRead}
+      cloudProvider="gcp"
+      onApplied={jest.fn()}
+    />,
   );
   expect(screen.getByRole("heading", { name: "Cluster Status" })).toBeInTheDocument();
   expect(screen.getByTestId("cluster-unavailable")).toHaveTextContent(message);
@@ -59,4 +65,40 @@ test("no reason, no message", () => {
     <ClusterStatusCard stackStatus={status(null)} clusterConfig={null} configRead={configRead} onApplied={jest.fn()} />,
   );
   expect(screen.queryByTestId("cluster-unavailable")).not.toBeInTheDocument();
+});
+
+test.each([
+  [
+    "cluster_location_unknown",
+    "bioAF cannot find this cluster in AWS, so its status is not shown. Ask an administrator to re-apply the compute stack.",
+  ],
+  ["provider_denied", "AWS refused bioAF's request for this cluster's status. Ask an administrator to review bioAF's cloud access."],
+  ["provider_unavailable", "bioAF could not reach AWS for this cluster's status. Try again in a moment."],
+] as const)("on AWS, %s names AWS and never Google Cloud", (reason, message) => {
+  render(
+    <ClusterStatusCard
+      stackStatus={status(reason)}
+      clusterConfig={null}
+      configRead={configRead}
+      cloudProvider="aws"
+      onApplied={jest.fn()}
+    />,
+  );
+  expect(screen.getByTestId("cluster-unavailable")).toHaveTextContent(message);
+  expect(screen.getByTestId("cluster-unavailable")).not.toHaveTextContent("Google");
+});
+
+test.each([null, "azure"])("an unknown provider (%s) gets neutral wording", (provider) => {
+  render(
+    <ClusterStatusCard
+      stackStatus={status("provider_unavailable")}
+      clusterConfig={null}
+      configRead={configRead}
+      cloudProvider={provider}
+      onApplied={jest.fn()}
+    />,
+  );
+  expect(screen.getByTestId("cluster-unavailable")).toHaveTextContent(
+    "bioAF could not reach the cloud provider for this cluster's status. Try again in a moment.",
+  );
 });

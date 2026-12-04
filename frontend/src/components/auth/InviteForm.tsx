@@ -7,13 +7,41 @@ import { Button } from "@/components/ui/Button";
 
 interface InviteFormProps {
   roles?: Role[];
+  /** Accounts were created: the page refreshes its user list. */
+  onInvited?: () => void;
 }
 
-export function InviteForm({ roles = [] }: InviteFormProps) {
+type InvitationEmail = "sent" | "not_configured" | "failed";
+
+interface InviteResult {
+  email: string;
+  status: string;
+  invitation_email?: InvitationEmail | null;
+}
+
+const MANUAL_NEXT_STEP = "Open the account, use Set Password Manually, then Activate it.";
+
+/** What happened to one address: the account and its invitation email are separate outcomes. */
+function describeResult(r: InviteResult): string {
+  if (r.status === "already_exists") return "already exists, nothing changed";
+  if (r.status !== "invited") return r.status;
+  switch (r.invitation_email) {
+    case "sent":
+      return "Account created; invitation email sent.";
+    case "not_configured":
+      return `Account created; email (SMTP) is not set up, so no invitation email was sent. ${MANUAL_NEXT_STEP}`;
+    case "failed":
+      return `Account created, but the invitation email could not be sent. ${MANUAL_NEXT_STEP}`;
+    default:
+      return "invited";
+  }
+}
+
+export function InviteForm({ roles = [], onInvited }: InviteFormProps) {
   const [email, setEmail] = useState("");
   const [selectedRoleName, setSelectedRoleName] = useState("");
   const [bulkEmails, setBulkEmails] = useState("");
-  const [results, setResults] = useState<Array<{ email: string; status: string }>>([]);
+  const [results, setResults] = useState<InviteResult[]>([]);
   const [error, setError] = useState("");
 
   // Default to first non-admin role, or first role
@@ -25,9 +53,13 @@ export function InviteForm({ roles = [] }: InviteFormProps) {
     setError("");
     if (!activeRoleId) { setError("No role selected"); return; }
     try {
-      await api.post("/api/users", { email, role_id: activeRoleId });
-      setResults((prev) => [...prev, { email, status: "invited" }]);
+      const created = await api.post<{ invitation_email?: InvitationEmail }>("/api/users", {
+        email,
+        role_id: activeRoleId,
+      });
+      setResults((prev) => [...prev, { email, status: "invited", invitation_email: created?.invitation_email }]);
       setEmail("");
+      onInvited?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to invite user");
     }
@@ -44,13 +76,12 @@ export function InviteForm({ roles = [] }: InviteFormProps) {
     if (emails.length === 0) return;
 
     try {
-      const response = await api.post<{
-        results: Array<{ email: string; status: string }>;
-      }>("/api/users/bulk-invite", {
+      const response = await api.post<{ results: InviteResult[] }>("/api/users/bulk-invite", {
         invites: emails.map((e) => ({ email: e, role_id: activeRoleId })),
       });
       setResults((prev) => [...prev, ...response.results]);
       setBulkEmails("");
+      if (response.results.some((r) => r.status === "invited")) onInvited?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to bulk invite");
     }
@@ -112,7 +143,7 @@ export function InviteForm({ roles = [] }: InviteFormProps) {
           <h4 className="font-medium mb-1">Invited:</h4>
           {results.map((r, i) => (
             <p key={i} className="text-gray-600">
-              {r.email}: {r.status}
+              {r.email}: {describeResult(r)}
             </p>
           ))}
         </div>

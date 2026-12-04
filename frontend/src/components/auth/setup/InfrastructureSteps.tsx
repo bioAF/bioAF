@@ -2,7 +2,10 @@
 
 import { Button } from "@/components/ui/Button";
 import { ComponentPicker, type PickerComponent } from "@/components/components/ComponentPicker";
+import Link from "next/link";
+import type { ReactNode } from "react";
 import { DEFAULT_SELECTED_COMPONENTS } from "./setupConstants";
+import { deploymentSummary, isActiveOperation, type SetupOperation } from "./ResumeSteps";
 
 /**
  * Setup's infrastructure steps. Views only: the wizard decides when a deployment starts, and
@@ -185,23 +188,57 @@ export interface DeployComponentStatus {
   status: string;
 }
 
+/**
+ * After components were chosen with a deployment requested: the deployment's state as the
+ * operation owner records it (queued, running, finished, didn't finish), or unknown while it cannot
+ * be read. Never claims a deployment started on the strength of the wizard's own state.
+ */
 export function DeployingStep({
+  operation,
+  operationUnavailable,
   statusUnavailable,
   deployStatus,
   onContinue,
 }: {
+  /** undefined until the first read answers; null when no deployment is recorded. */
+  operation: SetupOperation | null | undefined;
+  operationUnavailable: boolean;
   statusUnavailable: boolean;
   deployStatus: DeployComponentStatus[];
   onContinue: () => void;
 }) {
+  const infrastructureLink = (
+    <Link href="/infrastructure/components" className="font-medium underline">
+      Infrastructure
+    </Link>
+  );
+  let summary: ReactNode;
+  if (operation) {
+    const active = isActiveOperation(operation.status);
+    summary = (
+      <>
+        {deploymentSummary(operation)}{" "}
+        {active
+          ? "This usually takes 10-15 minutes. Your selected components will turn on automatically as their prerequisites become ready; you do not need to come back here."
+          : operation.status === "succeeded"
+            ? "Your selected components turn on as their prerequisites become ready."
+            : <>See {infrastructureLink} for what happened and to try again.</>}
+      </>
+    );
+  } else if (operationUnavailable || operation === null) {
+    summary = (
+      <>
+        bioAF couldn&apos;t confirm the infrastructure deployment&apos;s status. It keeps checking; you
+        can also check {infrastructureLink}.
+      </>
+    );
+  } else {
+    summary = "Checking the infrastructure deployment's status.";
+  }
   return (
     <div className="space-y-4">
-      <div className="p-4 bg-blue-50 border border-blue-200 rounded">
-        <p className="text-sm text-blue-800">
-          Infrastructure deployment has started. This usually takes 10-15 minutes.
-          Your selected components will turn on automatically as their
-          prerequisites become ready; you do not need to come back here.
-        </p>
+      <div data-testid="deployment-state" className="p-4 bg-blue-50 border border-blue-200 rounded">
+        <p className="text-sm text-blue-800">{summary}</p>
       </div>
       {statusUnavailable && (
         <p data-testid="deploy-status-unavailable" role="status" className="text-sm text-amber-700">
@@ -261,6 +298,46 @@ export function GettingStartedStep({ onComplete }: { onComplete: () => void }) {
       </div>
       <Button className="w-full" onClick={onComplete}>
         Go to Dashboard
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * After "Do this later" completed setup: what the recorded infrastructure state is. With no
+ * deployment ever recorded, infrastructure was deferred; otherwise the saved deployment's state is
+ * shown. Nothing here starts, polls or claims a deployment.
+ */
+export function InfrastructureDeferredStep({
+  operation,
+  onContinue,
+}: {
+  operation: SetupOperation | null;
+  onContinue: () => void;
+}) {
+  const infrastructureLink = (
+    <Link href="/infrastructure/components" className="font-medium underline">
+      Infrastructure
+    </Link>
+  );
+  return (
+    <div className="space-y-4">
+      {operation === null ? (
+        <div data-testid="infrastructure-deferred" className="p-4 bg-gray-50 border border-gray-200 rounded">
+          <p className="text-sm text-gray-800">
+            Infrastructure setup was deferred. Nothing has been deployed. When you are ready, set it
+            up from {infrastructureLink}.
+          </p>
+        </div>
+      ) : (
+        <div data-testid="infrastructure-recorded" className="p-4 bg-gray-50 border border-gray-200 rounded">
+          <p className="text-sm text-gray-800">
+            {deploymentSummary(operation)} See {infrastructureLink} for its details.
+          </p>
+        </div>
+      )}
+      <Button className="w-full" onClick={onContinue}>
+        Continue to Getting Started
       </Button>
     </div>
   );

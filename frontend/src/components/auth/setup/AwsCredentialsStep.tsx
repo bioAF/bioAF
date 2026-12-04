@@ -1,7 +1,9 @@
 "use client";
 
+import { useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { AWS_REGIONS } from "@/lib/aws-regions";
+import { CredentialsReview, canSave, credentialsView } from "./CredentialsReview";
 import type { AwsCredentials } from "./useCloudCredentials";
 
 /** The AWS credentials step's view; the fields and save-and-validate are the wizard's. */
@@ -27,7 +29,28 @@ export function AwsCredentialsStep({
     awsPrefilled,
     awsSaving,
     awsValidation,
+    awsConfigured,
+    settingsRead,
   } = aws;
+  const [editing, setEditing] = useState(false);
+  const review = (
+    <CredentialsReview
+      cloudLabel="AWS"
+      read={settingsRead}
+      configured={awsConfigured}
+      editing={editing}
+      saved={[
+    ["Account", awsAccountId],
+    ["Region", awsRegion],
+    ["Organization slug", awsOrgSlug],
+    ["App role", awsAppRoleArn],
+  ]}
+      onContinue={onSave}
+      onEdit={() => setEditing(true)}
+      onSkip={onSkip}
+    />
+  );
+  if (credentialsView(settingsRead, awsConfigured, editing) !== "form") return review;
   return (
     <div className="space-y-4">
       <p className="text-sm text-gray-600 mb-2">
@@ -87,7 +110,7 @@ export function AwsCredentialsStep({
         EC2 instance profile via IMDS; no access key is stored. install-aws.sh provisioned the role.
       </div>
 
-      <Button className="w-full" onClick={onSave} disabled={awsSaving}>
+      <Button className="w-full" onClick={onSave} disabled={awsSaving || !canSave(settingsRead)}>
         {awsSaving ? "Validating..." : "Save & Validate"}
       </Button>
 

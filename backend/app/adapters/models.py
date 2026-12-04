@@ -435,6 +435,50 @@ class StoredObject(BaseModel):
     uploaded_at: datetime | None = None
 
 
+class ObjectVersionKind(str, Enum):
+    """What one entry of a versioned listing is."""
+
+    OBJECT = "object"  # stored bytes: the current object or a historical (noncurrent) version
+    DELETE_MARKER = "delete_marker"  # an S3 marker hiding a key; it holds no bytes
+
+
+class ObjectVersion(BaseModel):
+    """One deletable entry of a versioned listing (versioned storage teardown).
+
+    ``version`` is opaque and adapter-owned, and always names exactly one entry: ``generation:<n>``
+    on GCS, ``versionid:<id>`` on S3 (``versionid:null`` for an object written while versioning was
+    off), ``local:current`` on the local store. Unlike ``ObjectIdentity.version`` it is never an
+    ``etag:`` observation, which cannot target a deletion. ``is_latest`` is the provider's answer
+    at listing time: the entry a read of the key returns (or, for a marker, hides it).
+    """
+
+    uri: str
+    version: str
+    kind: ObjectVersionKind
+    size_bytes: int | None = None
+    is_latest: bool
+
+
+class ObjectVersionPage(BaseModel):
+    """One page of a versioned listing; ``next_page_token`` None means the listing is exhausted."""
+
+    versions: list[ObjectVersion] = Field(default_factory=list)
+    next_page_token: str | None = None
+
+
+class VersionDeleteOutcome(str, Enum):
+    DELETED = "deleted"  # confirmed gone, including already absent
+    REFUSED = "refused"  # the provider declined (retention, object lock, permission); still stored
+    UNKNOWN = "unknown"  # the call failed or its answer was lost: it may or may not be gone
+
+
+class VersionDeleteResult(BaseModel):
+    version: ObjectVersion
+    outcome: VersionDeleteOutcome
+    # The provider's error code (never its message, which can carry URLs).
+    reason: str | None = None
+
+
 class SignedDownload(BaseModel):
     """A time-limited GET link and the moment it stops working (never later than the real expiry)."""
 

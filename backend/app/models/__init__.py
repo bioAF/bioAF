@@ -27,6 +27,7 @@ from app.models.qc_dashboard import QCDashboard
 from app.models.plot_archive_entry import PlotArchiveEntry
 from app.models.storage_stats import StorageStatsCache
 from app.models.storage_identity import StorageIdentity, StorageStoreCheck
+from app.models.storage_version_deletion import StorageFileReconciliation, StorageVersionDeletion
 from app.models.infrastructure_operation import InfrastructureOperation
 from app.models.upload_checkpoint import UploadCheckpoint
 from app.models.plot_scan_state import PlotScanState
@@ -173,6 +174,8 @@ __all__ = [
     "StorageStatsCache",
     "StorageIdentity",
     "StorageStoreCheck",
+    "StorageVersionDeletion",
+    "StorageFileReconciliation",
     "InfrastructureOperation",
     "UploadCheckpoint",
     "PlotScanState",

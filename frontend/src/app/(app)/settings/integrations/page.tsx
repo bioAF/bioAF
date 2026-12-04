@@ -7,13 +7,15 @@ import { SmtpSettingsContent } from "@/components/settings/SmtpSettingsContent";
 import { SlackSettingsContent } from "@/components/settings/SlackSettingsContent";
 import { LlmSettingsContent } from "@/components/settings/LlmSettingsContent";
 import { useStackOptions } from "@/hooks/useStackOptions";
+import { ProviderUnknown } from "@/components/shared/ProviderUnknown";
+import { Card } from "@/components/ui/Card";
 
-type Tab = "gcp" | "aws" | "smtp" | "slack" | "seqera" | "llms";
+type Tab = "cloud" | "gcp" | "aws" | "smtp" | "slack" | "seqera" | "llms";
 
 // The cloud integration tab is provider-specific: a GCP install shows the GCP
 // panel, an AWS install shows the AWS panel. The non-cloud tabs are identical on
-// both. cloudProvider comes from the backend POLICY (useStackOptions); it falls
-// safe to "gcp" pre-auth/on error, so a GCP install is byte-identical.
+// both. cloudProvider comes from the backend POLICY (useStackOptions); while it is
+// unknown (loading or a failed read) the cloud tab is a neutral "Cloud" tab.
 const NON_CLOUD_TABS: { key: Tab; label: string }[] = [
   { key: "smtp", label: "SMTP" },
   { key: "slack", label: "Slack" },
@@ -22,11 +24,15 @@ const NON_CLOUD_TABS: { key: Tab; label: string }[] = [
 ];
 
 export default function IntegrationsPage() {
-  const { cloudProvider } = useStackOptions();
-  const isAws = cloudProvider === "aws";
-  const cloudTab: { key: Tab; label: string } = isAws
-    ? { key: "aws", label: "AWS" }
-    : { key: "gcp", label: "GCP" };
+  const { cloudProvider, providerFailed, retry } = useStackOptions();
+  // Until the install's provider is known the cloud tab is neutral: neither provider's settings are
+  // shown or read.
+  const cloudTab: { key: Tab; label: string } =
+    cloudProvider === "aws"
+      ? { key: "aws", label: "AWS" }
+      : cloudProvider === "gcp"
+        ? { key: "gcp", label: "GCP" }
+        : { key: "cloud", label: "Cloud" };
   const tabs = [cloudTab, ...NON_CLOUD_TABS];
 
   const [activeTab, setActiveTab] = useState<Tab>(cloudTab.key);
@@ -35,7 +41,7 @@ export default function IntegrationsPage() {
   // starts on the GCP default, then may flip to "aws"): if we are still on the
   // cloud tab, follow it so an AWS install does not strand on a hidden "gcp" tab.
   useEffect(() => {
-    setActiveTab((prev) => (prev === "gcp" || prev === "aws" ? cloudTab.key : prev));
+    setActiveTab((prev) => (prev === "cloud" || prev === "gcp" || prev === "aws" ? cloudTab.key : prev));
   }, [cloudTab.key]);
 
   // Honor ?tab= so deep links (and the Slack OAuth return) open the right tab.
@@ -72,6 +78,11 @@ export default function IntegrationsPage() {
         </nav>
       </div>
 
+      {activeTab === "cloud" && (
+        <Card className="max-w-2xl">
+          <ProviderUnknown failed={providerFailed} onRetry={retry} />
+        </Card>
+      )}
       {activeTab === "gcp" && <GcpSettingsContent />}
       {activeTab === "aws" && <AwsSettingsContent />}
       {activeTab === "smtp" && <SmtpSettingsContent />}

@@ -2,7 +2,7 @@
 
 import { useStackOptions } from "@/hooks/useStackOptions";
 import { useInfrastructureActions } from "@/hooks/useInfrastructureActions";
-import { storageDisplay } from "@/lib/storageDisplay";
+import { optionStorageDisplay } from "@/lib/storageDisplay";
 import { Button } from "@/components/ui/Button";
 
 interface BootstrapCardProps {
@@ -18,12 +18,12 @@ export function BootstrapCard({
 }: BootstrapCardProps) {
   // Initializing runs terraform/bootstrap, which needs infrastructure create.
   const createReason = useInfrastructureActions().reason("create");
-  // Provider-appropriate labels + settings route; defaults to GCP so a GCP
-  // install renders unchanged.
+  // Provider-appropriate labels + settings route; neutral until the install's provider is known.
   const { cloudProvider, kubernetesOption } = useStackOptions();
-  const storageLabel = storageDisplay(kubernetesOption?.storage_backend).label;
-  const cloudLabel = cloudProvider === "aws" ? "AWS" : "GCP";
-  const settingsPath = cloudProvider === "aws" ? "/settings/aws" : "/settings/gcp";
+  const storageLabel = optionStorageDisplay(kubernetesOption).label;
+  const cloudLabel = cloudProvider === "aws" ? "AWS" : cloudProvider === "gcp" ? "GCP" : "Cloud";
+  const settingsPath =
+    cloudProvider === "aws" ? "/settings/aws" : cloudProvider === "gcp" ? "/settings/gcp" : "/settings/integrations";
 
   if (terraformInitialized) {
     return null;

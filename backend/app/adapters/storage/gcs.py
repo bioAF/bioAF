@@ -42,13 +42,29 @@ from app.adapters.models import (
     StorageMetrics,
     SignedDownload,
     StorageObjectNotFound,
+    ObjectVersion,
+    ObjectVersionKind,
+    ObjectVersionPage,
+    VersionDeleteOutcome,
+    VersionDeleteResult,
     StorageStore,
     StoredObject,
 )
 
 from app.adapters.storage import workers as storage_workers  # noqa: E402
+from app.adapters.storage.versions import (  # noqa: E402
+    VERSION_PAGE_SIZE,
+    delete_local_versions,
+    local_version_page,
+)
 
 logger = logging.getLogger("bioaf.adapters.storage.gcs")
+
+# Targeted version deletion budget: each attempt times out after this many seconds, retries of one
+# deletion stop after the retry budget, and up to this many deletions run at once.
+VERSION_DELETE_TIMEOUT_SECONDS = 30
+VERSION_DELETE_RETRY_SECONDS = 60
+VERSION_DELETE_CONCURRENCY = 16
 
 LOCAL_DATA_ROOT = os.environ.get("BIOAF_LOCAL_DATA_ROOT", "/tmp/bioaf-data")
 
@@ -538,6 +554,20 @@ class GcsStorageProvider(StorageProvider):
             self._gcs_list_objects, uri_prefix, recursive, include_versions, max_results, creds
         )
 
+    async def list_object_versions(
+        self, uri_prefix: str, *, page_token: str | None = None, page_size: int = VERSION_PAGE_SIZE
+    ) -> ObjectVersionPage:
+        if self.is_local:
+            return await asyncio.to_thread(local_version_page, self._local_fs(), uri_prefix)
+        creds = await self._get_credentials()
+        return await asyncio.to_thread(self._gcs_list_object_versions, uri_prefix, page_token, page_size, creds)
+
+    async def delete_object_versions(self, versions: list[ObjectVersion]) -> list[VersionDeleteResult]:
+        if self.is_local:
+            return await asyncio.to_thread(delete_local_versions, self._local_fs(), versions)
+        creds = await self._get_credentials()
+        return await storage_workers.run("storage version delete", self._gcs_delete_object_versions, versions, creds)
+
     async def copy(
         self,
         source_uri: str,
@@ -874,6 +904,69 @@ class GcsStorageProvider(StorageProvider):
                 )
             )
         return results
+
+    def _gcs_list_object_versions(
+        self, uri_prefix: str, page_token: str | None, page_size: int, creds
+    ) -> ObjectVersionPage:
+        """One page of live and noncurrent generations; a noncurrent one carries ``time_deleted``."""
+        bucket, key_prefix = self._parse_uri(uri_prefix)
+        listing = (
+            self._get_gcs_client(creds)
+            .bucket(bucket)
+            .list_blobs(
+                prefix=key_prefix, versions=True, page_token=page_token, page_size=min(page_size, VERSION_PAGE_SIZE)
+            )
+        )
+        page = next(iter(listing.pages), None)
+        blobs = list(page) if page is not None else []
+        entries = [
+            ObjectVersion(
+                uri=f"gs://{bucket}/{blob.name}",
+                version=f"generation:{blob.generation}",
+                kind=ObjectVersionKind.OBJECT,
+                size_bytes=blob.size,
+                is_latest=getattr(blob, "time_deleted", None) is None,
+            )
+            for blob in blobs
+        ]
+        return ObjectVersionPage(versions=entries, next_page_token=listing.next_page_token or None)
+
+    def _gcs_delete_object_versions(self, versions: list[ObjectVersion], creds) -> list[VersionDeleteResult]:
+        """Each entry by its exact generation; NotFound is already gone, 403 (retention) is refused.
+
+        GCS has no batch delete in this client: entries are deleted concurrently, each with an
+        explicit per-attempt timeout and a bounded retry budget, so one slow or throttling call
+        cannot hold the caller's tracked unit open for long.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        from google.api_core.exceptions import Forbidden, NotFound
+        from google.cloud.storage.retry import DEFAULT_RETRY
+
+        client = self._get_gcs_client(creds)
+        retry = DEFAULT_RETRY.with_timeout(VERSION_DELETE_RETRY_SECONDS)
+
+        def delete_one(v: ObjectVersion) -> VersionDeleteResult:
+            kind, _, value = v.version.partition(":")
+            if kind != "generation" or not value.isdigit() or v.kind is not ObjectVersionKind.OBJECT:
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.REFUSED, reason="not_a_version")
+            bucket, key = self._parse_uri(v.uri)
+            try:
+                client.bucket(bucket).blob(key, generation=int(value)).delete(
+                    timeout=VERSION_DELETE_TIMEOUT_SECONDS, retry=retry
+                )
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED)
+            except NotFound:
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED)
+            except Forbidden:
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.REFUSED, reason="Forbidden")
+            except Exception as e:  # noqa: BLE001 - a failure whose effect is not known
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason=type(e).__name__)
+
+        if not versions:
+            return []
+        with ThreadPoolExecutor(max_workers=min(VERSION_DELETE_CONCURRENCY, len(versions))) as pool:
+            return list(pool.map(delete_one, versions))
 
     def _gcs_copy(self, source_uri: str, dest_uri: str, creds) -> None:
         src_bucket_name, src_key = self._parse_uri(source_uri)

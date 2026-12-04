@@ -10,7 +10,18 @@ from app.models.role import Role
 from app.models.session_credential import SessionCredential
 from app.models.user import User
 from app.schemas.auth import AdminResetPasswordRequest
-from app.schemas.user import AcceptInviteRequest, BulkInvite, UserInvite, UserListResponse, UserResponse, UserUpdate
+from app.schemas.user import (
+    AcceptInviteRequest,
+    BulkInvite,
+    BulkInviteResponse,
+    BulkInviteResult,
+    InvitationEmail,
+    UserInvite,
+    UserInviteResponse,
+    UserListResponse,
+    UserResponse,
+    UserUpdate,
+)
 from app.services.audit_service import log_action
 from app.services.auth_service import AuthService
 from app.services.email_service import EmailService
@@ -23,6 +34,22 @@ router = APIRouter(prefix="/api/users", tags=["users"])
 
 def _accept_invite_link(request: Request, invite_token: str) -> str:
     return f"{public_base_url(request)}/accept-invite?token={invite_token}"
+
+
+_NO_SMTP_NEXT_STEP = (
+    "Use Set Password Manually, give them the password yourself, then Activate the account so they can sign in."
+)
+
+
+def _send_invitation(request: Request, email: str, invite_token: str, org_name: str) -> InvitationEmail:
+    """Send the invitation email and say what happened. Never raises.
+
+    The send itself declines when SMTP is not set up; that is reported as not configured rather than
+    as a failed delivery.
+    """
+    if EmailService.send_invitation(email, _accept_invite_link(request, invite_token), org_name):
+        return "sent"
+    return "failed" if EmailService.is_configured() else "not_configured"
 
 
 async def _get_role_name(session: AsyncSession, role_id: int) -> str:
@@ -85,7 +112,7 @@ async def list_users(
     return UserListResponse(users=user_responses, total=len(user_responses))
 
 
-@router.post("", response_model=UserResponse)
+@router.post("", response_model=UserInviteResponse)
 async def invite_user(
     body: UserInvite,
     request: Request,
@@ -113,13 +140,14 @@ async def invite_user(
 
     result = await session.execute(select(Organization).where(Organization.id == org_id))
     org = result.scalar_one()
-    EmailService.send_invitation(body.email, _accept_invite_link(request, invite_token), org.name)
-
+    # The account is committed whatever the email outcome: delivery is reported, not required.
     await session.commit()
-    return await _user_response_with_role_name(session, user)
+    invitation_email = _send_invitation(request, body.email, invite_token, org.name)
+    response = await _user_response_with_role_name(session, user)
+    return UserInviteResponse(**response.model_dump(), invitation_email=invitation_email)
 
 
-@router.post("/bulk-invite")
+@router.post("/bulk-invite", response_model=BulkInviteResponse)
 async def bulk_invite(
     body: BulkInvite,
     request: Request,
@@ -136,11 +164,12 @@ async def bulk_invite(
 
     org = (await session.execute(select(Organization).where(Organization.id == org_id))).scalar_one()
 
-    results = []
+    results: list[BulkInviteResult] = []
+    tokens: dict[str, str] = {}
     for invite in body.invites:
         existing = await UserService.get_by_email(session, invite.email)
         if existing:
-            results.append({"email": invite.email, "status": "already_exists"})
+            results.append(BulkInviteResult(email=invite.email, status="already_exists"))
             continue
 
         user, invite_token = await UserService.invite_user(
@@ -151,11 +180,14 @@ async def bulk_invite(
             actor_user_id=actor_id,
             name=invite.name,
         )
-        EmailService.send_invitation(invite.email, _accept_invite_link(request, invite_token), org.name)
-        results.append({"email": invite.email, "status": "invited", "user_id": user.id})
+        tokens[invite.email] = invite_token
+        results.append(BulkInviteResult(email=invite.email, status="invited", user_id=user.id))
 
     await session.commit()
-    return {"results": results, "total_invited": sum(1 for r in results if r["status"] == "invited")}
+    for r in results:
+        if r.status == "invited":
+            r.invitation_email = _send_invitation(request, r.email, tokens[r.email], org.name)
+    return BulkInviteResponse(results=results, total_invited=sum(1 for r in results if r.status == "invited"))
 
 
 @router.get("/{user_id}", response_model=UserResponse)
@@ -361,7 +393,17 @@ async def resend_invite(
 
     result = await session.execute(select(Organization).where(Organization.id == org_id))
     org = result.scalar_one()
-    EmailService.send_invitation(user.email, _accept_invite_link(request, invite_token), org.name)
+    delivery = _send_invitation(request, user.email, invite_token, org.name)
+    if delivery == "not_configured":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Email (SMTP) is not set up, so no invitation was sent. {_NO_SMTP_NEXT_STEP}",
+        )
+    if delivery == "failed":
+        raise HTTPException(
+            status_code=502,
+            detail="Could not send the invitation email. Check the email (SMTP) settings and try again.",
+        )
 
     await log_action(
         session,

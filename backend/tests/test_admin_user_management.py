@@ -3,8 +3,12 @@ from httpx import AsyncClient
 
 
 @pytest.mark.asyncio
-async def test_resend_invite(client: AsyncClient, admin_token: str, admin_user):
-    """Admin can resend invitation to a user who has never logged in."""
+async def test_resend_invite(client: AsyncClient, admin_token: str, admin_user, monkeypatch):
+    """Admin can resend invitation to a user who has never logged in (SMTP set up and sending)."""
+    from app.services.email_service import EmailService
+
+    monkeypatch.setattr(EmailService, "is_configured", staticmethod(lambda: True))
+    monkeypatch.setattr(EmailService, "send_invitation", staticmethod(lambda *a, **k: True))
     role_map = admin_user._test_role_map
     resp = await client.post(
         "/api/users",

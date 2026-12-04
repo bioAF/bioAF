@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import contextmanager
 from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -342,17 +342,8 @@ async def test_cancelled_destroy_keeps_exclusion_while_delete_thread_is_still_ru
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
         patch.object(GcsStorageProvider, "is_local", property(lambda self: False)),
-        patch.object(
-            adapter,
-            "list_objects",
-            AsyncMock(
-                return_value=[
-                    SimpleNamespace(storage_uri="gs://review-raw/a", provider_details={"generation": 1}),
-                ]
-            ),
-        ),
+        _versioned_bucket(adapter, call),
         patch.object(adapter, "_get_credentials", AsyncMock(return_value=None)),
-        patch.object(adapter, "_gcs_delete", side_effect=call),
         patch(
             "app.services.storage_identity.inspect_bucket",
             AsyncMock(return_value=StoreReport("raw", "review-raw", StoreHealth.AVAILABLE)),
@@ -416,17 +407,8 @@ async def test_a_deletion_that_finishes_after_cancel_is_recorded_before_the_oper
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
         patch.object(GcsStorageProvider, "is_local", property(lambda self: False)),
-        patch.object(
-            adapter,
-            "list_objects",
-            AsyncMock(
-                return_value=[
-                    SimpleNamespace(storage_uri="gs://review-raw/a", provider_details={"generation": 1}),
-                ]
-            ),
-        ),
+        _versioned_bucket(adapter, call),
         patch.object(adapter, "_get_credentials", AsyncMock(return_value=None)),
-        patch.object(adapter, "_gcs_delete", side_effect=call),
         patch(
             "app.services.storage_identity.inspect_bucket",
             AsyncMock(return_value=StoreReport("raw", "review-raw", StoreHealth.AVAILABLE)),
@@ -457,3 +439,36 @@ async def test_a_deletion_that_finishes_after_cancel_is_recorded_before_the_oper
         assert stored.storage_deleted, (
             "Deletion succeeded after cancellation, but the settled operation left the File claiming its bytes were not deleted"
         )
+
+
+@contextmanager
+def _versioned_bucket(adapter, call):
+    """One stored object at gs://review-raw/a whose versioned deletion blocks on ``call``."""
+    from app.adapters.models import (
+        ObjectVersion,
+        ObjectVersionKind,
+        ObjectVersionPage,
+        StorageObjectNotFound,
+        VersionDeleteOutcome,
+        VersionDeleteResult,
+    )
+
+    entry = ObjectVersion(
+        uri="gs://review-raw/a", version="generation:1", kind=ObjectVersionKind.OBJECT, size_bytes=1, is_latest=True
+    )
+    stored = {"a": True}
+
+    def listing(uri_prefix, page_token, page_size, creds):
+        return ObjectVersionPage(versions=[entry] if stored["a"] else [], next_page_token=None)
+
+    def delete(versions, creds):
+        call()
+        stored["a"] = False
+        return [VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED) for v in versions]
+
+    with (
+        patch.object(adapter, "_gcs_list_object_versions", side_effect=listing),
+        patch.object(adapter, "_gcs_delete_object_versions", side_effect=delete),
+        patch.object(adapter, "object_identity", AsyncMock(side_effect=StorageObjectNotFound("gone"))),
+    ):
+        yield

@@ -13,7 +13,7 @@ import { DeployRecoveryModal } from "@/components/infrastructure/DeployRecoveryM
 import { InfraUpdatesCard } from "@/components/infrastructure/InfraUpdatesCard";
 import { useDeploymentProgress } from "@/hooks/useDeploymentProgress";
 import { useStackOptions } from "@/hooks/useStackOptions";
-import { storageDisplay } from "@/lib/storageDisplay";
+import { optionStorageDisplay } from "@/lib/storageDisplay";
 import { GCP_REGIONS, zonesForRegion } from "@/lib/gcp-regions";
 import { api } from "@/lib/api";
 import { logError, loadFailureMessage } from "@/lib/errorReporting";
@@ -75,12 +75,13 @@ export default function InfraComponentsPage() {
 }
 
 function InfraComponentsContent() {
-  // Provider-appropriate stack labels (GCP -> GKE+GCS, AWS -> EKS+S3); fails safe
-  // to GCP defaults so a GCP install renders unchanged.
+  // Provider-appropriate stack labels (GCP -> GKE+GCS, AWS -> EKS+S3). Until the install's provider
+  // is known the labels are neutral, no provider's settings are read, and deploying waits.
   const { kubernetesOption, cloudProvider } = useStackOptions();
+  const providerKnown = cloudProvider != null;
   const isAws = cloudProvider === "aws";
-  const k8sStackLabel = kubernetesOption?.label ?? "Kubernetes + GCS";
-  const storageLabel = storageDisplay(kubernetesOption?.storage_backend).label;
+  const k8sStackLabel = kubernetesOption?.label ?? "Kubernetes + object storage";
+  const storageLabel = optionStorageDisplay(kubernetesOption).label;
   const toast = useToast();
   // Each mutation needs its endpoint's permission (configure / deploy / create); reading needs view.
   const actions = useInfrastructureActions();
@@ -90,6 +91,8 @@ function InfraComponentsContent() {
   const runningOp = operations?.active?.busy ? (operations.active.operation ?? null) : null;
   const configureGate = actions.gate("configure");
   const cancelGate = usePermissionGate<"configure">("infrastructure").gate("configure");
+  // Deploying needs the install's provider: its region choices and settings depend on it.
+  const providerWait = providerKnown ? null : "Available once bioAF confirms which cloud this installation runs on.";
   const deployGate = actions.gate("deploy");
   const createGate = actions.gate("create");
   const [showBootstrapModal, setShowBootstrapModal] = useState(false);
@@ -171,7 +174,7 @@ function InfraComponentsContent() {
   // AWS. EKS is regional (it spans AZs automatically), so an AWS install has no zone concept.
   const cloudSettingsPath = isAws ? "/api/v1/settings/aws" : "/api/v1/settings/gcp";
   const cloud = useResource<{ gcp_region?: string; gcp_zone?: string; aws_region?: string }>(
-    `infra:cloud-settings:${cloudSettingsPath}`,
+    providerKnown ? `infra:cloud-settings:${cloudSettingsPath}` : null,
     (signal) => api.get(cloudSettingsPath, { signal }),
     {
       expected: isPermissionDenied,
@@ -478,8 +481,8 @@ function InfraComponentsContent() {
                     </div>
                     <p className="text-sm text-gray-600 mb-4">
                       Cloud-native compute with automatic scaling. Pipeline jobs run as
-                      containers on managed {kubernetesOption?.compute_label ?? "Kubernetes (GKE)"}.
-                      Storage is pay-per-use with {kubernetesOption?.storage_label ?? "GCS"} object
+                      containers on managed {kubernetesOption?.compute_label ?? "Kubernetes"}.
+                      Storage is pay-per-use{kubernetesOption ? ` with ${kubernetesOption.storage_label}` : ""} object
                       storage. Best for most teams.
                     </p>
                     <p className="text-xs text-gray-500 mb-4">
@@ -535,8 +538,8 @@ function InfraComponentsContent() {
                         )}
                         <Button
                           onClick={handleStartDeploy}
-                          disabled={deployLoading || !actions.allowed("deploy")}
-                          title={deployGate.title}>
+                          disabled={deployLoading || !actions.allowed("deploy") || providerWait !== null}
+                          title={deployGate.title ?? providerWait ?? undefined}>
                           {deployLoading ? "Starting..." : "Deploy"}
                         </Button>
                       </>
@@ -591,6 +594,7 @@ function InfraComponentsContent() {
                     stale: cluster.stale,
                     retry: () => void cluster.refresh(),
                   }}
+                  cloudProvider={providerKnown ? cloudProvider : null}
                   onApplied={() => reloadAll()}
                 />
 
@@ -697,8 +701,8 @@ function InfraComponentsContent() {
           </button>
           <Button
             onClick={handleConfirmDeploy}
-            disabled={deployLoading || !actions.allowed("deploy")}
-            title={deployGate.title}>
+            disabled={deployLoading || !actions.allowed("deploy") || providerWait !== null}
+            title={deployGate.title ?? providerWait ?? undefined}>
             {deployLoading ? "Starting..." : "Deploy"}
           </Button>
           </>

@@ -5,7 +5,7 @@ import { useInfrastructureActions } from "@/hooks/useInfrastructureActions";
 import Link from "next/link";
 import { api } from "@/lib/api";
 import { useStackOptions } from "@/hooks/useStackOptions";
-import { storageDisplay, type StorageDisplay } from "@/lib/storageDisplay";
+import { optionStorageDisplay, type StorageDisplay } from "@/lib/storageDisplay";
 import { AutoIngestControls } from "./AutoIngestControls";
 import { StorageHealthPanel } from "./StorageHealthPanel";
 import { logError, loadFailureMessage } from "@/lib/errorReporting";
@@ -84,12 +84,14 @@ function IngestGuidancePanel({
         </code>
         <CopyButton text={bucket.bucket_name} />
       </div>
-      <div className="flex items-center gap-2">
-        <code className="flex-1 text-xs bg-white border border-teal-200 rounded px-2 py-1 font-mono text-gray-800 truncate">
-          {uploadCmd}
-        </code>
-        <CopyButton text={uploadCmd} />
-      </div>
+      {storage.cliCopy && (
+        <div className="flex items-center gap-2">
+          <code className="flex-1 text-xs bg-white border border-teal-200 rounded px-2 py-1 font-mono text-gray-800 truncate">
+            {uploadCmd}
+          </code>
+          <CopyButton text={uploadCmd} />
+        </div>
+      )}
       <div className="flex gap-4 text-xs text-teal-700">
         <Link
           href="/settings/naming-profiles"
@@ -217,9 +219,9 @@ export function StorageSection({
   const toast = useToast();
   const [buckets, setBuckets] = useState<BucketMetrics[]>([]);
   // Provider-appropriate object-storage labels (GCS / S3), resolved from the
-  // install's cloud via /stack-options; defaults to GCS so GCP is unchanged.
+  // install's cloud via /stack-options; neutral (and no upload command) until it is known.
   const { kubernetesOption } = useStackOptions();
-  const storage = storageDisplay(kubernetesOption?.storage_backend);
+  const storage = optionStorageDisplay(kubernetesOption);
 
   useEffect(() => {
     if (!storageDeployed) return;

@@ -1,6 +1,11 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, EmailStr
+
+# Whether the invitation email went out. The account exists either way; without SMTP the
+# administrator finishes onboarding with Set Password Manually and Activate.
+InvitationEmail = Literal["sent", "not_configured", "failed"]
 
 
 class UserInvite(BaseModel):
@@ -43,3 +48,19 @@ class UserResponse(BaseModel):
 class UserListResponse(BaseModel):
     users: list[UserResponse]
     total: int
+
+
+class UserInviteResponse(UserResponse):
+    invitation_email: InvitationEmail
+
+
+class BulkInviteResult(BaseModel):
+    email: str
+    status: Literal["invited", "already_exists"]
+    user_id: int | None = None
+    invitation_email: InvitationEmail | None = None
+
+
+class BulkInviteResponse(BaseModel):
+    results: list[BulkInviteResult]
+    total_invited: int

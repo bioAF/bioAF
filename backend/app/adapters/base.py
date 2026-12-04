@@ -37,6 +37,9 @@ from app.adapters.models import (
     SignedDownload,
     StorageMetrics,
     StoredObject,
+    ObjectVersion,
+    ObjectVersionPage,
+    VersionDeleteResult,
     StorageStore,
     TerminationResult,
     UploadedPart,
@@ -497,6 +500,25 @@ class StorageProvider(ABC):
         max_results: int | None = None,
     ) -> list[StoredObject]:
         """List objects under a URI prefix as StoredObject records."""
+        raise NotImplementedError
+
+    async def list_object_versions(
+        self, uri_prefix: str, *, page_token: str | None = None, page_size: int = 1000
+    ) -> ObjectVersionPage:
+        """One page of every stored entry under ``uri_prefix``: object versions, current and
+        historical, and delete markers. Pass the returned token for the next page; None ends it.
+
+        A listing that is denied or fails raises; it never reads as an empty store.
+        """
+        raise NotImplementedError
+
+    async def delete_object_versions(self, versions: list[ObjectVersion]) -> list[VersionDeleteResult]:
+        """Permanently delete exactly the listed entries; one result per entry, in order.
+
+        An entry this backend cannot target (another provider's version, an ``etag:`` observation)
+        is refused, never deleted untargeted. An already absent entry counts as deleted. A failure
+        never raises: it is reported as refused (the provider declined) or unknown.
+        """
         raise NotImplementedError
 
     async def copy(

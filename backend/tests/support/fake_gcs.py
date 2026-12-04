@@ -15,7 +15,7 @@ import itertools
 import threading
 from dataclasses import dataclass, field
 
-from google.api_core.exceptions import NotFound, PreconditionFailed
+from google.api_core.exceptions import Forbidden, InternalServerError, NotFound, PreconditionFailed
 
 _generations = itertools.count(1_000)
 
@@ -38,9 +38,20 @@ class FakeGcs:
     rewrite_steps: int = 2
     # Called inside rewrite before the destination precondition is checked (a racing writer).
     before_publish: object = None
+    # Object versioning: a replaced or deleted live object is kept as a noncurrent generation.
+    versioning: bool = False
+    noncurrent: list[tuple[str, str, StoredBlob]] = field(default_factory=list)
+    # Generation-targeted deletes refused by retention (403) or failing (500): (key, generation).
+    retained: set[tuple[str, int]] = field(default_factory=set)
+    failing: set[tuple[str, int]] = field(default_factory=set)
+    # A listing error to raise (an exception instance).
+    list_error: Exception | None = None
 
     def put(self, bucket: str, key: str, data: bytes, *, metadata=None, content_type=None) -> StoredBlob:
         stored = StoredBlob(data, next(_generations), dict(metadata) if metadata else None, content_type)
+        old = self.objects.get((bucket, key))
+        if old is not None and self.versioning:
+            self.noncurrent.append((bucket, key, old))
         self.objects[(bucket, key)] = stored
         return stored
 
@@ -58,16 +69,51 @@ class FakeBucket:
     def blob(self, key: str, generation: int | None = None) -> "FakeBlob":
         return FakeBlob(self.gcs, self.name, key, generation)
 
-    def list_blobs(self, prefix: str = "", delimiter=None, versions=False, max_results=None):
-        """Current objects under ``prefix`` in key order (no delimiter or version support needed yet)."""
+    def list_blobs(
+        self, prefix: str = "", delimiter=None, versions=False, max_results=None, page_token=None, page_size=None
+    ):
+        """Objects under ``prefix`` in key order; with ``versions`` noncurrent generations too (each
+        with ``time_deleted`` set). ``page_size`` answers one page at a time with a token."""
+        if self.gcs.list_error is not None:
+            raise self.gcs.list_error
         blobs = []
-        for (bucket, key), _stored in sorted(self.gcs.objects.items()):
+        for (bucket, key), stored in sorted(self.gcs.objects.items()):
             if bucket == self.name and key.startswith(prefix):
                 blob = FakeBlob(self.gcs, bucket, key, None)
                 blob.reload()
                 blob.time_created = None
+                blob.time_deleted = None
                 blobs.append(blob)
-        return blobs[:max_results] if max_results is not None else blobs
+        if versions:
+            for bucket, key, stored in self.gcs.noncurrent:
+                if bucket == self.name and key.startswith(prefix):
+                    blob = FakeBlob(self.gcs, bucket, key, stored.generation)
+                    blob.size, blob.time_created, blob.time_deleted = len(stored.data), None, "archived"
+                    blobs.append(blob)
+            blobs.sort(key=lambda b: (b.name, -(b.generation or 0)))
+        if page_size is None:
+            return blobs[:max_results] if max_results is not None else blobs
+        # Like the service, a token resumes after the last entry returned, so entries deleted
+        # meanwhile never shift what the next page holds.
+        if page_token:
+            last_name, last_gen = page_token.rsplit("#", 1)
+            order = (last_name, -int(last_gen))
+            blobs = [b for b in blobs if (b.name, -(b.generation or 0)) > order]
+        page = blobs[:page_size]
+        more = len(blobs) > page_size
+        return _Pages(page, f"{page[-1].name}#{page[-1].generation}" if more else None)
+
+
+class _Pages(list):
+    """One page of a listing with the service's continuation token (``.pages`` / ``next_page_token``)."""
+
+    def __init__(self, items, next_token):
+        super().__init__(items)
+        self.next_page_token = next_token
+
+    @property
+    def pages(self):
+        yield list(self)
 
 
 class FakeBlob:
@@ -121,15 +167,34 @@ class FakeBlob:
             stored = self.gcs.put(self.bucket_name, self.name, data, metadata=self.metadata, content_type=content_type)
         self.generation, self.size = stored.generation, len(stored.data)
 
-    def delete(self, if_generation_match: int | None = None) -> None:
+    def delete(self, if_generation_match: int | None = None, timeout=None, retry=None) -> None:
         with self.gcs.lock:
-            self.gcs.delete_calls.append({"key": self.name, "if_generation_match": if_generation_match})
+            self.gcs.delete_calls.append(
+                {
+                    "key": self.name,
+                    "if_generation_match": if_generation_match,
+                    "generation": self._pinned,
+                    "timeout": timeout,
+                    "retry": retry,
+                }
+            )
+            if self._pinned is not None:
+                if (self.name, self._pinned) in self.gcs.retained:
+                    raise Forbidden("object is under retention")
+                if (self.name, self._pinned) in self.gcs.failing:
+                    raise InternalServerError("backend error")
+                for entry in self.gcs.noncurrent:
+                    if entry[:2] == (self.bucket_name, self.name) and entry[2].generation == self._pinned:
+                        self.gcs.noncurrent.remove(entry)
+                        return
             stored = self._current()
             if stored is None:
                 raise NotFound("no such object")
             if if_generation_match is not None and stored.generation != if_generation_match:
                 raise PreconditionFailed("generation does not match")
             del self.gcs.objects[(self.bucket_name, self.name)]
+            if self.gcs.versioning and self._pinned is None:
+                self.gcs.noncurrent.append((self.bucket_name, self.name, stored))
 
     def rewrite(self, source: "FakeBlob", token=None, if_generation_match=None, if_source_generation_match=None, **kw):
         self.gcs.rewrite_calls.append(
