@@ -167,10 +167,16 @@ class FakeBlob:
             stored = self.gcs.put(self.bucket_name, self.name, data, metadata=self.metadata, content_type=content_type)
         self.generation, self.size = stored.generation, len(stored.data)
 
-    def delete(self, if_generation_match: int | None = None) -> None:
+    def delete(self, if_generation_match: int | None = None, timeout=None, retry=None) -> None:
         with self.gcs.lock:
             self.gcs.delete_calls.append(
-                {"key": self.name, "if_generation_match": if_generation_match, "generation": self._pinned}
+                {
+                    "key": self.name,
+                    "if_generation_match": if_generation_match,
+                    "generation": self._pinned,
+                    "timeout": timeout,
+                    "retry": retry,
+                }
             )
             if self._pinned is not None:
                 if (self.name, self._pinned) in self.gcs.retained:

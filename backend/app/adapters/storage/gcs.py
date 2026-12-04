@@ -60,6 +60,12 @@ from app.adapters.storage.versions import (  # noqa: E402
 
 logger = logging.getLogger("bioaf.adapters.storage.gcs")
 
+# Targeted version deletion budget: each attempt times out after this many seconds, retries of one
+# deletion stop after the retry budget, and up to this many deletions run at once.
+VERSION_DELETE_TIMEOUT_SECONDS = 30
+VERSION_DELETE_RETRY_SECONDS = 60
+VERSION_DELETE_CONCURRENCY = 16
+
 LOCAL_DATA_ROOT = os.environ.get("BIOAF_LOCAL_DATA_ROOT", "/tmp/bioaf-data")
 
 # Subdirectory under LOCAL_DATA_ROOT where local mode emulates an object store
@@ -926,31 +932,41 @@ class GcsStorageProvider(StorageProvider):
         return ObjectVersionPage(versions=entries, next_page_token=listing.next_page_token or None)
 
     def _gcs_delete_object_versions(self, versions: list[ObjectVersion], creds) -> list[VersionDeleteResult]:
-        """Each entry by its exact generation; NotFound is already gone, 403 (retention) is refused."""
+        """Each entry by its exact generation; NotFound is already gone, 403 (retention) is refused.
+
+        GCS has no batch delete in this client: entries are deleted concurrently, each with an
+        explicit per-attempt timeout and a bounded retry budget, so one slow or throttling call
+        cannot hold the caller's tracked unit open for long.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
         from google.api_core.exceptions import Forbidden, NotFound
+        from google.cloud.storage.retry import DEFAULT_RETRY
 
         client = self._get_gcs_client(creds)
-        results = []
-        for v in versions:
+        retry = DEFAULT_RETRY.with_timeout(VERSION_DELETE_RETRY_SECONDS)
+
+        def delete_one(v: ObjectVersion) -> VersionDeleteResult:
             kind, _, value = v.version.partition(":")
             if kind != "generation" or not value.isdigit() or v.kind is not ObjectVersionKind.OBJECT:
-                results.append(
-                    VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.REFUSED, reason="not_a_version")
-                )
-                continue
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.REFUSED, reason="not_a_version")
             bucket, key = self._parse_uri(v.uri)
             try:
-                client.bucket(bucket).blob(key, generation=int(value)).delete()
-                results.append(VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED))
-            except NotFound:
-                results.append(VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED))
-            except Forbidden:
-                results.append(VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.REFUSED, reason="Forbidden"))
-            except Exception as e:  # noqa: BLE001 - a failure whose effect is not known
-                results.append(
-                    VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason=type(e).__name__)
+                client.bucket(bucket).blob(key, generation=int(value)).delete(
+                    timeout=VERSION_DELETE_TIMEOUT_SECONDS, retry=retry
                 )
-        return results
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED)
+            except NotFound:
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED)
+            except Forbidden:
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.REFUSED, reason="Forbidden")
+            except Exception as e:  # noqa: BLE001 - a failure whose effect is not known
+                return VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason=type(e).__name__)
+
+        if not versions:
+            return []
+        with ThreadPoolExecutor(max_workers=min(VERSION_DELETE_CONCURRENCY, len(versions))) as pool:
+            return list(pool.map(delete_one, versions))
 
     def _gcs_copy(self, source_uri: str, dest_uri: str, creds) -> None:
         src_bucket_name, src_key = self._parse_uri(source_uri)

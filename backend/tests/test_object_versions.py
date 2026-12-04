@@ -315,3 +315,20 @@ async def test_the_local_store_lists_each_file_as_its_only_version_and_deletes_i
     [result] = await adapter.delete_object_versions([entry])
     assert result.outcome is VersionDeleteOutcome.DELETED
     assert not await adapter.exists(uri)
+
+
+@pytest.mark.asyncio
+async def test_gcs_each_targeted_delete_has_a_bounded_time_and_retry_budget(gcs):
+    """A slow or throttling provider cannot hold one deletion (and its tracked unit) open indefinitely."""
+    from app.adapters.storage.gcs import VERSION_DELETE_RETRY_SECONDS, VERSION_DELETE_TIMEOUT_SECONDS
+
+    adapter, fake = gcs
+    _gcs_history(fake)
+
+    await adapter.delete_object_versions(await _all(adapter, "gs://bk/"))
+
+    targeted = [c for c in fake.delete_calls if c["generation"] is not None]
+    assert targeted
+    assert {c["timeout"] for c in targeted} == {VERSION_DELETE_TIMEOUT_SECONDS}
+    assert all(c["retry"] is not None and c["retry"].timeout == VERSION_DELETE_RETRY_SECONDS for c in targeted)
+    assert VERSION_DELETE_TIMEOUT_SECONDS <= 30 and VERSION_DELETE_RETRY_SECONDS <= 60
