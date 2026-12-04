@@ -49,8 +49,14 @@ to do when a transfer fails.
   download first, then removes its files.
 - **A dataset is saved exactly once.** Every path that saves it (upload, import, recovery) and every
   path that removes it (abort, cancel) takes a lock on the dataset row and re-checks its status.
-- **Recovery (Finalize import) is for datasets whose transfer has ended.** It is refused (409) while
-  the dataset's import is still running or being cancelled; that import continues by itself.
+- **Recovery (Finalize import) follows the transfer's own rules.** A browser upload is finalized by
+  the upload's completion (every declared file received and verified, declared MD5s equal). An import
+  is finalized from the files its operation recorded, and only after extraction finished; it is
+  refused (409) while the import is running or being cancelled (that import continues by itself).
+  Only a dataset stuck before the upgrade, with neither record, is finalized from the bucket listing.
+- **One worker owns an import at a time.** Each import write proves the worker still holds the
+  import's lease; a worker whose lease was taken over stops without removing anything. A resume whose
+  staged pieces no longer cover the downloaded offset starts the download again.
 - **Staging cleanup is retried.** If storage refuses to remove a staged chunk, bioAF retries the
   removal about every minute after the import has completed or failed, until none remain.
 - **Existing datasets are unchanged.** Datasets created before the upgrade (their path ends in eight

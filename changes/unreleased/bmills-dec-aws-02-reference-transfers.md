@@ -10,7 +10,8 @@
   very large genome or archive cannot fill the server. There is still no size limit on what you import.
   An interrupted download resumes where it stopped when bioAF can tell the source has not changed, and
   otherwise starts again from the beginning; it never mixes two versions of a file.
-- After a restart, an import that was running continues by itself within about a minute.
+- After a restart, an import that was running continues by itself within about a minute. If any
+  staged piece of the download is missing it starts the download again instead of continuing.
 - Every imported file is checked against its stored MD5 before the dataset is saved, the same way as
   an upload. **Finalize import** on the reference page keeps checking while those MD5s are read.
 - **Cancel** on an import stops the download first, then removes what it had stored.
@@ -31,7 +32,9 @@
   file ...* instead of saving it.
 - Recovering a stuck dataset (**Finalize import**) now reports an error when storage refuses the
   listing, instead of treating it as empty, and never deletes the files it finds. It is refused while
-  the import is still running, so it can never save only some of an archive's files.
+  the import is still running, and it follows the same rules as the transfer itself: an upload is
+  saved only with every declared file and matching declared MD5s, and an import only with every file
+  it recorded. It can never save only some of a dataset's files.
 - A reference is saved once even when two requests finish it at the same moment.
 - **Destroy Storage** now waits for a reference import that was running when the server restarted.
   An imported file that bioAF cannot match to its import after a restart can be released by an
