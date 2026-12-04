@@ -1,12 +1,30 @@
 "use client";
 
 import { Button } from "@/components/ui/Button";
-import { LoadingSpinner } from "@/components/shared/LoadingSpinner";
 import type { SettingsRead } from "./useCloudCredentials";
+
+export type CredentialsView = "unknown" | "configured" | "form";
+
+/**
+ * The one decision both cloud credential steps make, in a fresh setup or a resumed one. When the
+ * saved settings could not be read (unknown), no form is offered: its values would be defaults, not
+ * the installation's. While they are still being read the form shows, but saving it is refused
+ * (``canSave``), and the hooks refuse it again before any request.
+ */
+export function credentialsView(read: SettingsRead, configured: boolean, editing: boolean): CredentialsView {
+  if (read.failed) return "unknown";
+  if (configured && !editing && !read.loading) return "configured";
+  return "form";
+}
+
+/** Whether the form's values may be saved: only once the saved settings are known. */
+export function canSave(read: SettingsRead): boolean {
+  return !read.loading && !read.failed;
+}
 
 /**
  * The credentials step before its form: the saved settings could not be read (unknown, with
- * Retry), are still being read, or were saved and validated (Continue, or Edit to change them).
+ * Retry), or were saved and validated (Continue, or Edit to change them).
  * Returns null when the form should be shown.
  */
 export function CredentialsReview({
@@ -29,7 +47,8 @@ export function CredentialsReview({
   onEdit: () => void;
   onSkip: () => void;
 }) {
-  if (read.failed) {
+  const view = credentialsView(read, configured, editing);
+  if (view === "unknown") {
     return (
       <div className="space-y-4">
         <p className="text-sm text-gray-700">
@@ -43,14 +62,7 @@ export function CredentialsReview({
       </div>
     );
   }
-  if (read.loading) {
-    return (
-      <div className="flex justify-center py-8">
-        <LoadingSpinner size="lg" />
-      </div>
-    );
-  }
-  if (!configured || editing) return null;
+  if (view === "form") return null;
   return (
     <div className="space-y-4">
       <div data-testid="credentials-configured" className="p-4 bg-green-50 border border-green-200 rounded space-y-2">

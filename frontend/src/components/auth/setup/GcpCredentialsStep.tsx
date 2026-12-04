@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { GCP_REGIONS, SETUP_APP_ROLES, SETUP_BOOTSTRAP_ROLES, SETUP_REQUIRED_APIS, zonesForRegion } from "./setupConstants";
-import { CredentialsReview } from "./CredentialsReview";
+import { CredentialsReview, canSave, credentialsView } from "./CredentialsReview";
 import type { GcpCredentials } from "./useCloudCredentials";
 
 /** The GCP credentials step's view; the fields and save-and-validate are the wizard's. */
@@ -11,13 +11,10 @@ export function GcpCredentialsStep({
   gcp,
   onSave,
   onSkip,
-  resume = false,
 }: {
   gcp: GcpCredentials;
   onSave: () => void;
   onSkip: () => void;
-  /** Resuming a saved setup: saved settings that cannot be read are unknown, not defaults. */
-  resume?: boolean;
 }) {
   const {
     gcpProjectId,
@@ -45,7 +42,7 @@ export function GcpCredentialsStep({
   const review = (
     <CredentialsReview
       cloudLabel="GCP"
-      read={resume ? settingsRead : { ...settingsRead, failed: false }}
+      read={settingsRead}
       configured={gcpConfigured}
       editing={editing}
       saved={[
@@ -59,7 +56,7 @@ export function GcpCredentialsStep({
       onSkip={onSkip}
     />
   );
-  if ((resume && settingsRead.failed) || (gcpConfigured && !editing)) return review;
+  if (credentialsView(settingsRead, gcpConfigured, editing) !== "form") return review;
   return (
     <div className="space-y-4">
       <p className="text-sm text-gray-600 mb-2">
@@ -215,7 +212,7 @@ export function GcpCredentialsStep({
         )}
       </div>
 
-      <Button className="w-full" onClick={onSave} disabled={gcpSaving}>
+      <Button className="w-full" onClick={onSave} disabled={gcpSaving || !canSave(settingsRead)}>
         {gcpSaving ? "Validating..." : "Save & Validate"}
       </Button>
 

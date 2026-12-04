@@ -834,9 +834,9 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
         />
       )}
 
-      {step === 3 && !isAws && <GcpCredentialsStep gcp={gcp} resume={resume} onSave={submit(saveCredentials)} onSkip={() => setStep(4)} />}
+      {step === 3 && !isAws && <GcpCredentialsStep gcp={gcp} onSave={submit(saveCredentials)} onSkip={() => setStep(4)} />}
 
-      {step === 3 && isAws && <AwsCredentialsStep aws={aws} resume={resume} onSave={submit(saveCredentials)} onSkip={() => setStep(4)} />}
+      {step === 3 && isAws && <AwsCredentialsStep aws={aws} onSave={submit(saveCredentials)} onSkip={() => setStep(4)} />}
 
       {step === 4 && (
         <SmtpStep

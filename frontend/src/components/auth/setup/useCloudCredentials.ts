@@ -42,6 +42,10 @@ export interface SettingsRead {
   retry: () => void;
 }
 
+/** Saving is refused until the saved settings are known: defaults must never overwrite them. */
+export const SETTINGS_NOT_READ =
+  "Your saved settings have not been loaded yet, so nothing was saved. Try again once they load.";
+
 function readState(read: { data: unknown; error: unknown; loading: boolean; refresh: () => Promise<void> }): SettingsRead {
   return {
     loading: read.loading && read.data === undefined,
@@ -179,7 +183,10 @@ export function useGcpCredentials(prefillKey: string | null) {
    * passed make no request; unchanged saved values are only validated (a save would reset the
    * saved outcome); changed values or a typed replacement key are saved, then validated.
    */
+  const gcpSettingsRead = readState(gcpRead);
+
   async function saveAndValidate(): Promise<boolean> {
+    if (gcpSettingsRead.loading || gcpSettingsRead.failed) throw new Error(SETTINGS_NOT_READ);
     if (gcpConfigured) return true;
     setGcpValidation(null);
     setGcpSaving(true);
@@ -230,7 +237,7 @@ export function useGcpCredentials(prefillKey: string | null) {
     gcpSaving,
     gcpConfigured,
     gcpValidation,
-    settingsRead: readState(gcpRead),
+    settingsRead: gcpSettingsRead,
     /** What the step commits, for the unchanged-resubmit comparison. */
     committedValues,
     saveAndValidate,
@@ -318,7 +325,10 @@ export function useAwsCredentials(prefillKey: string | null) {
   });
 
   /** As for GCP: no request for validated values, validate-only for unchanged saved values. */
+  const awsSettingsRead = readState(awsRead);
+
   async function saveAndValidate(): Promise<boolean> {
+    if (awsSettingsRead.loading || awsSettingsRead.failed) throw new Error(SETTINGS_NOT_READ);
     if (awsConfigured) return true;
     setAwsValidation(null);
     setAwsSaving(true);
@@ -356,7 +366,7 @@ export function useAwsCredentials(prefillKey: string | null) {
     awsSaving,
     awsConfigured,
     awsValidation,
-    settingsRead: readState(awsRead),
+    settingsRead: awsSettingsRead,
     committedValues,
     saveAndValidate,
   };

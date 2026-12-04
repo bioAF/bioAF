@@ -143,6 +143,9 @@ test("Save & Validate sends the GCP settings once however fast it is pressed", a
     Promise.resolve(url.includes("/gcp/validate") ? { passed: true, checks: [], permission_details: [] } : {}),
   );
   await toGcpStep();
+  // Saving waits for the saved settings to be read; then the entered project is new, so it is saved.
+  await act(async () => gcpPrefill({}));
+  fireEvent.change(screen.getByLabelText("GCP Project ID"), { target: { value: "lab-project" } });
   const save = screen.getByRole("button", { name: "Save & Validate" });
   act(() => {
     save.click();
@@ -175,6 +178,7 @@ test("starting the stack deployment sends it once, however fast Continue and the
     Promise.resolve(url.includes("/gcp/validate") ? { passed: true, checks: [], permission_details: [] } : {}),
   );
   await toGcpStep();
+  await act(async () => gcpPrefill({})); // saving waits for the saved settings to be read
   fireEvent.click(screen.getByRole("button", { name: "Save & Validate" }));
   await screen.findByRole("heading", { name: "SMTP Settings" });
   fireEvent.click(screen.getByRole("button", { name: "Do this later" }));

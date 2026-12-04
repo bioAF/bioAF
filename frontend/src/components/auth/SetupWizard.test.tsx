@@ -43,6 +43,10 @@ beforeEach(() => {
   mockPut.mockReset();
   mockPost.mockResolvedValue({});
   mockPut.mockResolvedValue({});
+  // The saved cloud settings are read (here: none saved) before the credentials step can save.
+  (api.get as jest.Mock).mockImplementation((url: string) =>
+    Promise.resolve(String(url).includes("/api/v1/settings/") ? {} : undefined),
+  );
   localStorage.clear();
 });
 
@@ -148,6 +152,8 @@ describe("GCP Credentials step fields", () => {
     await advanceToGcpStep(user);
 
     mockPut.mockRejectedValueOnce(new Error("Invalid project ID"));
+    // A value that differs from the saved settings, so Save & Validate saves it.
+    await user.type(screen.getByLabelText("GCP Project ID"), "bad project");
 
     await user.click(screen.getByRole("button", { name: "Save & Validate" }));
 
