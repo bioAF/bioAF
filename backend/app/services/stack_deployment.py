@@ -1025,6 +1025,10 @@ _DELETE_CHUNK = 100
 _EMPTY_DEADLINE_SECONDS = 30 * 60
 
 
+# One readability check (a provider read) gives up after this long; the check stays pending.
+_READABILITY_TIMEOUT_SECONDS = 30
+
+
 def _clock() -> float:
     return time.monotonic()
 
@@ -1103,16 +1107,23 @@ async def _reconcile_files(adapter, bucket_name: str, deadline: float) -> None:
             )
             if not checks:
                 return
-            if _clock() > deadline:  # checked only when there is work: a no-op uses no time budget
-                raise EmptyingTimedOut()
             last_id = checks[-1].id
             for check in checks:
+                # The budget is checked before every provider read, and each read is bounded by what
+                # is left of it: checks not reached stay pending, and what was done is kept.
+                remaining = deadline - _clock()
+                if remaining <= 0:
+                    await record.commit()
+                    raise EmptyingTimedOut()
                 try:
-                    await adapter.object_identity(check.storage_uri)
+                    await asyncio.wait_for(
+                        adapter.object_identity(check.storage_uri),
+                        timeout=min(_READABILITY_TIMEOUT_SECONDS, remaining),
+                    )
                     readable = True
                 except StorageObjectNotFound:
                     readable = False
-                except Exception as exc:  # noqa: BLE001 - unknown readability is never recorded as loss
+                except Exception as exc:  # noqa: BLE001 - unknown (or timed out) is never recorded as loss
                     logger.info(
                         "Could not check whether a stored file is still readable (error_type=%s)", type(exc).__name__
                     )

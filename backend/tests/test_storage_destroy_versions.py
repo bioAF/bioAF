@@ -682,3 +682,82 @@ async def test_recovery_reconciliation_works_in_bounded_chunks_within_the_time_l
     assert terraform_calls == 0
     outcomes = [o for u, _v, _k, o in await _ledger(session) if "gone" in u]
     assert outcomes.count("deleted") == 2 and outcomes.count("pending") == 3
+
+
+# --- review round 3: every readability read is inside the attempt's budget ---
+
+
+async def _pending_checks(session, uris) -> None:
+    for uri in uris:
+        await session.execute(
+            text(
+                "INSERT INTO storage_file_reconciliations (bucket_name, storage_uri, state) VALUES (:b, :u, 'pending')"
+            ).bindparams(b=RAW, u=uri)
+        )
+    await session.commit()
+
+
+async def _check_states(session) -> list[str]:
+    return list((await session.execute(text("SELECT state FROM storage_file_reconciliations ORDER BY id"))).scalars())
+
+
+@pytest.mark.asyncio
+async def test_readability_checks_stop_at_the_time_limit_and_keep_the_rest_pending(session, deployed, s3, monkeypatch):
+    from app.services import stack_deployment
+
+    adapter, fake, scheme = s3
+    _put(fake, "z", b"z")
+    fake.item_errors[("z", fake.objects[(RAW, "z")].version_id)] = "AccessDenied"
+    uris = []
+    for n in range(5):
+        await _file(session, deployed.organization_id, scheme, f"gone{n}")
+        uris.append(f"s3://{RAW}/gone{n}")
+    await _pending_checks(session, uris)
+    reads = {"n": 0}
+    real = adapter.object_identity
+
+    async def head(uri):
+        reads["n"] += 1
+        return await real(uri)
+
+    adapter.object_identity = head
+    calls = {"n": 0}
+
+    def clock():
+        calls["n"] += 1  # the deadline, then one read; then time is up
+        return 0.0 if calls["n"] <= 2 else 10.0**9
+
+    monkeypatch.setattr(stack_deployment, "_clock", clock)
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].extra["category"] == "time_limit"
+    assert terraform_calls == 0
+    assert reads["n"] == 1
+    assert await _check_states(session) == ["done", "pending", "pending", "pending", "pending"]
+    assert (await _deleted_flags(session))["gone0"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_readability_read_that_never_answers_is_bounded_and_stays_pending(session, deployed, s3, monkeypatch):
+    import asyncio
+
+    from app.services import stack_deployment
+
+    adapter, fake, scheme = s3
+    _put(fake, "z", b"z")
+    fake.item_errors[("z", fake.objects[(RAW, "z")].version_id)] = "AccessDenied"
+    await _file(session, deployed.organization_id, scheme, "slow")
+    await _pending_checks(session, [f"s3://{RAW}/slow"])
+
+    async def never(uri):
+        await asyncio.Event().wait()
+
+    adapter.object_identity = never
+    monkeypatch.setattr(stack_deployment, "_READABILITY_TIMEOUT_SECONDS", 0.05)
+
+    events, _ = await _run(session, deployed.id, adapter)
+
+    assert events[-1].extra["category"] == "versions_refused"
+    assert await _check_states(session) == ["pending"]
+    assert (await _deleted_flags(session)) == {"slow": False}
