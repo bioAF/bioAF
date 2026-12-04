@@ -83,3 +83,39 @@ async def ordered_md5(
     if done != expected_size:
         raise ObjectChanged(uri)
     return ObjectDigest(uri=uri, hex=digest.hexdigest(), size_bytes=done, version=version, method="streamed")
+
+
+def read_exact(read: Callable[[int], bytes], close: Callable[[], None], *, uri: str, expected_size: int) -> bytes:
+    """All bytes of one pinned version, in order (blocking; run it in a thread). A version that turns
+    out shorter or longer than ``expected_size`` is ObjectChanged, never other bytes."""
+    parts: list[bytes] = []
+    done = 0
+    try:
+        while True:
+            chunk = read(min(DIGEST_CHUNK_BYTES, max(1, expected_size - done + 1)))
+            if not chunk:
+                break
+            done += len(chunk)
+            if done > expected_size:
+                raise ObjectChanged(uri)
+            parts.append(chunk)
+    finally:
+        try:
+            close()
+        except Exception:
+            pass
+    if done != expected_size:
+        raise ObjectChanged(uri)
+    return b"".join(parts)
+
+
+def is_seekable(file_obj) -> bool:
+    """Whether an upload source can be rewound: a file or buffer can; a decompressor or archive member
+    reader cannot, and must be read forward once."""
+    probe = getattr(file_obj, "seekable", None)
+    if probe is None:
+        return hasattr(file_obj, "seek")
+    try:
+        return bool(probe())
+    except (OSError, ValueError):
+        return False

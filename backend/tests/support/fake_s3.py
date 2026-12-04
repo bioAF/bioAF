@@ -124,6 +124,28 @@ class FakeS3:
             resp["VersionId"] = obj.version_id
         return resp
 
+    def upload_fileobj(self, Fileobj, Bucket, Key, ExtraArgs=None, Config=None, **_kw):
+        """boto3's managed upload: reads the source in pieces (never seeking a stream that cannot), and
+        publishes it multipart when it reaches 8 MiB, as boto3 does."""
+        extra = ExtraArgs or {}
+        self.calls.append(("upload_fileobj", {"Key": Key, "Config": Config, **extra}))
+        piece = getattr(Config, "multipart_chunksize", 8 * 1024 * 1024)
+        parts = []
+        while True:
+            chunk = Fileobj.read(piece)
+            if not chunk:
+                break
+            parts.append(chunk)
+        data = b"".join(parts)
+        self.put(
+            Bucket,
+            Key,
+            data,
+            extra.get("Metadata"),
+            extra.get("ContentType"),
+            multipart=len(data) >= 8 * 1024 * 1024,
+        )
+
     def get_object(self, Bucket, Key, VersionId=None, IfMatch=None, **kw):
         import io
 

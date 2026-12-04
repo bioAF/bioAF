@@ -30,7 +30,8 @@ from app.adapters.base import StorageProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ValidationError
 from app.adapters.storage import s3_signing
-from app.adapters.storage.digest import ordered_md5
+from app.adapters.storage.digest import is_seekable as _seekable
+from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
 from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
@@ -679,6 +680,17 @@ class S3StorageProvider(StorageProvider):
             on_progress=on_progress,
         )
 
+    async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
+        if identity.size_bytes > max_bytes:
+            raise ValueError(f"{identity.uri} is larger than {max_bytes} bytes")
+        if self.is_local:
+            read, close = await asyncio.to_thread(self._local_fs().open_version, identity.uri, identity.version)
+        else:
+            creds = await self._get_credentials()
+            body = await asyncio.to_thread(self._s3_open_version, identity, creds)
+            read, close = body.read, body.close
+        return await asyncio.to_thread(read_exact, read, close, uri=identity.uri, expected_size=identity.size_bytes)
+
     async def get_bucket_info(self, uri: str) -> dict:
         if self.is_local:
             # The local filesystem store has no object versioning.
@@ -1033,12 +1045,20 @@ class S3StorageProvider(StorageProvider):
 
     def _s3_upload_file(self, uri: str, file_obj, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)
-        if hasattr(file_obj, "seek"):
+        config = None
+        if _seekable(file_obj):
             try:
                 file_obj.seek(0)
             except (OSError, ValueError):
                 pass
-        self._get_s3_client(creds).upload_fileobj(file_obj, bucket, key, ExtraArgs=_extra_args(content_type, metadata))
+        else:
+            # A forward-only stream: boto3 buffers each part it reads ahead, so bound how many.
+            from boto3.s3.transfer import TransferConfig
+
+            config = TransferConfig(multipart_chunksize=8 * 1024 * 1024, max_concurrency=2)
+        self._get_s3_client(creds).upload_fileobj(
+            file_obj, bucket, key, ExtraArgs=_extra_args(content_type, metadata), Config=config
+        )
 
     def _s3_upload_filename(self, uri: str, local_path: str, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)

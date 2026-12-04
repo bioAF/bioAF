@@ -455,6 +455,9 @@ class StorageProvider(ABC):
     ) -> None:
         """Stream a file-like object to an object (does not buffer the whole body).
 
+        A source that cannot seek (a decompressor, an archive member) is read forward once in bounded
+        pieces and never rewound.
+
         ``metadata`` (``validate_object_metadata``) is stored with the object in the same write and returned by
         ``get_object_metadata``; an upload without it leaves the object with none, replacing any earlier.
         """
@@ -608,6 +611,12 @@ class StorageProvider(ABC):
         each chunk. Raises ObjectChanged if the object was replaced or its size differs. Cancellation
         closes the stream.
         """
+        raise NotImplementedError
+
+    async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
+        """Exactly the bytes of the object version ``identity`` names (a staged chunk), at most
+        ``max_bytes`` of them (ValueError when the version is larger). A replaced object, or a version
+        whose size differs, raises ObjectChanged. Blocking reads run off the event loop."""
         raise NotImplementedError
 
     async def get_bucket_info(self, uri: str) -> dict:
