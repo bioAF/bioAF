@@ -18,14 +18,16 @@ interface CloudConfig {
 export default function DashboardPage() {
   const { roleName } = usePermissions();
   const { cloudProvider } = useStackOptions();
+  const providerKnown = cloudProvider != null;
   const isAws = cloudProvider === "aws";
   const [cloudConfigured, setCloudConfigured] = useState<boolean | null>(null);
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
   useEffect(() => {
     // The onboarding nudge is provider-specific: a GCP install checks its GCP
-    // credentials, an AWS install checks its AWS credentials. cloudProvider falls
-    // safe to "gcp" pre-auth/on error, so the GCP path is unchanged.
+    // credentials, an AWS install checks its AWS credentials. Until the provider
+    // is known, neither is read and no nudge is shown.
+    if (!providerKnown) return;
     const endpoint = isAws ? "/api/v1/settings/aws" : "/api/v1/settings/gcp";
     api
       .get<CloudConfig>(endpoint)
@@ -35,7 +37,7 @@ export default function DashboardPage() {
         )
       )
       .catch(() => setCloudConfigured(true)); // don't block dashboard on API error
-  }, [isAws]);
+  }, [isAws, providerKnown]);
 
   const cloudLabel = isAws ? "AWS" : "GCP";
   const settingsPath = isAws ? "/settings/aws" : "/settings/gcp";

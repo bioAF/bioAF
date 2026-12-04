@@ -23,9 +23,9 @@ export interface StackOptionsResponse {
   options: StackOption[];
 }
 
-// GCP defaults: exactly what /stack-options returns on a GCP install. Used while
-// the fetch is in flight or if it fails, so a GCP install renders identical
-// labels with no flash of wrong copy.
+// What /stack-options returns on a GCP install. Kept as a reference value (tests and fixtures); the
+// hook never presents it as the install's provider: until the endpoint answers, the provider is
+// unknown and every consumer shows neutral wording.
 export const DEFAULT_STACK_OPTIONS: StackOptionsResponse = {
   cloud_provider: "gcp",
   options: [
@@ -50,16 +50,13 @@ export const DEFAULT_STACK_OPTIONS: StackOptionsResponse = {
   ],
 };
 
-/** Module-level cache so navigation doesn't re-fetch or flash loading. */
+/** Module-level cache of the endpoint's answer, so navigation doesn't re-fetch or flash loading. */
 let cached: StackOptionsResponse | null = null;
-// True only when `cached` is the endpoint's answer, not the GCP fallback.
-let cachedFromServer = false;
-let fetchPromise: Promise<void> | null = null;
+let fetchPromise: Promise<boolean> | null = null;
 
 /** Invalidate the module-level cache so the next render re-fetches. */
 export function invalidateStackOptionsCache() {
   cached = null;
-  cachedFromServer = false;
   fetchPromise = null;
 }
 
@@ -68,63 +65,80 @@ export function invalidateStackOptionsCache() {
 onSessionReset(invalidateStackOptionsCache);
 
 /**
- * The install's stack options (GCP -> GKE+GCS, AWS -> EKS+S3, ...), read from the
- * backend /stack-options endpoint (the same cloud-provider POLICY the BAL uses).
- * Fails safe to GCP defaults pre-auth / on error so GCP behavior is unchanged.
+ * The install's stack options (GCP -> GKE+GCS, AWS -> EKS+S3, ...), read from the backend
+ * /stack-options endpoint (the same cloud-provider POLICY the BAL uses).
+ *
+ * Until the endpoint answers (loading, signed out, or a failed read) the provider is unknown:
+ * ``cloudProvider`` and ``kubernetesOption`` are null and ``options`` is empty, so no consumer can
+ * present, request or act on a provider by default. A failed read is not cached: ``retry`` (or the
+ * next mount) reads again.
  */
 export function useStackOptions() {
-  const [data, setData] = useState<StackOptionsResponse>(cached ?? DEFAULT_STACK_OPTIONS);
+  const [data, setData] = useState<StackOptionsResponse | null>(cached);
   const [loading, setLoading] = useState(!cached);
-  const [providerKnown, setProviderKnown] = useState(cached !== null && cachedFromServer);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!isAuthenticated()) {
-      setData(DEFAULT_STACK_OPTIONS);
-      setProviderKnown(false);
+      setData(null);
+      setFailed(false);
       setLoading(false);
       return;
     }
     if (cached) {
       setData(cached);
-      setProviderKnown(cachedFromServer);
+      setFailed(false);
       setLoading(false);
       return;
     }
+    setLoading(true);
     const generation = sessionGeneration();
     const current = () => generation === sessionGeneration();
     if (!fetchPromise) {
-      fetchPromise = api
+      const request: Promise<boolean> = api
         .get<StackOptionsResponse>("/api/v1/infrastructure/stack-options")
         .then((resp) => {
-          if (current()) {
+          if (current() && resp && typeof resp.cloud_provider === "string" && Array.isArray(resp.options)) {
             cached = resp;
-            cachedFromServer = true;
+            return true;
           }
+          return false;
         })
-        .catch(() => {
-          if (current()) {
-            cached = DEFAULT_STACK_OPTIONS;
-            cachedFromServer = false;
-          }
+        .catch(() => false)
+        .finally(() => {
+          // A failed read is not kept: the next attempt reads again.
+          if (!cached && fetchPromise === request) fetchPromise = null;
         });
+      fetchPromise = request;
     }
-    fetchPromise.then(() => {
-      if (!current()) return;
-      setData(cached!);
-      setProviderKnown(cachedFromServer);
+    let live = true;
+    fetchPromise.then((ok) => {
+      if (!live || !current()) return;
+      setData(ok ? cached : null);
+      setFailed(!ok);
       setLoading(false);
     });
-  }, []);
+    return () => {
+      live = false;
+    };
+  }, [attempt]);
 
+  const providerKnown = data !== null;
   return {
-    cloudProvider: data.cloud_provider,
-    // False while loading, signed out, or after a failed fetch: `cloudProvider` is then the GCP
-    // fallback, which must not be presented as the install's actual provider.
+    /** The install's provider ("gcp", "aws", ...), or null while it is not known. */
+    cloudProvider: data?.cloud_provider ?? null,
     providerKnown,
-    options: data.options,
+    /** The read failed (not merely loading): show a retryable unknown state. */
+    providerFailed: failed,
+    retry: () => {
+      invalidateStackOptionsCache();
+      setAttempt((n) => n + 1);
+    },
+    options: data?.options ?? [],
     // The kubernetes (object-store) option is the one the setup UI features as
     // the recommended choice; expose it directly for label rendering.
-    kubernetesOption: data.options.find((o) => o.compute_stack === "kubernetes") ?? null,
+    kubernetesOption: data?.options.find((o) => o.compute_stack === "kubernetes") ?? null,
     loading,
   };
 }

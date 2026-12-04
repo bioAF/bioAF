@@ -72,14 +72,14 @@ describe("useStackOptions", () => {
     expect(result.current.kubernetesOption?.storage_label).toBe("S3");
   });
 
-  it("fails safe to GCP defaults when the fetch errors (GCP renders unchanged)", async () => {
+  it("stays unknown, never the GCP defaults, when the fetch errors", async () => {
     mockApiGet.mockRejectedValue(new Error("network down"));
 
     const { result } = renderHook(() => useStackOptions());
     await waitFor(() => expect(result.current.loading).toBe(false));
 
-    expect(result.current.cloudProvider).toBe("gcp");
-    expect(result.current.kubernetesOption?.label).toBe("Kubernetes + GCS");
+    expect(result.current.cloudProvider).toBeNull();
+    expect(result.current.kubernetesOption).toBeNull();
   });
 
   it("reports the provider as known only after the endpoint answered", async () => {
@@ -100,5 +100,44 @@ describe("useStackOptions", () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
 
     expect(result.current.providerKnown).toBe(false);
+  });
+});
+
+describe("useStackOptions when the provider is not known", () => {
+  it("reports an unknown provider with no options, never the GCP defaults, and can retry", async () => {
+    mockApiGet.mockRejectedValueOnce(new Error("network down"));
+    const { result } = renderHook(() => useStackOptions());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.cloudProvider).toBeNull();
+    expect(result.current.providerKnown).toBe(false);
+    expect(result.current.providerFailed).toBe(true);
+    expect(result.current.kubernetesOption).toBeNull();
+    expect(result.current.options).toEqual([]);
+
+    mockApiGet.mockResolvedValueOnce({ cloud_provider: "aws", options: [] });
+    result.current.retry();
+    await waitFor(() => expect(result.current.cloudProvider).toBe("aws"));
+    expect(result.current.providerFailed).toBe(false);
+  });
+
+  it("does not keep a failed read: the next mount reads again", async () => {
+    mockApiGet.mockRejectedValueOnce(new Error("network down"));
+    const first = renderHook(() => useStackOptions());
+    await waitFor(() => expect(first.result.current.loading).toBe(false));
+    first.unmount();
+
+    mockApiGet.mockResolvedValueOnce({ cloud_provider: "gcp", options: DEFAULT_STACK_OPTIONS.options });
+    const second = renderHook(() => useStackOptions());
+    await waitFor(() => expect(second.result.current.cloudProvider).toBe("gcp"));
+    expect(mockApiGet).toHaveBeenCalledTimes(2);
+  });
+
+  it("is unknown while the read is in flight", () => {
+    mockApiGet.mockReturnValue(new Promise(() => {}));
+    const { result } = renderHook(() => useStackOptions());
+    expect(result.current.cloudProvider).toBeNull();
+    expect(result.current.kubernetesOption).toBeNull();
+    expect(result.current.loading).toBe(true);
   });
 });

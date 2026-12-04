@@ -20,6 +20,25 @@ import InfraComponentsPage from "@/app/(app)/infrastructure/components/page";
 // Mock API
 const mockApiGet = jest.fn();
 const mockApiPost = jest.fn();
+// A GCP install: the stack-options answer this suite's behavior assumes (the provider is never
+// defaulted when unknown).
+jest.mock("@/hooks/useStackOptions", () => {
+  const actual = jest.requireActual("@/hooks/useStackOptions");
+  const gcp = actual.DEFAULT_STACK_OPTIONS;
+  return {
+    ...actual,
+    useStackOptions: () => ({
+      cloudProvider: "gcp",
+      providerKnown: true,
+      providerFailed: false,
+      retry: () => {},
+      options: gcp.options,
+      kubernetesOption: gcp.options[0],
+      loading: false,
+    }),
+  };
+});
+
 jest.mock("@/lib/api", () => ({
   api: {
     get: (...args: unknown[]) => mockApiGet(...args),

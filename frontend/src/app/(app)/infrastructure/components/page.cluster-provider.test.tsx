@@ -83,3 +83,53 @@ test("an unreadable provider is neutral, not the GCP fallback", async () => {
   await waitFor(() => expect(screen.getByTestId("cluster-unavailable")).toHaveTextContent(/^The cloud provider refused/));
   expect(screen.getByTestId("cluster-unavailable")).not.toHaveTextContent(/Google/);
 });
+
+const NOT_DEPLOYED = { ...STACK, compute_stack: null, compute_deployed: false, storage_deployed: false, cluster_unavailable: null };
+
+function serveUndeployed(stackOptions: () => Promise<unknown>) {
+  serve(stackOptions);
+  const base = mockGet.getMockImplementation()!;
+  mockGet.mockImplementation((url: string) => {
+    if (url.includes("stack/status")) return Promise.resolve(NOT_DEPLOYED);
+    if (url.includes("stack/components")) {
+      return Promise.resolve({ compute_stack: null, compute_deployed: false, storage_deployed: false, components: [] });
+    }
+    if (url.includes("/api/v1/settings/")) return Promise.resolve({});
+    return base(url);
+  });
+}
+
+test("with the provider unknown, the whole page is neutral: no GCP labels, no GCP settings read, no deploy", async () => {
+  serveUndeployed(() => Promise.reject(Object.assign(new Error("Server Error"), { status: 500 })));
+  await act(async () => {
+    render(<InfraComponentsPage />);
+  });
+
+  const deploy = await screen.findByRole("button", { name: "Deploy" });
+  expect(deploy).toBeDisabled();
+  expect(deploy).toHaveAccessibleDescription(/confirms which cloud this installation runs on/);
+  expect(screen.queryByText(/GCS|GKE/)).not.toBeInTheDocument();
+  expect(screen.getByText(/Kubernetes \+ object storage/)).toBeInTheDocument();
+  const settingsReads = mockGet.mock.calls.map(([url]) => String(url)).filter((url) => url.includes("/api/v1/settings/"));
+  expect(settingsReads).toEqual([]);
+});
+
+test("once the provider is known, its own settings are read and deploying is offered", async () => {
+  serveUndeployed(() =>
+    Promise.resolve({
+      cloud_provider: "aws",
+      options: [
+        { compute_stack: "kubernetes", storage_backend: "s3", label: "Kubernetes + S3", compute_label: "Kubernetes (EKS)", storage_label: "S3", available: true, recommended: true },
+      ],
+    }),
+  );
+  await act(async () => {
+    render(<InfraComponentsPage />);
+  });
+
+  await waitFor(() => expect(screen.getByRole("button", { name: "Deploy" })).toBeEnabled());
+  expect(screen.getByText(/Kubernetes \+ S3/)).toBeInTheDocument();
+  const settingsReads = mockGet.mock.calls.map(([url]) => String(url)).filter((url) => url.includes("/api/v1/settings/"));
+  expect(settingsReads.every((url) => url.includes("/settings/aws"))).toBe(true);
+  expect(settingsReads.length).toBeGreaterThan(0);
+});

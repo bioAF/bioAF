@@ -3,6 +3,25 @@ import { StorageSection } from "@/components/components/StorageSection";
 
 // These controls need infrastructure/pipelines permissions; the suite is about their behavior, so
 // the role has every permission.
+// A GCP install: the stack-options answer this suite's behavior assumes (the provider is never
+// defaulted when unknown).
+jest.mock("@/hooks/useStackOptions", () => {
+  const actual = jest.requireActual("@/hooks/useStackOptions");
+  const gcp = actual.DEFAULT_STACK_OPTIONS;
+  return {
+    ...actual,
+    useStackOptions: () => ({
+      cloudProvider: "gcp",
+      providerKnown: true,
+      providerFailed: false,
+      retry: () => {},
+      options: gcp.options,
+      kubernetesOption: gcp.options[0],
+      loading: false,
+    }),
+  };
+});
+
 jest.mock("@/hooks/usePermissions", () => ({
   usePermissions: () => ({ canAccess: () => true, loading: false, failed: false }),
 }));
