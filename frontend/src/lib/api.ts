@@ -601,8 +601,13 @@ export interface UploadedPart {
  */
 export interface StorageSessionRoutes {
   /** POST that records the upload and opens its provider session. */
-  initiatePath: string;
-  initiateBody: Record<string, unknown>;
+  initiatePath?: string;
+  initiateBody?: Record<string, unknown>;
+  /**
+   * A session bioAF already opened (a Reference Dataset's upload-init opens one per file): the
+   * driver sends to it without another initiate request.
+   */
+  issued?: StorageSessionStart;
   /** The upload's identifier in the initiate answer. */
   idOf: (answer: StorageSessionStart) => string;
   partsPath: (id: string) => string;
@@ -658,11 +663,13 @@ async function sessionUpload<T>(
   options: SignedUploadOptions,
   owner: Owner,
 ): Promise<T> {
-  const answer = await fetchJson<StorageSessionStart>(routes.initiatePath, {
-    method: "POST",
-    json: routes.initiateBody,
-    signal: owner.signal,
-  });
+  const answer =
+    routes.issued ??
+    (await fetchJson<StorageSessionStart>(routes.initiatePath ?? "", {
+      method: "POST",
+      json: routes.initiateBody,
+      signal: owner.signal,
+    }));
   const id = routes.idOf(answer);
   const upload = answer.upload ?? null;
 
@@ -904,7 +911,7 @@ export const api = {
   ) => uploadFile<T>(path, file, extraFields, controls),
   uploadSigned: <T>(file: File, options?: SignedUploadOptions) =>
     uploadFileSigned<T>(file, options),
-  /** A direct upload through a provider session with its own routes (Lab Documents). */
+  /** A direct upload through a provider session with its own routes (Lab Documents, Reference Datasets). */
   uploadToSession: <T>(file: File, routes: StorageSessionRoutes, options: SignedUploadOptions = {}) =>
     owned(options.signal, (owner) => sessionUpload<T>(file, routes, options, owner)),
   uploadProxied: <T>(file: File, options?: SignedUploadOptions) =>

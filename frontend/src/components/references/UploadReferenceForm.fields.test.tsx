@@ -9,15 +9,14 @@ import { UploadReferenceForm } from "./UploadReferenceForm";
 
 const mockGet = jest.fn();
 const mockPost = jest.fn();
+const mockUpload = jest.fn();
 jest.mock("@/lib/api", () => ({
   api: {
     get: (...args: unknown[]) => mockGet(...args),
     post: (...args: unknown[]) => mockPost(...args),
+    uploadToSession: (...args: unknown[]) => mockUpload(...args),
   },
-}));
-const mockUpload = jest.fn();
-jest.mock("@/lib/resumableUpload", () => ({
-  uploadFileResumable: (...args: unknown[]) => mockUpload(...args),
+  ApiError: class ApiError extends Error {},
 }));
 
 beforeEach(() => {
