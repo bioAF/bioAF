@@ -369,3 +369,25 @@ async def test_an_out_of_date_page_on_s3_gets_no_reference_upload(client, comp_b
     session.expire_all()
     assert (await session.execute(select(ReferenceDataset))).scalars().first() is None
     assert adapter.fake.uploads == {}
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_vanishes_before_its_md5_is_read_fails_the_dataset(
+    client, comp_bio_token, session, store, monkeypatch
+):
+    provider_name, adapter, send = store
+    if provider_name == "gcs_native":
+        pytest.skip("storage reported the MD5 at receipt: nothing left to read")
+    monkeypatch.setattr("app.services.reference_uploads.INLINE_DIGEST_MAX_BYTES", 10)
+    files = {"genome.fa": data_of(4000)}
+    init = (await _init(client, comp_bio_token, files)).json()
+    slot, reference_id = init["uploads"][0], init["reference_id"]
+    parts = await send(client, comp_bio_token, reference_id, slot, files["genome.fa"])
+    first = await _complete_file(client, comp_bio_token, reference_id, slot["upload_token"], parts)
+    assert first.status_code == 409
+    uri = (await _files(session, reference_id))["genome.fa"].storage_uri
+    await adapter.delete(uri)  # the pinned version is gone before bioAF reads it
+    await run_digests()
+    done = await client.post(f"{BASE}/{reference_id}/upload-complete", headers=auth(comp_bio_token))
+    assert (done.status_code, done.json()["code"]) == (422, "upload_checksum_failed"), done.text
+    assert (await _dataset(session, reference_id)).status == "failed"

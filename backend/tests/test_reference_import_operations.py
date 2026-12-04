@@ -414,3 +414,50 @@ async def test_after_a_restart_the_import_resumes_from_its_durable_offset(
     assert op.state == "completed"
     files = await _files(session, reference_id)
     assert await _stored(adapter, files["gencode.v45.gtf"].storage_uri) == data
+
+
+@pytest.mark.asyncio
+async def test_cancelling_while_stored_md5s_are_read_never_finalizes_and_cleans_up(
+    client, comp_bio_token, session, refs_bucket, mode_adapter_factory, no_schedule, monkeypatch
+):
+    from app.services import upload_digests
+    from app.services.reference_imports import ReferenceImports
+
+    with import_provider("gcs_no_native", mode_adapter_factory, monkeypatch) as adapter:
+        data = data_of(50_000)
+        _serve(monkeypatch, _Source(_Resp(200, data, {"content-length": str(len(data))})))
+        reference_id = await _start(client, comp_bio_token)
+        op = await _op(session, reference_id)
+        op_id = op.id
+        real = upload_digests.record_digest
+
+        async def cancel_instead(factory, adapter_, token):
+            resp = await client.post(f"{BASE}/{reference_id}/import-cancel", headers=auth(comp_bio_token))
+            assert resp.status_code == 204
+            return 0
+
+        monkeypatch.setattr(upload_digests, "record_digest", cancel_instead)
+        await ReferenceImports.run(op_id)
+        monkeypatch.setattr(upload_digests, "record_digest", real)
+
+        assert (await _op_by_id(session, op_id)).state == "cancelled"
+        assert await session.get(ReferenceDataset, reference_id, populate_existing=True) is None
+        [cp] = (await _outputs(session, op_id)).values()
+        await settle_all()
+        cp = (await _outputs(session, op_id))["gencode.v45.gtf"]
+        assert cp.stage == "cancelled"
+        assert not await adapter.exists(cp.source_uri)
+        rows = (
+            (
+                await session.execute(
+                    select(ReferenceDatasetFile).where(ReferenceDatasetFile.reference_dataset_id == reference_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert rows == []
+
+
+async def _op_by_id(session, op_id):
+    return await session.get(ReferenceTransferOperation, op_id, populate_existing=True)

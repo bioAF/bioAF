@@ -221,8 +221,8 @@ def _tar(entries) -> bytes:
         for name, kind, data in entries:
             info = tarfile.TarInfo(name)
             info.type = kind
-            if kind == tarfile.SYMTYPE:
-                info.linkname = "/etc/passwd"
+            if kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE):
+                info.linkname = "/etc/passwd" if kind != tarfile.CHRTYPE else ""
                 tf.addfile(info)
             else:
                 info.size = len(data)
@@ -238,6 +238,10 @@ def _tar(entries) -> bytes:
         ("link.txt", tarfile.SYMTYPE, b""),
         ("A.txt", tarfile.REGTYPE, b"dup"),  # collides with "a.txt" after case folding
         ("a.txt", tarfile.REGTYPE, b"dup"),  # repeated member
+        ("hard.txt", tarfile.LNKTYPE, b""),  # a hard link
+        ("dev", tarfile.CHRTYPE, b""),  # a special entry
+        ("%2e%2e/escape.txt", tarfile.REGTYPE, b"x"),  # an encoded traversal alias
+        ("x\\..\\escape.txt", tarfile.REGTYPE, b"x"),  # backslash traversal
     ],
 )
 def test_an_unsafe_or_repeated_archive_member_stops_the_import_without_escaping_its_prefix(bad):
@@ -353,3 +357,50 @@ def test_an_output_already_stored_by_an_earlier_run_is_not_written_again():
     http = _Script(_Resp(200, archive, {"content-length": str(len(archive))}))
     _run(http, storage, manifest, source_url="https://ftp.example.org/pack.tar", extract_mode="tar")
     assert uploads == [f"gs://{BUCKET}/{PREFIX}b.txt"]
+
+
+def test_names_equal_after_unicode_normalization_are_one_name():
+    archive = _tar([("cafe\u0301.txt", tarfile.REGTYPE, b"1"), ("caf\u00e9.txt", tarfile.REGTYPE, b"2")])
+    storage = FakeImportStorage()
+    http = _Script(_Resp(200, archive, {"content-length": str(len(archive))}))
+    with pytest.raises(ValidationError, match="more than once"):
+        _run(http, storage, source_url="https://ftp.example.org/pack.tar", extract_mode="tar")
+
+
+def test_a_high_expansion_gzip_and_a_large_member_stream_with_bounded_reads():
+    import gzip as gz
+
+    big = b"\0" * (20 * 1024 * 1024)  # 20 MiB that compresses to a few KiB
+    body = gz.compress(big)
+    storage = FakeImportStorage(upload_read_size=256 * 1024)
+    http = _Script(_Resp(200, body, {"content-length": str(len(body))}))
+    _run(http, storage, source_url="https://ftp.example.org/zeros.bin.gz", extract_mode="gzip")
+    assert len(_outputs(storage)[f"{PREFIX}zeros.bin"]) == len(big)
+    assert storage.largest_upload_read <= 256 * 1024
+
+    member = bytes(range(256)) * 8192  # 2 MiB member, larger than the 64 KiB chunks
+    archive = _tar([("big.bin", tarfile.REGTYPE, member)])
+    storage = FakeImportStorage(upload_read_size=128 * 1024)
+    http = _Script(_Resp(200, archive, {"content-length": str(len(archive))}))
+    _run(http, storage, source_url="https://ftp.example.org/pack.tar", extract_mode="tar")
+    assert _outputs(storage)[f"{PREFIX}big.bin"] == member
+    assert all(size <= 64 * 1024 for _uri, size in storage.chunk_writes)
+
+
+def test_cancellation_during_extraction_stops_before_the_next_member():
+    archive = _tar([("a.txt", tarfile.REGTYPE, b"a" * 1000), ("b.txt", tarfile.REGTYPE, b"b" * 1000)])
+    manifest = InMemoryManifest()
+    storage = FakeImportStorage()
+    real = storage.upload_output
+
+    def upload_then_cancel(uri, reader, metadata):
+        stored = real(uri, reader, metadata)
+        manifest.cancel = True
+        return stored
+
+    storage.upload_output = upload_then_cancel  # type: ignore[method-assign]
+    http = _Script(_Resp(200, archive, {"content-length": str(len(archive))}))
+    with pytest.raises(ImportCancelled):
+        _run(http, storage, manifest, source_url="https://ftp.example.org/pack.tar", extract_mode="tar")
+    assert set(_outputs(storage)) == {f"{PREFIX}a.txt"}  # nothing written after the cancellation
+    assert _staged(storage) == []
