@@ -550,3 +550,135 @@ async def test_each_tracked_deletion_unit_is_bounded(session, deployed, gcs, mon
 
     assert events[-1].event_type != "stack_error", events[-1].message
     assert sizes and max(sizes) <= 3 and sum(sizes) == 7
+
+
+# --- review round 2: readability across later mutations, retried checks, evidence, bounded recovery ---
+
+
+@pytest.mark.asyncio
+async def test_a_file_marked_lost_is_unmarked_when_a_later_deletion_exposes_a_retained_version(session, deployed, s3):
+    """A delete marker hides the key (File marked lost); removing it later exposes a retained version."""
+    adapter, fake, scheme = s3
+    _put(fake, "k", b"retained")
+    retained = fake.objects[(RAW, "k")].version_id
+    _put(fake, "k", b"newer")
+    _delete_current(fake, "k")  # a marker on top: nothing readable at "k"
+    marker = next(v for b, k, v in fake.markers if k == "k")
+    await _file(session, deployed.organization_id, scheme, "k")
+    fake.item_errors[("k", retained)] = "AccessDenied"
+    fake.item_errors[("k", marker)] = "AccessDenied"
+
+    first, _ = await _run(session, deployed.id, adapter)
+    assert first[-1].extra["category"] == "versions_refused"
+    assert (await _deleted_flags(session)) == {"k": True}
+
+    del fake.item_errors[("k", marker)]  # the marker's hold is lifted; the old version stays locked
+    second, _ = await _run(session, deployed.id, adapter)
+
+    assert second[-1].extra["category"] == "versions_refused"
+    assert fake.objects[(RAW, "k")].data == b"retained"
+    assert (await _deleted_flags(session)) == {"k": False}
+
+
+@pytest.mark.asyncio
+async def test_a_readability_check_that_failed_is_retried_by_the_next_run(session, deployed, s3):
+    adapter, fake, scheme = s3
+    for key in ("x", "z"):
+        _put(fake, key, key.encode())
+        await _file(session, deployed.organization_id, scheme, key)
+    fake.item_errors[("z", fake.objects[(RAW, "z")].version_id)] = "AccessDenied"
+    real = adapter.object_identity
+    failing = {"on": True}
+
+    async def head(uri):
+        if failing["on"]:
+            raise ConnectionError("no answer")
+        return await real(uri)
+
+    adapter.object_identity = head
+
+    first, _ = await _run(session, deployed.id, adapter)
+    assert first[-1].extra["category"] == "versions_refused"
+    assert (await _deleted_flags(session)) == {"x": False, "z": False}  # unknown is never loss
+
+    failing["on"] = False
+    await _run(session, deployed.id, adapter)
+    assert (await _deleted_flags(session)) == {"x": True, "z": False}
+
+
+@pytest.mark.asyncio
+async def test_completion_reports_every_runs_deletions_and_keeps_evidence_until_terraform_succeeds(
+    session, deployed, s3
+):
+    from app.services.stack_deployment import destroy_storage
+
+    adapter, fake, scheme = s3
+    for key in ("x", "z"):
+        _put(fake, key, key.encode())
+    z = fake.objects[(RAW, "z")].version_id
+    fake.item_errors[("z", z)] = "AccessDenied"
+    first, _ = await _run(session, deployed.id, adapter)
+    assert first[-1].extra["category"] == "versions_refused"
+    del fake.item_errors[("z", z)]
+
+    journal_at_terraform: list[int] = []
+
+    async def tf(*_a):
+        journal_at_terraform.append(len(await _ledger(session)))
+        yield TerraformProgressEvent(event_type="apply_complete", message="done")
+
+    async def available(session, store, bucket):
+        return StoreReport(store, bucket, StoreHealth.AVAILABLE, "discovered")
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
+        patch.object(storage_identity, "inspect_bucket", side_effect=available),
+        patch("app.services.stack_deployment._run_destroy", side_effect=tf),
+        patch("app.services.storage_write_admission.drain", AsyncMock(return_value=[])),
+        patch("app.services.stack_deployment.asyncio.sleep", AsyncMock()),
+    ):
+        events = [e async for e in destroy_storage(session, user_id=deployed.id)]
+    await session.commit()
+
+    done = events[-1]
+    assert done.event_type == "stack_complete", done.message
+    assert done.extra["effects"]["deleted_objects"] == 2
+    steps = {e.extra["key"]: e.extra for e in events if e.event_type == "step"}
+    assert steps[f"empty:{RAW}"]["detail"] == "2 objects deleted"
+    assert journal_at_terraform == [2]
+    assert await _ledger(session) == []
+
+
+@pytest.mark.asyncio
+async def test_recovery_reconciliation_works_in_bounded_chunks_within_the_time_limit(
+    session, deployed, s3, monkeypatch
+):
+    from app.services import stack_deployment
+
+    adapter, fake, scheme = s3
+    _put(fake, "z", b"z")
+    fake.item_errors[("z", fake.objects[(RAW, "z")].version_id)] = "AccessDenied"
+    for n in range(5):  # deletions a restart left unrecorded; their versions are already gone
+        await session.execute(
+            text(
+                "INSERT INTO storage_version_deletions (bucket_name, storage_uri, version, kind, outcome) "
+                "VALUES (:b, :u, :v, 'object', 'pending')"
+            ).bindparams(b=RAW, u=f"s3://{RAW}/gone{n}", v=f"versionid:v-gone{n}")
+        )
+    await session.commit()
+    monkeypatch.setattr(stack_deployment, "_DELETE_CHUNK", 2)
+    calls = {"n": 0}
+
+    def clock():
+        # The deadline, the one deletion unit, and the first recovery chunk; then time is up.
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 3 else 10.0**9
+
+    monkeypatch.setattr(stack_deployment, "_clock", clock)
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].extra["category"] == "time_limit"
+    assert terraform_calls == 0
+    outcomes = [o for u, _v, _k, o in await _ledger(session) if "gone" in u]
+    assert outcomes.count("deleted") == 2 and outcomes.count("pending") == 3

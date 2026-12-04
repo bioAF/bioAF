@@ -1052,44 +1052,92 @@ async def _require_owned(session: AsyncSession, store: str | None, bucket_name: 
         raise OwnershipLost(report.health)
 
 
-async def _unreadable(adapter, uris) -> list[str]:
-    """Of the Files still recorded as stored at ``uris``, those whose key now has nothing readable.
+_QUEUE_FILE_CHECKS = text(
+    "INSERT INTO storage_file_reconciliations (bucket_name, storage_uri, state) "
+    "SELECT DISTINCT :bucket, storage_uri, 'pending' FROM files WHERE storage_uri = ANY(:uris) "
+    "ON CONFLICT (bucket_name, storage_uri) DO UPDATE SET state = 'pending', updated_at = now()"
+)
 
-    Deleting an object version does not by itself make a File unreadable: S3 makes the newest
-    remaining version current again. Only a confirmed absence counts; an unanswered check is not
-    loss (a bucket later confirmed empty records it).
+
+async def _queue_file_checks(record: AsyncSession, bucket_name: str, uris) -> None:
+    """Files stored at keys a confirmed deletion changed: their readability must be checked again.
+
+    Any deletion can change what is readable at a key (removing the current version can expose an
+    older one on S3; removing a delete marker exposes the version under it), so each is queued, in
+    the caller's transaction, separately from the physical deletion it follows.
     """
+    if uris:
+        await record.execute(_QUEUE_FILE_CHECKS.bindparams(bucket=bucket_name, uris=sorted(set(uris))))
+
+
+async def _reconcile_files(adapter, bucket_name: str, deadline: float) -> None:
+    """Bring each queued File's ``storage_deleted`` in line with what is readable at its key now.
+
+    Nothing readable: the Files still recorded as stored are marked deleted, and remembered as marked
+    by this teardown. Readable again (a later deletion exposed a retained version): exactly the Files
+    this teardown marked are unmarked. A check that cannot be answered stays pending and is retried
+    by a later pass or run; it is never recorded as loss. Works a bounded chunk at a time within the
+    attempt's deadline.
+    """
+    from sqlalchemy import select, update
+
     from app import database
     from app.adapters.models import StorageObjectNotFound
+    from app.models.file import File
+    from app.models.storage_version_deletion import StorageFileReconciliation as Check
 
-    if not uris:
-        return []
-    async with database.async_session_factory() as read:
-        candidates = (
-            (
-                await read.execute(
-                    text(
-                        "SELECT DISTINCT storage_uri FROM files WHERE storage_deleted = false AND storage_uri = ANY(:uris)"
-                    ).bindparams(uris=sorted(uris))
+    last_id = 0
+    while True:
+        async with database.async_session_factory() as record:
+            checks = (
+                (
+                    await record.execute(
+                        select(Check)
+                        .where(Check.bucket_name == bucket_name, Check.state == "pending", Check.id > last_id)
+                        .order_by(Check.id)
+                        .limit(_DELETE_CHUNK)
+                    )
                 )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        )
-    gone = []
-    for uri in candidates:
-        try:
-            await adapter.object_identity(uri)
-        except StorageObjectNotFound:
-            gone.append(uri)
-        except Exception as exc:  # noqa: BLE001 - unknown readability is never recorded as loss
-            logger.info("Could not check whether a stored file is still readable (error_type=%s)", type(exc).__name__)
-    return gone
-
-
-_MARK_FILES_DELETED = text(
-    "UPDATE files SET storage_deleted = true WHERE storage_deleted = false AND storage_uri = ANY(:uris)"
-)
+            if not checks:
+                return
+            if _clock() > deadline:  # checked only when there is work: a no-op uses no time budget
+                raise EmptyingTimedOut()
+            last_id = checks[-1].id
+            for check in checks:
+                try:
+                    await adapter.object_identity(check.storage_uri)
+                    readable = True
+                except StorageObjectNotFound:
+                    readable = False
+                except Exception as exc:  # noqa: BLE001 - unknown readability is never recorded as loss
+                    logger.info(
+                        "Could not check whether a stored file is still readable (error_type=%s)", type(exc).__name__
+                    )
+                    continue
+                marked = [int(i) for i in (check.marked_file_ids or [])]
+                if readable:
+                    if marked:
+                        await record.execute(update(File).where(File.id.in_(marked)).values(storage_deleted=False))
+                    check.marked_file_ids = []
+                else:
+                    newly = (
+                        (
+                            await record.execute(
+                                update(File)
+                                .where(File.storage_uri == check.storage_uri, File.storage_deleted.is_(False))
+                                .values(storage_deleted=True)
+                                .returning(File.id)
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    check.marked_file_ids = sorted(set(marked) | set(newly))
+                check.state = "done"
+            await record.commit()
 
 
 async def _record_intent(bucket_name: str, entries, pass_token: str, operation_id: int | None) -> None:
@@ -1132,19 +1180,11 @@ async def _record_intent(bucket_name: str, entries, pass_token: str, operation_i
         await record.commit()
 
 
-async def _record_outcomes(adapter, bucket_name: str, results) -> None:
-    """Record each entry's outcome and the byte loss it confirmed, in one transaction."""
+async def _record_outcomes(bucket_name: str, results) -> None:
+    """Record each entry's outcome, and queue a readability check for every key a deletion changed."""
     from app import database
-    from app.adapters.models import ObjectVersionKind, VersionDeleteOutcome
+    from app.adapters.models import VersionDeleteOutcome
 
-    gone = await _unreadable(
-        adapter,
-        {
-            r.version.uri
-            for r in results
-            if r.outcome is VersionDeleteOutcome.DELETED and r.version.kind is ObjectVersionKind.OBJECT
-        },
-    )
     async with database.async_session_factory() as record:
         await record.execute(
             text(
@@ -1162,44 +1202,54 @@ async def _record_outcomes(adapter, bucket_name: str, results) -> None:
                 for r in results
             ],
         )
-        if gone:
-            await record.execute(_MARK_FILES_DELETED.bindparams(uris=gone))
+        await _queue_file_checks(
+            record, bucket_name, [r.version.uri for r in results if r.outcome is VersionDeleteOutcome.DELETED]
+        )
         await record.commit()
 
 
-async def _reconcile_absent(adapter, bucket_name: str, pass_token: str) -> int:
+async def _reconcile_absent(bucket_name: str, pass_token: str, deadline: float) -> int:
     """Pending or unknown entries a complete pass did not list are gone: confirm them once.
 
     A version, once absent, never returns, and a complete listing lists every entry present
     throughout it, so an entry recorded before this pass and not listed by it was deleted (by a
-    call whose reply was lost, or before a restart). Returns how many were confirmed.
+    call whose reply was lost, or before a restart). Works a bounded chunk at a time within the
+    attempt's deadline; each chunk's confirmation and readability queueing commit together. Returns
+    how many were confirmed.
     """
     from app import database
 
-    async with database.async_session_factory() as read:
-        rows = (
-            await read.execute(
+    confirmed, last_id = 0, 0
+    while True:
+        async with database.async_session_factory() as record:
+            rows = (
+                await record.execute(
+                    text(
+                        "SELECT id, storage_uri FROM storage_version_deletions WHERE bucket_name = :bucket "
+                        "AND outcome IN ('pending', 'unknown') AND pass_token IS DISTINCT FROM :token "
+                        "AND id > :last ORDER BY id LIMIT :limit"
+                    ).bindparams(bucket=bucket_name, token=pass_token, last=last_id, limit=_DELETE_CHUNK)
+                )
+            ).all()
+            if not rows:
+                break
+            if _clock() > deadline:  # checked only when there is work: a no-op uses no time budget
+                raise EmptyingTimedOut()
+            last_id = rows[-1][0]
+            await record.execute(
                 text(
-                    "SELECT id, storage_uri, kind FROM storage_version_deletions WHERE bucket_name = :bucket "
-                    "AND outcome IN ('pending', 'unknown') AND pass_token IS DISTINCT FROM :token"
-                ).bindparams(bucket=bucket_name, token=pass_token)
+                    "UPDATE storage_version_deletions SET outcome = 'deleted', updated_at = now() "
+                    "WHERE id = ANY(:ids) AND outcome IN ('pending', 'unknown')"
+                ).bindparams(ids=[row_id for row_id, _uri in rows])
             )
-        ).all()
-    if not rows:
-        return 0
-    gone = await _unreadable(adapter, {uri for _id, uri, kind in rows if kind == "object"})
-    async with database.async_session_factory() as record:
-        await record.execute(
-            text(
-                "UPDATE storage_version_deletions SET outcome = 'deleted', updated_at = now() "
-                "WHERE id = ANY(:ids) AND outcome IN ('pending', 'unknown')"
-            ).bindparams(ids=[row_id for row_id, _uri, _kind in rows])
+            await _queue_file_checks(record, bucket_name, [uri for _id, uri in rows])
+            await record.commit()
+        confirmed += len(rows)
+    if confirmed:
+        logger.info(
+            "Confirmed %d earlier unconfirmed deletions in bucket %s by listing it again", confirmed, bucket_name
         )
-        if gone:
-            await record.execute(_MARK_FILES_DELETED.bindparams(uris=gone))
-        await record.commit()
-    logger.info("Confirmed %d earlier unconfirmed deletions in bucket %s by listing it again", len(rows), bucket_name)
-    return len(rows)
+    return confirmed
 
 
 async def _confirmed_deletions(session: AsyncSession, bucket_name: str) -> int:
@@ -1223,10 +1273,10 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
 
     Each deletion unit runs tracked (it finishes even if the destroy is cancelled): it rechecks the
     bucket's ownership, records every entry as pending, asks the provider, then records each
-    outcome together with any byte loss it confirmed. A File is marked deleted only when nothing
-    readable remains at its key; removing a historical version or a marker never marks it. An
-    unknown outcome (or a restart before recording) stays pending until a later complete pass shows
-    the entry gone, and is then counted once.
+    outcome and queues a readability check for each key a deletion changed. The checks then set a
+    File's ``storage_deleted`` from what is readable at its key, in either direction, and are retried
+    until answered. An unknown outcome (or a restart before recording) stays pending until a later
+    complete pass shows the entry gone, and is then counted once.
 
     Raises ``PartialEmptyError`` carrying the confirmed count, with ``VersionsRefused`` when the
     provider declined entries, ``StillNotEmpty`` after the last pass, ``OwnershipLost`` when the
@@ -1251,11 +1301,13 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
         # destroy is cancelled while the provider call runs, and the operation cannot settle in between.
         await _record_intent(bucket_name, entries, pass_token, operation_id)
         results = await adapter.delete_object_versions(entries)
-        await _record_outcomes(adapter, bucket_name, results)
+        await _record_outcomes(bucket_name, results)
         return results
 
     deleted = 0
     try:
+        # Readability checks an earlier run could not answer are retried first.
+        await _reconcile_files(adapter, bucket_name, deadline)
         listed = refused = 0
         for attempt in range(_EMPTY_PASSES):
             pass_token = f"{operation_id or 0}:{uuid.uuid4().hex[:16]}"
@@ -1275,6 +1327,7 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
                             refused += 1
                         else:
                             unknown += 1
+                    await _reconcile_files(adapter, bucket_name, deadline)
                 if page.next_page_token is not None and page.next_page_token == token:
                     # A listing that does not advance would loop forever: an error, never "empty".
                     raise RuntimeError("the provider's version listing did not advance")
@@ -1282,7 +1335,8 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
                 if token is None:
                     break
             # A complete pass: earlier unconfirmed deletions it did not list are confirmed now.
-            deleted += await _reconcile_absent(adapter, bucket_name, pass_token)
+            deleted += await _reconcile_absent(bucket_name, pass_token, deadline)
+            await _reconcile_files(adapter, bucket_name, deadline)
             if listed == 0:
                 await session.flush()
                 return deleted
@@ -1324,10 +1378,7 @@ async def _provider_name(session: AsyncSession) -> str:
 
 
 async def _mark_bucket_deleted(session: AsyncSession, bucket_name: str) -> int:
-    """Record byte loss for the files stored in one emptied or absent bucket. Metadata stays.
-
-    Also removes the bucket's per-version deletion record, which an empty bucket no longer needs.
-    """
+    """Record byte loss for the files stored in one emptied or absent bucket. Metadata stays."""
     from app.adapters.registry import get_storage_adapter
 
     prefix = get_storage_adapter().build_uri(bucket_name, "")
@@ -1335,10 +1386,6 @@ async def _mark_bucket_deleted(session: AsyncSession, bucket_name: str) -> int:
         text(
             "UPDATE files SET storage_deleted = true WHERE storage_deleted = false AND storage_uri LIKE :prefix"
         ).bindparams(prefix=prefix.replace("%", r"\%").replace("_", r"\_") + "%")
-    )
-    # The bucket holds nothing now: its per-version deletion record has served its purpose.
-    await session.execute(
-        text("DELETE FROM storage_version_deletions WHERE bucket_name = :bucket").bindparams(bucket=bucket_name)
     )
     await session.flush()
     return result.rowcount or 0
@@ -1677,6 +1724,9 @@ async def destroy_storage(
                 bucket=bucket_name,
             )
             return
+        # Every run's confirmed deletions for this bucket, from the durable record (a mocked or
+        # unrecorded emptying reports its own count).
+        count = max(count, await _confirmed_deletions(session, bucket_name))
         deleted_objects += count
         logger.info("Emptied bucket %s (%d objects deleted)", bucket_name, count)
         await _mark_bucket_deleted(session, bucket_name)
@@ -1774,6 +1824,17 @@ async def destroy_storage(
             entity_id=0,
             metadata={"module": "storage"},
         )
+    await session.flush()
+
+    # The operation now holds the evidence (each bucket's step detail, and this result's effects):
+    # the per-version and per-File records of these buckets have served their purpose.
+    names = [name for _store, name in buckets]
+    await session.execute(
+        text("DELETE FROM storage_version_deletions WHERE bucket_name = ANY(:names)").bindparams(names=names)
+    )
+    await session.execute(
+        text("DELETE FROM storage_file_reconciliations WHERE bucket_name = ANY(:names)").bindparams(names=names)
+    )
     await session.flush()
 
     total = emptied + removed_outside
