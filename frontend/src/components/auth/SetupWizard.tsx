@@ -76,7 +76,7 @@ interface UnresolvedDeploy {
 type DeployOutcome =
   | { kind: "accepted"; operation: SetupOperation | null }
   | { kind: "refused" }
-  | { kind: "unknown" };
+  | { kind: "unknown"; refusedAttempt?: boolean };
 
 interface SetupWizardProps {
   onComplete: () => void;
@@ -567,6 +567,10 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
    * operation whose state cannot be read is kept as its id with state unknown, never a placeholder.
    */
   const sendDeploy = async (request: UnresolvedDeploy): Promise<DeployOutcome> => {
+    // A request whose earlier answer was lost stays unresolved until an answer to its own key
+    // establishes its outcome: refusing this later attempt does not prove the original will not
+    // still be admitted.
+    const resend = unresolved.current !== null;
     let accepted: { operation_id?: number } | undefined;
     try {
       accepted = await api.post<{ operation_id?: number } | undefined>(request.path, request.body,
@@ -575,12 +579,13 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     } catch (e) {
       logError("sending the cloud stack deployment request", e);
       const status = (e as { status?: unknown } | null)?.status;
-      if (typeof status === "number" && status >= 400 && status < 500) {
+      const refused = typeof status === "number" && status >= 400 && status < 500;
+      if (refused && !resend) {
         settleRequest();
         return { kind: "refused" };
       }
       unresolved.current = request;
-      return { kind: "unknown" };
+      return { kind: "unknown", refusedAttempt: refused };
     }
     settleRequest();
     const id = typeof accepted?.operation_id === "number" ? accepted.operation_id : null;
@@ -615,7 +620,9 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
     if (outcome.kind === "unknown") {
       setRecordedDeployment("unknown");
       setError(
-        "bioAF couldn't confirm whether infrastructure deployment started. Trying again is safe: it won't start a second deployment. You can also check Infrastructure.",
+        outcome.refusedAttempt
+          ? "This attempt was refused, so bioAF still can't confirm whether your original request started. Check again later, or check Infrastructure."
+          : "bioAF couldn't confirm whether infrastructure deployment started. Trying again is safe: it won't start a second deployment. You can also check Infrastructure.",
       );
       return false;
     }
@@ -660,14 +667,18 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
       body: { stack_type: computeStack },
     };
     try {
-      try {
-        await api.post("/api/v1/infrastructure/terraform/init");
-      } catch (e) {
-        // Never sent: nothing was started.
-        logError("initializing Terraform before the deployment", e);
-        settleRequest();
-        presentDeploy({ kind: "refused" });
-        return;
+      // An unresolved request already initialized Terraform before it was sent: it is only sent
+      // again, so nothing here can discard it.
+      if (unresolved.current === null) {
+        try {
+          await api.post("/api/v1/infrastructure/terraform/init");
+        } catch (e) {
+          // Never sent: nothing was started.
+          logError("initializing Terraform before the deployment", e);
+          settleRequest();
+          presentDeploy({ kind: "refused" });
+          return;
+        }
       }
       // This POST used to be wrapped in a bare `catch {}` and the wizard advanced
       // regardless, so step 8 asserted "Infrastructure deployment has started"
@@ -710,8 +721,8 @@ export function SetupWizard({ onComplete, mode = "initial" }: SetupWizardProps) 
       confirmLabel: "Check again",
     });
     if (!ok) return;
+    // The request is unresolved, so only an answer to its own key ends the uncertainty.
     const outcome = await sendDeploy(request);
-    if (outcome.kind === "refused") setRecordedDeployment(deployment);
     presentDeploy(outcome);
     saved.refresh();
   };

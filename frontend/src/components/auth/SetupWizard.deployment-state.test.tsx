@@ -314,7 +314,7 @@ test("Check again settles the unconfirmed request with its own key, never from a
   expect(sent[2].body).toBe(sent[0].body);
 });
 
-test("a refusal of the resent request settles it as not started, and deferral is offered again", async () => {
+test("a refusal of a re-send keeps the original request unconfirmed", async () => {
   const user = userEvent.setup();
   let posts = 0;
   server([
@@ -335,9 +335,12 @@ test("a refusal of the resent request settles it as not started, and deferral is
   await user.click(await screen.findByRole("button", { name: "Check again" }));
   await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Check again" }));
 
-  expect(await screen.findByText(/could not be started, so nothing has been created/)).toBeInTheDocument();
-  expect(screen.queryByTestId("deployment-unconfirmed")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: /do this later/i })).toBeInTheDocument();
+  // The original request could still be admitted: only an answer to its own key settles it.
+  expect(await screen.findByText(/This attempt was refused/)).toBeInTheDocument();
+  expect(screen.queryByText(/nothing has been created/)).not.toBeInTheDocument();
+  expect(screen.getByTestId("deployment-unconfirmed")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /do this later/i })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Check again" })).toBeInTheDocument();
 });
 
 test("another administrator's deployment never settles this request", async () => {
@@ -389,4 +392,37 @@ test("a replayed operation that already failed shows its failure and retry guida
   expect(await screen.findByText(/The last deployment didn't finish/)).toBeInTheDocument();
   expect(screen.queryByText(/Deployment already in progress/)).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: /Retry deployment/i })).toBeInTheDocument();
+});
+
+test("a later attempt whose Terraform initialization would fail never discards the unresolved request", async () => {
+  const user = userEvent.setup();
+  let inits = 0;
+  const { requests } = server([
+    [
+      "/api/v1/infrastructure/terraform/init",
+      () => (++inits === 1 ? { json: { message: "ok" } } : { status: 500, json: { detail: "init failed" } }),
+    ],
+    [
+      "/api/v1/infrastructure/stack/deploy-background",
+      () => {
+        throw new TypeError("Failed to fetch");
+      },
+    ],
+    ["/api/v1/infrastructure/operations", { json: { operations: [] } }],
+  ]);
+  render(<SetupWizard mode="resume" onComplete={() => {}} />);
+  await requestDeployment(user);
+  await screen.findByText(/couldn't confirm whether infrastructure deployment started/);
+
+  await user.click(screen.getByRole("button", { name: /Continue with Kubernetes/i }));
+  await user.click(await screen.findByRole("button", { name: /Create infrastructure/i }));
+  await waitFor(() => expect(deployRequests(requests)).toHaveLength(4));
+  expect(inits).toBe(1);
+  expect(new Set(deployRequests(requests).map(idempotencyKey)).size).toBe(1);
+
+  await user.click(screen.getByRole("button", { name: "Back" }));
+  await user.click(await screen.findByRole("button", { name: "Check again" }));
+  await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Check again" }));
+  await waitFor(() => expect(deployRequests(requests)).toHaveLength(5));
+  expect(new Set(deployRequests(requests).map(idempotencyKey)).size).toBe(1);
 });
