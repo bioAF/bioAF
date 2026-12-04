@@ -130,3 +130,23 @@ export async function uploadReferenceFiles(
     throw error;
   }
 }
+
+/**
+ * Finalize an import whose bytes are stored (recover-finalize). While bioAF is still reading stored
+ * MD5s it answers `upload_verifying`; keep checking until it finishes or the caller stops.
+ */
+export async function finalizeReferenceImport(
+  referenceId: number,
+  options: { signal?: AbortSignal; delaysMs?: number[] } = {},
+): Promise<void> {
+  const delays = options.delaysMs ?? CONFIRM_DELAYS_MS;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await api.post(`/api/references/${referenceId}/recover-finalize`);
+      return;
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code !== "upload_verifying") throw error;
+      await wait(delays[Math.min(attempt, delays.length - 1)], options.signal);
+    }
+  }
+}

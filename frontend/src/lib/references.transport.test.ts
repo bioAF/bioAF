@@ -231,3 +231,28 @@ test("stopping an upload cancels the file's session through its reference route 
   expect(urls.some((u) => u.includes("/api/references/11/uploads/t1/cancel"))).toBe(true);
   expect(urls.some((u) => u.includes("/api/references/11/abort"))).toBe(true);
 });
+
+test("finalizing a stuck import keeps checking while bioAF reads stored MD5s, then succeeds", async () => {
+  const { finalizeReferenceImport } = await import("@/lib/references");
+  const verifying = { detail: "bioAF is checking the stored reference files.", code: "upload_verifying" };
+  const fetchMock = jest
+    .fn()
+    .mockResolvedValueOnce(fakeResponse(409, verifying))
+    .mockResolvedValueOnce(fakeResponse(409, verifying))
+    .mockResolvedValueOnce(fakeResponse(200, { id: 12, status: "active" }));
+  global.fetch = fetchMock as unknown as typeof fetch;
+  await expect(finalizeReferenceImport(12, { delaysMs: [0] })).resolves.toBeUndefined();
+  expect(calls(fetchMock).map((c) => c.url)).toEqual(
+    Array(3).fill(expect.stringContaining("/api/references/12/recover-finalize")),
+  );
+});
+
+test("finalizing reports any other refusal at once", async () => {
+  const { finalizeReferenceImport } = await import("@/lib/references");
+  const fetchMock = jest
+    .fn()
+    .mockResolvedValueOnce(fakeResponse(400, { detail: "has no files", code: "validation_error" }));
+  global.fetch = fetchMock as unknown as typeof fetch;
+  await expect(finalizeReferenceImport(13, { delaysMs: [0] })).rejects.toThrow(/no files/);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+});
