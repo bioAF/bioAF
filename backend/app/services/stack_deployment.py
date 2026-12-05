@@ -1279,7 +1279,7 @@ async def _confirmed_deletions(session: AsyncSession, bucket_name: str) -> int:
     ).scalar_one()
 
 
-async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
+async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
     """Delete every stored entry from a bucket: current objects, historical versions and S3 delete markers.
 
     Returns the number of entries confirmed deleted by this call. Routes through the storage
@@ -1619,7 +1619,7 @@ async def destroy_storage(
         for attempt in range(1, _EMPTY_ATTEMPTS + 1):
             if health is StoreHealth.AVAILABLE:
                 try:
-                    count += await _empty_gcs_bucket(session, bucket_name)
+                    count += await _empty_storage_bucket(session, bucket_name)
                     failure = None
                     break
                 except Exception as exc:

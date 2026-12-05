@@ -201,7 +201,7 @@ async def test_storage_destroy_clears_reference_and_literature_buckets(session, 
         yield _event("apply_complete")
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", AsyncMock(return_value=0)),
+        patch("app.services.stack_deployment._empty_storage_bucket", AsyncMock(return_value=0)),
         patch("app.services.stack_deployment._run_destroy", side_effect=destroy),
     ):
         async for _ in destroy_storage(session, user_id=user_id):

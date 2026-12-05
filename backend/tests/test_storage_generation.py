@@ -200,7 +200,7 @@ async def _destroy(session, user_id: int, destroy_events: list[str]) -> list:
 
     events = []
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=run_destroy),
     ):
         async for event in destroy_storage(session, user_id=user_id):

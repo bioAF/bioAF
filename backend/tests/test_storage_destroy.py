@@ -84,7 +84,7 @@ async def _run(session, user_id, *, empty=None, terraform=_destroy_ok, drain=Non
 
     events = []
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=empty or default_empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=empty or default_empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=tf),
         patch("app.services.storage_write_admission.drain", AsyncMock(return_value=drain or [])),
         patch("app.services.stack_deployment.asyncio.sleep", AsyncMock()),

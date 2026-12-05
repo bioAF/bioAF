@@ -1153,7 +1153,7 @@ async def test_destroy_storage_clears_resource_names(session):
         return 0
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=mock_empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=mock_empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=mock_run_destroy),
     ):
         events = []
@@ -1192,7 +1192,7 @@ async def test_destroy_storage_yields_stack_error_on_tf_failure(session):
         return 0
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=mock_empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=mock_empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=mock_run_destroy),
     ):
         events = []
@@ -1242,7 +1242,7 @@ async def test_destroy_storage_empties_buckets_before_terraform_destroy(session)
         yield _make_progress_event("apply_complete", "destroy done")
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=mock_empty_bucket),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=mock_empty_bucket),
         patch("app.services.stack_deployment._run_destroy", side_effect=mock_run_destroy),
     ):
         events = []
@@ -1285,7 +1285,7 @@ async def test_destroy_storage_skips_empty_for_null_buckets(session):
         yield _make_progress_event("apply_complete", "destroy done")
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=mock_empty_bucket),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=mock_empty_bucket),
         patch("app.services.stack_deployment._run_destroy", side_effect=mock_run_destroy),
     ):
         async for _ in destroy_storage(session, user_id=user_id):

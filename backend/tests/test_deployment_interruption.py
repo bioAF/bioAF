@@ -198,7 +198,7 @@ async def test_storage_destroy_without_success_keeps_identity(session, user_id, 
 
     with (
         patch("app.services.stack_deployment._run_destroy", side_effect=destroy),
-        patch("app.services.stack_deployment._empty_gcs_bucket", AsyncMock(return_value=0)),
+        patch("app.services.stack_deployment._empty_storage_bucket", AsyncMock(return_value=0)),
     ):
         events = [e async for e in destroy_storage(session, user_id=user_id)]
     await session.commit()

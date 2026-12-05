@@ -206,7 +206,7 @@ async def test_destroy_waits_for_confirmation_and_then_proceeds(session, aws):
         yield TerraformProgressEvent(event_type="apply_complete", message="done")
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", AsyncMock(return_value=0)),
+        patch("app.services.stack_deployment._empty_storage_bucket", AsyncMock(return_value=0)),
         patch("app.services.stack_deployment._run_destroy", side_effect=destroyed),
         patch("app.services.storage_write_admission.drain", AsyncMock(return_value=[])),
     ):
