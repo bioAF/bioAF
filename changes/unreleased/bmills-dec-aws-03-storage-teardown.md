@@ -25,6 +25,8 @@
 
 - **NFS storage and the SLURM compute option are removed.** Neither was available in setup or ever
   provisioned by bioAF. Setup and Infrastructure > Components no longer show the "SLURM + NFS" card, the
-  `BIOAF_NFS_PRODUCER_UIDS` setting is gone, and the compute deploy API accepts only `kubernetes`. An
+  `BIOAF_NFS_PRODUCER_UIDS` setting is gone, the compute deploy API accepts only `kubernetes`, and
+  pipeline runs no longer carry a `slurm_job_id` field. An
   installation whose configuration was hand-edited to use NFS storage or the SLURM stack now refuses to
-  start instead of running on an unsupported backend.
+  start instead of running on an unsupported backend. `BIOAF_COMPUTE_MODE` no longer accepts the legacy
+  `slurm` value; a host that sets it must change it to `kubernetes`.
