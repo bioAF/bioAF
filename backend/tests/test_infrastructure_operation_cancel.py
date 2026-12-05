@@ -449,7 +449,7 @@ async def test_a_deletion_that_finishes_after_cancel_is_recorded_before_the_oper
 
 
 # provider -> (adapter class, the stored object's URI, its version)
-_STORES = {
+_STORES: dict[str, tuple[type[GcsStorageProvider] | type[S3StorageProvider], str, str]] = {
     "gcs": (GcsStorageProvider, "gs://review-raw/a", "generation:1"),
     "s3": (S3StorageProvider, "s3://review-raw/a", "versionid:v1"),
 }
