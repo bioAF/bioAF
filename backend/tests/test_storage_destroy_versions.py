@@ -948,6 +948,13 @@ async def test_a_running_reference_import_holds_the_destroy_until_it_settles(ses
     assert held[-1].event_type == "stack_error"
     assert held[-1].extra["category"] == "uploads_in_progress"
     assert "nothing was deleted" in held[-1].message.lower()
+    # The import is bioAF's own work started for a user, named as such rather than counted as an upload.
+    effects = held[-1].extra["effects"]
+    assert [a["activity"] for a in effects["activities"]] == ["Importing reference data"]
+    assert effects["uploads"] == []
+    assert held[-1].extra["step_detail"] == (
+        "bioAF is still saving files. Nothing was deleted. Try Destroy Storage again when this work has finished."
+    )
     assert terraform_calls == 0
     assert _stored(fake) == 1
     assert await _uploads_paused(session)

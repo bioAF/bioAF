@@ -1581,8 +1581,10 @@ async def destroy_storage(
     if remaining:
         # Uploads are counted; any whose outcome is still being settled is uncertain. bioAF's own
         # background work is named by activity (W6).
-        uploads = [w for w in remaining if w.kind != "background"]
-        own_work = [w for w in remaining if w.kind == "background"]
+        # A Reference Dataset URL import is bioAF's own work (started for a user), named by activity.
+        own_kinds = ("background", "reference_import")
+        uploads = [w for w in remaining if w.kind not in own_kinds]
+        own_work = [w for w in remaining if w.kind in own_kinds]
         uncertain = any(w.kind == "signed" or w.state != "sending" for w in uploads)
         if own_work and not uploads:
             detail = (
