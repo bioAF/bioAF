@@ -1203,6 +1203,29 @@ async def _record_intent(bucket_name: str, entries, pass_token: str, operation_i
         await record.commit()
 
 
+async def _record_listed(bucket_name: str, entries, pass_token: str) -> None:
+    """Entries a pass listed but did not ask to delete (deferred) were observed present: an earlier
+    unconfirmed deletion of one of them must not be confirmed by this pass's absence check."""
+    from app import database
+
+    if not entries:
+        return
+    async with database.async_session_factory() as record:
+        await record.execute(
+            text(
+                "UPDATE storage_version_deletions SET pass_token = :token, updated_at = now() "
+                "WHERE bucket_name = :bucket AND outcome IN ('pending', 'unknown') "
+                "AND (storage_uri, version) IN (SELECT * FROM unnest(CAST(:uris AS text[]), CAST(:versions AS text[])))"
+            ).bindparams(
+                token=pass_token,
+                bucket=bucket_name,
+                uris=[e.uri for e in entries],
+                versions=[e.version for e in entries],
+            )
+        )
+        await record.commit()
+
+
 async def _record_outcomes(bucket_name: str, results) -> None:
     """Record each entry's outcome, and queue a readability check for every key a deletion changed."""
     from app import database
@@ -1342,12 +1365,17 @@ async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
         # its own ownership check (the adapter also reads each back first). Turning to them does not
         # use up a pass.
         unbound_phase = False
+        listed_any = False
         attempt = 0
         while attempt < _EMPTY_PASSES:
             pass_token = f"{operation_id or 0}:{uuid.uuid4().hex[:16]}"
             listed, refused, unknown, deferred, token = 0, 0, 0, 0, None
             while True:
+                if listed_any and _clock() > deadline:
+                    # Checked between pages too: a page with only deferred entries starts no unit.
+                    raise EmptyingTimedOut()
                 page = await adapter.list_object_versions(uri_prefix, page_token=token)
+                listed_any = True
                 listed += len(page.versions)
                 bound = [e for e in page.versions if e.incarnation_bound]
                 unbound = [e for e in page.versions if not e.incarnation_bound]
@@ -1356,6 +1384,7 @@ async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
                     units += [[e] for e in unbound]
                 else:
                     deferred += len(unbound)
+                    await _record_listed(bucket_name, unbound, pass_token)
                 for chunk in units:
                     if _clock() > deadline:
                         raise EmptyingTimedOut()

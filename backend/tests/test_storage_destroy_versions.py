@@ -1321,3 +1321,69 @@ async def test_a_stale_null_marker_never_deletes_a_recreated_buckets_object(sess
     assert events[-1].extra["category"] == "wrong_owner"
     assert terraform_calls == 0
     assert fake.objects[(RAW, "legacy")].data == b"unrelated bytes"
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_entry_with_an_earlier_unconfirmed_deletion_is_never_confirmed_while_listed(
+    session, deployed, s3
+):
+    """An earlier run asked to delete a null entry and lost the answer (its journal row is pending).
+    This run lists it again but defers it behind another entry, which is refused. A listed entry is
+    present: it must not be confirmed deleted because its deletion was deferred."""
+    adapter, fake, scheme = s3
+    fake.versioning = False
+    _put(fake, "legacy", b"still here")
+    fake.versioning = True
+    _put(fake, "z", b"z")
+    _refuse(fake, "z", _current(fake, "z"))
+    await _file(session, deployed.organization_id, scheme, "legacy")
+    await session.execute(
+        text(
+            "INSERT INTO storage_version_deletions (bucket_name, storage_uri, version, kind, outcome, pass_token) "
+            "VALUES (:b, :u, 'versionid:null', 'object', 'pending', 'an-earlier-run')"
+        ).bindparams(b=RAW, u=f"s3://{RAW}/legacy")
+    )
+    await session.commit()
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].extra["category"] == "versions_refused"
+    assert events[-1].extra["effects"]["deleted_versions"] == 0
+    assert terraform_calls == 0
+    assert fake.objects[(RAW, "legacy")].data == b"still here"
+    outcomes = {(u.rsplit("/", 1)[-1], o) for u, _v, _k, o in await _ledger(session)}
+    assert ("legacy", "deleted") not in outcomes
+    assert (await _deleted_flags(session)) == {"legacy": False}
+
+
+@pytest.mark.asyncio
+async def test_listing_stops_at_the_time_limit_even_when_no_page_has_anything_to_delete_yet(
+    session, deployed, s3, monkeypatch
+):
+    """Pages holding only deferred entries start no deletion unit; the attempt's time limit still
+    stops the listing between pages."""
+    from app.services import stack_deployment
+
+    adapter, fake, scheme = s3
+    fake.versioning = False
+    for n in range(10):  # five pages of two null entries, all deferred in the first pass
+        _put(fake, f"legacy{n}", b"x")
+    fake.versioning = True
+    monkeypatch.setattr(stack_deployment, "_EMPTY_DEADLINE_SECONDS", 1)
+    ticks = iter(range(0, 10**6, 2))  # every reading of the clock is two seconds later
+    monkeypatch.setattr(stack_deployment, "_clock", lambda: next(ticks))
+    pages = {"n": 0}
+    real = adapter.list_object_versions
+
+    async def listing(*a, **kw):
+        pages["n"] += 1
+        return await real(*a, **kw)
+
+    adapter.list_object_versions = listing
+
+    events, terraform_calls = await _run(session, deployed.id, adapter)
+
+    assert events[-1].extra["category"] == "time_limit"
+    assert terraform_calls == 0
+    assert pages["n"] == 1
+    assert _stored(fake) == 10
