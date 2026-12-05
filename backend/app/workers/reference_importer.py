@@ -867,7 +867,28 @@ class ReferenceImporter:
     # --- upstream MD5 -------------------------------------------------------------------------
 
     def _fetch_expected_md5(self, url: str) -> str:
-        """The upstream MD5 file: never sent the source's credential, and bounded in size."""
+        """The upstream MD5 file, with the download's retries for connection blips (a source host may
+        refuse some connections): an import never fails after its whole download on one refusal."""
+        failures = 0
+        while True:
+            if self._manifest.cancelled():
+                raise ImportCancelled()
+            try:
+                return self._fetch_md5_once(url)
+            except _TRANSIENT_NETWORK_EXCEPTIONS as exc:
+                failures += 1
+                if failures >= _MAX_ATTEMPTS:
+                    raise ConnectionError(f"Could not fetch the MD5 file after {failures} attempts: {exc}") from exc
+                delay = _BACKOFF_BASE_SECONDS * (2 ** (failures - 1))
+                logger.warning(
+                    "Reference import %s: transient error fetching the MD5 file, retrying in %.0fs",
+                    self._cfg.reference_id,
+                    delay,
+                )
+                time.sleep(delay)
+
+    def _fetch_md5_once(self, url: str) -> str:
+        """One GET of the MD5 file: never sent the source's credential, and bounded in size."""
         limit = self._cfg.max_md5_sidecar_bytes
         with self._http.stream("GET", url, headers={"Accept-Encoding": "identity"}, follow_redirects=False) as response:
             try:

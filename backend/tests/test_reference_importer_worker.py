@@ -753,3 +753,26 @@ def test_an_md5sums_listing_that_does_not_name_the_source_file_fails_the_import(
     failure = callback.events[-1]
     assert failure["status"] == "failed"
     assert "gencode.v45.gtf.gz" in failure["error_message"]
+
+
+def test_a_refused_connection_to_the_md5_file_is_retried_like_the_download(monkeypatch):
+    """A source host that refuses some connections (seen live) must not fail an import after the
+    whole download: the MD5 file fetch retries transient network errors with the same backoff."""
+    import httpx
+
+    from app.workers import reference_importer
+
+    monkeypatch.setattr(reference_importer.time, "sleep", lambda _s: None)
+    md5, _callback, run = _md5sums_run(b"{md5}  gencode.v45.gtf.gz\n")
+    refusals = {"left": 2}
+    original = _FakeHttpClient.stream
+
+    def flaky(self, method, url, *, headers=None, follow_redirects=True):
+        if url.endswith("MD5SUMS") and refusals["left"]:
+            refusals["left"] -= 1
+            raise httpx.ConnectError("[Errno 111] Connection refused")
+        return original(self, method, url, headers=headers, follow_redirects=follow_redirects)
+
+    monkeypatch.setattr(_FakeHttpClient, "stream", flaky)
+    assert run().files[0].md5 == md5
+    assert refusals["left"] == 0
