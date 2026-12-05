@@ -9,7 +9,7 @@ dumps and platform-config backups serve different purposes.
 | Asset | Where to obtain it | What to retain |
 | --- | --- | --- |
 | Research/application records | PostgreSQL and database backups | A verified database dump, source version and recovery instructions |
-| Registered files and outputs | Configured GCS, S3 or NFS storage | Actual file contents, paths and recorded checksums |
+| Registered files and outputs | Configured GCS or S3 storage | Actual file contents, paths and recorded checksums |
 | Notebooks and scripts | Synced session/output storage | `.ipynb`, `.Rmd`, scripts and registered output files |
 | Environments and pipelines | Version definitions, source repositories and image registries | Code refs, Dockerfile/conda definitions, parameters and needed images |
 | Infrastructure | Terraform state and cloud account | State, configuration and ownership/access information |
@@ -25,7 +25,7 @@ Use [Data Exports](guides/data-exports.md) for bounded experiment/project packag
 Their 2 GiB and count/report limits make them unsuitable for moving an entire large installation at once.
 GEO exports contain submission metadata and checksums, not the data files themselves.
 
-For larger migrations, inventory the configured buckets/prefixes or NFS paths, then copy directly with
+For larger migrations, inventory the configured buckets/prefixes, then copy directly with
 storage tools appropriate to the backend, such as `gcloud storage`, the AWS CLI or filesystem tools.
 Use the actual recorded locations; bucket names and prefixes vary by installation. Verify checksums and
 file counts after the copy. Include unregistered files and Work Node scratch that matter to you explicitly;

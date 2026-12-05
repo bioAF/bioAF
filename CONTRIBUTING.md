@@ -60,7 +60,7 @@ Significant architectural decisions are documented as ADRs in the `decisions/` d
 Use clear, descriptive commit messages. Prefix with the affected area when possible:
 
 - `backend: add audit log middleware`
-- `terraform: add SLURM spot instance toggle`
+- `terraform: add a spot instance toggle for work nodes`
 - `frontend: experiment registration form`
 - `docs: update ADR-003 with IAP details`
 - `ci: add Terraform validation step`

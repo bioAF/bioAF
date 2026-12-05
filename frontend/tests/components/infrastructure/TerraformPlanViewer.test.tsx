@@ -11,7 +11,7 @@ const mockPlanSummary: TerraformRun["plan_summary"] = {
     { type: "google_container_cluster", name: "bioaf", address: "google_container_cluster.bioaf" },
   ],
   destroy: [
-    { type: "google_filestore_instance", name: "bioaf-nfs", address: "google_filestore_instance.nfs" },
+    { type: "google_sql_database_instance", name: "bioaf-db", address: "google_sql_database_instance.db" },
   ],
   add_count: 2,
   change_count: 1,
@@ -55,7 +55,7 @@ describe("TerraformPlanViewer", () => {
       <TerraformPlanViewer planSummary={mockPlanSummary} onApply={jest.fn()} onCancel={jest.fn()} />
     );
     expect(screen.getByText("Resources to destroy:")).toBeInTheDocument();
-    expect(screen.getByText(/google_filestore_instance\.bioaf-nfs/)).toBeInTheDocument();
+    expect(screen.getByText(/google_sql_database_instance\.bioaf-db/)).toBeInTheDocument();
   });
 
   it("calls onApply when Apply Changes is clicked", () => {

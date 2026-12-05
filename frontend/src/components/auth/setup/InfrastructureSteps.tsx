@@ -106,32 +106,11 @@ export function StackStep({
             {k8sComputeLabel} and {k8sStorageLabel} object storage.
           </p>
         </div>
-
-        {/* Not yet selectable. aria-disabled rather than omitting the
-            role, so it is still announced as an option in the group and
-            its unavailability is stated rather than implied by opacity. */}
-        <div
-          data-testid="compute-stack-slurm"
-          role="radio"
-          aria-checked={false}
-          aria-disabled={true}
-          className="p-4 border-2 border-gray-200 rounded-lg opacity-60 cursor-not-allowed"
-        >
-          <div className="flex items-center justify-between mb-2">
-            <h3 className="font-semibold text-gray-500">SLURM + NFS</h3>
-            <span className="text-xs bg-gray-100 text-gray-600 px-2 py-0.5 rounded-full font-medium">
-              Coming Soon
-            </span>
-          </div>
-          <p className="text-sm text-gray-500 mb-2">
-            Traditional HPC cluster with shared filesystem.
-          </p>
-        </div>
       </div>
 
       <Button className="w-full" onClick={onContinue}
         disabled={deploying}>
-        {deploying ? "Initializing infrastructure..." : `Continue with ${computeStack === "kubernetes" ? k8sStackLabel : "SLURM + NFS"}`}
+        {deploying ? "Initializing infrastructure..." : `Continue with ${k8sStackLabel}`}
       </Button>
     </div>
   );

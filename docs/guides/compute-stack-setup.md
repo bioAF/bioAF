@@ -1,8 +1,7 @@
 # Compute Stack Setup
 
 Kubernetes is the implemented compute backend. Pipelines and Notebook Sessions run in the cluster;
-SSH Work Nodes run on separate virtual machines. SLURM compute and notebook adapters are stubs and cannot
-run workloads, even though the legacy configuration value is accepted.
+SSH Work Nodes run on separate virtual machines.
 
 ## Cloud and Backend Choices
 
@@ -15,7 +14,7 @@ run workloads, even though the legacy configuration value is accepted.
 | Environment images | Cloud Build and Artifact Registry | CodeBuild and ECR |
 
 AWS parity is incomplete, especially for cellxgene and several platform-service adapters. Validate the
-specific workflow before relying on it. NFS is an implemented storage backend, not a working SLURM stack.
+specific workflow before relying on it.
 The GCP Terraform module creates node pools; it is not an Autopilot-only deployment.
 
 ## Provision Infrastructure

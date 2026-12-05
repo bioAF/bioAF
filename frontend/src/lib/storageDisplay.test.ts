@@ -18,7 +18,7 @@ describe("storageDisplay", () => {
   });
 
   it("falls back to GCS for unknown/missing backends so GCP stays unchanged", () => {
-    expect(storageDisplay("nfs").label).toBe("GCS");
+    expect(storageDisplay("azure").label).toBe("GCS");
     expect(storageDisplay(undefined).uriScheme).toBe("gs://");
   });
 });

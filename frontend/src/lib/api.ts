@@ -827,8 +827,8 @@ function cancelUploadSession(cancelPath: string, reason: "cancelled" | "interrup
 
 // Server-proxied upload: the file bytes transit the backend (POST multipart to
 // /api/files/upload/simple), which streams them to storage via the adapter. This
-// is the fallback when the active storage backend cannot mint signed URLs (e.g.
-// NFS, signed_url_upload=False). Same options as uploadFileSigned.
+// is the fallback when the active storage backend cannot mint signed URLs
+// (signed_url_upload=False). Same options as uploadFileSigned.
 async function uploadFileProxied<T>(
   file: File,
   options: SignedUploadOptions = {},

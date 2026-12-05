@@ -21,7 +21,7 @@ changing the role does not rewrite existing keys. See [API Authentication](api/a
 Open **Infrastructure > Components** to provision and manage the compute stack and optional components.
 Terraform operations report progress and must reach a confirmed outcome. Components can wait for compute,
 storage or image-build prerequisites; a toggle is not always an immediate independent Terraform apply.
-Notebook components use Kubernetes, not a required SLURM cluster.
+Notebook components use Kubernetes.
 
 GCP is the reference deployment and AWS parity is incomplete. See [Compute Stack Setup](guides/compute-stack-setup.md)
 for supported paths. Avoid treating local simulation as a successful real deployment.

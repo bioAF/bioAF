@@ -96,8 +96,7 @@ A set of interface contracts that decouple application logic from infrastructure
 providers. Runtime categories cover compute, storage, notebooks, Work Nodes and
 cellxgene; additional provider seams cover identity, image builds/registries and
 platform services. Results use normalized models and declared capabilities. GCP
-is the reference deployment, AWS implementations have partial coverage, and NFS
-storage is implemented. SLURM compute and notebook providers remain stubs. See
+is the reference deployment and AWS implementations have partial coverage. See
 [Current Architecture](../docs/architecture.md).
 
 ### Compute Session

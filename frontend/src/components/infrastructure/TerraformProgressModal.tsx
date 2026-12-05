@@ -114,7 +114,6 @@ const PATIENCE_MESSAGES = [
   "Looking for signal peptides...",
   "Convincing proteins to fold correctly...",
   "Consulting the ribosome...",
-  "SLURM says maybe...",
   "Explaining TPM to the PI...",
   "Downloading another 200GB reference genome...",
   "Recreating the environment (again)...",

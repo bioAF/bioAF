@@ -122,7 +122,6 @@ const REQUIRED_APIS = [
   { name: "storage.googleapis.com", description: "Cloud Storage" },
   { name: "sqladmin.googleapis.com", description: "Cloud SQL Admin" },
   { name: "cloudbilling.googleapis.com", description: "Cloud Billing" },
-  { name: "file.googleapis.com", description: "Filestore" },
   { name: "bigquery.googleapis.com", description: "BigQuery" },
   { name: "artifactregistry.googleapis.com", description: "Artifact Registry" },
   { name: "cloudbuild.googleapis.com", description: "Cloud Build" },

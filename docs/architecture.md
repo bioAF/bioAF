@@ -61,8 +61,7 @@ pod identity, S3, EC2, CodeBuild and ECR. This is partial implementation coverag
 validation of every end-to-end path. Several platform-service factories remain GCP-only, and AWS cellxgene
 parity is incomplete.
 
-NFS storage is implemented. SLURM compute and notebook providers are stubs; an accepted configuration value
-does not make them usable. Local simulation applies only to mode-aware adapters, not every external service.
+Kubernetes is the only compute stack and storage is GCS or S3. Local simulation applies only to mode-aware adapters, not every external service.
 
 ## Integration and AI Boundaries
 

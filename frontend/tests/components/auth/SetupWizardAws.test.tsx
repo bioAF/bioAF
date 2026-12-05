@@ -45,15 +45,6 @@ const AWS_STACK_OPTIONS = {
       available: true,
       recommended: true,
     },
-    {
-      compute_stack: "slurm",
-      storage_backend: "nfs",
-      label: "SLURM + NFS",
-      compute_label: "SLURM",
-      storage_label: "NFS",
-      available: false,
-      recommended: false,
-    },
   ],
 };
 

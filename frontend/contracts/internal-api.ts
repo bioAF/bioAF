@@ -7612,8 +7612,8 @@ export interface paths {
          * @description Valid compute+storage stack options for this install's cloud_provider.
          *
          *     Reads the cloud-provider policy (the same source the BAL resolves backends
-         *     from) so the setup UI presents provider-appropriate options: GCP -> GKE+GCS /
-         *     SLURM+NFS, AWS -> EKS+S3 / SLURM+NFS. Behavior-preserving on GCP.
+         *     from) so the setup UI presents provider-appropriate options: GCP -> GKE+GCS,
+         *     AWS -> EKS+S3.
          */
         get: operations["get_stack_options_api_v1_infrastructure_stack_options_get"];
         put?: never;
@@ -17509,8 +17509,9 @@ export interface components {
             /**
              * Stack Type
              * @default kubernetes
+             * @constant
              */
-            stack_type: string;
+            stack_type: "kubernetes";
         };
         /**
          * StackOption

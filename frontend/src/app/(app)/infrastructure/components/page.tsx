@@ -546,19 +546,6 @@ function InfraComponentsContent() {
                     )}
                   </div>
 
-                  {/* SLURM + NFS card (coming soon) */}
-                  <div className="bg-white rounded-lg shadow-md border border-gray-200 p-6 opacity-60">
-                    <div className="flex items-start justify-between mb-3">
-                      <h3 className="text-lg font-semibold text-gray-500">SLURM + NFS</h3>
-                      <span className="text-xs bg-gray-100 text-gray-600 px-2 py-0.5 rounded-full font-medium">
-                        Coming Soon
-                      </span>
-                    </div>
-                    <p className="text-sm text-gray-500 mb-4">
-                      Traditional HPC scheduler with NFS shared storage. Available in a
-                      future release.
-                    </p>
-                  </div>
                 </div>
               </div>
             )}

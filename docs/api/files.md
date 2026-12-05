@@ -90,7 +90,7 @@ QC or completeness, and is not reset when a file is later deleted.
 | --- | --- |
 | `waiting_expectation` | A source that may list a checksum (a fetchngs samplesheet) has not been read yet |
 | `not_required` | The source has no checksum; existence and size were enough |
-| `queued` / `preparing` / `verifying` | Verification is waiting, making a protected NFS copy, or reading; `bytes_processed`/`total_bytes` show progress |
+| `queued` / `verifying` | Verification is waiting or reading; `bytes_processed`/`total_bytes` show progress |
 | `verified` | The stored bytes' MD5 matches the expected one |
 | `checksum_mismatch` | They differ; both values are shown and the file stays unready |
 | `failed` | Verification could not complete; `error_code` says why and `retryable` whether retrying may help without a fix |

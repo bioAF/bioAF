@@ -150,7 +150,7 @@ describe("Pipeline Run Detail - References Used", () => {
 describe("Pipeline Run Detail - Provider details (Test 28)", () => {
   // Phase 4 neutralized the hardcoded "Kubernetes metadata" panel into a
   // backend-agnostic "Provider details" disclosure rendered from
-  // provider_metadata, so it works for any compute backend (K8s, SLURM, ...).
+  // provider_metadata, so it works for any compute backend.
   test("renders the generic Provider details disclosure from provider_metadata", async () => {
     mockApiGet.mockImplementation((url: string) => {
       if (url.includes("/api/pipeline-runs/42/references")) {

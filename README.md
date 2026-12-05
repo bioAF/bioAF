@@ -51,7 +51,7 @@ fields and supported secret-provider integrations; see [deployment configuration
 
 Each installation has one `cloud_provider` (`gcp` or `aws`). Implementations in the table do not imply
 that every end-to-end AWS workflow has been validated. cellxgene and several platform-service paths still
-need AWS parity. NFS storage is implemented; SLURM compute and notebook adapters remain stubs.
+need AWS parity. Kubernetes is the only compute stack; storage is GCS or S3.
 `BIOAF_COMPUTE_MODE=local` simulates mode-aware adapters for development, but is not a complete offline mode.
 
 See [architecture and implementation boundaries](docs/architecture.md),
