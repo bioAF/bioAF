@@ -51,6 +51,8 @@ class FakeGcs:
     # Each bucket's soft-delete retention in seconds (absent: none), and an error reading bucket
     # metadata to raise (an exception instance).
     soft_delete_seconds: dict[str, int] = field(default_factory=dict)
+    # Generation-targeted deletes GCS applies whose answer is then lost (raises ConnectionError).
+    lose_replies: int = 0
     bucket_read_error: Exception | None = None
 
     def put(self, bucket: str, key: str, data: bytes, *, metadata=None, content_type=None) -> StoredBlob:
@@ -183,6 +185,16 @@ class FakeBlob:
         self.generation, self.size = stored.generation, len(stored.data)
 
     def delete(self, if_generation_match: int | None = None, timeout=None, retry=None) -> None:
+        self._delete(if_generation_match, timeout, retry)
+        if self._pinned is not None:
+            with self.gcs.lock:
+                lost = self.gcs.lose_replies > 0
+                if lost:
+                    self.gcs.lose_replies -= 1
+            if lost:
+                raise ConnectionError("reply lost")
+
+    def _delete(self, if_generation_match: int | None, timeout, retry) -> None:
         with self.gcs.lock:
             self.gcs.delete_calls.append(
                 {
