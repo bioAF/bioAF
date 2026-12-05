@@ -62,7 +62,7 @@ def _s3_store(mode_adapter_factory, monkeypatch):
         return None
 
     monkeypatch.setattr(adapter, "_get_credentials", creds)
-    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None: fake)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None, **_: fake)
     return adapter, fake, "s3"
 
 

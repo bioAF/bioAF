@@ -34,6 +34,8 @@ class FakeGcs:
     lock: threading.Lock = field(default_factory=threading.Lock)
     rewrite_calls: list[dict] = field(default_factory=list)
     delete_calls: list[dict] = field(default_factory=list)
+    # The timeout and retry each listing was given.
+    list_calls: list[dict] = field(default_factory=list)
     # Rewrite answers in this many steps (continuation tokens) before finishing.
     rewrite_steps: int = 2
     # Called inside rewrite before the destination precondition is checked (a racing writer).
@@ -70,10 +72,19 @@ class FakeBucket:
         return FakeBlob(self.gcs, self.name, key, generation)
 
     def list_blobs(
-        self, prefix: str = "", delimiter=None, versions=False, max_results=None, page_token=None, page_size=None
+        self,
+        prefix: str = "",
+        delimiter=None,
+        versions=False,
+        max_results=None,
+        page_token=None,
+        page_size=None,
+        timeout=None,
+        retry=None,
     ):
         """Objects under ``prefix`` in key order; with ``versions`` noncurrent generations too (each
         with ``time_deleted`` set). ``page_size`` answers one page at a time with a token."""
+        self.gcs.list_calls.append({"versions": versions, "timeout": timeout, "retry": retry})
         if self.gcs.list_error is not None:
             raise self.gcs.list_error
         blobs = []

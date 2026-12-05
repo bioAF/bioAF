@@ -77,6 +77,13 @@ from app.adapters.storage.versions import (  # noqa: E402
 
 logger = logging.getLogger("bioaf.adapters.storage.s3")
 
+# Version listing and deletion (storage teardown) budget: each attempt's connect and read time out
+# after these many seconds and one call makes at most this many attempts (standard retry mode), so
+# one page or batch takes about two minutes at most. Uploads and ordinary reads keep the defaults.
+VERSION_CALL_CONNECT_TIMEOUT_SECONDS = 10
+VERSION_CALL_READ_TIMEOUT_SECONDS = 30
+VERSION_CALL_MAX_ATTEMPTS = 3
+
 _MIB = 1024 * 1024
 _MIN_PART = 8 * _MIB  # S3's floor is 5 MiB; 8 MiB keeps requests few for small files
 _DEFAULT_PART = 64 * _MIB  # when the size is not declared
@@ -441,9 +448,12 @@ class S3StorageProvider(StorageProvider):
             self._credentials_loaded = True
         return self._credentials
 
-    def _get_s3_client(self, credentials=None):
+    def _get_s3_client(self, credentials=None, *, bounded: bool = False):
         """Construct the boto3 S3 client. boto3 is imported lazily and only here,
-        so the SDK stays inside ``adapters/`` and local mode never imports it."""
+        so the SDK stays inside ``adapters/`` and local mode never imports it.
+
+        ``bounded`` applies the version-call time and retry budget (teardown listing and deletion).
+        """
         import boto3
         from botocore.config import Config
 
@@ -453,7 +463,16 @@ class S3StorageProvider(StorageProvider):
         # region is answered with a 307 redirect that browsers do not follow on an
         # upload -- breaking client-direct file upload/download. "virtual" pins the
         # presigned host to the bucket's regional endpoint (bucket.s3.<region>.amazonaws.com).
-        kwargs: dict = {"config": Config(signature_version="s3v4", s3={"addressing_style": "virtual"})}
+        config = Config(signature_version="s3v4", s3={"addressing_style": "virtual"})
+        if bounded:
+            config = config.merge(
+                Config(
+                    connect_timeout=VERSION_CALL_CONNECT_TIMEOUT_SECONDS,
+                    read_timeout=VERSION_CALL_READ_TIMEOUT_SECONDS,
+                    retries={"max_attempts": VERSION_CALL_MAX_ATTEMPTS, "mode": "standard"},
+                )
+            )
+        kwargs: dict = {"config": config}
         if self._region:
             kwargs["region_name"] = self._region
         if credentials:
@@ -1225,7 +1244,7 @@ class S3StorageProvider(StorageProvider):
             kwargs["KeyMarker"], kwargs["VersionIdMarker"] = marker["key"], marker["version"]
         if account_id:
             kwargs["ExpectedBucketOwner"] = account_id
-        resp = self._get_s3_client(creds).list_object_versions(**kwargs)
+        resp = self._get_s3_client(creds, bounded=True).list_object_versions(**kwargs)
         entries = [
             ObjectVersion(
                 uri=f"s3://{bucket}/{v['Key']}",
@@ -1275,7 +1294,7 @@ class S3StorageProvider(StorageProvider):
                 continue
             bucket, key = self._parse_uri(v.uri)
             batches.setdefault(bucket, []).append((i, v, key, version_id))
-        client = self._get_s3_client(creds)
+        client = self._get_s3_client(creds, bounded=True)
         owner = {"ExpectedBucketOwner": account_id} if account_id else {}
         for bucket, items in batches.items():
             for start in range(0, len(items), VERSION_PAGE_SIZE):

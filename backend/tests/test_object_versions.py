@@ -35,7 +35,7 @@ def s3(mode_adapter_factory, monkeypatch):
 
     monkeypatch.setattr(adapter, "_get_credentials", creds)
     monkeypatch.setattr(adapter, "_account_id", no_recorded_account)
-    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None: fake)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None, **_: fake)
     return adapter, fake
 
 
@@ -395,3 +395,77 @@ async def test_s3_version_calls_never_reach_a_bucket_another_account_now_owns(s3
     results = await adapter.delete_object_versions(entries)
     assert [r.outcome for r in results] == [VersionDeleteOutcome.REFUSED]
     assert ("bk", "k") in fake.objects
+
+
+def _capture_s3_client_configs(adapter, fake, monkeypatch) -> list:
+    """Run the adapter's real client construction, recording the botocore Config of each client."""
+    import boto3
+
+    configs: list = []
+
+    def client(service, config=None, **_kw):
+        configs.append(config)
+        return fake
+
+    monkeypatch.setattr(adapter, "_get_s3_client", S3StorageProvider._get_s3_client.__get__(adapter))
+    monkeypatch.setattr(boto3, "client", client)
+    return configs
+
+
+@pytest.mark.asyncio
+async def test_s3_version_calls_have_explicit_time_and_retry_bounds(s3, monkeypatch):
+    """A slow or throttling S3 cannot hold one listing page or deletion batch (and the tracked
+    deletion unit around it) open for botocore's default 60 s timeouts times five attempts."""
+    from app.adapters.storage.s3 import (
+        VERSION_CALL_CONNECT_TIMEOUT_SECONDS,
+        VERSION_CALL_MAX_ATTEMPTS,
+        VERSION_CALL_READ_TIMEOUT_SECONDS,
+    )
+
+    adapter, fake = s3
+    fake.put("bk", "k", b"old")
+    fake.put("bk", "k", b"new")
+    configs = _capture_s3_client_configs(adapter, fake, monkeypatch)
+
+    entries = await _all(adapter, "s3://bk/")
+    await adapter.delete_object_versions(entries)
+
+    assert len(configs) == 2
+    for config in configs:
+        assert config.connect_timeout == VERSION_CALL_CONNECT_TIMEOUT_SECONDS
+        assert config.read_timeout == VERSION_CALL_READ_TIMEOUT_SECONDS
+        assert config.retries == {"max_attempts": VERSION_CALL_MAX_ATTEMPTS, "mode": "standard"}
+    # About two minutes per call at most: 3 attempts x (10 s connect + 30 s read) plus backoff.
+    assert VERSION_CALL_MAX_ATTEMPTS * (VERSION_CALL_CONNECT_TIMEOUT_SECONDS + VERSION_CALL_READ_TIMEOUT_SECONDS) <= 120
+    assert fake.objects == {} and fake.noncurrent == []
+
+
+@pytest.mark.asyncio
+async def test_s3_ordinary_calls_keep_the_default_transport(s3, monkeypatch):
+    """The teardown bounds apply only to version calls; uploads and ordinary reads are unchanged."""
+    adapter, fake = s3
+    fake.put("bk", "k", b"x")
+    configs = _capture_s3_client_configs(adapter, fake, monkeypatch)
+
+    await adapter.delete("s3://bk/k")
+
+    assert len(configs) == 1
+    assert configs[0].connect_timeout == 60 and configs[0].read_timeout == 60
+    assert configs[0].retries is None
+
+
+@pytest.mark.asyncio
+async def test_gcs_each_version_listing_page_has_a_bounded_time_and_retry_budget(gcs):
+    """A slow or throttling GCS cannot hold one listing page open for the client's defaults."""
+    from app.adapters.storage.gcs import VERSION_LIST_RETRY_SECONDS, VERSION_LIST_TIMEOUT_SECONDS
+
+    adapter, fake = gcs
+    _gcs_history(fake)
+
+    await _all(adapter, "gs://bk/", page_size=1)
+
+    listings = [c for c in fake.list_calls if c["versions"]]
+    assert len(listings) >= 3
+    assert {c["timeout"] for c in listings} == {VERSION_LIST_TIMEOUT_SECONDS}
+    assert all(c["retry"] is not None and c["retry"].timeout == VERSION_LIST_RETRY_SECONDS for c in listings)
+    assert VERSION_LIST_TIMEOUT_SECONDS <= 30 and VERSION_LIST_RETRY_SECONDS <= 60

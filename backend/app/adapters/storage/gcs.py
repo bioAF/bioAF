@@ -68,6 +68,10 @@ logger = logging.getLogger("bioaf.adapters.storage.gcs")
 VERSION_DELETE_TIMEOUT_SECONDS = 30
 VERSION_DELETE_RETRY_SECONDS = 60
 VERSION_DELETE_CONCURRENCY = 16
+# Version listing budget (storage teardown): each page request times out after this many seconds and
+# its retries stop after the retry budget.
+VERSION_LIST_TIMEOUT_SECONDS = 30
+VERSION_LIST_RETRY_SECONDS = 60
 
 LOCAL_DATA_ROOT = os.environ.get("BIOAF_LOCAL_DATA_ROOT", "/tmp/bioaf-data")
 
@@ -933,12 +937,19 @@ class GcsStorageProvider(StorageProvider):
         self, uri_prefix: str, page_token: str | None, page_size: int, creds
     ) -> ObjectVersionPage:
         """One page of live and noncurrent generations; a noncurrent one carries ``time_deleted``."""
+        from google.cloud.storage.retry import DEFAULT_RETRY
+
         bucket, key_prefix = self._parse_uri(uri_prefix)
         listing = (
             self._get_gcs_client(creds)
             .bucket(bucket)
             .list_blobs(
-                prefix=key_prefix, versions=True, page_token=page_token, page_size=min(page_size, VERSION_PAGE_SIZE)
+                prefix=key_prefix,
+                versions=True,
+                page_token=page_token,
+                page_size=min(page_size, VERSION_PAGE_SIZE),
+                timeout=VERSION_LIST_TIMEOUT_SECONDS,
+                retry=DEFAULT_RETRY.with_timeout(VERSION_LIST_RETRY_SECONDS),
             )
         )
         page = next(iter(listing.pages), None)
