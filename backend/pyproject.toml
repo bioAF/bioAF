@@ -143,6 +143,10 @@ dev = [
     # tests/server_loop runs the backup and restore child tests on the server's event loop (uvicorn[standard]
     # installs uvloop at runtime; the tests import it directly).
     "uvloop",
+    # The GCS SDK tests drive the real client over a fake HTTP session (a requests.Session) and answer its
+    # CRC32C checks; both are already locked as the SDK's own dependencies.
+    "requests",
+    "google-crc32c",
 ]
 
 [tool.uv]

@@ -349,6 +349,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_aws_references_multipart_lifecycle_terraform.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_aws_storage_cors_terraform.py": {
    "category": "no_database",
    "evidence": [],
@@ -3339,6 +3344,15 @@
    ],
    "route": "dedicated_schema"
   },
+  "test_migration_157_reference_transfers.py": {
+   "category": "schema",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "alembic"
+   ],
+   "route": "dedicated_schema"
+  },
   "test_migrations_apply.py": {
    "category": "schema",
    "evidence": [
@@ -4334,6 +4348,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_public_fetch.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_pubsub_listener.py": {
    "category": "single_connection",
    "evidence": [
@@ -4594,6 +4613,27 @@
    "evidence": [],
    "route": "none"
   },
+  "test_reference_import_lifecycle_guards.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_reference_import_operations.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_reference_import_progress_model.py": {
    "category": "single_connection",
    "evidence": [
@@ -4601,6 +4641,16 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_reference_import_restart.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_reference_import_routes.py": {
    "category": "real_commit",
@@ -4620,10 +4670,38 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_reference_import_worker_controls.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_reference_importer_worker.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_reference_paths.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_reference_recovery_and_upgrade.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_reference_transfer_pipeline_linkage.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_reference_upload_complete.py": {
    "category": "single_connection",
@@ -4652,6 +4730,16 @@
    "route": "rollback_candidate"
   },
   "test_reference_upload_init_route.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_reference_upload_sessions.py": {
    "category": "real_commit",
    "evidence": [
     "fixture:client",
@@ -5669,6 +5757,11 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_storage_version_reads_and_streams.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_store_check_concurrency.py": {
    "category": "single_connection",
    "evidence": [
@@ -5903,6 +5996,16 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_upload_digests.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_upload_events.py": {
    "category": "no_database",
    "evidence": [],
@@ -5978,6 +6081,11 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_upload_stream_session_cleanup.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_upload_writers_documents_references.py": {
    "category": "real_commit",
