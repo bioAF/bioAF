@@ -679,3 +679,47 @@ def test_a_slow_source_through_real_httpx_keeps_its_lease_while_bytes_arrive(mon
             _config(), http_client=client, storage=FakeImportStorage(), manifest=manifest, callback=lambda **_: None
         ).run()
     assert manifest.state.download_complete
+
+
+def test_a_shutdown_while_restoring_staged_chunks_keeps_the_resume_position():
+    """Reading staged chunks back after a restart, the server stops again: that interrupts the import,
+    it is not a gap in the staging, so the attempt and its offset are kept (no download from zero)."""
+    from app.workers.reference_importer import (
+        Chunk,
+        ImporterConfig,
+        ImportInterrupted,
+        InMemoryManifest,
+        ReferenceImporter,
+    )
+    from tests.support.reference_imports import FakeImportStorage
+
+    manifest = InMemoryManifest()
+    manifest.begin_attempt(1, length=8, validator='"v1"')
+    chunk = Chunk(1, 0, 0, 4, "gs://refs/_staging/reference-imports/op/1/00000000")
+    manifest.plan_chunk(chunk)
+    manifest.chunk_written(chunk, "version-1")
+    events: list[dict] = []
+
+    class Stopping(FakeImportStorage):
+        def read_chunk(self, *args):
+            raise ImportInterrupted()
+
+    class NoSource:
+        def stream(self, *args, **kwargs):
+            raise AssertionError("nothing is downloaded while the server stops")
+
+    config = ImporterConfig(
+        reference_id=1,
+        source_url="https://refs.example/genome.fa",
+        gcs_bucket="refs",
+        gcs_prefix="genome/x/v1/op/",
+        operation_id="op",
+    )
+    importer = ReferenceImporter(
+        config, http_client=NoSource(), storage=Stopping(), manifest=manifest, callback=lambda **e: events.append(e)
+    )
+    with pytest.raises(ImportInterrupted):
+        importer.run()
+    assert (manifest.state.attempt, manifest.state.offset, manifest.state.validator) == (1, 4, '"v1"')
+    assert chunk.state == "written"
+    assert not any(e.get("status") == "failed" for e in events)

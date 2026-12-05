@@ -562,8 +562,8 @@ class ReferenceImporter:
                 return None
             try:
                 data = self._storage.read_chunk(chunk.uri, chunk.version or "", chunk.size_bytes)
-            except (LeaseLost, ImportCancelled):
-                raise
+            except (LeaseLost, ImportCancelled, ImportInterrupted):
+                raise  # control, not a gap in the staging: the attempt and its offset are kept
             except Exception:
                 return None
             if len(data) != chunk.size_bytes:
