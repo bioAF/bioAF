@@ -359,8 +359,11 @@ async def outstanding_writers(session: AsyncSession) -> list[OutstandingWriter]:
         )
         for r in rows
         # A proxied transfer counts while this process runs it; an imported Reference Dataset output
-        # counts until its import operation settles it, whatever this process remembers.
-        if r.stage != "transferring" or r.id in _in_flight or (r.purpose == "reference" and r.reference_operation)
+        # counts until its import operation settles it (or, with no valid binding, until an
+        # administrator releases it), whatever this process remembers.
+        if r.stage != "transferring"
+        or r.id in _in_flight
+        or (r.purpose == "reference" and (r.reference_operation or r.last_error_category == "recovery_required"))
     ]
     from app.services.reference_imports import outstanding_import_writers
 

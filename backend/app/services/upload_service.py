@@ -1109,9 +1109,10 @@ async def reconcile_transfers_on_startup(session: AsyncSession) -> dict[str, int
         .all()
     )
     for checkpoint in rows:
-        if checkpoint.purpose == "reference" and checkpoint.kind == "proxied" and checkpoint.reference_operation:
+        if checkpoint.purpose == "reference" and checkpoint.kind == "proxied":
             # An imported Reference Dataset output belongs to its import operation, which reconciles it
-            # when it resumes: a restart alone never cancels, fails, purges or promotes it.
+            # when it resumes: a restart alone never cancels, fails, purges or promotes it. One whose
+            # binding is missing (NULL or unknown) is kept for recovery, never failed or cancelled.
             from app.services.reference_imports import handoff_on_startup
 
             await handoff_on_startup(session, checkpoint)

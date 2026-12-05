@@ -494,7 +494,11 @@ async def handoff_on_startup(session: AsyncSession, checkpoint: UploadCheckpoint
     commits). The operation's lease lapses so ``resume_due`` claims it; its worker reconciles the
     output against storage before writing again. A missing or mismatched binding is marked as needing
     recovery and left in place: it keeps counting as a writer and authorizes no deletion."""
-    op = await session.get(ReferenceTransferOperation, checkpoint.reference_operation)
+    op = (
+        await session.get(ReferenceTransferOperation, checkpoint.reference_operation)
+        if checkpoint.reference_operation
+        else None
+    )
     if (
         op is None
         or op.kind != "import"

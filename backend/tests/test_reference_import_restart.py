@@ -178,8 +178,9 @@ async def test_a_cancellation_recorded_before_the_restart_is_settled_by_the_resu
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["ghostop", None], ids=["unknown-operation", "no-operation"])
 async def test_an_output_whose_operation_binding_is_missing_needs_recovery_and_is_never_deleted(
-    session, admin_user, refs_bucket
+    session, admin_user, refs_bucket, binding
 ):
     from app.services.upload_service import _new_checkpoint
     from tests.support.reference_transfers import settle_all
@@ -194,7 +195,7 @@ async def test_an_output_whose_operation_binding_is_missing_needs_recovery_and_i
         filename="genome.fa",
         source_uri="gs://bioaf-references-test/genome/x/v1/ghostop/genome.fa",
         reference_dataset_id=999_999,
-        reference_operation="ghostop",
+        reference_operation=binding,
     )
     counts = await _restart(session)
     assert counts == {"received": 0, "failed": 0}
@@ -231,8 +232,9 @@ async def test_a_resumed_import_that_finds_storage_writes_paused_writes_nothing_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("binding", ["ghost2", None], ids=["unknown-operation", "no-operation"])
 async def test_an_administrator_can_release_an_output_needing_recovery_and_nothing_is_deleted(
-    session, admin_user, refs_bucket
+    session, admin_user, refs_bucket, binding
 ):
     from app.services.upload_service import _new_checkpoint
     from app.services.upload_settlement import release
@@ -247,7 +249,7 @@ async def test_an_administrator_can_release_an_output_needing_recovery_and_nothi
         filename="genome.fa",
         source_uri="gs://bioaf-references-test/genome/x/v1/ghost2/genome.fa",
         reference_dataset_id=999_998,
-        reference_operation="ghost2",
+        reference_operation=binding,
     )
     await _restart(session)
     writers = await storage_write_admission.outstanding_writers(session)
