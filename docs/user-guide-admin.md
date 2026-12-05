@@ -136,10 +136,20 @@ finish. If any are still running, or bioAF cannot confirm they stopped, nothing 
 (other infrastructure actions stay available) and uploads stay paused until you choose **Allow uploads** or
 run Destroy Storage again. When every remaining upload has a known settling time, the result says when to
 try again; uploads bioAF cannot confirm have stopped are listed with **Stop waiting…**, and bioAF's own
-work is listed by activity (for example "Creating a data export"). A bucket the provider confirms no
-longer exists is treated as already removed. A bucket whose identity cannot be read now is not emptied. A
-refused bucket stops the destroy with what was done recorded; fix the cause and run it again to continue.
-Files are marked as deleted as each object is confirmed deleted.
+work is listed by activity (for example "Creating a data export", or "Importing reference data" for a
+running Reference Dataset URL import). A bucket the provider confirms no longer exists is treated as
+already removed. A bucket whose identity cannot be read now is not emptied. A refused bucket stops the
+destroy with what was done recorded; fix the cause and run it again to continue.
+
+Emptying removes every stored version, current and historical, and on AWS every delete marker; a bucket
+counts as empty only when a full listing finds nothing. Ownership is checked again before each batch of
+deletions, and on AWS each listing and deletion names the installation's account, so a bucket name another
+account has claimed is refused rather than emptied. A version the provider refuses (retention, Object Lock,
+legal hold, or permission) is never forced; the result says how many were refused. One run stops after 30
+minutes with its progress kept; run it again to continue. A file is marked as deleted only once nothing is
+readable at its path, and unmarked if a later deletion makes an older version readable again. On Google
+Cloud, the buckets' soft-delete policy (7 days unless changed) keeps deleted data recoverable, and billed,
+after the destroy; the result says for how long.
 
 ### Plot Archive Health
 
