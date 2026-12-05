@@ -118,6 +118,11 @@ class LeaseLost(Exception):
     nothing: the new owner decides what to keep and what to remove."""
 
 
+class ImportInterrupted(Exception):
+    """The server is stopping (a restart or upgrade): stop at once and keep everything staged and
+    stored, so the import resumes from it after the restart. Never a failure and never a cleanup."""
+
+
 class ImportCancelled(Exception):
     """The operation was cancelled: the worker stopped writing."""
 
@@ -497,8 +502,8 @@ class ReferenceImporter:
     def run(self) -> ImportResult:
         try:
             return self._run()
-        except LeaseLost:
-            raise  # no cleanup and no report: this worker no longer owns anything
+        except (LeaseLost, ImportInterrupted):
+            raise  # no cleanup and no report: another worker owns it, or this one resumes it later
         except ImportCancelled:
             self._remove_chunks(all_attempts=True)
             raise

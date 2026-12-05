@@ -11,7 +11,8 @@
   and AWS alike; a larger file is refused before anything is written.
   An interrupted download resumes where it stopped when bioAF can tell the source has not changed, and
   otherwise starts again from the beginning; it never mixes two versions of a file.
-- After a restart, an import that was running continues by itself within about a minute. If any
+- After a restart, an import that was running continues by itself within about a minute. Restarting
+  or upgrading bioAF while an import runs no longer fails it. If any
   staged piece of the download is missing it starts the download again instead of continuing.
 - Every imported file is checked against its stored MD5 before the dataset is saved, the same way as
   an upload. **Finalize import** on the reference page keeps checking while those MD5s are read.

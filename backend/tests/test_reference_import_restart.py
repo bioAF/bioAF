@@ -261,3 +261,64 @@ async def test_an_administrator_can_release_an_output_needing_recovery_and_nothi
     await session.commit()
     assert cp.stage == "cancelled"
     assert "orphan-release" not in await _writers(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["staging-download", "writing-output"])
+async def test_a_server_shutdown_mid_import_leaves_it_running_to_resume_not_failed(
+    client, comp_bio_token, session, store, monkeypatch, phase
+):
+    """Seen live: ``./bioaf restart`` closed the runtime while an import was downloading; the worker's
+    next storage call was refused (``OwnerClosed``) and the import was failed and its staging removed.
+    A shutdown is an interruption: the operation stays running with what it staged, and resumes."""
+    from app.models.reference_import_progress import ReferenceImportProgress
+    from app.runtime import OwnerClosed
+    from app.workers import reference_importer
+    from app.services.reference_imports import ReferenceImports
+
+    _name, adapter = store
+    monkeypatch.setattr(reference_importer, "CHUNK_BYTES", 64 * 1024)  # several staged chunks
+    data = data_of(200_000)
+    _serve(monkeypatch, _Source(_Resp(200, data, {"content-length": str(len(data))})))
+    reference_id = await _start(client, comp_bio_token)
+    op_id = (await _op(session, reference_id)).id
+    name = "write_bytes_create_only" if phase == "staging-download" else "upload_file"
+    real = getattr(adapter, name)
+    calls = {"n": 0}
+
+    async def refused_at_shutdown(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2 or name == "upload_file":
+            raise OwnerClosed("application is shutting down")
+        return await real(*a, **kw)
+
+    monkeypatch.setattr(adapter, name, refused_at_shutdown)
+    await ReferenceImports.run(op_id)
+
+    op = await _op(session, reference_id)
+    assert op.state == "running", op.error_message
+    dataset = await session.get(ReferenceDataset, reference_id, populate_existing=True)
+    assert dataset.status == "uploading"
+    progress = await session.get(ReferenceImportProgress, reference_id, populate_existing=True)
+    assert progress.status != "failed" and not progress.error_message
+
+    monkeypatch.setattr(adapter, name, real)
+    await _restart(session)
+    _serve(monkeypatch, _Source(_Resp(200, data, {"content-length": str(len(data))})))
+    scheduled: list[str] = []
+    assert await ReferenceImports.resume_due(schedule=scheduled.append) == 1
+    await ReferenceImports.run(scheduled[0])
+    op = await _op(session, reference_id)
+    assert op.state == "completed", op.error_message
+    [row] = (
+        (
+            await session.execute(
+                select(ReferenceDatasetFile)
+                .where(ReferenceDatasetFile.reference_dataset_id == reference_id)
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert await adapter.read_bytes(row.storage_uri) == data

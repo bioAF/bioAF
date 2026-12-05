@@ -91,7 +91,17 @@ class _Bridge:
         if running is self._loop:
             coro.close()
             raise RuntimeError("an import bridge was called on the event loop thread (it would deadlock)")
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+        from concurrent.futures import CancelledError
+
+        from app.runtime import OwnerClosed
+        from app.workers.reference_importer import ImportInterrupted
+
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+        except (OwnerClosed, CancelledError) as exc:
+            # The server is stopping: its runtime refuses new storage work or cancels what is running.
+            # That interrupts the import; it is not a failure of it.
+            raise ImportInterrupted() from exc
 
 
 class AdapterImportStorage(_Bridge):
@@ -735,7 +745,8 @@ class ReferenceImports:
 
     @staticmethod
     async def _run_claimed(op_id: str, token: str) -> None:
-        from app.workers.reference_importer import ImportCancelled, LeaseLost
+        from app.runtime import OwnerClosed
+        from app.workers.reference_importer import ImportCancelled, ImportInterrupted, LeaseLost
 
         op = await ReferenceImports._state(op_id)
         if op is None:
@@ -767,6 +778,11 @@ class ReferenceImports:
                 ran = await ReferenceDataService._run_admitted_import(op.reference_dataset_id or 0, work)
             except LeaseLost:
                 logger.warning("Reference import %s: lease taken over by another worker; stopping", op_id)
+                return
+            except (ImportInterrupted, OwnerClosed):
+                # A restart: the operation stays running with what it staged; startup hands it back
+                # (its lease lapses) and it resumes.
+                logger.info("Reference import %s: interrupted by a server shutdown; it resumes after restart", op_id)
                 return
             except ImportCancelled:
                 if await ReferenceImports._renew(op_id, token):
