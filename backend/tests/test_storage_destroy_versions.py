@@ -844,3 +844,55 @@ async def test_a_process_death_after_terraform_keeps_the_evidence_until_a_rerun_
     assert terraform_calls == 1
     assert await _ledger(session) == []
     assert not await _uploads_paused(session)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_version_removed_outside_bioaf_is_never_counted_as_a_bioaf_deletion(session, deployed, s3):
+    """Someone removes a version bioAF was refused (for example after a hold expires) outside bioAF.
+    The next run finds the bucket empty and completes; the totals count only the deletions bioAF
+    confirmed, and the File at that key is recorded as no longer stored."""
+    adapter, fake, scheme = s3
+    for key in ("x", "z"):
+        _put(fake, key, key.encode())
+        await _file(session, deployed.organization_id, scheme, key)
+    z = fake.objects[(RAW, "z")].version_id
+    fake.item_errors[("z", z)] = "AccessDenied"
+
+    first, _ = await _run(session, deployed.id, adapter)
+    assert first[-1].extra["category"] == "versions_refused"
+    assert first[-1].extra["effects"]["deleted_versions"] == 1
+    assert (await _deleted_flags(session)) == {"x": True, "z": False}
+
+    del fake.item_errors[("z", z)]
+    fake.delete_object(Bucket=RAW, Key="z", VersionId=z)  # removed outside bioAF
+
+    second, terraform_calls = await _run(session, deployed.id, adapter)
+
+    done = second[-1]
+    assert done.event_type == "stack_complete", done.message
+    assert done.extra["effects"]["deleted_objects"] == 1
+    steps = {e.extra["key"]: e.extra for e in second if e.event_type == "step"}
+    assert steps[f"empty:{RAW}"]["detail"] == "1 object deleted"
+    assert terraform_calls == 1
+    assert (await _deleted_flags(session)) == {"x": True, "z": True}
+
+
+@pytest.mark.asyncio
+async def test_a_file_marked_lost_before_teardown_stays_marked_even_if_its_key_becomes_readable(session, deployed, s3):
+    """Teardown unmarks only the Files it marked itself. A File recorded as lost by something else
+    keeps that record even when a deletion exposes a retained version at its key: a key can hold a
+    different upload, so key readability alone is not evidence that this File's bytes came back."""
+    adapter, fake, scheme = s3
+    _put(fake, "k", b"retained")
+    retained = fake.objects[(RAW, "k")].version_id
+    _put(fake, "k", b"newer")
+    await _file(session, deployed.organization_id, scheme, "k")
+    await session.execute(text("UPDATE files SET storage_deleted = true WHERE filename = 'k'"))
+    await session.commit()
+    fake.item_errors[("k", retained)] = "AccessDenied"
+
+    events, _ = await _run(session, deployed.id, adapter)
+
+    assert events[-1].extra["category"] == "versions_refused"
+    assert fake.objects[(RAW, "k")].data == b"retained"
+    assert (await _deleted_flags(session)) == {"k": True}
