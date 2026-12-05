@@ -803,3 +803,44 @@ async def test_a_bucket_another_account_claims_right_after_the_ownership_check_i
     assert terraform_calls == 0
     assert await _uploads_paused(session)
     assert (RAW, "k") in fake.objects
+
+
+@pytest.mark.asyncio
+async def test_a_process_death_after_terraform_keeps_the_evidence_until_a_rerun_completes(session, deployed, s3):
+    """Terraform destroyed the buckets, but the process died before the operation's final commit.
+    Clearing the storage configuration and pruning the deletion journal commit together, so nothing
+    is lost: storage still reads as deployed, the journal keeps the confirmed deletions, and running
+    Destroy Storage again finds the buckets gone, completes, and only then prunes the journal."""
+    from app.services import stack_deployment
+
+    adapter, fake, scheme = s3
+    user_id = deployed.id  # read before the rollback expires the loaded user
+    for key in ("x", "y", "z"):
+        _put(fake, key, key.encode())
+
+    class ProcessDied(BaseException):
+        pass
+
+    async def die(*_a, **_k):
+        raise ProcessDied()
+
+    with patch.object(stack_deployment, "retire_storage_generation", die):
+        with pytest.raises(ProcessDied):
+            await _run(session, user_id, adapter)
+    await session.rollback()
+
+    assert _stored(fake) == 0
+    assert len(await _ledger(session)) == 3
+    deployed_flag = await session.execute(text("SELECT value FROM platform_config WHERE key = 'storage_deployed'"))
+    assert deployed_flag.scalar_one() == "true"
+
+    async def gone(session, store, bucket):
+        return StoreReport(store, bucket, StoreHealth.NOT_FOUND, "discovered")
+
+    events, terraform_calls = await _run(session, user_id, adapter, inspect=gone)
+
+    assert events[-1].event_type == "stack_complete", events[-1].message
+    assert events[-1].extra["effects"]["removed_outside"] == 1
+    assert terraform_calls == 1
+    assert await _ledger(session) == []
+    assert not await _uploads_paused(session)
