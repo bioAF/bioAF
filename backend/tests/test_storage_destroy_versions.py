@@ -962,3 +962,62 @@ async def test_a_running_reference_import_holds_the_destroy_until_it_settles(ses
     assert done[-1].event_type == "stack_complete", done[-1].message
     assert terraform_calls == 1
     assert _stored(fake) == 0
+
+
+async def _feed_summaries(session, event_type: str) -> list[str]:
+    rows = await session.execute(
+        text("SELECT summary FROM activity_feed WHERE event_type = :t").bindparams(t=event_type)
+    )
+    return [r[0] for r in rows]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cloud", "expected"),
+    [
+        ("aws", "Storage infrastructure destroyed (S3 buckets)"),
+        ("gcp", "Storage infrastructure destroyed (GCS buckets, Pub/Sub)"),
+    ],
+)
+async def test_the_activity_feed_names_the_storage_this_cloud_destroyed(session, deployed, s3, cloud, expected):
+    from app.services.stack_deployment import destroy_storage
+
+    adapter, fake, scheme = s3
+    await _config(session, cloud_provider=cloud)
+
+    async def available(session, store, bucket):
+        return StoreReport(store, bucket, StoreHealth.AVAILABLE, "discovered")
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
+        patch.object(storage_identity, "inspect_bucket", side_effect=available),
+        patch("app.services.stack_deployment._run_destroy", side_effect=_destroy_ok),
+        patch("app.services.storage_write_admission.drain", AsyncMock(return_value=[])),
+    ):
+        events = [e async for e in destroy_storage(session, user_id=deployed.id, org_id=deployed.organization_id)]
+    await session.commit()
+
+    assert events[-1].event_type == "stack_complete", events[-1].message
+    assert await _feed_summaries(session, "infrastructure.storage_destroyed") == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cloud", "expected"),
+    [
+        ("aws", "Storage infrastructure deployed (S3 buckets)"),
+        ("gcp", "Storage infrastructure deployed (GCS buckets, Pub/Sub)"),
+    ],
+)
+async def test_the_activity_feed_names_the_storage_this_cloud_deployed(session, admin_user, cloud, expected):
+    from app.services import stack_deployment
+
+    await _config(session, cloud_provider=cloud)
+    with (
+        patch.object(stack_deployment, "persist_outputs", AsyncMock()),
+        patch.object(stack_deployment, "process_queued_components", AsyncMock()),
+    ):
+        await stack_deployment._after_storage_apply(session, admin_user.id, admin_user.organization_id, {})
+    await session.commit()
+
+    assert await _feed_summaries(session, "infrastructure.storage_deployed") == [expected]

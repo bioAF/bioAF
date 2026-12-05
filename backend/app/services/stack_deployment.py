@@ -407,6 +407,13 @@ async def _tag_deploy_phase(session: AsyncSession, module_name: str) -> None:
     await session.flush()
 
 
+async def _storage_resources(session: AsyncSession) -> str:
+    """What the storage module manages on this installation's cloud, for activity summaries."""
+    from app.platform.cloud_provider import get_cloud_provider
+
+    return "S3 buckets" if await get_cloud_provider(session) == "aws" else "GCS buckets, Pub/Sub"
+
+
 async def _after_storage_apply(session: AsyncSession, user_id: int, org_id: int | None, outputs: dict) -> None:
     await persist_outputs(session, outputs, STORAGE_DEPLOY_OUTPUTS, BlankOutputs.SKIP)
     await _set_config(session, "storage_deployed", "true")
@@ -428,7 +435,7 @@ async def _after_storage_apply(session: AsyncSession, user_id: int, org_id: int 
             org_id=org_id,
             user_id=user_id,
             event_type="infrastructure.storage_deployed",
-            summary="Storage infrastructure deployed (GCS buckets, Pub/Sub)",
+            summary=f"Storage infrastructure deployed ({await _storage_resources(session)})",
             entity_type="infrastructure",
             entity_id=0,
             metadata={"module": "storage"},
@@ -1843,7 +1850,7 @@ async def destroy_storage(
             org_id=org_id,
             user_id=user_id,
             event_type="infrastructure.storage_destroyed",
-            summary="Storage infrastructure destroyed (GCS buckets, Pub/Sub)",
+            summary=f"Storage infrastructure destroyed ({await _storage_resources(session)})",
             entity_type="infrastructure",
             entity_id=0,
             metadata={"module": "storage"},
