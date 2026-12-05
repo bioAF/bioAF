@@ -60,6 +60,10 @@ logger = logging.getLogger("bioaf.reference_importer")
 # Retry policy for transient network failures: three attempts, 5 s then 10 s apart.
 _MAX_ATTEMPTS = 3
 _BACKOFF_BASE_SECONDS = 5.0
+# The MD5 file is tiny and fetched only after the whole download: it waits out a longer burst of
+# refused connections (5, 10, 20, 40, 60 s) rather than losing a finished download to one.
+_MD5_MAX_ATTEMPTS = 6
+_BACKOFF_MAX_SECONDS = 60.0
 # Bytes per staged source chunk; one chunk write in flight per import.
 CHUNK_BYTES = 8 * 1024 * 1024
 # The upstream MD5 sidecar is small; anything larger is not an MD5 file.
@@ -595,12 +599,16 @@ class ReferenceImporter:
         while True:
             if self._manifest.cancelled():
                 raise ImportCancelled()
+            before = self._manifest.source()
             try:
                 done = self._fetch_once()
             except _RestartSource:
                 self._restart_attempt()
                 continue
             except _TRANSIENT_NETWORK_EXCEPTIONS as exc:
+                after = self._manifest.source()
+                if after.attempt == before.attempt and after.offset > before.offset:
+                    failures = 0  # it progressed: only drops with no progress in between exhaust the budget
                 failures += 1
                 last_error = exc
                 if failures >= _MAX_ATTEMPTS:
@@ -882,9 +890,9 @@ class ReferenceImporter:
                 return self._fetch_md5_once(url)
             except _TRANSIENT_NETWORK_EXCEPTIONS as exc:
                 failures += 1
-                if failures >= _MAX_ATTEMPTS:
+                if failures >= _MD5_MAX_ATTEMPTS:
                     raise ConnectionError(f"Could not fetch the MD5 file after {failures} attempts: {exc}") from exc
-                delay = _BACKOFF_BASE_SECONDS * (2 ** (failures - 1))
+                delay = min(_BACKOFF_BASE_SECONDS * (2 ** (failures - 1)), _BACKOFF_MAX_SECONDS)
                 logger.warning(
                     "Reference import %s: transient error fetching the MD5 file, retrying in %.0fs",
                     self._cfg.reference_id,

@@ -37,7 +37,9 @@
 - A URL import's **Source MD5 URL** can point to an `MD5SUMS` listing of many files: bioAF uses the
   line for the imported file and fails the import if the listing does not name it. Before, it always
   used the first line, so such an import failed with an MD5 mismatch. Fetching the MD5 file now
-  retries a refused or dropped connection, as the download does.
+  waits out a burst of refused connections (up to about two minutes) instead of failing a finished
+  download, and a download that keeps making progress is no longer failed by connection drops spread
+  over a long transfer.
 - A reference file whose declared MD5 does not match, or whose stored bytes change or vanish before
   the dataset is saved, now fails the dataset with *bioAF could not confirm the stored reference
   file ...* instead of saving it.

@@ -723,3 +723,48 @@ def test_a_shutdown_while_restoring_staged_chunks_keeps_the_resume_position():
     assert (manifest.state.attempt, manifest.state.offset, manifest.state.validator) == (1, 4, '"v1"')
     assert chunk.state == "written"
     assert not any(e.get("status") == "failed" for e in events)
+
+
+def test_a_long_download_whose_connection_drops_repeatedly_while_progressing_completes(monkeypatch):
+    """Seen live with a large genome from a host that drops connections: each drop after progress is a
+    fresh start of the retry budget. Only consecutive drops with no progress exhaust it."""
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+    n = len(PAYLOAD)
+    etag = {"etag": '"v1"'}
+
+    def part(start, drop=None):
+        return _Resp(206, PAYLOAD[start:], {"content-range": f"bytes {start}-{n - 1}/{n}", **etag}, drop_after=drop)
+
+    http = _Script(
+        _Resp(200, PAYLOAD, {"content-length": str(n), **etag}, drop_after=60_000),
+        part(60_000, drop=60_000),
+        part(120_000, drop=60_000),
+        part(180_000, drop=40_000),
+        part(220_000),
+    )
+    result, storage, _ = _run(http)
+    assert _outputs(storage) == {f"{PREFIX}genome.fa": PAYLOAD}
+    assert result.files[0].md5 == hashlib.md5(PAYLOAD).hexdigest()
+
+
+def test_the_md5_file_fetch_outlasts_a_burst_of_refused_connections(monkeypatch):
+    """Seen live: EBI refused every MD5 file request for over a minute after an 845 MB download had
+    finished. The MD5 file is tiny and the download is done, so its fetch waits out a longer burst
+    (backoff capped at a minute) before failing the import."""
+    import httpx
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
+    md5 = hashlib.md5(PAYLOAD).hexdigest()
+
+    def refused(url, headers):
+        raise httpx.ConnectError("[Errno 111] Connection refused")
+
+    http = _Script(
+        _Resp(200, PAYLOAD, {"content-length": str(len(PAYLOAD))}),
+        *[refused] * 5,
+        _Resp(200, f"{md5}  genome.fa\n".encode(), {}),
+    )
+    result, _storage, _ = _run(http, source_md5_url=URL + ".md5")
+    assert result.files[0].md5 == md5
+    assert sleeps == [5.0, 10.0, 20.0, 40.0, 60.0]
