@@ -79,6 +79,17 @@ class FakeS3:
             resp["VersionId"] = obj.version_id
         return resp
 
+    def _version(self, bucket, key, version_id) -> S3Object | None:
+        """The stored object version ``version_id`` names (``"null"``: the one written unversioned)."""
+
+        def own(o):
+            return o.version_id == version_id or (version_id == "null" and o.version_id is None)
+
+        obj = self.objects.get((bucket, key))
+        if obj is not None and own(obj):
+            return obj
+        return next((o for b, k, o in self.noncurrent if (b, k) == (bucket, key) and own(o)), None)
+
     def _find(self, bucket, key, version_id=None) -> S3Object | None:
         obj = self.objects.get((bucket, key))
         if version_id is None:
@@ -361,6 +372,12 @@ class FakeS3:
             if code:
                 errors.append({"Key": key, "VersionId": version, "Code": code, "Message": "refused"})
                 continue
+            if "ETag" in item:
+                # A conditional delete: only the version whose ETag matches is removed.
+                target = self._version(Bucket, key, version)
+                if target is not None and target.etag != item["ETag"]:
+                    errors.append({"Key": key, "VersionId": version, "Code": "PreconditionFailed", "Message": "etag"})
+                    continue
             self.delete_object(Bucket=Bucket, Key=key, VersionId=version)
             deleted.append({"Key": key, "VersionId": version})
         return {"Deleted": deleted, "Errors": errors}

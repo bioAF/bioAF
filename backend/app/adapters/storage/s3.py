@@ -1257,6 +1257,7 @@ class S3StorageProvider(StorageProvider):
                 kind=ObjectVersionKind.OBJECT,
                 size_bytes=v.get("Size"),
                 is_latest=bool(v.get("IsLatest")),
+                etag=v.get("ETag"),
             )
             for v in resp.get("Versions", [])
         ] + [
@@ -1276,7 +1277,17 @@ class S3StorageProvider(StorageProvider):
     # Codes for entries S3 reports gone: deleting an absent version succeeds.
     _ABSENT_CODES = frozenset({"NoSuchVersion", "NoSuchKey"})
     # Codes for a deletion S3 declined (Object Lock retention and legal hold answer AccessDenied).
-    _REFUSED_CODES = frozenset({"AccessDenied", "InvalidRequest", "MethodNotAllowed", "InvalidArgument"})
+    # PreconditionFailed: a null version no longer holds the listed bytes (another object at the key).
+    _REFUSED_CODES = frozenset(
+        {"AccessDenied", "InvalidRequest", "MethodNotAllowed", "InvalidArgument", "PreconditionFailed"}
+    )
+
+    @staticmethod
+    def _delete_entry(v: ObjectVersion, key: str, version_id: str) -> dict:
+        entry = {"Key": key, "VersionId": version_id}
+        if version_id == "null" and v.kind is ObjectVersionKind.OBJECT:
+            entry["ETag"] = v.etag or ""
+        return entry
 
     def _s3_delete_object_versions(
         self, versions: list[ObjectVersion], creds, account_id: str | None = None
@@ -1284,7 +1295,10 @@ class S3StorageProvider(StorageProvider):
         """DeleteObjects per bucket in batches of at most 1000, each entry by its exact VersionId.
 
         With the installation's account ID, a bucket another account now owns under the same name
-        refuses the batch (AccessDenied), so nothing in it is deleted.
+        refuses the batch (AccessDenied), so nothing in it is deleted. A ``null`` object version is
+        deleted only while it still has the listed ETag: the null ID is the same in every bucket
+        incarnation of this name, so a different object at the key is refused (PreconditionFailed).
+        A null object version listed without an ETag is refused, never deleted unbound.
         """
         from botocore.exceptions import ClientError
 
@@ -1297,6 +1311,11 @@ class S3StorageProvider(StorageProvider):
                     version=v, outcome=VersionDeleteOutcome.REFUSED, reason="not_a_version"
                 )
                 continue
+            if version_id == "null" and v.kind is ObjectVersionKind.OBJECT and not v.etag:
+                results[i] = VersionDeleteResult(
+                    version=v, outcome=VersionDeleteOutcome.REFUSED, reason="unbound_null_version"
+                )
+                continue
             bucket, key = self._parse_uri(v.uri)
             batches.setdefault(bucket, []).append((i, v, key, version_id))
         client = self._get_s3_client(creds, bounded=True)
@@ -1307,7 +1326,7 @@ class S3StorageProvider(StorageProvider):
                 try:
                     resp = client.delete_objects(
                         Bucket=bucket,
-                        Delete={"Objects": [{"Key": k, "VersionId": vid} for _i, _v, k, vid in chunk], "Quiet": False},
+                        Delete={"Objects": [self._delete_entry(v, k, vid) for _i, v, k, vid in chunk], "Quiet": False},
                         **owner,
                     )
                 except ClientError as e:

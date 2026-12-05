@@ -520,3 +520,39 @@ async def test_s3_deleted_versions_are_not_kept_recoverable(s3):
     """S3 has no soft delete: a deleted object version is gone."""
     adapter, _fake = s3
     assert await adapter.soft_delete_retention_seconds("s3://bk/") == 0
+
+
+@pytest.mark.asyncio
+async def test_s3_a_null_version_is_deleted_only_while_it_holds_the_listed_bytes(s3):
+    """``versionid:null`` names whatever unversioned object is at the key, in any incarnation of a
+    bucket with this name. Its deletion is bound to the listed ETag, so a different object written at
+    that key since the listing (for example in a bucket recreated under the same name in the same
+    account) is refused and kept."""
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "k", b"ours")
+    [listed] = await _all(adapter, "s3://bk/")
+    assert listed.version == "versionid:null" and listed.etag
+
+    fake.objects.clear()
+    fake.put("bk", "k", b"someone else's bytes")  # a new null-version object under the same key
+
+    [result] = await adapter.delete_object_versions([listed])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert fake.objects[("bk", "k")].data == b"someone else's bytes"
+    sent = [c for c in fake.calls if c[0] == "delete_objects"][-1][1]["Objects"]
+    assert sent == [{"Key": "k", "VersionId": "null", "ETag": listed.etag}]
+
+
+@pytest.mark.asyncio
+async def test_s3_a_null_version_listed_without_an_etag_is_refused_never_deleted_unbound(s3):
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "k", b"ours")
+    unbound = ObjectVersion(uri="s3://bk/k", version="versionid:null", kind=ObjectVersionKind.OBJECT, is_latest=True)
+
+    [result] = await adapter.delete_object_versions([unbound])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert ("bk", "k") in fake.objects

@@ -456,6 +456,10 @@ class ObjectVersion(BaseModel):
     off), ``local:current`` on the local store. Unlike ``ObjectIdentity.version`` it is never an
     ``etag:`` observation, which cannot target a deletion. ``is_latest`` is the provider's answer
     at listing time: the entry a read of the key returns (or, for a marker, hides it).
+
+    ``etag`` is the listed content tag where the provider reports one. S3's ``versionid:null`` names
+    whatever unversioned object is at the key, in any bucket incarnation of that name, so its
+    deletion is bound to this tag.
     """
 
     uri: str
@@ -463,6 +467,7 @@ class ObjectVersion(BaseModel):
     kind: ObjectVersionKind
     size_bytes: int | None = None
     is_latest: bool
+    etag: str | None = None
 
 
 class ObjectVersionPage(BaseModel):

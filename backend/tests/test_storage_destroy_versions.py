@@ -1114,3 +1114,41 @@ async def test_an_unreadable_soft_delete_policy_is_disclosed_as_unknown_not_abse
         "recoverable for a while."
     )
     assert done.extra["effects"]["soft_delete_retention_seconds"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_same_account_replacement_right_after_the_ownership_check_keeps_its_null_versions(
+    session, deployed, s3
+):
+    """The same AWS account deletes and recreates the bucket between the check before a deletion
+    unit and the provider call. ExpectedBucketOwner cannot tell the incarnations apart, and
+    ``versionid:null`` would name the replacement's unversioned object at the same key. The deletion
+    is bound to the listed ETag, so the replacement's bytes are kept and the destroy stops as
+    wrong_owner without counting a deletion."""
+    adapter, fake, scheme = s3
+    await _config(session, aws_account_id="111111111111")
+    fake.owners[RAW] = "111111111111"
+    fake.versioning = False
+    _put(fake, "k", b"ours, written before versioning")
+    fake.versioning = True
+    checks = {"n": 0}
+
+    async def recreated_right_after_the_unit_check(session, store, bucket):
+        checks["n"] += 1
+        if checks["n"] == 2:
+            fake.objects.clear()
+            fake.noncurrent.clear()
+            fake.versioning = False  # a new bucket starts unversioned
+            _put(fake, "k", b"unrelated bytes in the replacement")
+            return StoreReport(store, bucket, StoreHealth.AVAILABLE, "discovered")
+        healthy = checks["n"] < 2
+        return StoreReport(store, bucket, StoreHealth.AVAILABLE if healthy else StoreHealth.WRONG_OWNER, "discovered")
+
+    events, terraform_calls = await _run(session, deployed.id, adapter, inspect=recreated_right_after_the_unit_check)
+
+    error = events[-1]
+    assert error.event_type == "stack_error"
+    assert error.extra["category"] == "wrong_owner"
+    assert error.extra["effects"]["deleted_versions"] == 0
+    assert terraform_calls == 0
+    assert fake.objects[(RAW, "k")].data == b"unrelated bytes in the replacement"
