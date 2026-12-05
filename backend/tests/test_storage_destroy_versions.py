@@ -1052,9 +1052,35 @@ async def test_completion_discloses_how_long_google_cloud_keeps_deleted_data(ses
     done = events[-1]
     assert done.event_type == "stack_complete", done.message
     assert done.message.endswith(
-        "Google Cloud keeps deleted data recoverable for up to 7 days under the buckets' soft-delete policy."
+        "Google Cloud keeps the data this run deleted recoverable for 7 days under the buckets' soft-delete "
+        "policy; data deleted earlier can stay recoverable longer."
     )
     assert done.extra["effects"]["soft_delete_retention_seconds"] == 7 * 24 * 3600
+
+
+@pytest.mark.asyncio
+async def test_the_disclosed_retention_is_the_policy_in_force_when_this_run_deleted(session, deployed, gcs):
+    """Objects keep the retention in force when they were soft-deleted. A policy shortened while the
+    run is deleting does not shorten what was already deleted, so the run discloses the policy it
+    read before deleting."""
+    adapter, fake, scheme = gcs
+    _put(fake, "k", b"x")
+    fake.soft_delete_seconds[RAW] = 30 * 24 * 3600
+    real_delete = adapter.delete_object_versions
+
+    async def delete_then_shorten_the_policy(versions):
+        results = await real_delete(versions)
+        fake.soft_delete_seconds[RAW] = 7 * 24 * 3600
+        return results
+
+    adapter.delete_object_versions = delete_then_shorten_the_policy
+
+    events, _ = await _run_gcs_with_cloud(session, deployed.id, adapter)
+
+    done = events[-1]
+    assert done.event_type == "stack_complete", done.message
+    assert "recoverable for 30 days" in done.message
+    assert done.extra["effects"]["soft_delete_retention_seconds"] == 30 * 24 * 3600
 
 
 @pytest.mark.asyncio

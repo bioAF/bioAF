@@ -149,7 +149,8 @@ legal hold, or permission) is never forced; the result says how many were refuse
 minutes with its progress kept; run it again to continue. A file is marked as deleted only once nothing is
 readable at its path, and unmarked if a later deletion makes an older version readable again. On Google
 Cloud, the buckets' soft-delete policy (7 days unless changed) keeps deleted data recoverable, and billed,
-after the destroy; the result says for how long.
+after the destroy. The result gives the period that applied to this run's deletions; data deleted earlier
+keeps the retention in force when it was deleted, which can be longer.
 
 ### Plot Archive Health
 

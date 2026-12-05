@@ -1645,6 +1645,9 @@ async def destroy_storage(
             deleted_objects += await _confirmed_deletions(session, bucket_name)
             continue
         yield _step(key, label, "running")
+        # The recovery window in force for this run's deletions: an object keeps the retention that
+        # applied when it was soft-deleted, so the policy is read before deleting.
+        retentions.append(await _soft_delete_retention(bucket_name))
         # Objects are deleted only while the bucket's identity is established (AVAILABLE). An
         # unresponsive provider is checked again after a pause; any other answer stops here.
         count, failure, health = 0, None, report.health
@@ -1784,7 +1787,6 @@ async def destroy_storage(
         count = max(count, await _confirmed_deletions(session, bucket_name))
         deleted_objects += count
         logger.info("Emptied bucket %s (%d objects deleted)", bucket_name, count)
-        retentions.append(await _soft_delete_retention(bucket_name))
         await _mark_bucket_deleted(session, bucket_name)
         await session.commit()
         emptied += 1
@@ -1908,8 +1910,8 @@ async def destroy_storage(
     elif retention > 0:
         days = -(-retention // 86400)
         summary += (
-            f" {provider} keeps deleted data recoverable for up to {days} day{'s' if days != 1 else ''} "
-            "under the buckets' soft-delete policy."
+            f" {provider} keeps the data this run deleted recoverable for {days} day{'s' if days != 1 else ''} "
+            "under the buckets' soft-delete policy; data deleted earlier can stay recoverable longer."
         )
     yield TerraformProgressEvent(
         event_type="stack_complete",
