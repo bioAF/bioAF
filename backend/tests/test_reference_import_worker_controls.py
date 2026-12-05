@@ -636,3 +636,46 @@ def test_a_slow_source_that_keeps_sending_renews_the_lease_while_a_chunk_fills(m
     )
     assert manifest.state.download_complete
     assert _outputs(storage)[PREFIX + "genome.fa"] == data
+
+
+@pytest.mark.parametrize("seconds_per_kib", [2.0, 16.0])
+def test_a_slow_source_through_real_httpx_keeps_its_lease_while_bytes_arrive(monkeypatch, seconds_per_kib):
+    """1 KiB every 16 s never trips the 60 s read timeout but takes 1,024 s to make 64 KiB: the lease
+    must follow each network read, not a buffer HTTPX gathers."""
+    import httpx
+
+    from app.workers import reference_importer
+    from app.workers.reference_importer import LeaseLost
+
+    clock = {"now": 0.0}
+    monkeypatch.setattr(reference_importer, "_monotonic", lambda: clock["now"])
+    payload = b"x" * (128 * 1024)
+
+    class LeasedManifest(InMemoryManifest):
+        expires = 600.0
+
+        def heartbeat(self):
+            if clock["now"] > self.expires:
+                raise LeaseLost()
+            self.expires = clock["now"] + 600.0
+
+        def cancelled(self):
+            if clock["now"] > self.expires:
+                raise LeaseLost()
+            return False
+
+    class Trickle(httpx.SyncByteStream):
+        def __iter__(self):
+            for offset in range(0, len(payload), 1024):
+                clock["now"] += seconds_per_kib
+                yield payload[offset : offset + 1024]
+
+    def handle(request):
+        return httpx.Response(200, headers={"content-length": str(len(payload))}, stream=Trickle())
+
+    manifest = LeasedManifest()
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        ReferenceImporter(
+            _config(), http_client=client, storage=FakeImportStorage(), manifest=manifest, callback=lambda **_: None
+        ).run()
+    assert manifest.state.download_complete

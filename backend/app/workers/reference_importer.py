@@ -638,7 +638,10 @@ class ReferenceImporter:
             offset = state.offset
             try:
                 renewed = _monotonic()
-                for piece in response.iter_bytes(_READ_BYTES):
+                # No chunk size: each piece is what one network read returned (at most the transport's
+                # read size), so the lease check below follows network progress rather than waiting
+                # for HTTPX to gather a fixed-size buffer from a slow source.
+                for piece in response.iter_bytes():
                     if not piece:
                         continue
                     buffer.extend(piece)
