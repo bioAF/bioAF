@@ -324,16 +324,16 @@ async def test_a_refused_version_stops_with_confirmed_progress_and_uploads_pause
 
 
 @pytest.mark.asyncio
-async def test_rerunning_after_a_refusal_is_lifted_finishes_the_destroy(session, deployed, gcs):
-    adapter, fake, scheme = gcs
+async def test_rerunning_after_a_refusal_is_lifted_finishes_the_destroy(session, deployed, store):
+    adapter, fake, scheme = store
     _history(fake)
-    held = fake.objects[(RAW, "c")].generation
-    fake.retained.add(("c", held))
+    held = _current(fake, "c")
+    _refuse(fake, "c", held)
 
     first, _ = await _run(session, deployed.id, adapter)
     assert first[-1].extra["category"] == "versions_refused"
 
-    fake.retained.clear()
+    _allow(fake, "c", held)
     second, terraform_calls = await _run(session, deployed.id, adapter)
 
     assert second[-1].event_type != "stack_error", second[-1].message
@@ -353,8 +353,8 @@ async def test_an_unknown_outcome_is_reconciled_by_listing_again(session, deploy
 
 
 @pytest.mark.asyncio
-async def test_entries_that_appear_while_emptying_are_removed_before_emptiness_is_declared(session, deployed, gcs):
-    adapter, fake, scheme = gcs
+async def test_entries_that_appear_while_emptying_are_removed_before_emptiness_is_declared(session, deployed, store):
+    adapter, fake, scheme = store
     _history(fake)
     real_list = adapter.list_object_versions
     calls = {"n": 0}
@@ -498,10 +498,10 @@ async def _ledger(session) -> list[tuple]:
 
 
 @pytest.mark.asyncio
-async def test_intent_is_recorded_before_the_provider_is_asked_to_delete(session, deployed, gcs):
+async def test_intent_is_recorded_before_the_provider_is_asked_to_delete(session, deployed, store):
     from app import database
 
-    adapter, fake, scheme = gcs
+    adapter, fake, scheme = store
     _history(fake)
     real = adapter.delete_object_versions
     seen: list[set] = []
@@ -596,15 +596,16 @@ async def test_emptying_stops_at_its_time_limit_with_resumable_progress(session,
 
 
 @pytest.mark.asyncio
-async def test_each_tracked_deletion_unit_is_bounded(session, deployed, gcs, monkeypatch):
+async def test_each_tracked_deletion_unit_is_bounded(session, deployed, store, monkeypatch):
     from app.adapters.storage import gcs as gcs_module, s3 as s3_module
     from app.services import stack_deployment
 
     for module in (version_helpers, gcs_module, s3_module):
         monkeypatch.setattr(module, "VERSION_PAGE_SIZE", 10)
     monkeypatch.setattr(stack_deployment, "_DELETE_CHUNK", 3)
-    adapter, fake, scheme = gcs
+    adapter, fake, scheme = store
     _history(fake)
+    entries = _stored(fake)  # 7 on GCS; 8 on S3, whose history also has a delete marker
     real = adapter.delete_object_versions
     sizes: list[int] = []
 
@@ -617,7 +618,7 @@ async def test_each_tracked_deletion_unit_is_bounded(session, deployed, gcs, mon
     events, _ = await _run(session, deployed.id, adapter)
 
     assert events[-1].event_type != "stack_error", events[-1].message
-    assert sizes and max(sizes) <= 3 and sum(sizes) == 7
+    assert sizes and max(sizes) <= 3 and sum(sizes) == entries
 
 
 # --- review round 2: readability across later mutations, retried checks, evidence, bounded recovery ---
