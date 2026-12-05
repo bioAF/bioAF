@@ -841,6 +841,10 @@ async def test_a_process_death_after_terraform_keeps_the_evidence_until_a_rerun_
 
     assert events[-1].event_type == "stack_complete", events[-1].message
     assert events[-1].extra["effects"]["removed_outside"] == 1
+    # The three deletions confirmed before the crash are reported, not lost with the journal.
+    assert events[-1].extra["effects"]["deleted_objects"] == 3
+    steps = {e.extra["key"]: e.extra for e in events if e.event_type == "step"}
+    assert steps[f"empty:{RAW}"]["state"] == "already_removed"
     assert terraform_calls == 1
     assert await _ledger(session) == []
     assert not await _uploads_paused(session)

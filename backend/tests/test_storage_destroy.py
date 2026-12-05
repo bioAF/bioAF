@@ -113,7 +113,7 @@ async def test_a_bucket_already_gone_is_skipped_and_destroy_finishes(session, de
     assert calls["terraform"] == 1
     assert events[-1].event_type == "stack_complete"
     assert events[-1].message == (
-        "Storage destroyed. 2 buckets emptied and removed. 1 had already been removed outside bioAF. "
+        "Storage destroyed. 2 buckets emptied and removed. 1 was already removed. "
         "A new deployment will create new buckets with new names."
     )
 

@@ -1640,6 +1640,9 @@ async def destroy_storage(
             await _mark_bucket_deleted(session, bucket_name)
             await session.commit()
             removed_outside += 1
+            # Deletions bioAF confirmed in this bucket before it disappeared (for example by a run
+            # whose process died after Terraform removed it) still count.
+            deleted_objects += await _confirmed_deletions(session, bucket_name)
             continue
         yield _step(key, label, "running")
         # Objects are deleted only while the bucket's identity is established (AVAILABLE). An
@@ -1681,6 +1684,9 @@ async def destroy_storage(
             await _mark_bucket_deleted(session, bucket_name)
             await session.commit()
             removed_outside += 1
+            # Deletions bioAF confirmed in this bucket before it disappeared (for example by a run
+            # whose process died after Terraform removed it) still count.
+            deleted_objects += await _confirmed_deletions(session, bucket_name)
             continue
         if (
             isinstance(failure, (VersionsRefused, StillNotEmpty, EmptyingTimedOut))
@@ -1890,7 +1896,7 @@ async def destroy_storage(
     total = emptied + removed_outside
     summary = f"Storage destroyed. {total} bucket{'s' if total != 1 else ''} emptied and removed."
     if removed_outside:
-        summary += f" {removed_outside} had already been removed outside bioAF."
+        summary += f" {removed_outside} {'was' if removed_outside == 1 else 'were'} already removed."
     summary += " A new deployment will create new buckets with new names."
     known = [r for r in retentions if r is not None]
     retention: int | None = None if len(known) < len(retentions) else max(known, default=0)
