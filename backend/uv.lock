@@ -299,7 +299,7 @@ wheels = [
 
 [[package]]
 name = "bioaf-backend"
-version = "2026.12.11"
+version = "2026.12.12"
 source = { virtual = "." }
 dependencies = [
     { name = "alembic" },
