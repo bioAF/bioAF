@@ -128,12 +128,18 @@ class ForwardStream:
     the last part; the GCS resumable upload finalizes), and GCS asks for ``tell()``. A decompressor, an
     archive member, or a chunked reader returns short reads at its own boundaries, so each ``read(n)``
     here keeps reading until it has ``n`` bytes or the source is exhausted, and ``tell()`` is the number
-    of bytes handed out. Never rewinds."""
+    of bytes handed out. Never rewinds.
 
-    def __init__(self, inner) -> None:
+    ``expected``: the exact length the caller declared; a source that runs past it, or ends before it,
+    raises ValueError (nothing may be published from it). ``limit``: the most bytes any forward-only
+    upload may carry (``MAX_STREAM_UPLOAD_BYTES``); past it, ValueError."""
+
+    def __init__(self, inner, *, expected: int | None = None, limit: int | None = None) -> None:
         self._inner = inner
         self._pos = 0
         self._eof = False
+        self._expected = expected
+        self._limit = limit
 
     def readable(self) -> bool:
         return True
@@ -144,6 +150,34 @@ class ForwardStream:
     def tell(self) -> int:
         return self._pos
 
+    def _advance(self, got: int) -> None:
+        self._pos += got
+        if self._expected is not None and self._pos > self._expected:
+            raise ValueError(f"The stream is longer than its declared {self._expected} bytes")
+        if self._limit is not None and self._pos > self._limit:
+            raise ValueError(f"The stream is larger than the {self._limit} bytes bioAF streams to one object")
+
+    def _ended(self) -> None:
+        self._eof = True
+        if self._expected is not None and self._pos != self._expected:
+            raise ValueError(f"The stream ended after {self._pos} of its declared {self._expected} bytes")
+
+    def readinto(self, buffer) -> int:
+        """Fill ``buffer`` (a bytearray or memoryview) from the source; fewer bytes only at its end.
+        Holds no more than one source read besides ``buffer``."""
+        view = memoryview(buffer)
+        got = 0
+        while not self._eof and got < len(view):
+            piece = self._inner.read(min(DIGEST_CHUNK_BYTES, len(view) - got))
+            if not piece:
+                self._advance(got)
+                self._ended()
+                return got
+            view[got : got + len(piece)] = piece
+            got += len(piece)
+        self._advance(got)
+        return got
+
     def read(self, size: int | None = -1) -> bytes:
         parts: list[bytes] = []
         want = -1 if size is None or size < 0 else size
@@ -151,12 +185,25 @@ class ForwardStream:
         while not self._eof and (want < 0 or got < want):
             piece = self._inner.read(DIGEST_CHUNK_BYTES if want < 0 else want - got)
             if not piece:
-                self._eof = True
-                break
+                self._advance(got)
+                self._ended()
+                return b"".join(parts)
             parts.append(piece)
             got += len(piece)
-        self._pos += got
+        self._advance(got)
         return b"".join(parts)
 
     def close(self) -> None:
         return None
+
+
+def forward_source(file_obj, size_bytes: int | None):
+    """The upload source as an adapter streams it: a seekable file as is; a forward-only stream wrapped
+    so reads are filled, its declared size is enforced, and it stays within ``MAX_STREAM_UPLOAD_BYTES``."""
+    from app.adapters.models import MAX_STREAM_UPLOAD_BYTES
+
+    if is_seekable(file_obj):
+        return file_obj
+    if size_bytes is not None and size_bytes > MAX_STREAM_UPLOAD_BYTES:
+        raise ValueError(f"The stream is larger than the {MAX_STREAM_UPLOAD_BYTES} bytes bioAF streams to one object")
+    return ForwardStream(file_obj, expected=size_bytes, limit=MAX_STREAM_UPLOAD_BYTES)

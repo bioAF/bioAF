@@ -5,6 +5,7 @@ All service-layer code depends on these abstractions, never concrete implementat
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import BinaryIO
 
 from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabilities
@@ -452,6 +453,8 @@ class StorageProvider(ABC):
         *,
         content_type: str | None = None,
         metadata: dict[str, str] | None = None,
+        size_bytes: int | None = None,
+        on_session: Callable[[str], None] | None = None,
     ) -> None:
         """Stream a file-like object to an object (does not buffer the whole body).
 
@@ -460,6 +463,12 @@ class StorageProvider(ABC):
 
         ``metadata`` (``validate_object_metadata``) is stored with the object in the same write and returned by
         ``get_object_metadata``; an upload without it leaves the object with none, replacing any earlier.
+
+        ``size_bytes``, when the caller knows it, is the exact length of the stream: a stream that ends
+        early or runs longer is an error and nothing is published. ``on_session`` receives the handle of
+        a provider upload session the adapter starts for a forward-only stream (an S3 multipart upload
+        id; ``cancel_upload_session`` aborts it) before any byte is sent, so the caller can record it
+        durably. A forward-only stream larger than ``MAX_STREAM_UPLOAD_BYTES`` is refused.
         """
         raise NotImplementedError
 

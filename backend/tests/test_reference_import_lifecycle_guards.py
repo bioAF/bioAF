@@ -390,3 +390,97 @@ async def test_a_source_of_many_chunks_imports_with_the_manifest_read_in_small_p
     rows = await _files(session, reference_id)
     assert await adapter.read_bytes(next(iter(rows.values())).storage_uri) == data
     assert not await _live_chunks(session, op.id)
+
+
+# ---------------------------------------------------------------------------
+# An S3 multipart upload an import output started is owned durably
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def s3_store(refs_bucket, mode_adapter_factory, monkeypatch):
+    from app.adapters.storage import s3
+
+    monkeypatch.setattr("time.sleep", lambda *_: None)
+    monkeypatch.setattr(s3, "STREAM_FIRST_PART_BYTES", 4)  # a 12-byte output is a 3-part upload
+    with import_provider("s3", mode_adapter_factory, monkeypatch) as adapter:
+        yield adapter
+
+
+def _fail_part(fake, number: int, error: BaseException):
+    real = fake.upload_part
+
+    def upload_part(**kw):
+        if kw["PartNumber"] == number:
+            raise error
+        return real(**kw)
+
+    return real, upload_part
+
+
+@pytest.mark.asyncio
+async def test_a_multipart_upload_whose_abort_failed_is_aborted_by_settlement(
+    client, comp_bio_token, session, s3_store, no_schedule, monkeypatch
+):
+    from tests.support.reference_transfers import settle_all
+
+    fake = s3_store.fake
+    data = b"AAAABBBBCCCC"
+    _serve(monkeypatch, _Source(_Resp(200, data, {"content-length": str(len(data))})))
+    real_part, failing = _fail_part(fake, 2, ConnectionError("network dropped"))
+    monkeypatch.setattr(fake, "upload_part", failing)
+    real_abort = fake.abort_multipart_upload
+
+    def abort_refused(**kw):
+        raise ConnectionError("abort refused")
+
+    monkeypatch.setattr(fake, "abort_multipart_upload", abort_refused)
+    reference_id = await _start(client, comp_bio_token)
+
+    op = await _run(session, reference_id)
+
+    assert op.state == "failed"
+    assert len(fake.uploads) == 1  # left open: the abort failed
+    (open_id,) = fake.uploads
+    monkeypatch.setattr(fake, "abort_multipart_upload", real_abort)
+    monkeypatch.setattr(fake, "upload_part", real_part)
+
+    await settle_all()
+
+    assert fake.uploads == {}
+    assert open_id in fake.aborted
+    (cp,) = (
+        (await session.execute(select(UploadCheckpoint).where(UploadCheckpoint.reference_operation == op.id)))
+        .scalars()
+        .all()
+    )
+    await session.refresh(cp)
+    assert cp.stage == "cancelled" and cp.session_handle is None
+
+
+@pytest.mark.asyncio
+async def test_after_a_crash_mid_upload_the_next_run_aborts_the_open_upload_before_writing_again(
+    client, comp_bio_token, session, s3_store, no_schedule, monkeypatch
+):
+    fake = s3_store.fake
+    data = b"AAAABBBBCCCC"
+    _serve(monkeypatch, _Source(_Resp(200, data, {"content-length": str(len(data))})))
+    real_part, crashing = _fail_part(fake, 2, _Crash())
+    monkeypatch.setattr(fake, "upload_part", crashing)
+    real_abort = fake.abort_multipart_upload
+    monkeypatch.setattr(fake, "abort_multipart_upload", lambda **kw: (_ for _ in ()).throw(_Crash()))
+    reference_id = await _start(client, comp_bio_token)
+    op_id = (await _op(session, reference_id)).id
+
+    with pytest.raises(_Crash):
+        await ReferenceImports.run(op_id)  # the process stops mid-upload; nothing is aborted
+    (open_id,) = fake.uploads
+    monkeypatch.setattr(fake, "upload_part", real_part)
+    monkeypatch.setattr(fake, "abort_multipart_upload", real_abort)
+
+    op = await _run(session, reference_id)  # the next run, after the restart
+
+    assert op.state == "completed", op.error_message
+    assert open_id in fake.aborted and fake.uploads == {}
+    rows = await _files(session, reference_id)
+    assert await s3_store.read_bytes(next(iter(rows.values())).storage_uri) == data

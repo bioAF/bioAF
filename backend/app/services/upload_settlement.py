@@ -252,6 +252,7 @@ async def _settle_received_cancellation(cp: UploadCheckpoint, session: AsyncSess
     from app.services.storage_write_admission import StorageWritesPaused
 
     try:
+        await _abort_stream_session(cp)
         await _remove_owned_copies(cp, session)
     except StorageWritesPaused:
         cp.next_reconcile_at = _now() + timedelta(minutes=5)
@@ -266,6 +267,19 @@ async def _settle_received_cancellation(cp: UploadCheckpoint, session: AsyncSess
         return
     cp.reconcile_attempts = 0
     _settled(cp, "cancelled", _ended_category(cp))
+
+
+async def _abort_stream_session(cp: UploadCheckpoint) -> None:
+    """A discarded import output may still have a provider upload session open (an S3 multipart
+    upload a crash or a failed abort left behind): abort it by its recorded id, then forget it."""
+    from app.adapters.registry import get_storage_adapter
+    from app.services.reference_imports import STREAM_SESSION
+
+    if cp.session_protocol != STREAM_SESSION or not cp.session_handle:
+        return
+    await get_storage_adapter().cancel_upload_session(cp.source_uri, cp.session_handle)
+    cp.session_protocol = None
+    cp.session_handle = None
 
 
 async def _referenced_elsewhere(session: AsyncSession, cp: UploadCheckpoint, uri: str) -> bool:

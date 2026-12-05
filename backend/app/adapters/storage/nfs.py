@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from typing import BinaryIO
+
+from app.adapters.storage.digest import forward_source
 
 from app.adapters.base import StorageProvider
 from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabilities
@@ -257,9 +260,12 @@ class NfsStorageProvider(StorageProvider):
         *,
         content_type: str | None = None,
         metadata: dict[str, str] | None = None,
+        size_bytes: int | None = None,
+        on_session: Callable[[str], None] | None = None,
     ) -> None:
         metadata = validate_object_metadata(metadata)
-        await asyncio.to_thread(self._fs.write_stream, uri, file_obj, metadata)
+        source = forward_source(file_obj, size_bytes)
+        await asyncio.to_thread(self._fs.write_stream, uri, source, metadata)
 
     async def upload_filename(
         self,

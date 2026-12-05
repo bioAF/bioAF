@@ -23,7 +23,7 @@ from app.workers.reference_importer import (
     InMemoryManifest,
     ReferenceImporter,
 )
-from tests.support.reference_imports import FakeImportStorage
+from tests.support.reference_imports import FakeImportStorage, StorageCrash
 
 URL = "https://ftp.example.org/data/refs/genome.fa"
 BUCKET = "bioaf-references-test"
@@ -349,9 +349,9 @@ def test_an_output_already_stored_by_an_earlier_run_is_not_written_again():
     uploads = []
     real = storage.upload_output
 
-    def recording(uri, reader, metadata):
+    def recording(uri, reader, metadata, **kw):
         uploads.append(uri)
-        return real(uri, reader, metadata)
+        return real(uri, reader, metadata, **kw)
 
     storage.upload_output = recording  # type: ignore[method-assign]
     http = _Script(_Resp(200, archive, {"content-length": str(len(archive))}))
@@ -393,8 +393,8 @@ def test_cancellation_during_extraction_stops_before_the_next_member():
     storage = FakeImportStorage()
     real = storage.upload_output
 
-    def upload_then_cancel(uri, reader, metadata):
-        stored = real(uri, reader, metadata)
+    def upload_then_cancel(uri, reader, metadata, **kw):
+        stored = real(uri, reader, metadata, **kw)
         manifest.cancel = True
         return stored
 
@@ -516,7 +516,7 @@ def test_cancellation_stops_a_high_expansion_output_within_one_staging_chunk_of_
     class Store(FakeImportStorage):
         bytes_sent = 0
 
-        def upload_output(self, uri, reader, metadata):
+        def upload_output(self, uri, reader, metadata, **kw):
             real_read = reader.read
 
             def read(size=-1):
@@ -527,7 +527,7 @@ def test_cancellation_stops_a_high_expansion_output_within_one_staging_chunk_of_
                 return piece
 
             reader.read = read
-            return super().upload_output(uri, reader, metadata)
+            return super().upload_output(uri, reader, metadata, **kw)
 
     store = Store(upload_read_size=chunk)
     with pytest.raises(ImportCancelled):
@@ -540,3 +540,61 @@ def test_cancellation_stops_a_high_expansion_output_within_one_staging_chunk_of_
             source_url="https://ftp.example.org/genome.fa.gz",
         )
     assert store.bytes_sent <= 4 * chunk
+
+
+# ---------------------------------------------------------------------------
+# Every output is written with its exact size, within the shared ceiling
+# ---------------------------------------------------------------------------
+
+
+def test_each_output_is_uploaded_with_its_exact_size_in_every_mode():
+    import gzip
+
+    plain = b"ACGT" * 1000
+    _r, storage, _e = _run(_Script(_Resp(200, plain, {"content-length": str(len(plain))})))
+    assert storage.declared_sizes[f"gs://{BUCKET}/{PREFIX}genome.fa"] == len(plain)
+
+    packed = gzip.compress(plain * 50)
+    _r, storage, _e = _run(
+        _Script(_Resp(200, packed, {"content-length": str(len(packed))})),
+        extract_mode="gzip",
+        source_url="https://ftp.example.org/data/refs/genome.fa.gz",
+        chunk_bytes=1024,
+    )
+    assert storage.declared_sizes[f"gs://{BUCKET}/{PREFIX}genome.fa"] == len(plain) * 50
+
+    archive = _tar([("a.fa", tarfile.REGTYPE, b"AAAA"), ("idx/b.bin", tarfile.REGTYPE, b"B" * 5000)])
+    _r, storage, _e = _run(
+        _Script(_Resp(200, archive, {"content-length": str(len(archive))})),
+        extract_mode="tar",
+        source_url="https://ftp.example.org/data/refs/bundle.tar",
+    )
+    assert storage.declared_sizes[f"gs://{BUCKET}/{PREFIX}a.fa"] == 4
+    assert storage.declared_sizes[f"gs://{BUCKET}/{PREFIX}idx/b.bin"] == 5000
+
+
+def test_a_file_larger_than_the_shared_ceiling_is_refused_before_it_is_written(monkeypatch):
+    monkeypatch.setattr("app.workers.reference_importer.MAX_STREAM_UPLOAD_BYTES", 10)
+    data = b"twelve bytes"
+    with pytest.raises(ValidationError, match="up to"):
+        _run(_Script(_Resp(200, data, {"content-length": "12"})))
+
+
+def test_an_output_upload_session_is_recorded_and_a_rerun_aborts_it_before_writing_again():
+    data = b"ACGT" * 100
+    manifest = InMemoryManifest()
+    storage = FakeImportStorage()
+    uri = f"gs://{BUCKET}/{PREFIX}genome.fa"
+    storage.crash_upload_of.add(uri)
+    with pytest.raises(StorageCrash):
+        _run(_Script(_Resp(200, data, {"content-length": "400"})), storage=storage, manifest=manifest)
+    (recorded,) = [o.session for o in manifest.outputs()]
+    assert recorded in storage.open_sessions  # the interrupted session is on record
+
+    storage.crash_upload_of.clear()
+    _r, storage, _e = _run(_Script(), storage=storage, manifest=manifest)  # resumes from the staged source
+
+    assert storage.aborted_sessions == [recorded]
+    assert storage.open_sessions == {}
+    assert [o.session for o in manifest.outputs()] == [None]
+    assert _outputs(storage)[PREFIX + "genome.fa"] == data

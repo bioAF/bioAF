@@ -266,7 +266,7 @@ def _recording_boto3_client(sent: dict, calls: list):
         if kw["PartNumber"] > 10_000:
             raise AssertionError(f"S3 refuses part {kw['PartNumber']}: at most 10,000 parts")
         body = kw["Body"]
-        sent[kw["PartNumber"]] = body.read() if hasattr(body, "read") else body
+        sent[kw["PartNumber"]] = body.read() if hasattr(body, "read") else bytes(body)  # the call's bytes
         return {"ETag": f'"e{kw["PartNumber"]}"'}
 
     def complete_multipart_upload(**kw):
@@ -300,28 +300,91 @@ def _s3_with_client(mode_adapter_factory, monkeypatch, client):
 
 
 @pytest.mark.asyncio
-async def test_a_forward_only_s3_upload_grows_its_parts_to_stay_within_the_part_limit(
+async def test_a_forward_only_s3_upload_of_known_size_uses_parts_sized_to_fit_the_part_limit(
     mode_adapter_factory, monkeypatch
 ):
-    """S3 allows 10,000 parts. A stream of unknown size starts with small parts and grows them, so a
-    file far larger than 10,000 first-size parts still fits (scaled down: 1-byte first parts)."""
+    """Part size = max(minimum, size / 10,000): any size up to 10,000 x the largest part bioAF will
+    hold in memory fits, and each part is read into one buffer of exactly that size (scaled down)."""
     from app.adapters.storage import s3
 
     monkeypatch.setattr(s3, "STREAM_FIRST_PART_BYTES", 1)
+    monkeypatch.setattr(s3, "STREAM_MAX_PART_BYTES", 1_000)
     sent: dict[int, bytes] = {}
     calls: list = []
+    sessions: list[str] = []
     adapter = _s3_with_client(mode_adapter_factory, monkeypatch, _recording_boto3_client(sent, calls))
-    data = bytes(range(256)) * 3_900  # 998,400 bytes: ~100x more than 10,000 first-size parts
+    data = bytes(range(256)) * 3_900  # 998,400 bytes -> 100-byte parts
+    source = _ShortReads(data, step=777)
     await adapter.upload_file(
-        "s3://refs/g.fa", _ShortReads(data, step=777), content_type="text/plain", metadata={"bioaf-upload-id": "u1"}
+        "s3://refs/g.fa",
+        source,
+        content_type="text/plain",
+        metadata={"bioaf-upload-id": "u1"},
+        size_bytes=len(data),
+        on_session=sessions.append,
     )
 
     assert max(sent) <= 10_000
+    assert {len(sent[k]) for k in sorted(sent)[:-1]} == {100}
     assert b"".join(sent[k] for k in sorted(sent)) == data
+    assert sessions == ["u"]  # reported before any part, so a crash leaves a durable record
     created = next(kw for name, kw in calls if name == "create_multipart_upload")
     assert created["Metadata"] == {"bioaf-upload-id": "u1"} and created["ContentType"] == "text/plain"
-    done = next(kw for name, kw in calls if name == "complete_multipart_upload")
-    assert [p["PartNumber"] for p in done["MultipartUpload"]["Parts"]] == sorted(sent)
+
+
+@pytest.mark.asyncio
+async def test_a_forward_only_s3_upload_never_asks_for_more_than_the_part_memory_cap(mode_adapter_factory, monkeypatch):
+    from app.adapters.storage import s3
+
+    monkeypatch.setattr(s3, "STREAM_FIRST_PART_BYTES", 1)
+    monkeypatch.setattr(s3, "STREAM_MAX_PART_BYTES", 4)
+    sent: dict[int, bytes] = {}
+    calls: list = []
+    adapter = _s3_with_client(mode_adapter_factory, monkeypatch, _recording_boto3_client(sent, calls))
+    source = _ShortReads(b"x" * 50_000, step=3)  # unknown size, more than 10,000 x 4 bytes
+    with pytest.raises(ValueError, match="larger than"):
+        await adapter.upload_file("s3://refs/g.fa", source)
+    assert source.largest <= 4
+    assert "abort_multipart_upload" in [name for name, _ in calls]
+
+
+@pytest.mark.asyncio
+async def test_a_known_size_beyond_the_ceiling_is_refused_before_anything_is_written(mode_adapter_factory, monkeypatch):
+    from app.adapters.storage import s3
+
+    monkeypatch.setattr(s3, "STREAM_MAX_PART_BYTES", 4)
+    sent: dict[int, bytes] = {}
+    calls: list = []
+    adapter = _s3_with_client(mode_adapter_factory, monkeypatch, _recording_boto3_client(sent, calls))
+    with pytest.raises(ValueError, match="larger than"):
+        await adapter.upload_file("s3://refs/g.fa", _ShortReads(b"x"), size_bytes=40_001)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actual", [b"x" * 30, b"x" * 50])
+async def test_a_stream_that_differs_from_its_declared_size_is_aborted(mode_adapter_factory, monkeypatch, actual):
+    from app.adapters.storage import s3
+
+    monkeypatch.setattr(s3, "STREAM_FIRST_PART_BYTES", 8)
+    sent: dict[int, bytes] = {}
+    calls: list = []
+    adapter = _s3_with_client(mode_adapter_factory, monkeypatch, _recording_boto3_client(sent, calls))
+    with pytest.raises(ValueError, match="declared"):
+        await adapter.upload_file("s3://refs/g.fa", _ShortReads(actual, step=5), size_bytes=40)
+    names = [name for name, _ in calls]
+    assert "abort_multipart_upload" in names and "complete_multipart_upload" not in names
+
+
+def test_the_shared_import_ceiling_is_ten_thousand_parts_of_the_memory_cap():
+    from app.adapters.models import MAX_STREAM_UPLOAD_BYTES
+    from app.adapters.storage import s3
+
+    assert s3.STREAM_MAX_PART_BYTES == 128 * 1024 * 1024
+    assert MAX_STREAM_UPLOAD_BYTES == s3.S3_MAX_PARTS * s3.STREAM_MAX_PART_BYTES  # 1.22 TiB
+    # No size bioAF accepts makes a part larger than the cap (two imports: at most 2 x 128 MiB buffered).
+    assert s3.stream_part_bytes(1, MAX_STREAM_UPLOAD_BYTES) == s3.STREAM_MAX_PART_BYTES
+    assert max(s3.stream_part_bytes(n) for n in range(1, s3.S3_MAX_PARTS + 1)) == s3.STREAM_MAX_PART_BYTES
 
 
 @pytest.mark.asyncio

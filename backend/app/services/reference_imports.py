@@ -56,6 +56,9 @@ logger = logging.getLogger("bioaf.reference_imports")
 LEASE = timedelta(minutes=10)
 # Chunk records are read this many at a time (a 100 GB source at 8 MiB per chunk is ~12,800 rows).
 CHUNK_PAGE = 500
+# An import output's open provider upload session (an S3 multipart upload id), recorded on its
+# checkpoint; settlement aborts it when the output is discarded.
+STREAM_SESSION = "stream"
 # How often a run waiting for the checksum owner checks again.
 VERIFY_POLL_SECONDS = (5.0, 10.0, 15.0, 30.0)
 # Imports running at once in this process (each holds at most one chunk in memory).
@@ -115,9 +118,16 @@ class AdapterImportStorage(_Bridge):
 
         self._call(self._adapter.delete_if_unchanged(ObjectIdentity(uri=uri, size_bytes=0, version=version)))
 
-    def upload_output(self, uri: str, reader, metadata: dict[str, str]) -> StoredOutput | None:
-        self._call(self._adapter.upload_file(uri, reader, metadata=metadata))
+    def upload_output(
+        self, uri: str, reader, metadata: dict[str, str], *, size_bytes=None, on_session=None
+    ) -> StoredOutput | None:
+        self._call(
+            self._adapter.upload_file(uri, reader, metadata=metadata, size_bytes=size_bytes, on_session=on_session)
+        )
         return self.inspect(uri)
+
+    def abort_session(self, uri: str, handle: str) -> None:
+        self._call(self._adapter.cancel_upload_session(uri, handle))
 
     def inspect(self, uri: str) -> StoredOutput | None:
         from app.adapters.models import StorageObjectNotFound
@@ -374,6 +384,23 @@ class DbImportManifest(_Bridge):
 
         return self._call(write())
 
+    def output_session(self, output: Output, handle: str | None) -> None:
+        """Record (before its first byte) or clear the provider upload session of an output, so a
+        crash leaves it on the output's upload record for this import's next run or settlement."""
+        output.session = handle
+
+        async def write():
+            async with _factory()() as session:
+                await self._fence(session)
+                await session.execute(
+                    update(UploadCheckpoint)
+                    .where(UploadCheckpoint.id == output.token)
+                    .values(session_protocol=STREAM_SESSION if handle else None, session_handle=handle)
+                )
+                await session.commit()
+
+        self._call(write())
+
     def output_stored(self, output: Output, stored: StoredOutput) -> None:
         if stored.metadata.get("bioaf-upload-id") != output.token:
             raise ConnectionError(f"{output.path} is not this import's object")
@@ -393,6 +420,8 @@ class DbImportManifest(_Bridge):
                         source_version=stored.version,
                         source_native_md5=stored.native_md5,
                         digest_due_at=None if stored.native_md5 else _now(),
+                        session_protocol=None,
+                        session_handle=None,
                     )
                 )
                 await session.commit()
@@ -447,6 +476,7 @@ def _output(cp: UploadCheckpoint) -> Output:
         size_bytes=cp.source_observed_size,
         version=cp.source_version,
         native_md5=cp.source_native_md5,
+        session=cp.session_handle if cp.session_protocol == STREAM_SESSION else None,
     )
 
 

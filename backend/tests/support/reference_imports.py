@@ -18,6 +18,10 @@ from app.adapters.models import DestinationExists, ObjectChanged, StorageObjectN
 _versions = itertools.count(1)
 
 
+class StorageCrash(BaseException):
+    """The backend process stops in the middle of an upload."""
+
+
 @dataclass
 class FakeObject:
     data: bytes
@@ -39,6 +43,10 @@ class FakeImportStorage:
         self.largest_upload_read = 0
         self.chunk_writes: list[tuple[str, int]] = []
         self.fail_upload_of: set[str] = set()
+        self.crash_upload_of: set[str] = set()  # the process stops mid-upload (nothing is cleaned up)
+        self.declared_sizes: dict[str, int | None] = {}
+        self.open_sessions: dict[str, str] = {}  # handle -> uri, until completed or aborted
+        self.aborted_sessions: list[str] = []
 
     @property
     def blobs(self) -> dict[str, dict[str, FakeObject]]:
@@ -80,9 +88,18 @@ class FakeImportStorage:
         obj.deleted = True
         del self.objects[uri]
 
-    def upload_output(self, uri: str, reader, metadata: dict[str, str]):
+    def upload_output(self, uri: str, reader, metadata: dict[str, str], *, size_bytes=None, on_session=None):
+        """Like an adapter's forward-only upload: reports a provider session first (as S3 multipart
+        does), and refuses a stream whose length differs from the declared size."""
+        self.declared_sizes[uri] = size_bytes
+        if on_session is not None:
+            handle = f"session-{next(_versions)}"
+            self.open_sessions[handle] = uri
+            on_session(handle)
         if uri in self.fail_upload_of:
             raise ConnectionError("upload failed")
+        if uri in self.crash_upload_of:
+            raise StorageCrash()
         parts = []
         while True:
             piece = reader.read(self.upload_read_size)
@@ -91,9 +108,17 @@ class FakeImportStorage:
                 break
             parts.append(piece)
         data = b"".join(parts)
+        if size_bytes is not None and len(data) != size_bytes:
+            raise ValueError(f"declared {size_bytes} bytes, got {len(data)}")
+        if on_session is not None:
+            self.open_sessions.pop(handle, None)
         obj = FakeObject(data, f"v{next(_versions)}", dict(metadata))
         self.objects[uri] = obj
         return self.inspect(uri)
+
+    def abort_session(self, uri: str, handle: str) -> None:
+        self.aborted_sessions.append(handle)
+        self.open_sessions.pop(handle, None)
 
     def inspect(self, uri: str):
         from app.workers.reference_importer import StoredOutput

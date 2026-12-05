@@ -117,7 +117,7 @@ class FakeS3:
             self.before_publish()
         if IfNoneMatch == "*" and (Bucket, Key) in self.objects:
             raise _error("PreconditionFailed", 412, "PutObject")
-        data = Body if isinstance(Body, bytes) else Body.read()
+        data = bytes(Body) if isinstance(Body, (bytes, bytearray)) else Body.read()
         obj = self.put(Bucket, Key, data, Metadata, ContentType)
         resp = {"ETag": obj.etag}
         if obj.version_id:
@@ -194,7 +194,7 @@ class FakeS3:
         upload = self.uploads.get(UploadId)
         if upload is None or upload["key"] != (Bucket, Key):
             raise _error("NoSuchUpload", 404, "UploadPart")
-        data = Body if isinstance(Body, bytes) else Body.read()
+        data = bytes(Body) if isinstance(Body, (bytes, bytearray)) else Body.read()
         etag = f'"{hashlib.md5(data).hexdigest()}"'
         upload["parts"][PartNumber] = data
         upload.setdefault("etags", {})[PartNumber] = etag

@@ -131,6 +131,22 @@ resource "aws_s3_bucket_lifecycle_configuration" "literature" {
   }
 }
 
+# Multipart uploads left incomplete in the references bucket are removed after 7 days. bioAF records
+# every multipart upload it starts (browser parts and URL-import outputs) and settlement aborts the
+# abandoned ones; this is the fallback for one whose abort never succeeded. A reference browser
+# upload session lives 6 days, so a live upload is never removed. Nothing else expires.
+resource "aws_s3_bucket_lifecycle_configuration" "references" {
+  bucket = aws_s3_bucket.store["references"].id
+  rule {
+    id     = "abort-incomplete-multipart"
+    status = "Enabled"
+    filter {} # all objects
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+}
+
 # Signed data exports live under exports/ in config-backups. The backend's hourly cleanup deletes
 # live export objects 48 h after upload; with versioning on, a delete leaves a noncurrent version
 # and a delete marker. This removes export versions a day after they become noncurrent and the

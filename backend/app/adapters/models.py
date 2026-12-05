@@ -349,6 +349,12 @@ def owner_metadata(source: dict[str, str] | None, authoritative: dict[str, str] 
 # Bounded read size for whole-object digests (one active digest per process by default).
 DIGEST_CHUNK_BYTES = 8 * 1024 * 1024
 
+# The largest object bioAF streams from a forward-only source (a URL import output), on every provider
+# (owner decision 2026-12-04): S3's 10,000 multipart parts x the largest part bioAF holds in memory
+# (128 MiB, so two concurrent imports stay well inside the backend's memory). 1.22 TiB. An application
+# ceiling, not a provider limit: S3 and GCS objects can be larger.
+MAX_STREAM_UPLOAD_BYTES = 10_000 * 128 * 1024 * 1024
+
 
 class ObjectIdentity(BaseModel):
     """One exact stored object: its size, its version identity, and a trustworthy native MD5 if any.

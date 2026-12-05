@@ -9,6 +9,7 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from collections.abc import Callable
 from typing import BinaryIO
 
 from app.config import compute_mode_for
@@ -16,7 +17,7 @@ from app.settings_contract import ComputeMode, is_simulated
 from app.adapters.base import StorageProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ValidationError
-from app.adapters.storage.digest import ForwardStream
+from app.adapters.storage.digest import ForwardStream, forward_source
 from app.adapters.storage.digest import is_seekable as _seekable
 from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
@@ -489,13 +490,18 @@ class GcsStorageProvider(StorageProvider):
         *,
         content_type: str | None = None,
         metadata: dict[str, str] | None = None,
+        size_bytes: int | None = None,
+        on_session: Callable[[str], None] | None = None,
     ) -> None:
         metadata = validate_object_metadata(metadata)
+        source = forward_source(file_obj, size_bytes)
         if self.is_local:
-            await asyncio.to_thread(self._local_fs().write_stream, uri, file_obj, metadata)
+            await asyncio.to_thread(self._local_fs().write_stream, uri, source, metadata)
             return
         creds = await self._get_credentials()
-        await storage_workers.run("storage upload", self._gcs_upload_file, uri, file_obj, content_type, creds, metadata)
+        await storage_workers.run(
+            "storage upload", self._gcs_upload_file, uri, source, content_type, creds, metadata, size_bytes
+        )
 
     async def upload_filename(
         self,
@@ -839,16 +845,18 @@ class GcsStorageProvider(StorageProvider):
             raise DestinationExists(uri) from e
         return ObjectIdentity(uri=uri, size_bytes=len(data), version=f"generation:{blob.generation}")
 
-    def _gcs_upload_file(self, uri: str, file_obj, content_type, creds, metadata=None) -> None:
+    def _gcs_upload_file(self, uri: str, file_obj, content_type, creds, metadata=None, size_bytes=None) -> None:
         bucket, key = self._parse_uri(uri)
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
         blob.metadata = metadata  # custom metadata travels with the upload request itself
         seekable = _seekable(file_obj)
         if not seekable:
-            # A forward-only stream: a resumable upload in bounded chunks, never rewound.
+            # A forward-only stream: a resumable upload in bounded chunks, never rewound. (A GCS
+            # resumable session expires on its own a week after it stops; nothing to record.)
             blob.chunk_size = STREAM_UPLOAD_CHUNK_BYTES
-            file_obj = ForwardStream(file_obj)
-        blob.upload_from_file(file_obj, content_type=content_type, rewind=seekable)
+            if not isinstance(file_obj, ForwardStream):
+                file_obj = ForwardStream(file_obj)
+        blob.upload_from_file(file_obj, content_type=content_type, rewind=seekable, size=size_bytes)
 
     def _gcs_upload_filename(self, uri: str, local_path: str, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)

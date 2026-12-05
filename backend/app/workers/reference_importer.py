@@ -52,6 +52,7 @@ from collections.abc import Iterable
 from typing import Callable, Literal, Protocol
 from urllib.parse import unquote, urlparse
 
+from app.adapters.models import MAX_STREAM_UPLOAD_BYTES
 from app.exceptions import ValidationError
 
 logger = logging.getLogger("bioaf.reference_importer")
@@ -193,6 +194,7 @@ class Output:
     size_bytes: int | None = None
     version: str | None = None
     native_md5: str | None = None
+    session: str | None = None  # the provider upload session an interrupted write left open
 
 
 @dataclass
@@ -210,7 +212,16 @@ class ImportStorage(Protocol):
     def write_chunk(self, uri: str, data: bytes) -> str: ...
     def read_chunk(self, uri: str, version: str, size: int) -> bytes: ...
     def remove(self, uri: str, version: str) -> None: ...
-    def upload_output(self, uri: str, reader, metadata: dict[str, str]) -> StoredOutput | None: ...
+    def upload_output(
+        self,
+        uri: str,
+        reader,
+        metadata: dict[str, str],
+        *,
+        size_bytes: int | None = None,
+        on_session: Callable[[str], None] | None = None,
+    ) -> StoredOutput | None: ...
+    def abort_session(self, uri: str, handle: str) -> None: ...
     def inspect(self, uri: str) -> StoredOutput | None: ...
 
 
@@ -226,6 +237,7 @@ class ImportManifest(Protocol):
     def download_done(self, source_md5: str) -> None: ...
     def extraction_done(self) -> bool: ...
     def output(self, path: str, uri: str) -> Output: ...
+    def output_session(self, output: Output, handle: str | None) -> None: ...
     def output_stored(self, output: Output, stored: StoredOutput) -> None: ...
     def outputs(self) -> list[Output]: ...
     def cancelled(self) -> bool: ...
@@ -283,7 +295,11 @@ class InMemoryManifest:
             self._outputs[path] = Output(token=f"out-{self._tokens}", path=path, uri=uri)
         return self._outputs[path]
 
+    def output_session(self, output: Output, handle: str | None) -> None:
+        output.session = handle
+
     def output_stored(self, output: Output, stored: StoredOutput) -> None:
+        output.session = None
         output.stage = "received"
         output.size_bytes, output.version, output.native_md5 = stored.size_bytes, stored.version, stored.native_md5
 
@@ -713,22 +729,20 @@ class ReferenceImporter:
 
         cfg = self._cfg
         total = state.offset
-        reader = _ChunkReader(
-            self._storage,
-            (c for c in self._manifest.chunks(state.attempt) if c.state == "written"),
-            self._manifest.cancelled,
-        )
+        reader = self._source_reader(state)
         names = ReferencePathSet()
         written: list[Output] = []
         mode = cfg.extract_mode
         if mode == "none":
             self._callback(status="finalizing", bytes_downloaded=total, total_bytes=total)
-            written.append(self._write_output(names.add(_filename_from_url(cfg.source_url)), reader))
+            written.append(self._write_output(names.add(_filename_from_url(cfg.source_url)), reader, total))
         elif mode == "gzip":
             self._callback(status="extracting", bytes_downloaded=total, total_bytes=total)
             name = _filename_from_url(cfg.source_url)
-            inner = name[:-3] if name.endswith(".gz") else name
-            written.append(self._write_output(names.add(inner), gzip.GzipFile(fileobj=reader, mode="rb")))
+            inner = names.add(name[:-3] if name.endswith(".gz") else name)
+            size = self._gunzipped_size(state)  # a first pass: the stored length must be known up front
+            reader = self._source_reader(state)
+            written.append(self._write_output(inner, gzip.GzipFile(fileobj=reader, mode="rb"), size))
         elif mode in ("tar", "tar.gz"):
             self._callback(status="extracting", bytes_downloaded=total, total_bytes=total)
             tar_mode: Literal["r|", "r|gz"] = "r|" if mode == "tar" else "r|gz"
@@ -743,7 +757,7 @@ class ReferenceImporter:
                     source = tf.extractfile(member)
                     if source is None:
                         continue
-                    written.append(self._write_output(path, source))
+                    written.append(self._write_output(path, source, member.size))
         else:
             raise ValidationError(f"Unsupported extract_mode: {mode!r}")
         if not written:
@@ -757,10 +771,36 @@ class ReferenceImporter:
             raise ImportCancelled()
         self._manifest.heartbeat()
 
-    def _write_output(self, path: str, source) -> Output:
-        """Register the output (committed), stream it to its own key, then observe what is stored.
-        An output an earlier run already stored is kept, and its bytes are only consumed."""
+    def _source_reader(self, state: SourceState) -> _ChunkReader:
+        return _ChunkReader(
+            self._storage,
+            (c for c in self._manifest.chunks(state.attempt) if c.state == "written"),
+            self._manifest.cancelled,
+        )
+
+    def _gunzipped_size(self, state: SourceState) -> int:
+        """The decompressed length of a gzip source (its trailer only keeps it modulo 4 GiB): one
+        counting pass over the staged source, bounded reads, checking cancellation as it goes."""
+        counted = _CountingReader(
+            gzip.GzipFile(fileobj=self._source_reader(state), mode="rb"),
+            check=self._check_owner,
+            every=self._cfg.chunk_bytes,
+        )
+        while counted.read(self._cfg.chunk_bytes):
+            if counted.bytes_read > MAX_STREAM_UPLOAD_BYTES:
+                break  # refused by _write_output; no need to count further
+        return counted.bytes_read
+
+    def _write_output(self, path: str, source, size: int) -> Output:
+        """Register the output (committed), stream it to its own key with its exact size, then observe
+        what is stored. An output an earlier run already stored is kept, and its bytes are only
+        consumed. A provider session an interrupted write left open is aborted before writing again,
+        and a new one is recorded before its first byte is sent."""
         cfg = self._cfg
+        if size > MAX_STREAM_UPLOAD_BYTES:
+            raise ValidationError(
+                f"{path} is {size} bytes; bioAF imports files of up to {MAX_STREAM_UPLOAD_BYTES} bytes (1.2 TiB) each."
+            )
         uri = self._storage_uri(f"{cfg.gcs_prefix}{path}")
         output = self._manifest.output(path, uri)
         owned = _CountingReader(source, check=self._check_owner, every=cfg.chunk_bytes)
@@ -768,10 +808,19 @@ class ReferenceImporter:
             while owned.read(cfg.chunk_bytes):
                 pass
             return output
+        if output.session:
+            self._storage.abort_session(uri, output.session)
+            self._manifest.output_session(output, None)
         metadata = {"bioaf-upload-id": output.token}
         if cfg.organization_id is not None:
             metadata["bioaf-organization-id"] = str(cfg.organization_id)
-        stored = self._storage.upload_output(uri, owned, metadata)
+        stored = self._storage.upload_output(
+            uri,
+            owned,
+            metadata,
+            size_bytes=size,
+            on_session=lambda handle: self._manifest.output_session(output, handle),
+        )
         if stored is None:
             stored = self._storage.inspect(uri)
         if stored is None:

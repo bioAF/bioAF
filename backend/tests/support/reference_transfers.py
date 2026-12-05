@@ -199,7 +199,9 @@ class ImportCapableStore(GcsSessionStore):
             raise ObjectChanged(identity.uri)
         return obj.data
 
-    async def upload_file(self, uri, file_obj, *, content_type=None, metadata=None):
+    async def upload_file(self, uri, file_obj, *, content_type=None, metadata=None, size_bytes=None, on_session=None):
+        """A GCS-like streamed upload: no session to record (a resumable session expires by itself),
+        and a stream whose length differs from the declared size publishes nothing."""
         import asyncio
 
         def read_all() -> bytes:  # off the event loop, as every real adapter reads its source
@@ -211,7 +213,10 @@ class ImportCapableStore(GcsSessionStore):
                 parts.append(piece)
             return b"".join(parts)
 
-        self.put(uri, await asyncio.to_thread(read_all), metadata)
+        data = await asyncio.to_thread(read_all)
+        if size_bytes is not None and len(data) != size_bytes:
+            raise ValueError(f"declared {size_bytes} bytes, got {len(data)}")
+        self.put(uri, data, metadata)
 
     async def list_objects(self, uri_prefix, *, recursive=True, include_versions=False, max_results=None):
         from app.adapters.models import StoredObject

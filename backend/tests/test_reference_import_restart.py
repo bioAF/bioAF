@@ -75,12 +75,12 @@ def _crash_upload(adapter, *, after_store: bool):
     real = adapter.upload_file
     state = {"done": False}
 
-    async def upload_file(uri, file_obj, *, content_type=None, metadata=None):
+    async def upload_file(uri, file_obj, **kw):
         if state["done"]:
-            return await real(uri, file_obj, content_type=content_type, metadata=metadata)
+            return await real(uri, file_obj, **kw)
         state["done"] = True
         if after_store:
-            await real(uri, file_obj, content_type=content_type, metadata=metadata)
+            await real(uri, file_obj, **kw)
         raise _Crash()
 
     adapter.upload_file = upload_file
