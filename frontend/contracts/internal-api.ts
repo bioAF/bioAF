@@ -14339,8 +14339,6 @@ export interface components {
             samplesheet_design?: components["schemas"]["RunSamplesheetDesign"] | null;
             /** Samplesheet Snapshot Csv */
             samplesheet_snapshot_csv?: string | null;
-            /** Slurm Job Id */
-            slurm_job_id?: string | null;
             /** Started At */
             started_at?: string | null;
             /** Status */
@@ -14532,8 +14530,6 @@ export interface components {
             reviewed_at?: string | null;
             /** Reviewed By User Id */
             reviewed_by_user_id?: number | null;
-            /** Slurm Job Id */
-            slurm_job_id?: string | null;
             /** Started At */
             started_at?: string | null;
             /** Status */

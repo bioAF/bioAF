@@ -84,7 +84,6 @@ const mockRunWithK8s = {
   cost_estimate: 0.5,
   error_message: null,
   work_dir: "/data/working/nextflow/run-42",
-  slurm_job_id: null,
   compute_job_ref: "bioaf-pipeline-42",
   provider_metadata: {
     job_name: "bioaf-pipeline-42",

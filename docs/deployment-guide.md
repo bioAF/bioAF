@@ -586,7 +586,6 @@ configuration).
 | --- | --- |
 | `kubernetes` (alias `k8s`) | Real backends. The bundled Compose file supplies it when `docker/.env` leaves the mode unset or empty. |
 | `local` | Simulation, for development. Not a full offline mode: cellxgene, for example, has no simulation. |
-| `slurm` | Legacy value, treated as real backends. It does not select the SLURM stack or start SLURM polling. |
 
 Case and surrounding spaces are ignored. Any other value, or an empty value
 given to the backend directly, stops it at startup with a message naming the

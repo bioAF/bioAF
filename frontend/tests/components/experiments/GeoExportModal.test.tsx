@@ -45,7 +45,6 @@ const mockPipelineRuns = [
     cost_estimate: null,
     error_message: null,
     work_dir: null,
-    slurm_job_id: null,
     reference_genome: null,
     alignment_algorithm: null,
     resume_from_run_id: null,

@@ -14899,17 +14899,6 @@
             ],
             "title": "Samplesheet Snapshot Csv"
           },
-          "slurm_job_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Slurm Job Id"
-          },
           "started_at": {
             "anyOf": [
               {
@@ -15483,17 +15472,6 @@
               }
             ],
             "title": "Reviewed By User Id"
-          },
-          "slurm_job_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Slurm Job Id"
           },
           "started_at": {
             "anyOf": [

@@ -26,13 +26,25 @@ def test_compute_mode_is_required_when_env_var_is_absent(tmp_path):
 
 
 def test_compute_mode_reads_from_env():
-    """Settings.compute_mode can be overridden to 'slurm' via env var."""
+    """Settings.compute_mode is read from the environment."""
+    with pytest.MonkeyPatch().context() as mp:
+        mp.setenv("BIOAF_COMPUTE_MODE", "kubernetes")
+        from app.config import Settings
+
+        s = Settings()  # type: ignore[call-arg]  # read from the environment
+        assert s.compute_mode == "kubernetes"
+
+
+def test_the_removed_slurm_compute_mode_is_refused():
+    """The legacy ``slurm`` value was removed with the SLURM stack; a host that still sets it fails startup."""
+    from pydantic import ValidationError
+
     with pytest.MonkeyPatch().context() as mp:
         mp.setenv("BIOAF_COMPUTE_MODE", "slurm")
         from app.config import Settings
 
-        s = Settings()  # type: ignore[call-arg]  # read from the environment
-        assert s.compute_mode == "slurm"
+        with pytest.raises(ValidationError):
+            Settings()  # type: ignore[call-arg]  # read from the environment
 
 
 # Plan 03C (owner-approved 2026-11-24): SLURM is unsupported and its SSH connector, which connected with

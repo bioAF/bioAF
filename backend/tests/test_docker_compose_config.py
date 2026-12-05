@@ -110,7 +110,7 @@ def _effective(raw: str | None) -> ComputeMode | None:
         (["BIOAF_COMPUTE_MODE=k8s"], "k8s", ComputeMode.KUBERNETES),
         (["BIOAF_COMPUTE_MODE=K8S"], "K8S", ComputeMode.KUBERNETES),
         (["BIOAF_COMPUTE_MODE=LOCAL"], "LOCAL", ComputeMode.LOCAL),
-        (["BIOAF_COMPUTE_MODE=slurm"], "slurm", ComputeMode.SLURM),
+        (["BIOAF_COMPUTE_MODE=slurm"], "slurm", None),
         (["BIOAF_COMPUTE_MODE=typo"], "typo", None),
     ],
 )

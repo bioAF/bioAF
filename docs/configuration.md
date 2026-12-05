@@ -50,7 +50,7 @@ signed out. A refused Fernet key must not be deleted or regenerated: run `./bioa
 
 | Backend setting | Default or accepted values | Meaning |
 | --- | --- | --- |
-| `BIOAF_COMPUTE_MODE` | Required by the application: `local`, `kubernetes`/`k8s`, legacy `slurm` | Simulate mode-aware providers or use real execution; invalid/empty values fail startup |
+| `BIOAF_COMPUTE_MODE` | Required by the application: `local`, `kubernetes`/`k8s` | Simulate mode-aware providers or use real execution; invalid/empty values fail startup |
 | `BIOAF_ENVIRONMENT` | Default `production`; exactly `development` enables internal interactive docs/schema and accepts the published development keys | Every other value disables internal `/docs` and `/openapi.json` and gets strict credential admission |
 | `BIOAF_LOG_DELIVERY` | `stdout` or `direct`; default `stdout` | Choose one centralized log delivery path |
 | `BIOAF_DEBUG` | Application default `false`; production Compose hardcodes `false` | Enables DEBUG-level application records and SQLAlchemy SQL echo when passed as `true`; changing `docker/.env` alone does not override production Compose |
@@ -60,7 +60,7 @@ signed out. A refused Fernet key must not be deleted or regenerated: run `./bioa
 Production Compose supplies `kubernetes` when the host mode is unset/empty. Development Compose and
 `.env.example` explicitly supply `local`. Local simulation does not cover every provider or external
 integration. The database's `compute_stack` and install-level `cloud_provider` select backends independently
-of compute mode. The legacy `slurm` value is accepted and ignored; there is no SLURM stack.
+of compute mode.
 
 `stdout` emits JSON for a host collector; `direct` sends through the GCP logging adapter where nothing else
 collects container output. Do not configure both. See [Logging](deployment-guide.md#logging).

@@ -27,9 +27,10 @@ Remove the NFS storage backend and the SLURM compute option:
 - `storage_backend` resolves only to the cloud's own object store (`gcs` on GCP, `s3` on AWS), and the
   deploy API accepts only `stack_type: "kubernetes"`.
 
-Stored data and accepted configuration stay readable: `slurm_job_id` columns and SlurmJob history, the
-file verification artifact columns, and the legacy `BIOAF_COMPUTE_MODE=slurm` value (accepted and
-ignored).
+Stored data stays readable: the `slurm_job_id` database columns (a notebook session's column holds its
+session id) and SlurmJob history, and the file verification artifact columns. They are not part of the
+API. The legacy `BIOAF_COMPUTE_MODE=slurm` value is removed too: a host that still sets it fails startup
+with a message naming the accepted values.
 
 ## Consequences
 
