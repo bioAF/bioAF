@@ -572,13 +572,13 @@ class S3StorageProvider(StorageProvider):
         creds = await self._get_credentials()
         await asyncio.to_thread(self._s3_download_to_filename, uri, local_path, creds)
 
-    async def delete(self, uri: str, *, generation: int | None = None) -> None:
+    async def delete(self, uri: str) -> None:
         if self.is_local:
-            # The local store has no generations; a symlink is removed itself, never its target.
+            # A symlink is removed itself, never its target.
             await asyncio.to_thread(self._local_fs().delete, uri)
             return
         creds = await self._get_credentials()
-        await storage_workers.run("storage delete", self._s3_delete, uri, generation, creds)
+        await storage_workers.run("storage delete", self._s3_delete, uri, creds)
 
     async def exists(self, uri: str) -> bool:
         if self.is_local:
@@ -591,18 +591,14 @@ class S3StorageProvider(StorageProvider):
         uri_prefix: str,
         *,
         recursive: bool = True,
-        include_versions: bool = False,
         max_results: int | None = None,
     ) -> list[StoredObject]:
         if self.is_local:
-            # The local store has no historical versions.
             return await asyncio.to_thread(
                 self._local_fs().list, uri_prefix, recursive=recursive, max_results=max_results
             )
         creds = await self._get_credentials()
-        return await asyncio.to_thread(
-            self._s3_list_objects, uri_prefix, recursive, include_versions, max_results, creds
-        )
+        return await asyncio.to_thread(self._s3_list_objects, uri_prefix, recursive, max_results, creds)
 
     async def list_object_versions(
         self, uri_prefix: str, *, page_token: str | None = None, page_size: int = VERSION_PAGE_SIZE
@@ -1156,17 +1152,8 @@ class S3StorageProvider(StorageProvider):
                 raise StorageObjectNotFound(uri) from e
             raise
 
-    def _s3_delete(self, uri: str, generation, creds) -> None:
+    def _s3_delete(self, uri: str, creds) -> None:
         bucket, key = self._parse_uri(uri)
-        if generation is not None:
-            # GCS targets a specific object version by int ``generation``; S3 uses a
-            # string ``VersionId``. Bridging the two (for noncurrent-version wipes in
-            # orphaned-resource cleanup) needs the seam generalized to an opaque
-            # version token, deferred with the AWS orphan-cleanup work (6b).
-            raise NotImplementedError(
-                "S3 version-targeted delete is deferred to AWS orphaned-resource "
-                "cleanup; S3 uses a string VersionId, not an int generation"
-            )
         # delete_object is idempotent: deleting a missing key is not an error.
         self._get_s3_client(creds).delete_object(Bucket=bucket, Key=key)
 
@@ -1183,16 +1170,13 @@ class S3StorageProvider(StorageProvider):
             raise
 
     @staticmethod
-    def _stored_object_from_listing(bucket: str, obj: dict, *, version: bool) -> StoredObject:
+    def _stored_object_from_listing(bucket: str, obj: dict) -> StoredObject:
         key = obj["Key"]
         details: dict = {
             "last_modified": str(obj["LastModified"]) if obj.get("LastModified") else None,
             "etag": obj.get("ETag"),
             "storage_class": obj.get("StorageClass"),
         }
-        if version:
-            details["version_id"] = obj.get("VersionId")
-            details["is_latest"] = obj.get("IsLatest")
         return StoredObject(
             filename=key.split("/")[-1],
             storage_uri=f"s3://{bucket}/{key}",
@@ -1203,20 +1187,16 @@ class S3StorageProvider(StorageProvider):
             uploaded_at=obj.get("LastModified"),
         )
 
-    def _s3_list_objects(
-        self, uri_prefix: str, recursive: bool, include_versions: bool, max_results: int | None, creds
-    ) -> list[StoredObject]:
+    def _s3_list_objects(self, uri_prefix: str, recursive: bool, max_results: int | None, creds) -> list[StoredObject]:
         bucket, key_prefix = self._parse_uri(uri_prefix)
         client = self._get_s3_client(creds)
         page_kwargs: dict = {"Bucket": bucket, "Prefix": key_prefix}
         if not recursive:
             page_kwargs["Delimiter"] = "/"
-        op = "list_object_versions" if include_versions else "list_objects_v2"
-        listing_key = "Versions" if include_versions else "Contents"
         results: list[StoredObject] = []
-        for page in client.get_paginator(op).paginate(**page_kwargs):
-            for obj in page.get(listing_key, []):
-                results.append(self._stored_object_from_listing(bucket, obj, version=include_versions))
+        for page in client.get_paginator("list_objects_v2").paginate(**page_kwargs):
+            for obj in page.get("Contents", []):
+                results.append(self._stored_object_from_listing(bucket, obj))
                 if max_results is not None and len(results) >= max_results:
                     return results
         return results

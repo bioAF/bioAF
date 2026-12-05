@@ -284,8 +284,8 @@ class NfsStorageProvider(StorageProvider):
     async def download_to_filename(self, uri: str, local_path: str) -> None:
         await asyncio.to_thread(self._fs.download_to_filename, uri, local_path)
 
-    async def delete(self, uri: str, *, generation: int | None = None) -> None:
-        # A filesystem has no object generations; ignore ``generation``. A protected managed copy is
+    async def delete(self, uri: str) -> None:
+        # A protected managed copy is
         # published read-only, so it is removed by the managed-artifact procedure, never a bare unlink.
         if self._is_managed(uri):
             await self.remove_managed_artifact(uri)
@@ -303,7 +303,6 @@ class NfsStorageProvider(StorageProvider):
         uri_prefix: str,
         *,
         recursive: bool = True,
-        include_versions: bool = False,
         max_results: int | None = None,
     ) -> list[StoredObject]:
         return await asyncio.to_thread(self._fs.list, uri_prefix, recursive=recursive, max_results=max_results)

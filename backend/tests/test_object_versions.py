@@ -332,3 +332,37 @@ async def test_gcs_each_targeted_delete_has_a_bounded_time_and_retry_budget(gcs)
     assert {c["timeout"] for c in targeted} == {VERSION_DELETE_TIMEOUT_SECONDS}
     assert all(c["retry"] is not None and c["retry"].timeout == VERSION_DELETE_RETRY_SECONDS for c in targeted)
     assert VERSION_DELETE_TIMEOUT_SECONDS <= 30 and VERSION_DELETE_RETRY_SECONDS <= 60
+
+
+# Versions are listed and deleted only through the version contract above. The earlier
+# ``delete(generation=...)`` and ``list_objects(include_versions=True)`` entry points are retired:
+# an ordinary delete removes only the live name and can never be pointed at a stored version.
+
+
+@pytest.mark.asyncio
+async def test_s3_ordinary_delete_and_listing_cannot_reach_stored_versions(s3):
+    adapter, fake = s3
+    fake.put("bk", "k", b"old")
+    fake.put("bk", "k", b"new")
+
+    with pytest.raises(TypeError):
+        await adapter.delete("s3://bk/k", generation=1)
+    with pytest.raises(TypeError):
+        await adapter.list_objects("s3://bk/", include_versions=True)
+
+    # Nothing was removed by the refused calls: both versions are still stored.
+    assert len(await _all(adapter, "s3://bk/")) == 2
+
+
+@pytest.mark.asyncio
+async def test_gcs_ordinary_delete_and_listing_cannot_reach_stored_versions(gcs):
+    adapter, fake = gcs
+    _gcs_history(fake)
+    before = await _all(adapter, "gs://bk/")
+
+    with pytest.raises(TypeError):
+        await adapter.delete("gs://bk/a", generation=1)
+    with pytest.raises(TypeError):
+        await adapter.list_objects("gs://bk/", include_versions=True)
+
+    assert len(await _all(adapter, "gs://bk/")) == len(before)

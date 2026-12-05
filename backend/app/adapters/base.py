@@ -491,11 +491,11 @@ class StorageProvider(ABC):
         """Download an object to a local file path."""
         raise NotImplementedError
 
-    async def delete(self, uri: str, *, generation: int | None = None) -> None:
-        """Delete an object. Idempotent: a missing object is not an error.
+    async def delete(self, uri: str) -> None:
+        """Delete the live object at ``uri``. Idempotent: a missing object is not an error.
 
-        ``generation`` targets a specific object version (for wiping noncurrent
-        generations from a versioned store); None deletes the live object.
+        On a versioned store this removes only the live name; stored versions are listed and deleted
+        through ``list_object_versions`` and ``delete_object_versions``.
         """
         raise NotImplementedError
 
@@ -508,10 +508,9 @@ class StorageProvider(ABC):
         uri_prefix: str,
         *,
         recursive: bool = True,
-        include_versions: bool = False,
         max_results: int | None = None,
     ) -> list[StoredObject]:
-        """List objects under a URI prefix as StoredObject records."""
+        """List the live objects under a URI prefix as StoredObject records."""
         raise NotImplementedError
 
     async def list_object_versions(
@@ -572,8 +571,7 @@ class StorageProvider(ABC):
         """Delete exactly the object version ``identity`` names. True if deleted, False if absent.
 
         A different current version (replaced, rewritten, or an identity of another kind) raises
-        ObjectChanged and deletes nothing. Unlike ``delete(generation=...)``, the expected identity is
-        never ignored or coerced.
+        ObjectChanged and deletes nothing. The expected identity is never ignored or coerced.
         """
         raise ConditionalStorageUnsupported("guarded delete")
 

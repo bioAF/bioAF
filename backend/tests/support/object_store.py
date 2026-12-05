@@ -157,7 +157,7 @@ class MemoryObjectStore:
         self.objects[dest_uri] = self.objects.pop(source_uri)
         return dest_uri
 
-    async def delete(self, uri, *, generation=None) -> None:
+    async def delete(self, uri) -> None:
         await self._enter("delete", uri)
         self.objects.pop(uri, None)
 

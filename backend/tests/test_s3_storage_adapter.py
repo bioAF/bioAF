@@ -309,12 +309,6 @@ class TestS3ModeObjectOps:
         client.delete_object.assert_called_once_with(Bucket="bk", Key="k")
 
     @pytest.mark.asyncio
-    async def test_delete_with_generation_is_not_supported_yet(self, s3_adapter):
-        adapter, _ = s3_adapter
-        with pytest.raises(NotImplementedError):
-            await adapter.delete("s3://bk/k", generation=123)
-
-    @pytest.mark.asyncio
     async def test_upload_filename_passes_content_type(self, s3_adapter, tmp_path):
         adapter, client = s3_adapter
         src = tmp_path / "f.txt"
@@ -429,15 +423,6 @@ class TestS3ModeListCopyMove:
         page = {"Contents": [{"Key": f"k{i}", "Size": 1, "ETag": '"x"'} for i in range(5)]}
         client.get_paginator.return_value.paginate.return_value = [page]
         assert len(await adapter.list_objects("s3://bk/", max_results=2)) == 2
-
-    @pytest.mark.asyncio
-    async def test_list_versions_uses_versions_paginator(self, s3_adapter):
-        adapter, client = s3_adapter
-        page = {"Versions": [{"Key": "k", "Size": 1, "ETag": '"x"', "VersionId": "v1", "IsLatest": True}]}
-        client.get_paginator.return_value.paginate.return_value = [page]
-        objs = await adapter.list_objects("s3://bk/", include_versions=True)
-        assert objs[0].provider_details["version_id"] == "v1"
-        client.get_paginator.assert_called_with("list_object_versions")
 
     @pytest.mark.asyncio
     async def test_copy_calls_managed_copy(self, s3_adapter):

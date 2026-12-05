@@ -534,13 +534,13 @@ class GcsStorageProvider(StorageProvider):
         creds = await self._get_credentials()
         await asyncio.to_thread(self._gcs_download_to_filename, uri, local_path, creds)
 
-    async def delete(self, uri: str, *, generation: int | None = None) -> None:
+    async def delete(self, uri: str) -> None:
         if self.is_local:
-            # The local store has no generations; a symlink is removed itself, never its target.
+            # A symlink is removed itself, never its target.
             await asyncio.to_thread(self._local_fs().delete, uri)
             return
         creds = await self._get_credentials()
-        await storage_workers.run("storage delete", self._gcs_delete, uri, generation, creds)
+        await storage_workers.run("storage delete", self._gcs_delete, uri, creds)
 
     async def exists(self, uri: str) -> bool:
         if self.is_local:
@@ -553,18 +553,14 @@ class GcsStorageProvider(StorageProvider):
         uri_prefix: str,
         *,
         recursive: bool = True,
-        include_versions: bool = False,
         max_results: int | None = None,
     ) -> list[StoredObject]:
         if self.is_local:
-            # The local store has no historical versions.
             return await asyncio.to_thread(
                 self._local_fs().list, uri_prefix, recursive=recursive, max_results=max_results
             )
         creds = await self._get_credentials()
-        return await asyncio.to_thread(
-            self._gcs_list_objects, uri_prefix, recursive, include_versions, max_results, creds
-        )
+        return await asyncio.to_thread(self._gcs_list_objects, uri_prefix, recursive, max_results, creds)
 
     async def list_object_versions(
         self, uri_prefix: str, *, page_token: str | None = None, page_size: int = VERSION_PAGE_SIZE
@@ -890,12 +886,11 @@ class GcsStorageProvider(StorageProvider):
         except NotFound as e:
             raise StorageObjectNotFound(uri) from e
 
-    def _gcs_delete(self, uri: str, generation, creds) -> None:
+    def _gcs_delete(self, uri: str, creds) -> None:
         from google.api_core.exceptions import NotFound
 
         bucket, key = self._parse_uri(uri)
-        gcs_bucket = self._get_gcs_client(creds).bucket(bucket)
-        blob = gcs_bucket.blob(key, generation=generation) if generation is not None else gcs_bucket.blob(key)
+        blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
         try:
             blob.delete()
         except NotFound:
@@ -905,16 +900,12 @@ class GcsStorageProvider(StorageProvider):
         bucket, key = self._parse_uri(uri)
         return self._get_gcs_client(creds).bucket(bucket).blob(key).exists()
 
-    def _gcs_list_objects(
-        self, uri_prefix: str, recursive: bool, include_versions: bool, max_results: int | None, creds
-    ) -> list[StoredObject]:
+    def _gcs_list_objects(self, uri_prefix: str, recursive: bool, max_results: int | None, creds) -> list[StoredObject]:
         bucket, key_prefix = self._parse_uri(uri_prefix)
         client = self._get_gcs_client(creds)
         kwargs: dict = {"prefix": key_prefix}
         if not recursive:
             kwargs["delimiter"] = "/"
-        if include_versions:
-            kwargs["versions"] = True
         if max_results is not None:
             kwargs["max_results"] = max_results
         blobs = client.bucket(bucket).list_blobs(**kwargs)
@@ -927,8 +918,7 @@ class GcsStorageProvider(StorageProvider):
                     size_bytes=blob.size,
                     md5_hash=blob.md5_hash,
                     # Listing-time metadata callers may need (e.g. age-based
-                    # cleanup, versioned wipe). Backend-specific, so kept in
-                    # provider_details.
+                    # cleanup). Backend-specific, so kept in provider_details.
                     provider_details={
                         "time_created": blob.time_created,
                         "updated": blob.updated,

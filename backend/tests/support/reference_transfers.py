@@ -121,7 +121,7 @@ class StubReferenceStore(GcsSessionStore):
             return identity.model_copy(update={"native_md5": self.native[uri]})
         return identity
 
-    async def list_objects(self, uri_prefix, *, recursive=True, include_versions=False, max_results=None):
+    async def list_objects(self, uri_prefix, *, recursive=True, max_results=None):
         from app.adapters.models import StoredObject
 
         return [
@@ -218,7 +218,7 @@ class ImportCapableStore(GcsSessionStore):
             raise ValueError(f"declared {size_bytes} bytes, got {len(data)}")
         self.put(uri, data, metadata)
 
-    async def list_objects(self, uri_prefix, *, recursive=True, include_versions=False, max_results=None):
+    async def list_objects(self, uri_prefix, *, recursive=True, max_results=None):
         from app.adapters.models import StoredObject
 
         if self.deny_listing:
