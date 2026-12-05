@@ -43,5 +43,6 @@
   it recorded. It can never save only some of a dataset's files.
 - A reference is saved once even when two requests finish it at the same moment.
 - **Destroy Storage** now waits for a reference import that was running when the server restarted.
-  An imported file that bioAF cannot match to its import after a restart can be released by an
-  administrator; nothing is deleted.
+  An imported file that bioAF cannot match to its import after a restart (including one recorded
+  without an import) is kept, still holds Destroy Storage, and can be released by an administrator;
+  nothing is deleted.

@@ -102,7 +102,7 @@ create-only), read of a pinned version, list, and delete of a pinned version.
 Server logs name uploads by their reference (`UPL-...`) and imports by their operation; never by a
 session link, part link or credential.
 
-An imported file whose import operation cannot be found after a restart is marked
+An imported file whose import operation is missing or cannot be found after a restart is marked
 `recovery_required` and keeps counting as a writer. Nothing is deleted for it. Cancel the dataset's
 import, or release the writer from **Destroy Storage** after checking the bucket.
 
