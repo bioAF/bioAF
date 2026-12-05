@@ -48,6 +48,10 @@ class FakeGcs:
     failing: set[tuple[str, int]] = field(default_factory=set)
     # A listing error to raise (an exception instance).
     list_error: Exception | None = None
+    # Each bucket's soft-delete retention in seconds (absent: none), and an error reading bucket
+    # metadata to raise (an exception instance).
+    soft_delete_seconds: dict[str, int] = field(default_factory=dict)
+    bucket_read_error: Exception | None = None
 
     def put(self, bucket: str, key: str, data: bytes, *, metadata=None, content_type=None) -> StoredBlob:
         stored = StoredBlob(data, next(_generations), dict(metadata) if metadata else None, content_type)
@@ -247,9 +251,20 @@ class FakeBlob:
         return None, len(src.data), len(src.data)
 
 
+class FakeBucketMetadata:
+    def __init__(self, name: str, retention_seconds: int | None):
+        self.name = name
+        self.soft_delete_policy = type("SoftDeletePolicy", (), {"retention_duration_seconds": retention_seconds})()
+
+
 class FakeClient:
     def __init__(self, gcs: FakeGcs):
         self.gcs = gcs
 
     def bucket(self, name: str) -> FakeBucket:
         return self.gcs.bucket(name)
+
+    def get_bucket(self, name: str, timeout=None, retry=None) -> FakeBucketMetadata:
+        if self.gcs.bucket_read_error is not None:
+            raise self.gcs.bucket_read_error
+        return FakeBucketMetadata(name, self.gcs.soft_delete_seconds.get(name, 0))

@@ -469,3 +469,32 @@ async def test_gcs_each_version_listing_page_has_a_bounded_time_and_retry_budget
     assert {c["timeout"] for c in listings} == {VERSION_LIST_TIMEOUT_SECONDS}
     assert all(c["retry"] is not None and c["retry"].timeout == VERSION_LIST_RETRY_SECONDS for c in listings)
     assert VERSION_LIST_TIMEOUT_SECONDS <= 30 and VERSION_LIST_RETRY_SECONDS <= 60
+
+
+# How long the provider keeps data deleted from a bucket recoverable (GCS soft delete). Destroy
+# Storage discloses it rather than implying deleted bytes are erased at once.
+
+
+@pytest.mark.asyncio
+async def test_gcs_reports_the_buckets_soft_delete_retention(gcs):
+    adapter, fake = gcs
+    fake.soft_delete_seconds["bk"] = 7 * 24 * 3600
+
+    assert await adapter.soft_delete_retention_seconds("gs://bk/") == 7 * 24 * 3600
+    assert await adapter.soft_delete_retention_seconds("gs://other/") == 0
+
+
+@pytest.mark.asyncio
+async def test_gcs_an_unreadable_soft_delete_policy_raises_rather_than_reading_as_none(gcs):
+    adapter, fake = gcs
+    fake.bucket_read_error = Forbidden("denied")
+
+    with pytest.raises(Forbidden):
+        await adapter.soft_delete_retention_seconds("gs://bk/")
+
+
+@pytest.mark.asyncio
+async def test_s3_deleted_versions_are_not_kept_recoverable(s3):
+    """S3 has no soft delete: a deleted object version is gone."""
+    adapter, _fake = s3
+    assert await adapter.soft_delete_retention_seconds("s3://bk/") == 0

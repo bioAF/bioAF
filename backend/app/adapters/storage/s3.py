@@ -745,6 +745,10 @@ class S3StorageProvider(StorageProvider):
             read, close = body.read, body.close
         return await asyncio.to_thread(read_exact, read, close, uri=identity.uri, expected_size=identity.size_bytes)
 
+    async def soft_delete_retention_seconds(self, uri: str) -> int:
+        # S3 has no soft delete: a deleted object version is gone.
+        return 0
+
     async def get_bucket_info(self, uri: str) -> dict:
         if self.is_local:
             # The local filesystem store has no object versioning.

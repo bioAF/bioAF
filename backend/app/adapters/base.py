@@ -626,6 +626,14 @@ class StorageProvider(ABC):
         whose size differs, raises ObjectChanged. Blocking reads run off the event loop."""
         raise NotImplementedError
 
+    async def soft_delete_retention_seconds(self, uri: str) -> int:
+        """How long the provider keeps data deleted from this container recoverable (and stored).
+
+        0 when deletion is final (S3 versions, a filesystem). A policy that cannot be read raises; it
+        is never reported as 0.
+        """
+        raise NotImplementedError
+
     async def get_bucket_info(self, uri: str) -> dict:
         """Return coarse container-level info (e.g. ``{"versioning_enabled": bool}``).
 

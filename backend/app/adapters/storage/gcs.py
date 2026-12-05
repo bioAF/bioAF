@@ -684,6 +684,12 @@ class GcsStorageProvider(StorageProvider):
             read, close = self._gcs_generation_reader(identity, creds)
         return await asyncio.to_thread(read_exact, read, close, uri=identity.uri, expected_size=identity.size_bytes)
 
+    async def soft_delete_retention_seconds(self, uri: str) -> int:
+        if self.is_local:
+            return 0
+        creds = await self._get_credentials()
+        return await asyncio.to_thread(self._gcs_soft_delete_retention_seconds, uri, creds)
+
     async def get_bucket_info(self, uri: str) -> dict:
         if self.is_local:
             # The local filesystem store has no object versioning.
@@ -1192,6 +1198,19 @@ class GcsStorageProvider(StorageProvider):
         if content_type is not None:
             kwargs["content_type"] = content_type
         return blob.generate_signed_url(**kwargs)
+
+    def _gcs_soft_delete_retention_seconds(self, uri: str, creds) -> int:
+        """The bucket's soft-delete retention; GCS applies 7 days to a bucket created without a policy."""
+        from google.cloud.storage.retry import DEFAULT_RETRY
+
+        bucket_name, _ = self._parse_uri(uri)
+        bucket = self._get_gcs_client(creds).get_bucket(
+            bucket_name,
+            timeout=VERSION_LIST_TIMEOUT_SECONDS,
+            retry=DEFAULT_RETRY.with_timeout(VERSION_LIST_RETRY_SECONDS),
+        )
+        policy = bucket.soft_delete_policy
+        return int(policy.retention_duration_seconds or 0) if policy is not None else 0
 
     def _gcs_get_bucket_info(self, uri: str, creds) -> dict:
         bucket_name, _ = self._parse_uri(uri)

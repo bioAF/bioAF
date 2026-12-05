@@ -448,6 +448,9 @@ class NfsStorageProvider(StorageProvider):
             return ContainerObservation(presence=ContainerPresence.NOT_MOUNTED)
         return ContainerObservation(presence=ContainerPresence.PRESENT, limits=("identity",))
 
+    async def soft_delete_retention_seconds(self, uri: str) -> int:
+        return 0
+
     async def get_bucket_info(self, uri: str) -> dict:
         # A filesystem store has no object versioning.
         return {"versioning_enabled": False}

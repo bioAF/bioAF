@@ -1385,6 +1385,20 @@ async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
         raise PartialEmptyError(deleted, exc) from exc
 
 
+async def _soft_delete_retention(bucket_name: str) -> int | None:
+    """The provider's recovery window for data deleted from this bucket; None when it cannot be read."""
+    from app.adapters.registry import get_storage_adapter
+
+    adapter = get_storage_adapter()
+    try:
+        return await adapter.soft_delete_retention_seconds(adapter.build_uri(bucket_name, ""))
+    except Exception as exc:  # noqa: BLE001 - unknown is disclosed as unknown, never as none
+        logger.info(
+            "Could not read the soft-delete policy of bucket %s (error_type=%s)", bucket_name, type(exc).__name__
+        )
+        return None
+
+
 def _step(key: str, label: str, state: str, detail: str | None = None) -> TerraformProgressEvent:
     return TerraformProgressEvent(
         event_type="step", message=label, extra={"key": key, "label": label, "state": state, "detail": detail}
@@ -1616,6 +1630,8 @@ async def destroy_storage(
     emptied = 0
     removed_outside = 0
     deleted_objects = 0
+    # How long the provider keeps the emptied buckets' deleted data recoverable; None: unknown.
+    retentions: list[int | None] = []
     for store, bucket_name in buckets:
         key, label = f"empty:{bucket_name}", f"Emptying {bucket_name}"
         report = reports[bucket_name]
@@ -1762,6 +1778,7 @@ async def destroy_storage(
         count = max(count, await _confirmed_deletions(session, bucket_name))
         deleted_objects += count
         logger.info("Emptied bucket %s (%d objects deleted)", bucket_name, count)
+        retentions.append(await _soft_delete_retention(bucket_name))
         await _mark_bucket_deleted(session, bucket_name)
         await session.commit()
         emptied += 1
@@ -1875,10 +1892,30 @@ async def destroy_storage(
     if removed_outside:
         summary += f" {removed_outside} had already been removed outside bioAF."
     summary += " A new deployment will create new buckets with new names."
+    known = [r for r in retentions if r is not None]
+    retention: int | None = None if len(known) < len(retentions) else max(known, default=0)
+    if retention is None:
+        summary += (
+            f" bioAF could not read the buckets' soft-delete policy, so {provider} may still keep deleted data "
+            "recoverable for a while."
+        )
+    elif retention > 0:
+        days = -(-retention // 86400)
+        summary += (
+            f" {provider} keeps deleted data recoverable for up to {days} day{'s' if days != 1 else ''} "
+            "under the buckets' soft-delete policy."
+        )
     yield TerraformProgressEvent(
         event_type="stack_complete",
         message=summary,
-        extra={"effects": {"emptied": emptied, "removed_outside": removed_outside, "deleted_objects": deleted_objects}},
+        extra={
+            "effects": {
+                "emptied": emptied,
+                "removed_outside": removed_outside,
+                "deleted_objects": deleted_objects,
+                "soft_delete_retention_seconds": retention,
+            }
+        },
     )
 
 

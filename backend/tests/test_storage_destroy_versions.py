@@ -1028,3 +1028,59 @@ async def test_the_activity_feed_names_the_storage_this_cloud_deployed(session, 
     await session.commit()
 
     assert await _feed_summaries(session, "infrastructure.storage_deployed") == [expected]
+
+
+async def _run_gcs_with_cloud(session, user_id, adapter):
+    await _config(session, cloud_provider="gcp")
+    return await _run(session, user_id, adapter)
+
+
+@pytest.mark.asyncio
+async def test_completion_discloses_how_long_google_cloud_keeps_deleted_data(session, deployed, gcs):
+    """GCS soft delete keeps deleted objects recoverable (7 days by default). The completion says so
+    instead of implying the bytes were erased at once."""
+    adapter, fake, scheme = gcs
+    _put(fake, "k", b"x")
+    fake.soft_delete_seconds[RAW] = 7 * 24 * 3600
+
+    events, _ = await _run_gcs_with_cloud(session, deployed.id, adapter)
+
+    done = events[-1]
+    assert done.event_type == "stack_complete", done.message
+    assert done.message.endswith(
+        "Google Cloud keeps deleted data recoverable for up to 7 days under the buckets' soft-delete policy."
+    )
+    assert done.extra["effects"]["soft_delete_retention_seconds"] == 7 * 24 * 3600
+
+
+@pytest.mark.asyncio
+async def test_completion_adds_nothing_when_no_bucket_keeps_deleted_data(session, deployed, store):
+    adapter, fake, scheme = store
+    _put(fake, "k", b"x")
+
+    events, _ = await _run(session, deployed.id, adapter)
+
+    done = events[-1]
+    assert done.event_type == "stack_complete", done.message
+    assert "recoverable" not in done.message
+    assert done.extra["effects"]["soft_delete_retention_seconds"] == 0
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_soft_delete_policy_is_disclosed_as_unknown_not_absent(session, deployed, gcs):
+    from google.api_core.exceptions import Forbidden
+
+    adapter, fake, scheme = gcs
+    _put(fake, "k", b"x")
+    fake.bucket_read_error = Forbidden("denied")
+
+    events, terraform_calls = await _run_gcs_with_cloud(session, deployed.id, adapter)
+
+    done = events[-1]
+    assert done.event_type == "stack_complete", done.message
+    assert terraform_calls == 1
+    assert done.message.endswith(
+        "bioAF could not read the buckets' soft-delete policy, so Google Cloud may still keep deleted data "
+        "recoverable for a while."
+    )
+    assert done.extra["effects"]["soft_delete_retention_seconds"] is None
