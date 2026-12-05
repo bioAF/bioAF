@@ -469,7 +469,8 @@ class S3StorageProvider(StorageProvider):
                 Config(
                     connect_timeout=VERSION_CALL_CONNECT_TIMEOUT_SECONDS,
                     read_timeout=VERSION_CALL_READ_TIMEOUT_SECONDS,
-                    retries={"max_attempts": VERSION_CALL_MAX_ATTEMPTS, "mode": "standard"},
+                    # total_max_attempts counts the first request; max_attempts would add that many retries.
+                    retries={"total_max_attempts": VERSION_CALL_MAX_ATTEMPTS, "mode": "standard"},
                 )
             )
         kwargs: dict = {"config": config}

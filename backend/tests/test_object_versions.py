@@ -412,32 +412,54 @@ def _capture_s3_client_configs(adapter, fake, monkeypatch) -> list:
     return configs
 
 
+def _attempts_until_failure(client, operation: str, call) -> int:
+    """Send a real botocore request whose every attempt S3 answers with 503; count the attempts."""
+    from botocore.awsrequest import AWSResponse
+
+    attempts = {"n": 0}
+
+    class Raw:
+        def stream(self, **_kw):
+            yield b"<Error><Code>SlowDown</Code></Error>"
+
+    def answer_503(request, **_kw):
+        attempts["n"] += 1
+        return AWSResponse(request.url, 503, {}, Raw())
+
+    client.meta.events.register(f"before-send.s3.{operation}", answer_503)
+    with pytest.raises(ClientError):
+        call()
+    return attempts["n"]
+
+
 @pytest.mark.asyncio
-async def test_s3_version_calls_have_explicit_time_and_retry_bounds(s3, monkeypatch):
+async def test_s3_version_calls_make_at_most_three_attempts_with_short_timeouts(s3, monkeypatch):
     """A slow or throttling S3 cannot hold one listing page or deletion batch (and the tracked
-    deletion unit around it) open for botocore's default 60 s timeouts times five attempts."""
+    deletion unit around it) open for botocore's default 60 s timeouts and repeated retries."""
+    import time as time_module
+
     from app.adapters.storage.s3 import (
         VERSION_CALL_CONNECT_TIMEOUT_SECONDS,
         VERSION_CALL_MAX_ATTEMPTS,
         VERSION_CALL_READ_TIMEOUT_SECONDS,
     )
 
-    adapter, fake = s3
-    fake.put("bk", "k", b"old")
-    fake.put("bk", "k", b"new")
-    configs = _capture_s3_client_configs(adapter, fake, monkeypatch)
+    adapter, _fake = s3
+    monkeypatch.setattr(time_module, "sleep", lambda _s: None)  # retry backoff, not under test
+    creds = {"aws_access_key_id": "AKIDEXAMPLE", "aws_secret_access_key": "secret"}
+    client = S3StorageProvider._get_s3_client(adapter, creds, bounded=True)
 
-    entries = await _all(adapter, "s3://bk/")
-    await adapter.delete_object_versions(entries)
+    listing = _attempts_until_failure(client, "ListObjectVersions", lambda: client.list_object_versions(Bucket="bk"))
+    batch = _attempts_until_failure(
+        client,
+        "DeleteObjects",
+        lambda: client.delete_objects(Bucket="bk", Delete={"Objects": [{"Key": "k", "VersionId": "v1"}]}),
+    )
 
-    assert len(configs) == 2
-    for config in configs:
-        assert config.connect_timeout == VERSION_CALL_CONNECT_TIMEOUT_SECONDS
-        assert config.read_timeout == VERSION_CALL_READ_TIMEOUT_SECONDS
-        assert config.retries == {"max_attempts": VERSION_CALL_MAX_ATTEMPTS, "mode": "standard"}
-    # About two minutes per call at most: 3 attempts x (10 s connect + 30 s read) plus backoff.
-    assert VERSION_CALL_MAX_ATTEMPTS * (VERSION_CALL_CONNECT_TIMEOUT_SECONDS + VERSION_CALL_READ_TIMEOUT_SECONDS) <= 120
-    assert fake.objects == {} and fake.noncurrent == []
+    assert VERSION_CALL_MAX_ATTEMPTS == 3
+    assert listing == batch == 3
+    assert client.meta.config.connect_timeout == VERSION_CALL_CONNECT_TIMEOUT_SECONDS == 10
+    assert client.meta.config.read_timeout == VERSION_CALL_READ_TIMEOUT_SECONDS == 30
 
 
 @pytest.mark.asyncio
