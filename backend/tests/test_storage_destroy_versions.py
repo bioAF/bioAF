@@ -770,3 +770,36 @@ async def test_a_readability_read_that_never_answers_is_bounded_and_stays_pendin
     assert events[-1].extra["category"] == "versions_refused"
     assert await _check_states(session) == ["pending"]
     assert (await _deleted_flags(session)) == {"slow": False}
+
+
+@pytest.mark.asyncio
+async def test_a_bucket_another_account_claims_right_after_the_ownership_check_is_never_deleted_from(
+    session, deployed, s3
+):
+    """The ownership check before a deletion unit and the provider call are not atomic. If another
+    AWS account claims the bucket name in between, S3 refuses the call (it names the installation's
+    account), nothing in the other account's bucket is deleted, and the stop says the bucket no
+    longer matches bioAF's records rather than blaming retention."""
+    adapter, fake, scheme = s3
+    await _config(session, aws_account_id="111111111111")
+    fake.owners[RAW] = "111111111111"
+    _put(fake, "k", b"theirs-after-replacement")
+    checks = {"n": 0}
+
+    async def claimed_right_after_the_unit_check(session, store, bucket):
+        checks["n"] += 1
+        if checks["n"] == 2:  # the check before the first deletion unit sees bioAF's bucket...
+            fake.owners[RAW] = "222222222222"  # ...and another account claims the name right after
+            return StoreReport(store, bucket, StoreHealth.AVAILABLE, "discovered")
+        ours = fake.owners[RAW] == "111111111111"
+        return StoreReport(store, bucket, StoreHealth.AVAILABLE if ours else StoreHealth.WRONG_OWNER, "discovered")
+
+    events, terraform_calls = await _run(session, deployed.id, adapter, inspect=claimed_right_after_the_unit_check)
+
+    error = events[-1]
+    assert error.event_type == "stack_error"
+    assert error.extra["category"] == "wrong_owner"
+    assert error.extra["effects"]["deleted_versions"] == 0
+    assert terraform_calls == 0
+    assert await _uploads_paused(session)
+    assert (RAW, "k") in fake.objects

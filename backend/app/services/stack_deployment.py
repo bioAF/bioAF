@@ -1362,10 +1362,14 @@ async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
                 return deleted
             if refused == listed:
                 # Everything still stored was refused: another pass would meet only those entries.
+                # A refusal can also mean the name now belongs to someone else (S3 refuses a call
+                # naming the wrong account): that is reported as lost ownership, not retention.
+                await _require_owned(session, store, bucket_name)
                 raise VersionsRefused(refused)
             if unknown and attempt < _EMPTY_PASSES - 1:
                 # A throttled or failing provider: pause before listing again (1, 2, 4 s).
                 await asyncio.sleep(min(2**attempt, 10))
+        await _require_owned(session, store, bucket_name)
         if refused:
             raise VersionsRefused(refused)
         raise StillNotEmpty(listed)

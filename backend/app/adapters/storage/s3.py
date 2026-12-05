@@ -606,13 +606,19 @@ class S3StorageProvider(StorageProvider):
         if self.is_local:
             return await asyncio.to_thread(local_version_page, self._local_fs(), uri_prefix)
         creds = await self._get_credentials()
-        return await asyncio.to_thread(self._s3_list_object_versions, uri_prefix, page_token, page_size, creds)
+        account_id = await self._account_id()
+        return await asyncio.to_thread(
+            self._s3_list_object_versions, uri_prefix, page_token, page_size, creds, account_id
+        )
 
     async def delete_object_versions(self, versions: list[ObjectVersion]) -> list[VersionDeleteResult]:
         if self.is_local:
             return await asyncio.to_thread(delete_local_versions, self._local_fs(), versions)
         creds = await self._get_credentials()
-        return await storage_workers.run("storage version delete", self._s3_delete_object_versions, versions, creds)
+        account_id = await self._account_id()
+        return await storage_workers.run(
+            "storage version delete", self._s3_delete_object_versions, versions, creds, account_id
+        )
 
     async def copy(
         self,
@@ -1202,12 +1208,13 @@ class S3StorageProvider(StorageProvider):
         return results
 
     def _s3_list_object_versions(
-        self, uri_prefix: str, page_token: str | None, page_size: int, creds
+        self, uri_prefix: str, page_token: str | None, page_size: int, creds, account_id: str | None = None
     ) -> ObjectVersionPage:
         """One ListObjectVersions page: versions (the null version included) and delete markers.
 
         The token is S3's own key/version-id marker pair, so a page continues after the last entry
-        it returned even when earlier entries have since been deleted.
+        it returned even when earlier entries have since been deleted. With the installation's
+        account ID, S3 refuses the call if another account now owns a bucket of this name.
         """
         import json
 
@@ -1216,6 +1223,8 @@ class S3StorageProvider(StorageProvider):
         if page_token:
             marker = json.loads(page_token)
             kwargs["KeyMarker"], kwargs["VersionIdMarker"] = marker["key"], marker["version"]
+        if account_id:
+            kwargs["ExpectedBucketOwner"] = account_id
         resp = self._get_s3_client(creds).list_object_versions(**kwargs)
         entries = [
             ObjectVersion(
@@ -1245,8 +1254,14 @@ class S3StorageProvider(StorageProvider):
     # Codes for a deletion S3 declined (Object Lock retention and legal hold answer AccessDenied).
     _REFUSED_CODES = frozenset({"AccessDenied", "InvalidRequest", "MethodNotAllowed", "InvalidArgument"})
 
-    def _s3_delete_object_versions(self, versions: list[ObjectVersion], creds) -> list[VersionDeleteResult]:
-        """DeleteObjects per bucket in batches of at most 1000, each entry by its exact VersionId."""
+    def _s3_delete_object_versions(
+        self, versions: list[ObjectVersion], creds, account_id: str | None = None
+    ) -> list[VersionDeleteResult]:
+        """DeleteObjects per bucket in batches of at most 1000, each entry by its exact VersionId.
+
+        With the installation's account ID, a bucket another account now owns under the same name
+        refuses the batch (AccessDenied), so nothing in it is deleted.
+        """
         from botocore.exceptions import ClientError
 
         results: dict[int, VersionDeleteResult] = {}
@@ -1261,6 +1276,7 @@ class S3StorageProvider(StorageProvider):
             bucket, key = self._parse_uri(v.uri)
             batches.setdefault(bucket, []).append((i, v, key, version_id))
         client = self._get_s3_client(creds)
+        owner = {"ExpectedBucketOwner": account_id} if account_id else {}
         for bucket, items in batches.items():
             for start in range(0, len(items), VERSION_PAGE_SIZE):
                 chunk = items[start : start + VERSION_PAGE_SIZE]
@@ -1268,6 +1284,7 @@ class S3StorageProvider(StorageProvider):
                     resp = client.delete_objects(
                         Bucket=bucket,
                         Delete={"Objects": [{"Key": k, "VersionId": vid} for _i, _v, k, vid in chunk], "Quiet": False},
+                        **owner,
                     )
                 except ClientError as e:
                     code, _status = self._error_code(e)

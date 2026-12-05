@@ -48,6 +48,14 @@ class FakeS3:
     # A whole-call error code for ListObjectVersions / DeleteObjects.
     list_error: str | None = None
     batch_error: str | None = None
+    # The AWS account owning each bucket. A call naming a different ExpectedBucketOwner is refused
+    # with 403 AccessDenied, as S3 does; a bucket absent here accepts any expected owner.
+    owners: dict[str, str] = field(default_factory=dict)
+
+    def _check_owner(self, bucket: str, expected: str | None, op: str) -> None:
+        owner = self.owners.get(bucket)
+        if expected is not None and owner is not None and owner != expected:
+            raise _error("AccessDenied", 403, op)
 
     def put(self, bucket, key, data: bytes, metadata=None, content_type=None, multipart=False) -> S3Object:
         etag = f'"{hashlib.md5(data).hexdigest()}{"-2" if multipart else ""}"'
@@ -277,9 +285,19 @@ class FakeS3:
         del self.objects[(Bucket, Key)]
         return {}
 
-    def list_object_versions(self, Bucket, Prefix="", MaxKeys=1000, KeyMarker=None, VersionIdMarker=None, **_kw):
+    def list_object_versions(
+        self,
+        Bucket,
+        Prefix="",
+        MaxKeys=1000,
+        KeyMarker=None,
+        VersionIdMarker=None,
+        ExpectedBucketOwner=None,
+        **_kw,
+    ):
         """Every version and delete marker, by key then newest first, paged by key/version marker."""
         self.calls.append(("list_object_versions", {"KeyMarker": KeyMarker, "VersionIdMarker": VersionIdMarker}))
+        self._check_owner(Bucket, ExpectedBucketOwner, "ListObjectVersions")
         if self.list_error:
             raise _error(self.list_error, 403 if self.list_error == "AccessDenied" else 500, "ListObjectVersions")
         rows: list[tuple[str, int, dict, bool]] = []
@@ -330,9 +348,10 @@ class FakeS3:
             resp["NextKeyMarker"], resp["NextVersionIdMarker"] = page[-1][0], page[-1][2]["VersionId"]
         return resp
 
-    def delete_objects(self, Bucket, Delete):
+    def delete_objects(self, Bucket, Delete, ExpectedBucketOwner=None):
         """Per-item results like S3: Deleted entries and Errors with a code; absent versions succeed."""
         self.calls.append(("delete_objects", {"Objects": list(Delete["Objects"])}))
+        self._check_owner(Bucket, ExpectedBucketOwner, "DeleteObjects")
         if self.batch_error:
             raise _error(self.batch_error, 403 if self.batch_error == "AccessDenied" else 500, "DeleteObjects")
         deleted, errors = [], []

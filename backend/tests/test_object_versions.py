@@ -30,7 +30,11 @@ def s3(mode_adapter_factory, monkeypatch):
     async def creds():
         return None
 
+    async def no_recorded_account():
+        return None
+
     monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_account_id", no_recorded_account)
     monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None: fake)
     return adapter, fake
 
@@ -366,3 +370,28 @@ async def test_gcs_ordinary_delete_and_listing_cannot_reach_stored_versions(gcs)
         await adapter.list_objects("gs://bk/", include_versions=True)
 
     assert len(await _all(adapter, "gs://bk/")) == len(before)
+
+
+@pytest.mark.asyncio
+async def test_s3_version_calls_never_reach_a_bucket_another_account_now_owns(s3, monkeypatch):
+    """Bucket names are global: a name bioAF confirmed can be deleted and claimed by another account
+    between the ownership check and a version call. Each call names the installation's account, so
+    S3 refuses it instead of listing or deleting someone else's data."""
+    adapter, fake = s3
+
+    async def installation_account():
+        return "111111111111"
+
+    monkeypatch.setattr(adapter, "_account_id", installation_account)
+    fake.owners["bk"] = "111111111111"
+    fake.put("bk", "k", b"ours")
+    entries = await _all(adapter, "s3://bk/")
+    assert len(entries) == 1
+
+    fake.owners["bk"] = "222222222222"  # replaced under the same name by another account
+
+    with pytest.raises(ClientError):
+        await adapter.list_object_versions("s3://bk/")
+    results = await adapter.delete_object_versions(entries)
+    assert [r.outcome for r in results] == [VersionDeleteOutcome.REFUSED]
+    assert ("bk", "k") in fake.objects
