@@ -61,9 +61,9 @@ MIXED_ACTIONS_PLAN_JSON: dict = {
             },
         },
         {
-            "address": "google_compute_instance.slurm_controller",
+            "address": "google_compute_instance.work_node",
             "type": "google_compute_instance",
-            "name": "slurm_controller",
+            "name": "work_node",
             "change": {
                 "actions": ["update"],
                 "before": {"machine_type": "n2-standard-4"},
@@ -151,7 +151,7 @@ def test_parse_mixed_actions():
 
     actions = {r["address"]: r["action"] for r in result["resources"]}
     assert actions["google_storage_bucket.terraform_state"] == "create"
-    assert actions["google_compute_instance.slurm_controller"] == "update"
+    assert actions["google_compute_instance.work_node"] == "update"
     assert actions["google_compute_instance.old_node"] == "delete"
 
 

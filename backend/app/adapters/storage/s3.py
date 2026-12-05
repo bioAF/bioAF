@@ -356,7 +356,7 @@ class S3StorageProvider(StorageProvider):
 
     def cli_auth_command(self, key_file: str) -> str:
         # S3 authenticates ambiently from the pod's instance profile / IRSA role,
-        # so there is no explicit CLI auth step (mirrors the NFS no-auth case).
+        # so there is no explicit CLI auth step.
         return ""
 
     def cli_copy_in(self, uri: str, local_path: str) -> str:

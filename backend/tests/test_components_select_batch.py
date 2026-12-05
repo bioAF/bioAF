@@ -82,7 +82,7 @@ async def test_unknown_key_returns_400_and_writes_nothing(client, admin_token, s
 
 @pytest.mark.asyncio
 async def test_stack_mismatched_key_returns_400(client, admin_token, session):
-    """T10: trying to queue a SLURM-only component on a Kubernetes stack is
+    """T10: trying to queue a catalog component the Kubernetes stack view does not offer is
     rejected. The wizard only shows stack-matched components, but a stale
     or hand-crafted request must be defended against.
     """
@@ -91,15 +91,15 @@ async def test_stack_mismatched_key_returns_400(client, admin_token, session):
 
     response = await client.post(
         "/api/components/select-batch",
-        json={"keys": ["slurm"]},
+        json={"keys": ["k8s_pipeline_pool"]},
         headers={"Authorization": f"Bearer {admin_token}"},
     )
 
     assert response.status_code == 400
-    assert "slurm" in response.text
+    assert "k8s_pipeline_pool" in response.text
 
     rows = await _rows(session)
-    assert rows.get("slurm", (False, "disabled"))[1] != "queued_for_infra"
+    assert rows.get("k8s_pipeline_pool", (False, "disabled"))[1] != "queued_for_infra"
 
 
 @pytest.mark.asyncio

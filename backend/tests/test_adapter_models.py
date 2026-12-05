@@ -1,6 +1,6 @@
 """Normalized BAL return models (Phase 2 keystone).
 
-These typed models are the contract a second backend (SLURM/NFS) is built to
+These typed models are the contract each backend is built to
 satisfy, instead of reverse-engineering the K8s adapter's dict shapes. Each
 model carries backend-neutral normalized fields plus an opaque
 ``provider_details`` dict for backend-specific extras (pod names, md5 hashes,

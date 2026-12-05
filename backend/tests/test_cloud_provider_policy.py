@@ -96,9 +96,13 @@ def test_resolve_returns_policy_default_when_no_override(seam):
 def test_resolve_valid_override_wins():
     # An explicit override equal to the cloud default is honored.
     assert cp.resolve("gcp", "secrets", "gcp") == "gcp"
-    # A cloud-agnostic backend (NFS storage, used by SLURM on any cloud) is valid.
-    assert cp.resolve("gcp", "storage", "nfs") == "nfs"
-    assert cp.resolve("aws", "storage", "nfs") == "nfs"
+    assert cp.resolve("aws", "storage", "s3") == "s3"
+
+
+def test_resolve_refuses_the_removed_filesystem_storage_backend():
+    for cloud in ("gcp", "aws"):
+        with pytest.raises(cp.InvalidBackendError):
+            cp.resolve(cloud, "storage", "nfs")
 
 
 def test_resolve_empty_override_is_treated_as_unset():
@@ -130,16 +134,15 @@ def test_resolve_unknown_seam_raises():
 # --- valid_backends / is_valid_combo --------------------------------------------
 
 
-def test_valid_backends_includes_default_and_agnostic():
-    assert cp.valid_backends("gcp", "storage") == frozenset({"gcs", "nfs"})
-    assert cp.valid_backends("aws", "storage") == frozenset({"s3", "nfs"})
-    # A substrate seam with no cloud-agnostic option is exactly the cloud default.
+def test_valid_backends_are_exactly_the_cloud_default():
+    assert cp.valid_backends("gcp", "storage") == frozenset({"gcs"})
+    assert cp.valid_backends("aws", "storage") == frozenset({"s3"})
     assert cp.valid_backends("gcp", "secrets") == frozenset({"gcp"})
 
 
 def test_is_valid_combo():
     assert cp.is_valid_combo("gcp", "storage", "gcs") is True
-    assert cp.is_valid_combo("gcp", "storage", "nfs") is True
+    assert cp.is_valid_combo("gcp", "storage", "nfs") is False
     assert cp.is_valid_combo("gcp", "storage", "s3") is False
     assert cp.is_valid_combo("aws", "secrets", "aws") is True
     assert cp.is_valid_combo("aws", "secrets", "gcp") is False
@@ -179,11 +182,11 @@ async def test_resolve_backend_unset_cloud_uses_gcp_policy(monkeypatch):
 @pytest.mark.asyncio
 async def test_resolve_backend_threads_per_seam_override(monkeypatch):
     async def fake_get_many(session, keys):
-        # gcp install, storage overridden to the cloud-agnostic NFS backend.
-        return {"storage_backend": "nfs"}
+        # gcp install, storage explicitly set to its own default.
+        return {"storage_backend": "gcs"}
 
     monkeypatch.setattr(PlatformConfigService, "get_many", fake_get_many)
-    assert await cp.resolve_backend(object(), "storage") == "nfs"
+    assert await cp.resolve_backend(object(), "storage") == "gcs"
 
 
 @pytest.mark.asyncio
@@ -252,11 +255,11 @@ async def test_load_resolved_backends_caches_aws(monkeypatch):
 @pytest.mark.asyncio
 async def test_load_resolved_backends_honors_valid_override(monkeypatch):
     async def fake_get_many(session, keys):
-        return {"storage_backend": "nfs"}
+        return {"storage_backend": "gcs"}
 
     monkeypatch.setattr(PlatformConfigService, "get_many", fake_get_many)
     await cp.load_resolved_backends(object())
-    assert cp.backend_for("storage") == "nfs"
+    assert cp.backend_for("storage") == "gcs"
     cp.reset_resolved_backends()
 
 

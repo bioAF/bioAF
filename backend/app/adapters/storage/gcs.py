@@ -372,7 +372,7 @@ class GcsStorageProvider(StorageProvider):
     def cli_copy_out_contents(self, local_dir: str, uri: str) -> str:
         # `rsync` walks the directory itself, so no entry name is ever an operand to be re-read as
         # a pattern (a `DIR/*` glob made `a[1].txt` select `a1.txt`). Dotfiles are included, as on
-        # S3 and NFS. rsync skips two kinds of path (checked with cloud-sdk 593.0.0 and on
+        # S3. rsync skips two kinds of path (checked with cloud-sdk 593.0.0 and on
         # blackbird): a name ending in `#<digits>`, which the CLI would store under a shorter name,
         # is uploaded literally by `_VERIFIED_UPLOAD`; a path with CR or LF cannot be an object
         # name at all, so it is listed and the copy fails. Everything else is still copied first.

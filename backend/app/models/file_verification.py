@@ -51,8 +51,7 @@ class FileVerification(Base):
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     retryable: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    # The NFS protected copy this attempt owns, recorded before any I/O so cleanup can tell an orphan
-    # from an artifact in use.
+    # Unused: they held a filesystem-store protected copy. Kept so existing rows and migrations stay valid.
     artifact_uuid: Mapped[uuid_pkg.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     artifact_uri: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -62,7 +62,7 @@ def test_the_reference_dockerfile_is_the_gcs_rendering(tmp_path):
 
 def test_an_unknown_storage_target_is_refused(tmp_path):
     done = subprocess.run(
-        [sys.executable, "-m", "app.cli.render_scrna_image", "--storage", "nfs", "--output-dir", str(tmp_path / "x")],
+        [sys.executable, "-m", "app.cli.render_scrna_image", "--storage", "azure", "--output-dir", str(tmp_path / "x")],
         cwd=tmp_path,
         env={**os.environ, "PYTHONPATH": str(BACKEND)},
         capture_output=True,

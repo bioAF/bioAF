@@ -3,8 +3,7 @@
 The copy/sync/auth methods return shell text that init containers, sidecars, EXIT traps and build
 templates run. Their operands used to be interpolated bare, so an uploaded file named
 ``a$(id).fq`` ran ``id``. These tests run each generated command under ``/bin/sh`` with a recording
-``gcloud``/``gsutil``/``aws`` on PATH and compare the argv the CLI received; NFS commands run the
-real ``cp`` against a temporary mount root and compare bytes.
+``gcloud``/``gsutil``/``aws`` on PATH and compare the argv the CLI received.
 
 ``gcloud storage`` also reads ``*``, ``?`` and ``[`` in a source as a pattern (checked with
 ``google/cloud-sdk:slim`` 593.0.0: a literal ``a[1].txt`` selected ``a1.txt``); a character class
@@ -20,7 +19,6 @@ import subprocess
 import pytest
 
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.exceptions import ValidationError
 from app.platform.shell_args import ShellExpr
@@ -421,69 +419,3 @@ class TestCloudCopyCommandsContinued:
     def test_auth_key_path_is_one_argument(self, sh):
         sh.run(GcsStorageProvider().cli_auth_command("/secrets/my key.json"))
         assert sh.calls() == [["auth", "activate-service-account", "--key-file=/secrets/my key.json", "--quiet"]]
-
-
-class TestNfsCommands:
-    """NFS commands are executed for real: the mapped paths must move the bytes."""
-
-    @pytest.fixture
-    def nfs(self, tmp_path):
-        root = tmp_path / "mount root"
-        root.mkdir()
-        return NfsStorageProvider(root=str(root))
-
-    @pytest.mark.parametrize("name", ["a b$(touch PWNED).fq", "it's", "-rf", "x\ny"])
-    def test_copy_in_and_out_move_bytes_through_the_mapped_path(self, sh, nfs, tmp_path, name):
-        uri = f"file://working/uploads/{name}"
-        src = tmp_path / "local"
-        src.mkdir()
-        (src / "f").write_bytes(b"\x00\x01payload")
-        sh.run(nfs.cli_copy_out_file(str(src / "f"), uri))
-        sh.run(nfs.cli_copy_in(uri, str(tmp_path / "back")))
-        assert (tmp_path / "back").read_bytes() == b"\x00\x01payload"
-        assert sh.calls() == []  # no cloud CLI was involved
-
-    def test_sync_round_trip_moves_bytes_both_ways(self, sh, nfs, tmp_path):
-        home = tmp_path / "home dir"
-        (home / "nb").mkdir(parents=True)
-        (home / "nb" / "a b.ipynb").write_bytes(b"{}")
-        (home / ".hidden").write_bytes(b"h")
-        out = nfs.sync_out_command(str(home), "file://working/notebooks/7/")
-        sh.run(out[2])
-        restored = tmp_path / "restored"
-        restored.mkdir()
-        sh.run(nfs.sync_in_command("file://working/notebooks/7/", str(restored))[2])
-        assert (restored / "nb" / "a b.ipynb").read_bytes() == b"{}"
-        assert (restored / ".hidden").read_bytes() == b"h"
-
-    def test_sync_in_tolerates_a_missing_prefix(self, sh, nfs, tmp_path):
-        dest = tmp_path / "empty"
-        dest.mkdir()
-        sh.run(nfs.sync_in_command("file://working/notebooks/never/", str(dest))[2])
-        assert os.listdir(dest) == []
-
-    def test_an_unmounted_root_is_a_failure_not_a_tolerated_empty_prefix(self, sh, tmp_path):
-        nfs = NfsStorageProvider(root=str(tmp_path / "not mounted"))
-        dest = tmp_path / "d"
-        dest.mkdir()
-        for argv in (
-            nfs.sync_in_command("file://working/notebooks/7/", str(dest)),
-            nfs.sync_out_command(str(dest), "file://working/notebooks/7/"),
-        ):
-            result = sh.run(argv[2], check=False)
-            assert result.returncode != 0
-            assert b"not mounted" in result.stderr
-
-    def test_traversal_is_refused_before_any_command_exists(self, nfs):
-        with pytest.raises(ValidationError):
-            nfs.sync_in_command("file://working/../../etc/", "/tmp/x")
-        with pytest.raises(ValidationError):
-            nfs.cli_copy_in("file://working/../x", "/tmp/x")
-
-    def test_contents_copy(self, sh, nfs, tmp_path):
-        outputs = tmp_path / "outputs"
-        outputs.mkdir()
-        (outputs / "$(touch PWNED)").write_bytes(b"1")
-        sh.run(nfs.cli_copy_out_contents(str(outputs), "file://results/projects/1/pipeline-runs/2/"))
-        landed = nfs._path("file://results/projects/1/pipeline-runs/2/$(touch PWNED)")
-        assert open(landed, "rb").read() == b"1"

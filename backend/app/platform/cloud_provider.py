@@ -38,9 +38,9 @@ DEFAULT_CLOUD_PROVIDER = "gcp"
 
 # cloud_provider -> {seam: default backend}. These are the substrate seams whose
 # backend is determined purely by the cloud, plus storage (which stage 2 decouples
-# from compute_stack so it too resolves from the cloud). The user-selectable
-# compute backend (kubernetes / slurm) is a workload choice, not cloud-derived, so
-# it is intentionally absent here. The gcp row must mirror each seam's current
+# from compute_stack so it too resolves from the cloud). The compute backend
+# (kubernetes) is a workload choice, not cloud-derived, so it is intentionally
+# absent here. The gcp row must mirror each seam's current
 # hard-default (see the module docstring's backward-compatibility note).
 POLICY: dict[str, dict[str, str]] = {
     "gcp": {
@@ -73,14 +73,6 @@ POLICY: dict[str, dict[str, str]] = {
     },
 }
 
-# Backends valid on ANY cloud for a seam, because the user selects them via the
-# workload choice rather than the cloud. SLURM compute stages on NFS regardless of
-# cloud, so nfs is a valid storage backend on every cloud (in addition to the
-# cloud's object-store default).
-CLOUD_AGNOSTIC_BACKENDS: dict[str, frozenset[str]] = {
-    "storage": frozenset({"nfs"}),
-}
-
 # The seams the policy governs. Both cloud rows define the same set.
 SEAMS: frozenset[str] = frozenset(POLICY[DEFAULT_CLOUD_PROVIDER])
 
@@ -108,10 +100,10 @@ def _require_seam(seam: str) -> None:
 
 
 def valid_backends(cloud_provider: str, seam: str) -> frozenset[str]:
-    """The backends valid for ``seam`` on ``cloud_provider`` (default + agnostic)."""
+    """The backends valid for ``seam`` on ``cloud_provider``: the cloud's own."""
     _require_cloud(cloud_provider)
     _require_seam(seam)
-    return frozenset({POLICY[cloud_provider][seam]}) | CLOUD_AGNOSTIC_BACKENDS.get(seam, frozenset())
+    return frozenset({POLICY[cloud_provider][seam]})
 
 
 def is_valid_combo(cloud_provider: str, seam: str, backend: str) -> bool:

@@ -17,7 +17,6 @@ import pytest
 from app.adapters.storage import gcs as gcs_module
 from app.adapters.storage import s3 as s3_module
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.exceptions import ValidationError
 
@@ -31,7 +30,6 @@ def _providers(tmp_path, monkeypatch):
     return [
         (GcsStorageProvider(org_slug="t"), "gs"),
         (S3StorageProvider(org_slug="t"), "s3"),
-        (NfsStorageProvider(root=str(tmp_path / "nfs")), "file"),
     ]
 
 

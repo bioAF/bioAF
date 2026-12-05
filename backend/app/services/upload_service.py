@@ -503,10 +503,9 @@ class UploadService:
     ) -> File:
         """Stream a file directly to storage without buffering the full content, then file it.
 
-        Builds the write URI via the adapter's backend-neutral resolve_uri so the
-        proxied upload path works on any storage backend (GCS, NFS, ...), not just
-        object stores (Phase 7). The checkpoint is recorded before the transfer; a filing failure
-        keeps the received bytes tracked and raises UploadReceivedNotFiled.
+        Builds the write URI via the adapter's backend-neutral resolve_uri so the proxied upload path
+        works on any storage backend (GCS, S3, local mode). The checkpoint is recorded before the
+        transfer; a filing failure keeps the received bytes tracked and raises UploadReceivedNotFiled.
         """
         from app.services.file_organization import validate_object_filename
         from app.services.storage_write_admission import require_store_usable, tracked_transfer

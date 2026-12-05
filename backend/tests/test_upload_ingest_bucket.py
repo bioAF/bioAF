@@ -281,8 +281,8 @@ async def test_simple_upload_routes_through_storage_adapter(client, admin_token,
 @pytest.mark.asyncio
 async def test_simple_upload_resolves_uri_via_adapter(client, admin_token, configured_ingest_bucket, session):
     """simple_upload builds its write URI through the adapter's resolve_uri
-    (backend-neutral), so the proxied upload path works on NFS as well as GCS
-    rather than hardcoding a gs:// URI (Phase 7)."""
+    (backend-neutral), so the proxied upload path works on any storage backend
+    rather than hardcoding a gs:// URI."""
     from app.adapters.models import StorageStore
 
     adapter = _storage_adapter()

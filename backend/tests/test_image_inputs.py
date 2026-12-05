@@ -120,13 +120,11 @@ def test_each_download_is_verified_where_it_is_fetched(entry):
 
 def test_storage_staging_images_are_the_recorded_pins():
     from app.adapters.storage.gcs import GcsStorageProvider
-    from app.adapters.storage.nfs import NfsStorageProvider
     from app.adapters.storage.s3 import S3StorageProvider
 
     recorded = {e["name"]: e["reference"] for e in IMAGES}
     assert GcsStorageProvider().staging_image() == recorded["cloud-sdk-slim"]
     assert S3StorageProvider().staging_image() == recorded["aws-cli"]
-    assert NfsStorageProvider().staging_image() == recorded["busybox"]
     assert (
         GcsStorageProvider().cloud_build_copy_step("gs://b/x", "/workspace/x")["name"]
         == recorded["cloud-builders-gsutil"]

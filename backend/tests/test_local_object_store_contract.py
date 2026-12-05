@@ -1,8 +1,8 @@
-"""One filesystem object-store contract, run against GCS local mode, S3 local mode and NFS.
+"""One filesystem object-store contract, run against GCS local mode and S3 local mode.
 
-The three adapters each carried their own copy of the same filesystem code, and the copies
+The adapters each carried their own copy of the same filesystem code, and the copies
 disagreed with the containment their own resolvers enforced: listing built its root by hand, so
-``gs://../`` and ``file://../`` listed files outside the object root, and a symlink to a file
+``gs://../`` listed files outside the object root, and a symlink to a file
 outside the root was listed with its target's size although reading it was refused. Listing also
 ignored ``recursive=False`` and returned one object for ``max_results=0``; a negative prefix length
 read the whole file; deleting an internal symlink deleted its target.
@@ -24,7 +24,6 @@ from app.adapters.models import StorageObjectNotFound
 from app.adapters.storage import gcs as gcs_module
 from app.adapters.storage import s3 as s3_module
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.exceptions import ValidationError
 
@@ -43,16 +42,14 @@ class Backend:
         return os.path.join(self.root, self.bucket, key)
 
 
-@pytest.fixture(params=["gcs", "s3", "nfs"])
+@pytest.fixture(params=["gcs", "s3"])
 def b(request, tmp_path, monkeypatch):
     monkeypatch.setenv("BIOAF_COMPUTE_MODE", "local")
     if request.param == "gcs":
         monkeypatch.setattr(gcs_module, "LOCAL_DATA_ROOT", str(tmp_path / "data"))
         return Backend("gcs", GcsStorageProvider(org_slug="t"), str(tmp_path / "data" / "_objects"), "bkt")
-    if request.param == "s3":
-        monkeypatch.setattr(s3_module, "LOCAL_DATA_ROOT", str(tmp_path / "data"))
-        return Backend("s3", S3StorageProvider(org_slug="t"), str(tmp_path / "data" / "_objects"), "bkt")
-    return Backend("nfs", NfsStorageProvider(root=str(tmp_path / "data")), str(tmp_path / "data"), "working")
+    monkeypatch.setattr(s3_module, "LOCAL_DATA_ROOT", str(tmp_path / "data"))
+    return Backend("s3", S3StorageProvider(org_slug="t"), str(tmp_path / "data" / "_objects"), "bkt")
 
 
 @pytest.fixture

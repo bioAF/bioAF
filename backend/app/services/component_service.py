@@ -17,8 +17,7 @@ from app.runtime import spawn_event
 logger = logging.getLogger("bioaf.component_service")
 
 # Static component catalog definitions
-# Each entry may include a "compute_stack" field to indicate which stack it belongs to:
-# "kubernetes", "slurm", or absent for universal components.
+# Each entry may include a "compute_stack" field ("kubernetes") or omit it for universal components.
 COMPONENT_CATALOG: dict[str, dict] = {
     # --- Kubernetes-native components ---
     "k8s_pipeline_pool": {
@@ -93,38 +92,12 @@ COMPONENT_CATALOG: dict[str, dict] = {
         "estimated_monthly_cost": "$50-$200",
         "provisioning_time_estimate": "~10 minutes",
     },
-    # --- SLURM-stack components ---
-    "slurm": {
-        "name": "SLURM HPC Cluster",
-        "description": "High-performance compute cluster with autoscaling for batch bioinformatics jobs",
-        "category": "compute",
-        "compute_stack": "slurm",
-        "dependencies": [],
-        "estimated_monthly_cost": "$200-$1,500",
-        "provisioning_time_estimate": "~15 minutes",
-    },
-    "filestore": {
-        "name": "Filestore NFS",
-        "description": "Managed NFS storage for shared file access across compute nodes and notebooks",
-        "category": "compute",
-        "compute_stack": "slurm",
-        "dependencies": ["slurm"],
-        "estimated_monthly_cost": "$200-$500",
-        "provisioning_time_estimate": "~10 minutes",
-    },
-    "jupyter": {
-        "name": "JupyterHub",
-        "description": "Managed Jupyter notebook environment with pre-built scRNA-seq kernels",
-        "category": "analysis",
-        "dependencies": ["slurm", "filestore"],
-        "estimated_monthly_cost": "$50-$200",
-        "provisioning_time_estimate": "~10 minutes",
-    },
     "rstudio": {
         "name": "RStudio Server",
-        "description": "Managed RStudio environment with Seurat and Bioconductor pre-installed",
+        "description": "Managed RStudio environment on Kubernetes with Seurat and Bioconductor pre-installed.",
         "category": "analysis",
-        "dependencies": ["slurm", "filestore"],
+        "compute_stack": "kubernetes",
+        "dependencies": ["k8s_interactive_pool"],
         "estimated_monthly_cost": "$50-$200",
         "provisioning_time_estimate": "~10 minutes",
     },
@@ -132,16 +105,18 @@ COMPONENT_CATALOG: dict[str, dict] = {
         "name": "Nextflow",
         "description": "Pipeline orchestration with nf-core/scrnaseq and custom workflow support",
         "category": "compute",
-        "dependencies": ["slurm"],
-        "estimated_monthly_cost": "$0 (uses SLURM compute)",
+        "compute_stack": "kubernetes",
+        "dependencies": ["k8s_pipeline_pool"],
+        "estimated_monthly_cost": "$0 (uses Kubernetes compute)",
         "provisioning_time_estimate": "~5 minutes",
     },
     "snakemake": {
         "name": "Snakemake",
-        "description": "Alternative pipeline orchestration with SLURM executor support",
+        "description": "Pipeline orchestration using Snakemake with Kubernetes executor support.",
         "category": "compute",
-        "dependencies": ["slurm"],
-        "estimated_monthly_cost": "$0 (uses SLURM compute)",
+        "compute_stack": "kubernetes",
+        "dependencies": ["k8s_pipeline_pool"],
+        "estimated_monthly_cost": "$0 (uses Kubernetes compute)",
         "provisioning_time_estimate": "~5 minutes",
     },
     "cellxgene": {

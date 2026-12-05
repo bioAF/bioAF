@@ -2,7 +2,7 @@
 
 A custom run's wrapper uploads ``/outputs`` to ``RunOutputLocationService.authorized_uri``; its QC
 must read from that same directory, for project-scoped runs as well as experiment-scoped ones.
-Database-backed, with a real filesystem storage adapter (NFS) so the read is a real read.
+Database-backed, with the GCS adapter in local mode (objects as files) so the read is a real read.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from app.adapters.storage.nfs import NfsStorageProvider
+from app.adapters.storage.gcs import GcsStorageProvider
 from app.models.component import PlatformConfig
 from app.models.custom_pipeline import CustomPipeline
 from app.models.custom_pipeline_version import CustomPipelineVersion
@@ -66,19 +66,28 @@ async def _custom_run(session, admin_user, *, scope: str, qc_template: str | Non
         pipeline_name="cp",
         status="completed",
         custom_pipeline_version_id=version.id,
-        parameters_json={"outdir": "file://res/elsewhere"},
+        parameters_json={"outdir": "gs://res/elsewhere"},
     )
     session.add(run)
     await session.flush()
     return run
 
 
+@pytest.fixture
+def local_storage(tmp_path, monkeypatch):
+    from app.adapters.storage import gcs
+    from app.settings_contract import ComputeMode
+
+    monkeypatch.setattr(gcs, "LOCAL_DATA_ROOT", str(tmp_path))
+    return GcsStorageProvider(org_slug="t", mode=ComputeMode.LOCAL)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["experiment", "project"])
-async def test_custom_qc_reads_metrics_from_the_runs_output_location(session, admin_user, tmp_path, scope):
+async def test_custom_qc_reads_metrics_from_the_runs_output_location(session, admin_user, local_storage, scope):
     session.add(PlatformConfig(key="results_bucket_name", value="res"))
     await session.flush()
-    storage = NfsStorageProvider(root=str(tmp_path))
+    storage = local_storage
     run = await _custom_run(session, admin_user, scope=scope)
     location = await RunOutputLocationService.authorized_uri(session, run, storage)
     metrics = {"my_metric": 7, "quality_rating": "good"}
@@ -93,15 +102,15 @@ async def test_custom_qc_reads_metrics_from_the_runs_output_location(session, ad
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["experiment", "project"])
-async def test_the_dashboard_reads_custom_metrics_with_no_bucket_configured(session, admin_user, tmp_path, scope):
-    """No results bucket setting: the location is the adapter's results store (here NFS), and the
+async def test_the_dashboard_reads_custom_metrics_with_no_bucket_configured(session, admin_user, local_storage, scope):
+    """No results bucket setting: the location is the adapter's results store, and the
     dashboard must still reach the custom extractor rather than return empty metrics."""
     from app.services.qc_dashboard_service import QCDashboardService
 
-    storage = NfsStorageProvider(root=str(tmp_path))
+    storage = local_storage
     run = await _custom_run(session, admin_user, scope=scope)
     location = await RunOutputLocationService.authorized_uri(session, run, storage)
-    assert location.startswith("file://results/")
+    assert location.startswith("gs://")
     await storage.write_text(f"{location}/qc_metrics.json", json.dumps({"my_metric": 7}))
 
     with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
@@ -113,7 +122,7 @@ async def test_the_dashboard_reads_custom_metrics_with_no_bucket_configured(sess
 @pytest.mark.asyncio
 @pytest.mark.parametrize("template", ["generic", "scrnaseq", "bulk_rnaseq", "atacseq", "chipseq"])
 async def test_a_project_scoped_custom_run_with_a_built_in_template_reads_its_own_directory(
-    session, admin_user, tmp_path, template
+    session, admin_user, local_storage, template
 ):
     """A custom pipeline version may pick a built-in QC template. Its cached metrics sit in the
     run's own directory, which for a project-scoped run is under the project, not `experiments/None`."""
@@ -121,7 +130,7 @@ async def test_a_project_scoped_custom_run_with_a_built_in_template_reads_its_ow
 
     session.add(PlatformConfig(key="results_bucket_name", value="res"))
     await session.flush()
-    storage = NfsStorageProvider(root=str(tmp_path))
+    storage = local_storage
     run = await _custom_run(session, admin_user, scope="project", qc_template=template)
     location = await RunOutputLocationService.authorized_uri(session, run, storage)
     assert "/projects/" in location
@@ -135,20 +144,22 @@ async def test_a_project_scoped_custom_run_with_a_built_in_template_reads_its_ow
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["experiment", "project"])
-async def test_plots_are_collected_from_the_runs_own_directory_and_keep_its_scope(session, admin_user, tmp_path, scope):
+async def test_plots_are_collected_from_the_runs_own_directory_and_keep_its_scope(
+    session, admin_user, local_storage, scope
+):
     from app.models.file import File
     from app.services.qc.templates import bulk_rnaseq
     from app.services.qc_dashboard_service import QCDashboardService
 
     session.add(PlatformConfig(key="results_bucket_name", value="res"))
     await session.flush()
-    storage = NfsStorageProvider(root=str(tmp_path))
+    storage = local_storage
     run = await _custom_run(session, admin_user, scope=scope, qc_template="bulk_rnaseq")
     location = await RunOutputLocationService.authorized_uri(session, run, storage)
     png, title, plot_type = bulk_rnaseq.MULTIQC_PLOTS[0]
     await storage.write_bytes(f"{location}/multiqc/star_salmon/{png}", b"\x89PNG")
     # A same-named plot in another run's directory is not this run's.
-    await storage.write_bytes(f"file://res/projects/0/pipeline-runs/{run.id}/multiqc/{png}", b"\x89PNG")
+    await storage.write_bytes(f"gs://res/projects/0/pipeline-runs/{run.id}/multiqc/{png}", b"\x89PNG")
 
     with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
         plots = await QCDashboardService._collect_plots(

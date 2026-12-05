@@ -17,19 +17,15 @@ from app.platform.platform_config_service import PlatformConfigService
 
 logger = logging.getLogger("bioaf.adapters.registry")
 
-VALID_COMPUTE_STACKS = ("kubernetes", "slurm")
-# Work-node and cellxgene backends are independent of compute_stack (a SLURM
-# compute stack can still run GCE work nodes / K8s cellxgene). Only one
-# implementation of each exists today; the config seam lets EC2 / others slot in
-# later. Defaults preserve today's choice when the config key is absent.
+VALID_COMPUTE_STACKS = ("kubernetes",)
+# Work-node and cellxgene backends are independent of compute_stack. Defaults
+# preserve today's choice when the config key is absent.
 VALID_WORK_NODE_BACKENDS = ("gce", "ec2")
 VALID_CELLXGENE_BACKENDS = ("kubernetes",)
 DEFAULT_WORK_NODE_BACKEND = "gce"
 DEFAULT_CELLXGENE_BACKEND = "kubernetes"
-# Storage is decoupled from compute_stack (Stage 2): it follows cloud_provider
-# (gcs on GCP, s3 on AWS) except SLURM, which stages on NFS regardless of cloud.
-# s3 (AWS) resolves to the S3StorageProvider (Stage 6a).
-VALID_STORAGE_BACKENDS = ("gcs", "nfs", "s3")
+# Storage follows cloud_provider: gcs on GCP, s3 on AWS.
+VALID_STORAGE_BACKENDS = ("gcs", "s3")
 
 # Serializes initialize_adapters so a concurrent or repeated startup call cannot
 # interleave the async read-then-assign of the singleton state.
@@ -59,19 +55,13 @@ def _create_compute_notebook_adapters(
     if compute_stack not in VALID_COMPUTE_STACKS:
         raise ValidationError(f"Unknown compute_stack '{compute_stack}'. Valid options: {VALID_COMPUTE_STACKS}")
 
-    if compute_stack == "kubernetes":
-        from app.adapters.compute.kubernetes import KubernetesComputeProvider
-        from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+    from app.adapters.compute.kubernetes import KubernetesComputeProvider
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 
-        return (
-            KubernetesComputeProvider(session_factory=session_factory),
-            KubernetesNotebookProvider(session_factory=session_factory),
-        )
-    else:
-        from app.adapters.compute.slurm import SlurmComputeProvider
-        from app.adapters.notebooks.slurm import SlurmNotebookProvider
-
-        return (SlurmComputeProvider(), SlurmNotebookProvider())
+    return (
+        KubernetesComputeProvider(session_factory=session_factory),
+        KubernetesNotebookProvider(session_factory=session_factory),
+    )
 
 
 def _create_storage_adapter(backend: str, session_factory=None) -> StorageProvider:
@@ -86,10 +76,6 @@ def _create_storage_adapter(backend: str, session_factory=None) -> StorageProvid
         from app.adapters.storage.gcs import GcsStorageProvider
 
         return GcsStorageProvider()
-    if backend == "nfs":
-        from app.adapters.storage.nfs import NfsStorageProvider
-
-        return NfsStorageProvider()
     if backend == "s3":
         from app.adapters.storage.s3 import S3StorageProvider
 
@@ -98,16 +84,11 @@ def _create_storage_adapter(backend: str, session_factory=None) -> StorageProvid
 
 
 def _resolve_storage_backend(compute_stack: str) -> str:
-    """Resolve the storage backend from compute_stack + cloud_provider.
+    """Resolve the storage backend from the cloud_provider policy (gcs on GCP, s3 on AWS).
 
-    SLURM compute stages on NFS on any cloud, so it pins nfs; otherwise storage
-    follows the cloud_provider policy (gcs on GCP, s3 on AWS), honoring a per-seam
-    ``storage_backend`` override. Reads the startup-loaded backend cache, so on a
-    GCP install (or an unloaded cache, i.e. local/test mode) kubernetes resolves to
-    gcs, exactly as before this decoupling.
+    Reads the startup-loaded backend cache, so on a GCP install (or an unloaded cache, i.e.
+    local/test mode) it resolves to gcs.
     """
-    if compute_stack == "slurm":
-        return "nfs"
     return backend_for("storage")
 
 

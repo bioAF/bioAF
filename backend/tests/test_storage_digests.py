@@ -20,7 +20,6 @@ import pytest
 from app.adapters.models import DIGEST_CHUNK_BYTES, ObjectChanged, ObjectIdentity, StorageObjectNotFound
 from app.adapters.storage.digest import ordered_md5
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.settings_contract import ComputeMode
 
@@ -309,13 +308,11 @@ async def test_gcs_stream_detects_a_replaced_generation(gcs):
         await gcs.stream_md5(identity)
 
 
-# --- filesystem stores (S3/GCS local mode and NFS) --------------------------------------------
+# --- filesystem stores (S3/GCS local mode) ---------------------------------------------------
 
 
-@pytest.fixture(params=["s3_local", "gcs_local", "nfs"])
+@pytest.fixture(params=["s3_local", "gcs_local"])
 def fs_adapter(request, monkeypatch, tmp_path):
-    if request.param == "nfs":
-        return NfsStorageProvider(root=str(tmp_path)), "file://raw/run/a.fastq.gz"
     monkeypatch.setenv("BIOAF_COMPUTE_MODE", "local")
     if request.param == "s3_local":
         from app.adapters.storage import s3 as s3_module

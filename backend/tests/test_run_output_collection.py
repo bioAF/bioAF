@@ -1,7 +1,7 @@
 """Collecting a run's outputs: discovery under its one authorized location, returning readable URIs.
 
 The monitor and the registration CLI pass the run's output URI to ``collect_outputs``. The local
-GCS/S3 modes and NFS used to treat that argument as a filesystem directory, ``os.path.isdir`` of a
+GCS/S3 modes used to treat that argument as a filesystem directory, ``os.path.isdir`` of a
 ``gs://`` string is False, and nothing was ever collected; the cloud modes listed it as a bare
 prefix, so run 1 also collected runs 10 and 100. And every consumer trusted a stored ``outdir``.
 
@@ -21,7 +21,6 @@ from app.settings_contract import ComputeMode
 from app.adapters.storage import gcs as gcs_module
 from app.adapters.storage import s3 as s3_module
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.exceptions import ValidationError
 from app.models.component import PlatformConfig
@@ -49,7 +48,6 @@ def _adapters(root):
     return {
         "gcs": GcsStorageProvider(org_slug="t"),
         "s3": S3StorageProvider(org_slug="t"),
-        "nfs": NfsStorageProvider(root=str(root / "nfs")),
     }
 
 
@@ -61,7 +59,7 @@ async def _seed(storage, bucket: str, run_key: str) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["gcs", "s3", "nfs"])
+@pytest.mark.parametrize("name", ["gcs", "s3"])
 async def test_collection_returns_every_object_under_the_run_and_they_read_back(local_root, name):
     storage = _adapters(local_root)[name]
     out = await _seed(storage, "results", "experiments/3/pipeline-runs/1")
@@ -81,7 +79,7 @@ async def test_collection_returns_every_object_under_the_run_and_they_read_back(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["gcs", "s3", "nfs"])
+@pytest.mark.parametrize("name", ["gcs", "s3"])
 async def test_collection_from_a_filesystem_path_is_refused(local_root, name):
     storage = _adapters(local_root)[name]
     work = local_root / "work"

@@ -144,7 +144,7 @@ def _spawn_stack(operation_id: int, make_events, role: str) -> None:
 
 
 class StackDeployRequest(BaseModel):
-    stack_type: str = "kubernetes"
+    stack_type: Literal["kubernetes"] = "kubernetes"
     compute_region: str | None = None
     compute_zone: str | None = None
 

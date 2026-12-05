@@ -12,8 +12,8 @@ Statuses (one current record per file, ``app/models/file_verification.py``):
 - ``waiting_expectation``: a source that may carry a checksum (a fetchngs CSV) is not resolved yet.
 - ``not_required``: the source was resolved and has no checksum; existence and size may authorize
   readiness.
-- ``queued`` / ``preparing`` / ``verifying``: required work is waiting, preparing a protected NFS
-  copy, or obtaining and comparing a digest.
+- ``queued`` / ``verifying``: required work is waiting, or obtaining and comparing a digest.
+  (``preparing`` is no longer entered; a record left in it is reclaimed like ``verifying``.)
 - ``verified``: the observation matches the expectation for the current object.
 - ``checksum_mismatch``: they differ; both are kept and the file stays unready.
 - ``failed``: an operational error prevented verification; ``error_code`` and ``retryable`` say why.
@@ -210,7 +210,7 @@ class FileVerificationService:
         Returns ``ready``, ``already_ready``, ``pending`` (the worker or discovery continues),
         ``checksum_mismatch``, or ``failed``. Only a metadata read happens here: an explicit MD5 is
         compared at once only against a trustworthy native digest of the final object; anything
-        else (no native digest, an NFS store needing a protected copy) is left queued for the worker.
+        else (no native digest) is left queued for the worker.
         """
         from app.adapters.registry import get_storage_adapter
         from app.services.file_service import FileService
@@ -234,8 +234,6 @@ class FileVerificationService:
         if record.status != QUEUED:
             return record.status
         adapter = get_storage_adapter()
-        if hasattr(adapter, "prepare_managed_copy"):
-            return "pending"
         uri = file.storage_uri or file.gcs_uri
         try:
             identity = await adapter.object_identity(uri)
@@ -280,10 +278,8 @@ class FileVerificationService:
                 record.lease_expires_at = None
             return record
         expected = record.expected_checksum
-        artifact_uuid, artifact_uri = record.artifact_uuid, record.artifact_uri
         record.expectation_revision = (record.expectation_revision or 1) + 1
         _reset_work(record)
-        record.artifact_uuid, record.artifact_uri = artifact_uuid, artifact_uri
         if expected is not None and destination.native_md5:
             record.observed_checksum = destination.native_md5
             record.observed_method = "provider"
@@ -332,10 +328,7 @@ class FileVerificationService:
             # The checksum requirement was resolved as "none"; only the readiness read failed.
             # Repeat that read (never checksum discovery, which this source may not have).
             return await FileVerificationService._retry_readiness(session, record)
-        artifact_uuid, artifact_uri = record.artifact_uuid, record.artifact_uri
         _reset_work(record)
-        # Keep the previous protected copy recorded so the next attempt removes it first.
-        record.artifact_uuid, record.artifact_uri = artifact_uuid, artifact_uri
         record.status = QUEUED if record.expected_checksum is not None else WAITING_EXPECTATION
         record.next_attempt_at = _now()
         await session.flush()
@@ -396,9 +389,6 @@ FAILURE_MESSAGES = {
     "object_missing": "The stored file could not be found.",
     "object_changed": "The stored file changed while it was being checked.",
     "storage_permission_denied": "bioAF is not allowed to read the stored file.",
-    "nfs_separation_unavailable": "Protected storage for checking files is not set up.",
-    "nfs_capacity_insufficient": "There is not enough storage space to check the file.",
-    "managed_copy_refused": "The file could not be copied safely for checking.",
     "verification_timeout": "Checking the file took too long.",
     "expectation_discovery_failed": "The supplied checksum could not be read.",
     "file_deleted": "The file was deleted before the check finished.",

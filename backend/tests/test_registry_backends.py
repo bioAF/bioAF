@@ -27,7 +27,6 @@ from app.adapters.registry import (
     reset_registry,
 )
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.adapters.work_nodes.gce import GCEWorkNodeProvider
 from app.platform import cloud_provider as cp
@@ -86,10 +85,6 @@ def test_storage_backend_factory_resolves_gcs():
     assert isinstance(_create_storage_adapter("gcs"), GcsStorageProvider)
 
 
-def test_storage_backend_factory_resolves_nfs():
-    assert isinstance(_create_storage_adapter("nfs"), NfsStorageProvider)
-
-
 def test_storage_backend_factory_resolves_s3():
     # s3 (POLICY aws -> s3) is the S3StorageProvider, implemented in Stage 6a.
     assert isinstance(_create_storage_adapter("s3"), S3StorageProvider)
@@ -98,11 +93,6 @@ def test_storage_backend_factory_resolves_s3():
 def test_unknown_storage_backend_raises():
     with pytest.raises(ValidationError):
         _create_storage_adapter("azure")
-
-
-def test_resolve_storage_backend_slurm_is_nfs():
-    # SLURM stages on NFS regardless of cloud; cloud_provider does not change it.
-    assert _resolve_storage_backend("slurm") == "nfs"
 
 
 def test_resolve_storage_backend_kubernetes_follows_cloud_provider_gcp():

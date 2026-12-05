@@ -12,7 +12,6 @@ from __future__ import annotations
 import pytest
 
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.platform.run_output_layout import (
     directory_prefix,
@@ -66,7 +65,6 @@ def _adapters(tmp_path):
     return [
         GcsStorageProvider(org_slug="t"),
         S3StorageProvider(org_slug="t"),
-        NfsStorageProvider(root=str(tmp_path)),
     ]
 
 
@@ -88,7 +86,7 @@ class TestUriWithin:
                 assert not uri_within(s, _uri(s, "res", f"nextflow-work/{neighbour}"), prefix)
 
     def test_another_bucket_or_scheme_does_not(self, tmp_path):
-        gcs, s3, nfs = _adapters(tmp_path)
+        gcs, s3 = _adapters(tmp_path)
         prefix = "gs://res/experiments/3/pipeline-runs/1"
         assert not uri_within(gcs, "gs://other/experiments/3/pipeline-runs/1/a", prefix)
         assert not uri_within(gcs, "gs://res-evil/experiments/3/pipeline-runs/1/a", prefix)

@@ -1,7 +1,7 @@
 """Provider capabilities: the typed contract for what a backend can do.
 
-Part of the BioAF Adapter Layer (BAL). Backends differ: a SLURM cluster has no
-live cost rate, an NFS mount cannot mint signed URLs, an on-prem install has no
+Part of the BioAF Adapter Layer (BAL). Backends differ: a local
+simulation has no live cost rate or signed URLs, an on-prem install has no
 managed billing. Rather than sniffing backend names or guessing from null
 fields, each adapter declares a ``ProviderCapabilities`` describing what it
 truly supports. The registry merges the active adapters into one capability
@@ -25,7 +25,7 @@ class ProviderCapabilities(BaseModel):
     flag is only True when a real implementation backs it (asserted by tests).
     """
 
-    # Compute (Kubernetes today; SLURM later)
+    # Compute
     cost_estimation: bool = False
     autoscaling: bool = False
     ssh_exec: bool = False
@@ -35,7 +35,7 @@ class ProviderCapabilities(BaseModel):
     # a backend that cannot answer leaves the Components page's preflight
     # "unverified" rather than blocking the operator.
     quota_introspection: bool = False
-    # Storage (GCS today; NFS later)
+    # Storage
     signed_url_upload: bool = False
     storage_tier_metrics: bool = False
     # Notebooks / visualization

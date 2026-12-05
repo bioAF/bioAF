@@ -4,7 +4,7 @@ The fit calculation in `cluster_quota` is pure; this is the seam that feeds it
 real numbers. It is on the compute provider because that is what owns node pools
 and autoscaling, and it is optional: a provider with no reader reports "unknown"
 rather than raising, so the Components page stays usable on backends that cannot
-answer (SLURM today, AWS until its reader lands).
+answer.
 
 Failing open is the rule everywhere here. A missing IAM role or a cloud API blip
 must degrade to "not verified", never to a blocked operator.
@@ -16,7 +16,8 @@ import pytest
 
 from app.settings_contract import ComputeMode
 from app.adapters.compute.kubernetes import KubernetesComputeProvider
-from app.adapters.compute.slurm import SlurmComputeProvider
+from app.adapters.base import ComputeProvider
+from tests.support.bare_providers import bare
 
 
 @pytest.fixture
@@ -48,12 +49,9 @@ def _fake_region(pairs):
 
 @pytest.mark.asyncio
 async def test_a_provider_without_a_reader_reports_unknown():
-    """SLURM has no quota concept. It must return None, not raise.
-
-    Every other method on this stub raises NotImplementedError; this one must
-    not, because the preflight calls it on every render.
-    """
-    assert await SlurmComputeProvider().get_regional_quotas() is None
+    """A backend with no quota concept must return None, not raise: the preflight calls it on
+    every render."""
+    assert await bare(ComputeProvider).get_regional_quotas() is None
 
 
 # -- the GCP reader ----------------------------------------------------------
@@ -143,7 +141,7 @@ def test_kubernetes_declares_quota_introspection(mode_adapter_factory):
 
 
 def test_a_stub_backend_does_not_declare_quota_introspection():
-    assert SlurmComputeProvider().capabilities().quota_introspection is False
+    assert bare(ComputeProvider).capabilities().quota_introspection is False
 
 
 # -- counting what a pool currently holds ------------------------------------

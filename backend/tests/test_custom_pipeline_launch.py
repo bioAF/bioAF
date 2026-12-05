@@ -1062,30 +1062,6 @@ async def test_a_local_emulator_with_no_bucket_uses_the_adapters_results_store(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["experiment", "project"])
-async def test_an_nfs_install_refuses_the_launch_before_submission(
-    session, admin_user, ready_env_version, project, experiment, tmp_path, scope
-):
-    """NFS names a results directory, but the Kubernetes job mounts no NFS, so nothing it copies
-    there is durable (a directory of that name may exist on the node's own disk). The launch is
-    refused like a missing results store, before anything is submitted."""
-    from app.adapters.storage.nfs import NfsStorageProvider
-    from app.exceptions import ValidationError as BioafValidationError
-
-    await _bucket_config(session)
-    root = tmp_path / "nfs"
-    root.mkdir()
-    storage = NfsStorageProvider(root=str(root))
-    _, version = await _create_pipeline_with_version(
-        session, admin_user, ready_env_version.id, entrypoint_command="true"
-    )
-    target = {"experiment": experiment} if scope == "experiment" else {"project": project}
-
-    with pytest.raises(BioafValidationError, match="NFS"):
-        _, adapter, _ = await _launch(session, admin_user, version, storage=storage, **target)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("scope", ["experiment", "project"])
 async def test_a_custom_variable_named_outdir_does_not_move_the_upload(
     session, admin_user, ready_env_version, project, experiment, tmp_path, scope
 ):

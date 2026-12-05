@@ -170,19 +170,6 @@
       "status": "pinned"
     },
     {
-      "name": "busybox",
-      "reference": "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
-      "amd64_digest": "sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f",
-      "source_owner": "Docker Official Images (busybox)",
-      "version": "BusyBox 1.36.1 (glibc)",
-      "kind": "staging",
-      "consumers": [
-        "backend/app/adapters/storage/nfs.py"
-      ],
-      "support_horizon": "Refreshed by review",
-      "status": "pinned"
-    },
-    {
       "name": "cloud-builders-gsutil",
       "reference": "gcr.io/cloud-builders/gsutil@sha256:042b68b3a7fdb7e1343639d2000931c556c745c2f0ec6896ea7fefc89d072e8b",
       "amd64_digest": "sha256:042b68b3a7fdb7e1343639d2000931c556c745c2f0ec6896ea7fefc89d072e8b",
