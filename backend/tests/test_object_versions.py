@@ -202,7 +202,6 @@ async def test_s3_an_entry_without_a_version_is_refused_never_deleted_untargeted
 @pytest.mark.asyncio
 async def test_s3_batches_stay_within_the_thousand_entry_limit(s3):
     adapter, fake = s3
-    fake.versioning = False
     for i in range(1001):
         fake.put("bk", f"k{i:04d}", b"x")
 
@@ -541,8 +540,7 @@ async def test_s3_a_null_version_is_deleted_only_while_it_holds_the_listed_bytes
 
     assert result.outcome is VersionDeleteOutcome.REFUSED
     assert fake.objects[("bk", "k")].data == b"someone else's bytes"
-    sent = [c for c in fake.calls if c[0] == "delete_objects"][-1][1]["Objects"]
-    assert sent == [{"Key": "k", "VersionId": "null", "ETag": listed.etag}]
+    assert not [c for c in fake.calls if c[0] == "delete_objects"]
 
 
 @pytest.mark.asyncio
@@ -556,3 +554,81 @@ async def test_s3_a_null_version_listed_without_an_etag_is_refused_never_deleted
 
     assert result.outcome is VersionDeleteOutcome.REFUSED
     assert ("bk", "k") in fake.objects
+
+
+def _null_marker(fake: FakeS3, key: str) -> None:
+    """A delete marker written while versioning was suspended: its version ID is ``null``."""
+    fake.markers.append(("bk", key, "null"))
+
+
+@pytest.mark.asyncio
+async def test_s3_null_entries_are_marked_as_not_bound_to_one_bucket_incarnation(s3):
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "plain", b"x")
+    fake.versioning = True
+    fake.put("bk", "versioned", b"y")
+    _null_marker(fake, "gone")
+
+    bound = {(e.uri.rsplit("/", 1)[-1], e.kind): e.incarnation_bound for e in await _all(adapter, "s3://bk/")}
+
+    assert bound == {
+        ("plain", ObjectVersionKind.OBJECT): False,
+        ("versioned", ObjectVersionKind.OBJECT): True,
+        ("gone", ObjectVersionKind.DELETE_MARKER): False,
+    }
+    assert all(e.modified_at is not None for e in await _all(adapter, "s3://bk/") if e.kind is ObjectVersionKind.OBJECT)
+
+
+@pytest.mark.asyncio
+async def test_s3_null_entries_still_as_listed_are_deleted(s3):
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "plain", b"x")
+    fake.versioning = True
+    _null_marker(fake, "gone")
+
+    results = await adapter.delete_object_versions(await _all(adapter, "s3://bk/"))
+
+    assert [r.outcome for r in results] == [VersionDeleteOutcome.DELETED] * 2
+    assert fake.objects == {} and fake.markers == []
+
+
+@pytest.mark.asyncio
+async def test_s3_a_null_object_replaced_by_identical_bytes_is_refused(s3):
+    """Matching contents do not prove it is the object bioAF listed: a replacement written later
+    has a later LastModified, and is kept."""
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "k", b"same bytes")
+    [listed] = await _all(adapter, "s3://bk/")
+
+    fake.objects.clear()
+    fake.put("bk", "k", b"same bytes")  # a replacement bucket's object: same key, same ETag
+
+    [result] = await adapter.delete_object_versions([listed])
+
+    assert fake.objects[("bk", "k")].etag == listed.etag
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert ("bk", "k") in fake.objects
+
+
+@pytest.mark.asyncio
+async def test_s3_a_null_marker_whose_key_now_holds_an_object_is_refused(s3):
+    """A listed null delete marker carries no contents to bind to. If the null version at the key
+    is now an object (for example in a recreated bucket), deleting ``null`` would remove those
+    bytes, so it is refused."""
+    adapter, fake = s3
+    _null_marker(fake, "k")
+    [listed] = await _all(adapter, "s3://bk/")
+    assert listed.kind is ObjectVersionKind.DELETE_MARKER
+
+    fake.markers.clear()
+    fake.versioning = False
+    fake.put("bk", "k", b"unrelated bytes")
+
+    [result] = await adapter.delete_object_versions([listed])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert fake.objects[("bk", "k")].data == b"unrelated bytes"
+    assert not [c for c in fake.calls if c[0] == "delete_objects"]

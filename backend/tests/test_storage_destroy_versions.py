@@ -1215,3 +1215,108 @@ async def test_a_same_account_replacement_right_after_the_ownership_check_keeps_
     assert error.extra["effects"]["deleted_versions"] == 0
     assert terraform_calls == 0
     assert fake.objects[(RAW, "k")].data == b"unrelated bytes in the replacement"
+
+
+def _legacy_null_entries(fake: FakeS3) -> None:
+    """A bucket used before versioning: a null object and a null delete marker, plus versioned objects."""
+    fake.versioning = False
+    _put(fake, "legacy", b"written before versioning")
+    fake.versioning = True
+    fake.markers.append((RAW, "hidden", "null"))
+    for key in ("a", "b", "c"):
+        _put(fake, key, key.encode())
+
+
+@pytest.mark.asyncio
+async def test_null_entries_are_deleted_last_one_at_a_time_each_right_after_an_ownership_check(session, deployed, s3):
+    adapter, fake, scheme = s3
+    _legacy_null_entries(fake)
+    trail: list = []
+    real = adapter.delete_object_versions
+
+    async def deleting(versions):
+        trail.append([(v.uri.rsplit("/", 1)[-1], v.incarnation_bound) for v in versions])
+        return await real(versions)
+
+    adapter.delete_object_versions = deleting
+
+    async def available(session, store, bucket):
+        trail.append("check")
+        return StoreReport(store, bucket, StoreHealth.AVAILABLE, "discovered")
+
+    events, terraform_calls = await _run(session, deployed.id, adapter, inspect=available)
+
+    assert events[-1].event_type == "stack_complete", events[-1].message
+    assert _stored(fake) == 0 and terraform_calls == 1
+    units = [i for i, t in enumerate(trail) if t != "check"]
+    null_units = [i for i in units if not trail[i][0][1]]
+    bound_units = [i for i in units if trail[i][0][1]]
+    assert {trail[i][0][0] for i in null_units} == {"legacy", "hidden"}
+    assert all(len(trail[i]) == 1 for i in null_units)
+    assert max(bound_units) < min(null_units)
+    assert all(trail[i - 1] == "check" for i in null_units)
+
+
+async def _replaced_right_after_the_null_unit_check(session, deployed, adapter, fake, replace):
+    """Run a destroy; the same account recreates the bucket right after the ownership check before
+    the first null-entry unit."""
+    checks = {"replaced": False}
+    real = adapter.delete_object_versions
+
+    async def deleting(versions):
+        if any(not v.incarnation_bound for v in versions):
+            assert checks["replaced"], "a null entry was deleted without the check that precedes it"
+        return await real(versions)
+
+    adapter.delete_object_versions = deleting
+
+    async def inspect(session, store, bucket):
+        if checks["replaced"]:
+            return StoreReport(store, bucket, StoreHealth.WRONG_OWNER, "discovered")
+        if fake.objects.keys() <= {(RAW, "legacy")} and not fake.noncurrent:
+            # Only null entries remain: this is the check before the first null unit.
+            replace()
+            checks["replaced"] = True
+        return StoreReport(store, bucket, StoreHealth.AVAILABLE, "discovered")
+
+    return await _run(session, deployed.id, adapter, inspect=inspect)
+
+
+@pytest.mark.asyncio
+async def test_a_recreated_buckets_object_with_the_same_bytes_is_not_deleted(session, deployed, s3):
+    adapter, fake, scheme = s3
+    fake.versioning = False
+    _put(fake, "legacy", b"identical bytes")
+    fake.versioning = True
+
+    def recreate():
+        fake.objects.clear()
+        fake.versioning = False
+        _put(fake, "legacy", b"identical bytes")  # same key, same ETag, written later
+
+    events, terraform_calls = await _replaced_right_after_the_null_unit_check(
+        session, deployed, adapter, fake, recreate
+    )
+
+    assert events[-1].extra["category"] == "wrong_owner"
+    assert terraform_calls == 0
+    assert fake.objects[(RAW, "legacy")].data == b"identical bytes"
+
+
+@pytest.mark.asyncio
+async def test_a_stale_null_marker_never_deletes_a_recreated_buckets_object(session, deployed, s3):
+    adapter, fake, scheme = s3
+    fake.markers.append((RAW, "legacy", "null"))
+
+    def recreate():
+        fake.markers.clear()
+        fake.versioning = False
+        _put(fake, "legacy", b"unrelated bytes")
+
+    events, terraform_calls = await _replaced_right_after_the_null_unit_check(
+        session, deployed, adapter, fake, recreate
+    )
+
+    assert events[-1].extra["category"] == "wrong_owner"
+    assert terraform_calls == 0
+    assert fake.objects[(RAW, "legacy")].data == b"unrelated bytes"

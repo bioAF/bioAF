@@ -11,10 +11,17 @@ from __future__ import annotations
 import hashlib
 import itertools
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from botocore.exceptions import ClientError
 
 _ids = itertools.count(1)
+_ticks = itertools.count(1)
+
+
+def _now() -> datetime:
+    """Strictly increasing whole-second times, as S3 reports LastModified."""
+    return datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=next(_ticks))
 
 
 def _error(code: str, status: int, op: str) -> ClientError:
@@ -28,6 +35,7 @@ class S3Object:
     content_type: str | None
     version_id: str | None
     etag: str
+    last_modified: datetime = field(default_factory=_now)
 
 
 @dataclass
@@ -70,6 +78,7 @@ class FakeS3:
         resp = {
             "ContentLength": len(obj.data),
             "ETag": obj.etag,
+            "LastModified": obj.last_modified,
             "Metadata": dict(obj.metadata),
             "ServerSideEncryption": "AES256",
         }
@@ -103,9 +112,19 @@ class FakeS3:
 
     # -- client surface ---------------------------------------------------------------------
 
-    def head_object(self, Bucket, Key, VersionId=None, IfMatch=None):
+    def head_object(self, Bucket, Key, VersionId=None, IfMatch=None, ExpectedBucketOwner=None):
         self.calls.append(("head_object", {"Key": Key, "VersionId": VersionId, "IfMatch": IfMatch}))
-        obj = self._find(Bucket, Key, VersionId)
+        self._check_owner(Bucket, ExpectedBucketOwner, "HeadObject")
+        if VersionId is not None and (Bucket, Key, VersionId) in self.markers:
+            # S3 answers a HEAD of a delete marker version with 405 and x-amz-delete-marker: true.
+            raise ClientError(
+                {
+                    "Error": {"Code": "405"},
+                    "ResponseMetadata": {"HTTPStatusCode": 405, "HTTPHeaders": {"x-amz-delete-marker": "true"}},
+                },
+                "HeadObject",
+            )
+        obj = self._version(Bucket, Key, VersionId) if VersionId is not None else self._find(Bucket, Key)
         if obj is None:
             raise _error("404", 404, "HeadObject")
         if IfMatch is not None and IfMatch != obj.etag:
@@ -314,7 +333,7 @@ class FakeS3:
         rows: list[tuple[str, int, dict, bool]] = []
 
         def seq(version_id):
-            return int(version_id[1:]) if version_id else 0
+            return int(version_id[1:]) if version_id and version_id != "null" else 0
 
         for (b, k), o in self.objects.items():
             if b == Bucket and k.startswith(Prefix):
@@ -322,7 +341,13 @@ class FakeS3:
                     (
                         k,
                         seq(o.version_id),
-                        {"Key": k, "VersionId": o.version_id or "null", "Size": len(o.data), "ETag": o.etag},
+                        {
+                            "Key": k,
+                            "VersionId": o.version_id or "null",
+                            "Size": len(o.data),
+                            "ETag": o.etag,
+                            "LastModified": o.last_modified,
+                        },
                         False,
                     )
                 )
@@ -332,7 +357,13 @@ class FakeS3:
                     (
                         k,
                         seq(o.version_id),
-                        {"Key": k, "VersionId": o.version_id or "null", "Size": len(o.data), "ETag": o.etag},
+                        {
+                            "Key": k,
+                            "VersionId": o.version_id or "null",
+                            "Size": len(o.data),
+                            "ETag": o.etag,
+                            "LastModified": o.last_modified,
+                        },
                         False,
                     )
                 )

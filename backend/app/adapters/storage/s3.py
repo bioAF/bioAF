@@ -1258,6 +1258,9 @@ class S3StorageProvider(StorageProvider):
                 size_bytes=v.get("Size"),
                 is_latest=bool(v.get("IsLatest")),
                 etag=v.get("ETag"),
+                modified_at=v.get("LastModified"),
+                # The null version ID names whatever null entry is at the key in any bucket of this name.
+                incarnation_bound=(v.get("VersionId") or "null") != "null",
             )
             for v in resp.get("Versions", [])
         ] + [
@@ -1266,6 +1269,8 @@ class S3StorageProvider(StorageProvider):
                 version=f"versionid:{m.get('VersionId') or 'null'}",
                 kind=ObjectVersionKind.DELETE_MARKER,
                 is_latest=bool(m.get("IsLatest")),
+                modified_at=m.get("LastModified"),
+                incarnation_bound=(m.get("VersionId") or "null") != "null",
             )
             for m in resp.get("DeleteMarkers", [])
         ]
@@ -1282,6 +1287,34 @@ class S3StorageProvider(StorageProvider):
         {"AccessDenied", "InvalidRequest", "MethodNotAllowed", "InvalidArgument", "PreconditionFailed"}
     )
 
+    def _null_still_as_listed(self, client, bucket: str, key: str, v: ObjectVersion, owner: dict) -> str:
+        """Read back the null version at ``key`` right before deleting it: ``same``, ``absent``,
+        ``changed`` or ``unknown``.
+
+        A listed object must still have its ETag and LastModified (a replacement with identical bytes
+        is written later, so its time differs); a listed delete marker must still be a marker (HEAD of
+        a marker version answers 405 with ``x-amz-delete-marker: true``).
+        """
+        from botocore.exceptions import ClientError
+
+        try:
+            head = client.head_object(Bucket=bucket, Key=key, VersionId="null", **owner)
+        except ClientError as e:
+            headers = e.response.get("ResponseMetadata", {}).get("HTTPHeaders", {}) or {}
+            status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if str(headers.get("x-amz-delete-marker", "")).lower() == "true":
+                return "same" if v.kind is ObjectVersionKind.DELETE_MARKER else "changed"
+            if status == 404 or _is_not_found(e):
+                return "absent"
+            return "unknown"
+        except Exception:  # noqa: BLE001 - no answer: nothing is known about the entry
+            return "unknown"
+        if v.kind is not ObjectVersionKind.OBJECT:
+            return "changed"
+        if head.get("ETag") != v.etag or v.modified_at is None or head.get("LastModified") != v.modified_at:
+            return "changed"
+        return "same"
+
     @staticmethod
     def _delete_entry(v: ObjectVersion, key: str, version_id: str) -> dict:
         entry = {"Key": key, "VersionId": version_id}
@@ -1295,10 +1328,13 @@ class S3StorageProvider(StorageProvider):
         """DeleteObjects per bucket in batches of at most 1000, each entry by its exact VersionId.
 
         With the installation's account ID, a bucket another account now owns under the same name
-        refuses the batch (AccessDenied), so nothing in it is deleted. A ``null`` object version is
-        deleted only while it still has the listed ETag: the null ID is the same in every bucket
-        incarnation of this name, so a different object at the key is refused (PreconditionFailed).
-        A null object version listed without an ETag is refused, never deleted unbound.
+        refuses the batch (AccessDenied), so nothing in it is deleted.
+
+        The ``null`` version ID is the same in every bucket incarnation of this name, so each null
+        entry is read back first (``_null_still_as_listed``) and then deleted on its own, an object
+        with the listed ETag as a condition. One that changed since the listing is refused and kept;
+        a null object listed without an ETag or time is refused, never deleted unbound. What remains
+        is the gap between that read-back and the delete call.
         """
         from botocore.exceptions import ClientError
 
@@ -1311,7 +1347,7 @@ class S3StorageProvider(StorageProvider):
                     version=v, outcome=VersionDeleteOutcome.REFUSED, reason="not_a_version"
                 )
                 continue
-            if version_id == "null" and v.kind is ObjectVersionKind.OBJECT and not v.etag:
+            if version_id == "null" and v.kind is ObjectVersionKind.OBJECT and not (v.etag and v.modified_at):
                 results[i] = VersionDeleteResult(
                     version=v, outcome=VersionDeleteOutcome.REFUSED, reason="unbound_null_version"
                 )
@@ -1320,51 +1356,63 @@ class S3StorageProvider(StorageProvider):
             batches.setdefault(bucket, []).append((i, v, key, version_id))
         client = self._get_s3_client(creds, bounded=True)
         owner = {"ExpectedBucketOwner": account_id} if account_id else {}
+        calls: list[tuple[str, list[tuple[int, ObjectVersion, str, str]]]] = []
         for bucket, items in batches.items():
-            for start in range(0, len(items), VERSION_PAGE_SIZE):
-                chunk = items[start : start + VERSION_PAGE_SIZE]
-                try:
-                    resp = client.delete_objects(
-                        Bucket=bucket,
-                        Delete={"Objects": [self._delete_entry(v, k, vid) for _i, v, k, vid in chunk], "Quiet": False},
-                        **owner,
+            bound = [item for item in items if item[3] != "null"]
+            calls += [(bucket, bound[s : s + VERSION_PAGE_SIZE]) for s in range(0, len(bound), VERSION_PAGE_SIZE)]
+            for i, v, key, vid in (item for item in items if item[3] == "null"):
+                state = self._null_still_as_listed(client, bucket, key, v, owner)
+                if state == "same":
+                    calls.append((bucket, [(i, v, key, vid)]))
+                elif state == "absent":
+                    results[i] = VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED)
+                elif state == "changed":
+                    results[i] = VersionDeleteResult(
+                        version=v, outcome=VersionDeleteOutcome.REFUSED, reason="changed_since_listing"
                     )
-                except ClientError as e:
-                    code, _status = self._error_code(e)
-                    outcome = (
-                        VersionDeleteOutcome.REFUSED if code in self._REFUSED_CODES else VersionDeleteOutcome.UNKNOWN
-                    )
-                    for i, v, _k, _vid in chunk:
-                        results[i] = VersionDeleteResult(version=v, outcome=outcome, reason=code or None)
-                    continue
-                except Exception as e:  # noqa: BLE001 - a lost answer: the effect is unknown
-                    for i, v, _k, _vid in chunk:
-                        results[i] = VersionDeleteResult(
-                            version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason=type(e).__name__
-                        )
-                    continue
-                by_entry = {(k, vid): (i, v) for i, v, k, vid in chunk}
-                for d in resp.get("Deleted", []):
-                    found = by_entry.pop((d.get("Key"), d.get("VersionId") or "null"), None)
-                    if found:
-                        results[found[0]] = VersionDeleteResult(version=found[1], outcome=VersionDeleteOutcome.DELETED)
-                for err in resp.get("Errors", []):
-                    found = by_entry.pop((err.get("Key"), err.get("VersionId") or "null"), None)
-                    if not found:
-                        continue
-                    code = err.get("Code") or ""
-                    if code in self._ABSENT_CODES:
-                        outcome = VersionDeleteOutcome.DELETED
-                    elif code in self._REFUSED_CODES:
-                        outcome = VersionDeleteOutcome.REFUSED
-                    else:
-                        outcome = VersionDeleteOutcome.UNKNOWN
-                    results[found[0]] = VersionDeleteResult(version=found[1], outcome=outcome, reason=code or None)
-                # S3 answered without naming an entry: its effect is unknown.
-                for i, v in by_entry.values():
+                else:
                     results[i] = VersionDeleteResult(
                         version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason="no_answer"
                     )
+        for bucket, chunk in calls:
+            try:
+                resp = client.delete_objects(
+                    Bucket=bucket,
+                    Delete={"Objects": [self._delete_entry(v, k, vid) for _i, v, k, vid in chunk], "Quiet": False},
+                    **owner,
+                )
+            except ClientError as e:
+                code, _status = self._error_code(e)
+                outcome = VersionDeleteOutcome.REFUSED if code in self._REFUSED_CODES else VersionDeleteOutcome.UNKNOWN
+                for i, v, _k, _vid in chunk:
+                    results[i] = VersionDeleteResult(version=v, outcome=outcome, reason=code or None)
+                continue
+            except Exception as e:  # noqa: BLE001 - a lost answer: the effect is unknown
+                for i, v, _k, _vid in chunk:
+                    results[i] = VersionDeleteResult(
+                        version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason=type(e).__name__
+                    )
+                continue
+            by_entry = {(k, vid): (i, v) for i, v, k, vid in chunk}
+            for d in resp.get("Deleted", []):
+                found = by_entry.pop((d.get("Key"), d.get("VersionId") or "null"), None)
+                if found:
+                    results[found[0]] = VersionDeleteResult(version=found[1], outcome=VersionDeleteOutcome.DELETED)
+            for err in resp.get("Errors", []):
+                found = by_entry.pop((err.get("Key"), err.get("VersionId") or "null"), None)
+                if not found:
+                    continue
+                code = err.get("Code") or ""
+                if code in self._ABSENT_CODES:
+                    outcome = VersionDeleteOutcome.DELETED
+                elif code in self._REFUSED_CODES:
+                    outcome = VersionDeleteOutcome.REFUSED
+                else:
+                    outcome = VersionDeleteOutcome.UNKNOWN
+                results[found[0]] = VersionDeleteResult(version=found[1], outcome=outcome, reason=code or None)
+            # S3 answered without naming an entry: its effect is unknown.
+            for i, v in by_entry.values():
+                results[i] = VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.UNKNOWN, reason="no_answer")
         return [results[i] for i in range(len(versions))]
 
     def _s3_copy(self, source_uri: str, dest_uri: str, creds) -> None:

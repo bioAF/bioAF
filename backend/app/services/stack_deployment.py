@@ -1337,17 +1337,29 @@ async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
         # Readability checks an earlier run could not answer are retried first.
         await _reconcile_files(adapter, bucket_name, deadline)
         listed = refused = 0
-        for attempt in range(_EMPTY_PASSES):
+        # Entries whose version could name an entry of a recreated bucket with this name (S3's null
+        # version) are deleted only once a pass finds nothing else, one per unit, each right after
+        # its own ownership check (the adapter also reads each back first). Turning to them does not
+        # use up a pass.
+        unbound_phase = False
+        attempt = 0
+        while attempt < _EMPTY_PASSES:
             pass_token = f"{operation_id or 0}:{uuid.uuid4().hex[:16]}"
-            listed, refused, unknown, token = 0, 0, 0, None
+            listed, refused, unknown, deferred, token = 0, 0, 0, 0, None
             while True:
                 page = await adapter.list_object_versions(uri_prefix, page_token=token)
                 listed += len(page.versions)
-                for at in range(0, len(page.versions), _DELETE_CHUNK):
+                bound = [e for e in page.versions if e.incarnation_bound]
+                unbound = [e for e in page.versions if not e.incarnation_bound]
+                units = [bound[at : at + _DELETE_CHUNK] for at in range(0, len(bound), _DELETE_CHUNK)]
+                if unbound_phase:
+                    units += [[e] for e in unbound]
+                else:
+                    deferred += len(unbound)
+                for chunk in units:
                     if _clock() > deadline:
                         raise EmptyingTimedOut()
                     await _require_owned(session, store, bucket_name)
-                    chunk = page.versions[at : at + _DELETE_CHUNK]
                     for result in await workers.track("delete and record", delete_and_record(chunk, pass_token)):
                         if result.outcome is VersionDeleteOutcome.DELETED:
                             deleted += 1
@@ -1367,8 +1379,13 @@ async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
             if listed == 0:
                 await session.flush()
                 return deleted
-            if refused == listed:
-                # Everything still stored was refused: another pass would meet only those entries.
+            attempted = listed - deferred
+            if attempted == 0:
+                # Only entries that wait for the end remain: delete them in the next pass.
+                unbound_phase = True
+                continue
+            if refused == attempted:
+                # Everything bioAF could delete was refused: another pass would meet only those entries.
                 # A refusal can also mean the name now belongs to someone else (S3 refuses a call
                 # naming the wrong account): that is reported as lost ownership, not retention.
                 await _require_owned(session, store, bucket_name)
@@ -1376,6 +1393,7 @@ async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
             if unknown and attempt < _EMPTY_PASSES - 1:
                 # A throttled or failing provider: pause before listing again (1, 2, 4 s).
                 await asyncio.sleep(min(2**attempt, 10))
+            attempt += 1
         await _require_owned(session, store, bucket_name)
         if refused:
             raise VersionsRefused(refused)

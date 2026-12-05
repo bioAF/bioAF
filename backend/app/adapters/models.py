@@ -456,9 +456,10 @@ class ObjectVersion(BaseModel):
     ``etag:`` observation, which cannot target a deletion. ``is_latest`` is the provider's answer
     at listing time: the entry a read of the key returns (or, for a marker, hides it).
 
-    ``etag`` is the listed content tag where the provider reports one. S3's ``versionid:null`` names
-    whatever unversioned object is at the key, in any bucket incarnation of that name, so its
-    deletion is bound to this tag.
+    ``etag`` and ``modified_at`` are what the provider listed for the entry, where it reports them.
+    ``incarnation_bound`` is False when ``version`` could name an entry of a different bucket with the
+    same name (S3's ``versionid:null``): the adapter reads such an entry back before deleting it, and
+    callers delete it only on its own, right after rechecking the bucket's ownership.
     """
 
     uri: str
@@ -467,6 +468,8 @@ class ObjectVersion(BaseModel):
     size_bytes: int | None = None
     is_latest: bool
     etag: str | None = None
+    modified_at: datetime | None = None
+    incarnation_bound: bool = True
 
 
 class ObjectVersionPage(BaseModel):
