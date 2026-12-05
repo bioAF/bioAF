@@ -33,6 +33,9 @@
 - **Abort** and **Cancel** are refused for a dataset that is active, awaiting approval, or deprecated,
   so they can no longer delete files a pipeline may be using. Aborting or failing an upload removes only that
   upload's own files.
+- A URL import's **Source MD5 URL** can point to an `MD5SUMS` listing of many files: bioAF uses the
+  line for the imported file and fails the import if the listing does not name it. Before, it always
+  used the first line, so such an import failed with an MD5 mismatch.
 - A reference file whose declared MD5 does not match, or whose stored bytes change or vanish before
   the dataset is saved, now fails the dataset with *bioAF could not confirm the stored reference
   file ...* instead of saving it.

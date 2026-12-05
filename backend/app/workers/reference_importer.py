@@ -320,15 +320,34 @@ class InMemoryManifest:
         return None
 
 
-def _parse_md5_file(body: bytes) -> str:
-    """Accept '<hex>' or '<hex>  <filename>' (md5sum output)."""
+_MD5_LINE = re.compile(r"^([0-9a-fA-F]{32})(?:\s+\*?(.+))?$")
+
+
+def _parse_md5_file(body: bytes, filename: str) -> str:
+    """The source's MD5 from an MD5 file: a bare ``<hex>``, one ``<hex>  <name>`` line (md5sum
+    output, whatever name it gives), or an ``MD5SUMS`` listing of many files, where the line naming
+    ``filename`` (by its last path part) is used and a listing that does not name it is refused."""
     text = body.decode("ascii", errors="replace").strip()
     if not text:
         raise ValidationError("The MD5 file is empty")
-    first = text.split()[0].lower()
-    if len(first) != 32 or not all(c in "0123456789abcdef" for c in first):
-        raise ValidationError(f"The MD5 file has no MD5 value: {text[:64]!r}")
-    return first
+    entries: list[tuple[str, str | None]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        match = _MD5_LINE.match(line)
+        if match is None:
+            raise ValidationError(f"The MD5 file has no MD5 value: {line[:64]!r}")
+        name = match.group(2)
+        entries.append((match.group(1).lower(), name.strip().rsplit("/", 1)[-1] if name else None))
+    if len(entries) == 1:
+        return entries[0][0]
+    named = {md5 for md5, name in entries if name == filename}
+    if len(named) == 1:
+        return named.pop()
+    if named:
+        raise ValidationError(f"The MD5 file lists {filename} more than once with different values")
+    raise ValidationError(f"The MD5 file lists {len(entries)} files but not {filename}")
 
 
 def _filename_from_url(url: str) -> str:
@@ -861,4 +880,4 @@ class ReferenceImporter:
                 body.extend(piece)
                 if len(body) > limit:
                     raise ValidationError("The MD5 file is too large to be an MD5 file")
-        return _parse_md5_file(bytes(body))
+        return _parse_md5_file(bytes(body), _filename_from_url(self._cfg.source_url))

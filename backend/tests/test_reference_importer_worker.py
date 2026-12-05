@@ -701,3 +701,55 @@ def test_extract_tar_gz_writes_each_member_as_its_own_blob():
     ]
     assert sorted(f.filename for f in result.files) == ["a.txt", "b.txt"]
     assert [e["status"] for e in callback.events][-1] == "finalizing"
+
+
+def _md5sums_run(listed: bytes):
+    import hashlib
+
+    from app.workers.reference_importer import ReferenceImporter
+
+    payload = b"GENCODE metadata body\n" * 2048
+    md5 = hashlib.md5(payload).hexdigest()
+    http = _FakeHttpClient(
+        {
+            "https://ftp.example.org/data/refs/gencode.v45.gtf.gz": _FakeResponse(
+                status_code=200, chunks=[payload], headers={"content-length": str(len(payload))}
+            ),
+            "https://ftp.example.org/data/refs/MD5SUMS": _FakeResponse(
+                status_code=200,
+                chunks=[listed.replace(b"{md5}", md5.encode())],
+                headers={"content-length": str(len(listed))},
+            ),
+        }
+    )
+    config = _make_config(source_md5_url="https://ftp.example.org/data/refs/MD5SUMS")
+    callback = _RecordingCallback()
+    return (
+        md5,
+        callback,
+        lambda: ReferenceImporter(config, http_client=http, storage=_FakeStorageClient(), callback=callback).run(),
+    )
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        b"af29b839827ee94a157d873e7cbca389  gencode.v45.2wayconspseudos.gff3.gz\n{md5}  gencode.v45.gtf.gz\n",
+        b"af29b839827ee94a157d873e7cbca389 *other.fa.gz\n{md5} *./release_45/gencode.v45.gtf.gz\n",
+    ],
+    ids=["md5sum-text", "md5sum-binary-with-path"],
+)
+def test_an_md5sums_listing_of_many_files_is_matched_by_the_source_file_name(listed):
+    md5, _callback, run = _md5sums_run(listed)
+    assert run().files[0].md5 == md5
+
+
+def test_an_md5sums_listing_that_does_not_name_the_source_file_fails_the_import():
+    _md5, callback, run = _md5sums_run(
+        b"af29b839827ee94a157d873e7cbca389  a.gtf.gz\nf5b159f2ac2e19da0928b134890348ff  b.gtf.gz\n"
+    )
+    with pytest.raises(Exception):
+        run()
+    failure = callback.events[-1]
+    assert failure["status"] == "failed"
+    assert "gencode.v45.gtf.gz" in failure["error_message"]
