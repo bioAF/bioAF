@@ -271,13 +271,18 @@ async def _settle_received_cancellation(cp: UploadCheckpoint, session: AsyncSess
 
 async def _abort_stream_session(cp: UploadCheckpoint) -> None:
     """A discarded import output may still have a provider upload session open (an S3 multipart
-    upload a crash or a failed abort left behind): abort it by its recorded id, then forget it."""
+    upload a crash or a failed abort left behind): abort it by its recorded id, and forget the id
+    only once storage confirms the session ended (or completed: its object is then removed as an
+    owned copy). Anything else raises, so settlement retries with backoff and keeps the id."""
     from app.adapters.registry import get_storage_adapter
     from app.services.reference_imports import STREAM_SESSION
 
     if cp.session_protocol != STREAM_SESSION or not cp.session_handle:
         return
-    await get_storage_adapter().cancel_upload_session(cp.source_uri, cp.session_handle)
+    status = await get_storage_adapter().cancel_upload_session(cp.source_uri, cp.session_handle)
+    if status.state not in (UploadSessionState.ENDED, UploadSessionState.COMPLETED):
+        # Storage has not confirmed it can accept nothing more: keep the handle and try again later.
+        raise ConnectionError(f"the provider upload session is still {status.state.value}")
     cp.session_protocol = None
     cp.session_handle = None
 

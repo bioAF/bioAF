@@ -127,7 +127,13 @@ class AdapterImportStorage(_Bridge):
         return self.inspect(uri)
 
     def abort_session(self, uri: str, handle: str) -> None:
-        self._call(self._adapter.cancel_upload_session(uri, handle))
+        """Abort an upload session an interrupted write left open. Returns only once storage confirms
+        it ended (or completed); otherwise raises, and the session stays recorded for settlement."""
+        from app.adapters.models import UploadSessionState
+
+        status = self._call(self._adapter.cancel_upload_session(uri, handle))
+        if status.state not in (UploadSessionState.ENDED, UploadSessionState.COMPLETED):
+            raise ConnectionError(f"An earlier upload of {uri} could not be confirmed ended yet")
 
     def inspect(self, uri: str) -> StoredOutput | None:
         from app.adapters.models import StorageObjectNotFound

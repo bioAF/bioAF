@@ -216,6 +216,7 @@ def _gcs_transport(received: bytearray):
 
     class Transport(requests.Session):
         is_mtls = False
+        finalized: list[str] = []
 
         def request(self, method, url, data=None, headers=None, timeout=None, **_k):
             if method == "POST":
@@ -223,6 +224,8 @@ def _gcs_transport(received: bytearray):
             payload = data.read() if hasattr(data, "read") else (data or b"")
             received.extend(payload)
             total = (headers or {}).get("content-range", "").rsplit("/", 1)[-1]
+            if method == "PUT" and total != "*":
+                self.finalized.append(total)  # a chunk that names the total length finalizes the object
             if total == "*":
                 return reply(308, headers={"Range": f"bytes=0-{len(received) - 1}"})
             import base64
@@ -416,3 +419,20 @@ async def test_a_forward_only_s3_upload_that_fails_mid_stream_is_aborted(mode_ad
         await adapter.upload_file("s3://refs/g.fa", Failing(b"x" * 40, step=4))
     assert "abort_multipart_upload" in [name for name, _ in calls]
     assert "complete_multipart_upload" not in [name for name, _ in calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actual", [b"abcdef", b"abc"])
+async def test_the_real_gcs_upload_refuses_a_stream_that_differs_from_its_declared_size(gcs_adapter, actual):
+    """The same exact-size contract as S3: a longer or shorter stream than declared publishes nothing
+    (the resumable session is never finalized), and every source byte is read, not left behind."""
+    from google.auth.credentials import AnonymousCredentials
+    from google.cloud import storage
+
+    received = bytearray()
+    transport = _gcs_transport(received)
+    client = storage.Client(project="p", credentials=AnonymousCredentials(), _http=transport)
+    with patch.object(gcs_adapter, "_get_gcs_client", return_value=client):
+        with pytest.raises(ValueError, match="declared"):
+            await gcs_adapter.upload_file("gs://refs/g.fa", _ShortReads(actual, step=2), size_bytes=4)
+    assert transport.finalized == []

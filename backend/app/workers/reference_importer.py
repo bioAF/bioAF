@@ -66,6 +66,10 @@ CHUNK_BYTES = 8 * 1024 * 1024
 MAX_MD5_SIDECAR_BYTES = 64 * 1024
 # One network read.
 _READ_BYTES = 64 * 1024
+# While a staging chunk fills, the lease (10 minutes) is renewed at least this often. A source may
+# send as slowly as it likes as long as it never stalls past the read timeout (60 s).
+HEARTBEAT_SECONDS = 60.0
+_monotonic = time.monotonic  # a seam for tests
 
 
 def _build_transient_network_exceptions() -> tuple[type[BaseException], ...]:
@@ -221,7 +225,10 @@ class ImportStorage(Protocol):
         size_bytes: int | None = None,
         on_session: Callable[[str], None] | None = None,
     ) -> StoredOutput | None: ...
-    def abort_session(self, uri: str, handle: str) -> None: ...
+    def abort_session(self, uri: str, handle: str) -> None:
+        """Returns only once storage confirms the session ended; raises otherwise."""
+        ...
+
     def inspect(self, uri: str) -> StoredOutput | None: ...
 
 
@@ -630,10 +637,16 @@ class ReferenceImporter:
             buffer = bytearray()
             offset = state.offset
             try:
+                renewed = _monotonic()
                 for piece in response.iter_bytes(_READ_BYTES):
                     if not piece:
                         continue
                     buffer.extend(piece)
+                    if _monotonic() - renewed >= HEARTBEAT_SECONDS:
+                        # A slow source still sending fills a chunk slower than the lease runs out:
+                        # renew while it fills (LeaseLost if another worker took the import over).
+                        self._manifest.heartbeat()
+                        renewed = _monotonic()
                     while len(buffer) >= cfg.chunk_bytes:
                         offset = self._commit(bytes(buffer[: cfg.chunk_bytes]), offset)
                         del buffer[: cfg.chunk_bytes]

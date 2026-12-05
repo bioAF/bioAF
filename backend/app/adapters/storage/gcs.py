@@ -856,7 +856,12 @@ class GcsStorageProvider(StorageProvider):
             blob.chunk_size = STREAM_UPLOAD_CHUNK_BYTES
             if not isinstance(file_obj, ForwardStream):
                 file_obj = ForwardStream(file_obj)
-        blob.upload_from_file(file_obj, content_type=content_type, rewind=seekable, size=size_bytes)
+        # A forward-only stream's declared size is enforced by ForwardStream (overrun and short end
+        # both raise before the session is finalized). Telling the SDK the size would make it stop at
+        # that many bytes and finalize, without reading what follows.
+        blob.upload_from_file(
+            file_obj, content_type=content_type, rewind=seekable, size=size_bytes if seekable else None
+        )
 
     def _gcs_upload_filename(self, uri: str, local_path: str, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)

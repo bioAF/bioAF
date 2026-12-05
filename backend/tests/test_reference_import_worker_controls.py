@@ -598,3 +598,41 @@ def test_an_output_upload_session_is_recorded_and_a_rerun_aborts_it_before_writi
     assert storage.open_sessions == {}
     assert [o.session for o in manifest.outputs()] == [None]
     assert _outputs(storage)[PREFIX + "genome.fa"] == data
+
+
+def test_a_slow_source_that_keeps_sending_renews_the_lease_while_a_chunk_fills(monkeypatch):
+    """1 KiB/s never stalls past the read timeout, but fills an 8 MiB chunk far slower than the
+    10-minute lease. The lease is renewed on a clock while bytes keep arriving."""
+    from app.workers import reference_importer
+    from app.workers.reference_importer import LeaseLost
+
+    clock = {"now": 0.0}
+    monkeypatch.setattr(reference_importer, "_monotonic", lambda: clock["now"])
+    lease = 600.0
+
+    class LeasedManifest(InMemoryManifest):
+        expires = lease
+
+        def heartbeat(self):
+            if clock["now"] > self.expires:
+                raise LeaseLost()
+            self.expires = clock["now"] + lease
+
+        def cancelled(self):
+            if clock["now"] > self.expires:
+                raise LeaseLost()  # the periodic job could have claimed it by now
+            return False
+
+    class Slow(_Resp):
+        def iter_bytes(self, chunk_size=None):
+            for i in range(0, len(self.body), 64 * 1024):
+                clock["now"] += 64.0  # 64 KiB at 1 KiB/s
+                yield self.body[i : i + 64 * 1024]
+
+    data = b"x" * (1024 * 1024)  # 16 minutes at 1 KiB/s, all within one 8 MiB chunk
+    manifest = LeasedManifest()
+    _r, storage, _e = _run(
+        _Script(Slow(200, data, {"content-length": str(len(data))})), manifest=manifest, chunk_bytes=8 * 1024 * 1024
+    )
+    assert manifest.state.download_complete
+    assert _outputs(storage)[PREFIX + "genome.fa"] == data
