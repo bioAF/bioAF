@@ -896,3 +896,69 @@ async def test_a_file_marked_lost_before_teardown_stays_marked_even_if_its_key_b
     assert events[-1].extra["category"] == "versions_refused"
     assert fake.objects[(RAW, "k")].data == b"retained"
     assert (await _deleted_flags(session)) == {"k": True}
+
+
+@pytest.mark.asyncio
+async def test_a_running_reference_import_holds_the_destroy_until_it_settles(session, deployed, s3, monkeypatch):
+    """A URL import writes into the references bucket from bioAF's own process and counts as a
+    writer until its operation settles. Through the real writer drain, Destroy Storage stops with
+    nothing deleted, new uploads paused and Terraform not run; once the import settles, running it
+    again empties the bucket and completes."""
+    import functools
+    import uuid
+
+    from app.services import stack_deployment, storage_write_admission
+
+    adapter, fake, scheme = s3
+    _put(fake, "k", b"reference bytes")
+    # The real drain, without its 30-second wait.
+    monkeypatch.setattr(storage_write_admission, "drain", functools.partial(storage_write_admission.drain, seconds=0))
+    op_id = str(uuid.uuid4())
+    await session.execute(
+        text(
+            "INSERT INTO reference_transfer_operations (id, organization_id, user_id, kind, state) "
+            "VALUES (:id, :org, :user, 'import', 'running')"
+        ).bindparams(id=op_id, org=deployed.organization_id, user=deployed.id)
+    )
+    await session.commit()
+
+    async def available(session, store, bucket):
+        return StoreReport(store, bucket, StoreHealth.AVAILABLE, "discovered")
+
+    async def run():
+        terraform = {"calls": 0}
+
+        async def tf(*a):
+            terraform["calls"] += 1
+            async for event in _destroy_ok(*a):
+                yield event
+
+        with (
+            patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
+            patch.object(storage_identity, "inspect_bucket", side_effect=available),
+            patch("app.services.stack_deployment._run_destroy", side_effect=tf),
+            patch("app.services.stack_deployment.asyncio.sleep", AsyncMock()),
+        ):
+            events = [e async for e in stack_deployment.destroy_storage(session, user_id=deployed.id)]
+        await session.commit()
+        return events, terraform["calls"]
+
+    held, terraform_calls = await run()
+
+    assert held[-1].event_type == "stack_error"
+    assert held[-1].extra["category"] == "uploads_in_progress"
+    assert "nothing was deleted" in held[-1].message.lower()
+    assert terraform_calls == 0
+    assert _stored(fake) == 1
+    assert await _uploads_paused(session)
+
+    await session.execute(
+        text("UPDATE reference_transfer_operations SET state = 'completed' WHERE id = :id").bindparams(id=op_id)
+    )
+    await session.commit()
+
+    done, terraform_calls = await run()
+
+    assert done[-1].event_type == "stack_complete", done[-1].message
+    assert terraform_calls == 1
+    assert _stored(fake) == 0
