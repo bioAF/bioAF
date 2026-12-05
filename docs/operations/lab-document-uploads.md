@@ -23,7 +23,7 @@ when an upload fails.
 - **Checksums, the same on every provider.** A document or version is saved only with the MD5 of
   exactly the bytes stored. Where storage reports a trustworthy MD5 when the upload lands (GCP), that
   is used. Where it does not (every AWS browser upload is multipart), bioAF reads the stored version
-  before saving: at once for a file up to 64 MiB, otherwise in the `lab-document-digests` job (every
+  before saving: at once for a file up to 64 MiB, otherwise in the `upload-digests` job (every
   minute, on its own schedule so it never delays upload settlement). Until then the page keeps
   confirming, and nothing is saved. No saved version ever waits for its checksum.
 - **Where versions are stored.** A new version is saved at

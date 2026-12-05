@@ -10,6 +10,7 @@ import { LoadingSpinner } from "@/components/shared/LoadingSpinner";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useResource } from "@/hooks/useResource";
 import { api } from "@/lib/api";
+import { finalizeReferenceImport } from "@/lib/references";
 import { clickableRow } from "@/lib/a11y";
 import { logError, loadFailureMessage } from "@/lib/errorReporting";
 import { ErrorState } from "@/components/shared/ErrorState";
@@ -128,7 +129,8 @@ export default function DataReferenceDetailPage() {
   async function handleFinalize() {
     setFinalizing(true);
     try {
-      await api.post(`/api/references/${id}/recover-finalize`);
+      // Keeps checking while bioAF reads the stored files' MD5s (upload_verifying).
+      await finalizeReferenceImport(Number(id));
       // Reload the reference so the badge and banner reflect the new
       // 'active' (or 'pending_approval') state without a manual refresh.
       await loadReference();

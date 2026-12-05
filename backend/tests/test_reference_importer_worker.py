@@ -62,61 +62,9 @@ class _FakeHttpClient:
         return self._responses[url]
 
 
-class _FakeBlob:
-    def __init__(self, bucket_name: str, name: str):
-        self.bucket_name = bucket_name
-        self.name = name
-        self.data = bytearray()
-        self.md5_hash: str | None = None
-        self.content_type: str | None = None
-        self.deleted = False
-        self.chunk_size: int | None = None
-
-    @property
-    def gcs_uri(self) -> str:
-        return f"gs://{self.bucket_name}/{self.name}"
-
-    def upload_from_file(self, fileobj, *, content_type=None, rewind=False, size=None):
-        if rewind:
-            fileobj.seek(0)
-        self.content_type = content_type
-        # Real GCS overwrites the object on every upload_from_file (a fresh
-        # resumable session). Mirror that so retry tests see the final
-        # body, not the concatenation of all attempts.
-        self.data = bytearray()
-        while True:
-            chunk = fileobj.read(64 * 1024)
-            if not chunk:
-                break
-            self.data.extend(chunk)
-
-    def delete(self):
-        self.deleted = True
-
-    def reload(self):
-        return None
-
-
-class _FakeBucket:
-    def __init__(self, name: str, store: "_FakeStorageClient"):
-        self.name = name
-        self._store = store
-
-    def blob(self, name: str) -> _FakeBlob:
-        if name not in self._store.blobs.setdefault(self.name, {}):
-            self._store.blobs[self.name][name] = _FakeBlob(self.name, name)
-        return self._store.blobs[self.name][name]
-
-    def list_blobs(self, prefix: str = ""):
-        return [b for n, b in self._store.blobs.get(self.name, {}).items() if n.startswith(prefix)]
-
-
-class _FakeStorageClient:
-    def __init__(self):
-        self.blobs: dict[str, dict[str, _FakeBlob]] = {}
-
-    def bucket(self, name: str) -> _FakeBucket:
-        return _FakeBucket(name, self)
+# The storage seam (stub swap, owner-approved 2026-12-04): objects with versions, create-only
+# chunk writes, pinned reads; ``blobs[bucket][key].data`` shows live objects as before.
+from tests.support.reference_imports import FakeImportStorage as _FakeStorageClient  # noqa: E402
 
 
 class _RecordingCallback:
@@ -179,7 +127,7 @@ def test_streams_source_url_into_single_gcs_blob_and_reports_progress():
     callback = _RecordingCallback()
 
     config = _make_config()
-    importer = ReferenceImporter(config, http_client=http, storage_client=storage, callback=callback)
+    importer = ReferenceImporter(config, http_client=http, storage=storage, callback=callback)
 
     result = importer.run()
 
@@ -242,7 +190,7 @@ def test_verifies_md5_when_source_md5_url_provided():
     config = _make_config(
         source_md5_url="https://ftp.example.org/data/refs/gencode.v45.gtf.gz.md5",
     )
-    importer = ReferenceImporter(config, http_client=http, storage_client=storage, callback=callback)
+    importer = ReferenceImporter(config, http_client=http, storage=storage, callback=callback)
 
     result = importer.run()
 
@@ -287,7 +235,7 @@ def test_reports_failed_when_md5_mismatches_and_no_blob_is_uploaded():
     config = _make_config(
         source_md5_url="https://ftp.example.org/data/refs/gencode.v45.gtf.gz.md5",
     )
-    importer = ReferenceImporter(config, http_client=http, storage_client=storage, callback=callback)
+    importer = ReferenceImporter(config, http_client=http, storage=storage, callback=callback)
 
     with pytest.raises(Exception):
         importer.run()
@@ -327,7 +275,7 @@ def test_extract_gzip_writes_decompressed_object_with_stripped_extension():
     storage = _FakeStorageClient()
     callback = _RecordingCallback()
     config = _make_config(extract_mode="gzip")
-    result = ReferenceImporter(config, http_client=http, storage_client=storage, callback=callback).run()
+    result = ReferenceImporter(config, http_client=http, storage=storage, callback=callback).run()
 
     blobs = storage.blobs["bioaf-references-test"]
     assert list(blobs.keys()) == ["annotation/gencode/v45/gencode.v45.gtf"]
@@ -375,7 +323,7 @@ def test_extract_tar_writes_each_member_as_its_own_blob():
     storage = _FakeStorageClient()
     callback = _RecordingCallback()
     config = _make_config(source_url=url, extract_mode="tar")
-    result = ReferenceImporter(config, http_client=http, storage_client=storage, callback=callback).run()
+    result = ReferenceImporter(config, http_client=http, storage=storage, callback=callback).run()
 
     bucket_blobs = storage.blobs["bioaf-references-test"]
     assert sorted(bucket_blobs.keys()) == [
@@ -409,7 +357,7 @@ def test_source_url_non_200_reports_failed_and_records_status_code():
     )
     storage = _FakeStorageClient()
     callback = _RecordingCallback()
-    importer = ReferenceImporter(_make_config(), http_client=http, storage_client=storage, callback=callback)
+    importer = ReferenceImporter(_make_config(), http_client=http, storage=storage, callback=callback)
 
     with pytest.raises(Exception):
         importer.run()
@@ -441,7 +389,7 @@ def test_passes_auth_header_to_source_request_when_provided():
     callback = _RecordingCallback()
     config = _make_config(auth_header="Bearer secret-token")
 
-    ReferenceImporter(config, http_client=http, storage_client=storage, callback=callback).run()
+    ReferenceImporter(config, http_client=http, storage=storage, callback=callback).run()
 
     # Find the source URL call
     src_calls = [c for c in http.calls if c[0] == config.source_url]
@@ -504,7 +452,7 @@ def test_resumes_with_range_header_after_connection_drop(monkeypatch):
     ReferenceImporter(
         _make_config(source_url=url),
         http_client=_Http(),
-        storage_client=storage,
+        storage=storage,
         callback=callback,
     ).run()
 
@@ -563,7 +511,7 @@ def test_falls_back_to_full_restart_when_server_ignores_range_header(monkeypatch
     ReferenceImporter(
         _make_config(source_url=url),
         http_client=_Http(),
-        storage_client=storage,
+        storage=storage,
         callback=callback,
     ).run()
 
@@ -619,7 +567,7 @@ def test_retries_when_source_connection_drops_mid_stream_then_succeeds(monkeypat
     importer = ReferenceImporter(
         _make_config(source_url=url),
         http_client=_RetryingHttp(),
-        storage_client=storage,
+        storage=storage,
         callback=callback,
     )
     importer.run()
@@ -664,7 +612,7 @@ def test_gives_up_after_max_retries_on_persistent_connection_drops(monkeypatch):
     importer = ReferenceImporter(
         _make_config(source_url=url),
         http_client=_AlwaysFlaky(),
-        storage_client=storage,
+        storage=storage,
         callback=callback,
     )
 
@@ -678,17 +626,21 @@ def test_gives_up_after_max_retries_on_persistent_connection_drops(monkeypatch):
     assert "peer closed connection" in (last.get("error_message") or "")
 
 
-def test_blob_chunk_size_is_set_so_uploads_stream_in_chunks_not_buffered_in_memory():
-    """For multi-gig downloads on the 512MB backend container, the GCS
-    upload must be chunked / resumable. Setting blob.chunk_size before
-    upload_from_file tells google-cloud-storage to PUT each chunk to GCS
-    as soon as it has chunk_size bytes, rather than buffering the entire
-    body in memory. Without this, large imports stall: the SDK
-    back-pressures the reader and progress callbacks stop firing well
-    before the body finishes."""
+def test_an_import_stages_in_bounded_chunks_and_never_buffers_a_whole_file_or_uses_local_disk(monkeypatch):
+    """Replaces the GCS chunk_size test (owner-approved 2026-12-04): the source is staged in
+    bounded chunks in object storage (no local tempfile), the output upload reads its source in
+    bounded pieces, and the staged chunks are removed once the output is stored."""
+    import tempfile
+
     from app.workers.reference_importer import ReferenceImporter
 
-    payload = b"x" * (2 * 1024 * 1024)  # 2 MB, plenty to verify the wiring
+    def no_local_disk(*_a, **_k):
+        raise AssertionError("an import must not stage on local disk")
+
+    for name in ("mkstemp", "NamedTemporaryFile", "TemporaryFile", "SpooledTemporaryFile", "mkdtemp"):
+        monkeypatch.setattr(tempfile, name, no_local_disk)
+
+    payload = bytes(range(256)) * (3 * 4096 + 17)  # ~3 MB
     http = _FakeHttpClient(
         {
             "https://ftp.example.org/data/refs/gencode.v45.gtf.gz": _FakeResponse(
@@ -700,16 +652,15 @@ def test_blob_chunk_size_is_set_so_uploads_stream_in_chunks_not_buffered_in_memo
     )
     storage = _FakeStorageClient()
     callback = _RecordingCallback()
-    importer = ReferenceImporter(_make_config(), http_client=http, storage_client=storage, callback=callback)
-
-    importer.run()
+    config = _make_config(chunk_bytes=1024 * 1024)
+    ReferenceImporter(config, http_client=http, storage=storage, callback=callback).run()
 
     blob = storage.blobs["bioaf-references-test"]["annotation/gencode/v45/gencode.v45.gtf.gz"]
-    assert blob.chunk_size is not None, "chunk_size must be set so the upload is chunked / resumable"
-    # GCS resumable chunk_size must be a multiple of 256 KiB; assert that
-    # and a sane minimum so a single chunk doesn't try to buffer many MB.
-    assert blob.chunk_size % (256 * 1024) == 0
-    assert 256 * 1024 <= blob.chunk_size <= 32 * 1024 * 1024
+    assert bytes(blob.data) == payload
+    assert storage.chunk_writes and all(size <= 1024 * 1024 for _uri, size in storage.chunk_writes)
+    assert 0 < storage.largest_upload_read <= 1024 * 1024
+    # Only the output remains: every staged chunk was removed.
+    assert list(storage.blobs["bioaf-references-test"]) == ["annotation/gencode/v45/gencode.v45.gtf.gz"]
 
 
 def test_extract_tar_gz_writes_each_member_as_its_own_blob():
@@ -741,7 +692,7 @@ def test_extract_tar_gz_writes_each_member_as_its_own_blob():
     storage = _FakeStorageClient()
     callback = _RecordingCallback()
     config = _make_config(source_url=url, extract_mode="tar.gz")
-    result = ReferenceImporter(config, http_client=http, storage_client=storage, callback=callback).run()
+    result = ReferenceImporter(config, http_client=http, storage=storage, callback=callback).run()
 
     bucket_blobs = storage.blobs["bioaf-references-test"]
     assert sorted(bucket_blobs.keys()) == [
@@ -750,3 +701,78 @@ def test_extract_tar_gz_writes_each_member_as_its_own_blob():
     ]
     assert sorted(f.filename for f in result.files) == ["a.txt", "b.txt"]
     assert [e["status"] for e in callback.events][-1] == "finalizing"
+
+
+def _md5sums_run(listed: bytes):
+    import hashlib
+
+    from app.workers.reference_importer import ReferenceImporter
+
+    payload = b"GENCODE metadata body\n" * 2048
+    md5 = hashlib.md5(payload).hexdigest()
+    http = _FakeHttpClient(
+        {
+            "https://ftp.example.org/data/refs/gencode.v45.gtf.gz": _FakeResponse(
+                status_code=200, chunks=[payload], headers={"content-length": str(len(payload))}
+            ),
+            "https://ftp.example.org/data/refs/MD5SUMS": _FakeResponse(
+                status_code=200,
+                chunks=[listed.replace(b"{md5}", md5.encode())],
+                headers={"content-length": str(len(listed))},
+            ),
+        }
+    )
+    config = _make_config(source_md5_url="https://ftp.example.org/data/refs/MD5SUMS")
+    callback = _RecordingCallback()
+    return (
+        md5,
+        callback,
+        lambda: ReferenceImporter(config, http_client=http, storage=_FakeStorageClient(), callback=callback).run(),
+    )
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        b"af29b839827ee94a157d873e7cbca389  gencode.v45.2wayconspseudos.gff3.gz\n{md5}  gencode.v45.gtf.gz\n",
+        b"af29b839827ee94a157d873e7cbca389 *other.fa.gz\n{md5} *./release_45/gencode.v45.gtf.gz\n",
+    ],
+    ids=["md5sum-text", "md5sum-binary-with-path"],
+)
+def test_an_md5sums_listing_of_many_files_is_matched_by_the_source_file_name(listed):
+    md5, _callback, run = _md5sums_run(listed)
+    assert run().files[0].md5 == md5
+
+
+def test_an_md5sums_listing_that_does_not_name_the_source_file_fails_the_import():
+    _md5, callback, run = _md5sums_run(
+        b"af29b839827ee94a157d873e7cbca389  a.gtf.gz\nf5b159f2ac2e19da0928b134890348ff  b.gtf.gz\n"
+    )
+    with pytest.raises(Exception):
+        run()
+    failure = callback.events[-1]
+    assert failure["status"] == "failed"
+    assert "gencode.v45.gtf.gz" in failure["error_message"]
+
+
+def test_a_refused_connection_to_the_md5_file_is_retried_like_the_download(monkeypatch):
+    """A source host that refuses some connections (seen live) must not fail an import after the
+    whole download: the MD5 file fetch retries transient network errors with the same backoff."""
+    import httpx
+
+    from app.workers import reference_importer
+
+    monkeypatch.setattr(reference_importer.time, "sleep", lambda _s: None)
+    md5, _callback, run = _md5sums_run(b"{md5}  gencode.v45.gtf.gz\n")
+    refusals = {"left": 2}
+    original = _FakeHttpClient.stream
+
+    def flaky(self, method, url, *, headers=None, follow_redirects=True):
+        if url.endswith("MD5SUMS") and refusals["left"]:
+            refusals["left"] -= 1
+            raise httpx.ConnectError("[Errno 111] Connection refused")
+        return original(self, method, url, headers=headers, follow_redirects=follow_redirects)
+
+    monkeypatch.setattr(_FakeHttpClient, "stream", flaky)
+    assert run().files[0].md5 == md5
+    assert refusals["left"] == 0

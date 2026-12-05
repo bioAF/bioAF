@@ -117,12 +117,34 @@ class FakeS3:
             self.before_publish()
         if IfNoneMatch == "*" and (Bucket, Key) in self.objects:
             raise _error("PreconditionFailed", 412, "PutObject")
-        data = Body if isinstance(Body, bytes) else Body.read()
+        data = bytes(Body) if isinstance(Body, (bytes, bytearray)) else Body.read()
         obj = self.put(Bucket, Key, data, Metadata, ContentType)
         resp = {"ETag": obj.etag}
         if obj.version_id:
             resp["VersionId"] = obj.version_id
         return resp
+
+    def upload_fileobj(self, Fileobj, Bucket, Key, ExtraArgs=None, Config=None, **_kw):
+        """boto3's managed upload: reads the source in pieces (never seeking a stream that cannot), and
+        publishes it multipart when it reaches 8 MiB, as boto3 does."""
+        extra = ExtraArgs or {}
+        self.calls.append(("upload_fileobj", {"Key": Key, "Config": Config, **extra}))
+        piece = getattr(Config, "multipart_chunksize", 8 * 1024 * 1024)
+        parts = []
+        while True:
+            chunk = Fileobj.read(piece)
+            if not chunk:
+                break
+            parts.append(chunk)
+        data = b"".join(parts)
+        self.put(
+            Bucket,
+            Key,
+            data,
+            extra.get("Metadata"),
+            extra.get("ContentType"),
+            multipart=len(data) >= 8 * 1024 * 1024,
+        )
 
     def get_object(self, Bucket, Key, VersionId=None, IfMatch=None, **kw):
         import io
@@ -172,7 +194,7 @@ class FakeS3:
         upload = self.uploads.get(UploadId)
         if upload is None or upload["key"] != (Bucket, Key):
             raise _error("NoSuchUpload", 404, "UploadPart")
-        data = Body if isinstance(Body, bytes) else Body.read()
+        data = bytes(Body) if isinstance(Body, (bytes, bytearray)) else Body.read()
         etag = f'"{hashlib.md5(data).hexdigest()}"'
         upload["parts"][PartNumber] = data
         upload.setdefault("etags", {})[PartNumber] = etag

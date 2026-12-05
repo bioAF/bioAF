@@ -41,6 +41,9 @@ class ReferenceDataset(Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="active")
     deprecation_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     superseded_by_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("reference_datasets.id"), nullable=True)
+    # The transfer operation that wrote this dataset's files (its token is in gcs_prefix). NULL for
+    # datasets created before operations were recorded, or registered without a transfer.
+    transfer_operation: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     organization = relationship("Organization")

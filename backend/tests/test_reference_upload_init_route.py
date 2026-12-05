@@ -4,14 +4,14 @@ Wraps ReferenceDataService.init_upload behind a FastAPI endpoint. Permission:
 `references:upload`. The browser uses the response to PUT bytes to GCS directly.
 """
 
-from unittest.mock import patch
-
 import pytest
 import pytest_asyncio
+from contextlib import nullcontext
+
+from tests.support.reference_transfers import stub_reference_store
 from sqlalchemy import text
 
 from app.services.auth_service import AuthService
-from app.services.reference_data_service import ReferenceDataService
 
 
 @pytest_asyncio.fixture
@@ -82,9 +82,16 @@ VALID_PAYLOAD = {
 }
 
 
+@pytest.fixture(autouse=True)
+def refs_store():
+    """The references bucket: stateful GCS-style sessions (stub-only swap, owner-approved 2026-12-04)."""
+    with stub_reference_store() as store:
+        yield store
+
+
 @pytest.mark.asyncio
 async def test_upload_init_happy_path(client, comp_bio_token, configured_refs_bucket):
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with nullcontext():
         response = await client.post(
             "/api/references/upload-init",
             json=VALID_PAYLOAD,
@@ -117,7 +124,7 @@ async def test_upload_init_rejects_bench(client, bench_token, configured_refs_bu
 
 @pytest.mark.asyncio
 async def test_upload_init_returns_409_on_duplicate(client, comp_bio_token, configured_refs_bucket):
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with nullcontext():
         # first call ok
         first = await client.post(
             "/api/references/upload-init",

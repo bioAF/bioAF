@@ -129,6 +129,13 @@ class UploadCheckpoint(Base):
     published_destinations: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     # MD5 bioAF read from the received object's pinned version (never the provider's own report).
     source_streamed_md5: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # A Reference Dataset output file (``purpose='reference'``): the dataset and the transfer
+    # operation it belongs to. ``filename`` is the file's path within the dataset; one checkpoint per
+    # (operation, file). Not foreign keys: the evidence outlives a cancelled or removed dataset row.
+    # NULL ``reference_operation`` is a checkpoint recorded before bindings existed: its ownership of
+    # anything beyond its own exact object is unknown.
+    reference_dataset_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reference_operation: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
@@ -148,4 +155,11 @@ class UploadCheckpoint(Base):
         Index("ix_upload_checkpoints_org_stage", "organization_id", "stage"),
         Index("uq_upload_checkpoints_file_uuid", "file_uuid", unique=True),
         Index("ix_upload_checkpoints_digest_due", "digest_due_at", postgresql_where=text("digest_due_at IS NOT NULL")),
+        Index(
+            "uq_upload_checkpoints_reference_output",
+            "reference_operation",
+            "filename",
+            unique=True,
+            postgresql_where=text("reference_operation IS NOT NULL"),
+        ),
     )

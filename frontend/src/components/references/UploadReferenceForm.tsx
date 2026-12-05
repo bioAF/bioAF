@@ -2,12 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
-import { uploadFileResumable } from "@/lib/resumableUpload";
-import type {
-  ReferenceDatasetListResponse,
-  ReferenceUploadInitRequest,
-  ReferenceUploadInitResponse,
-} from "@/lib/types";
+import { uploadReferenceFiles } from "@/lib/references";
+import type { ReferenceDatasetListResponse } from "@/lib/types";
 import { predictNextVersion } from "./referenceVersioning";
 import { Button } from "@/components/ui/Button";
 import { Field } from "@/components/ui/Field";
@@ -108,51 +104,28 @@ export function UploadReferenceForm({
     }
     setSubmitting(true);
 
-    const initBody: ReferenceUploadInitRequest = {
-      name,
-      version,
-      category,
-      scope,
-      source_url: sourceUrl || undefined,
-      description: description || undefined,
-      files: files.map((f) => ({
-        filename: f.name,
-        size_bytes: f.size,
-        content_type: f.type || undefined,
-      })),
-    };
-
-    let referenceId: number | null = null;
     try {
-      const init = await api.post<ReferenceUploadInitResponse>(
-        "/api/references/upload-init",
-        initBody,
+      const referenceId = await uploadReferenceFiles(
+        files,
+        {
+          name,
+          version,
+          category,
+          scope,
+          source_url: sourceUrl || undefined,
+          description: description || undefined,
+        },
+        {
+          onFileStart: (file) => updateProgress(file.name, { status: "uploading" }),
+          onFileProgress: (file, pct) =>
+            updateProgress(file.name, { uploaded: Math.round((file.size * pct) / 100) }),
+          onFileDone: (file) => updateProgress(file.name, { status: "done", uploaded: file.size }),
+        },
       );
-      referenceId = init.reference_id;
-
-      const slotByFilename = new Map(init.uploads.map((u) => [u.filename, u]));
-      for (const file of files) {
-        const slot = slotByFilename.get(file.name);
-        if (!slot) throw new Error(`Server did not return a session URL for ${file.name}`);
-        updateProgress(file.name, { status: "uploading" });
-        await uploadFileResumable(slot.session_url, file, {
-          onProgress: (uploaded) => updateProgress(file.name, { uploaded }),
-        });
-        updateProgress(file.name, { status: "done", uploaded: file.size });
-      }
-
-      await api.post(`/api/references/${referenceId}/upload-complete`);
       onCreated(referenceId);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Upload failed";
       setError(message);
-      if (referenceId != null) {
-        try {
-          await api.post(`/api/references/${referenceId}/abort`);
-        } catch {
-          // best-effort cleanup
-        }
-      }
     } finally {
       setSubmitting(false);
     }

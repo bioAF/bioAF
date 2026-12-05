@@ -45,8 +45,9 @@ UNANSWERED_BACKOFF = (
     timedelta(minutes=30),
 )
 NEEDS_RELEASE_AFTER = len(UNANSWERED_BACKOFF)
-# Categories whose writer bioAF could not settle: an administrator may release them.
-UNCONFIRMED = frozenset({"outcome_unknown"})
+# Categories whose writer bioAF could not settle: an administrator may release them. An imported
+# Reference Dataset output whose import operation cannot be found after a restart needs recovery.
+UNCONFIRMED = frozenset({"outcome_unknown", "recovery_required"})
 # An issued session whose handle was never recorded (the server stopped mid-issue).
 _HANDLE_GRACE = timedelta(minutes=10)
 
@@ -251,6 +252,7 @@ async def _settle_received_cancellation(cp: UploadCheckpoint, session: AsyncSess
     from app.services.storage_write_admission import StorageWritesPaused
 
     try:
+        await _abort_stream_session(cp)
         await _remove_owned_copies(cp, session)
     except StorageWritesPaused:
         cp.next_reconcile_at = _now() + timedelta(minutes=5)
@@ -265,6 +267,24 @@ async def _settle_received_cancellation(cp: UploadCheckpoint, session: AsyncSess
         return
     cp.reconcile_attempts = 0
     _settled(cp, "cancelled", _ended_category(cp))
+
+
+async def _abort_stream_session(cp: UploadCheckpoint) -> None:
+    """A discarded import output may still have a provider upload session open (an S3 multipart
+    upload a crash or a failed abort left behind): abort it by its recorded id, and forget the id
+    only once storage confirms the session ended (or completed: its object is then removed as an
+    owned copy). Anything else raises, so settlement retries with backoff and keeps the id."""
+    from app.adapters.registry import get_storage_adapter
+    from app.services.reference_imports import STREAM_SESSION
+
+    if cp.session_protocol != STREAM_SESSION or not cp.session_handle:
+        return
+    status = await get_storage_adapter().cancel_upload_session(cp.source_uri, cp.session_handle)
+    if status.state not in (UploadSessionState.ENDED, UploadSessionState.COMPLETED):
+        # Storage has not confirmed it can accept nothing more: keep the handle and try again later.
+        raise ConnectionError(f"the provider upload session is still {status.state.value}")
+    cp.session_protocol = None
+    cp.session_handle = None
 
 
 async def _referenced_elsewhere(session: AsyncSession, cp: UploadCheckpoint, uri: str) -> bool:
@@ -288,6 +308,22 @@ async def _referenced_elsewhere(session: AsyncSession, cp: UploadCheckpoint, uri
         )
     ) or await session.scalar(select(func.count(LabDocument.id)).where(LabDocument.storage_uri == uri))
     if documents:
+        return True
+    from app.models.reference_dataset import ReferenceDataset, ReferenceDatasetFile
+
+    # A reference file row of a saved dataset, or of any dataset other than this upload's own.
+    references = await session.scalar(
+        select(func.count(ReferenceDatasetFile.id))
+        .join(ReferenceDataset, ReferenceDataset.id == ReferenceDatasetFile.reference_dataset_id)
+        .where(
+            or_(ReferenceDatasetFile.storage_uri == uri, ReferenceDatasetFile.gcs_uri == uri),
+            or_(
+                ReferenceDataset.id != (cp.reference_dataset_id or -1),
+                ReferenceDataset.status.not_in(("uploading", "failed")),
+            ),
+        )
+    )
+    if references:
         return True
     other = await session.scalar(
         select(func.count(UploadCheckpoint.id)).where(
@@ -346,7 +382,8 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
         # observation, never by what an earlier pass saw), and the upload settles only once nothing
         # is readable; otherwise it stays cancelling and the next pass continues from what is there.
         _bucket, key = adapter.parse_uri(cp.source_uri)
-        if not key.startswith(_own_upload_prefix(cp)) or await _referenced_elsewhere(session, cp, cp.source_uri):
+        own = _own_upload_prefix(cp, key)
+        if own is None or not key.startswith(own) or await _referenced_elsewhere(session, cp, cp.source_uri):
             return
         for _ in range(_MAX_EXPOSED_VERSIONS):
             try:
@@ -360,13 +397,24 @@ async def _remove_owned_copies(cp: UploadCheckpoint, session: AsyncSession) -> N
         raise RuntimeError("Versions of a cancelled upload are still readable")
 
 
-def _own_upload_prefix(cp: UploadCheckpoint) -> str:
-    """The key prefix only this upload was ever given: a data file's intake path, or a Lab
-    Document's staging path in the working bucket."""
+def _own_upload_prefix(cp: UploadCheckpoint, key: str | None = None) -> str | None:
+    """The key prefix only this upload was ever given: a data file's intake path, a Lab Document's
+    staging path in the working bucket, or (a Reference Dataset file) its transfer operation's own
+    prefix, whose last segment is the operation token. None when ownership of anything beyond the
+    upload's own exact object is unknown (a reference checkpoint recorded before bindings existed,
+    or one whose object is not under its operation's prefix, such as a recovered historical file)."""
     if cp.purpose == "lab_document":
         from app.services.lab_document_upload_service import PREFIX
 
         return f"{PREFIX}/uploads/{cp.id}/"
+    if cp.purpose == "reference":
+        if not cp.reference_operation or key is None:
+            return None
+        marker = f"/{cp.reference_operation}/"
+        at = key.find(marker)
+        if at < 0 or not key.endswith(f"{marker}{cp.filename}"):
+            return None
+        return key[: at + len(marker)]
     return f"uploads/{cp.id}/"
 
 
@@ -444,7 +492,8 @@ async def release(
     cp = await session.get(UploadCheckpoint, upload_id, populate_existing=True)
     if cp is None or cp.organization_id != org_id:
         raise NotFoundError("Upload not found")
-    if cp.stage not in SETTLING_STAGES:
+    orphaned_output = cp.stage == "transferring" and cp.last_error_category == "recovery_required"
+    if cp.stage not in SETTLING_STAGES and not orphaned_output:
         raise ConflictError(SETTLED_MEANWHILE)
     if not needs_release(cp):
         raise ConflictError(STILL_UPLOADING if cp.stage == "issued" else CHECKING_STOPPED)

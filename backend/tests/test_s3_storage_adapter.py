@@ -708,7 +708,3 @@ class TestBucketAdmin:
         assert stats[0]["total_bytes"] == 15
         assert stats[0]["object_count"] == 2
         assert stats[0]["by_storage_class"] == {"STANDARD": 10, "GLACIER": 5}
-
-    def test_native_upload_client_returns_boto_client(self, s3_adapter):
-        adapter, client = s3_adapter
-        assert adapter.native_upload_client() is client

@@ -5611,6 +5611,89 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/references/{reference_id}/uploads/{upload_token}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Upload Status
+         * @description Where one file of the caller's own reference upload stands.
+         */
+        get: operations["get_upload_status_api_references__reference_id__uploads__upload_token__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/references/{reference_id}/uploads/{upload_token}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Upload File
+         * @description Cancel one file of the caller's own unsaved upload; settlement confirms it stopped.
+         */
+        post: operations["cancel_upload_file_api_references__reference_id__uploads__upload_token__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/references/{reference_id}/uploads/{upload_token}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Complete Upload File
+         * @description Confirm storage holds exactly the file the page sent and bioAF knows its MD5. 409
+         *     ``upload_not_finished`` while storage is still receiving it; 409 ``upload_verifying`` while bioAF
+         *     reads the stored bytes (keep checking); 422 ``upload_incomplete`` or ``upload_checksum_failed``
+         *     when nothing can be saved. 200 means ``checksum`` is ``verified`` on every provider.
+         */
+        post: operations["complete_upload_file_api_references__reference_id__uploads__upload_token__complete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/references/{reference_id}/uploads/{upload_token}/parts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sign Upload Parts
+         * @description Signed links for parts of one file of the caller's own S3 reference upload.
+         */
+        post: operations["sign_upload_parts_api_references__reference_id__uploads__upload_token__parts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/roles": {
         parameters: {
             query?: never;
@@ -15486,6 +15569,20 @@ export interface components {
             /** Updated At */
             updated_at?: string | null;
         };
+        /** ReferenceUploadCancelRequest */
+        ReferenceUploadCancelRequest: {
+            /**
+             * Reason
+             * @default cancelled
+             * @enum {string}
+             */
+            reason: "cancelled" | "interrupted";
+        };
+        /** ReferenceUploadCompleteRequest */
+        ReferenceUploadCompleteRequest: {
+            /** Parts */
+            parts?: components["schemas"]["UploadedPartRef"][] | null;
+        };
         /** ReferenceUploadFileSpec */
         ReferenceUploadFileSpec: {
             /** Content Type */
@@ -15501,6 +15598,11 @@ export interface components {
         ReferenceUploadInitRequest: {
             /** Category */
             category: string;
+            /**
+             * Contract Version
+             * @default 1
+             */
+            contract_version: number;
             /** Description */
             description?: string | null;
             /** Files */
@@ -15523,6 +15625,18 @@ export interface components {
             /** Uploads */
             uploads: components["schemas"]["ReferenceUploadSlot"][];
         };
+        /** ReferenceUploadPartsRequest */
+        ReferenceUploadPartsRequest: {
+            /** Part Numbers */
+            part_numbers: number[];
+        };
+        /** ReferenceUploadPartsResponse */
+        ReferenceUploadPartsResponse: {
+            /** Urls */
+            urls: {
+                [key: string]: string;
+            };
+        };
         /** ReferenceUploadSlot */
         ReferenceUploadSlot: {
             /**
@@ -15533,7 +15647,32 @@ export interface components {
             /** Filename */
             filename: string;
             /** Session Url */
-            session_url: string;
+            session_url?: string | null;
+            upload?: components["schemas"]["UploadSessionView"] | null;
+            /** Upload Token */
+            upload_token?: string | null;
+        };
+        /**
+         * ReferenceUploadStatusResponse
+         * @description Where one file of a browser reference upload stands. Never includes its storage session.
+         */
+        ReferenceUploadStatusResponse: {
+            /** Checksum */
+            checksum?: string | null;
+            /** Expected Size */
+            expected_size?: number | null;
+            /** Filename */
+            filename: string;
+            /** Md5 */
+            md5?: string | null;
+            /** Received Size */
+            received_size?: number | null;
+            /** Reference */
+            reference: string;
+            /** Stage */
+            stage: string;
+            /** Upload Token */
+            upload_token: string;
         };
         /** RegistryInstallRequest */
         RegistryInstallRequest: {
@@ -29733,6 +29872,146 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReferenceDatasetDetailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_upload_status_api_references__reference_id__uploads__upload_token__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reference_id: number;
+                upload_token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceUploadStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_upload_file_api_references__reference_id__uploads__upload_token__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reference_id: number;
+                upload_token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReferenceUploadCancelRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceUploadStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    complete_upload_file_api_references__reference_id__uploads__upload_token__complete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reference_id: number;
+                upload_token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ReferenceUploadCompleteRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceUploadStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sign_upload_parts_api_references__reference_id__uploads__upload_token__parts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                reference_id: number;
+                upload_token: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReferenceUploadPartsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReferenceUploadPartsResponse"];
                 };
             };
             /** @description Validation Error */

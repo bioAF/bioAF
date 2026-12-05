@@ -185,9 +185,9 @@ def _iter_app_modules(*, exclude_adapters: bool):
 #   - orphaned_resource_service.py storage + container_v1: whole-bucket +
 #     whole-cluster deletes -> StorageProvider.delete_bucket /
 #     ComputeProvider.list_cluster_names/probe_cluster/delete_cluster (3b.5).
-#   - reference_data_service.py: resumable-upload + blob helpers + the half-built
-#     URL importer source their raw client from
-#     StorageProvider.native_upload_client (Stage 3b.1).
+#   - reference_data_service.py: resumable-upload + blob helpers + the URL importer
+#     used StorageProvider.native_upload_client (Stage 3b.1) until they moved onto typed
+#     adapter operations (removed with dec-aws step 02, owner-approved 2026-12-04).
 #   - GCE capacity probe -> adapters/work_nodes/gce_capacity.py (Phase 6);
 #     iam_admin_v1 -> adapters/iam (Phase 9B); bigquery -> adapters/billing (9D).
 SDK_IMPORT_ALLOWLIST: set[tuple[str, str]] = set()

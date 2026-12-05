@@ -1,13 +1,13 @@
 """TDD: POST /api/references/{id}/upload-complete and /abort routes, spec §2."""
 
-from unittest.mock import patch
-
 import pytest
 import pytest_asyncio
+from contextlib import nullcontext
+
+from tests.support.reference_transfers import landed, stub_reference_store
 from sqlalchemy import text
 
 from app.services.auth_service import AuthService
-from app.services.reference_data_service import ReferenceDataService
 
 
 @pytest_asyncio.fixture
@@ -82,12 +82,19 @@ VALID_INIT = {
 
 
 async def _post_init(client, token):
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with nullcontext():
         return await client.post(
             "/api/references/upload-init",
             json=VALID_INIT,
             headers={"Authorization": f"Bearer {token}"},
         )
+
+
+@pytest.fixture(autouse=True)
+def refs_store():
+    """The references bucket: stateful GCS-style sessions (stub-only swap, owner-approved 2026-12-04)."""
+    with stub_reference_store() as store:
+        yield store
 
 
 @pytest.mark.asyncio
@@ -101,7 +108,7 @@ async def test_upload_complete_route_finalizes(client, comp_bio_token, configure
         _StubBlob(name=f"{prefix}markers.csv", size=4096, md5="aa" * 16),
         _StubBlob(name=f"{prefix}metadata.json", size=512, md5="bb" * 16),
     ]
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=blobs):
+    with landed(blobs):
         response = await client.post(
             f"/api/references/{ref_id}/upload-complete",
             headers={"Authorization": f"Bearer {comp_bio_token}"},
@@ -130,7 +137,7 @@ async def test_upload_complete_route_400_when_files_missing(client, comp_bio_tok
     prefix = init_resp.json()["gcs_prefix"]
 
     blobs = [_StubBlob(name=f"{prefix}markers.csv", size=4096, md5="aa" * 16)]  # missing metadata.json
-    with patch.object(ReferenceDataService, "_list_uploaded_blobs", return_value=blobs):
+    with landed(blobs):
         response = await client.post(
             f"/api/references/{ref_id}/upload-complete",
             headers={"Authorization": f"Bearer {comp_bio_token}"},
@@ -156,7 +163,7 @@ async def test_abort_route_deletes_reference(client, comp_bio_token, session, co
     init_resp = await _post_init(client, comp_bio_token)
     ref_id = init_resp.json()["reference_id"]
 
-    with patch.object(ReferenceDataService, "_delete_blobs", return_value=None):
+    with nullcontext():
         response = await client.post(
             f"/api/references/{ref_id}/abort",
             headers={"Authorization": f"Bearer {comp_bio_token}"},
@@ -172,7 +179,7 @@ async def test_abort_route_deletes_reference(client, comp_bio_token, session, co
 @pytest.mark.asyncio
 async def test_abort_route_idempotent_on_unknown(client, comp_bio_token, configured_refs_bucket):
     """Aborting a missing reference returns 204 (idempotent per spec)."""
-    with patch.object(ReferenceDataService, "_delete_blobs", return_value=None):
+    with nullcontext():
         response = await client.post(
             "/api/references/99999/abort",
             headers={"Authorization": f"Bearer {comp_bio_token}"},

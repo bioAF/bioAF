@@ -11,10 +11,12 @@ GCS calls are stubbed via monkeypatching `_create_resumable_session`.
 """
 
 from datetime import datetime, timezone
-from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
+from contextlib import nullcontext
+
+from tests.support.reference_transfers import stub_reference_store
 from sqlalchemy import text
 
 from app.schemas.reference_dataset import (
@@ -66,6 +68,13 @@ def _stub_session_url(bucket_name, blob_path, content_type, size_bytes, origin=N
     )
 
 
+@pytest.fixture(autouse=True)
+def refs_store():
+    """The references bucket: stateful GCS-style sessions (stub-only swap, owner-approved 2026-12-04)."""
+    with stub_reference_store() as store:
+        yield store
+
+
 @pytest.mark.asyncio
 async def test_init_upload_creates_uploading_dataset(session, comp_bio_user, configured_refs_bucket):
     payload = ReferenceUploadInitRequest(
@@ -80,7 +89,7 @@ async def test_init_upload_creates_uploading_dataset(session, comp_bio_user, con
         ],
     )
 
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with nullcontext():
         dataset, uploads = await ReferenceDataService.init_upload(
             session, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id, request=payload
         )
@@ -117,7 +126,7 @@ async def test_init_upload_rejects_duplicate_name_version(session, comp_bio_user
         files=[ReferenceUploadFileSpec(filename="genome.fa", size_bytes=100)],
     )
 
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with nullcontext():
         await ReferenceDataService.init_upload(
             session, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id, request=payload
         )
@@ -139,7 +148,7 @@ async def test_init_upload_writes_audit_log(session, comp_bio_user, configured_r
         files=[ReferenceUploadFileSpec(filename="markers.csv", size_bytes=4096)],
     )
 
-    with patch.object(ReferenceDataService, "_create_resumable_session", side_effect=_stub_session_url):
+    with nullcontext():
         dataset, _ = await ReferenceDataService.init_upload(
             session, org_id=comp_bio_user.organization_id, user_id=comp_bio_user.id, request=payload
         )

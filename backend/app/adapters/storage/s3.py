@@ -22,6 +22,7 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from collections.abc import Callable
 from typing import BinaryIO
 
 from app.config import compute_mode_for
@@ -30,7 +31,9 @@ from app.adapters.base import StorageProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ValidationError
 from app.adapters.storage import s3_signing
-from app.adapters.storage.digest import ordered_md5
+from app.adapters.storage.digest import ForwardStream, forward_source
+from app.adapters.storage.digest import is_seekable as _seekable
+from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
 from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
@@ -198,6 +201,24 @@ def _summarize_s3_lifecycle(rules) -> list[str]:
         if "Days" in expiration:
             summaries.append(f"Delete after {expiration['Days']} days")
     return summaries
+
+
+# A forward-only stream is uploaded in parts held in memory one at a time, never larger than
+# STREAM_MAX_PART_BYTES. With its size known, each part is max(STREAM_FIRST_PART_BYTES, size / 10,000);
+# with its size unknown, parts start at STREAM_FIRST_PART_BYTES and double every STREAM_PARTS_PER_SIZE
+# parts up to the cap. Either way at most 10,000 parts: MAX_STREAM_UPLOAD_BYTES (1.22 TiB) per object.
+S3_MAX_PARTS = 10_000
+STREAM_FIRST_PART_BYTES = 8 * 1024 * 1024
+STREAM_MAX_PART_BYTES = 128 * 1024 * 1024
+STREAM_PARTS_PER_SIZE = 1_000
+
+
+def stream_part_bytes(part_number: int, size_bytes: int | None = None) -> int:
+    """The size of part ``part_number`` (1-based) of a forward-only stream."""
+    if size_bytes is not None:
+        return max(STREAM_FIRST_PART_BYTES, -(-size_bytes // S3_MAX_PARTS))
+    doublings = (part_number - 1) // STREAM_PARTS_PER_SIZE
+    return min(STREAM_FIRST_PART_BYTES << min(doublings, 32), STREAM_MAX_PART_BYTES)
 
 
 def _extra_args(content_type: str | None, metadata: dict[str, str] | None) -> dict | None:
@@ -499,13 +520,26 @@ class S3StorageProvider(StorageProvider):
         *,
         content_type: str | None = None,
         metadata: dict[str, str] | None = None,
+        size_bytes: int | None = None,
+        on_session: Callable[[str], None] | None = None,
     ) -> None:
         metadata = validate_object_metadata(metadata)
         if self.is_local:
-            await asyncio.to_thread(self._local_fs().write_stream, uri, file_obj, metadata)
+            source = forward_source(file_obj, size_bytes)
+            await asyncio.to_thread(self._local_fs().write_stream, uri, source, metadata)
             return
         creds = await self._get_credentials()
-        await storage_workers.run("storage upload", self._s3_upload_file, uri, file_obj, content_type, creds, metadata)
+        await storage_workers.run(
+            "storage upload",
+            self._s3_upload_file,
+            uri,
+            file_obj,
+            content_type,
+            creds,
+            metadata,
+            size_bytes,
+            on_session,
+        )
 
     async def upload_filename(
         self,
@@ -678,6 +712,17 @@ class S3StorageProvider(StorageProvider):
             chunk_size=chunk_size,
             on_progress=on_progress,
         )
+
+    async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
+        if identity.size_bytes > max_bytes:
+            raise ValueError(f"{identity.uri} is larger than {max_bytes} bytes")
+        if self.is_local:
+            read, close = await asyncio.to_thread(self._local_fs().open_version, identity.uri, identity.version)
+        else:
+            creds = await self._get_credentials()
+            body = await asyncio.to_thread(self._s3_open_version, identity, creds)
+            read, close = body.read, body.close
+        return await asyncio.to_thread(read_exact, read, close, uri=identity.uri, expected_size=identity.size_bytes)
 
     async def get_bucket_info(self, uri: str) -> dict:
         if self.is_local:
@@ -895,11 +940,6 @@ class S3StorageProvider(StorageProvider):
         creds = await self._get_credentials()
         await storage_workers.run("bucket delete", self._s3_delete_bucket, bucket_name, creds)
 
-    def native_upload_client(self, credentials=None):
-        """Raw synchronous boto3 S3 client (transitional escape hatch), mirroring the
-        GCS adapter's native_upload_client for the reference-data upload helpers."""
-        return self._get_s3_client(credentials)
-
     async def list_lifecycle_policies(self, prefix: str) -> list[dict]:
         creds = await self._get_credentials()
         return await asyncio.to_thread(self._s3_list_lifecycle_policies, prefix, creds)
@@ -1031,14 +1071,63 @@ class S3StorageProvider(StorageProvider):
         version = f"versionid:{version_id}" if version_id and version_id != "null" else f"etag:{resp.get('ETag')}"
         return ObjectIdentity(uri=uri, size_bytes=len(data), version=version)
 
-    def _s3_upload_file(self, uri: str, file_obj, content_type, creds, metadata=None) -> None:
+    def _s3_upload_file(
+        self, uri: str, file_obj, content_type, creds, metadata=None, size_bytes=None, on_session=None
+    ) -> None:
         bucket, key = self._parse_uri(uri)
-        if hasattr(file_obj, "seek"):
-            try:
-                file_obj.seek(0)
-            except (OSError, ValueError):
-                pass
+        if not _seekable(file_obj):
+            self._s3_upload_stream(bucket, key, file_obj, content_type, creds, metadata, size_bytes, on_session)
+            return
+        try:
+            file_obj.seek(0)
+        except (OSError, ValueError):
+            pass
         self._get_s3_client(creds).upload_fileobj(file_obj, bucket, key, ExtraArgs=_extra_args(content_type, metadata))
+
+    def _s3_upload_stream(
+        self, bucket: str, key: str, file_obj, content_type, creds, metadata, size_bytes=None, on_session=None
+    ) -> None:
+        """A forward-only stream, read once into one reused part buffer (at most
+        ``STREAM_MAX_PART_BYTES``). A declared size picks the part size up front and is enforced; more
+        than 10,000 parts is refused. A stream that ends within its first part is one ``put_object``.
+        The multipart upload id goes to ``on_session`` before any part is sent; any failure aborts it."""
+        limit = S3_MAX_PARTS * STREAM_MAX_PART_BYTES
+        if size_bytes is not None and size_bytes > limit:
+            raise ValueError(f"{key} is larger than the {limit} bytes bioAF streams to one object")
+        stream = ForwardStream(file_obj, expected=size_bytes, limit=limit)
+        client = self._get_s3_client(creds)
+        extra = _extra_args(content_type, metadata) or {}
+        buffer = bytearray(stream_part_bytes(1, size_bytes))
+        got = stream.readinto(buffer)
+        if got < len(buffer):
+            client.put_object(Bucket=bucket, Key=key, Body=bytes(buffer[:got]), **extra)
+            return
+        upload_id = client.create_multipart_upload(Bucket=bucket, Key=key, **extra)["UploadId"]
+        try:
+            if on_session is not None:
+                on_session(upload_id)
+            parts = []
+            number = 1
+            while got:
+                if number > S3_MAX_PARTS:
+                    raise ValueError(f"{key} is larger than the {limit} bytes bioAF streams to one object")
+                body = buffer if got == len(buffer) else bytes(buffer[:got])
+                reply = client.upload_part(Bucket=bucket, Key=key, UploadId=upload_id, PartNumber=number, Body=body)
+                parts.append({"PartNumber": number, "ETag": reply["ETag"]})
+                number += 1
+                size = stream_part_bytes(number, size_bytes)
+                if size != len(buffer):
+                    buffer = bytearray(size)
+                got = stream.readinto(buffer)
+            client.complete_multipart_upload(
+                Bucket=bucket, Key=key, UploadId=upload_id, MultipartUpload={"Parts": parts}
+            )
+        except BaseException:
+            try:
+                client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
+            except Exception:
+                logger.warning("S3 multipart upload %s could not be aborted; its record owns the cleanup", upload_id)
+            raise
 
     def _s3_upload_filename(self, uri: str, local_path: str, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)

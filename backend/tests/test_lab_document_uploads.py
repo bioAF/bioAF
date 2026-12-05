@@ -755,7 +755,7 @@ def test_document_digests_run_on_their_own_schedule_not_in_upload_settlement():
     from app.tasks import jobs
 
     by_role = {job.role: job for job in jobs.PERIODIC_JOBS}
-    assert (by_role["lab-document-digests"].first_delay, by_role["lab-document-digests"].interval) == (60, 60)
+    assert (by_role["upload-digests"].first_delay, by_role["upload-digests"].interval) == (60, 60)
     assert "record_due_digests" not in inspect.getsource(jobs._upload_session_reconcile)
 
 

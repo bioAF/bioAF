@@ -5,6 +5,7 @@ All service-layer code depends on these abstractions, never concrete implementat
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import BinaryIO
 
 from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabilities
@@ -452,11 +453,22 @@ class StorageProvider(ABC):
         *,
         content_type: str | None = None,
         metadata: dict[str, str] | None = None,
+        size_bytes: int | None = None,
+        on_session: Callable[[str], None] | None = None,
     ) -> None:
         """Stream a file-like object to an object (does not buffer the whole body).
 
+        A source that cannot seek (a decompressor, an archive member) is read forward once in bounded
+        pieces and never rewound.
+
         ``metadata`` (``validate_object_metadata``) is stored with the object in the same write and returned by
         ``get_object_metadata``; an upload without it leaves the object with none, replacing any earlier.
+
+        ``size_bytes``, when the caller knows it, is the exact length of the stream: a stream that ends
+        early or runs longer is an error and nothing is published. ``on_session`` receives the handle of
+        a provider upload session the adapter starts for a forward-only stream (an S3 multipart upload
+        id; ``cancel_upload_session`` aborts it) before any byte is sent, so the caller can record it
+        durably. A forward-only stream larger than ``MAX_STREAM_UPLOAD_BYTES`` is refused.
         """
         raise NotImplementedError
 
@@ -610,6 +622,12 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
+    async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
+        """Exactly the bytes of the object version ``identity`` names (a staged chunk), at most
+        ``max_bytes`` of them (ValueError when the version is larger). A replaced object, or a version
+        whose size differs, raises ObjectChanged. Blocking reads run off the event loop."""
+        raise NotImplementedError
+
     async def get_bucket_info(self, uri: str) -> dict:
         """Return coarse container-level info (e.g. ``{"versioning_enabled": bool}``).
 
@@ -735,20 +753,6 @@ class StorageProvider(ABC):
         """Delete a bucket and ALL of its contents. DESTRUCTIVE and irreversible.
 
         Used by orphaned-resource cleanup. Backends without buckets (NFS) raise.
-        """
-        raise NotImplementedError
-
-    def native_upload_client(self, credentials=None):
-        """Return the backend's raw, SYNCHRONOUS object-store client.
-
-        TRANSITIONAL escape hatch for callers that still need direct SDK access
-        rather than the neutral async object methods: the reference-data upload
-        machinery (resumable-session minting, blob enumeration) and the half-built
-        reference URL importer, which streams resumable uploads from a worker
-        thread (memory: do not build out the importer in isolation). It keeps the
-        cloud SDK import inside ``adapters/`` while those callers await a proper
-        seam. Remove when they move onto the neutral methods. Backends without a
-        native client (NFS) raise.
         """
         raise NotImplementedError
 

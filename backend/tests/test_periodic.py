@@ -188,7 +188,7 @@ TIMINGS = {
     # Removal of moved files' superseded objects (project 12B.1c).
     "storage-cleanup": (60, 60),
     # MD5 of Lab Document versions storage did not report (dec-aws step 01, owner-approved 2026-12-02).
-    "lab-document-digests": (60, 60),
+    "upload-digests": (60, 60),
     "foundation-bucket-guard": (30, 3600),
     "idempotency-cleanup": (3600, 3600),
     "notification-cleanup": (86400, 86400),
@@ -236,7 +236,7 @@ MESSAGES = {
     "upload-filing-retries": "Upload filing retry error: %s",
     "upload-session-reconcile": "Upload settlement check error: %s",
     "storage-cleanup": "Storage cleanup error: %s",
-    "lab-document-digests": "Lab document digest error: %s",
+    "upload-digests": "Upload digest error: %s",
     "foundation-bucket-guard": "Foundation bucket public-access prevention pass error: %s",
     "nf-core-registry-refresh": "nf-core registry refresh loop error: %s",
     "notebook-gateway-port": "Notebook gateway port reconciliation error: %s",

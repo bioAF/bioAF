@@ -9,6 +9,7 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from collections.abc import Callable
 from typing import BinaryIO
 
 from app.config import compute_mode_for
@@ -16,7 +17,9 @@ from app.settings_contract import ComputeMode, is_simulated
 from app.adapters.base import StorageProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ValidationError
-from app.adapters.storage.digest import ordered_md5
+from app.adapters.storage.digest import ForwardStream, forward_source
+from app.adapters.storage.digest import is_seekable as _seekable
+from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
 from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
@@ -184,6 +187,10 @@ for f do
   printf '%s' "$f" | sed -e 's/\\/\\\\/g' -e "s/$cr/\\\\r/g" | awk 'NR > 1 { printf "\\n" } { printf "%s", $0 } END { print "" }' | sed 's/^/  /' >&2
 done
 exit 1"""
+
+
+# A forward-only upload goes resumable in chunks of this size (a multiple of 256 KiB).
+STREAM_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 
 
 class GcsStorageProvider(StorageProvider):
@@ -483,13 +490,18 @@ class GcsStorageProvider(StorageProvider):
         *,
         content_type: str | None = None,
         metadata: dict[str, str] | None = None,
+        size_bytes: int | None = None,
+        on_session: Callable[[str], None] | None = None,
     ) -> None:
         metadata = validate_object_metadata(metadata)
+        source = forward_source(file_obj, size_bytes)
         if self.is_local:
-            await asyncio.to_thread(self._local_fs().write_stream, uri, file_obj, metadata)
+            await asyncio.to_thread(self._local_fs().write_stream, uri, source, metadata)
             return
         creds = await self._get_credentials()
-        await storage_workers.run("storage upload", self._gcs_upload_file, uri, file_obj, content_type, creds, metadata)
+        await storage_workers.run(
+            "storage upload", self._gcs_upload_file, uri, source, content_type, creds, metadata, size_bytes
+        )
 
     async def upload_filename(
         self,
@@ -662,6 +674,16 @@ class GcsStorageProvider(StorageProvider):
             on_progress=on_progress,
         )
 
+    async def read_version(self, identity: ObjectIdentity, *, max_bytes: int) -> bytes:
+        if identity.size_bytes > max_bytes:
+            raise ValueError(f"{identity.uri} is larger than {max_bytes} bytes")
+        if self.is_local:
+            read, close = await asyncio.to_thread(self._local_fs().open_version, identity.uri, identity.version)
+        else:
+            creds = await self._get_credentials()
+            read, close = self._gcs_generation_reader(identity, creds)
+        return await asyncio.to_thread(read_exact, read, close, uri=identity.uri, expected_size=identity.size_bytes)
+
     async def get_bucket_info(self, uri: str) -> dict:
         if self.is_local:
             # The local filesystem store has no object versioning.
@@ -823,11 +845,23 @@ class GcsStorageProvider(StorageProvider):
             raise DestinationExists(uri) from e
         return ObjectIdentity(uri=uri, size_bytes=len(data), version=f"generation:{blob.generation}")
 
-    def _gcs_upload_file(self, uri: str, file_obj, content_type, creds, metadata=None) -> None:
+    def _gcs_upload_file(self, uri: str, file_obj, content_type, creds, metadata=None, size_bytes=None) -> None:
         bucket, key = self._parse_uri(uri)
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
         blob.metadata = metadata  # custom metadata travels with the upload request itself
-        blob.upload_from_file(file_obj, content_type=content_type, rewind=True)
+        seekable = _seekable(file_obj)
+        if not seekable:
+            # A forward-only stream: a resumable upload in bounded chunks, never rewound. (A GCS
+            # resumable session expires on its own a week after it stops; nothing to record.)
+            blob.chunk_size = STREAM_UPLOAD_CHUNK_BYTES
+            if not isinstance(file_obj, ForwardStream):
+                file_obj = ForwardStream(file_obj)
+        # A forward-only stream's declared size is enforced by ForwardStream (overrun and short end
+        # both raise before the session is finalized). Telling the SDK the size would make it stop at
+        # that many bytes and finalize, without reading what follows.
+        blob.upload_from_file(
+            file_obj, content_type=content_type, rewind=seekable, size=size_bytes if seekable else None
+        )
 
     def _gcs_upload_filename(self, uri: str, local_path: str, content_type, creds, metadata=None) -> None:
         bucket, key = self._parse_uri(uri)
@@ -1343,15 +1377,6 @@ class GcsStorageProvider(StorageProvider):
     def _gcs_delete_bucket(self, bucket_name: str, creds) -> None:
         client = self._get_gcs_client(creds)
         client.bucket(bucket_name).delete(force=True)
-
-    def native_upload_client(self, credentials=None):
-        """Raw synchronous google-cloud-storage client (transitional escape hatch).
-
-        Mirrors the prior ``storage.Client(credentials=...)`` construction the
-        reference-data upload helpers + the half-built importer used inline, so
-        the SDK import now lives here instead of the service layer.
-        """
-        return self._get_gcs_client(credentials)
 
     def _gcs_bucket_admin_metrics(self, bucket_name: str, creds) -> BucketAdminMetrics:
         client = self._get_gcs_client(creds)

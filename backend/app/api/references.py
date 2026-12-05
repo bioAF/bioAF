@@ -17,9 +17,14 @@ from app.schemas.reference_dataset import (
     ReferenceImportRequest,
     ReferenceImportStartResponse,
     ReferenceImportStatusResponse,
+    ReferenceUploadCancelRequest,
+    ReferenceUploadCompleteRequest,
     ReferenceUploadInitRequest,
     ReferenceUploadInitResponse,
+    ReferenceUploadPartsRequest,
+    ReferenceUploadPartsResponse,
     ReferenceUploadSlot,
+    ReferenceUploadStatusResponse,
 )
 from app.services.reference_data_service import ReferenceDataService
 
@@ -157,6 +162,103 @@ async def init_upload(
     )
 
 
+@router.get("/{reference_id}/uploads/{upload_token}", response_model=ReferenceUploadStatusResponse)
+async def get_upload_status(
+    reference_id: int,
+    upload_token: str,
+    current_user: dict = require_permission("references", "upload"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Where one file of the caller's own reference upload stands."""
+    from app.services.reference_uploads import ReferenceUploads
+
+    org_id, user_id = int(current_user["org_id"]), int(current_user["sub"])
+    return ReferenceUploadStatusResponse(
+        **await ReferenceUploads.status(session, org_id, user_id, reference_id, upload_token)
+    )
+
+
+@router.post("/{reference_id}/uploads/{upload_token}/parts", response_model=ReferenceUploadPartsResponse)
+async def sign_upload_parts(
+    reference_id: int,
+    upload_token: str,
+    body: ReferenceUploadPartsRequest,
+    current_user: dict = require_permission("references", "upload"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Signed links for parts of one file of the caller's own S3 reference upload."""
+    from app.services.reference_uploads import ReferenceUploads
+
+    org_id, user_id = int(current_user["org_id"]), int(current_user["sub"])
+    urls = await ReferenceUploads.sign_parts(session, org_id, user_id, reference_id, upload_token, body.part_numbers)
+    return ReferenceUploadPartsResponse(urls=urls)
+
+
+@router.post("/{reference_id}/uploads/{upload_token}/complete", response_model=ReferenceUploadStatusResponse)
+async def complete_upload_file(
+    reference_id: int,
+    upload_token: str,
+    body: ReferenceUploadCompleteRequest | None = None,
+    current_user: dict = require_permission("references", "upload"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Confirm storage holds exactly the file the page sent and bioAF knows its MD5. 409
+    ``upload_not_finished`` while storage is still receiving it; 409 ``upload_verifying`` while bioAF
+    reads the stored bytes (keep checking); 422 ``upload_incomplete`` or ``upload_checksum_failed``
+    when nothing can be saved. 200 means ``checksum`` is ``verified`` on every provider."""
+    from app.adapters.models import UploadedPart
+    from app.database import async_session_factory
+    from app.services.reference_uploads import ReferenceUploads
+
+    parts = None
+    if body is not None and body.parts is not None:
+        parts = [UploadedPart(number=p.number, etag=p.etag) for p in body.parts]
+    org_id, user_id = int(current_user["org_id"]), int(current_user["sub"])
+    await ReferenceUploads.complete(session, org_id, user_id, reference_id, upload_token, parts)
+    await session.commit()
+    await ReferenceUploads.confirm_checksum(async_session_factory, org_id, user_id, reference_id, upload_token)
+    return ReferenceUploadStatusResponse(
+        **await ReferenceUploads.status(session, org_id, user_id, reference_id, upload_token)
+    )
+
+
+@router.post("/{reference_id}/uploads/{upload_token}/cancel", response_model=ReferenceUploadStatusResponse)
+async def cancel_upload_file(
+    reference_id: int,
+    upload_token: str,
+    body: ReferenceUploadCancelRequest | None = None,
+    current_user: dict = require_permission("references", "upload"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Cancel one file of the caller's own unsaved upload; settlement confirms it stopped."""
+    import logging
+
+    from app.database import async_session_factory
+    from app.services.reference_uploads import ReferenceUploads
+    from app.services.upload_settlement import settle
+
+    org_id, user_id = int(current_user["org_id"]), int(current_user["sub"])
+    stage = await ReferenceUploads.cancel(
+        session,
+        org_id,
+        user_id,
+        reference_id,
+        upload_token,
+        reason=(body or ReferenceUploadCancelRequest()).reason,
+    )
+    await session.commit()
+    if stage == "cancelling":
+        try:
+            await settle(async_session_factory, upload_token)
+        except Exception as exc:  # the background settlement keeps trying
+            logging.getLogger("bioaf.references").warning(
+                "Reference upload cancel not confirmed yet (error_type=%s)", type(exc).__name__
+            )
+    return ReferenceUploadStatusResponse(
+        **await ReferenceUploads.status(session, org_id, user_id, reference_id, upload_token)
+    )
+
+
 @router.post("/import", response_model=ReferenceImportStartResponse)
 async def start_import(
     payload: ReferenceImportRequest,
@@ -227,7 +329,9 @@ async def recover_finalize(
     """
     org_id = int(current_user["org_id"])
     try:
-        await ReferenceDataService.recover_finalize(session, reference_id=reference_id, org_id=org_id)
+        await ReferenceDataService.recover_finalize(
+            session, reference_id=reference_id, org_id=org_id, user_id=int(current_user["sub"])
+        )
         await session.commit()
     except ValueError as e:
         await session.rollback()

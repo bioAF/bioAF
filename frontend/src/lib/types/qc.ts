@@ -212,12 +212,17 @@ export interface ReferenceUploadInitRequest {
   source_url?: string;
   description?: string;
   files: ReferenceUploadFileSpec[];
+  /** 2: the page follows each file's typed provider descriptor and confirms each file. */
+  contract_version?: number;
 }
 
 export interface ReferenceUploadSlot {
   filename: string;
-  session_url: string;
+  /** The GCS session URL for older pages; null for an S3 multipart upload. */
+  session_url: string | null;
   expires_at: string;
+  upload_token?: string | null;
+  upload?: { protocol: "gcs_resumable" | "s3_multipart"; url: string | null; part_size: number | null } | null;
 }
 
 export interface ReferenceUploadInitResponse {
