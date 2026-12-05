@@ -7,7 +7,8 @@
   failing. A page loaded before the upgrade is asked to reload on AWS; on GCP it keeps working.
 - **Importing a reference from a URL works on AWS** and no longer uses the server's disk. The
   download is staged in the references bucket in small pieces and removed when the import ends, so a
-  very large genome or archive cannot fill the server. There is still no size limit on what you import.
+  very large genome or archive cannot fill the server. Each imported file may be up to 1.2 TiB, on GCP
+  and AWS alike; a larger file is refused before anything is written.
   An interrupted download resumes where it stopped when bioAF can tell the source has not changed, and
   otherwise starts again from the beginning; it never mixes two versions of a file.
 - After a restart, an import that was running continues by itself within about a minute. If any
@@ -15,6 +16,11 @@
 - Every imported file is checked against its stored MD5 before the dataset is saved, the same way as
   an upload. **Finalize import** on the reference page keeps checking while those MD5s are read.
 - **Cancel** on an import stops the download first, then removes what it had stored.
+
+### Infrastructure
+
+- **AWS:** the references bucket removes multipart uploads left incomplete for 7 days. bioAF already
+  aborts the uploads it abandons; this is a fallback. Applied by the next AWS deploy.
 
 ### Fixes
 

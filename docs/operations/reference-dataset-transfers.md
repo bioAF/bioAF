@@ -25,10 +25,18 @@ to do when a transfer fails.
   behind.
 - **URL imports no longer use the server's disk.** The download is staged in the references bucket in
   chunks of at most 8 MiB under `_staging/reference-imports/{operation}/`, which is removed once the
-  import finishes, fails, or is cancelled. Memory holds one chunk; there is no size limit on the source
-  or the extracted files beyond the provider's own (5 TiB per object on S3). On AWS an extracted file
-  is written in parts that start at 8 MiB and double every 1,000 parts, so it always fits S3's 10,000
-  parts; one part is in memory at a time (64 MiB once a file passes about 117 GiB).
+  import finishes, fails, or is cancelled. Memory holds one chunk.
+- **Each imported file may be up to 1.2 TiB** (1,342,177,280,000 bytes), on GCP and AWS alike. This is
+  bioAF's own limit, not the cloud's: on AWS a file is written in at most 10,000 parts (S3's part
+  limit) of at most 128 MiB each, so that two imports at once stay well inside the backend's memory.
+  bioAF learns each file's exact size before writing it (for a `.gz` file by decompressing it once
+  to count), and refuses a larger file with a plain message before writing anything. Part size is
+  8 MiB, or the file size divided by 10,000 when that is larger.
+- **An interrupted AWS upload is cleaned up.** The id of each S3 multipart upload an import starts is
+  recorded on the file's upload record before any part is sent. The import's next run aborts it
+  before writing again, and settlement aborts it when the import fails or is cancelled. As a
+  fallback, the references bucket removes multipart uploads still incomplete after 7 days (longer
+  than a browser upload session lives).
 - **Cancel stops an import promptly**, also while a compressed file is expanding: the import checks
   for a cancel every 8 MiB it writes.
 - **URL imports only reach public addresses.** `http(s)` only, no user name or password in the URL,
@@ -72,7 +80,8 @@ to do when a transfer fails.
 
 ## Infrastructure
 
-No change. The AWS references bucket already allows browser `PUT` with the `ETag` header exposed,
+AWS: the references bucket gains a lifecycle rule that aborts multipart uploads still incomplete
+after 7 days (applied by the next AWS deploy; nothing else in the bucket expires). GCP: no change. The AWS references bucket already allows browser `PUT` with the `ETag` header exposed,
 which multipart part uploads need. On GCP the browser's origin travels with each resumable session.
 The application's storage permissions already cover what transfers use: create (including
 create-only), read of a pinned version, list, and delete of a pinned version.
