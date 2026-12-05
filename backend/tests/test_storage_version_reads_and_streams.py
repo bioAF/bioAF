@@ -218,7 +218,7 @@ def _gcs_transport(received: bytearray):
         is_mtls = False
         finalized: list[str] = []
 
-        def request(self, method, url, data=None, headers=None, timeout=None, **_k):
+        def request(self, method, url, data=None, headers=None, timeout=None, **_k):  # type: ignore[override]
             if method == "POST":
                 return reply(200, headers={"Location": "https://storage.example/upload?upload_id=1"})
             payload = data.read() if hasattr(data, "read") else (data or b"")
