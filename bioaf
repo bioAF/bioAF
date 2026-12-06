@@ -2807,6 +2807,10 @@ case "$command" in
     host-os) cmd_host_os "$@" ;;
     # Host step setup, start and the target's install.sh run during any release's update (dec-sec step 00).
     ensure-host-maintenance) ensure_host_maintenance ;;
+    # Fixed update-agent operations the backend may request (dec-sec step 00).
+    host-os-status) host_python_require && host_os_publish_status ;;
+    host-updates-by-bioaf) host_updates_by bioaf ;;
+    host-updates-by-organization) host_updates_by organization ;;
     help|-h|--help) cmd_help ;;
     *)
         red "Unknown command: $command"

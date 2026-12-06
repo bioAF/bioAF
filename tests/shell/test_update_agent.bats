@@ -775,3 +775,47 @@ mark_acme_installed() { mkdir -p "$REPO/host-state/tls" && echo digest > "$REPO/
     [ "$(cat "$REPO/updater-calls")" = "tls-install-uploaded" ]
     [ ! -e "$REPO/update-requests/tls-install-uploaded-1.json" ]
 }
+
+# ---------------------------------------------------------------------------
+# Host maintenance (dec-sec step 00): the backend may request a fresh host status and a change of update
+# ownership, each as a fixed operation with no argument. The agent also refreshes the status on its own.
+# ---------------------------------------------------------------------------
+
+@test "host status and update-ownership requests run only their fixed host operations" {
+    stub_updater 0
+    rm -f "$REPO/update-requests/update_7.json"
+    local op
+    for op in host-os-status host-updates-by-bioaf host-updates-by-organization; do
+        : > "$REPO/updater-calls"
+        printf '{"operation": "%s"}' "$op" > "$REPO/update-requests/$op-1.json"
+        agent_round
+        grep -qx "$op" "$REPO/updater-calls"
+        [ ! -e "$REPO/update-requests/$op-1.json" ]
+    done
+}
+
+@test "an update-ownership request cannot carry an owner value or any other argument" {
+    local body
+    for body in '{"operation": "host-updates-by-bioaf", "owner": "root"}' '{"operation": "host-updates-by-root"}' \
+        '{"operation": "host-os-status", "args": ["--json"]}'; do
+        printf '%s' "$body" > "$REPO/update-requests/op.json"
+        run python3 -I "$HOST_IO" read-trigger "$REPO" op.json
+        [[ "$output" == rejected* ]] || { echo "accepted: $body"; false; }
+    done
+}
+
+@test "the agent refreshes host status every six hours once host maintenance has published it" {
+    stub_updater 0
+    rm -f "$REPO/update-requests/update_7.json"
+    agent_round
+    absent "host-os-status" "$REPO/updater-calls"
+    mkdir -p "$REPO/host-only"
+    date +%s > "$REPO/host-only/host-os-status.last"
+    agent_round
+    absent "host-os-status" "$REPO/updater-calls"
+    echo $(( $(date +%s) - 6 * 3600 - 5 )) > "$REPO/host-only/host-os-status.last"
+    agent_round
+    [ "$(grep -c '^host-os-status$' "$REPO/updater-calls")" -eq 1 ]
+    agent_round
+    [ "$(grep -c '^host-os-status$' "$REPO/updater-calls")" -eq 1 ]
+}

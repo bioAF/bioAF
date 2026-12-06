@@ -48,6 +48,8 @@ host_os_publish_status() {
     [ -d "$dir" ] || mkdir -m 755 "$dir" || return 1
     tmp="$(mktemp "$dir/.host-os.json.tmp.XXXXXX")" || return 1
     if printf '%s\n' "$report" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$dir/host-os.json"; then
+        # The update agent refreshes the status on an interval from this record (scripts/update-agent.sh).
+        ( umask 077; mkdir -p "$SCRIPT_DIR/host-only" ) && date +%s > "$SCRIPT_DIR/host-only/host-os-status.last"
         return 0
     fi
     rm -f "$tmp"
@@ -236,6 +238,16 @@ ensure_host_maintenance() {
         [ "${1:-}" = "--best-effort" ] || status=1
     fi
     return "$status"
+}
+
+host_updates_by() {
+    # host_updates_by <bioaf|organization>: the fixed update-agent operations the backend may request.
+    host_python_require || return 1
+    host_os_set_owner "$1" || return 1
+    if [ "$1" = bioaf ]; then
+        host_os_policy_reconcile || true
+    fi
+    host_os_publish_status
 }
 
 cmd_host_os() {

@@ -182,3 +182,16 @@ assert d["policy"] == {"apt-auto-upgrades": "installed", "apt-unattended-upgrade
 assert d["reconciled_at"]
 PY
 }
+
+@test "the agent operations set the owner, reconcile for bioAF, and publish a fresh status" {
+    run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-updates-by-organization
+    [ "$status" -eq 0 ]
+    [ "$(owner)" = organization ]
+    [ ! -e "$(uu_file)" ]
+    grep -q '"owner": "organization"' "$CHECKOUT/update-status/host-os.json"
+    run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-updates-by-bioaf
+    [ "$status" -eq 0 ]
+    [ "$(owner)" = bioaf ]
+    [ -f "$(uu_file)" ]
+    grep -q '"owner": "bioaf"' "$CHECKOUT/update-status/host-os.json"
+}
