@@ -9793,6 +9793,62 @@
         "title": "HTTPValidationError",
         "type": "object"
       },
+      "HostRequestAccepted": {
+        "properties": {
+          "requested": {
+            "title": "Requested",
+            "type": "string"
+          }
+        },
+        "required": [
+          "requested"
+        ],
+        "title": "HostRequestAccepted",
+        "type": "object"
+      },
+      "HostStatusResponse": {
+        "properties": {
+          "age_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Age Seconds"
+          },
+          "report": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report"
+          },
+          "state": {
+            "enum": [
+              "current",
+              "stale",
+              "unknown"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "report",
+          "age_seconds"
+        ],
+        "title": "HostStatusResponse",
+        "type": "object"
+      },
       "ImpactPipelineRun": {
         "properties": {
           "completed_at": {
@@ -26738,6 +26794,25 @@
         "title": "UpdateStatusResponse",
         "type": "object"
       },
+      "UpdatesOwnerRequest": {
+        "additionalProperties": false,
+        "description": "Who manages the host's automatic security-update configuration.",
+        "properties": {
+          "owner": {
+            "enum": [
+              "bioaf",
+              "organization"
+            ],
+            "title": "Owner",
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner"
+        ],
+        "title": "UpdatesOwnerRequest",
+        "type": "object"
+      },
       "UpgradeHistoryItem": {
         "properties": {
           "completed_at": {
@@ -36175,6 +36250,89 @@
         "summary": "System Status",
         "tags": [
           "health"
+        ]
+      }
+    },
+    "/api/host-maintenance/status": {
+      "get": {
+        "operationId": "get_host_status_api_host_maintenance_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Host Status",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/status/refresh": {
+      "post": {
+        "operationId": "refresh_host_status_api_host_maintenance_status_refresh_post",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRequestAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Refresh Host Status",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/updates-owner": {
+      "put": {
+        "operationId": "put_updates_owner_api_host_maintenance_updates_owner_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatesOwnerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRequestAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Updates Owner",
+        "tags": [
+          "host-maintenance"
         ]
       }
     },

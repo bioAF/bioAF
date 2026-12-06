@@ -2623,6 +2623,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/host-maintenance/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Host Status */
+        get: operations["get_host_status_api_host_maintenance_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/host-maintenance/status/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refresh Host Status */
+        post: operations["refresh_host_status_api_host_maintenance_status_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/host-maintenance/updates-owner": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Put Updates Owner */
+        put: operations["put_updates_owner_api_host_maintenance_updates_owner_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/infrastructure/compute/pods": {
         parameters: {
             query?: never;
@@ -12744,6 +12795,25 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** HostRequestAccepted */
+        HostRequestAccepted: {
+            /** Requested */
+            requested: string;
+        };
+        /** HostStatusResponse */
+        HostStatusResponse: {
+            /** Age Seconds */
+            age_seconds: number | null;
+            /** Report */
+            report: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "current" | "stale" | "unknown";
+        };
         /** ImpactPipelineRun */
         ImpactPipelineRun: {
             /** Completed At */
@@ -18010,6 +18080,17 @@ export interface components {
             step?: string | null;
             /** To Version */
             to_version?: string | null;
+        };
+        /**
+         * UpdatesOwnerRequest
+         * @description Who manages the host's automatic security-update configuration.
+         */
+        UpdatesOwnerRequest: {
+            /**
+             * Owner
+             * @enum {string}
+             */
+            owner: "bioaf" | "organization";
         };
         /** UpgradeHistoryItem */
         UpgradeHistoryItem: {
@@ -23565,6 +23646,79 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_host_status_api_host_maintenance_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostStatusResponse"];
+                };
+            };
+        };
+    };
+    refresh_host_status_api_host_maintenance_status_refresh_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostRequestAccepted"];
+                };
+            };
+        };
+    };
+    put_updates_owner_api_host_maintenance_updates_owner_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatesOwnerRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostRequestAccepted"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
