@@ -42,6 +42,7 @@ from app.services.deployment_outputs import (
 from app.services.orphaned_resource_service import OrphanedResourceService
 from app.services.stack_progress import StackProgress, reduce_progress
 from app.services.storage_generation import ensure_storage_generation, retire_storage_generation
+from app.services.terraform_cloud import aws_role_not_yet_passable
 from app.services.terraform_executor import RUN_INTERRUPTED_MESSAGE, TerraformExecutor, TerraformProgressEvent
 from app.services.terraform_stream import INTERRUPTED_EVENT, OperationOutcome, record_whole
 from app.adapters.work_nodes.gce_capacity import AllZonesExhaustedError
@@ -287,7 +288,10 @@ async def _set_config(session: AsyncSession, key: str, value: str) -> None:
 
 
 async def _run_module(
-    session: AsyncSession, user_id: int, module_name: str
+    session: AsyncSession,
+    user_id: int,
+    module_name: str,
+    retryable: Callable[[str], bool] | None = None,
 ) -> AsyncGenerator[TerraformProgressEvent, None]:
     """Run plan + apply for a Terraform module, yielding progress events.
 
@@ -314,7 +318,7 @@ async def _run_module(
         )
         return
 
-    async with aclosing(TerraformExecutor.run_apply(session, run.id, user_id)) as events:
+    async with aclosing(TerraformExecutor.run_apply(session, run.id, user_id, retryable=retryable)) as events:
         async for event in events:
             yield event
 
@@ -347,10 +351,8 @@ async def _run_destroy(
             yield event
 
 
-# A fresh install's first image_build apply creates the CodeBuild role and, in the same apply, the project
-# that is passed that role. IAM can refuse the pass (iam:PassRole on the new role, whose installation tag
-# the app's policy conditions on) until the role propagates; seen live on every fresh AWS install. Applying
-# again after a pause passes, and the role already in state is not recreated.
+# The image_build apply is retried while IAM propagates the CodeBuild role it creates
+# (terraform_cloud.aws_role_not_yet_passable). The role already in state is not recreated.
 IMAGE_BUILD_APPLY_ATTEMPTS = 4
 IMAGE_BUILD_RETRY_SECONDS = 30.0
 
@@ -358,11 +360,6 @@ IMAGE_BUILD_RETRY_SECONDS = 30.0
 def _sleep(seconds: float) -> Awaitable[None]:
     """A pause tests replace."""
     return asyncio.sleep(seconds)
-
-
-def _is_role_not_yet_passable(message: str | None) -> bool:
-    text_ = message or ""
-    return "iam:PassRole" in text_ and ("AccessDenied" in text_ or "not authorized" in text_)
 
 
 @dataclass
@@ -382,6 +379,7 @@ async def _deploy_phase(
     tag_deploy_phase: bool,
     complete_message: str,
     after_apply: Callable[[dict], Awaitable[None]],
+    retryable: Callable[[str], bool] | None = None,
 ) -> AsyncGenerator[TerraformProgressEvent, None]:
     """Run one module, reporting stack totals and filling in ``phase``.
 
@@ -390,7 +388,7 @@ async def _deploy_phase(
     interruption is left for deploy_stack to report once restoration has run.
     """
     phase_tagged = not tag_deploy_phase
-    async with aclosing(_run_module(session, user_id, module_name)) as events:
+    async with aclosing(_run_module(session, user_id, module_name, retryable=retryable)) as events:
         async for event in events:
             phase.outcome.observe(event)
             if event.event_type == INTERRUPTED_EVENT:
@@ -668,14 +666,13 @@ async def deploy_stack(
                         tag_deploy_phase=False,
                         complete_message="Image build infrastructure deployed",
                         after_apply=partial(_after_image_build_apply, session, user_id),
+                        # The last attempt names nothing retryable, so its failure alerts as usual.
+                        retryable=aws_role_not_yet_passable if attempt < IMAGE_BUILD_APPLY_ATTEMPTS else None,
                     )
                 ) as events:
                     async for event in events:
-                        if (
-                            event.event_type == "apply_error"
-                            and attempt < IMAGE_BUILD_APPLY_ATTEMPTS
-                            and _is_role_not_yet_passable(event.message)
-                        ):
+                        # The executor withheld its failure alert for exactly this event.
+                        if event.event_type == "apply_error" and event.extra.get("will_retry"):
                             retry = True
                             continue
                         yield event

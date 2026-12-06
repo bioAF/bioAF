@@ -10,6 +10,7 @@ Tests 1-12 from the spec:
 All subprocess calls are mocked. No real Terraform execution.
 """
 
+import asyncio
 import json
 import tempfile
 from contextlib import contextmanager
@@ -459,6 +460,64 @@ async def test_run_apply_emits_failure_notification(session):
 
     emitted = [call.args[0] for call in emit_mock.call_args_list if call.args]
     assert TERRAFORM_APPLY_FAILURE in emitted
+
+
+async def _failed_apply_events(session, retryable):
+    """A compute apply that fails; the emitted event types and the stream."""
+    from app.services.event_bus import event_bus
+
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    show_stdout = _make_show_json_output(1)
+
+    def mock_plan(cmd, **kwargs):
+        if "show" in cmd:
+            return _mock_subprocess_run(show_stdout)
+        return _mock_subprocess_run(_make_plan_output(1))
+
+    with terraform_cli(side_effect=mock_plan):
+        with _patch_work_dir():
+            plan_run = await TerraformExecutor.run_plan(session=session, user_id=user_id, module_name="compute")
+
+    mock_proc = _mock_async_process("", returncode=1, stderr="Error: boom")
+    emit_mock = AsyncMock()
+    with patch.object(event_bus, "emit", emit_mock):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+            with terraform_cli(return_value=_mock_subprocess_run("")):
+                with _patch_work_dir():
+                    events = [
+                        e
+                        async for e in TerraformExecutor.run_apply(
+                            session=session, run_id=plan_run.id, user_id=user_id, retryable=retryable
+                        )
+                    ]
+    await asyncio.sleep(0)  # let the fire-and-forget emit run
+    return [call.args[0] for call in emit_mock.call_args_list if call.args], events
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_caller_will_retry_sends_no_failure_alert(session):
+    """The executor owns the 'Deployment failed' alert. A failed attempt its caller will run again (on AWS, a
+    role IAM has not propagated yet) is recorded and reported as such, but alerts nobody: the deployment
+    may still succeed. The event says so, and the caller retries exactly those."""
+    from app.services.event_types import TERRAFORM_APPLY_FAILURE
+
+    emitted, events = await _failed_apply_events(session, retryable=lambda message: True)
+
+    assert TERRAFORM_APPLY_FAILURE not in emitted
+    [error] = [e for e in events if e.event_type == "apply_error"]
+    assert error.extra.get("will_retry") is True
+
+
+@pytest.mark.asyncio
+async def test_a_failure_the_caller_will_not_retry_still_alerts(session):
+    from app.services.event_types import TERRAFORM_APPLY_FAILURE
+
+    emitted, events = await _failed_apply_events(session, retryable=lambda message: False)
+
+    assert TERRAFORM_APPLY_FAILURE in emitted
+    [error] = [e for e in events if e.event_type == "apply_error"]
+    assert not error.extra.get("will_retry")
 
 
 @pytest.mark.asyncio

@@ -23,7 +23,7 @@ import tempfile
 from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, AsyncGenerator, cast
 
 import anyio
@@ -215,11 +215,17 @@ class TerraformExecutor:
         run_id: int,
         user_id: int,
         targets: list[str] | None = None,
+        retryable: Callable[[str], bool] | None = None,
     ) -> AsyncGenerator[TerraformProgressEvent, None]:
         """Apply an approved plan, yielding progress events.
 
         Yields TerraformProgressEvent objects as Terraform processes each resource.
         Updates resources_completed in the DB as resources complete.
+
+        A failure is recorded and reported either way, and this executor is the only place that alerts
+        admins to it. ``retryable`` names failures the caller will run again: one that matches alerts
+        nobody, and its ``apply_error`` carries ``extra["will_retry"] = True`` so the caller retries
+        exactly those. The caller's last attempt passes no predicate, so a final failure still alerts.
 
         When `targets` is given, only those resource addresses (and their
         dependencies) are applied (`terraform apply -target=...`). The
@@ -248,6 +254,7 @@ class TerraformExecutor:
         # client-disconnect cancellation, so the failure notification fires only
         # for genuine deploy failures.
         apply_failed = False
+        will_retry = False
         interrupted = False
         failure_message: str | None = None
         process = None
@@ -417,10 +424,17 @@ class TerraformExecutor:
                     diagnostics_message(progress.log_lines) or exit_result.stderr or "Terraform apply failed"
                 )
                 apply_failed = True
-                logger.error("Terraform apply failed for run %s: %s", run_id, run.error_message)
+                will_retry = bool(retryable and retryable(run.error_message))
+                logger.error(
+                    "Terraform apply failed for run %s%s: %s",
+                    run_id,
+                    " (the caller will retry)" if will_retry else "",
+                    run.error_message,
+                )
                 yield TerraformProgressEvent(
                     event_type="apply_error",
                     message=run.error_message,
+                    extra={"will_retry": True} if will_retry else {},
                     resources_completed=progress.resources_completed,
                     resources_total=progress.resources_total,
                 )
@@ -440,6 +454,7 @@ class TerraformExecutor:
             run.completed_at = datetime.now(timezone.utc)
             apply_failed = True
             failure_message = str(exc)
+            will_retry = bool(retryable and retryable(failure_message))
             if cloud_hooks_ready:
                 await TerraformExecutor._finish_cloud_apply(cloud, session, module_name, config, run.id, False)
         finally:
@@ -450,7 +465,7 @@ class TerraformExecutor:
                 await TerraformExecutor._release_and_flush(
                     session, run, module_name, exit_confirmed, guarded=interrupted or failure_message is not None
                 )
-            if apply_failed:
+            if apply_failed and not will_retry:
                 # Notify admins of a real deploy failure. Terraform runs are
                 # global (single org); fire-and-forget so the stream is not
                 # blocked on notification delivery.
@@ -481,6 +496,7 @@ class TerraformExecutor:
                 message=failure_message,
                 resources_completed=progress.resources_completed,
                 resources_total=progress.resources_total,
+                extra={"will_retry": True} if will_retry else {},
             )
 
         await log_action(

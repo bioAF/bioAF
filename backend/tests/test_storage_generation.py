@@ -123,7 +123,7 @@ def _stub_capacity_probe(monkeypatch):
 def _storage_only_run_module(seen: list[str | None], storage_event: str = "apply_complete"):
     """A fake module runner that records the storage generation visible to Terraform."""
 
-    async def run_module(sess, uid, module_name):
+    async def run_module(sess, uid, module_name, retryable=None):
         if module_name == "storage":
             seen.append(await _get_config(sess, "storage_stack_uid"))
             yield _event(storage_event, "storage")
