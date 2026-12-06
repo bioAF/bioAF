@@ -286,6 +286,134 @@ async def test_deploy_stack_deploys_image_build_before_compute_on_aws(session):
     assert await _get_config(session, "aws_image_build_deployed") == "true"
 
 
+_PASS_ROLE_DENIED = (
+    "creating CodeBuild Project (bioaf-image-build): operation error CodeBuild: CreateProject, https response "
+    "error StatusCode: 400, api error AccessDeniedException: User: arn:aws:sts::043671579834:assumed-role/"
+    "bioaf-app/i-0 is not authorized to perform: iam:PassRole on resource: arn:aws:iam::043671579834:role/"
+    "bioaf/bioaf-codebuild-image-build"
+)
+
+
+async def _aws_ready_for_image_build(session) -> int:
+    _, user_id = await _seed_org_and_user(session)
+    for key, value in {
+        "cloud_provider": "aws",
+        "aws_account_id": "043671579834",
+        "aws_region": "us-west-1",
+        "terraform_initialized": "true",
+        "compute_deployed": "false",
+        "storage_deployed": "true",
+    }.items():
+        await _set_config(session, key, value)
+    await session.commit()
+    return user_id
+
+
+def _image_build_failing_first(called: list, failures: list[str]):
+    """image_build answers apply_error with each message in ``failures`` in turn, then succeeds."""
+    succeed = _image_build_mock_run_module([])
+    remaining = list(failures)
+
+    async def mock_run_module(sess, uid, module_name):
+        called.append(module_name)
+        if module_name == "image_build" and remaining:
+            yield _make_progress_event("apply_error", remaining.pop(0))
+            return
+        async for event in succeed(sess, uid, module_name):
+            yield event
+
+    return mock_run_module
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_codebuild_role_not_yet_passable_is_retried_and_the_deploy_completes(session):
+    """Live on a fresh AWS install (2026-12-05, twice): Terraform creates the CodeBuild role, then
+    CreateProject is refused iam:PassRole on it because IAM has not yet propagated the new role's
+    installation tag. Applying again a little later passes, so the deploy retries instead of failing."""
+    from unittest.mock import AsyncMock
+
+    from app.services import stack_deployment
+    from app.services.stack_deployment import deploy_stack
+
+    user_id = await _aws_ready_for_image_build(session)
+    called: list[str] = []
+    waits: list[float] = []
+
+    async def no_wait(seconds):
+        waits.append(seconds)
+
+    with (
+        patch(
+            "app.services.stack_deployment._run_module",
+            side_effect=_image_build_failing_first(called, [_PASS_ROLE_DENIED]),
+        ),
+        patch("app.adapters.registry.get_compute_adapter", return_value=AsyncMock()),
+        patch.object(stack_deployment, "_sleep", no_wait),
+    ):
+        events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
+
+    assert called.count("image_build") == 2
+    assert "compute" in called
+    assert waits and all(w > 0 for w in waits)
+    assert not [e for e in events if e.event_type in ("stack_error", "apply_error")]
+    assert await _get_config(session, "aws_codebuild_project") == "bioaf-image-build"
+
+
+@pytest.mark.asyncio
+async def test_a_role_that_stays_unpassable_fails_after_a_bounded_number_of_tries(session):
+    from unittest.mock import AsyncMock
+
+    from app.services import stack_deployment
+    from app.services.stack_deployment import IMAGE_BUILD_APPLY_ATTEMPTS, deploy_stack
+
+    user_id = await _aws_ready_for_image_build(session)
+    called: list[str] = []
+
+    async def no_wait(_seconds):
+        return None
+
+    with (
+        patch(
+            "app.services.stack_deployment._run_module",
+            side_effect=_image_build_failing_first(called, [_PASS_ROLE_DENIED] * 10),
+        ),
+        patch("app.adapters.registry.get_compute_adapter", return_value=AsyncMock()),
+        patch.object(stack_deployment, "_sleep", no_wait),
+    ):
+        events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
+
+    assert called.count("image_build") == IMAGE_BUILD_APPLY_ATTEMPTS
+    assert "compute" not in called
+    assert events[-1].event_type == "stack_error"
+
+
+@pytest.mark.asyncio
+async def test_other_image_build_failures_are_not_retried(session):
+    from unittest.mock import AsyncMock
+
+    from app.services import stack_deployment
+    from app.services.stack_deployment import deploy_stack
+
+    user_id = await _aws_ready_for_image_build(session)
+    called: list[str] = []
+
+    async def no_wait(_seconds):
+        return None
+
+    with (
+        patch(
+            "app.services.stack_deployment._run_module",
+            side_effect=_image_build_failing_first(called, ["creating CodeBuild Project: InvalidInputException"]),
+        ),
+        patch("app.adapters.registry.get_compute_adapter", return_value=AsyncMock()),
+        patch.object(stack_deployment, "_sleep", no_wait),
+    ):
+        events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
+
+    assert called.count("image_build") == 1
+    assert events[-1].event_type == "stack_error"
+
+
 @pytest.mark.asyncio
 async def test_deploy_stack_skips_image_build_when_already_deployed(session):
     """A compute redeploy does not re-run image_build once it is recorded."""

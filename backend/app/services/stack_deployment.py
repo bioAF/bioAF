@@ -347,6 +347,24 @@ async def _run_destroy(
             yield event
 
 
+# A fresh install's first image_build apply creates the CodeBuild role and, in the same apply, the project
+# that is passed that role. IAM can refuse the pass (iam:PassRole on the new role, whose installation tag
+# the app's policy conditions on) until the role propagates; seen live on every fresh AWS install. Applying
+# again after a pause passes, and the role already in state is not recreated.
+IMAGE_BUILD_APPLY_ATTEMPTS = 4
+IMAGE_BUILD_RETRY_SECONDS = 30.0
+
+
+def _sleep(seconds: float) -> Awaitable[None]:
+    """A pause tests replace."""
+    return asyncio.sleep(seconds)
+
+
+def _is_role_not_yet_passable(message: str | None) -> bool:
+    text_ = message or ""
+    return "iam:PassRole" in text_ and ("AccessDenied" in text_ or "not authorized" in text_)
+
+
 @dataclass
 class _PhaseRun:
     """Where one deploy phase started, and what it ended with."""
@@ -638,20 +656,37 @@ async def deploy_stack(
                 event_type="progress",
                 message="Deploying image build infrastructure...",
             )
-            image_build = _PhaseRun(progress)
-            async with aclosing(
-                _deploy_phase(
-                    session,
-                    user_id,
-                    "image_build",
-                    image_build,
-                    tag_deploy_phase=False,
-                    complete_message="Image build infrastructure deployed",
-                    after_apply=partial(_after_image_build_apply, session, user_id),
+            for attempt in range(1, IMAGE_BUILD_APPLY_ATTEMPTS + 1):
+                image_build = _PhaseRun(progress)
+                retry = False
+                async with aclosing(
+                    _deploy_phase(
+                        session,
+                        user_id,
+                        "image_build",
+                        image_build,
+                        tag_deploy_phase=False,
+                        complete_message="Image build infrastructure deployed",
+                        after_apply=partial(_after_image_build_apply, session, user_id),
+                    )
+                ) as events:
+                    async for event in events:
+                        if (
+                            event.event_type == "apply_error"
+                            and attempt < IMAGE_BUILD_APPLY_ATTEMPTS
+                            and _is_role_not_yet_passable(event.message)
+                        ):
+                            retry = True
+                            continue
+                        yield event
+                if not retry:
+                    break
+                logger.warning("Image build apply refused iam:PassRole on its new role (attempt=%d); retrying", attempt)
+                yield TerraformProgressEvent(
+                    event_type="progress",
+                    message="AWS is still setting up the image build role. Trying again shortly...",
                 )
-            ) as events:
-                async for event in events:
-                    yield event
+                await _sleep(IMAGE_BUILD_RETRY_SECONDS)
             progress = image_build.progress
 
             if image_build.outcome.failed:

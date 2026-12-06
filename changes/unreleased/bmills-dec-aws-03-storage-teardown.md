@@ -17,6 +17,12 @@
   data"**, with bioAF's other background work, instead of as a user upload.
 - **AWS:** the activity feed says storage was deployed or destroyed as "S3 buckets" instead of "GCS
   buckets, Pub/Sub".
+- **AWS: a fresh installation's first deployment no longer fails at the image build step.** AWS can
+  briefly refuse to use the image build role Terraform just created; the deployment now waits and tries
+  that step again (up to four times) instead of failing.
+- **AWS: the notebook image builds again.** The R package installs in the JupyterHub image failed on AWS
+  CodeBuild ("Cannot mkdir: Function not implemented") because the base image's tar needs a newer kernel
+  than CodeBuild runs; R now unpacks packages itself.
 - Destroy Storage limits how long one storage request can take: at most three attempts of about 40
   seconds each for an S3 listing or deletion batch (previously up to about ten minutes), and about 90
   seconds for a Google Cloud listing page. Uploads are not affected.
