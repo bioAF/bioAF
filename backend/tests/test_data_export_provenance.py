@@ -249,7 +249,9 @@ async def test_a_render_past_the_deadline_fails_and_keeps_the_slot_until_it_stop
 ):
     from app.exceptions import ExportTimeoutError
 
-    monkeypatch.setattr(resources, "BUILD_DEADLINE", 0.5)
+    # The deadline must pass while the render runs (it blocks for up to 10 s), not during the work
+    # before it: 0.5 s was sometimes spent before rendering began on a loaded CI runner.
+    monkeypatch.setattr(resources, "BUILD_DEADLINE", 3)
     monkeypatch.setattr(resources, "SETTLE_SECONDS", 0.05)
     started, release = _blocking_render(monkeypatch)
     await _seed(session, admin_user.organization_id, samples=2)
@@ -257,6 +259,7 @@ async def test_a_render_past_the_deadline_fails_and_keeps_the_slot_until_it_stop
     with pytest.raises(ExportTimeoutError):
         await _prepare(session, admin_user.organization_id)
 
+    assert started.is_set()
     assert resources.SLOT.busy
     release.set()
     await _until(lambda: not resources.SLOT.busy)
