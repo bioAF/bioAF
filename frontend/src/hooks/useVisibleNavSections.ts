@@ -66,7 +66,7 @@ export function useVisibleNavSections() {
 
   // A nav item passes its capability gate when the active backend declares the
   // required BAL capability (or the item has none). This hides entry points the
-  // backend cannot serve (e.g. cellxgene / work nodes on a SLURM/NFS stack),
+  // backend cannot serve (e.g. cellxgene / work nodes on a backend without them),
   // distinct from componentGate availability.
   const passesCapability = useCallback(
     (item: { capability?: string }): boolean => {

@@ -18,7 +18,6 @@ import pytest
 from app.adapters.models import DestinationExists, ObjectChanged, ObjectIdentity, StorageObjectNotFound
 from app.adapters.storage.gcs import GcsStorageProvider
 from app.adapters.storage.local_fs import LocalObjectFilesystem
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.exceptions import ValidationError
 from app.settings_contract import ComputeMode
 from tests.support.fake_gcs import FakeClient, FakeGcs
@@ -28,10 +27,8 @@ pytestmark = pytest.mark.asyncio
 OWNER = {"bioaf-file-uuid": "0f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a", "bioaf-organization-id": "1"}
 
 
-@pytest.fixture(params=["gcs-local", "nfs"])
-def store(request, monkeypatch, tmp_path):
-    if request.param == "nfs":
-        return NfsStorageProvider(root=str(tmp_path))
+@pytest.fixture
+def store(monkeypatch, tmp_path):
     monkeypatch.setenv("BIOAF_COMPUTE_MODE", "local")
     from app.adapters.storage import gcs
 
@@ -50,7 +47,7 @@ async def _put(adapter, key, data, metadata=None):
 
 
 # ---------------------------------------------------------------------------
-# filesystem store (GCS/S3 local mode, NFS)
+# filesystem store (GCS/S3 local mode)
 # ---------------------------------------------------------------------------
 
 

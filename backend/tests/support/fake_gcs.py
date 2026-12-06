@@ -34,6 +34,8 @@ class FakeGcs:
     lock: threading.Lock = field(default_factory=threading.Lock)
     rewrite_calls: list[dict] = field(default_factory=list)
     delete_calls: list[dict] = field(default_factory=list)
+    # The timeout and retry each listing was given.
+    list_calls: list[dict] = field(default_factory=list)
     # Rewrite answers in this many steps (continuation tokens) before finishing.
     rewrite_steps: int = 2
     # Called inside rewrite before the destination precondition is checked (a racing writer).
@@ -46,6 +48,12 @@ class FakeGcs:
     failing: set[tuple[str, int]] = field(default_factory=set)
     # A listing error to raise (an exception instance).
     list_error: Exception | None = None
+    # Each bucket's soft-delete retention in seconds (absent: none), and an error reading bucket
+    # metadata to raise (an exception instance).
+    soft_delete_seconds: dict[str, int] = field(default_factory=dict)
+    # Generation-targeted deletes GCS applies whose answer is then lost (raises ConnectionError).
+    lose_replies: int = 0
+    bucket_read_error: Exception | None = None
 
     def put(self, bucket: str, key: str, data: bytes, *, metadata=None, content_type=None) -> StoredBlob:
         stored = StoredBlob(data, next(_generations), dict(metadata) if metadata else None, content_type)
@@ -70,10 +78,19 @@ class FakeBucket:
         return FakeBlob(self.gcs, self.name, key, generation)
 
     def list_blobs(
-        self, prefix: str = "", delimiter=None, versions=False, max_results=None, page_token=None, page_size=None
+        self,
+        prefix: str = "",
+        delimiter=None,
+        versions=False,
+        max_results=None,
+        page_token=None,
+        page_size=None,
+        timeout=None,
+        retry=None,
     ):
         """Objects under ``prefix`` in key order; with ``versions`` noncurrent generations too (each
         with ``time_deleted`` set). ``page_size`` answers one page at a time with a token."""
+        self.gcs.list_calls.append({"versions": versions, "timeout": timeout, "retry": retry})
         if self.gcs.list_error is not None:
             raise self.gcs.list_error
         blobs = []
@@ -168,6 +185,16 @@ class FakeBlob:
         self.generation, self.size = stored.generation, len(stored.data)
 
     def delete(self, if_generation_match: int | None = None, timeout=None, retry=None) -> None:
+        self._delete(if_generation_match, timeout, retry)
+        if self._pinned is not None:
+            with self.gcs.lock:
+                lost = self.gcs.lose_replies > 0
+                if lost:
+                    self.gcs.lose_replies -= 1
+            if lost:
+                raise ConnectionError("reply lost")
+
+    def _delete(self, if_generation_match: int | None, timeout, retry) -> None:
         with self.gcs.lock:
             self.gcs.delete_calls.append(
                 {
@@ -236,9 +263,20 @@ class FakeBlob:
         return None, len(src.data), len(src.data)
 
 
+class FakeBucketMetadata:
+    def __init__(self, name: str, retention_seconds: int | None):
+        self.name = name
+        self.soft_delete_policy = type("SoftDeletePolicy", (), {"retention_duration_seconds": retention_seconds})()
+
+
 class FakeClient:
     def __init__(self, gcs: FakeGcs):
         self.gcs = gcs
 
     def bucket(self, name: str) -> FakeBucket:
         return self.gcs.bucket(name)
+
+    def get_bucket(self, name: str, timeout=None, retry=None) -> FakeBucketMetadata:
+        if self.gcs.bucket_read_error is not None:
+            raise self.gcs.bucket_read_error
+        return FakeBucketMetadata(name, self.gcs.soft_delete_seconds.get(name, 0))

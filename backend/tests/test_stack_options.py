@@ -11,8 +11,7 @@ from app.platform.stack_options import stack_options_for
 
 
 def test_gcp_options_are_behavior_preserving():
-    """GCP: Kubernetes + GCS (GKE, recommended, available) and SLURM + NFS
-    (coming soon) - exactly what the setup UI shows today."""
+    """GCP: Kubernetes + GCS (GKE, recommended, available) is the only option."""
     options = stack_options_for("gcp")
     by_stack = {o.compute_stack: o for o in options}
 
@@ -23,16 +22,11 @@ def test_gcp_options_are_behavior_preserving():
     assert k8s.storage_label == "GCS"
     assert k8s.available is True
     assert k8s.recommended is True
-
-    slurm = by_stack["slurm"]
-    assert slurm.storage_backend == "nfs"
-    assert slurm.label == "SLURM + NFS"
-    assert slurm.available is False
-    assert slurm.recommended is False
+    assert list(by_stack) == ["kubernetes"]
 
 
 def test_aws_options_resolve_to_eks_and_s3():
-    """AWS: the same shapes resolve to EKS + S3; SLURM + NFS stays cloud-neutral."""
+    """AWS: the same shape resolves to EKS + S3."""
     options = stack_options_for("aws")
     by_stack = {o.compute_stack: o for o in options}
 
@@ -42,10 +36,7 @@ def test_aws_options_resolve_to_eks_and_s3():
     assert k8s.compute_label == "Kubernetes (EKS)"
     assert k8s.storage_label == "S3"
     assert k8s.available is True
-
-    slurm = by_stack["slurm"]
-    assert slurm.storage_backend == "nfs"
-    assert slurm.label == "SLURM + NFS"
+    assert list(by_stack) == ["kubernetes"]
 
 
 def test_unknown_cloud_fails_closed():

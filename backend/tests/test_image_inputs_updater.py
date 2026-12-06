@@ -36,7 +36,7 @@ def updater():
 def tree(tmp_path):
     (tmp_path / "docker").mkdir()
     (tmp_path / "app").mkdir()
-    (tmp_path / "app" / "nfs.py").write_text(f'def staging_image():\n    return "{OLD}"\n')
+    (tmp_path / "app" / "staging.py").write_text(f'def staging_image():\n    return "{OLD}"\n')
     (tmp_path / "app" / "other.py").write_text(f"# unrelated file mentioning {OLD}\n")
     manifest = {
         "images": [
@@ -44,7 +44,7 @@ def tree(tmp_path):
                 "name": "busybox",
                 "reference": OLD,
                 "amd64_digest": "sha256:" + "c" * 64,
-                "consumers": ["app/nfs.py"],
+                "consumers": ["app/staging.py"],
             }
         ],
         "downloads": [],
@@ -56,8 +56,8 @@ def tree(tmp_path):
 def test_apply_moves_the_pin_in_the_inventory_and_every_named_consumer(updater, tree):
     changed = updater.apply(tree, "busybox", NEW, amd64_digest="sha256:" + "d" * 64)
 
-    assert changed == ["app/nfs.py", "docker/image-inputs.json"]
-    assert NEW in (tree / "app" / "nfs.py").read_text()
+    assert changed == ["app/staging.py", "docker/image-inputs.json"]
+    assert NEW in (tree / "app" / "staging.py").read_text()
     entry = json.loads((tree / "docker" / "image-inputs.json").read_text())["images"][0]
     assert entry["reference"] == NEW and entry["amd64_digest"] == "sha256:" + "d" * 64
     # Files the inventory does not name are left alone.
@@ -69,12 +69,12 @@ def test_apply_refuses_an_unpinned_reference_or_another_repository(updater, tree
         updater.apply(tree, "busybox", "busybox:1.37.0", amd64_digest="sha256:" + "d" * 64)
     with pytest.raises(ValueError):
         updater.apply(tree, "busybox", "alpine:3.20@sha256:" + "b" * 64, amd64_digest="sha256:" + "d" * 64)
-    assert OLD in (tree / "app" / "nfs.py").read_text()
+    assert OLD in (tree / "app" / "staging.py").read_text()
 
 
 def test_apply_refuses_when_a_consumer_no_longer_holds_the_recorded_pin(updater, tree):
-    (tree / "app" / "nfs.py").write_text('def staging_image():\n    return "busybox:stable"\n')
-    with pytest.raises(ValueError, match="app/nfs.py"):
+    (tree / "app" / "staging.py").write_text('def staging_image():\n    return "busybox:stable"\n')
+    with pytest.raises(ValueError, match="app/staging.py"):
         updater.apply(tree, "busybox", NEW, amd64_digest="sha256:" + "d" * 64)
     assert json.loads((tree / "docker" / "image-inputs.json").read_text())["images"][0]["reference"] == OLD
 

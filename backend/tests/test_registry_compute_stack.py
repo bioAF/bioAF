@@ -1,7 +1,7 @@
 """The registry publishes the compute stack it actually initialized, and nothing else.
 
-Consumers that must agree with the active adapters (the SLURM status worker) read this, not a fresh
-database value or the environment mode. It exists only after a successful initialization.
+Consumers that must agree with the active adapters read this, not a fresh database value or the
+environment mode. It exists only after a successful initialization.
 """
 
 import pytest
@@ -22,10 +22,9 @@ def test_no_stack_before_initialization():
     assert get_active_compute_stack() is None
 
 
-@pytest.mark.parametrize("stack", ["kubernetes", "slurm"])
-def test_sync_initialization_publishes_the_stack_and_reset_clears_it(stack):
-    initialize_adapters_sync(stack)
-    assert get_active_compute_stack() == stack
+def test_sync_initialization_publishes_the_stack_and_reset_clears_it():
+    initialize_adapters_sync("kubernetes")
+    assert get_active_compute_stack() == "kubernetes"
     reset_registry()
     assert get_active_compute_stack() is None
 
@@ -45,10 +44,12 @@ async def test_async_initialization_publishes_the_database_stack(session):
 
     await PlatformConfigService.set(session, "compute_stack", "slurm")
     await session.flush()
-    # Restart-bound: a persisted change is not the active stack until the registry initializes again.
+    # Restart-bound: a persisted change is not the active stack until the registry initializes again,
+    # and the removed SLURM stack then fails closed instead of being published.
     assert get_active_compute_stack() == "kubernetes"
-    await initialize_adapters(session)
-    assert get_active_compute_stack() == "slurm"
+    with pytest.raises(Exception):
+        await initialize_adapters(session)
+    assert get_active_compute_stack() is None
 
 
 @pytest.mark.asyncio
@@ -80,7 +81,7 @@ def test_a_failed_sync_reinitialization_exposes_no_stack(monkeypatch):
     from app.exceptions import ValidationError
 
     monkeypatch.setattr(settings, "compute_mode", ComputeMode.KUBERNETES)
-    initialize_adapters_sync("slurm")
+    initialize_adapters_sync("kubernetes")
     with pytest.raises(ValidationError):
         initialize_adapters_sync("kubernetes", work_node_backend="mainframe")
     assert get_active_compute_stack() is None

@@ -41,7 +41,6 @@ _RESOURCE_TYPE_LABELS: dict[str, str] = {
     "google_service_account_key": "Service account key",
     "google_secret_manager_secret": "Secret Manager secret",
     "google_secret_manager_secret_version": "Secret Manager version",
-    "google_filestore_instance": "Filestore NFS",
     "random_id": "Random ID",
 }
 

@@ -2,7 +2,7 @@
 
 Signed exports live under ``exports/<org-id>/`` in the config-backups store, the same store and
 prefix the upload resolves. A pass lists that prefix through the storage adapter, so GCS, S3 and the
-local/NFS stores are all retired by their adapter-neutral ``uploaded_at``:
+local store are all retired by their adapter-neutral ``uploaded_at``:
 
 - Current objects (``exports/<org>/<uuid>.zip``) are deleted 48 h after upload: longer than the
   15 min issuance budget plus the 24 h maximum link lifetime, so no advertised link loses its

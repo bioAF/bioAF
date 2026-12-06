@@ -23,6 +23,7 @@ from app.services import infrastructure_operations as ops
 from app.services import stack_deployment as stack
 from app.services.storage_identity import StoreHealth, StoreReport
 from app.adapters.storage.gcs import GcsStorageProvider
+from app.adapters.storage.s3 import S3StorageProvider
 from app.platform.platform_config_service import PlatformConfigService
 from app.services import storage_write_admission as admission
 from tests.support.blocking import BlockingCall
@@ -320,7 +321,8 @@ async def test_request_scoped_work_cancelled_before_it_starts_does_not_run(sessi
 
 
 @pytest.mark.asyncio
-async def test_cancelled_destroy_keeps_exclusion_while_delete_thread_is_still_running(session, admin_user):
+@pytest.mark.parametrize("provider", ["gcs", "s3"])
+async def test_cancelled_destroy_keeps_exclusion_while_delete_thread_is_still_running(session, admin_user, provider):
     from app.services import stack_deployment as stack
     from app.services.storage_identity import StoreHealth, StoreReport
 
@@ -332,7 +334,8 @@ async def test_cancelled_destroy_keeps_exclusion_while_delete_thread_is_still_ru
     }.items():
         await PlatformConfigService.set(session, key, value)
     await session.commit()
-    adapter = GcsStorageProvider.__new__(GcsStorageProvider)
+    cls, uri, version = _STORES[provider]
+    adapter = cls.__new__(cls)
     call = BlockingCall()
     operation_id, _ = await ops.accept(action="storage_destroy", principal=ops.Principal(user_id))
 
@@ -341,8 +344,8 @@ async def test_cancelled_destroy_keeps_exclusion_while_delete_thread_is_still_ru
 
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
-        patch.object(GcsStorageProvider, "is_local", property(lambda self: False)),
-        _versioned_bucket(adapter, call),
+        patch.object(cls, "is_local", property(lambda self: False)),
+        _versioned_bucket(adapter, call, provider, uri, version),
         patch.object(adapter, "_get_credentials", AsyncMock(return_value=None)),
         patch(
             "app.services.storage_identity.inspect_bucket",
@@ -378,7 +381,10 @@ async def test_cancelled_destroy_keeps_exclusion_while_delete_thread_is_still_ru
 
 
 @pytest.mark.asyncio
-async def test_a_deletion_that_finishes_after_cancel_is_recorded_before_the_operation_settles(session, admin_user):
+@pytest.mark.parametrize("provider", ["gcs", "s3"])
+async def test_a_deletion_that_finishes_after_cancel_is_recorded_before_the_operation_settles(
+    session, admin_user, provider
+):
     """Deleting an object and recording its byte loss finish together, even when cancelled between."""
     user_id, org_id = admin_user.id, admin_user.organization_id
     for key, value in {
@@ -391,13 +397,14 @@ async def test_a_deletion_that_finishes_after_cancel_is_recorded_before_the_oper
         organization_id=org_id,
         filename="a",
         file_type="txt",
-        storage_uri="gs://review-raw/a",
-        gcs_uri="gs://review-raw/a",
+        storage_uri=_STORES[provider][1],
+        gcs_uri=_STORES[provider][1],
     )
     session.add(file)
     await session.commit()
     file_id = file.id
-    adapter = GcsStorageProvider.__new__(GcsStorageProvider)
+    cls, uri, version = _STORES[provider]
+    adapter = cls.__new__(cls)
     call = BlockingCall()
     operation_id, _ = await ops.accept(action="storage_destroy", principal=ops.Principal(user_id))
 
@@ -406,8 +413,8 @@ async def test_a_deletion_that_finishes_after_cancel_is_recorded_before_the_oper
 
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=adapter),
-        patch.object(GcsStorageProvider, "is_local", property(lambda self: False)),
-        _versioned_bucket(adapter, call),
+        patch.object(cls, "is_local", property(lambda self: False)),
+        _versioned_bucket(adapter, call, provider, uri, version),
         patch.object(adapter, "_get_credentials", AsyncMock(return_value=None)),
         patch(
             "app.services.storage_identity.inspect_bucket",
@@ -441,9 +448,17 @@ async def test_a_deletion_that_finishes_after_cancel_is_recorded_before_the_oper
         )
 
 
+# provider -> (adapter class, the stored object's URI, its version)
+_STORES: dict[str, tuple[type[GcsStorageProvider] | type[S3StorageProvider], str, str]] = {
+    "gcs": (GcsStorageProvider, "gs://review-raw/a", "generation:1"),
+    "s3": (S3StorageProvider, "s3://review-raw/a", "versionid:v1"),
+}
+
+
 @contextmanager
-def _versioned_bucket(adapter, call):
-    """One stored object at gs://review-raw/a whose versioned deletion blocks on ``call``."""
+def _versioned_bucket(adapter, call, provider, uri, version):
+    """One stored object at ``uri`` whose versioned deletion blocks on ``call``, through the
+    provider's own version-listing and deletion entry points."""
     from app.adapters.models import (
         ObjectVersion,
         ObjectVersionKind,
@@ -453,22 +468,27 @@ def _versioned_bucket(adapter, call):
         VersionDeleteResult,
     )
 
-    entry = ObjectVersion(
-        uri="gs://review-raw/a", version="generation:1", kind=ObjectVersionKind.OBJECT, size_bytes=1, is_latest=True
-    )
+    entry = ObjectVersion(uri=uri, version=version, kind=ObjectVersionKind.OBJECT, size_bytes=1, is_latest=True)
     stored = {"a": True}
 
-    def listing(uri_prefix, page_token, page_size, creds):
+    def listing(*_args):
         return ObjectVersionPage(versions=[entry] if stored["a"] else [], next_page_token=None)
 
-    def delete(versions, creds):
+    def delete(versions, *_args):
         call()
         stored["a"] = False
         return [VersionDeleteResult(version=v, outcome=VersionDeleteOutcome.DELETED) for v in versions]
 
+    extra = [patch.object(adapter, "_account_id", AsyncMock(return_value=None))] if provider == "s3" else []
     with (
-        patch.object(adapter, "_gcs_list_object_versions", side_effect=listing),
-        patch.object(adapter, "_gcs_delete_object_versions", side_effect=delete),
+        patch.object(adapter, f"_{provider}_list_object_versions", side_effect=listing),
+        patch.object(adapter, f"_{provider}_delete_object_versions", side_effect=delete),
         patch.object(adapter, "object_identity", AsyncMock(side_effect=StorageObjectNotFound("gone"))),
     ):
-        yield
+        for extra_patch in extra:
+            extra_patch.start()
+        try:
+            yield
+        finally:
+            for extra_patch in extra:
+                extra_patch.stop()

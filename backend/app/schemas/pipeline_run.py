@@ -108,7 +108,6 @@ class PipelineRunResponse(BaseModel):
     error_message: str | None = None
     failure_reason: str | None = None
     work_dir: str | None = None
-    slurm_job_id: str | None = None
     # Backend-neutral compute fields (BAL Phase 4). compute_job_ref is the opaque
     # compute handle; provider_metadata is the backend-specifics disclosure. The
     # former top-level k8s_job_name/namespace/pod_name were removed here (they now

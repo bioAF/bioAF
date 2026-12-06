@@ -62,7 +62,6 @@ def _run_response(run) -> PipelineRunResponse:
         cost_estimate=float(run.cost_estimate) if run.cost_estimate else None,
         error_message=run.error_message,
         work_dir=run.work_dir,
-        slurm_job_id=run.slurm_job_id,
         compute_job_ref=run.compute_job_ref,
         provider_metadata=run.provider_metadata,
         actual_cost=float(run.actual_cost) if run.actual_cost else None,

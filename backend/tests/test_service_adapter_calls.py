@@ -547,7 +547,7 @@ async def test_cancelling_an_unknown_run_is_not_found(session, admin_user):
 async def test_completion_without_an_outdir_or_results_bucket_collects_from_the_adapters_results_store(
     session, admin_user, experiment
 ):
-    """No bucket configured: the storage adapter names its own results store (local/NFS modes).
+    """No bucket configured: the storage adapter names its own results store (local mode).
     The old fallback was a pod-local /data/results path that nothing could read."""
     run = await _run(
         session, admin_user, experiment, compute_job_ref="bioaf-pipeline-47", k8s_job_name="bioaf-pipeline-47"

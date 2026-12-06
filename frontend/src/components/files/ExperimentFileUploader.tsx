@@ -196,7 +196,7 @@ export function ExperimentFileUploader({ experimentId, samples, onUploaded }: Pr
       const useFilename =
         item.nameAccepted === true ? item.suggestedName ?? undefined : undefined;
       // Signed direct-to-storage upload when the backend supports it; otherwise
-      // the server-proxied path (e.g. NFS, signed_url_upload=False).
+      // the server-proxied path (signed_url_upload=False).
       const upload = has("signed_url_upload") ? api.uploadSigned : api.uploadProxied;
       try {
         const result = await upload<FileResponse | ReceivedNotFiled>(item.file, {

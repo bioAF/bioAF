@@ -123,7 +123,7 @@ def _stub_capacity_probe(monkeypatch):
 def _storage_only_run_module(seen: list[str | None], storage_event: str = "apply_complete"):
     """A fake module runner that records the storage generation visible to Terraform."""
 
-    async def run_module(sess, uid, module_name):
+    async def run_module(sess, uid, module_name, retryable=None):
         if module_name == "storage":
             seen.append(await _get_config(sess, "storage_stack_uid"))
             yield _event(storage_event, "storage")
@@ -200,7 +200,7 @@ async def _destroy(session, user_id: int, destroy_events: list[str]) -> list:
 
     events = []
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=run_destroy),
     ):
         async for event in destroy_storage(session, user_id=user_id):

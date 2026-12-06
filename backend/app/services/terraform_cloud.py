@@ -32,6 +32,16 @@ from app.services.eks_endpoint_policy import CONFIG_KEYS as EKS_CONFIG_KEYS
 TERRAFORM_BASE = Path("/app/terraform")
 
 
+def aws_role_not_yet_passable(message: str) -> bool:
+    """An AWS apply refused iam:PassRole, as it is right after Terraform creates the role being passed.
+
+    A fresh install's first image_build apply creates the CodeBuild role and the project passed it in
+    one apply; IAM can refuse the pass until the new role (and the installation tag the app's policy
+    conditions on) propagates. Seen live on every fresh AWS install; applying again shortly after passes.
+    """
+    return "iam:PassRole" in message and ("AccessDenied" in message or "not authorized" in message)
+
+
 async def _noop_cleanup() -> None:
     """No credential temp files to remove (the AWS provider uses ambient creds)."""
     return None

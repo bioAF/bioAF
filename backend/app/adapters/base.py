@@ -52,14 +52,13 @@ from app.adapters.models import (
 
 
 class ComputeProvider(ABC):
-    """Abstract interface for compute backends (Kubernetes, SLURM)."""
+    """Abstract interface for compute backends (Kubernetes)."""
 
     def capabilities(self) -> ProviderCapabilities:
         """Declare what this backend can do. Default: nothing.
 
-        Stub backends (e.g. the SLURM compute stub) rely on this default to
-        honestly declare every capability unsupported until implemented. Real
-        adapters override to declare the flags they truly support.
+        A backend that does not override honestly declares every capability
+        unsupported. Real adapters override to declare the flags they truly support.
         """
         return ProviderCapabilities()
 
@@ -134,7 +133,7 @@ class ComputeProvider(ABC):
         """Cluster name/status/node-count plus per-pool detail, status pre-mapped.
 
         Richer than ``get_cluster_status`` and used by the stack-status view.
-        Backends without a managed control plane (SLURM) do not implement it;
+        Backends without a managed control plane do not implement it;
         the default raises so callers fall back (the stack view reports no
         cluster). Non-abstract so the interface can grow without a flag day.
         """
@@ -144,7 +143,7 @@ class ComputeProvider(ABC):
     #
     # Look up, probe, and DELETE clusters by (project/account, location, name).
     # Used by orphaned-resource cleanup; the managed-control-plane SDK lives in
-    # the adapter. Backends without a managed control plane (SLURM) raise.
+    # the adapter. Backends without a managed control plane raise.
 
     async def list_cluster_names(self, project_id: str, location: str) -> list[str]:
         """Names of all clusters under ``(project_id, location)``."""
@@ -179,10 +178,9 @@ class ComputeProvider(ABC):
         """First-time client setup instructions to accompany a connection command.
 
         Cloud/compute-specific (a GKE cluster needs gcloud + kubectl creds; an EKS
-        cluster needs aws). The default is the cloud-neutral SLURM/SSH guidance;
-        the Kubernetes backends override with the cluster-access steps.
+        cluster needs aws). The Kubernetes backends implement it.
         """
-        return "For SLURM-based clusters, ensure SSH access is configured with your system administrator."
+        raise NotImplementedError
 
     async def describe_connection(self, target: ConnectionTarget) -> ConnectionDescription:
         """Verified terminal instructions for ``target``, checked against the live provider.
@@ -219,20 +217,11 @@ class ComputeProvider(ABC):
 
 
 class StorageProvider(ABC):
-    """Abstract interface for storage backends (GCS, NFS)."""
+    """Abstract interface for storage backends (GCS, S3)."""
 
     def capabilities(self) -> ProviderCapabilities:
         """Declare what this backend can do. Default: nothing (see ComputeProvider)."""
         return ProviderCapabilities()
-
-    def compute_job_upload_refusal(self) -> str | None:
-        """Why a pipeline job cannot save outputs to this store, or None when it can.
-
-        An object store is reached over the network by the adapter's CLI commands from inside any
-        job. A store that needs a filesystem mount is reachable only when the compute backend mounts
-        it, and a job that copies to an unmounted path writes to its own disk and loses the data.
-        """
-        return None
 
     @abstractmethod
     async def collect_outputs(self, output_uri: str, pipeline_run: dict) -> list[StoredObject]:
@@ -248,10 +237,9 @@ class StorageProvider(ABC):
 
     # -- Object-store interface (Phase 3) -------------------------------------
     #
-    # These operate on opaque storage URIs (``gs://...`` today, ``s3://...`` or
-    # an NFS path later). Callers never construct a backend client. The default
+    # These operate on opaque storage URIs (``gs://...`` or ``s3://...``). Callers never construct a backend client. The default
     # implementations raise NotImplementedError so a new backend must override
-    # each one (the NFS stub does, until Phase 7). They are not @abstractmethod
+    # each one. They are not @abstractmethod
     # so the interface can grow without a flag-day break of every subclass.
 
     async def resolve_uri(self, store: StorageStore, key: str) -> str:
@@ -289,7 +277,7 @@ class StorageProvider(ABC):
     # are how the service layer stops hardcoding ``gsutil`` / ``gcloud`` /
     # ``aws s3``: the cloud-specific CLI tokens live here in adapters/, selected by
     # the storage backend. GCS -> ``gcloud storage`` / ``gcloud auth ...``; S3 ->
-    # ``aws s3``; NFS -> plain ``cp`` (a mounted filesystem, no CLI auth).
+    # ``aws s3``.
     #
     # Operands are data: each URI or path a caller passes becomes exactly one
     # literal argument (``app.platform.shell_args``), so a filename can never run a
@@ -301,7 +289,7 @@ class StorageProvider(ABC):
         """Shell command to authenticate this backend's CLI from a mounted key file.
 
         GCS -> ``gcloud auth activate-service-account --key-file=<key_file> ...``.
-        Backends that authenticate ambiently (NFS mount, S3 instance profile/IRSA)
+        Backends that authenticate ambiently (S3 instance profile/IRSA)
         return ``""`` (no auth step needed).
         """
         raise NotImplementedError
@@ -328,7 +316,7 @@ class StorageProvider(ABC):
 
         The counterpart of ``cli_copy_out`` that does not nest the directory itself (what a
         ``dir/*`` glob used to mean in callers). GCS -> ``gcloud storage cp -r dir/*``; S3 ->
-        ``aws s3 cp --recursive dir``; NFS -> ``cp -r dir/.``.
+        ``aws s3 cp --recursive dir``.
         """
         raise NotImplementedError
 
@@ -337,7 +325,7 @@ class StorageProvider(ABC):
 
         The directory-mirror counterpart to ``cli_copy_in`` (single object). Run in
         a stage-in init container. GCS -> ``gsutil -m rsync -r`` (tolerant of an
-        empty/missing prefix); S3 -> ``aws s3 sync``; NFS -> ``cp -r``.
+        empty/missing prefix); S3 -> ``aws s3 sync``.
         """
         raise NotImplementedError
 
@@ -346,7 +334,7 @@ class StorageProvider(ABC):
 
         The directory-mirror counterpart to ``cli_copy_out``. Run at session
         shutdown to persist a home/outputs dir. GCS -> ``gsutil -m rsync -r``;
-        S3 -> ``aws s3 sync``; NFS -> ``cp -r``.
+        S3 -> ``aws s3 sync``.
         """
         raise NotImplementedError
 
@@ -355,8 +343,7 @@ class StorageProvider(ABC):
 
         The init/sidecar containers that run ``cli_copy_in`` / ``cli_copy_out``
         need an image that ships the backend's CLI. GCS -> ``google/cloud-sdk:slim``
-        (gsutil/gcloud); S3 -> ``amazon/aws-cli``; a mounted NFS backend stages by
-        plain ``cp`` and needs only a minimal coreutils image. Lives here so the
+        (gsutil/gcloud); S3 -> ``amazon/aws-cli``. Lives here so the
         k8s adapters stop hardcoding the cloud's staging image.
         """
         raise NotImplementedError
@@ -369,8 +356,7 @@ class StorageProvider(ABC):
         Returns ``(volume, volume_mount, pod_annotations)`` for a pod that streams
         objects from ``bucket`` (optionally under ``key_prefix``) read-only at
         ``mount_path``. GCS -> gcsfuse CSI volume + the ``gke-gcsfuse/volumes``
-        pod annotation; S3 -> Mountpoint-S3 CSI (readOnly); NFS -> a plain nfs
-        volume. NEVER the workDir (that is a POSIX scratch volume, not an object
+        pod annotation; S3 -> Mountpoint-S3 CSI (readOnly). NEVER the workDir (that is a POSIX scratch volume, not an object
         mount). Backends without an object FUSE mount do not implement this.
         """
         raise NotImplementedError
@@ -381,8 +367,7 @@ class StorageProvider(ABC):
         The workDir is where Nextflow exchanges ``.command.run`` scripts and task
         I/O across head/process pods, so it must behave POSIX. GCS overlays the
         ``gs://`` workDir with Wave+Fusion (which mounts it as a local filesystem
-        in each task pod); a mounted POSIX backend (NFS, or an AWS EBS/EFS PVC in
-        Stage 6e) is the workDir directly with no Fusion overlay. Returns the
+        in each task pod); a mounted POSIX backend (an AWS EBS/EFS PVC) is the workDir directly with no Fusion overlay. Returns the
         backend-specific config directives so the compute adapter names no cloud.
         """
         raise NotImplementedError
@@ -391,8 +376,7 @@ class StorageProvider(ABC):
         """Pip requirement string for the client libs a built image needs for this store.
 
         Baked into pipeline/notebook image recipes so a container can read/write the
-        backend. GCS -> ``google-cloud-storage gsutil``; S3 -> ``boto3 awscli``; a
-        mounted NFS backend needs none.
+        backend. GCS -> ``google-cloud-storage gsutil``; S3 -> ``boto3 awscli``.
         """
         raise NotImplementedError
 
@@ -491,11 +475,11 @@ class StorageProvider(ABC):
         """Download an object to a local file path."""
         raise NotImplementedError
 
-    async def delete(self, uri: str, *, generation: int | None = None) -> None:
-        """Delete an object. Idempotent: a missing object is not an error.
+    async def delete(self, uri: str) -> None:
+        """Delete the live object at ``uri``. Idempotent: a missing object is not an error.
 
-        ``generation`` targets a specific object version (for wiping noncurrent
-        generations from a versioned store); None deletes the live object.
+        On a versioned store this removes only the live name; stored versions are listed and deleted
+        through ``list_object_versions`` and ``delete_object_versions``.
         """
         raise NotImplementedError
 
@@ -508,10 +492,9 @@ class StorageProvider(ABC):
         uri_prefix: str,
         *,
         recursive: bool = True,
-        include_versions: bool = False,
         max_results: int | None = None,
     ) -> list[StoredObject]:
-        """List objects under a URI prefix as StoredObject records."""
+        """List the live objects under a URI prefix as StoredObject records."""
         raise NotImplementedError
 
     async def list_object_versions(
@@ -572,8 +555,7 @@ class StorageProvider(ABC):
         """Delete exactly the object version ``identity`` names. True if deleted, False if absent.
 
         A different current version (replaced, rewritten, or an identity of another kind) raises
-        ObjectChanged and deletes nothing. Unlike ``delete(generation=...)``, the expected identity is
-        never ignored or coerced.
+        ObjectChanged and deletes nothing. The expected identity is never ignored or coerced.
         """
         raise ConditionalStorageUnsupported("guarded delete")
 
@@ -628,11 +610,19 @@ class StorageProvider(ABC):
         whose size differs, raises ObjectChanged. Blocking reads run off the event loop."""
         raise NotImplementedError
 
+    async def soft_delete_retention_seconds(self, uri: str) -> int:
+        """How long the provider keeps data deleted from this container recoverable (and stored).
+
+        0 when deletion is final (S3 versions, a filesystem). A policy that cannot be read raises; it
+        is never reported as 0.
+        """
+        raise NotImplementedError
+
     async def get_bucket_info(self, uri: str) -> dict:
         """Return coarse container-level info (e.g. ``{"versioning_enabled": bool}``).
 
         Backend-specific and intentionally coarse; backends without the concept
-        (NFS) raise or report None. Detailed bucket enumeration/lifecycle is a
+        raise or report None. Detailed bucket enumeration/lifecycle is a
         Tier-2 concern (Phase 9), not part of this method.
         """
         raise NotImplementedError
@@ -662,7 +652,7 @@ class StorageProvider(ABC):
     ) -> str:
         """Mint a time-limited signed URL for direct client access to an object.
 
-        Backends without this ability (NFS) declare ``signed_url_upload=False``
+        Backends without this ability declare ``signed_url_upload=False``
         and raise CapabilityNotSupported. GCS/S3 support it.
         """
         raise NotImplementedError
@@ -673,7 +663,7 @@ class StorageProvider(ABC):
         The link may be shorter than the maximum when the signing identity expires sooner, but
         never shorter than ``min_ttl_seconds`` plus the backend's handoff allowance: the backend
         raises ``StorageUnavailableError`` rather than issue a link that dies early. Backends that
-        cannot sign (NFS) raise CapabilityNotSupported.
+        cannot sign raise CapabilityNotSupported.
         """
         raise NotImplementedError
 
@@ -695,7 +685,7 @@ class StorageProvider(ABC):
         """Create a resumable upload session URL the client PUTs bytes to directly.
 
         ``origin`` lets the backend accept the cross-origin upload without
-        bucket-level CORS config. Backends without direct client upload (NFS)
+        bucket-level CORS config. Backends without direct client upload
         declare ``signed_url_upload=False`` and raise CapabilityNotSupported.
         """
         raise NotImplementedError
@@ -704,7 +694,7 @@ class StorageProvider(ABC):
     #
     # A browser uploads to a provider session rather than a presigned PUT, so bioAF can ask
     # whether bytes may still arrive and cancel it with the provider's confirmation. Backends
-    # without direct client upload (NFS) raise CapabilityNotSupported.
+    # without direct client upload raise CapabilityNotSupported.
 
     async def begin_upload_session(
         self,
@@ -740,19 +730,19 @@ class StorageProvider(ABC):
     # Rich bucket-level enumeration (per-bucket size/lifecycle/versioning, and
     # project-level bucket listing). The cloud SDK that walks buckets lives in
     # the adapter; the service layer consumes neutral results. Non-abstract so
-    # backends without the concept (NFS) keep the degenerate default.
+    # backends without the concept keep the degenerate default.
 
     async def get_bucket_admin_metrics(self, bucket_name: str) -> BucketAdminMetrics:
         """Return rich admin metrics for a single named bucket.
 
-        Backends without buckets (NFS) return the degenerate default.
+        Backends without buckets return the degenerate default.
         """
         return BucketAdminMetrics()
 
     async def delete_bucket(self, bucket_name: str) -> None:
         """Delete a bucket and ALL of its contents. DESTRUCTIVE and irreversible.
 
-        Used by orphaned-resource cleanup. Backends without buckets (NFS) raise.
+        Used by orphaned-resource cleanup. Backends without buckets raise.
         """
         raise NotImplementedError
 
@@ -760,7 +750,7 @@ class StorageProvider(ABC):
         """List lifecycle policy status for buckets matching ``prefix``.
 
         Each entry is ``{"bucket_name", "rules", "enabled"}``. Backends without
-        buckets (NFS) return ``[]``.
+        buckets return ``[]``.
         """
         return []
 
@@ -768,13 +758,13 @@ class StorageProvider(ABC):
         """Per-bucket usage for buckets matching ``prefix``.
 
         Each entry is ``{"name", "total_bytes", "object_count", "by_storage_class"}``.
-        Backends without buckets (NFS) return ``[]``.
+        Backends without buckets return ``[]``.
         """
         return []
 
 
 class NotebookProvider(ABC):
-    """Abstract interface for notebook session backends (Kubernetes, SLURM)."""
+    """Abstract interface for notebook session backends (Kubernetes)."""
 
     def capabilities(self) -> ProviderCapabilities:
         """Declare what this backend can do. Default: nothing (see ComputeProvider)."""
@@ -789,7 +779,7 @@ class NotebookProvider(ABC):
     ) -> NotebookWorkload | None:
         """The resources a launch of this session will create, named before anything is created.
 
-        None when this backend does not manage notebook workloads this way (simulated, SLURM).
+        None when this backend does not manage notebook workloads this way (simulated).
         """
         return None
 
@@ -855,10 +845,9 @@ class NotebookProvider(ABC):
     def connection_setup_guide(self) -> str:
         """First-time client setup instructions to accompany a connection command.
 
-        See ``ComputeProvider.connection_setup_guide``. Default is SLURM/SSH; the
-        Kubernetes notebook backend overrides with the cluster-access steps.
+        See ``ComputeProvider.connection_setup_guide``. The Kubernetes notebook backend implements it.
         """
-        return "For SLURM-based clusters, ensure SSH access is configured with your system administrator."
+        raise NotImplementedError
 
     async def describe_connection(self, target: ConnectionTarget) -> ConnectionDescription:
         """Verified terminal instructions for ``target``, checked against the live provider.

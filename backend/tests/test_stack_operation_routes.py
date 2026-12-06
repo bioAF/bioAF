@@ -138,7 +138,7 @@ async def test_destroy_failing_before_terraform_is_its_own_failed_operation(clie
         raise RuntimeError("403 https://storage.googleapis.com/b/bioaf-raw-acme-4bd459 SECRET")
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=empty),
         patch.object(storage_identity, "inspect_bucket", side_effect=inspect),
     ):
         resp = await client.post(DESTROY, json={"confirm": True}, headers=_auth(admin_token))

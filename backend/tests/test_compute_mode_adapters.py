@@ -38,9 +38,7 @@ def test_without_an_override_the_adapter_follows_resolved_settings(provider_cls,
 
 
 @pytest.mark.parametrize("provider_cls", MODE_AWARE)
-@pytest.mark.parametrize(
-    ("mode", "local"), [(ComputeMode.LOCAL, True), (ComputeMode.KUBERNETES, False), (ComputeMode.SLURM, False)]
-)
+@pytest.mark.parametrize(("mode", "local"), [(ComputeMode.LOCAL, True), (ComputeMode.KUBERNETES, False)])
 def test_the_keyword_override_selects_the_branch(provider_cls, mode, local):
     assert provider_cls(mode=mode).is_local is local
 

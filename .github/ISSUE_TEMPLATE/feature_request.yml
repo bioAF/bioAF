@@ -16,7 +16,7 @@ body:
         - Control Plane (UI / API)
         - Experiment Tracking
         - Data Management
-        - SLURM / Compute
+        - Compute
         - Pipelines (Nextflow / Snakemake)
         - Notebooks (Jupyter / RStudio)
         - Visualization (cellxgene / QC Dashboard)

@@ -68,7 +68,7 @@ async def test_unknown_component(session, admin_user):
 async def test_catalog_key_outside_the_stack_view_is_unknown(session, admin_user):
     """COMPONENT_CATALOG has its own dependency rules; the toggle does not use them."""
     with pytest.raises(NotFoundError):
-        await ComponentService.toggle_stack_component(session, "slurm", user_id=admin_user.id)
+        await ComponentService.toggle_stack_component(session, "k8s_pipeline_pool", user_id=admin_user.id)
 
 
 @pytest.mark.asyncio

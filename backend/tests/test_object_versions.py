@@ -30,8 +30,12 @@ def s3(mode_adapter_factory, monkeypatch):
     async def creds():
         return None
 
+    async def no_recorded_account():
+        return None
+
     monkeypatch.setattr(adapter, "_get_credentials", creds)
-    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None: fake)
+    monkeypatch.setattr(adapter, "_account_id", no_recorded_account)
+    monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None, **_: fake)
     return adapter, fake
 
 
@@ -198,7 +202,6 @@ async def test_s3_an_entry_without_a_version_is_refused_never_deleted_untargeted
 @pytest.mark.asyncio
 async def test_s3_batches_stay_within_the_thousand_entry_limit(s3):
     adapter, fake = s3
-    fake.versioning = False
     for i in range(1001):
         fake.put("bk", f"k{i:04d}", b"x")
 
@@ -332,3 +335,328 @@ async def test_gcs_each_targeted_delete_has_a_bounded_time_and_retry_budget(gcs)
     assert {c["timeout"] for c in targeted} == {VERSION_DELETE_TIMEOUT_SECONDS}
     assert all(c["retry"] is not None and c["retry"].timeout == VERSION_DELETE_RETRY_SECONDS for c in targeted)
     assert VERSION_DELETE_TIMEOUT_SECONDS <= 30 and VERSION_DELETE_RETRY_SECONDS <= 60
+
+
+# Versions are listed and deleted only through the version contract above. The earlier
+# ``delete(generation=...)`` and ``list_objects(include_versions=True)`` entry points are retired:
+# an ordinary delete removes only the live name and can never be pointed at a stored version.
+
+
+@pytest.mark.asyncio
+async def test_s3_ordinary_delete_and_listing_cannot_reach_stored_versions(s3):
+    adapter, fake = s3
+    fake.put("bk", "k", b"old")
+    fake.put("bk", "k", b"new")
+
+    with pytest.raises(TypeError):
+        await adapter.delete("s3://bk/k", generation=1)
+    with pytest.raises(TypeError):
+        await adapter.list_objects("s3://bk/", include_versions=True)
+
+    # Nothing was removed by the refused calls: both versions are still stored.
+    assert len(await _all(adapter, "s3://bk/")) == 2
+
+
+@pytest.mark.asyncio
+async def test_gcs_ordinary_delete_and_listing_cannot_reach_stored_versions(gcs):
+    adapter, fake = gcs
+    _gcs_history(fake)
+    before = await _all(adapter, "gs://bk/")
+
+    with pytest.raises(TypeError):
+        await adapter.delete("gs://bk/a", generation=1)
+    with pytest.raises(TypeError):
+        await adapter.list_objects("gs://bk/", include_versions=True)
+
+    assert len(await _all(adapter, "gs://bk/")) == len(before)
+
+
+@pytest.mark.asyncio
+async def test_s3_version_calls_never_reach_a_bucket_another_account_now_owns(s3, monkeypatch):
+    """Bucket names are global: a name bioAF confirmed can be deleted and claimed by another account
+    between the ownership check and a version call. Each call names the installation's account, so
+    S3 refuses it instead of listing or deleting someone else's data."""
+    adapter, fake = s3
+
+    async def installation_account():
+        return "111111111111"
+
+    monkeypatch.setattr(adapter, "_account_id", installation_account)
+    fake.owners["bk"] = "111111111111"
+    fake.put("bk", "k", b"ours")
+    entries = await _all(adapter, "s3://bk/")
+    assert len(entries) == 1
+
+    fake.owners["bk"] = "222222222222"  # replaced under the same name by another account
+
+    with pytest.raises(ClientError):
+        await adapter.list_object_versions("s3://bk/")
+    results = await adapter.delete_object_versions(entries)
+    assert [r.outcome for r in results] == [VersionDeleteOutcome.REFUSED]
+    assert ("bk", "k") in fake.objects
+
+
+def _capture_s3_client_configs(adapter, fake, monkeypatch) -> list:
+    """Run the adapter's real client construction, recording the botocore Config of each client."""
+    import boto3
+
+    configs: list = []
+
+    def client(service, config=None, **_kw):
+        configs.append(config)
+        return fake
+
+    monkeypatch.setattr(adapter, "_get_s3_client", S3StorageProvider._get_s3_client.__get__(adapter))
+    monkeypatch.setattr(boto3, "client", client)
+    return configs
+
+
+def _attempts_until_failure(client, operation: str, call) -> int:
+    """Send a real botocore request whose every attempt S3 answers with 503; count the attempts."""
+    from botocore.awsrequest import AWSResponse
+
+    attempts = {"n": 0}
+
+    class Raw:
+        def stream(self, **_kw):
+            yield b"<Error><Code>SlowDown</Code></Error>"
+
+    def answer_503(request, **_kw):
+        attempts["n"] += 1
+        return AWSResponse(request.url, 503, {}, Raw())
+
+    client.meta.events.register(f"before-send.s3.{operation}", answer_503)
+    with pytest.raises(ClientError):
+        call()
+    return attempts["n"]
+
+
+@pytest.mark.asyncio
+async def test_s3_version_calls_make_at_most_three_attempts_with_short_timeouts(s3, monkeypatch):
+    """A slow or throttling S3 cannot hold one listing page or deletion batch (and the tracked
+    deletion unit around it) open for botocore's default 60 s timeouts and repeated retries."""
+    import time as time_module
+
+    from app.adapters.storage.s3 import (
+        VERSION_CALL_CONNECT_TIMEOUT_SECONDS,
+        VERSION_CALL_MAX_ATTEMPTS,
+        VERSION_CALL_READ_TIMEOUT_SECONDS,
+    )
+
+    adapter, _fake = s3
+    monkeypatch.setattr(time_module, "sleep", lambda _s: None)  # retry backoff, not under test
+    creds = {"aws_access_key_id": "AKIDEXAMPLE", "aws_secret_access_key": "secret"}
+    client = S3StorageProvider._get_s3_client(adapter, creds, bounded=True)
+
+    listing = _attempts_until_failure(client, "ListObjectVersions", lambda: client.list_object_versions(Bucket="bk"))
+    batch = _attempts_until_failure(
+        client,
+        "DeleteObjects",
+        lambda: client.delete_objects(Bucket="bk", Delete={"Objects": [{"Key": "k", "VersionId": "v1"}]}),
+    )
+
+    assert VERSION_CALL_MAX_ATTEMPTS == 3
+    assert listing == batch == 3
+    assert client.meta.config.connect_timeout == VERSION_CALL_CONNECT_TIMEOUT_SECONDS == 10
+    assert client.meta.config.read_timeout == VERSION_CALL_READ_TIMEOUT_SECONDS == 30
+
+
+@pytest.mark.asyncio
+async def test_s3_ordinary_calls_keep_the_default_transport(s3, monkeypatch):
+    """The teardown bounds apply only to version calls; uploads and ordinary reads are unchanged."""
+    adapter, fake = s3
+    fake.put("bk", "k", b"x")
+    configs = _capture_s3_client_configs(adapter, fake, monkeypatch)
+
+    await adapter.delete("s3://bk/k")
+
+    assert len(configs) == 1
+    assert configs[0].connect_timeout == 60 and configs[0].read_timeout == 60
+    assert configs[0].retries is None
+
+
+@pytest.mark.asyncio
+async def test_gcs_each_version_listing_page_has_a_bounded_time_and_retry_budget(gcs):
+    """A slow or throttling GCS cannot hold one listing page open for the client's defaults."""
+    from app.adapters.storage.gcs import VERSION_LIST_RETRY_SECONDS, VERSION_LIST_TIMEOUT_SECONDS
+
+    adapter, fake = gcs
+    _gcs_history(fake)
+
+    await _all(adapter, "gs://bk/", page_size=1)
+
+    listings = [c for c in fake.list_calls if c["versions"]]
+    assert len(listings) >= 3
+    assert {c["timeout"] for c in listings} == {VERSION_LIST_TIMEOUT_SECONDS}
+    assert all(c["retry"] is not None and c["retry"].timeout == VERSION_LIST_RETRY_SECONDS for c in listings)
+    assert VERSION_LIST_TIMEOUT_SECONDS <= 30 and VERSION_LIST_RETRY_SECONDS <= 60
+
+
+# How long the provider keeps data deleted from a bucket recoverable (GCS soft delete). Destroy
+# Storage discloses it rather than implying deleted bytes are erased at once.
+
+
+@pytest.mark.asyncio
+async def test_gcs_reports_the_buckets_soft_delete_retention(gcs):
+    adapter, fake = gcs
+    fake.soft_delete_seconds["bk"] = 7 * 24 * 3600
+
+    assert await adapter.soft_delete_retention_seconds("gs://bk/") == 7 * 24 * 3600
+    assert await adapter.soft_delete_retention_seconds("gs://other/") == 0
+
+
+@pytest.mark.asyncio
+async def test_gcs_an_unreadable_soft_delete_policy_raises_rather_than_reading_as_none(gcs):
+    adapter, fake = gcs
+    fake.bucket_read_error = Forbidden("denied")
+
+    with pytest.raises(Forbidden):
+        await adapter.soft_delete_retention_seconds("gs://bk/")
+
+
+@pytest.mark.asyncio
+async def test_s3_deleted_versions_are_not_kept_recoverable(s3):
+    """S3 has no soft delete: a deleted object version is gone."""
+    adapter, _fake = s3
+    assert await adapter.soft_delete_retention_seconds("s3://bk/") == 0
+
+
+@pytest.mark.asyncio
+async def test_s3_a_null_version_is_deleted_only_while_it_holds_the_listed_bytes(s3):
+    """``versionid:null`` names whatever unversioned object is at the key, in any incarnation of a
+    bucket with this name. It is read back (ETag and LastModified) right before its deletion, so a
+    different object written at that key since the listing (for example in a bucket recreated under the same name in the same
+    account) is refused and kept."""
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "k", b"ours")
+    [listed] = await _all(adapter, "s3://bk/")
+    assert listed.version == "versionid:null" and listed.etag
+
+    fake.objects.clear()
+    fake.put("bk", "k", b"someone else's bytes")  # a new null-version object under the same key
+
+    [result] = await adapter.delete_object_versions([listed])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert fake.objects[("bk", "k")].data == b"someone else's bytes"
+    assert not [c for c in fake.calls if c[0] == "delete_objects"]
+
+
+@pytest.mark.asyncio
+async def test_s3_a_null_version_listed_without_an_etag_is_refused_never_deleted_unbound(s3):
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "k", b"ours")
+    unbound = ObjectVersion(uri="s3://bk/k", version="versionid:null", kind=ObjectVersionKind.OBJECT, is_latest=True)
+
+    [result] = await adapter.delete_object_versions([unbound])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert ("bk", "k") in fake.objects
+
+
+def _null_marker(fake: FakeS3, key: str) -> None:
+    """A delete marker written while versioning was suspended: its version ID is ``null``."""
+    fake.markers.append(("bk", key, "null"))
+
+
+@pytest.mark.asyncio
+async def test_s3_null_entries_are_marked_as_not_bound_to_one_bucket_incarnation(s3):
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "plain", b"x")
+    fake.versioning = True
+    fake.put("bk", "versioned", b"y")
+    _null_marker(fake, "gone")
+
+    bound = {(e.uri.rsplit("/", 1)[-1], e.kind): e.incarnation_bound for e in await _all(adapter, "s3://bk/")}
+
+    assert bound == {
+        ("plain", ObjectVersionKind.OBJECT): False,
+        ("versioned", ObjectVersionKind.OBJECT): True,
+        ("gone", ObjectVersionKind.DELETE_MARKER): False,
+    }
+    assert all(e.modified_at is not None for e in await _all(adapter, "s3://bk/") if e.kind is ObjectVersionKind.OBJECT)
+
+
+@pytest.mark.asyncio
+async def test_s3_null_entries_still_as_listed_are_deleted(s3):
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "plain", b"x")
+    fake.versioning = True
+    _null_marker(fake, "gone")
+
+    results = await adapter.delete_object_versions(await _all(adapter, "s3://bk/"))
+
+    assert [r.outcome for r in results] == [VersionDeleteOutcome.DELETED] * 2
+    assert fake.objects == {} and fake.markers == []
+
+
+@pytest.mark.asyncio
+async def test_s3_deletions_carry_no_condition_s3_does_not_implement(s3):
+    """S3 answers NotImplemented to an ``ETag`` on deleting a specific version (live, 2026-12-05: two
+    legacy null objects were never deleted). Every entry is named by key and VersionId only."""
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "plain", b"x")
+    fake.versioning = True
+    fake.put("bk", "versioned", b"y")
+
+    await adapter.delete_object_versions(await _all(adapter, "s3://bk/"))
+
+    sent = [item for name, call in fake.calls if name == "delete_objects" for item in call["Objects"]]
+    assert sent and all(set(item) == {"Key", "VersionId"} for item in sent)
+
+
+@pytest.mark.asyncio
+async def test_s3_an_unsupported_request_is_refused_not_retried_as_unknown(s3):
+    adapter, fake = s3
+    fake.put("bk", "k", b"x")
+    [entry] = await _all(adapter, "s3://bk/")
+    fake.item_errors[("k", entry.version.removeprefix("versionid:"))] = "NotImplemented"
+
+    [result] = await adapter.delete_object_versions([entry])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED and result.reason == "NotImplemented"
+
+
+@pytest.mark.asyncio
+async def test_s3_a_null_object_replaced_by_identical_bytes_is_refused(s3):
+    """Matching contents do not prove it is the object bioAF listed: a replacement written later
+    has a later LastModified, and is kept."""
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "k", b"same bytes")
+    [listed] = await _all(adapter, "s3://bk/")
+
+    fake.objects.clear()
+    fake.put("bk", "k", b"same bytes")  # a replacement bucket's object: same key, same ETag
+
+    [result] = await adapter.delete_object_versions([listed])
+
+    assert fake.objects[("bk", "k")].etag == listed.etag
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert ("bk", "k") in fake.objects
+
+
+@pytest.mark.asyncio
+async def test_s3_a_null_marker_whose_key_now_holds_an_object_is_refused(s3):
+    """A listed null delete marker carries no contents to bind to. If the null version at the key
+    is now an object (for example in a recreated bucket), deleting ``null`` would remove those
+    bytes, so it is refused."""
+    adapter, fake = s3
+    _null_marker(fake, "k")
+    [listed] = await _all(adapter, "s3://bk/")
+    assert listed.kind is ObjectVersionKind.DELETE_MARKER
+
+    fake.markers.clear()
+    fake.versioning = False
+    fake.put("bk", "k", b"unrelated bytes")
+
+    [result] = await adapter.delete_object_versions([listed])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED
+    assert fake.objects[("bk", "k")].data == b"unrelated bytes"
+    assert not [c for c in fake.calls if c[0] == "delete_objects"]

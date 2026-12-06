@@ -334,7 +334,7 @@ async def test_an_in_flight_verification_of_the_old_object_cannot_publish(sessio
     from app.adapters.models import ObjectDigest
 
     digest = ObjectDigest(uri=old.uri, hex="0" * 32, size_bytes=7, version=old.version, method="streamed")
-    assert await worker.complete(claim, worker.Result(digest=digest, final_uri=old.uri)) in ("stale", "lost")
+    assert await worker.complete(claim, worker.Result(digest=digest)) in ("stale", "lost")
     query = select(FileVerification).execution_options(populate_existing=True)
     record = (await session.execute(query)).scalar_one()
     assert record.status == fvs.QUEUED and record.observed_uri is None

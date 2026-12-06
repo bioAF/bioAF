@@ -1,14 +1,12 @@
-"""Tests for the BioAF Adapter Layer (BAL) - base classes, stubs, and registry."""
+"""Tests for the BioAF Adapter Layer (BAL) - base classes and registry."""
 
 import pytest
 
 from app.exceptions import ValidationError
 
 from app.adapters.base import ComputeProvider, NotebookProvider, StorageProvider
-from app.adapters.compute.slurm import SlurmComputeProvider
-from app.adapters.notebooks.slurm import SlurmNotebookProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters import registry
+from tests.support.bare_providers import bare
 
 
 # -- Abstract base class tests --
@@ -26,104 +24,6 @@ class TestAbstractBaseClasses:
     def test_notebook_provider_cannot_be_instantiated(self):
         with pytest.raises(TypeError, match="Can't instantiate abstract class"):
             NotebookProvider()  # type: ignore[abstract]
-
-
-# -- SLURM/NFS stub tests --
-
-
-class TestSlurmStubs:
-    @pytest.fixture
-    def slurm_compute(self):
-        return SlurmComputeProvider()
-
-    @pytest.fixture
-    def slurm_notebook(self):
-        return SlurmNotebookProvider()
-
-    @pytest.mark.asyncio
-    async def test_submit_job_raises(self, slurm_compute):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_compute.submit_job({})
-
-    @pytest.mark.asyncio
-    async def test_cancel_job_raises(self, slurm_compute):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_compute.cancel_job("123")
-
-    @pytest.mark.asyncio
-    async def test_get_job_status_raises(self, slurm_compute):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_compute.get_job_status("123")
-
-    @pytest.mark.asyncio
-    async def test_list_jobs_raises(self, slurm_compute):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_compute.list_jobs()
-
-    @pytest.mark.asyncio
-    async def test_get_job_logs_raises(self, slurm_compute):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_compute.get_job_logs("123")
-
-    @pytest.mark.asyncio
-    async def test_get_cluster_status_raises(self, slurm_compute):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_compute.get_cluster_status()
-
-    @pytest.mark.asyncio
-    async def test_get_cluster_metrics_raises(self, slurm_compute):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_compute.get_cluster_metrics()
-
-    @pytest.mark.asyncio
-    async def test_get_cost_estimate_raises(self, slurm_compute):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_compute.get_cost_estimate({})
-
-    @pytest.mark.asyncio
-    async def test_notebook_launch_raises(self, slurm_notebook):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_notebook.launch_session({})
-
-    @pytest.mark.asyncio
-    async def test_notebook_terminate_raises(self, slurm_notebook):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_notebook.terminate_session("123")
-
-    @pytest.mark.asyncio
-    async def test_notebook_status_raises(self, slurm_notebook):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_notebook.get_session_status("123")
-
-    @pytest.mark.asyncio
-    async def test_notebook_list_raises(self, slurm_notebook):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_notebook.list_sessions()
-
-    @pytest.mark.asyncio
-    async def test_notebook_connection_raises(self, slurm_notebook):
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await slurm_notebook.get_connection_command("123")
-
-
-class TestNfsImplemented:
-    """NFS is a real backend as of Phase 7 (no more NotImplementedError stubs).
-
-    Full per-method coverage lives in test_nfs_storage_adapter.py; this just
-    confirms the once-stubbed methods now work and capabilities are honest.
-    """
-
-    @pytest.fixture
-    def nfs_storage(self, tmp_path):
-        return NfsStorageProvider(root=str(tmp_path))
-
-    def test_capabilities_declare_no_signed_url(self, nfs_storage):
-        assert nfs_storage.capabilities().signed_url_upload is False
-
-    @pytest.mark.asyncio
-    async def test_get_storage_metrics_works(self, nfs_storage):
-        metrics = await nfs_storage.get_storage_metrics()
-        assert metrics.total_size_gb >= 0.0
 
 
 # -- Registry tests --
@@ -146,13 +46,6 @@ class TestAdapterRegistry:
         assert isinstance(registry.get_compute_adapter(), KubernetesComputeProvider)
         assert isinstance(registry.get_storage_adapter(), GcsStorageProvider)
         assert isinstance(registry.get_notebook_adapter(), KubernetesNotebookProvider)
-
-    def test_registry_returns_slurm_adapters_for_slurm(self):
-        registry.initialize_adapters_sync("slurm")
-
-        assert isinstance(registry.get_compute_adapter(), SlurmComputeProvider)
-        assert isinstance(registry.get_storage_adapter(), NfsStorageProvider)
-        assert isinstance(registry.get_notebook_adapter(), SlurmNotebookProvider)
 
     def test_registry_raises_for_unknown_stack(self):
         with pytest.raises(ValidationError, match="Unknown compute_stack 'hpc_magic'"):
@@ -188,10 +81,10 @@ class TestGetJobReport:
         """A backend without a run-report artifact inherits a soft '' default.
 
         Promoted to the base in Phase 5 so pipeline_monitor can call it on the
-        interface; the SLURM stub (no report) returns '' instead of raising
+        interface; a backend without a report returns '' instead of raising
         AttributeError.
         """
-        provider = SlurmComputeProvider()
+        provider = bare(ComputeProvider)
         assert await provider.get_job_report("job-123") == ""
 
     @pytest.mark.asyncio
@@ -208,13 +101,6 @@ class TestGetJobReport:
 
 class TestGetJobProgress:
     """Tests for ComputeProvider.get_job_progress() method."""
-
-    @pytest.mark.asyncio
-    async def test_slurm_get_job_progress_raises(self):
-        """SLURM stub raises NotImplementedError for get_job_progress."""
-        provider = SlurmComputeProvider()
-        with pytest.raises(NotImplementedError, match="SLURM compute backend coming soon"):
-            await provider.get_job_progress("job-123")
 
     @pytest.mark.asyncio
     async def test_k8s_local_returns_progress_structure(self):

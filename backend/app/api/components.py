@@ -56,11 +56,7 @@ async def select_batch(
     # Validate against the same canonical list that the post-install
     # Infrastructure > Components page renders; that is the contract the
     # wizard's picker is built on.
-    if compute_stack == "kubernetes":
-        allowed = {c["key"] for c in KUBERNETES_COMPONENTS}
-    else:
-        # SLURM components are not yet shippable from the wizard.
-        allowed = set()
+    allowed = {c["key"] for c in KUBERNETES_COMPONENTS} if compute_stack == "kubernetes" else set()
 
     unknown = [k for k in keys if k not in allowed]
     if unknown:

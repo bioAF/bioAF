@@ -293,7 +293,7 @@ describe("SetupWizard", () => {
     expect(screen.queryByRole("button", { name: /^Back$/i })).not.toBeInTheDocument();
   });
 
-  it("step 6: renders Kubernetes (recommended) and SLURM (coming soon) cards", async () => {
+  it("step 6: renders the Kubernetes (recommended) card as the only stack", async () => {
     const user = userEvent.setup();
     render(<SetupWizard onComplete={jest.fn()} />);
     await advanceToGcpStep(user);
@@ -316,7 +316,8 @@ describe("SetupWizard", () => {
     expect(screen.getByTestId("compute-stack-kubernetes")).toBeInTheDocument();
     expect(screen.getByText("Kubernetes + GCS")).toBeInTheDocument();
     expect(screen.getByText("Recommended")).toBeInTheDocument();
-    expect(screen.getByTestId("compute-stack-slurm")).toBeInTheDocument();
+    expect(screen.queryByTestId("compute-stack-slurm")).not.toBeInTheDocument();
+    expect(screen.queryByText(/SLURM/)).not.toBeInTheDocument();
   });
 
   it("step 7: shows Select Components after clicking Continue from stack pick", async () => {

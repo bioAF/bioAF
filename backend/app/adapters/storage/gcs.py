@@ -68,6 +68,10 @@ logger = logging.getLogger("bioaf.adapters.storage.gcs")
 VERSION_DELETE_TIMEOUT_SECONDS = 30
 VERSION_DELETE_RETRY_SECONDS = 60
 VERSION_DELETE_CONCURRENCY = 16
+# Version listing budget (storage teardown): each page request times out after this many seconds and
+# its retries stop after the retry budget.
+VERSION_LIST_TIMEOUT_SECONDS = 30
+VERSION_LIST_RETRY_SECONDS = 60
 
 LOCAL_DATA_ROOT = os.environ.get("BIOAF_LOCAL_DATA_ROOT", "/tmp/bioaf-data")
 
@@ -368,7 +372,7 @@ class GcsStorageProvider(StorageProvider):
     def cli_copy_out_contents(self, local_dir: str, uri: str) -> str:
         # `rsync` walks the directory itself, so no entry name is ever an operand to be re-read as
         # a pattern (a `DIR/*` glob made `a[1].txt` select `a1.txt`). Dotfiles are included, as on
-        # S3 and NFS. rsync skips two kinds of path (checked with cloud-sdk 593.0.0 and on
+        # S3. rsync skips two kinds of path (checked with cloud-sdk 593.0.0 and on
         # blackbird): a name ending in `#<digits>`, which the CLI would store under a shorter name,
         # is uploaded literally by `_VERIFIED_UPLOAD`; a path with CR or LF cannot be an object
         # name at all, so it is listed and the copy fails. Everything else is still copied first.
@@ -534,13 +538,13 @@ class GcsStorageProvider(StorageProvider):
         creds = await self._get_credentials()
         await asyncio.to_thread(self._gcs_download_to_filename, uri, local_path, creds)
 
-    async def delete(self, uri: str, *, generation: int | None = None) -> None:
+    async def delete(self, uri: str) -> None:
         if self.is_local:
-            # The local store has no generations; a symlink is removed itself, never its target.
+            # A symlink is removed itself, never its target.
             await asyncio.to_thread(self._local_fs().delete, uri)
             return
         creds = await self._get_credentials()
-        await storage_workers.run("storage delete", self._gcs_delete, uri, generation, creds)
+        await storage_workers.run("storage delete", self._gcs_delete, uri, creds)
 
     async def exists(self, uri: str) -> bool:
         if self.is_local:
@@ -553,18 +557,14 @@ class GcsStorageProvider(StorageProvider):
         uri_prefix: str,
         *,
         recursive: bool = True,
-        include_versions: bool = False,
         max_results: int | None = None,
     ) -> list[StoredObject]:
         if self.is_local:
-            # The local store has no historical versions.
             return await asyncio.to_thread(
                 self._local_fs().list, uri_prefix, recursive=recursive, max_results=max_results
             )
         creds = await self._get_credentials()
-        return await asyncio.to_thread(
-            self._gcs_list_objects, uri_prefix, recursive, include_versions, max_results, creds
-        )
+        return await asyncio.to_thread(self._gcs_list_objects, uri_prefix, recursive, max_results, creds)
 
     async def list_object_versions(
         self, uri_prefix: str, *, page_token: str | None = None, page_size: int = VERSION_PAGE_SIZE
@@ -683,6 +683,12 @@ class GcsStorageProvider(StorageProvider):
             creds = await self._get_credentials()
             read, close = self._gcs_generation_reader(identity, creds)
         return await asyncio.to_thread(read_exact, read, close, uri=identity.uri, expected_size=identity.size_bytes)
+
+    async def soft_delete_retention_seconds(self, uri: str) -> int:
+        if self.is_local:
+            return 0
+        creds = await self._get_credentials()
+        return await asyncio.to_thread(self._gcs_soft_delete_retention_seconds, uri, creds)
 
     async def get_bucket_info(self, uri: str) -> dict:
         if self.is_local:
@@ -890,12 +896,11 @@ class GcsStorageProvider(StorageProvider):
         except NotFound as e:
             raise StorageObjectNotFound(uri) from e
 
-    def _gcs_delete(self, uri: str, generation, creds) -> None:
+    def _gcs_delete(self, uri: str, creds) -> None:
         from google.api_core.exceptions import NotFound
 
         bucket, key = self._parse_uri(uri)
-        gcs_bucket = self._get_gcs_client(creds).bucket(bucket)
-        blob = gcs_bucket.blob(key, generation=generation) if generation is not None else gcs_bucket.blob(key)
+        blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
         try:
             blob.delete()
         except NotFound:
@@ -905,16 +910,12 @@ class GcsStorageProvider(StorageProvider):
         bucket, key = self._parse_uri(uri)
         return self._get_gcs_client(creds).bucket(bucket).blob(key).exists()
 
-    def _gcs_list_objects(
-        self, uri_prefix: str, recursive: bool, include_versions: bool, max_results: int | None, creds
-    ) -> list[StoredObject]:
+    def _gcs_list_objects(self, uri_prefix: str, recursive: bool, max_results: int | None, creds) -> list[StoredObject]:
         bucket, key_prefix = self._parse_uri(uri_prefix)
         client = self._get_gcs_client(creds)
         kwargs: dict = {"prefix": key_prefix}
         if not recursive:
             kwargs["delimiter"] = "/"
-        if include_versions:
-            kwargs["versions"] = True
         if max_results is not None:
             kwargs["max_results"] = max_results
         blobs = client.bucket(bucket).list_blobs(**kwargs)
@@ -927,8 +928,7 @@ class GcsStorageProvider(StorageProvider):
                     size_bytes=blob.size,
                     md5_hash=blob.md5_hash,
                     # Listing-time metadata callers may need (e.g. age-based
-                    # cleanup, versioned wipe). Backend-specific, so kept in
-                    # provider_details.
+                    # cleanup). Backend-specific, so kept in provider_details.
                     provider_details={
                         "time_created": blob.time_created,
                         "updated": blob.updated,
@@ -943,12 +943,19 @@ class GcsStorageProvider(StorageProvider):
         self, uri_prefix: str, page_token: str | None, page_size: int, creds
     ) -> ObjectVersionPage:
         """One page of live and noncurrent generations; a noncurrent one carries ``time_deleted``."""
+        from google.cloud.storage.retry import DEFAULT_RETRY
+
         bucket, key_prefix = self._parse_uri(uri_prefix)
         listing = (
             self._get_gcs_client(creds)
             .bucket(bucket)
             .list_blobs(
-                prefix=key_prefix, versions=True, page_token=page_token, page_size=min(page_size, VERSION_PAGE_SIZE)
+                prefix=key_prefix,
+                versions=True,
+                page_token=page_token,
+                page_size=min(page_size, VERSION_PAGE_SIZE),
+                timeout=VERSION_LIST_TIMEOUT_SECONDS,
+                retry=DEFAULT_RETRY.with_timeout(VERSION_LIST_RETRY_SECONDS),
             )
         )
         page = next(iter(listing.pages), None)
@@ -1191,6 +1198,19 @@ class GcsStorageProvider(StorageProvider):
         if content_type is not None:
             kwargs["content_type"] = content_type
         return blob.generate_signed_url(**kwargs)
+
+    def _gcs_soft_delete_retention_seconds(self, uri: str, creds) -> int:
+        """The bucket's soft-delete retention; GCS applies 7 days to a bucket created without a policy."""
+        from google.cloud.storage.retry import DEFAULT_RETRY
+
+        bucket_name, _ = self._parse_uri(uri)
+        bucket = self._get_gcs_client(creds).get_bucket(
+            bucket_name,
+            timeout=VERSION_LIST_TIMEOUT_SECONDS,
+            retry=DEFAULT_RETRY.with_timeout(VERSION_LIST_RETRY_SECONDS),
+        )
+        policy = bucket.soft_delete_policy
+        return int(policy.retention_duration_seconds or 0) if policy is not None else 0
 
     def _gcs_get_bucket_info(self, uri: str, creds) -> dict:
         bucket_name, _ = self._parse_uri(uri)

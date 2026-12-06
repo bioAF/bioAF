@@ -2,7 +2,7 @@
  * Tests 24-34: Infrastructure Components page (Phase 19).
  *
  * 24: Shows stack cards when no stack selected
- * 25: SLURM card is grayed out with Coming Soon
+ * 25: (removed with SLURM support)
  * 26: Deploy button opens progress modal
  * 27: Shows operational view when deployed
  * 28: Cluster status card shows pool info
@@ -175,8 +175,8 @@ describe("InfraComponentsPage", () => {
   });
 
   // Phase 4b: cluster autoscaling (Max Nodes) and spot controls are gated on
-  // the autoscaling / spot_retry capabilities, so a backend without them (e.g.
-  // a fixed SLURM partition) shows no dead config inputs.
+  // the autoscaling / spot_retry capabilities, so a backend without them shows no
+  // dead config inputs.
   it("hides Max Nodes and Spot controls when autoscaling/spot_retry are absent", async () => {
     mockHasCapability.mockImplementation(
       (flag: string) => flag !== "autoscaling" && flag !== "spot_retry",
@@ -230,27 +230,7 @@ describe("InfraComponentsPage", () => {
     await waitFor(() => {
       expect(screen.getByText(/Kubernetes \+ GCS/)).toBeInTheDocument();
     });
-    expect(screen.getByText(/SLURM \+ NFS/)).toBeInTheDocument();
-  });
-
-  // Test 25: SLURM card grayed out
-  it("shows SLURM card as grayed out with Coming Soon", async () => {
-    mockApiGet.mockImplementation((url: string) => {
-      if (url.includes("terraform/status")) return Promise.resolve(mockTfStatus());
-      if (url.includes("terraform/runs")) return Promise.resolve({ runs: [] });
-      if (url.includes("stack/status")) return Promise.resolve(mockStackStatus());
-      if (url.includes("stack/components"))
-        return Promise.resolve({ compute_stack: null, compute_deployed: false, storage_deployed: false, components: [] });
-      return Promise.reject(new Error("Not found"));
-    });
-
-    await act(async () => {
-      render(<InfraComponentsPage />);
-    });
-
-    await waitFor(() => {
-      expect(screen.getByText("Coming Soon")).toBeInTheDocument();
-    });
+    expect(screen.queryByText(/SLURM/)).not.toBeInTheDocument();
   });
 
   // Test 26: Deploy button starts background deploy

@@ -3,7 +3,7 @@ ObjectMetadata.metadata).
 
 Callers that omit ``metadata`` keep today's behavior. A caller that passes it gets the same map back from
 ``get_object_metadata`` on every backend: GCS custom metadata, S3 object metadata, and, for the local filesystem
-store (GCS/S3 local mode and NFS), a private record outside the object tree that follows the object through
+store (GCS/S3 local mode), a private record outside the object tree that follows the object through
 overwrite, copy, move and delete and never appears in a listing. Invalid metadata is refused before any upload.
 """
 
@@ -20,7 +20,6 @@ import pytest
 from app.adapters.models import StorageObjectNotFound, validate_object_metadata
 from app.adapters.storage.gcs import GcsStorageProvider
 from app.adapters.storage.local_fs import METADATA_DIR
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.exceptions import ValidationError
 from app.settings_contract import ComputeMode
@@ -30,11 +29,9 @@ pytestmark = pytest.mark.asyncio
 MARK = {"bioaf-backup-format": "1", "bioaf-sha256": "ab" * 32}
 
 
-@pytest.fixture(params=["gcs-local", "s3-local", "nfs"])
+@pytest.fixture(params=["gcs-local", "s3-local"])
 def local_store(request, monkeypatch, tmp_path):
     """Every backend that keeps objects as files, with a URI builder for its scheme."""
-    if request.param == "nfs":
-        return NfsStorageProvider(root=str(tmp_path)), tmp_path
     monkeypatch.setenv("BIOAF_COMPUTE_MODE", "local")
     if request.param == "gcs-local":
         from app.adapters.storage import gcs
@@ -364,8 +361,3 @@ async def test_a_parent_swapped_for_a_link_mid_operation_is_never_followed(
     assert swapped["done"], "the probe never ran: the record was not opened"
     assert victim.read_text() == '{"bioaf-sha256": "planted"}'
     assert sorted(p.name for p in outside.iterdir()) == ["a.dump"]
-
-
-async def test_a_store_that_does_not_exist_yet_has_no_metadata(tmp_path):
-    adapter = NfsStorageProvider(root=str(tmp_path / "not-yet"))
-    await adapter.delete(adapter.build_uri("bk", "postgres/a.dump"))  # missing object, missing store: not an error

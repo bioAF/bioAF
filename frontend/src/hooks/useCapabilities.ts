@@ -24,7 +24,7 @@ export type { CapabilityFlag, Capabilities } from "./capabilitiesCache";
 // The active backend's capability flags mirror the backend ProviderCapabilities
 // model (app/adapters/capabilities.py). A flag is True only when a real
 // implementation backs it; the UI hides or degrades a control whose capability
-// is False so swapping to a backend that lacks it (SLURM/NFS) never presents a
+// is False so a backend that lacks it never presents a
 // dead button. Capability (can the backend ever) is distinct from availability
 // (is the component provisioned now); this hook is about capability only.
 interface BootstrapStatusWithCapabilities {

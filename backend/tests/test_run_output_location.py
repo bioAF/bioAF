@@ -228,22 +228,3 @@ async def test_the_s3_local_emulator_names_its_results_store(mode_adapter_factor
     run = await _run(session, admin_user, experiment)
     uri = await RunOutputLocationService.authorized_uri(session, run, storage)
     assert uri == f"s3://bioaf-results-t/experiments/{experiment.id}/pipeline-runs/{run.id}"
-
-
-@pytest.mark.asyncio
-async def test_nfs_with_no_bucket_resolves_its_results_directory(session, admin_user, experiment, tmp_path):
-    """Resolution only: it does not show a Kubernetes job can write there (no NFS mount today)."""
-    from app.adapters.storage.nfs import NfsStorageProvider
-
-    project = Project(organization_id=admin_user.organization_id, name="P", owner_user_id=admin_user.id)
-    session.add(project)
-    await session.flush()
-    storage = NfsStorageProvider(root=str(tmp_path))
-    exp_run = await _run(session, admin_user, experiment)
-    proj_run = await _run(session, admin_user, experiment, experiment_id=None, project_id=project.id)
-    assert await RunOutputLocationService.authorized_uri(session, exp_run, storage) == (
-        f"file://results/experiments/{experiment.id}/pipeline-runs/{exp_run.id}"
-    )
-    assert await RunOutputLocationService.authorized_uri(session, proj_run, storage) == (
-        f"file://results/projects/{project.id}/pipeline-runs/{proj_run.id}"
-    )

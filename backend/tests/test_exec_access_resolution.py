@@ -345,13 +345,13 @@ async def test_simulated_mode_never_returns_a_kubernetes_command(adapter_cls):
 
 @pytest.mark.asyncio
 async def test_adapters_without_a_live_resolver_report_the_capability_unsupported():
-    from app.adapters.compute.slurm import SlurmComputeProvider
-    from app.adapters.notebooks.slurm import SlurmNotebookProvider
+    from app.adapters.base import ComputeProvider, NotebookProvider
+    from tests.support.bare_providers import bare
 
     with pytest.raises(CapabilityNotSupported):
-        await SlurmComputeProvider().describe_connection(PIPE)
+        await bare(ComputeProvider).describe_connection(PIPE)
     with pytest.raises(CapabilityNotSupported):
-        await SlurmNotebookProvider().describe_connection(NB)
+        await bare(NotebookProvider).describe_connection(NB)
 
 
 def _live(adapter, fake, monkeypatch):

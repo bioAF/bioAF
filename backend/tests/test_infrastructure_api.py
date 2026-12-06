@@ -108,7 +108,7 @@ class TestStackOptionsEndpoint:
         data = response.json()
         assert data["cloud_provider"] == "gcp"
         labels = {o["label"] for o in data["options"]}
-        assert labels == {"Kubernetes + GCS", "SLURM + NFS"}
+        assert labels == {"Kubernetes + GCS"}
         k8s = next(o for o in data["options"] if o["compute_stack"] == "kubernetes")
         assert k8s["compute_label"] == "Kubernetes (GKE)"
         assert k8s["available"] is True and k8s["recommended"] is True

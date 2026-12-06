@@ -60,7 +60,6 @@ const baseRun = {
   cost_estimate: null,
   error_message: null,
   work_dir: null,
-  slurm_job_id: null,
   compute_job_ref: "bioaf-pipeline-42",
   provider_metadata: null,
   actual_cost: null,

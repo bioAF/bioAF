@@ -550,7 +550,7 @@ describe("stream requests", () => {
     const response = respondWith(200, { raw: "data: {}\n\n" });
     const result = await api.stream("/api/v1/infrastructure/terraform/apply", {
       method: "POST",
-      body: { component: "slurm" },
+      body: { component: "storage" },
     });
     expect(result).toBe(response);
     expect(response.json).not.toHaveBeenCalled();

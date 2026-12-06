@@ -66,8 +66,8 @@ async def test_sync_session_storage_local_mode_is_noop(mode_adapter_factory):
 @pytest.mark.asyncio
 async def test_base_sync_session_storage_is_noop():
     """A backend without live exec inherits the no-op default (no raise)."""
-    from app.adapters.compute.slurm import SlurmComputeProvider  # noqa: F401
-    from app.adapters.notebooks.slurm import SlurmNotebookProvider
+    from app.adapters.base import NotebookProvider
+    from tests.support.bare_providers import bare
 
-    provider = SlurmNotebookProvider()
+    provider = bare(NotebookProvider)
     assert await provider.sync_session_storage("123", pod_name="p", gcs_prefix="gs://x/") is None  # type: ignore[func-returns-value]

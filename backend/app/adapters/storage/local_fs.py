@@ -1,8 +1,7 @@
-"""Objects as files: the filesystem object store shared by GCS/S3 local modes and NFS.
+"""Objects as files: the filesystem object store shared by the GCS and S3 local modes.
 
 ``<scheme>://<container>/<key>`` maps to ``<root>/<container>/<key>``. The GCS and S3 adapters use
-it for their development/CI local mode (root ``$BIOAF_LOCAL_DATA_ROOT/_objects``); the NFS adapter
-uses it for the mounted store itself (containers are its logical stores). Provider wrappers keep
+it for their development/CI local mode (root ``$BIOAF_LOCAL_DATA_ROOT/_objects``). Provider wrappers keep
 their schemes, roots, capabilities, metadata additions and cloud dispatch; this owns only the
 filesystem mechanics, so they are written once.
 
@@ -64,8 +63,8 @@ LOCK_DIR = ".bioaf-object-locks"
 STAGING_DIR = ".bioaf-object-staging"
 _PRIVATE_DIRS = (METADATA_DIR, LOCK_DIR, STAGING_DIR)
 
-# In-process half of the per-key exclusion: flock on NFS may be emulated with POSIX record locks,
-# which do not exclude two threads of one process.
+# In-process half of the per-key exclusion: flock may be emulated with POSIX record locks on some
+# filesystems, which do not exclude two threads of one process.
 _thread_locks: dict[str, threading.Lock] = {}
 _thread_locks_guard = threading.Lock()
 

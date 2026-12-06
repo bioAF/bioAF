@@ -109,7 +109,7 @@
 
     <rect x="864" y="1140" width="352" height="182" rx="14" class="cloud"/>
     <text x="888" y="1179" class="heading">Files &amp; artifacts</text>
-    <text x="888" y="1217" class="body">GCS / S3 · NFS option</text>
+    <text x="888" y="1217" class="body">GCS / S3</text>
     <text x="888" y="1258" class="small">Inputs, outputs and notebooks</text>
     <text x="888" y="1291" class="small">Backups and references</text>
   </g>

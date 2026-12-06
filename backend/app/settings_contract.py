@@ -19,15 +19,13 @@ COMPUTE_MODE_SETTING = "BIOAF_COMPUTE_MODE"
 class ComputeMode(StrEnum):
     LOCAL = "local"
     KUBERNETES = "kubernetes"
-    # Legacy: accepted and preserved, but it neither selects the SLURM stack nor enables SLURM polling.
-    SLURM = "slurm"
 
 
 # Accepted spellings that are not canonical values. ``k8s`` is what production Compose supplied until
 # 2026.11 and what existing installs may still set.
 COMPUTE_MODE_ALIASES = {"k8s": ComputeMode.KUBERNETES}
 
-ACCEPTED_COMPUTE_MODES = "local, kubernetes (alias k8s), slurm (legacy)"
+ACCEPTED_COMPUTE_MODES = "local, kubernetes (alias k8s)"
 
 COMPUTE_MODE_ADVICE = (
     f"{COMPUTE_MODE_SETTING} must be one of: {ACCEPTED_COMPUTE_MODES}. "

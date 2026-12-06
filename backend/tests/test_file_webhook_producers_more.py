@@ -138,7 +138,7 @@ async def test_attachment_after_relocation_reuses_the_same_file(session, store, 
     run, sample, out = fetch
     [f1, f2] = await FetchngsIngestService.attach_fastq_files(session, run, outdir=out, storage_adapter=store)
     await session.commit()
-    # Canonical bytes moved (as an NFS protected copy does); the original stays in place.
+    # Canonical bytes moved (as a relocation does); the original stays in place.
     f1.storage_uri = "s3://bioaf-results-t/verified-files/x/payload"
     await session.commit()
     before = len(await capture.deliveries())

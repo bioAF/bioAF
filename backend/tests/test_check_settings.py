@@ -76,7 +76,6 @@ def test_a_missing_or_invalid_mode_is_a_configuration_rejection(tmp_path, env):
         ("k8s", "kubernetes"),
         ("K8S", "kubernetes"),
         (" Kubernetes ", "kubernetes"),
-        ("slurm", "slurm"),
     ],
 )
 def test_valid_settings_pass_and_report_the_canonical_mode(tmp_path, raw, canonical):

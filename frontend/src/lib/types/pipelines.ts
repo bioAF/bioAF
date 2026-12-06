@@ -314,7 +314,6 @@ export interface PipelineRun {
   error_message: string | null;
   failure_reason: "oom" | "preemption_exhausted" | "task_error" | null;
   work_dir: string | null;
-  slurm_job_id: string | null;
   // Backend-neutral compute handle + provider-specifics disclosure (BAL Phase 4).
   compute_job_ref: string | null;
   provider_metadata: Record<string, unknown> | null;

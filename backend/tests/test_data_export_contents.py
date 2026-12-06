@@ -373,27 +373,6 @@ async def test_signed_delivery_on_a_store_without_signed_links_is_refused_before
 
 
 @pytest.mark.asyncio
-async def test_direct_delivery_works_on_an_nfs_store(client, session, admin_user, headers, tmp_path, monkeypatch):
-    from app.adapters.storage.nfs import NfsStorageProvider
-    from app.config import settings
-
-    nfs = NfsStorageProvider(root=str(tmp_path / "nfs"))
-    monkeypatch.setattr(registry, "_storage_adapter", nfs)
-    monkeypatch.setattr(settings, "export_scratch_dir", str(tmp_path / "scratch"))
-    uri = nfs.build_uri("raw", "a.txt")
-    await nfs.write_bytes(uri, b"nfs bytes")
-    org = admin_user.organization_id
-    await _project(session, org)
-    await _experiment(session, org)
-    fid = await _file(session, org, 1, "a.txt", uri, size=9)
-    await session.commit()
-
-    zf = _zip(await _export(client, headers, "/api/experiments/1/export/data"))
-
-    assert zf.read(f"experiment_{EXP_UUID}_Exp/results/{fid}/a.txt") == b"nfs bytes"
-
-
-@pytest.mark.asyncio
 async def test_known_sources_over_the_ceiling_are_refused_before_any_read(client, session, admin_user, headers, store):
     org = admin_user.organization_id
     await _project(session, org)

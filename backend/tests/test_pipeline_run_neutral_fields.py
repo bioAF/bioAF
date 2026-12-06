@@ -62,3 +62,10 @@ def test_neutral_fields_default_to_none_when_unset():
     resp = _run_response(_fake_run(compute_job_ref=None, provider_metadata=None))
     assert resp.compute_job_ref is None
     assert resp.provider_metadata is None
+
+
+def test_response_carries_no_slurm_field():
+    # SLURM was removed (ADR-076); the run's legacy job-id column is not part of the API.
+    resp = _run_response(_fake_run())
+    assert "slurm_job_id" not in resp.model_dump()
+    assert not any("slurm" in name for name in type(resp).model_fields)

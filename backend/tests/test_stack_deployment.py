@@ -163,7 +163,7 @@ async def test_deploy_stack_deploys_storage_then_compute(session):
 
     modules_run = []
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         modules_run.append(module_name)
         yield _make_progress_event(
             "apply_complete",
@@ -204,7 +204,7 @@ async def test_deploy_stack_pins_compute_stack_uid_on_aws(session):
     await _set_config(session, "storage_deployed", "true")  # skip storage
     await session.commit()
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         yield _make_progress_event(
             "apply_complete",
             f"{module_name} done",
@@ -236,7 +236,7 @@ async def test_deploy_stack_pins_compute_stack_uid_on_aws(session):
 
 
 def _image_build_mock_run_module(called: list):
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         called.append(module_name)
         if module_name == "image_build":
             extra = {"outputs": {"codebuild_project_name": {"value": "bioaf-image-build"}}}
@@ -284,6 +284,147 @@ async def test_deploy_stack_deploys_image_build_before_compute_on_aws(session):
     assert called.index("image_build") < called.index("compute")
     assert await _get_config(session, "aws_codebuild_project") == "bioaf-image-build"
     assert await _get_config(session, "aws_image_build_deployed") == "true"
+
+
+_PASS_ROLE_DENIED = (
+    "creating CodeBuild Project (bioaf-image-build): operation error CodeBuild: CreateProject, https response "
+    "error StatusCode: 400, api error AccessDeniedException: User: arn:aws:sts::043671579834:assumed-role/"
+    "bioaf-app/i-0 is not authorized to perform: iam:PassRole on resource: arn:aws:iam::043671579834:role/"
+    "bioaf/bioaf-codebuild-image-build"
+)
+
+
+async def _aws_ready_for_image_build(session) -> int:
+    _, user_id = await _seed_org_and_user(session)
+    for key, value in {
+        "cloud_provider": "aws",
+        "aws_account_id": "043671579834",
+        "aws_region": "us-west-1",
+        "terraform_initialized": "true",
+        "compute_deployed": "false",
+        "storage_deployed": "true",
+    }.items():
+        await _set_config(session, key, value)
+    await session.commit()
+    return user_id
+
+
+def _image_build_failing_first(called: list, failures: list[str], predicates: list | None = None):
+    """image_build answers apply_error with each message in ``failures`` in turn, then succeeds.
+
+    It keeps the executor's contract: an ``apply_error`` carries ``will_retry`` exactly when the
+    caller's ``retryable`` matched it (and then the executor sent no failure alert). Each call's
+    ``retryable`` is recorded in ``predicates``."""
+    succeed = _image_build_mock_run_module([])
+    remaining = list(failures)
+
+    async def mock_run_module(sess, uid, module_name, retryable=None):
+        called.append(module_name)
+        if module_name == "image_build":
+            if predicates is not None:
+                predicates.append(retryable)
+            if remaining:
+                message = remaining.pop(0)
+                will_retry = bool(retryable and retryable(message))
+                yield _make_progress_event("apply_error", message, extra={"will_retry": True} if will_retry else {})
+                return
+        async for event in succeed(sess, uid, module_name):
+            yield event
+
+    return mock_run_module
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_codebuild_role_not_yet_passable_is_retried_and_the_deploy_completes(session):
+    """Live on a fresh AWS install (2026-12-05, twice): Terraform creates the CodeBuild role, then
+    CreateProject is refused iam:PassRole on it because IAM has not yet propagated the new role's
+    installation tag. Applying again a little later passes, so the deploy retries instead of failing."""
+    from unittest.mock import AsyncMock
+
+    from app.services import stack_deployment
+    from app.services.stack_deployment import deploy_stack
+
+    user_id = await _aws_ready_for_image_build(session)
+    called: list[str] = []
+    waits: list[float] = []
+
+    async def no_wait(seconds):
+        waits.append(seconds)
+
+    with (
+        patch(
+            "app.services.stack_deployment._run_module",
+            side_effect=_image_build_failing_first(called, [_PASS_ROLE_DENIED]),
+        ),
+        patch("app.adapters.registry.get_compute_adapter", return_value=AsyncMock()),
+        patch.object(stack_deployment, "_sleep", no_wait),
+    ):
+        events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
+
+    assert called.count("image_build") == 2
+    assert "compute" in called
+    assert waits and all(w > 0 for w in waits)
+    assert not [e for e in events if e.event_type in ("stack_error", "apply_error")]
+    assert await _get_config(session, "aws_codebuild_project") == "bioaf-image-build"
+
+
+@pytest.mark.asyncio
+async def test_a_role_that_stays_unpassable_fails_after_a_bounded_number_of_tries(session):
+    from unittest.mock import AsyncMock
+
+    from app.services import stack_deployment
+    from app.services.stack_deployment import IMAGE_BUILD_APPLY_ATTEMPTS, deploy_stack
+
+    user_id = await _aws_ready_for_image_build(session)
+    called: list[str] = []
+    predicates: list = []
+
+    async def no_wait(_seconds):
+        return None
+
+    with (
+        patch(
+            "app.services.stack_deployment._run_module",
+            side_effect=_image_build_failing_first(called, [_PASS_ROLE_DENIED] * 10, predicates),
+        ),
+        patch("app.adapters.registry.get_compute_adapter", return_value=AsyncMock()),
+        patch.object(stack_deployment, "_sleep", no_wait),
+    ):
+        events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
+
+    assert called.count("image_build") == IMAGE_BUILD_APPLY_ATTEMPTS
+    # Every attempt but the last names the refusal retryable; the last names nothing, so the executor
+    # alerts admins to the final failure.
+    assert all(p is not None for p in predicates[:-1]) and predicates[-1] is None
+    assert "compute" not in called
+    assert events[-1].event_type == "stack_error"
+
+
+@pytest.mark.asyncio
+async def test_other_image_build_failures_are_not_retried(session):
+    from unittest.mock import AsyncMock
+
+    from app.services import stack_deployment
+    from app.services.stack_deployment import deploy_stack
+
+    user_id = await _aws_ready_for_image_build(session)
+    called: list[str] = []
+
+    async def no_wait(_seconds):
+        return None
+
+    with (
+        patch(
+            "app.services.stack_deployment._run_module",
+            side_effect=_image_build_failing_first(called, ["creating CodeBuild Project: InvalidInputException"]),
+        ),
+        patch("app.adapters.registry.get_compute_adapter", return_value=AsyncMock()),
+        patch.object(stack_deployment, "_sleep", no_wait),
+    ):
+        events = [e async for e in deploy_stack(session, "kubernetes", user_id=user_id)]
+
+    assert called.count("image_build") == 1
+    assert events[-1].event_type == "stack_error"
 
 
 @pytest.mark.asyncio
@@ -353,7 +494,7 @@ async def test_deploy_stack_installs_cluster_autoscaler_on_aws(session):
 
     ca_arn = "arn:aws:iam::043671579834:role/bioaf-bioaf-x-cluster-autoscaler"
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         yield _make_progress_event(
             "apply_complete",
             f"{module_name} done",
@@ -399,7 +540,7 @@ async def test_deploy_stack_skips_cluster_autoscaler_on_gcp(session):
     await _set_config(session, "storage_deployed", "true")  # skip storage
     await session.commit()
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         yield _make_progress_event(
             "apply_complete",
             f"{module_name} done",
@@ -441,7 +582,7 @@ async def test_deploy_stack_skips_storage_if_already_deployed(session):
 
     modules_run = []
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         modules_run.append(module_name)
         yield _make_progress_event(
             "apply_complete",
@@ -476,7 +617,7 @@ async def test_deploy_stack_stores_cluster_config_on_success(session):
     await _set_config(session, "storage_deployed", "true")
     await session.commit()
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         yield _make_progress_event(
             "apply_complete",
             "done",
@@ -527,7 +668,7 @@ async def test_deploy_stack_runs_capacity_probe_before_compute(session):
 
     probe_zone_at_compute_time: list[str | None] = []
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         # Capture what the probe wrote at the moment the compute module
         # is invoked. That is the value _write_tfvars will pick up.
         probe_zone_at_compute_time.append(await _get_config(sess, "gke_default_pool_zone"))
@@ -581,7 +722,7 @@ async def test_deploy_stack_skips_compute_when_all_zones_exhausted(session):
 
     compute_invocations: list[str] = []
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         compute_invocations.append(module_name)
         yield _make_progress_event("apply_complete", "should not be called")
 
@@ -615,7 +756,7 @@ async def test_deploy_stack_preserves_storage_on_compute_failure(session):
     await _set_config(session, "storage_deployed", "false")
     await session.commit()
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         if module_name == "storage":
             yield _make_progress_event("apply_complete", "storage done")
         else:
@@ -718,7 +859,7 @@ async def test_deploy_stack_creates_activity_feed_events(session):
     await _set_config(session, "storage_deployed", "false")
     await session.commit()
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         yield _make_progress_event(
             "apply_complete",
             f"{module_name} done",
@@ -784,7 +925,7 @@ async def test_deploy_stack_remaps_apply_complete_to_phase_complete(session):
     await _set_config(session, "storage_deployed", "false")
     await session.commit()
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         yield _make_progress_event(
             "apply_complete",
             f"{module_name} done",
@@ -887,7 +1028,7 @@ async def test_deploy_stack_sets_deploy_suffix_for_each_module(session):
 
     suffixes_seen: list[str] = []
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         # Capture the deploy_suffix that was set before this module ran
         suffix = await _get_config(sess, "deploy_suffix")
         suffixes_seen.append(suffix)
@@ -934,7 +1075,7 @@ async def test_deploy_stack_accumulates_resource_counts(session):
     await _set_config(session, "storage_deployed", "false")
     await session.commit()
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         if module_name == "storage":
             yield _make_progress_event(
                 "resource_complete",
@@ -1007,7 +1148,7 @@ async def test_deploy_stack_stores_bucket_names_after_storage(session):
         "config_backups_bucket_name": {"value": "bioaf-abc123-config-backups"},
     }
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         if module_name == "storage":
             yield _make_progress_event(
                 "apply_complete",
@@ -1065,7 +1206,7 @@ async def test_deploy_stack_stores_pubsub_names_after_storage(session):
         "pubsub_subscription_name": {"value": "bioaf-ingest-worker-abc123"},
     }
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         if module_name == "storage":
             yield _make_progress_event(
                 "apply_complete",
@@ -1153,7 +1294,7 @@ async def test_destroy_storage_clears_resource_names(session):
         return 0
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=mock_empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=mock_empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=mock_run_destroy),
     ):
         events = []
@@ -1192,7 +1333,7 @@ async def test_destroy_storage_yields_stack_error_on_tf_failure(session):
         return 0
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=mock_empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=mock_empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=mock_run_destroy),
     ):
         events = []
@@ -1242,7 +1383,7 @@ async def test_destroy_storage_empties_buckets_before_terraform_destroy(session)
         yield _make_progress_event("apply_complete", "destroy done")
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=mock_empty_bucket),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=mock_empty_bucket),
         patch("app.services.stack_deployment._run_destroy", side_effect=mock_run_destroy),
     ):
         events = []
@@ -1285,7 +1426,7 @@ async def test_destroy_storage_skips_empty_for_null_buckets(session):
         yield _make_progress_event("apply_complete", "destroy done")
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=mock_empty_bucket),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=mock_empty_bucket),
         patch("app.services.stack_deployment._run_destroy", side_effect=mock_run_destroy),
     ):
         async for _ in destroy_storage(session, user_id=user_id):
@@ -1473,7 +1614,7 @@ async def test_deploy_stack_logs_orphan_on_compute_failure(session):
     await _set_config(session, "gcp_zone", "us-central1-a")
     await session.commit()
 
-    async def mock_run_module(sess, uid, module_name):
+    async def mock_run_module(sess, uid, module_name, retryable=None):
         yield _make_progress_event("apply_error", "compute failed")
 
     with patch("app.services.stack_deployment._run_module", side_effect=mock_run_module):

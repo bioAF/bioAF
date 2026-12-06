@@ -10,11 +10,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from app.adapters.capabilities import CapabilityNotSupported
 from app.adapters.models import SignedDownload, StoredObject
 from app.adapters.storage import s3_signing
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.exceptions import StorageUnavailableError
 from app.settings_contract import ComputeMode
@@ -80,7 +78,7 @@ async def test_s3_listing_reports_last_modified_as_uploaded_at(s3_real):
     assert obj.uploaded_at == modified
 
 
-@pytest.mark.parametrize("provider", ["gcs", "s3", "nfs"])
+@pytest.mark.parametrize("provider", ["gcs", "s3"])
 @pytest.mark.asyncio
 async def test_local_listings_report_the_destination_write_time(tmp_path, monkeypatch, provider):
     """Local uploads stamp the destination when written, not the copied source's mtime."""
@@ -91,7 +89,6 @@ async def test_local_listings_report_the_destination_write_time(tmp_path, monkey
     adapter = {
         "gcs": lambda: GcsStorageProvider(org_slug="t", mode=ComputeMode.LOCAL),
         "s3": lambda: S3StorageProvider(mode=ComputeMode.LOCAL),
-        "nfs": lambda: NfsStorageProvider(root=str(tmp_path / "nfs")),
     }[provider]()
     source = tmp_path / "old.zip"
     source.write_bytes(b"zip")
@@ -124,14 +121,6 @@ async def test_gcs_signs_for_the_requested_lifetime_and_reports_no_later_expiry(
     assert signed.url == "https://storage.googleapis.com/b/k?sig"
     assert blob.generate_signed_url.call_args.kwargs["expiration"] == DAY
     assert start + timedelta(seconds=DAY - 5) <= signed.expires_at <= datetime.now(UTC) + timedelta(seconds=DAY)
-
-
-@pytest.mark.asyncio
-async def test_nfs_cannot_sign_downloads(tmp_path):
-    with pytest.raises(CapabilityNotSupported):
-        await NfsStorageProvider(root=str(tmp_path)).sign_download(
-            "file://config/x", max_ttl_seconds=DAY, min_ttl_seconds=HOUR
-        )
 
 
 # -- The S3 credential shim (locked botocore) ----------------------------------------------------

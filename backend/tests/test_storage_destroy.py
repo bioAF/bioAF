@@ -84,7 +84,7 @@ async def _run(session, user_id, *, empty=None, terraform=_destroy_ok, drain=Non
 
     events = []
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=empty or default_empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=empty or default_empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=tf),
         patch("app.services.storage_write_admission.drain", AsyncMock(return_value=drain or [])),
         patch("app.services.stack_deployment.asyncio.sleep", AsyncMock()),
@@ -113,7 +113,7 @@ async def test_a_bucket_already_gone_is_skipped_and_destroy_finishes(session, de
     assert calls["terraform"] == 1
     assert events[-1].event_type == "stack_complete"
     assert events[-1].message == (
-        "Storage destroyed. 2 buckets emptied and removed. 1 had already been removed outside bioAF. "
+        "Storage destroyed. 2 buckets emptied and removed. 1 was already removed. "
         "A new deployment will create new buckets with new names."
     )
 

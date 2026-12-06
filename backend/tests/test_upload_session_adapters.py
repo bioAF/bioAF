@@ -266,15 +266,6 @@ async def test_s3_cancel_aborts_and_confirms_nothing_remains(client, state):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_nfs_has_no_upload_sessions():
-    from app.adapters.storage.nfs import NfsStorageProvider
-
-    adapter = NfsStorageProvider.__new__(NfsStorageProvider)
-    with pytest.raises(CapabilityNotSupported):
-        await adapter.begin_upload_session("file:///x", size_bytes=1)
-
-
 class PagedS3(FakeS3):
     """ListParts answers 1,000 parts per page, as AWS does."""
 

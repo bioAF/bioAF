@@ -50,7 +50,6 @@ STATEFUL_RESOURCE_TYPES = frozenset(
         "google_bigquery_table",
         "google_sql_database_instance",
         "google_sql_database",
-        "google_filestore_instance",
     }
 )
 

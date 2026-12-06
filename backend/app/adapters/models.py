@@ -2,7 +2,7 @@
 
 The BAL's methods historically returned untyped ``dict``s whose shape was
 defined only by the Kubernetes adapter. These Pydantic models make the contract
-explicit and backend-neutral so a second backend (SLURM/NFS) is built to satisfy
+explicit and backend-neutral so each backend is built to satisfy
 a written interface rather than reverse-engineered from dict keys.
 
 Two rules every model follows:
@@ -88,7 +88,7 @@ def to_job_state(value: str | None) -> JobState:
 
 class CostEstimate(BaseModel):
     """Estimated cost of a job. cost_estimation capability gates whether this is
-    meaningful (off on SLURM/on-prem)."""
+    meaningful (off on-prem)."""
 
     estimated_cost_usd: float
     currency: str = "USD"
@@ -166,7 +166,7 @@ class ClusterDetail(BaseModel):
     carries the cluster's own name/status/node-count plus per-pool detail, with
     ``status`` fields already mapped to neutral strings so the service layer
     consumes no backend status enum. Backends without a managed control plane
-    (SLURM) do not implement it.
+    do not implement it.
     """
 
     name: str
@@ -217,8 +217,7 @@ class StorageStore(str, Enum):
     """The logical object stores the application writes to.
 
     Callers name a *purpose* (where does this object belong) and the adapter
-    resolves it to a concrete backend location (a GCS bucket today, an S3
-    bucket or NFS export later). Callers never name a bucket. The members map
+    resolves it to a concrete backend location (a GCS or S3 bucket). Callers never name a bucket. The members map
     one-to-one onto the platform_config ``*_bucket_name`` keys.
     """
 
@@ -304,7 +303,7 @@ class UploadedPart(BaseModel):
 class StorageObjectNotFound(Exception):
     """Raised when a read/download/metadata op targets an object that is absent.
 
-    Normalizes the backend's not-found error (GCS ``NotFound``, a missing NFS
+    Normalizes the backend's not-found error (GCS ``NotFound``, S3 404, a missing local
     path) so callers never catch ``google.api_core`` exceptions directly.
     """
 
@@ -456,6 +455,11 @@ class ObjectVersion(BaseModel):
     off), ``local:current`` on the local store. Unlike ``ObjectIdentity.version`` it is never an
     ``etag:`` observation, which cannot target a deletion. ``is_latest`` is the provider's answer
     at listing time: the entry a read of the key returns (or, for a marker, hides it).
+
+    ``etag`` and ``modified_at`` are what the provider listed for the entry, where it reports them.
+    ``incarnation_bound`` is False when ``version`` could name an entry of a different bucket with the
+    same name (S3's ``versionid:null``): the adapter reads such an entry back before deleting it, and
+    callers delete it only on its own, right after rechecking the bucket's ownership.
     """
 
     uri: str
@@ -463,6 +467,9 @@ class ObjectVersion(BaseModel):
     kind: ObjectVersionKind
     size_bytes: int | None = None
     is_latest: bool
+    etag: str | None = None
+    modified_at: datetime | None = None
+    incarnation_bound: bool = True
 
 
 class ObjectVersionPage(BaseModel):

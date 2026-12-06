@@ -42,6 +42,7 @@ from app.services.deployment_outputs import (
 from app.services.orphaned_resource_service import OrphanedResourceService
 from app.services.stack_progress import StackProgress, reduce_progress
 from app.services.storage_generation import ensure_storage_generation, retire_storage_generation
+from app.services.terraform_cloud import aws_role_not_yet_passable
 from app.services.terraform_executor import RUN_INTERRUPTED_MESSAGE, TerraformExecutor, TerraformProgressEvent
 from app.services.terraform_stream import INTERRUPTED_EVENT, OperationOutcome, record_whole
 from app.adapters.work_nodes.gce_capacity import AllZonesExhaustedError
@@ -287,7 +288,10 @@ async def _set_config(session: AsyncSession, key: str, value: str) -> None:
 
 
 async def _run_module(
-    session: AsyncSession, user_id: int, module_name: str
+    session: AsyncSession,
+    user_id: int,
+    module_name: str,
+    retryable: Callable[[str], bool] | None = None,
 ) -> AsyncGenerator[TerraformProgressEvent, None]:
     """Run plan + apply for a Terraform module, yielding progress events.
 
@@ -314,7 +318,7 @@ async def _run_module(
         )
         return
 
-    async with aclosing(TerraformExecutor.run_apply(session, run.id, user_id)) as events:
+    async with aclosing(TerraformExecutor.run_apply(session, run.id, user_id, retryable=retryable)) as events:
         async for event in events:
             yield event
 
@@ -347,6 +351,17 @@ async def _run_destroy(
             yield event
 
 
+# The image_build apply is retried while IAM propagates the CodeBuild role it creates
+# (terraform_cloud.aws_role_not_yet_passable). The role already in state is not recreated.
+IMAGE_BUILD_APPLY_ATTEMPTS = 4
+IMAGE_BUILD_RETRY_SECONDS = 30.0
+
+
+def _sleep(seconds: float) -> Awaitable[None]:
+    """A pause tests replace."""
+    return asyncio.sleep(seconds)
+
+
 @dataclass
 class _PhaseRun:
     """Where one deploy phase started, and what it ended with."""
@@ -364,6 +379,7 @@ async def _deploy_phase(
     tag_deploy_phase: bool,
     complete_message: str,
     after_apply: Callable[[dict], Awaitable[None]],
+    retryable: Callable[[str], bool] | None = None,
 ) -> AsyncGenerator[TerraformProgressEvent, None]:
     """Run one module, reporting stack totals and filling in ``phase``.
 
@@ -372,7 +388,7 @@ async def _deploy_phase(
     interruption is left for deploy_stack to report once restoration has run.
     """
     phase_tagged = not tag_deploy_phase
-    async with aclosing(_run_module(session, user_id, module_name)) as events:
+    async with aclosing(_run_module(session, user_id, module_name, retryable=retryable)) as events:
         async for event in events:
             phase.outcome.observe(event)
             if event.event_type == INTERRUPTED_EVENT:
@@ -407,6 +423,13 @@ async def _tag_deploy_phase(session: AsyncSession, module_name: str) -> None:
     await session.flush()
 
 
+async def _storage_resources(session: AsyncSession) -> str:
+    """What the storage module manages on this installation's cloud, for activity summaries."""
+    from app.platform.cloud_provider import get_cloud_provider
+
+    return "S3 buckets" if await get_cloud_provider(session) == "aws" else "GCS buckets, Pub/Sub"
+
+
 async def _after_storage_apply(session: AsyncSession, user_id: int, org_id: int | None, outputs: dict) -> None:
     await persist_outputs(session, outputs, STORAGE_DEPLOY_OUTPUTS, BlankOutputs.SKIP)
     await _set_config(session, "storage_deployed", "true")
@@ -428,7 +451,7 @@ async def _after_storage_apply(session: AsyncSession, user_id: int, org_id: int 
             org_id=org_id,
             user_id=user_id,
             event_type="infrastructure.storage_deployed",
-            summary="Storage infrastructure deployed (GCS buckets, Pub/Sub)",
+            summary=f"Storage infrastructure deployed ({await _storage_resources(session)})",
             entity_type="infrastructure",
             entity_id=0,
             metadata={"module": "storage"},
@@ -631,20 +654,36 @@ async def deploy_stack(
                 event_type="progress",
                 message="Deploying image build infrastructure...",
             )
-            image_build = _PhaseRun(progress)
-            async with aclosing(
-                _deploy_phase(
-                    session,
-                    user_id,
-                    "image_build",
-                    image_build,
-                    tag_deploy_phase=False,
-                    complete_message="Image build infrastructure deployed",
-                    after_apply=partial(_after_image_build_apply, session, user_id),
+            for attempt in range(1, IMAGE_BUILD_APPLY_ATTEMPTS + 1):
+                image_build = _PhaseRun(progress)
+                retry = False
+                async with aclosing(
+                    _deploy_phase(
+                        session,
+                        user_id,
+                        "image_build",
+                        image_build,
+                        tag_deploy_phase=False,
+                        complete_message="Image build infrastructure deployed",
+                        after_apply=partial(_after_image_build_apply, session, user_id),
+                        # The last attempt names nothing retryable, so its failure alerts as usual.
+                        retryable=aws_role_not_yet_passable if attempt < IMAGE_BUILD_APPLY_ATTEMPTS else None,
+                    )
+                ) as events:
+                    async for event in events:
+                        # The executor withheld its failure alert for exactly this event.
+                        if event.event_type == "apply_error" and event.extra.get("will_retry"):
+                            retry = True
+                            continue
+                        yield event
+                if not retry:
+                    break
+                logger.warning("Image build apply refused iam:PassRole on its new role (attempt=%d); retrying", attempt)
+                yield TerraformProgressEvent(
+                    event_type="progress",
+                    message="AWS is still setting up the image build role. Trying again shortly...",
                 )
-            ) as events:
-                async for event in events:
-                    yield event
+                await _sleep(IMAGE_BUILD_RETRY_SECONDS)
             progress = image_build.progress
 
             if image_build.outcome.failed:
@@ -1196,6 +1235,29 @@ async def _record_intent(bucket_name: str, entries, pass_token: str, operation_i
         await record.commit()
 
 
+async def _record_listed(bucket_name: str, entries, pass_token: str) -> None:
+    """Entries a pass listed but did not ask to delete (deferred) were observed present: an earlier
+    unconfirmed deletion of one of them must not be confirmed by this pass's absence check."""
+    from app import database
+
+    if not entries:
+        return
+    async with database.async_session_factory() as record:
+        await record.execute(
+            text(
+                "UPDATE storage_version_deletions SET pass_token = :token, updated_at = now() "
+                "WHERE bucket_name = :bucket AND outcome IN ('pending', 'unknown') "
+                "AND (storage_uri, version) IN (SELECT * FROM unnest(CAST(:uris AS text[]), CAST(:versions AS text[])))"
+            ).bindparams(
+                token=pass_token,
+                bucket=bucket_name,
+                uris=[e.uri for e in entries],
+                versions=[e.version for e in entries],
+            )
+        )
+        await record.commit()
+
+
 async def _record_outcomes(bucket_name: str, results) -> None:
     """Record each entry's outcome, and queue a readability check for every key a deletion changed."""
     from app import database
@@ -1279,7 +1341,7 @@ async def _confirmed_deletions(session: AsyncSession, bucket_name: str) -> int:
     ).scalar_one()
 
 
-async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
+async def _empty_storage_bucket(session: AsyncSession, bucket_name: str) -> int:
     """Delete every stored entry from a bucket: current objects, historical versions and S3 delete markers.
 
     Returns the number of entries confirmed deleted by this call. Routes through the storage
@@ -1330,17 +1392,35 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
         # Readability checks an earlier run could not answer are retried first.
         await _reconcile_files(adapter, bucket_name, deadline)
         listed = refused = 0
-        for attempt in range(_EMPTY_PASSES):
+        # Entries whose version could name an entry of a recreated bucket with this name (S3's null
+        # version) are deleted only once a pass finds nothing else, one per unit, each right after
+        # its own ownership check (the adapter also reads each back first). Turning to them does not
+        # use up a pass.
+        unbound_phase = False
+        listed_any = False
+        attempt = 0
+        while attempt < _EMPTY_PASSES:
             pass_token = f"{operation_id or 0}:{uuid.uuid4().hex[:16]}"
-            listed, refused, unknown, token = 0, 0, 0, None
+            listed, refused, unknown, deferred, token = 0, 0, 0, 0, None
             while True:
+                if listed_any and _clock() > deadline:
+                    # Checked between pages too: a page with only deferred entries starts no unit.
+                    raise EmptyingTimedOut()
                 page = await adapter.list_object_versions(uri_prefix, page_token=token)
+                listed_any = True
                 listed += len(page.versions)
-                for at in range(0, len(page.versions), _DELETE_CHUNK):
+                bound = [e for e in page.versions if e.incarnation_bound]
+                unbound = [e for e in page.versions if not e.incarnation_bound]
+                units = [bound[at : at + _DELETE_CHUNK] for at in range(0, len(bound), _DELETE_CHUNK)]
+                if unbound_phase:
+                    units += [[e] for e in unbound]
+                else:
+                    deferred += len(unbound)
+                    await _record_listed(bucket_name, unbound, pass_token)
+                for chunk in units:
                     if _clock() > deadline:
                         raise EmptyingTimedOut()
                     await _require_owned(session, store, bucket_name)
-                    chunk = page.versions[at : at + _DELETE_CHUNK]
                     for result in await workers.track("delete and record", delete_and_record(chunk, pass_token)):
                         if result.outcome is VersionDeleteOutcome.DELETED:
                             deleted += 1
@@ -1360,18 +1440,42 @@ async def _empty_gcs_bucket(session: AsyncSession, bucket_name: str) -> int:
             if listed == 0:
                 await session.flush()
                 return deleted
-            if refused == listed:
-                # Everything still stored was refused: another pass would meet only those entries.
+            attempted = listed - deferred
+            if attempted == 0:
+                # Only entries that wait for the end remain: delete them in the next pass.
+                unbound_phase = True
+                continue
+            if refused == attempted:
+                # Everything bioAF could delete was refused: another pass would meet only those entries.
+                # A refusal can also mean the name now belongs to someone else (S3 refuses a call
+                # naming the wrong account): that is reported as lost ownership, not retention.
+                await _require_owned(session, store, bucket_name)
                 raise VersionsRefused(refused)
             if unknown and attempt < _EMPTY_PASSES - 1:
                 # A throttled or failing provider: pause before listing again (1, 2, 4 s).
                 await asyncio.sleep(min(2**attempt, 10))
+            attempt += 1
+        await _require_owned(session, store, bucket_name)
         if refused:
             raise VersionsRefused(refused)
         raise StillNotEmpty(listed)
     except Exception as exc:
         await session.flush()
         raise PartialEmptyError(deleted, exc) from exc
+
+
+async def _soft_delete_retention(bucket_name: str) -> int | None:
+    """The provider's recovery window for data deleted from this bucket; None when it cannot be read."""
+    from app.adapters.registry import get_storage_adapter
+
+    adapter = get_storage_adapter()
+    try:
+        return await adapter.soft_delete_retention_seconds(adapter.build_uri(bucket_name, ""))
+    except Exception as exc:  # noqa: BLE001 - unknown is disclosed as unknown, never as none
+        logger.info(
+            "Could not read the soft-delete policy of bucket %s (error_type=%s)", bucket_name, type(exc).__name__
+        )
+        return None
 
 
 def _step(key: str, label: str, state: str, detail: str | None = None) -> TerraformProgressEvent:
@@ -1570,8 +1674,10 @@ async def destroy_storage(
     if remaining:
         # Uploads are counted; any whose outcome is still being settled is uncertain. bioAF's own
         # background work is named by activity (W6).
-        uploads = [w for w in remaining if w.kind != "background"]
-        own_work = [w for w in remaining if w.kind == "background"]
+        # A Reference Dataset URL import is bioAF's own work (started for a user), named by activity.
+        own_kinds = ("background", "reference_import")
+        uploads = [w for w in remaining if w.kind not in own_kinds]
+        own_work = [w for w in remaining if w.kind in own_kinds]
         uncertain = any(w.kind == "signed" or w.state != "sending" for w in uploads)
         if own_work and not uploads:
             detail = (
@@ -1603,6 +1709,8 @@ async def destroy_storage(
     emptied = 0
     removed_outside = 0
     deleted_objects = 0
+    # How long the provider keeps the emptied buckets' deleted data recoverable; None: unknown.
+    retentions: list[int | None] = []
     for store, bucket_name in buckets:
         key, label = f"empty:{bucket_name}", f"Emptying {bucket_name}"
         report = reports[bucket_name]
@@ -1611,15 +1719,21 @@ async def destroy_storage(
             await _mark_bucket_deleted(session, bucket_name)
             await session.commit()
             removed_outside += 1
+            # Deletions bioAF confirmed in this bucket before it disappeared (for example by a run
+            # whose process died after Terraform removed it) still count.
+            deleted_objects += await _confirmed_deletions(session, bucket_name)
             continue
         yield _step(key, label, "running")
+        # The recovery window in force for this run's deletions: an object keeps the retention that
+        # applied when it was soft-deleted, so the policy is read before deleting.
+        retentions.append(await _soft_delete_retention(bucket_name))
         # Objects are deleted only while the bucket's identity is established (AVAILABLE). An
         # unresponsive provider is checked again after a pause; any other answer stops here.
         count, failure, health = 0, None, report.health
         for attempt in range(1, _EMPTY_ATTEMPTS + 1):
             if health is StoreHealth.AVAILABLE:
                 try:
-                    count += await _empty_gcs_bucket(session, bucket_name)
+                    count += await _empty_storage_bucket(session, bucket_name)
                     failure = None
                     break
                 except Exception as exc:
@@ -1652,6 +1766,9 @@ async def destroy_storage(
             await _mark_bucket_deleted(session, bucket_name)
             await session.commit()
             removed_outside += 1
+            # Deletions bioAF confirmed in this bucket before it disappeared (for example by a run
+            # whose process died after Terraform removed it) still count.
+            deleted_objects += await _confirmed_deletions(session, bucket_name)
             continue
         if (
             isinstance(failure, (VersionsRefused, StillNotEmpty, EmptyingTimedOut))
@@ -1839,7 +1956,7 @@ async def destroy_storage(
             org_id=org_id,
             user_id=user_id,
             event_type="infrastructure.storage_destroyed",
-            summary="Storage infrastructure destroyed (GCS buckets, Pub/Sub)",
+            summary=f"Storage infrastructure destroyed ({await _storage_resources(session)})",
             entity_type="infrastructure",
             entity_id=0,
             metadata={"module": "storage"},
@@ -1860,12 +1977,32 @@ async def destroy_storage(
     total = emptied + removed_outside
     summary = f"Storage destroyed. {total} bucket{'s' if total != 1 else ''} emptied and removed."
     if removed_outside:
-        summary += f" {removed_outside} had already been removed outside bioAF."
+        summary += f" {removed_outside} {'was' if removed_outside == 1 else 'were'} already removed."
     summary += " A new deployment will create new buckets with new names."
+    known = [r for r in retentions if r is not None]
+    retention: int | None = None if len(known) < len(retentions) else max(known, default=0)
+    if retention is None:
+        summary += (
+            f" bioAF could not read the buckets' soft-delete policy, so {provider} may still keep deleted data "
+            "recoverable for a while."
+        )
+    elif retention > 0:
+        days = -(-retention // 86400)
+        summary += (
+            f" {provider} keeps the data this run deleted recoverable for {days} day{'s' if days != 1 else ''} "
+            "under the buckets' soft-delete policy; data deleted earlier can stay recoverable longer."
+        )
     yield TerraformProgressEvent(
         event_type="stack_complete",
         message=summary,
-        extra={"effects": {"emptied": emptied, "removed_outside": removed_outside, "deleted_objects": deleted_objects}},
+        extra={
+            "effects": {
+                "emptied": emptied,
+                "removed_outside": removed_outside,
+                "deleted_objects": deleted_objects,
+                "soft_delete_retention_seconds": retention,
+            }
+        },
     )
 
 

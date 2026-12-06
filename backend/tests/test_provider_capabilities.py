@@ -20,8 +20,8 @@ from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabiliti
 # pools draw on. It is a capability rather than an inference because "this backend
 # cannot answer" and "this backend is misconfigured" must stay distinguishable: the
 # Components page preflight fails OPEN, so a GCP install missing compute.regions.get
-# degrades to "unverified" exactly like SLURM does, and only the flag says which of
-# them could ever have answered.
+# degrades to "unverified" exactly like a backend that cannot answer does, and only the
+# flag says which of them could ever have answered.
 ALL_FLAGS = (
     "cost_estimation",
     "autoscaling",
@@ -97,14 +97,12 @@ def _flags_true(caps: ProviderCapabilities) -> set[str]:
 def test_base_provider_capabilities_default_to_nothing():
     """A provider that does not override capabilities() declares nothing.
 
-    This is what the SLURM/NFS stubs rely on: until they implement a feature,
-    they honestly claim it is unsupported.
+    Until a backend implements a feature, it honestly claims it is unsupported.
     """
-    from app.adapters.compute.slurm import SlurmComputeProvider
-    from app.adapters.notebooks.slurm import SlurmNotebookProvider
-    from app.adapters.storage.nfs import NfsStorageProvider
+    from app.adapters.base import ComputeProvider, NotebookProvider, StorageProvider
+    from tests.support.bare_providers import bare
 
-    for stub in (SlurmComputeProvider(), SlurmNotebookProvider(), NfsStorageProvider()):
+    for stub in (bare(ComputeProvider), bare(NotebookProvider), bare(StorageProvider)):
         assert _flags_true(stub.capabilities()) == set()
 
 
@@ -203,12 +201,11 @@ def test_registry_has_no_hasattr_probe():
     assert "hasattr(" not in registry_src
 
 
-def test_load_cluster_config_is_a_noop_on_stubs(_reset_registry):
-    """Stub adapters inherit the base no-op so the registry can call it
-    unconditionally. Running full initialization must not raise."""
-    from app.adapters import registry
+@pytest.mark.asyncio
+async def test_load_cluster_config_is_a_noop_by_default():
+    """A backend without cluster configuration inherits the base no-op, so the registry can
+    call it unconditionally."""
+    from app.adapters.base import ComputeProvider
+    from tests.support.bare_providers import bare
 
-    registry.initialize_adapters_sync("slurm")
-    # SLURM/NFS stubs have no load_cluster_config override; the base no-op
-    # means get_active_capabilities and method dispatch still work.
-    assert registry.get_compute_adapter() is not None
+    assert await bare(ComputeProvider).load_cluster_config() is None

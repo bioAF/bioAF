@@ -54,6 +54,12 @@ RUN pip install --no-cache-dir \
     umap-learn==0.6.0 pybiomart==0.2.0 biopython==1.88 pysam==0.24.1 anndata2ri==3.0.0 \
     google-cloud-storage==3.11.0 gsutil==5.37
 
+# R extracts every archive (GitHub, CRAN, Bioconductor) with its internal tar. GNU tar in this base
+# cannot create directories or files on the 4.14 kernel AWS CodeBuild runs ("Cannot mkdir: Function not
+# implemented"). Build ARGs reach each RUN below but are not kept in the image users run.
+ARG TAR=internal
+ARG R_INSTALL_TAR=internal
+
 # Install R packages as precompiled binaries from a DATED Posit P3M snapshot, so
 # every CRAN version is frozen to that date (reproducible) and builds are fast
 # (no source compilation, which is also what avoided the igraph/openblas link).
@@ -77,7 +83,7 @@ RUN R -e "IRkernel::installspec(user = FALSE)"
 RUN R -e "install.packages('hdf5r', configure.args='--with-hdf5=/usr/bin/h5cc')"
 
 # presto (fast Wilcoxon for Seurat FindMarkers) ships only from GitHub; pinned to a commit
-RUN R -e "remotes::install_github('immunogenomics/presto', ref='${PRESTO_REF}', upgrade='never')"
+RUN R -e "remotes::install_github('immunogenomics/presto', ref='${PRESTO_REF}', upgrade='never', build=FALSE)"
 
 # BASILISK_USE_SYSTEM_DIR puts basilisk environments in the R library rather than a per-user cache, so
 # the jovyan user finds the one built here instead of building its own. It must be set BEFORE

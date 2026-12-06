@@ -67,7 +67,6 @@ remove these preparation limits.
 A link points to a unique temporary export object and requests at most 24 hours of validity. The UI reports
 its actual remaining lifetime, not a guaranteed 24 hours. AWS credential expiry can shorten it; if the link
 cannot meet the minimum lifetime (one hour by default), the request is refused. Try later or download directly.
-NFS does not support signed links, so use **Download Now**.
 
 Successful temporary export objects are eligible for cleanup 48 hours after upload on each backend; the
 hourly cleanup job performs deletion. GCP/S3 noncurrent-version cleanup rules take effect after the storage

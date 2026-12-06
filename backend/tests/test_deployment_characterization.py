@@ -95,7 +95,7 @@ def _outputs(**values):
 def _run_module_script(scripts):
     """A `_run_module` replacement that replays one event list per module."""
 
-    async def run_module(_session, _user_id, module_name):
+    async def run_module(_session, _user_id, module_name, retryable=None):
         for event in scripts.get(module_name, [_event("apply_complete")]):
             yield event
 
@@ -413,7 +413,7 @@ async def test_storage_destroy_empties_only_buckets(session):
         yield _event("apply_complete")
 
     with (
-        patch("app.services.stack_deployment._empty_gcs_bucket", side_effect=empty),
+        patch("app.services.stack_deployment._empty_storage_bucket", side_effect=empty),
         patch("app.services.stack_deployment._run_destroy", side_effect=destroy),
         # Destroy empties only buckets established as this installation's (storage lifecycle 11G).
         _verified_buckets(),

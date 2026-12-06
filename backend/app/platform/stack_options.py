@@ -1,14 +1,9 @@
 """Stack options: the valid (compute_stack, storage) combos for a cloud (stage 8).
 
 The single source of truth the ``/stack-options`` endpoint and the frontend share.
-It combines the user-selectable compute_stack (a workload choice, not cloud-derived)
-with the cloud-resolved object-store backend (from ``cloud_provider.POLICY``) and
-cloud-specific display labels. SLURM stages on NFS regardless of cloud; it is a
-valid compute_stack but not yet selectable, matching the UI's "coming soon".
-
-Behavior-preserving on GCP: kubernetes -> "Kubernetes + GCS" (GKE, recommended),
-slurm -> "SLURM + NFS" (unavailable), exactly today's setup UI. On AWS the same
-shapes resolve to EKS + S3.
+It combines the compute_stack (Kubernetes) with the cloud-resolved object-store backend
+(from ``cloud_provider.POLICY``) and cloud-specific display labels: "Kubernetes + GCS" (GKE)
+on GCP, "Kubernetes + S3" (EKS) on AWS.
 """
 
 from __future__ import annotations
@@ -41,14 +36,5 @@ def stack_options_for(cloud_provider: str) -> list[StackOption]:
             storage_label=labels["object_store"],
             available=True,
             recommended=True,
-        ),
-        StackOption(
-            compute_stack="slurm",
-            storage_backend="nfs",
-            label="SLURM + NFS",
-            compute_label="SLURM",
-            storage_label="NFS",
-            available=False,
-            recommended=False,
         ),
     ]

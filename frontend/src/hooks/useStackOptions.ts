@@ -10,12 +10,12 @@ import { onSessionReset, sessionGeneration } from "@/lib/session";
 // the backend StackOption (app/schemas/infrastructure.py); the backend is the
 // source of truth for which combos are valid/available on the install's cloud.
 export interface StackOption {
-  compute_stack: string; // "kubernetes" | "slurm"
-  storage_backend: string; // "gcs" | "s3" | "nfs"
+  compute_stack: string; // "kubernetes"
+  storage_backend: string; // "gcs" | "s3"
   label: string; // combined, e.g. "Kubernetes + GCS"
   compute_label: string; // e.g. "Kubernetes (GKE)" / "Kubernetes (EKS)"
-  storage_label: string; // e.g. "GCS" / "S3" / "NFS"
-  available: boolean; // selectable today (SLURM is not yet)
+  storage_label: string; // e.g. "GCS" / "S3"
+  available: boolean; // selectable today
   recommended: boolean;
 }
 
@@ -38,15 +38,6 @@ export const DEFAULT_STACK_OPTIONS: StackOptionsResponse = {
       storage_label: "GCS",
       available: true,
       recommended: true,
-    },
-    {
-      compute_stack: "slurm",
-      storage_backend: "nfs",
-      label: "SLURM + NFS",
-      compute_label: "SLURM",
-      storage_label: "NFS",
-      available: false,
-      recommended: false,
     },
   ],
 };

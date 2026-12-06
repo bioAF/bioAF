@@ -6,13 +6,11 @@ One attempt is three steps, and no database transaction or row lock is held acro
    for its expectation, or a verification whose lease expired after a crash), give it a fresh lease
    token and expiry, count the attempt, and commit.
 2. **Work** (no transaction): resolve a pending expectation, or obtain the digest of the file's
-   current object: a trustworthy native digest, else an ordered streamed read. On NFS the worker
-   first makes a protected managed copy (app/adapters/storage/nfs_managed_copy.py) and hashes that.
+   current object: a trustworthy native digest, else an ordered streamed read.
    Progress and the lease are renewed in tiny guarded updates; a lost lease stops the attempt.
 3. **Complete** (short transaction): lock the record and the file, and apply the result only if the
    lease is still ours, the expectation revision is unchanged, and the file is live at the URI that
-   was read. A match records the proof, installs an NFS artifact as the canonical URI, and calls
-   ``FileService.mark_ready`` (the only producer of ``file.ready``); proof, readiness and the deferred
+   was read. A match records the proof and calls ``FileService.mark_ready`` (the only producer of ``file.ready``); proof, readiness and the deferred
    event commit together. A mismatch keeps both values and is not retried automatically.
 
 Transient failures retry five times in all, 60/300/1800/7200 seconds apart, then the record is
@@ -39,7 +37,7 @@ from typing import Any
 from sqlalchemy import and_, or_, select, update
 
 from app import runtime
-from app.adapters.models import ObjectIdentity, ObjectChanged, ObjectDigest, StorageObjectNotFound
+from app.adapters.models import ObjectChanged, ObjectDigest, StorageObjectNotFound
 from app.exceptions import ValidationError
 from app.models.file import File
 from app.models.file_verification import FileVerification
@@ -76,18 +74,12 @@ class Claim:
     context: dict
     uri: str
     attempt: int
-    prior_artifact_uri: str | None
 
 
 @dataclass(frozen=True)
 class Result:
     digest: ObjectDigest | None = None
-    final_uri: str | None = None
-    artifact_uuid: uuid.UUID | None = None
     discovered: tuple[bool, str | None] | None = None  # (resolved, md5)
-    # The exact source version a protected copy was made from, when it was unchanged throughout the
-    # copy: once the copy is installed, that object is superseded.
-    superseded: ObjectIdentity | None = None
     error: str | None = None
     transient: bool = True
 
@@ -108,28 +100,11 @@ def _factory():
     return database_module.async_session_factory
 
 
-def _producer_uids() -> tuple[int, ...]:
-    raw = str(getattr(_settings(), "nfs_producer_uids", "") or "")
-    return tuple(int(part) for part in raw.replace(" ", "").split(",") if part)
-
-
 def _classify(exc: BaseException) -> tuple[str, bool]:
-    from app.adapters.storage.nfs_managed_copy import (
-        InsufficientCapacity,
-        ManagedCopyRefused,
-        SeparationNotEstablished,
-    )
-
     if isinstance(exc, StorageObjectNotFound):
         return "object_missing", True
     if isinstance(exc, ObjectChanged):
         return "object_changed", True
-    if isinstance(exc, SeparationNotEstablished):
-        return "nfs_separation_unavailable", False
-    if isinstance(exc, ManagedCopyRefused):
-        return "managed_copy_refused", False
-    if isinstance(exc, InsufficientCapacity):
-        return "nfs_capacity_insufficient", True
     if isinstance(exc, PermissionError):
         return "storage_permission_denied", False
     if isinstance(exc, TimeoutError):
@@ -168,9 +143,6 @@ async def claim_next() -> Claim | None:
         file = await session.get(File, record.file_id)
         discovery = record.status == fvs.WAITING_EXPECTATION
         current_uri = file.storage_uri or file.gcs_uri
-        # An artifact left by an unfinished attempt is an orphan to remove first; one that is now the
-        # file's canonical bytes (a later expectation change re-verifies it) is never touched.
-        prior = record.artifact_uri if record.artifact_uri and record.artifact_uri != current_uri else None
         record.lease_token = uuid.uuid4()
         record.lease_expires_at = now + lease
         record.attempt_count = (record.attempt_count or 0) + 1
@@ -192,7 +164,6 @@ async def claim_next() -> Claim | None:
             context=dict(record.discovery_context or {}),
             uri=current_uri,
             attempt=record.attempt_count,
-            prior_artifact_uri=prior,
         )
         await session.commit()
         return claim
@@ -253,44 +224,6 @@ async def _discover(claim: Claim) -> Result:
 async def _verify(claim: Claim, adapter) -> Result:
     settings = _settings()
     chunk = settings.file_verification_chunk_bytes
-    if hasattr(adapter, "prepare_managed_copy"):
-        store, _ = adapter.parse_uri(claim.uri)
-        if claim.prior_artifact_uri:
-            await adapter.remove_managed_artifact(claim.prior_artifact_uri)
-        adapter.managed_preflight(store, _producer_uids())
-        artifact_uuid = uuid.uuid4()
-        from app.adapters.storage.nfs_managed_copy import managed_key
-
-        artifact_uri = adapter.build_uri(store, managed_key(claim.file_uuid, artifact_uuid))
-        # Ownership is recorded before any I/O, so restart cleanup can tell an orphan from work in use.
-        await _guarded(
-            claim, status=fvs.PREPARING, stage="preparing", artifact_uuid=artifact_uuid, artifact_uri=artifact_uri
-        )
-        source = await adapter.object_identity(claim.uri)
-        copy = await adapter.prepare_managed_copy(
-            claim.uri,
-            dest_store=store,
-            file_uuid=claim.file_uuid,
-            artifact_uuid=artifact_uuid,
-            chunk_size=chunk,
-            reserve_bytes=settings.nfs_managed_copy_reserve_bytes,
-            on_progress=_heartbeat(claim, "preparing", source.size_bytes),
-        )
-        identity = await adapter.object_identity(copy.uri)
-        try:
-            after = await adapter.object_identity(claim.uri)
-        except Exception:
-            after = None
-        await _guarded(claim, status=fvs.VERIFYING, stage="verifying", bytes_processed=0)
-        digest = await adapter.stream_md5(
-            identity, chunk_size=chunk, on_progress=_heartbeat(claim, "verifying", identity.size_bytes)
-        )
-        return Result(
-            digest=digest,
-            final_uri=copy.uri,
-            artifact_uuid=artifact_uuid,
-            superseded=source if after is not None and after.version == source.version else None,
-        )
     identity = await adapter.object_identity(claim.uri)
     if identity.native_md5:
         digest = ObjectDigest(
@@ -300,12 +233,12 @@ async def _verify(claim: Claim, adapter) -> Result:
             version=identity.version,
             method="provider",
         )
-        return Result(digest=digest, final_uri=claim.uri)
+        return Result(digest=digest)
     await _guarded(claim, stage="verifying", bytes_processed=0, total_bytes=identity.size_bytes)
     digest = await adapter.stream_md5(
         identity, chunk_size=chunk, on_progress=_heartbeat(claim, "verifying", identity.size_bytes)
     )
-    return Result(digest=digest, final_uri=claim.uri)
+    return Result(digest=digest)
 
 
 # --- 3. complete ------------------------------------------------------------------------------
@@ -392,29 +325,11 @@ async def complete(claim: Claim, result: Result) -> str:
 
         digest = result.digest
         assert digest is not None
-        if (
-            digest.hex == record.expected_checksum
-            and result.final_uri != claim.uri
-            and file.source_type != "pipeline_output"
-            and result.superseded is not None
-            and file.pending_storage_cleanup
-        ):
-            # Installing this copy makes the current one superseded, and the File has one cleanup
-            # slot. Drain it first; while it is still held, installing would lose the obligation to
-            # remove the replaced copy. Then nothing changes: the attempt is retried (bounded) and
-            # the caller discards its artifact.
-            from app.services import storage_cleanup
-
-            await storage_cleanup.clean_pending(session, file)
-            if file.pending_storage_cleanup:
-                await _fail(session, record, file, "storage_cleanup_pending", True, discovery=False)
-                await session.commit()
-                return "stale"
         _release(record)
         record.observed_checksum = digest.hex
         record.observed_method = digest.method
         record.observed_bytes = digest.size_bytes
-        record.observed_uri = result.final_uri
+        record.observed_uri = claim.uri
         record.observed_object_version = digest.version
         record.bytes_processed = digest.size_bytes
         record.total_bytes = digest.size_bytes
@@ -432,39 +347,10 @@ async def complete(claim: Claim, result: Result) -> str:
         record.verified_at = _now()
         record.error_code = None
         record.retryable = None
-        superseded = None
-        if result.final_uri != claim.uri:
-            if file.source_type == "pipeline_output" and file.source_storage_uri is None:
-                file.source_storage_uri = claim.uri
-            file.storage_uri = result.final_uri
-            # A pipeline's output stays its producer's (it is the file's durable source identity). Any
-            # other file's previous copy is now unreferenced: remove exactly the version that was
-            # copied, after this commits, through the File's one cleanup slot.
-            if file.source_type != "pipeline_output" and result.superseded is not None:
-                from app.services import storage_cleanup
-
-                file.pending_storage_cleanup = storage_cleanup.cleanup_slot(result.superseded)
-                superseded = file.id, file.organization_id
         await session.flush()
         await FileService.mark_ready(session, file.id, file.organization_id)
         await session.commit()
-        if superseded is not None:
-            from app.services import storage_cleanup
-
-            try:
-                await storage_cleanup.cleanup_after_commit(*superseded)
-            except Exception as exc:  # the periodic cleanup pass retries
-                logger.warning("Replaced copy cleanup deferred (error_type=%s)", type(exc).__name__)
         return "applied"
-
-
-async def _discard_artifact(adapter, result: Result) -> None:
-    if result.artifact_uuid is None or result.final_uri is None:
-        return
-    try:
-        await adapter.remove_managed_artifact(result.final_uri)
-    except Exception:
-        logger.warning("Could not remove abandoned verification artifact %s", result.artifact_uuid, exc_info=True)
 
 
 async def run_once() -> bool:
@@ -487,8 +373,7 @@ async def run_once() -> bool:
         if code == "storage_unavailable":
             logger.warning("File %s verification attempt failed", claim.file_id, exc_info=True)
         result = Result(error=code, transient=transient)
-    if await complete(claim, result) != "applied":
-        await _discard_artifact(adapter, result)
+    await complete(claim, result)
     return True
 
 

@@ -4,8 +4,7 @@ A Nextflow ``trace.tsv`` describes the tasks of a Nextflow run: one row per
 task attempt, columns like ``status``, ``%cpu``, ``peak_rss``, ``realtime``.
 Parsing it is Nextflow-domain logic, not Kubernetes-domain logic, so it lives
 here in the leaf ``app.pipeline`` layer where both the compute adapter and the
-pipeline-monitor service can import it (SLURM, which also runs Nextflow, reuses
-it too).
+pipeline-monitor service can import it.
 
 Two consumers, two shapes, one parser:
   - ``parse_trace_rows`` returns the raw header-keyed rows; the monitor builds

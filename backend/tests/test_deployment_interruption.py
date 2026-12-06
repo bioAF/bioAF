@@ -104,7 +104,7 @@ def _probe(monkeypatch):
 
 
 def _script(scripts):
-    async def run(_session, _user_id, module_name):
+    async def run(_session, _user_id, module_name, retryable=None):
         for event in scripts.get(module_name, [_event("apply_complete")]):
             yield event
 
@@ -198,7 +198,7 @@ async def test_storage_destroy_without_success_keeps_identity(session, user_id, 
 
     with (
         patch("app.services.stack_deployment._run_destroy", side_effect=destroy),
-        patch("app.services.stack_deployment._empty_gcs_bucket", AsyncMock(return_value=0)),
+        patch("app.services.stack_deployment._empty_storage_bucket", AsyncMock(return_value=0)),
     ):
         events = [e async for e in destroy_storage(session, user_id=user_id)]
     await session.commit()
@@ -411,7 +411,7 @@ async def test_probe_cancellation_restores_the_override(session, user_id, db_eng
 async def test_unexpected_error_rolls_back_through_the_owner(session, user_id, db_engine):
     await _gcp(session, storage_deployed="false")
 
-    async def explode(_s, _u, _m):
+    async def explode(_s, _u, _m, retryable=None):
         yield _event("apply_complete")
 
     with (

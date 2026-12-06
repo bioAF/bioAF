@@ -27,12 +27,12 @@ class StackOption(BaseModel):
     hardcoding GCP-specific names.
     """
 
-    compute_stack: str  # "kubernetes" | "slurm"
-    storage_backend: str  # "gcs" | "s3" | "nfs"
+    compute_stack: str  # "kubernetes"
+    storage_backend: str  # "gcs" | "s3"
     label: str  # combined, e.g. "Kubernetes + GCS"
     compute_label: str  # e.g. "Kubernetes (GKE)" / "Kubernetes (EKS)"
-    storage_label: str  # e.g. "GCS" / "S3" / "NFS"
-    available: bool  # selectable today (SLURM is not yet)
+    storage_label: str  # e.g. "GCS" / "S3"
+    available: bool  # selectable today
     recommended: bool
 
 

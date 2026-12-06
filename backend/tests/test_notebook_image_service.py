@@ -443,3 +443,24 @@ async def test_aws_build_ensures_the_ecr_repository_and_records_no_artifact_regi
         ("submit_image_build", "aws"),
     ]
     assert await _config(session, "artifact_registry_repo") in (None, "null")
+
+
+def test_r_extracts_archives_with_its_internal_tar_during_the_build():
+    """GNU tar in the Ubuntu 26.04 base cannot create directories or files on the 4.14 kernel AWS
+    CodeBuild runs ("Cannot mkdir: Function not implemented"; seen live 2026-12-05 installing presto),
+    so every R archive extraction failed there. R's internal tar has no such kernel dependency. The
+    settings are build ARGs: they reach every RUN step but do not persist into the image users run."""
+    first_r_install = DOCKERFILE_CONTENT.index('R -e "install.packages(')
+    for setting in ("ARG TAR=internal", "ARG R_INSTALL_TAR=internal"):
+        assert setting in DOCKERFILE_CONTENT, setting
+        assert DOCKERFILE_CONTENT.index(setting) < first_r_install, setting
+    assert "ENV TAR=" not in DOCKERFILE_CONTENT
+    assert "ENV R_INSTALL_TAR=" not in DOCKERFILE_CONTENT
+
+
+def test_presto_installs_from_the_extracted_source_without_a_tar_rebuild():
+    # remotes' default build=TRUE runs R CMD build (tar) and reinstalls from the new tarball.
+    assert (
+        "install_github('immunogenomics/presto', ref='${PRESTO_REF}', upgrade='never', build=FALSE)"
+        in DOCKERFILE_CONTENT
+    )

@@ -319,69 +319,6 @@ def test_custom_pipeline_exit_trap_keeps_a_hostile_output_uri_one_literal_argume
     assert not (tmp_path / "PWNED").exists()
 
 
-@pytest.mark.parametrize("exit_code,expected", [(0, 0), (3, 3)])
-def test_custom_pipeline_exit_trap_lands_nested_files_and_dotfiles_at_the_run_prefix(tmp_path, exit_code, expected):
-    """A real recursive copy (NFS: plain `cp`) of /outputs' contents to the canonical URI with no
-    trailing separator: nested files and dotfiles arrive directly under the run's directory, with
-    no extra `outputs/` level, and a failed pipeline still has its outputs preserved."""
-    import subprocess
-
-    from app.adapters.storage.nfs import NfsStorageProvider
-    from app.services.custom_pipeline_service import CustomPipelineService
-
-    root = tmp_path / "nfs"
-    root.mkdir()
-    storage = NfsStorageProvider(root=str(root))
-    outputs = tmp_path / "outputs"
-    (outputs / "deep" / "er").mkdir(parents=True)
-    (outputs / "deep" / "er" / "x.bam").write_text("x")
-    (outputs / ".nextflow.log").write_text("log")
-    (outputs / "a b.csv").write_text("c")
-    with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
-        wrapper = CustomPipelineService._build_entrypoint_wrapper(
-            f"exit {exit_code}", "file://results/projects/4/pipeline-runs/9"
-        )
-    result = subprocess.run(
-        ["/bin/sh", "-c", _mapped(wrapper, tmp_path, "/outputs", "/secrets")], capture_output=True, timeout=20
-    )
-    assert result.returncode == expected, result.stderr
-
-    run_dir = root / "results" / "projects" / "4" / "pipeline-runs" / "9"
-    assert sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*") if p.is_file()) == [
-        ".nextflow.log",
-        "a b.csv",
-        "deep/er/x.bam",
-    ]
-    # Nothing landed beside the run directory (no stray sibling such as `9outputs`).
-    assert [p.name for p in run_dir.parent.iterdir()] == ["9"]
-
-
-@pytest.mark.parametrize("exit_code,expected", [(0, 1), (3, 3)])
-def test_custom_pipeline_exit_trap_fails_when_the_nfs_root_is_not_mounted(tmp_path, exit_code, expected):
-    """A job that cannot see the NFS root must not copy into its own ephemeral disk and report
-    the outputs saved: the upload fails like any other, and a failed pipeline keeps its status."""
-    import subprocess
-
-    from app.adapters.storage.nfs import NfsStorageProvider
-    from app.services.custom_pipeline_service import CustomPipelineService
-
-    root = tmp_path / "not-mounted"
-    storage = NfsStorageProvider(root=str(root))
-    outputs = tmp_path / "outputs"
-    outputs.mkdir()
-    (outputs / "r.csv").write_text("r")
-    with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
-        wrapper = CustomPipelineService._build_entrypoint_wrapper(
-            f"exit {exit_code}", "file://results/projects/4/pipeline-runs/9"
-        )
-    result = subprocess.run(
-        ["/bin/sh", "-c", _mapped(wrapper, tmp_path, "/outputs", "/secrets")], capture_output=True, timeout=20
-    )
-    assert result.returncode == expected
-    assert b"could not be copied" in result.stderr
-    assert not root.exists()
-
-
 # --- environment build template -------------------------------------------------------------
 
 

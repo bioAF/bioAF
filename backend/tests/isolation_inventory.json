@@ -3463,24 +3463,6 @@
    ],
    "route": "committed_reset_candidate"
   },
-  "test_nfs_conditional_storage.py": {
-   "category": "single_connection",
-   "evidence": [
-    "fixture:db_engine",
-    "fixture:session"
-   ],
-   "route": "rollback_candidate"
-  },
-  "test_nfs_managed_copy.py": {
-   "category": "no_database",
-   "evidence": [],
-   "route": "none"
-  },
-  "test_nfs_storage_adapter.py": {
-   "category": "no_database",
-   "evidence": [],
-   "route": "none"
-  },
   "test_notebook_access_grant.py": {
    "category": "real_commit",
    "evidence": [

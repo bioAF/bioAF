@@ -68,11 +68,9 @@ def test_blank_or_unknown_mode_fails_at_import(tmp_path, raw):
         ("local", "local"),
         ("kubernetes", "kubernetes"),
         ("k8s", "kubernetes"),
-        ("slurm", "slurm"),
         ("K8S", "kubernetes"),
         (" Kubernetes ", "kubernetes"),
         ("LOCAL", "local"),
-        (" SLURM ", "slurm"),
     ],
 )
 def test_known_values_resolve_to_the_typed_canonical_mode(tmp_path, raw, expected):
@@ -141,7 +139,7 @@ def test_rendered_validation_errors_hide_inputs(tmp_path, env):
     [
         {"BIOAF_COMPUTE_MODE": "kubernetes"},
         {"bioaf_compute_mode": "k8s"},
-        {"Bioaf_Compute_Mode": "typo", "BIOAF_COMPUTE_MODE": "slurm"},
+        {"Bioaf_Compute_Mode": "typo", "BIOAF_COMPUTE_MODE": "SLURM"},
     ],
 )
 def test_ordinary_pytest_pins_local_mode_whatever_the_shell_exports(tmp_path, hostile):

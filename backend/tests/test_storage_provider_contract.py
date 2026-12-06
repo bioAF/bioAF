@@ -4,9 +4,8 @@ Phase 3 grows StorageProvider from the pipeline-centric staging methods into a
 full object-store interface (read/write/upload/download/delete/exists/list/
 copy/move/metadata/signed-url) plus a logical-store resolver. These tests pin
 the *contract*: the methods exist and the base default is "unimplemented" so a
-new backend must override each one. GCS and NFS behavior is tested separately
-(test_gcs_object_store.py, test_nfs_storage_adapter.py). Phase 7 implemented the
-real NFS adapter, so the old "NFS stub raises NotImplementedError" test is gone.
+new backend must override each one. GCS and S3 behavior is tested separately
+(test_gcs_object_store.py, test_s3_storage_adapter.py).
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from app.adapters.models import ObjectMetadata, StorageStore
 
 # The object-store methods Phase 3 adds to the interface, with the minimal
 # positional args each needs (beyond self) to be invoked for the default-raise
-# and NFS-stub assertions.
+# assertions.
 OBJECT_STORE_METHODS = {
     "read_text": ("gs://b/k",),
     "read_bytes": ("gs://b/k",),
@@ -110,10 +109,9 @@ RETIRED_STAGING_METHODS = (
 
 def _all_storage_adapters():
     from app.adapters.storage.gcs import GcsStorageProvider
-    from app.adapters.storage.nfs import NfsStorageProvider
     from app.adapters.storage.s3 import S3StorageProvider
 
-    return (StorageProvider, GcsStorageProvider, S3StorageProvider, NfsStorageProvider)
+    return (StorageProvider, GcsStorageProvider, S3StorageProvider)
 
 
 @pytest.mark.parametrize("name", RETIRED_STAGING_METHODS)

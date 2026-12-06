@@ -8,7 +8,6 @@ inspection never creates anything.
 
 from __future__ import annotations
 
-import os
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,7 +15,6 @@ import pytest
 
 from app.adapters.models import ContainerPresence
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.adapters.storage.nfs import NfsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.settings_contract import ComputeMode
 
@@ -192,40 +190,3 @@ async def test_s3_provider_answers_are_classified(s3, code, status, presence):
 
     assert seen.presence is presence
     assert "SECRET" not in repr(seen)
-
-
-@pytest.mark.asyncio
-async def test_nfs_unmounted_root_is_not_mounted_and_nothing_is_created(tmp_path):
-    root = tmp_path / "nfs-root"
-    adapter = NfsStorageProvider(root=str(root))
-
-    seen = await adapter.inspect_container(adapter.build_uri("raw", ""))
-
-    assert seen.presence is ContainerPresence.NOT_MOUNTED
-    assert not root.exists()
-
-
-@pytest.mark.asyncio
-async def test_nfs_plain_directory_is_not_treated_as_a_mount(tmp_path):
-    root = tmp_path / "nfs-root"
-    (root / "raw").mkdir(parents=True)
-    adapter = NfsStorageProvider(root=str(root))
-
-    seen = await adapter.inspect_container(adapter.build_uri("raw", ""))
-
-    assert seen.presence is ContainerPresence.NOT_MOUNTED
-
-
-@pytest.mark.asyncio
-async def test_nfs_mounted_root_is_present(tmp_path, monkeypatch):
-    root = tmp_path / "nfs-root"
-    root.mkdir()
-    real_ismount = os.path.ismount
-    monkeypatch.setattr(os.path, "ismount", lambda p: os.path.realpath(p) == os.path.realpath(root) or real_ismount(p))
-    adapter = NfsStorageProvider(root=str(root))
-
-    seen = await adapter.inspect_container(adapter.build_uri("raw", ""))
-
-    assert seen.presence is ContainerPresence.PRESENT
-    assert "identity" in seen.limits
-    assert not (root / "raw").exists()

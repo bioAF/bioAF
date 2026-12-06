@@ -50,7 +50,7 @@ signed out. A refused Fernet key must not be deleted or regenerated: run `./bioa
 
 | Backend setting | Default or accepted values | Meaning |
 | --- | --- | --- |
-| `BIOAF_COMPUTE_MODE` | Required by the application: `local`, `kubernetes`/`k8s`, legacy `slurm` | Simulate mode-aware providers or use real execution; invalid/empty values fail startup |
+| `BIOAF_COMPUTE_MODE` | Required by the application: `local`, `kubernetes`/`k8s` | Simulate mode-aware providers or use real execution; invalid/empty values fail startup |
 | `BIOAF_ENVIRONMENT` | Default `production`; exactly `development` enables internal interactive docs/schema and accepts the published development keys | Every other value disables internal `/docs` and `/openapi.json` and gets strict credential admission |
 | `BIOAF_LOG_DELIVERY` | `stdout` or `direct`; default `stdout` | Choose one centralized log delivery path |
 | `BIOAF_DEBUG` | Application default `false`; production Compose hardcodes `false` | Enables DEBUG-level application records and SQLAlchemy SQL echo when passed as `true`; changing `docker/.env` alone does not override production Compose |
@@ -60,7 +60,7 @@ signed out. A refused Fernet key must not be deleted or regenerated: run `./bioa
 Production Compose supplies `kubernetes` when the host mode is unset/empty. Development Compose and
 `.env.example` explicitly supply `local`. Local simulation does not cover every provider or external
 integration. The database's `compute_stack` and install-level `cloud_provider` select backends independently
-of compute mode. SLURM is not implemented despite acceptance of its legacy value.
+of compute mode.
 
 `stdout` emits JSON for a host collector; `direct` sends through the GCP logging adapter where nothing else
 collects container output. Do not configure both. See [Logging](deployment-guide.md#logging).
@@ -119,11 +119,8 @@ background worker (see [Files](api/files.md#checksum-verification)). Defaults su
 | `BIOAF_FILE_VERIFICATION_LEASE_SECONDS` | `300` | How long a claimed verification may go without progress before another worker may take it over |
 | `BIOAF_FILE_VERIFICATION_CHUNK_BYTES` | `8388608` (8 MiB) | Size of each ordered read while hashing |
 | `BIOAF_FILE_VERIFICATION_JOB_DEADLINE_SECONDS` | `21600` (6 h) | A single attempt longer than this is abandoned and retried |
-| `BIOAF_NFS_PRODUCER_UIDS` | Unset | Comma-separated UIDs that pipelines, notebooks and uploads write NFS as. Required for checksum verification on NFS; must not include the backend's UID |
-| `BIOAF_NFS_MANAGED_COPY_RESERVE_BYTES` | `1073741824` (1 GiB) | Free space kept on NFS beyond the extra protected copy |
 
-Production Compose forwards `BIOAF_NFS_PRODUCER_UIDS` and `BIOAF_FILE_VERIFICATION_CONCURRENCY` from
-`docker/.env`. Each running verification holds one chunk in memory at a time. Files without an expected
+Production Compose forwards `BIOAF_FILE_VERIFICATION_CONCURRENCY` from `docker/.env`. Each running verification holds one chunk in memory at a time. Files without an expected
 checksum need no read at all; their size is checked from storage metadata.
 
 ## Export and Restore Settings

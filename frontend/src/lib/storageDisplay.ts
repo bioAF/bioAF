@@ -1,6 +1,6 @@
 // Provider-appropriate object-storage display strings (stage 8). Keyed by the
 // storage backend the install resolves to (from /stack-options): gcs on GCP,
-// s3 on AWS. Anything else (nfs/unknown/undefined) falls back to GCS so a GCP
+// s3 on AWS. Anything else (unknown/undefined) falls back to GCS so a GCP
 // install renders exactly as before.
 
 export interface StorageDisplay {
