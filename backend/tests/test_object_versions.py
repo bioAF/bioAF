@@ -524,8 +524,8 @@ async def test_s3_deleted_versions_are_not_kept_recoverable(s3):
 @pytest.mark.asyncio
 async def test_s3_a_null_version_is_deleted_only_while_it_holds_the_listed_bytes(s3):
     """``versionid:null`` names whatever unversioned object is at the key, in any incarnation of a
-    bucket with this name. Its deletion is bound to the listed ETag, so a different object written at
-    that key since the listing (for example in a bucket recreated under the same name in the same
+    bucket with this name. It is read back (ETag and LastModified) right before its deletion, so a
+    different object written at that key since the listing (for example in a bucket recreated under the same name in the same
     account) is refused and kept."""
     adapter, fake = s3
     fake.versioning = False
@@ -592,6 +592,34 @@ async def test_s3_null_entries_still_as_listed_are_deleted(s3):
 
     assert [r.outcome for r in results] == [VersionDeleteOutcome.DELETED] * 2
     assert fake.objects == {} and fake.markers == []
+
+
+@pytest.mark.asyncio
+async def test_s3_deletions_carry_no_condition_s3_does_not_implement(s3):
+    """S3 answers NotImplemented to an ``ETag`` on deleting a specific version (live, 2026-12-05: two
+    legacy null objects were never deleted). Every entry is named by key and VersionId only."""
+    adapter, fake = s3
+    fake.versioning = False
+    fake.put("bk", "plain", b"x")
+    fake.versioning = True
+    fake.put("bk", "versioned", b"y")
+
+    await adapter.delete_object_versions(await _all(adapter, "s3://bk/"))
+
+    sent = [item for name, call in fake.calls if name == "delete_objects" for item in call["Objects"]]
+    assert sent and all(set(item) == {"Key", "VersionId"} for item in sent)
+
+
+@pytest.mark.asyncio
+async def test_s3_an_unsupported_request_is_refused_not_retried_as_unknown(s3):
+    adapter, fake = s3
+    fake.put("bk", "k", b"x")
+    [entry] = await _all(adapter, "s3://bk/")
+    fake.item_errors[("k", entry.version.removeprefix("versionid:"))] = "NotImplemented"
+
+    [result] = await adapter.delete_object_versions([entry])
+
+    assert result.outcome is VersionDeleteOutcome.REFUSED and result.reason == "NotImplemented"
 
 
 @pytest.mark.asyncio

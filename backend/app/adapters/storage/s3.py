@@ -1282,9 +1282,17 @@ class S3StorageProvider(StorageProvider):
     # Codes for entries S3 reports gone: deleting an absent version succeeds.
     _ABSENT_CODES = frozenset({"NoSuchVersion", "NoSuchKey"})
     # Codes for a deletion S3 declined (Object Lock retention and legal hold answer AccessDenied).
-    # PreconditionFailed: a null version no longer holds the listed bytes (another object at the key).
+    # NotImplemented: S3 does not support a request's form (for example a condition on deleting a
+    # specific version); retrying cannot change that, so the entry is kept and reported.
     _REFUSED_CODES = frozenset(
-        {"AccessDenied", "InvalidRequest", "MethodNotAllowed", "InvalidArgument", "PreconditionFailed"}
+        {
+            "AccessDenied",
+            "InvalidRequest",
+            "MethodNotAllowed",
+            "InvalidArgument",
+            "PreconditionFailed",
+            "NotImplemented",
+        }
     )
 
     def _null_still_as_listed(self, client, bucket: str, key: str, v: ObjectVersion, owner: dict) -> str:
@@ -1315,13 +1323,6 @@ class S3StorageProvider(StorageProvider):
             return "changed"
         return "same"
 
-    @staticmethod
-    def _delete_entry(v: ObjectVersion, key: str, version_id: str) -> dict:
-        entry = {"Key": key, "VersionId": version_id}
-        if version_id == "null" and v.kind is ObjectVersionKind.OBJECT:
-            entry["ETag"] = v.etag or ""
-        return entry
-
     def _s3_delete_object_versions(
         self, versions: list[ObjectVersion], creds, account_id: str | None = None
     ) -> list[VersionDeleteResult]:
@@ -1331,10 +1332,12 @@ class S3StorageProvider(StorageProvider):
         refuses the batch (AccessDenied), so nothing in it is deleted.
 
         The ``null`` version ID is the same in every bucket incarnation of this name, so each null
-        entry is read back first (``_null_still_as_listed``) and then deleted on its own, an object
-        with the listed ETag as a condition. One that changed since the listing is refused and kept;
-        a null object listed without an ETag or time is refused, never deleted unbound. What remains
-        is the gap between that read-back and the delete call.
+        entry is read back first (``_null_still_as_listed``: an object's ETag and LastModified, or still a
+        marker) and then deleted on its own. One that changed since the listing is refused and kept; a
+        null object listed without an ETag or time is refused, never deleted unbound. S3 accepts no
+        condition on deleting a specific version (an ``ETag`` with a ``VersionId`` answers
+        NotImplemented, checked live), so what remains is the gap between that read-back and the
+        delete call.
         """
         from botocore.exceptions import ClientError
 
@@ -1378,7 +1381,7 @@ class S3StorageProvider(StorageProvider):
             try:
                 resp = client.delete_objects(
                     Bucket=bucket,
-                    Delete={"Objects": [self._delete_entry(v, k, vid) for _i, v, k, vid in chunk], "Quiet": False},
+                    Delete={"Objects": [{"Key": k, "VersionId": vid} for _i, _v, k, vid in chunk], "Quiet": False},
                     **owner,
                 )
             except ClientError as e:

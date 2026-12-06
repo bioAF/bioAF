@@ -1186,8 +1186,8 @@ async def test_a_same_account_replacement_right_after_the_ownership_check_keeps_
 ):
     """The same AWS account deletes and recreates the bucket between the check before a deletion
     unit and the provider call. ExpectedBucketOwner cannot tell the incarnations apart, and
-    ``versionid:null`` would name the replacement's unversioned object at the same key. The deletion
-    is bound to the listed ETag, so the replacement's bytes are kept and the destroy stops as
+    ``versionid:null`` would name the replacement's unversioned object at the same key. The null entry
+    is read back after that check and no longer matches, so the replacement's bytes are kept and the destroy stops as
     wrong_owner without counting a deletion."""
     adapter, fake, scheme = s3
     await _config(session, aws_account_id="111111111111")

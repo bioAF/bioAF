@@ -283,6 +283,9 @@ class FakeS3:
         if self.fail_deletes:
             self.fail_deletes -= 1
             raise _error("InternalError", 500, "DeleteObject")
+        if IfMatch is not None and VersionId is not None:
+            # Real S3 refuses a condition on deleting a specific version (checked live 2026-12-05).
+            raise _error("NotImplemented", 501, "DeleteObject")
         obj = self.objects.get((Bucket, Key))
         if VersionId is not None:
 
@@ -403,8 +406,13 @@ class FakeS3:
             if code:
                 errors.append({"Key": key, "VersionId": version, "Code": code, "Message": "refused"})
                 continue
+            if "ETag" in item and version is not None:
+                # Real S3 (general purpose buckets, checked live 2026-12-05): a condition on deleting a
+                # specific version, the null version included, is not implemented.
+                errors.append({"Key": key, "VersionId": version, "Code": "NotImplemented", "Message": "condition"})
+                continue
             if "ETag" in item:
-                # A conditional delete: only the version whose ETag matches is removed.
+                # A conditional delete of the current object: only one whose ETag matches is removed.
                 target = self._version(Bucket, key, version)
                 if target is not None and target.etag != item["ETag"]:
                     errors.append({"Key": key, "VersionId": version, "Code": "PreconditionFailed", "Message": "etag"})
