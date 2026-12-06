@@ -70,6 +70,13 @@ if [ -f "$SCRIPT_DIR/installer/tls.sh" ]; then
     # shellcheck source=installer/tls.sh
     source "$SCRIPT_DIR/installer/tls.sh"
 fi
+# The supported Ubuntu host policy and host OS maintenance commands (dec-sec step 00).
+if [ -f "$SCRIPT_DIR/installer/host_os_policy.sh" ] && [ -f "$SCRIPT_DIR/installer/host_os.sh" ]; then
+    # shellcheck source=installer/host_os_policy.sh
+    source "$SCRIPT_DIR/installer/host_os_policy.sh"
+    # shellcheck source=installer/host_os.sh
+    source "$SCRIPT_DIR/installer/host_os.sh"
+fi
 # The host I/O program shared with the update agent, read now so an update that checks out another
 # release keeps using the code this process started with.
 HOST_IO_PY="$(cat "$SCRIPT_DIR/scripts/update_host_io.py" 2>/dev/null || true)"
@@ -2788,6 +2795,8 @@ case "$command" in
     contain-notebook-exposure) cmd_contain_notebook_exposure "$@" ;;
     tls-install-uploaded) cmd_tls_install_uploaded ;;
     reset-install-metrics-identity) cmd_reset_install_metrics_identity "$@" ;;
+    # Host OS status and maintenance steps (dec-sec step 00), run by bioAF's agents; not in help.
+    host-os) cmd_host_os "$@" ;;
     help|-h|--help) cmd_help ;;
     *)
         red "Unknown command: $command"

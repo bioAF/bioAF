@@ -64,3 +64,21 @@ host_os_label() {
     # host_os_label <version>: the release as operators read it.
     printf 'Ubuntu %s LTS\n' "$1"
 }
+
+host_os_policy_json() {
+    # host_os_policy_json: the same policy as one JSON object (schema 1) for host Python programs.
+    local release next first=1 pkg pkgs=""
+    printf '{"schema": 1, "target": "%s", "architecture": "%s", "releases": {' \
+        "$BIOAF_HOST_OS_TARGET" "$BIOAF_HOST_OS_ARCH"
+    for release in 22.04 24.04 26.04; do
+        next="$(host_os_next_target "$release")"
+        [ "$first" = 1 ] || printf ', '
+        first=0
+        if [ -n "$next" ]; then next="\"$next\""; else next=null; fi
+        printf '"%s": {"next": %s, "support_end": "%s"}' "$release" "$next" "$(host_os_support_end "$release")"
+    done
+    for pkg in $BIOAF_HOST_DEFERRED_PACKAGES; do
+        pkgs="${pkgs:+$pkgs, }\"$pkg\""
+    done
+    printf '}, "deferred_packages": [%s]}\n' "$pkgs"
+}

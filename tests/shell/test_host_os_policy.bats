@@ -81,3 +81,20 @@ setup() {
     run /bin/bash -n "$REPO/installer/host_os_policy.sh"
     [ "$status" -eq 0 ]
 }
+
+@test "the policy is available as JSON for host programs, with the same values" {
+    run host_os_policy_json
+    [ "$status" -eq 0 ]
+    printf '%s' "$output" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["schema"] == 1
+assert d["target"] == "26.04" and d["architecture"] == "amd64"
+assert d["releases"] == {
+    "22.04": {"next": "24.04", "support_end": "2027-05-31"},
+    "24.04": {"next": "26.04", "support_end": "2029-05-31"},
+    "26.04": {"next": None, "support_end": "2031-05-31"},
+}, d["releases"]
+assert "docker-ce" in d["deferred_packages"] and "runc" in d["deferred_packages"]
+'
+}
