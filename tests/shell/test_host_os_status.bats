@@ -291,3 +291,17 @@ bioaf() {
     [ "$status" -ne 0 ]
     [[ "$output" == *"Unknown"* ]]
 }
+
+@test "the policy state says whether bioAF's update settings are in place" {
+    status
+    [ "$(field updates.policy_state)" = unknown ]
+    printf '{"updates_owner": "bioaf", "policy": {"apt-auto-upgrades": "unchanged", "apt-unattended-upgrades": "installed"}}\n' > "$STATE/host-maintenance.json"
+    status
+    [ "$(field updates.policy_state)" = applied ]
+    printf '{"updates_owner": "bioaf", "policy": {"apt-auto-upgrades": "unchanged", "apt-unattended-upgrades": "custom"}}\n' > "$STATE/host-maintenance.json"
+    status
+    [ "$(field updates.policy_state)" = drift ]
+    printf '{"updates_owner": "organization", "policy": {"apt-auto-upgrades": "custom"}}\n' > "$STATE/host-maintenance.json"
+    status
+    [ "$(field updates.policy_state)" = not_managed ]
+}

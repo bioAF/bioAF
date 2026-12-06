@@ -425,6 +425,19 @@ prepare_update_agent() {
     return 0
 }
 
+prepare_host_maintenance() {
+    # The same hook point brings this release's host maintenance (dec-sec step 00) to any updater past the
+    # first-update gate: automatic security-update policy where bioAF owns it, and a fresh host status for
+    # the backend. It never upgrades the operating system or reboots. Serving does not depend on it, so a
+    # failure is reported and the update continues.
+    [ -f "$SCRIPT_DIR/bioaf" ] || return 0
+    if ! bash "$SCRIPT_DIR/bioaf" ensure-host-maintenance; then
+        yellow "Host maintenance could not be brought to this release; the update continues."
+        yellow "bioAF shows what is missing under Settings > Host Maintenance."
+    fi
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # One-time updater preparation (plan 03A first-update gate).
 #
@@ -687,6 +700,7 @@ case "$command" in
         [ "${BIOAF_UPDATE_GATE:-}" = caller ] && ensure_edge_token_in_env
         prepare_host_log_collection
         prepare_update_agent
+        prepare_host_maintenance
         # Last: the keyring projection for the target's backend-init (plan 05C). A failure stops the update
         # before the updater's checks, pin or restart; the running services are unchanged.
         prepare_backend_init_for_update || { red "backend-init could not prepare the target release (above)."; exit 1; }

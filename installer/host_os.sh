@@ -5,6 +5,10 @@
 #
 #   ./bioaf host-os status [--json]    the read-only report (scripts/host_os_status.py)
 #   ./bioaf host-os publish-status     the report into update-status/host-os.json for the backend
+#   ./bioaf host-os policy-reconcile [--best-effort]
+#                                      bioAF's automatic security-update drop-ins, when bioAF owns them
+#   ./bioaf host-os set-owner bioaf|organization
+#                                      who manages the host's automatic update configuration
 #
 # These are internal host operations run by bioAF's agents; no end user is asked to type them.
 
@@ -50,6 +54,190 @@ host_os_publish_status() {
     return 1
 }
 
+# ---------------------------------------------------------------------------
+# Automatic security-update policy. bioAF owns three drop-ins when it manages updates; each goes through
+# managed_file_reconcile (installer/managed_file.sh), so a file bioAF does not recognize is never replaced.
+# ---------------------------------------------------------------------------
+HOST_APT_CONF_DIR="${BIOAF_APT_CONF_DIR:-/etc/apt/apt.conf.d}"
+HOST_NEEDRESTART_CONF_DIR="${BIOAF_NEEDRESTART_CONF_DIR:-/etc/needrestart/conf.d}"
+HOST_APT_AUTO_FILE="52bioaf-auto-upgrades"
+HOST_APT_UU_FILE="52bioaf-unattended-upgrades"
+HOST_NEEDRESTART_FILE="50-bioaf.conf"
+# APT keys whose value a later-sorting file would silently override.
+HOST_POLICY_KEYS='Unattended-Upgrade::Automatic-Reboot|Unattended-Upgrade::Package-Blacklist|APT::Periodic::Unattended-Upgrade|APT::Periodic::Update-Package-Lists'
+
+_host_state_file() { echo "$(deploy_state_dir)/host-maintenance.json"; }
+
+_host_state() {
+    # _host_state get-owner | set-owner <owner> | record <json-outcomes>: host-state/host-maintenance.json,
+    # replaced atomically (0600 in the 0700 host-state directory).
+    local dir
+    dir="$(deploy_state_dir)"
+    { [ -d "$dir" ] || mkdir -m 700 "$dir"; } || return 1
+    python3 -I - "$(_host_state_file)" "$@" <<'PY'
+import datetime, json, os, sys, tempfile
+path, command, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        data = {}
+except (OSError, ValueError):
+    data = {}
+if command == "get-owner":
+    owner = data.get("updates_owner")
+    print(owner if owner in ("bioaf", "organization", "conflict") else "unknown")
+    sys.exit(0)
+if command == "set-owner":
+    data["updates_owner"] = args[0]
+elif command == "record":
+    data["policy"] = json.loads(args[0])
+    data["reconciled_at"] = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+else:
+    sys.exit(2)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".host-maintenance.")
+with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, sort_keys=True)
+    handle.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+}
+
+_host_render_uu() {
+    # The unattended-upgrades drop-in, rendered from the policy's deferred packages.
+    local pkg
+    printf '%s\n' '// bioAF host update policy (dec-sec step 00): no automatic reboot, and the container runtime is never' \
+        '// upgraded unattended (its upgrade restarts every bioAF container). Ubuntu'"'"'s default security' \
+        '// origins are kept as they are. Deferred packages are applied through browser-started maintenance.' \
+        'Unattended-Upgrade::Automatic-Reboot "false";' 'Unattended-Upgrade::Package-Blacklist {'
+    for pkg in $BIOAF_HOST_DEFERRED_PACKAGES; do
+        printf '    "%s";\n' "$pkg"
+    done
+    printf '};\n'
+}
+
+_host_policy_validate_apt() { apt-config -c "$1" dump >/dev/null; }
+_host_policy_validate_perl() { perl -c "$1" >/dev/null 2>&1; }
+_host_policy_activate() { return 0; }  # APT and needrestart read their configuration on each run.
+
+_host_policy_targets() {
+    # One line per bioAF policy file: <identity> <template> <destination> <validate fn>.
+    local work="$1"
+    _host_render_uu > "$work/uu" || return 1
+    printf '%s\t%s\t%s\t%s\n' apt-auto-upgrades "$SCRIPT_DIR/installer/host-policy/apt-auto-upgrades" \
+        "$HOST_APT_CONF_DIR/$HOST_APT_AUTO_FILE" _host_policy_validate_apt
+    printf '%s\t%s\t%s\t%s\n' apt-unattended-upgrades "$work/uu" "$HOST_APT_CONF_DIR/$HOST_APT_UU_FILE" \
+        _host_policy_validate_apt
+    if command -v needrestart >/dev/null 2>&1; then
+        printf '%s\t%s\t%s\t%s\n' needrestart "$SCRIPT_DIR/installer/host-policy/needrestart.conf" \
+            "$HOST_NEEDRESTART_CONF_DIR/$HOST_NEEDRESTART_FILE" _host_policy_validate_perl
+    fi
+}
+
+_host_policy_override_elsewhere() {
+    # Succeeds when a file sorting after bioAF's drop-ins sets one of the same keys.
+    local file name
+    for file in "$HOST_APT_CONF_DIR"/*; do
+        [ -f "$file" ] || continue
+        name="${file##*/}"
+        case "$name" in "$HOST_APT_AUTO_FILE" | "$HOST_APT_UU_FILE") continue ;; esac
+        [[ "$name" > "$HOST_APT_UU_FILE" ]] || continue
+        if ${MF_PRIV:-} grep -Eq "$HOST_POLICY_KEYS" "$file" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+host_os_policy_reconcile() {
+    # host_os_policy_reconcile [--best-effort]: bring bioAF's update policy files to this release when
+    # bioAF owns update configuration; adopt ownership on a host where nothing conflicts. Never prompts
+    # for a password. --best-effort (start) turns every failure into a warning.
+    local best_effort=false owner work identity template dest validate state outcomes="" status=0 rendered
+    [ "${1:-}" = "--best-effort" ] && best_effort=true
+    MF_PRIV="sudo -n"
+    if ! sudo -n true 2>/dev/null; then
+        yellow "Automatic update settings could not be checked: this account cannot use sudo without a password."
+        [ "$best_effort" = true ] && return 0
+        return 1
+    fi
+    owner="$(_host_state get-owner)" || owner=unknown
+    if [ "$owner" = organization ]; then
+        return 0
+    fi
+    work="$(mktemp -d)" || return 1
+    if ! _host_policy_targets "$work" > "$work/targets"; then
+        rm -rf "$work"
+        return 1
+    fi
+
+    if [ "$owner" = unknown ] || [ "$owner" = conflict ]; then
+        # Adopt only where every target is absent or bioAF's, and nothing sorting later overrides the keys.
+        local conflict=false
+        while IFS=$'\t' read -r identity template dest validate; do
+            rendered="$work/$identity.rendered"
+            managed_file_render "$identity/v1" "$template" > "$rendered"
+            state="$(_mf_state "$dest" "$rendered" "")"
+            case "$state" in absent | current | known) ;; *) conflict=true ;; esac
+        done < "$work/targets"
+        _host_policy_override_elsewhere && conflict=true
+        if [ "$conflict" = true ]; then
+            _host_state set-owner conflict
+            yellow "This host already has its own automatic update settings, so bioAF did not change them."
+            yellow "In bioAF, choose whether bioAF or your organization manages updates (Settings > Host Maintenance)."
+            rm -rf "$work"
+            [ "$best_effort" = true ] && return 0
+            return 0
+        fi
+        if [ "$owner" = unknown ]; then
+            _host_state set-owner bioaf || { rm -rf "$work"; return 1; }
+        else
+            rm -rf "$work"
+            return 0
+        fi
+    fi
+
+    while IFS=$'\t' read -r identity template dest validate; do
+        managed_file_reconcile "$identity/v1" "$template" "$dest" "" "$validate" _host_policy_activate \
+            "$SCRIPT_DIR/host-only" || status=1
+        outcomes="${outcomes:+$outcomes, }\"$identity\": \"${MF_OUTCOME:-install_failed}\""
+    done < "$work/targets"
+    rm -rf "$work"
+    _host_state record "{${outcomes}}" || status=1
+    if [ "$status" != 0 ]; then
+        yellow "Some automatic update settings could not be brought to this release (above)."
+        [ "$best_effort" = true ] && return 0
+    fi
+    return "$status"
+}
+
+host_os_set_owner() {
+    case "${1:-}" in
+        bioaf | organization) _host_state set-owner "$1" ;;
+        *)
+            red "The update owner must be bioaf or organization."
+            return 1
+            ;;
+    esac
+}
+
+ensure_host_maintenance() {
+    # ensure_host_maintenance [--best-effort]: this release's host maintenance pieces, safe on every setup,
+    # start and update: update policy where bioAF owns it, then a fresh status for the backend. Never
+    # upgrades the operating system or reboots. --best-effort (start) never fails. A host without systemd
+    # (a developer machine, a container) is not a managed host: nothing is checked or written.
+    command -v systemctl >/dev/null 2>&1 || return 0
+    host_python_require || { [ "${1:-}" = "--best-effort" ] && return 0; return 1; }
+    local status=0
+    host_os_policy_reconcile "$@" || status=1
+    if ! host_os_publish_status; then
+        yellow "The host status could not be published for bioAF; Settings > Host Maintenance shows it as unknown."
+        [ "${1:-}" = "--best-effort" ] || status=1
+    fi
+    return "$status"
+}
+
 cmd_host_os() {
     local sub="${1:-status}"
     shift || true
@@ -63,6 +251,8 @@ cmd_host_os() {
             fi
             ;;
         publish-status) host_os_publish_status ;;
+        policy-reconcile) host_os_policy_reconcile "$@" ;;
+        set-owner) host_os_set_owner "$@" ;;
         *)
             red "Unknown host-os command: $sub"
             exit 1

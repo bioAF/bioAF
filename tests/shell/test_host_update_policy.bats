@@ -1,0 +1,184 @@
+#!/usr/bin/env bats
+# shellcheck disable=SC2016  # stub bodies are single-quoted on purpose: they expand when the stub runs
+# Automatic security-update policy (dec-sec step 00): `./bioaf host-os policy-reconcile` and
+# `./bioaf host-os set-owner`. bioAF owns three drop-in files when it manages updates: daily
+# unattended security updates, no automatic reboot, deferred Docker/containerd packages, and no
+# needrestart-driven restart of the runtime or bioAF's agents. An organization that manages updates
+# keeps its configuration; an unrecognized file is never overwritten. File operations go through
+# managed_file_reconcile with sudo, which is a pass-through stub here; destinations are test directories.
+
+REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+
+setup() {
+    TEST_DIR="$(mktemp -d)"
+    STUBS="$TEST_DIR/bin"
+    export CALL_LOG="$TEST_DIR/calls.log"
+    export BIOAF_APT_CONF_DIR="$TEST_DIR/etc/apt/apt.conf.d"
+    export BIOAF_NEEDRESTART_CONF_DIR="$TEST_DIR/etc/needrestart/conf.d"
+    mkdir -p "$STUBS" "$BIOAF_APT_CONF_DIR" "$BIOAF_NEEDRESTART_CONF_DIR"
+    : > "$CALL_LOG"
+    ln -s "$(command -v python3)" "$STUBS/python3"
+    stub sudo 'if [ "$1" = -n ]; then shift; [ "${FAKE_SUDO:-ok}" = ok ] || exit 1; fi; "$@"'
+    stub apt-config '[ "${FAKE_APT_CONFIG:-ok}" = ok ]'
+    stub perl '[ "${FAKE_PERL:-ok}" = ok ]'
+    stub needrestart 'exit 0'
+
+    CHECKOUT="$TEST_DIR/checkout"
+    mkdir -p "$CHECKOUT/scripts" "$CHECKOUT/docker"
+    cp "$REPO/bioaf" "$CHECKOUT/"
+    cp -R "$REPO/installer" "$CHECKOUT/"
+    cp "$REPO/scripts/"*.py "$CHECKOUT/scripts/"
+}
+
+teardown() {
+    rm -rf "$TEST_DIR"
+}
+
+stub() {
+    printf '#!/usr/bin/env bash\necho "%s $*" >> "$CALL_LOG"\n%s\n' "$1" "$2" > "$STUBS/$1"
+    chmod +x "$STUBS/$1"
+}
+
+bioaf() {
+    run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-os "$@"
+}
+
+auto_file() { printf '%s' "$BIOAF_APT_CONF_DIR/52bioaf-auto-upgrades"; }
+uu_file() { printf '%s' "$BIOAF_APT_CONF_DIR/52bioaf-unattended-upgrades"; }
+nr_file() { printf '%s' "$BIOAF_NEEDRESTART_CONF_DIR/50-bioaf.conf"; }
+owner() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("updates_owner"))' "$CHECKOUT/host-state/host-maintenance.json"; }
+
+@test "a fresh host adopts bioAF ownership and gets all three policy files" {
+    bioaf policy-reconcile
+    [ "$status" -eq 0 ]
+    [ "$(owner)" = bioaf ]
+    grep -q 'APT::Periodic::Unattended-Upgrade "1";' "$(auto_file)"
+    grep -q 'APT::Periodic::Update-Package-Lists "1";' "$(auto_file)"
+    grep -q 'Unattended-Upgrade::Automatic-Reboot "false";' "$(uu_file)"
+    grep -q '^# bioaf-managed: ' "$(uu_file)"
+    [ -f "$(nr_file)" ]
+}
+
+@test "the deferred runtime packages are exactly the policy's list, and no origin is added" {
+    bioaf policy-reconcile
+    local pkg
+    for pkg in docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin \
+        docker-ce-rootless-extras docker.io containerd runc; do
+        grep -qF "\"$pkg\";" "$(uu_file)"
+    done
+    run grep -i 'Allowed-Origins\|Origins-Pattern' "$(uu_file)"
+    [ "$status" -ne 0 ]
+}
+
+@test "needrestart never restarts Docker, containerd or bioAF's agents automatically" {
+    bioaf policy-reconcile
+    local svc
+    for svc in docker containerd bioaf-update-agent bioaf-host-maintenance; do
+        grep -q "override_rc}{qr(^${svc}" "$(nr_file)"
+    done
+}
+
+@test "without needrestart installed, no needrestart file is written" {
+    rm "$STUBS/needrestart"
+    bioaf policy-reconcile
+    [ "$status" -eq 0 ]
+    [ ! -e "$(nr_file)" ]
+    [ -f "$(uu_file)" ]
+}
+
+@test "reconciling again changes nothing" {
+    bioaf policy-reconcile
+    local before
+    before="$(cat "$(uu_file)" "$(auto_file)" "$(nr_file)" | shasum)"
+    : > "$CALL_LOG"
+    bioaf policy-reconcile
+    [ "$status" -eq 0 ]
+    [ "$(cat "$(uu_file)" "$(auto_file)" "$(nr_file)" | shasum)" = "$before" ]
+    run grep -E '^sudo (-n )?(mv|cp)' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "an existing file bioAF does not recognize means conflict: nothing is written or removed" {
+    printf 'Unattended-Upgrade::Automatic-Reboot "true";\n' > "$(uu_file)"
+    bioaf policy-reconcile
+    [ "$(owner)" = conflict ]
+    [ "$(cat "$(uu_file)")" = 'Unattended-Upgrade::Automatic-Reboot "true";' ]
+    [ ! -e "$(auto_file)" ]
+    [[ "$output" == *"organization"* ]]
+}
+
+@test "a later-sorting organization file that sets the same keys means conflict" {
+    printf 'Unattended-Upgrade::Automatic-Reboot "true";\n' > "$BIOAF_APT_CONF_DIR/99-company-updates"
+    bioaf policy-reconcile
+    [ "$(owner)" = conflict ]
+    [ ! -e "$(uu_file)" ]
+}
+
+@test "an earlier distribution file is overridden, not a conflict" {
+    printf 'APT::Periodic::Unattended-Upgrade "1";\n' > "$BIOAF_APT_CONF_DIR/20auto-upgrades"
+    printf 'Unattended-Upgrade::Automatic-Reboot "false";\n' > "$BIOAF_APT_CONF_DIR/50unattended-upgrades"
+    bioaf policy-reconcile
+    [ "$(owner)" = bioaf ]
+    [ -f "$(uu_file)" ]
+    [ "$(cat "$BIOAF_APT_CONF_DIR/20auto-upgrades")" = 'APT::Periodic::Unattended-Upgrade "1";' ]
+}
+
+@test "organization ownership writes nothing and leaves bioAF's earlier files in place" {
+    bioaf policy-reconcile
+    bioaf set-owner organization
+    [ "$status" -eq 0 ]
+    [ "$(owner)" = organization ]
+    printf '# bioaf-managed: x sha256=0\nchanged by the organization\n' > "$(uu_file)"
+    : > "$CALL_LOG"
+    bioaf policy-reconcile
+    [ "$status" -eq 0 ]
+    [ "$(sed -n 2p "$(uu_file)")" = "changed by the organization" ]
+    run grep -E '^sudo (-n )?(mv|cp|rm)' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "choosing bioAF ownership after a conflict replaces nothing it does not recognize" {
+    printf 'Unattended-Upgrade::Automatic-Reboot "true";\n' > "$(uu_file)"
+    bioaf policy-reconcile
+    bioaf set-owner bioaf
+    [ "$(owner)" = bioaf ]
+    bioaf policy-reconcile
+    [ "$status" -ne 0 ]
+    [ "$(cat "$(uu_file)")" = 'Unattended-Upgrade::Automatic-Reboot "true";' ]
+}
+
+@test "set-owner accepts only bioaf or organization" {
+    local value
+    for value in "" root conflict "bioaf;x"; do
+        bioaf set-owner "$value"
+        [ "$status" -ne 0 ]
+    done
+    [ ! -e "$CHECKOUT/host-state/host-maintenance.json" ]
+}
+
+@test "a candidate apt rejects is not installed" {
+    FAKE_APT_CONFIG=bad bioaf policy-reconcile
+    [ "$status" -ne 0 ]
+    [ ! -e "$(uu_file)" ]
+    [ ! -e "$(auto_file)" ]
+}
+
+@test "best-effort mode without passwordless sudo warns and succeeds, writing nothing" {
+    FAKE_SUDO=denied bioaf policy-reconcile --best-effort
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"could not"* ]]
+    [ ! -e "$(uu_file)" ]
+    run grep -E '^sudo [^-]' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "the outcome of each policy file is recorded for status" {
+    bioaf policy-reconcile
+    python3 - "$CHECKOUT/host-state/host-maintenance.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["policy"] == {"apt-auto-upgrades": "installed", "apt-unattended-upgrades": "installed",
+                       "needrestart": "installed"}, d
+assert d["reconciled_at"]
+PY
+}

@@ -750,6 +750,10 @@ for v in cfg.get('volumes', {}).values():
     # After any checkout, so the unit and agent code installed are the ones
     # that will run (this script's own functions render the checked-out template).
     step "Configure update agent (idempotent)" -- ensure_update_agent
+    # Automatic security updates (bioAF-managed unless the host has its own settings) and host status for
+    # Settings > Host Maintenance (dec-sec step 00). Serving does not depend on it.
+    # A warning only: bioAF shows what is missing under Settings > Host Maintenance.
+    maybe_step "Configure automatic security updates and host status (idempotent)" -- ensure_host_maintenance
 
     # One deployment operation at a time, from here until setup exits (installer/deployments.sh).
     deploy_begin setup "${setup_version:+v$setup_version}" || exit $?
@@ -941,6 +945,10 @@ cmd_start() {
         red "ERROR: Could not configure Cloud Logging collection; services were not started."
         exit 1
     fi
+
+    # Host maintenance (dec-sec step 00): update policy where bioAF owns it and a fresh host status. Never
+    # waits on APT, never prompts, and a problem only warns: serving does not depend on it.
+    ensure_host_maintenance --best-effort || true
 
     # The update agent is not needed to serve, so a problem with it is reported and start continues.
     if ! ensure_update_agent; then
@@ -2797,6 +2805,8 @@ case "$command" in
     reset-install-metrics-identity) cmd_reset_install_metrics_identity "$@" ;;
     # Host OS status and maintenance steps (dec-sec step 00), run by bioAF's agents; not in help.
     host-os) cmd_host_os "$@" ;;
+    # Host step setup, start and the target's install.sh run during any release's update (dec-sec step 00).
+    ensure-host-maintenance) ensure_host_maintenance ;;
     help|-h|--help) cmd_help ;;
     *)
         red "Unknown command: $command"

@@ -265,6 +265,22 @@ gate_fixture() {
     grep -q '"target": "2026.12.1"' "$BIOAF_ROOT/host-state/update-preparation.json"
 }
 
+@test "ensure-encryption-key brings host maintenance to this release, for any updater past the gate" {
+    cd "$BIOAF_ROOT"; gate_fixture
+    run env BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller bash install.sh ensure-encryption-key
+    [ "$status" -eq 0 ]
+    grep -qx 'bioaf ensure-host-maintenance' "$BIOAF_ROOT/calls"
+}
+
+@test "a host maintenance failure during an update is reported and the update continues" {
+    cd "$BIOAF_ROOT"; gate_fixture
+    printf '#!/usr/bin/env bash\necho "bioaf $*" >> "%s/calls"\n[ "$1" != ensure-host-maintenance ]\n' "$BIOAF_ROOT" > "$BIOAF_ROOT/bioaf"
+    run env BIOAF_UPDATE_GATE=caller BIOAF_HOST_LOG_COLLECTION=caller bash install.sh ensure-encryption-key
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Host maintenance"* ]]
+    grep -qx 'bioaf prepare-backend-init v2026.12.1' "$BIOAF_ROOT/calls"
+}
+
 @test "ensure-encryption-key outside an update keeps its normal behavior" {
     # Owner-approved change (2026-11-28, plan 05C): normal behavior leaves a missing keyring to backend-init and
     # prepares nothing outside an update.

@@ -215,18 +215,31 @@ def _last_unattended_run() -> dict:
     return {"last_automatic_run": at, "last_automatic_result": result}
 
 
-def _owner(state_dir: str) -> str:
+_APPLIED = {"installed", "migrated", "unchanged"}
+
+
+def _ownership(state_dir: str) -> tuple[str, str]:
+    """(owner, policy_state) from host-state/host-maintenance.json."""
     try:
         with open(os.path.join(state_dir, "host-maintenance.json"), encoding="utf-8") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
-        return "unknown"
-    owner = data.get("updates_owner") if isinstance(data, dict) else None
-    return owner if owner in ("bioaf", "organization", "conflict") else "unknown"
+        return "unknown", "unknown"
+    if not isinstance(data, dict):
+        return "unknown", "unknown"
+    owner = data.get("updates_owner")
+    owner = owner if owner in ("bioaf", "organization", "conflict") else "unknown"
+    if owner in ("organization", "conflict"):
+        return owner, "not_managed"
+    outcomes = data.get("policy")
+    if not isinstance(outcomes, dict) or not outcomes:
+        return owner, "unknown"
+    return owner, "applied" if all(v in _APPLIED for v in outcomes.values()) else "drift"
 
 
 def updates_section(policy: dict, state_dir: str, errors: list[str]) -> dict:
-    section = {"owner": _owner(state_dir)}
+    owner, policy_state = _ownership(state_dir)
+    section = {"owner": owner, "policy_state": policy_state}
     section.update(_apt_simulation(set(policy["deferred_packages"]), errors))
     section.update(_reboot())
     section["restart_services"] = _restart_services(errors)
