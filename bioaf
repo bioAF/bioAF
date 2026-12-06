@@ -590,6 +590,7 @@ cmd_setup() {
     # re-exec under `sg docker` to activate docker-group membership, every flag
     # (--prefill, --local-build, --version, --verbose) must survive the hop.
     local -a _setup_args=("$@")
+    refuse_during_host_maintenance "set up" || exit 1
 
     # Parse flags
     local setup_version=""
@@ -920,10 +921,39 @@ refuse_during_key_recovery() {
     return 1
 }
 
+host_maintenance_state() {
+    # The host maintenance journal (dec-sec step 00): none | completed | active <id> <phase> | damaged.
+    # No journal needs no python3, so commands keep their own interpreter checks and messages.
+    if [ ! -e "$SCRIPT_DIR/host-state/os-upgrade.json" ] && [ ! -L "$SCRIPT_DIR/host-state/os-upgrade.json" ]; then
+        echo none
+        return 0
+    fi
+    [ -n "$HOST_IO_PY" ] || { echo damaged; return 0; }
+    python3 -I -c "$HOST_IO_PY" maintenance-state "$SCRIPT_DIR" 2>/dev/null || echo damaged
+}
+
+refuse_during_host_maintenance() {
+    # refuse_during_host_maintenance <verb>: while a maintenance operation owns the host, nothing else
+    # starts, updates or rebuilds bioAF. The operation itself passes its ID in BIOAF_MAINTENANCE_OPERATION.
+    local state operation phase
+    read -r state operation phase <<< "$(host_maintenance_state)"
+    case "$state" in
+        none | completed) return 0 ;;
+        active)
+            [ -n "${BIOAF_MAINTENANCE_OPERATION:-}" ] && [ "$BIOAF_MAINTENANCE_OPERATION" = "$operation" ] && return 0
+            red "Host maintenance is in progress (${phase//_/ }), so nothing was $1."
+            ;;
+        *) red "Host maintenance records on this server could not be read, so nothing was $1." ;;
+    esac
+    red "Follow the maintenance in bioAF's maintenance portal or Settings > Host Maintenance; it restarts bioAF when it finishes."
+    return 1
+}
+
 cmd_start() {
     host_python_require || exit 1
     lifecycle_lock started || exit 1
     refuse_during_key_recovery || exit 1
+    refuse_during_host_maintenance started || exit 1
     if [ -e "$(release_unknown_marker)" ]; then
         # An interrupted update resumed a backend whose release could not be read; starting with the
         # pinned release could replace it, and any older work node keys it holds, without the update gate.
@@ -1048,6 +1078,7 @@ cmd_restart() {
     host_python_require || exit 1
     lifecycle_lock restarted || exit 1
     refuse_during_key_recovery || exit 1
+    refuse_during_host_maintenance restarted || exit 1
     cmd_stop
     echo ""
     cmd_start
@@ -1713,6 +1744,8 @@ cmd_release_stale_update_gate() {
     if [ -e "$(release_unknown_marker)" ]; then return 0; fi
     # An unfinished keyring recovery stopped the backend on purpose; only ./bioaf recover-encryption-keys restarts it.
     if [ -e "$(key_recovery_marker)" ]; then return 0; fi
+    # A maintenance operation stopped the services on purpose and restarts them itself (dec-sec step 00).
+    case "$(host_maintenance_state)" in none | completed) ;; *) return 0 ;; esac
     (
         DEPLOY_LOCK_WAIT=0
         deploy_lock >/dev/null 2>&1 || exit 0
@@ -1861,6 +1894,8 @@ update_work_node_gate() {
 
 cmd_update() {
     host_python_require || exit 1
+    # A maintenance operation owns the host: busy, so the update agent keeps the request for later.
+    refuse_during_host_maintenance updated || exit "$DEPLOY_BUSY"
     local target_version="${1:-}"
     local current_version
     # Use the running container's image tag, NOT the on-disk pyproject.toml.
@@ -2096,6 +2131,7 @@ cmd_update() {
 }
 
 cmd_build() {
+    refuse_during_host_maintenance built || exit 1
     # `build` is the local-dev counterpart to `update` -- it produces a new
     # image at the worktree's version and pins it as the deployed tag, so the
     # next `start`/`restart` runs that build instead of whatever was there

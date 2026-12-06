@@ -190,6 +190,8 @@ maybe_renew_certificate() {
     # Only while a certificate bioAF issued (./bioaf tls-issue-ip) is installed, by installer/tls.sh's
     # host-owned record; certbot's own state is root-only. Never more than once per interval.
     [ -f "$SCRIPT_DIR/host-state/tls/acme-installed" ] || return 0
+    # A maintenance operation owns the host and its services (dec-sec step 00); renew afterwards.
+    case "$(host_io maintenance-state 2>/dev/null || echo damaged)" in none | completed) ;; *) return 0 ;; esac
     local stamp="$LOG_DIR/tls-renew.last" now last
     now=$(date +%s)
     last=$(cat "$stamp" 2>/dev/null || echo 0)

@@ -364,6 +364,52 @@ def write_diagnostics(repo_fd: int, pairs: list[str]) -> None:
     publish(repo_fd, STATUS_DIR, DIAGNOSTICS_FILE, (json.dumps(report) + "\n").encode("utf-8"))
 
 
+MAINTENANCE_JOURNAL = "os-upgrade.json"
+OPERATION_ID = re.compile(r"[A-Za-z0-9-]{1,64}", re.ASCII)
+
+
+def maintenance_state(repo_fd: int) -> str:
+    """The host maintenance journal (dec-sec step 00): none | completed | active <id> <phase> | damaged.
+
+    An open journal means a maintenance operation owns the host: start, update, setup and the agent's
+    own renewals wait. Anything unreadable counts as damaged, which blocks like an open journal.
+    """
+    try:
+        os.stat(STATE_DIR, dir_fd=repo_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return "none"
+    except OSError:
+        return "damaged"
+    try:
+        state_fd = open_subdir(repo_fd, STATE_DIR)
+    except Refused:
+        return "damaged"
+    try:
+        try:
+            os.stat(MAINTENANCE_JOURNAL, dir_fd=state_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return "none"
+        raw = read_regular(state_fd, MAINTENANCE_JOURNAL, 64 * 1024)
+    except (OSError, Refused):
+        return "damaged"
+    finally:
+        os.close(state_fd)
+    try:
+        journal = json.loads(raw)
+    except ValueError:
+        return "damaged"
+    if not isinstance(journal, dict):
+        return "damaged"
+    phase, operation = journal.get("phase"), journal.get("operation_id")
+    if phase == "completed":
+        return "completed"
+    if not isinstance(operation, str) or not OPERATION_ID.fullmatch(operation):
+        return "damaged"
+    if not isinstance(phase, str) or not IDENT.fullmatch(phase):
+        return "damaged"
+    return f"active {operation} {phase}"
+
+
 def agent_code(repo: str) -> str:
     digest = hashlib.sha256()
     for rel in AGENT_SOURCES:
@@ -398,6 +444,8 @@ def main(argv: list[str]) -> int:
                 print("normalized")
         elif command == "write-diagnostics":
             write_diagnostics(repo_fd, rest)
+        elif command == "maintenance-state":
+            print(maintenance_state(repo_fd))
         elif command == "clear-preparation":
             clear_preparation(repo_fd)
         elif command == "record-agent-code":
