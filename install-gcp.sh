@@ -160,6 +160,10 @@ io_init
 # ---------------------------------------------------------------------------
 bioaf_load_helper installer/local_prereqs.sh required attach_terminal ensure_homebrew ensure_gcloud_python \
     use_cask_python_for_gcloud || exit 1
+# The supported Ubuntu host policy and its image lookup (dec-sec step 00).
+bioaf_load_helper installer/host_os_policy.sh required host_os_label host_os_next_target || exit 1
+bioaf_load_helper installer/host_images.sh required gcp_resolve_ubuntu_image || exit 1
+HOST_OS_LABEL="$(host_os_label "$BIOAF_HOST_OS_TARGET")"
 # Prompts and interactive commands (sudo, gcloud auth login, ssh) all read
 # from the terminal from here on.
 attach_terminal || exit 1
@@ -170,8 +174,6 @@ attach_terminal || exit 1
 VM_NAME="bioaf"
 MACHINE_TYPE="e2-medium"
 BOOT_DISK_SIZE="30GB"
-IMAGE_FAMILY="ubuntu-2204-lts"
-IMAGE_PROJECT="ubuntu-os-cloud"
 FIREWALL_RULE_NAME="bioaf-allow-web"
 NETWORK_TAG="bioaf"
 SA_NAME_PREFIX="bioaf-app"
@@ -285,7 +287,7 @@ echo "  3. Select your GCP project"
 echo "  4. Enable required GCP APIs"
 echo "  5. Create a firewall rule for web traffic (ports 80, 443, and 8443 for notebooks)"
 echo "  6. Create two scoped service accounts (no JSON keys are downloaded)"
-echo "  7. Create an e2-medium VM with Ubuntu 22.04 (30GB disk)"
+echo "  7. Create an e2-medium VM with ${HOST_OS_LABEL} (30GB disk)"
 echo ""
 echo "Estimated monthly cost: ~\$27/month for the VM + disk."
 echo "You can stop the VM at any time to pause billing."
@@ -992,7 +994,7 @@ echo "  Configuration:"
 echo "    Name:         $VM_NAME"
 echo "    Machine type: $MACHINE_TYPE (~\$25/month)"
 echo "    Disk:         $BOOT_DISK_SIZE SSD (~\$2/month)"
-echo "    OS:           Ubuntu 22.04 LTS"
+echo "    OS:           ${HOST_OS_LABEL}"
 echo "    Region:       $REGION"
 if [ "$USE_PUBLIC_IP" = true ]; then
     echo "    Network:      Public IP (internet-accessible)"
@@ -1013,11 +1015,22 @@ done
 
 if [ -n "$existing_vm" ]; then
     warn "VM '$VM_NAME' already exists in $ZONE -- skipping VM creation."
+    note "  Its operating system is not changed by this installer. Check it in bioAF under Settings > Host Maintenance."
 else
     read -rp "  Create this VM? [Y/n] " create_vm
     if [ "$create_vm" = "n" ] || [ "$create_vm" = "N" ]; then
         say "  Skipping VM creation."
     else
+        # One exact image from the host policy, resolved before any zone attempt; no fallback.
+        if ! GCP_IMAGE_RESOLVED="$(gcp_resolve_ubuntu_image "$PROJECT_ID")"; then
+            fail_line "$GCP_IMAGE_RESOLVED"
+            io_finish
+            exit 1
+        fi
+        GCP_IMAGE_NAME="$(printf '%s\n' "$GCP_IMAGE_RESOLVED" | cut -f1)"
+        GCP_IMAGE_CREATED="$(printf '%s\n' "$GCP_IMAGE_RESOLVED" | cut -f3)"
+        note "  ${HOST_OS_LABEL} image: ${GCP_IMAGE_NAME} (${GCP_IMAGE_CREATED})"
+
         # Materialise the Docker startup script once. Re-used across zone
         # attempts.
         STARTUP_TMP="$(mktemp -t bioaf-startup-XXXXXX)"
@@ -1054,8 +1067,8 @@ BIOAF_STARTUP_EOF
                 --project="$PROJECT_ID"
                 --zone="$try_zone"
                 --machine-type="$MACHINE_TYPE"
-                --image-family="$IMAGE_FAMILY"
-                --image-project="$IMAGE_PROJECT"
+                --image="$GCP_IMAGE_NAME"
+                --image-project="$BIOAF_GCP_IMAGE_PROJECT"
                 --boot-disk-size="$BOOT_DISK_SIZE"
                 --boot-disk-type=pd-standard
                 --tags="$NETWORK_TAG"

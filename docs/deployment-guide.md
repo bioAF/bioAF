@@ -94,7 +94,8 @@ The script walks you through:
 5. Creating a security group (ports 80 and 443 from anywhere, port 22 from you)
 6. Creating the `bioaf-app` IAM role + instance profile, its installation-scoped policy and the
    boundary for roles bioAF creates
-7. Launching an Ubuntu 22.04 EC2 VM (IMDSv2-only) with the profile attached
+7. Launching an Ubuntu 26.04 LTS (amd64) EC2 VM (IMDSv2-only) with the profile attached, from the
+   Canonical AMI resolved for your region
 8. Stamping the install as `cloud_provider: aws`
 
 The VM authenticates to AWS through its instance profile (the analog of the GCP
@@ -765,7 +766,7 @@ If you prefer to set up the GCP infrastructure manually instead of using
    gcloud compute instances create bioaf \
      --zone=us-central1-a \
      --machine-type=e2-medium \
-     --image-family=ubuntu-2204-lts \
+     --image-family=ubuntu-2604-lts-amd64 \
      --image-project=ubuntu-os-cloud \
      --boot-disk-size=30GB \
      --tags=bioaf
