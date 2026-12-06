@@ -1,11 +1,14 @@
 ### Infrastructure
 
-- **Destroy Storage never deletes data in a bucket that someone else has taken over.** Bucket names are
-  global, so a bucket can be deleted and its name reused, by another AWS account or within the same
-  one, while bioAF is emptying it. Each S3 listing and deletion now names this installation's AWS
-  account. Objects and delete markers written before versioning was turned on are deleted last, one at
-  a time, each right after bioAF rechecks the bucket and confirms the entry is still exactly what it
-  listed; anything else is kept. The destroy stops and says the bucket no longer matches bioAF's records.
+- **Destroy Storage checks that each bucket is still this installation's before deleting from it.** Bucket
+  names are global, so a bucket can be deleted and its name reused, by another AWS account or within the
+  same one, while bioAF is emptying it. Each S3 listing and deletion names this installation's AWS
+  account, so a bucket another account has taken over is refused. Objects and delete markers written
+  before versioning was turned on are deleted last, one at a time, each right after bioAF rechecks the
+  bucket and confirms the entry is still what it listed; anything else is kept and the destroy stops.
+  S3 cannot tie a deletion to one bucket within the same account, so an administrator of this AWS account
+  who deletes and recreates a bioAF bucket at that moment could still lose an entry at the same key. Do not
+  replace bioAF's buckets while Destroy Storage runs.
 - **Destroy Storage on Google Cloud says how long deleted data stays recoverable.** Google Cloud keeps
   deleted objects recoverable (and billed) under each bucket's soft-delete policy, 7 days unless changed.
   The completion message now gives the period that applied to that run's deletions and notes that data

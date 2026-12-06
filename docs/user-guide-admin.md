@@ -144,7 +144,11 @@ destroy with what was done recorded; fix the cause and run it again to continue.
 Emptying removes every stored version, current and historical, and on AWS every delete marker; a bucket
 counts as empty only when a full listing finds nothing. Ownership is checked again before each batch of
 deletions, and on AWS each listing and deletion names the installation's account, so a bucket name another
-account has claimed is refused rather than emptied. A version the provider refuses (retention, Object Lock,
+account has claimed is refused rather than emptied. Within the installation's own AWS account, S3 cannot tie a deletion to
+one bucket: bioAF rechecks the bucket and reads back each object or delete marker written before
+versioning was turned on just before deleting it, alone and last, but an administrator of that account
+who deletes and recreates a bioAF bucket under the same name while Destroy Storage runs could still lose
+an entry at the same key. Do not delete or recreate bioAF's buckets while Destroy Storage runs. A version the provider refuses (retention, Object Lock,
 legal hold, or permission) is never forced; the result says how many were refused. One run stops after 30
 minutes with its progress kept; run it again to continue. A file is marked as deleted only once nothing is
 readable at its path, and unmarked if a later deletion makes an older version readable again. On Google
