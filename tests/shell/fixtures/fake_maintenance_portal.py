@@ -51,6 +51,20 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        if self.path != "/agent/keys":
+            self.send_response(404)
+            self.end_headers()
+            return
+        out = json.dumps({
+            "portal_public_key": open(os.path.join(DIR, "portal.pub")).read(),
+            "recovery_public_key": open(os.path.join(DIR, "recovery.pub")).read(),
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_PUT(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         name = self.path.rsplit("/", 1)[-1]

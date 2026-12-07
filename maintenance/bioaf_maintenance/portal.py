@@ -63,8 +63,10 @@ class Portal:
         verify_instance_identity: Callable[[str], str | None],
         now: Callable[[], datetime.datetime],
         start_coordinator: Callable[[str], None],
+        recovery_public_key: Callable[[], str] = lambda: "",
     ) -> None:
         self.start_coordinator = start_coordinator
+        self.recovery_public_key = recovery_public_key
         self.store = store
         self.installation_id = installation_id
         self.instance_id = instance_id
@@ -74,6 +76,15 @@ class Portal:
         self.now = now
 
     # -- Agents --------------------------------------------------------------------------------------
+
+    def public_keys(self) -> dict:
+        """The public halves an agent pins at enrollment: the command-signing key and the recovery key."""
+        return {
+            "portal_public_key": self.signing_key.public_key()
+            .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+            .decode(),
+            "recovery_public_key": self.recovery_public_key(),
+        }
 
     def _authenticate(self, path: str, headers: dict, raw: bytes, public_key_pem: str | None) -> dict:
         h = {k.lower(): v for k, v in headers.items()}

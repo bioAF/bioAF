@@ -207,3 +207,14 @@ last_request() { tail -n 1 "$PORTAL/requests.jsonl"; }
         BIOAF_BOOT_ID_FILE="$TEST_DIR/boot_id" python3 -I "$CHECKOUT/scripts/host_maintenance_agent.py" poll-once "$CHECKOUT"
     [[ "$(last_request)" == *'"boot_id": "6f1c2d3e-1111-2222-3333-444455556666"'* ]]
 }
+
+@test "an offer with only the portal address makes the agent fetch and pin the portal's keys itself" {
+    python3 - "$CHECKOUT/update-status/host-maintenance-enrollment-offer.json" "http://127.0.0.1:$PORT" <<'PY'
+import json, sys
+json.dump({"schema": 1, "portal_url": sys.argv[2], "installation_id": "inst-1", "provider": "none"}, open(sys.argv[1], "w"))
+PY
+    agent enroll
+    [ "$status" -eq 0 ]
+    grep -q "$(sed -n 2p "$PORTAL/portal.pub")" "$CHECKOUT/host-state/maintenance/enrollment.json"
+    cmp "$PORTAL/recovery.pub" "$CHECKOUT/host-state/maintenance/recovery-public.pem"
+}

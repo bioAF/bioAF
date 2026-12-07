@@ -178,6 +178,11 @@ def _portal(mode: str):  # pragma: no cover - deployed wiring, exercised in live
         ),
         now=lambda: datetime.datetime.now(datetime.timezone.utc),
         start_coordinator=start_coordinator(boto3.client("stepfunctions"), env.get("BIOAF_COORDINATOR_ARN", "")),
+        recovery_public_key=lambda: (
+            serialization.load_der_public_key(kms.get_public_key(KeyId=env["BIOAF_BUNDLE_KEY"])["PublicKey"])
+            .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+            .decode()
+        ),
     )
     return hosting.Router(app, mode=mode)
 

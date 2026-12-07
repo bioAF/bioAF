@@ -132,6 +132,9 @@ class FakePortal:
     def agent_register(self, headers, raw):
         return {"registered": True}
 
+    def public_keys(self):
+        return {"portal_public_key": "P", "recovery_public_key": "R"}
+
     def status(self, email):
         self.calls.append(("status", email))
         return {"enrollment": "enrolled"}
@@ -273,3 +276,8 @@ def test_the_aws_state_machine_loops_on_tick_with_a_bounded_number_of_ticks():
     tasks = [s for s in states.values() if s["Type"] == "Task"]
     assert all("Retry" in t for t in tasks)
     assert any(s["Type"] == "Fail" for s in states.values())
+
+
+def test_the_agent_endpoint_publishes_the_portal_keys():
+    code, body = call(hosting.Router(FakePortal(), mode="agent"), "GET", "/agent/keys")
+    assert code == 200 and body == {"portal_public_key": "P", "recovery_public_key": "R"}

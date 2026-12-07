@@ -221,12 +221,26 @@ def _public_key(pem: object) -> str:
     return pem
 
 
+def _fetch_keys(portal: str) -> dict:
+    try:
+        with urllib.request.urlopen(portal + "/agent/keys", timeout=HTTP_TIMEOUT) as response:  # noqa: S310
+            data = json.loads(response.read(MAX_RESPONSE))
+    except (OSError, urllib.error.URLError, ValueError):
+        raise Rejected("the portal's keys could not be fetched") from None
+    if not isinstance(data, dict):
+        raise Rejected("the portal's keys could not be fetched")
+    return {"portal_public_key": data.get("portal_public_key"), "recovery_public_key": data.get("recovery_public_key")}
+
+
 def enroll(repo: str) -> dict:
     """Pin the portal bioAF offered (trust on first use), then register this agent's key with it."""
     offer = _load(os.path.join(repo, STATUS_DIR, OFFER_FILE))
     if not offer or offer.get("schema") != 1:
         raise Rejected("no enrollment offer")
     portal = _portal_url(offer.get("portal_url"))
+    if not offer.get("portal_public_key"):
+        # bioAF passed only the address: fetch the portal's public keys from it over HTTPS and pin them.
+        offer = dict(offer, **_fetch_keys(portal))
     portal_key = _public_key(offer.get("portal_public_key"))
     recovery_key = _public_key(offer.get("recovery_public_key"))
     installation = offer.get("installation_id")

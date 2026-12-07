@@ -88,6 +88,7 @@ def setup():
     started_executions = []
     app = portal.Portal(
         start_coordinator=started_executions.append,
+        recovery_public_key=lambda: "RECOVERY-PEM",
         store=store,
         installation_id="inst-1",
         instance_id="instance-123",
@@ -328,3 +329,16 @@ def test_a_coordinator_that_cannot_start_leaves_no_open_operation(setup):
     with pytest.raises(portal.Conflict):
         app.start("admin@lab.org", kind="os_upgrade", target="26.04")
     assert store.open_operation() is None
+
+
+def test_the_portal_publishes_its_command_key_and_the_recovery_key(setup):
+    app, _, portal_key, _, _ = setup
+    keys = app.public_keys()
+    assert keys["portal_public_key"].startswith("-----BEGIN PUBLIC KEY-----")
+    assert keys["recovery_public_key"] == "RECOVERY-PEM"
+    from cryptography.hazmat.primitives import serialization as s
+
+    assert (
+        keys["portal_public_key"]
+        == portal_key.public_key().public_bytes(s.Encoding.PEM, s.PublicFormat.SubjectPublicKeyInfo).decode()
+    )

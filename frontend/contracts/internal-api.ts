@@ -2623,6 +2623,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/host-maintenance/enrollment": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Enrollment */
+        get: operations["get_enrollment_api_host_maintenance_enrollment_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/host-maintenance/enrollment/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Complete Enrollment
+         * @description The approval returned: publish the portal address to the host and ask the agent to enroll.
+         */
+        post: operations["complete_enrollment_api_host_maintenance_enrollment_complete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/host-maintenance/enrollment/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Enrollment
+         * @description Ask the host for the agent key and return the provider's one-time approval page.
+         */
+        post: operations["start_enrollment_api_host_maintenance_enrollment_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/host-maintenance/notice": {
         parameters: {
             query?: never;
@@ -11969,6 +12026,21 @@ export interface components {
             fqdn: string;
             /** Https Enforced */
             https_enforced: boolean;
+        };
+        /**
+         * EnrollmentCompleteRequest
+         * @description Public values the provider's approval returned (the portal addresses).
+         */
+        EnrollmentCompleteRequest: {
+            /** Admin Portal Url */
+            admin_portal_url: string;
+            /** Portal Url */
+            portal_url: string;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "aws" | "gcp";
         };
         /** EnvironmentCreateRequest */
         EnvironmentCreateRequest: {
@@ -23671,6 +23743,79 @@ export interface operations {
         };
     };
     system_status_api_health_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_enrollment_api_host_maintenance_enrollment_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    complete_enrollment_api_host_maintenance_enrollment_complete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollmentCompleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostRequestAccepted"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_enrollment_api_host_maintenance_enrollment_start_post: {
         parameters: {
             query?: never;
             header?: never;

@@ -28,7 +28,7 @@ from bioaf_maintenance import portal as portal_mod
 IAP_ISSUER = "https://cloud.google.com/iap"
 MAX_BODY = 64 * 1024
 ROUTES = {
-    "agent": {("POST", "/agent/register"), ("POST", "/agent/poll"), ("POST", "/agent/ack")},
+    "agent": {("GET", "/agent/keys"), ("POST", "/agent/register"), ("POST", "/agent/poll"), ("POST", "/agent/ack")},
     "admin": {("GET", "/api/status"), ("POST", "/api/start"), ("POST", "/api/resume"), ("POST", "/api/restore")},
     "coordinator": {("POST", "/coordinator/tick")},
 }
@@ -73,6 +73,8 @@ class Router:
         if len(raw) > MAX_BODY:
             return 413, {"detail": "too large"}
         try:
+            if self.mode == "agent" and path == "/agent/keys":
+                return 200, self.portal.public_keys()
             if self.mode == "agent":
                 handler = {
                     "/agent/register": self.portal.agent_register,

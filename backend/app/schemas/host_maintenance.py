@@ -23,3 +23,13 @@ class UpdatesOwnerRequest(BaseModel):
 
 class HostRequestAccepted(BaseModel):
     requested: str
+
+
+class EnrollmentCompleteRequest(BaseModel):
+    """Public values the provider's approval returned (the portal addresses)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["aws", "gcp"]
+    portal_url: str
+    admin_portal_url: str

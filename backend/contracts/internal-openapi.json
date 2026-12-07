@@ -6942,6 +6942,35 @@
         "title": "EnforceHttpsResponse",
         "type": "object"
       },
+      "EnrollmentCompleteRequest": {
+        "additionalProperties": false,
+        "description": "Public values the provider's approval returned (the portal addresses).",
+        "properties": {
+          "admin_portal_url": {
+            "title": "Admin Portal Url",
+            "type": "string"
+          },
+          "portal_url": {
+            "title": "Portal Url",
+            "type": "string"
+          },
+          "provider": {
+            "enum": [
+              "aws",
+              "gcp"
+            ],
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "portal_url",
+          "admin_portal_url"
+        ],
+        "title": "EnrollmentCompleteRequest",
+        "type": "object"
+      },
       "EnvironmentCreateRequest": {
         "properties": {
           "description": {
@@ -36250,6 +36279,87 @@
         "summary": "System Status",
         "tags": [
           "health"
+        ]
+      }
+    },
+    "/api/host-maintenance/enrollment": {
+      "get": {
+        "operationId": "get_enrollment_api_host_maintenance_enrollment_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Enrollment",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/enrollment/complete": {
+      "post": {
+        "description": "The approval returned: publish the portal address to the host and ask the agent to enroll.",
+        "operationId": "complete_enrollment_api_host_maintenance_enrollment_complete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollmentCompleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRequestAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Complete Enrollment",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/enrollment/start": {
+      "post": {
+        "description": "Ask the host for the agent key and return the provider's one-time approval page.",
+        "operationId": "start_enrollment_api_host_maintenance_enrollment_start_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Enrollment",
+        "tags": [
+          "host-maintenance"
         ]
       }
     },
