@@ -77,6 +77,20 @@ PY
     [[ "$output" == *unsupported_architecture* ]]
 }
 
+@test "preflight refuses a release upgrade when Docker comes from a source bioAF does not manage" {
+    mkdir -p "$ROOT/etc/apt/sources.list.d"
+    printf 'deb [signed-by=/etc/apt/keyrings/corp.gpg] https://mirror.corp.example/docker jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list"
+    step preflight op-1 26.04
+    [ "$status" -eq 3 ]
+    [[ "$output" == *'docker_source_custom'* ]]
+    grep -q 'mirror.corp.example' "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list"
+    step preflight op-1 26.04
+    [ "$status" -eq 0 ]
+}
+
 @test "preflight on a host already at the target has nothing to do" {
     printf 'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\n' > "$ROOT/etc/os-release"
     step preflight op-1 26.04

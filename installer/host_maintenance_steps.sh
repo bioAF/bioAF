@@ -100,6 +100,8 @@ hm_step_preflight() {
         _hm_space_ok "$path" || { blockers+=(disk_space_low); break; }
     done
     _hm_inodes_ok / || blockers+=(inodes_low)
+    # A release upgrade must move Docker's source to the new release; bioAF does that only for its own source.
+    [ "$(_hm_docker_source)" != custom ] || blockers+=(docker_source_custom)
     [ ! -e "$(key_recovery_marker)" ] || blockers+=(key_recovery_unfinished)
     [ ! -e "$(release_unknown_marker)" ] || blockers+=(release_unknown)
     read -r state op _ <<< "$(host_maintenance_state)"
@@ -531,9 +533,26 @@ print(int(max(times)))' "$log" "${BIOAF_DIST_UPGRADE_LOG_DIR:-/var/log/dist-upgr
     return "$HM_EX_REBOOT"
 }
 
+_hm_docker_source() {
+    # How Docker's apt source is set up: none | bioaf (the one line bioAF's installer writes, for any release,
+    # possibly commented out by the release upgrader) | custom (anything else: an organization's mirror,
+    # proxy or key, which bioAF never rewrites).
+    local file content
+    file="$(_hm_root /etc/apt/sources.list.d/docker.list)"
+    [ -e "$file" ] || { echo none; return 0; }
+    content="$(cat "$file" 2>/dev/null)"
+    if [[ "$content" =~ ^(#\ )?deb\ \[arch=[a-z0-9]+\ signed-by=/etc/apt/keyrings/docker\.gpg\]\ https://download\.docker\.com/linux/ubuntu\ [a-z]+\ stable(\ \#\ disabled\ on\ upgrade\ to\ [a-z]+)?$ ]]; then
+        echo bioaf
+    else
+        echo custom
+    fi
+}
+
 _hm_docker_repo() {
-    # Docker's apt repository for the observed release only (the upgrader disables third-party sources).
+    # Docker's apt repository for the observed release (the upgrader disables third-party sources), only
+    # where bioAF manages that source. An organization's source is left exactly as it is, and none is added.
     local codename arch file line
+    [ "$(_hm_docker_source)" = bioaf ] || return 0
     codename="$(sed -n 's/^VERSION_CODENAME=//p' "$(_hm_root /etc/os-release)" | tr -d '"' | head -n 1)"
     arch="$(dpkg --print-architecture 2>/dev/null)"
     [[ "$codename" =~ ^[a-z]+$ ]] && [[ "$arch" =~ ^[a-z0-9]+$ ]] || return 1

@@ -271,7 +271,7 @@ quiesced() {
 @test "validation re-enables Docker's repository for the new release only" {
     quiesced
     os_release 24.04 noble
-    printf '# deb [arch=amd64] https://download.docker.com/linux/ubuntu jammy stable # disabled on upgrade to noble\n' \
+    printf '# deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable # disabled on upgrade to noble\n' \
         > "$ROOT/etc/apt/sources.list.d/docker.list"
     step validate op-1
     [ "$status" -eq 0 ]
@@ -463,4 +463,30 @@ first_hop_done() {
     step restored op-1
     [ "$status" -eq 0 ]
     [ "$(jfield phase)" = completed ]
+}
+
+@test "validation and restore never replace a Docker source bioAF does not manage, and never add one" {
+    quiesced
+    os_release 24.04 noble
+    printf 'deb [signed-by=/etc/apt/keyrings/corp.gpg] https://mirror.corp.example/docker noble stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -qx 'deb \[signed-by=/etc/apt/keyrings/corp.gpg\] https://mirror.corp.example/docker noble stable' \
+        "$ROOT/etc/apt/sources.list.d/docker.list"
+    rm "$ROOT/etc/apt/sources.list.d/docker.list"
+    journal set op-1 phase rebooting
+    step validate op-1
+    [ "$status" -eq 0 ]
+    [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list" ]
+}
+
+@test "restore leaves an organization's Docker source as the recovery point had it" {
+    first_hop_done
+    step quiesce op-1
+    printf 'deb [signed-by=/etc/apt/keyrings/corp.gpg] https://mirror.corp.example/docker noble stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list"
+    step restored op-1
+    [ "$status" -eq 0 ]
+    grep -q 'mirror.corp.example' "$ROOT/etc/apt/sources.list.d/docker.list"
 }
