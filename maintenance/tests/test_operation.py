@@ -424,9 +424,7 @@ def test_no_cloud_action_happens_unless_its_intent_was_saved_first(ctx, vm_state
 
 
 def test_a_restore_records_its_intent_before_the_vm_or_disks_change(ctx):
-    op = new_operation(
-        "op-2", "inst-1", "restore", "24.04", requested_by="a", now=T0, restore_point=RESTORE_POINT
-    )
+    op = new_operation("op-2", "inst-1", "restore", "24.04", requested_by="a", now=T0, restore_point=RESTORE_POINT)
     checkpoints = Checkpoints()
     checkpoints.fail = True
     ctx.checkpoint = checkpoints
@@ -447,9 +445,7 @@ RESTORE_POINT = {
 
 
 def test_an_interrupted_restore_resumes_from_its_saved_progress_without_duplicating_disks(ctx):
-    op = new_operation(
-        "op-2", "inst-1", "restore", "24.04", requested_by="a", now=T0, restore_point=RESTORE_POINT
-    )
+    op = new_operation("op-2", "inst-1", "restore", "24.04", requested_by="a", now=T0, restore_point=RESTORE_POINT)
     op.agent_boot_id = "boot-0"
     checkpoints = Checkpoints()
     ctx.checkpoint = checkpoints

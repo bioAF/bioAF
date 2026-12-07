@@ -148,7 +148,9 @@ _nonces = iter(range(10**6))
 
 
 def poll(app, agent_key, clock, boot_id="b1"):
-    headers, raw = signed(agent_key, "/agent/poll", {"phase": None, "boot_id": boot_id}, clock, nonce=f"p{next(_nonces)}")
+    headers, raw = signed(
+        agent_key, "/agent/poll", {"phase": None, "boot_id": boot_id}, clock, nonce=f"p{next(_nonces)}"
+    )
     return app.agent_poll(headers, raw)
 
 
