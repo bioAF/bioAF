@@ -69,7 +69,12 @@ def test_maintenance_grants_in_the_application_project_are_scoped_to_the_vm_and_
         member = g.body["member"]
         assert member == "serviceAccount:bioaf-maintenance@bioaf-recovery-inst-1.iam.gserviceaccount.com"
         assert g.body["role"] not in ("roles/owner", "roles/editor", "roles/compute.admin", "roles/iam.securityAdmin")
-        assert "condition" in g.body
+        if "condition" not in g.body:
+            # Listing is checked against the project and cannot be scoped by name; it must only read.
+            role_id = g.body["role"].rsplit("/", 1)[-1]
+            perms = next(a.body["role"]["includedPermissions"] for a in plan if a.body.get("roleId") == role_id)
+            assert all(perm.endswith(".list") for perm in perms)
+            continue
         assert "bioaf" in g.body["condition"]["expression"]
 
 
@@ -752,3 +757,32 @@ def test_an_access_state_that_cannot_be_determined_is_not_treated_as_isolated():
 
     with pytest.raises(gcp_service.ProvisioningFailed):
         gcp_service.execute(_verify_only(), answer)
+
+
+def test_the_maintenance_identity_can_keep_the_vm_address_but_only_reserve_bioaf_named_addresses(plan):
+    # Before stopping the VM the coordinator reserves an ephemeral address in place so the stop keeps it.
+    roles = {
+        a.body["roleId"]: a.body["role"]["includedPermissions"]
+        for a in plan
+        if a.url.endswith("/roles") and "roleId" in a.body
+    }
+    assert "compute.addresses.create" in roles["bioafHostMaintenance"]
+    assert any("compute.addresses.list" in perms for perms in roles.values())
+    scoped = next(
+        a for a in plan if a.kind == "iam_binding" and a.body["role"] == "projects/app-p/roles/bioafHostMaintenance"
+    )
+    assert (
+        'startsWith("projects/app-p/regions/us-central1/addresses/bioaf-ip")' in scoped.body["condition"]["expression"]
+    )
+    listing = [
+        a
+        for a in plan
+        if a.kind == "iam_binding"
+        and a.body["member"].startswith("serviceAccount:bioaf-maintenance@")
+        and any("compute.addresses.list" in perms for rid, perms in roles.items() if a.body["role"].endswith(rid))
+    ]
+    assert listing and all(
+        "compute.addresses.create" not in roles[b.body["role"].rsplit("/", 1)[-1]]
+        for b in listing
+        if "condition" not in b.body
+    )

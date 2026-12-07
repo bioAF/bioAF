@@ -79,6 +79,9 @@ class Ack:
 
 class Provider(Protocol):
     def instance_state(self) -> str: ...
+    # Whether the VM's public address survives a stop: "kept" (it has none, or it is reserved), "keeping" (a
+    # reservation of the current address was requested), or "would_change" (it cannot be kept).
+    def public_address(self) -> str: ...
     def stop_instance(self) -> None: ...
     def start_instance(self) -> None: ...
     def disks(self) -> list[Disk]: ...
@@ -386,6 +389,18 @@ def _step(op: Operation, ctx: Context) -> bool:
 
     if state in ("stopping_vm", "restore_fencing"):
         current = p.instance_state().lower()
+        if state == "stopping_vm" and not op.vm_action_done and current == "running":
+            # A stop releases an ephemeral public address, and users reach bioAF by it (or by a DNS name for
+            # it). Nothing has changed yet, so a server whose address cannot be kept is given back unchanged.
+            address = p.public_address()
+            if address == "would_change" or (address != "kept" and now - _at(op.since) > VM_TIMEOUT):
+                op.refuse_reason = (
+                    "public_address_would_change" if address == "would_change" else "public_address_not_kept"
+                )
+                _enter(op, "refusing", now)
+                return True
+            if address != "kept":
+                return False
         if current not in STOPPED:
             if not op.vm_action_done:
                 op.vm_action_done = True

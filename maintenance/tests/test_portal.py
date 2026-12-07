@@ -43,6 +43,9 @@ class Provider:
     def instance_state(self):
         return self.state
 
+    def public_address(self):
+        return "kept"
+
     def stop_instance(self):
         self.calls.append("stop")
         if self.on_stop:

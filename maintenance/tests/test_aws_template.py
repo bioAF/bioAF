@@ -251,3 +251,9 @@ def test_the_retention_function_cannot_outlive_its_claim(template):
 
     timeout = template["Resources"]["CleanupFunction"]["Properties"]["Timeout"]
     assert timeout <= portal.RETENTION_WORK_LIMIT.total_seconds()
+
+
+def test_the_maintenance_role_can_see_whether_the_vm_has_an_elastic_ip(template):
+    # Before stopping the VM the coordinator checks its public address survives the stop.
+    maintenance = _resources(template, "AWS::IAM::Role")["MaintenanceRole"]["Properties"]
+    assert "ec2:DescribeAddresses" in json.dumps(maintenance["Policies"])

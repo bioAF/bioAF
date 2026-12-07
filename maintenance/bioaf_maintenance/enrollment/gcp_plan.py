@@ -167,6 +167,10 @@ def plan(p: Params) -> list[Action]:
                         "compute.disks.use",
                         "compute.disks.createSnapshot",
                         "compute.zoneOperations.get",
+                        # Reserve the VM's ephemeral address in place before a stop would release it.
+                        "compute.addresses.create",
+                        "compute.addresses.get",
+                        "compute.subnetworks.useExternalIp",
                     ],
                 },
             },
@@ -175,10 +179,13 @@ def plan(p: Params) -> list[Action]:
             "A narrow role for the bioAF VM and its disks",
         )
     )
+    vm_region = p.zone.rsplit("-", 1)[0]
     scope = (
         f'resource.name.startsWith("projects/{app}/zones/{p.zone}/instances/{p.instance_name}") || '
         f'resource.name.startsWith("projects/{app}/zones/{p.zone}/disks/bioaf") || '
-        f'resource.name.startsWith("projects/{app}/zones/{p.zone}/operations/")'
+        f'resource.name.startsWith("projects/{app}/zones/{p.zone}/operations/") || '
+        f'resource.name.startsWith("projects/{app}/regions/{vm_region}/addresses/bioaf-ip") || '
+        f'resource.name.startsWith("projects/{app}/regions/{vm_region}/subnetworks/")'
     )
     out.append(
         Action(
@@ -193,6 +200,35 @@ def plan(p: Params) -> list[Action]:
             app,
             None,
             "Let the maintenance identity act only on the bioAF VM and its disks",
+        )
+    )
+    # Listing addresses is checked against the project, so it cannot be scoped by name; it reads only.
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"{IAM}/projects/{app}/roles",
+            {
+                "roleId": "bioafHostMaintenanceRead",
+                "role": {
+                    "title": "bioAF host maintenance (read addresses)",
+                    "includedPermissions": ["compute.addresses.list"],
+                },
+            },
+            app,
+            f"{IAM}/projects/{app}/roles/bioafHostMaintenanceRead",
+            "A read-only role to find whether the VM's address is reserved",
+        )
+    )
+    out.append(
+        Action(
+            "iam_binding",
+            "POST",
+            f"{RM}/projects/{app}:setIamPolicy",
+            {"member": member, "role": f"projects/{app}/roles/bioafHostMaintenanceRead"},
+            app,
+            None,
+            "Let the maintenance identity see whether the VM's address is reserved",
         )
     )
     # Recovery snapshots: the maintenance identity creates, reads and restores from them; only the separate

@@ -41,6 +41,15 @@ class FakeProvider:
     def instance_state(self):
         return self.state
 
+    # The VM's public address across a stop: "kept" (none, or reserved), "keeping" (a reservation was just
+    # requested), or "would_change" (it cannot be kept). A list is answered in order, its last answer repeating.
+    address = "kept"
+
+    def public_address(self):
+        answers = self.address if isinstance(self.address, list) else [self.address]
+        self.calls.append("address")
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
     def stop_instance(self):
         self.calls.append("stop")
         self.state = "STOPPED"
@@ -502,3 +511,38 @@ def test_a_first_hop_refusal_reached_nothing(ctx):
     op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
     drive(op, ctx, {"bundle": 3})
     assert op.state == "refused" and op.reached is None
+
+
+# -- The VM's public address survives the recovery point's stop ---------------------------------------------
+
+
+def test_an_address_that_would_change_on_stop_refuses_before_the_vm_stops(ctx):
+    # Live on blackbird: an older install's ephemeral IP was released by the stop and its DNS name broke.
+    ctx.provider.address = "would_change"
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    issued = drive(op, ctx, {})
+    assert op.state == "refused"
+    assert op.reason == "public_address_would_change"
+    assert "stop" not in ctx.provider.calls
+    assert issued[-1] == "refuse"
+
+
+def test_the_vm_stops_only_once_its_address_is_kept(ctx):
+    ctx.provider.address = ["keeping", "keeping", "kept"]
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    drive(op, ctx, {})
+    assert op.state == "completed"
+    first_stop = ctx.provider.calls.index("stop")
+    assert ctx.provider.calls[:first_stop].count("address") == 3
+
+
+def test_an_address_that_is_never_kept_refuses_without_stopping(ctx):
+    ctx.provider.address = "keeping"
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    drive(op, ctx, {})
+    assert op.state == "refused"
+    assert op.reason == "public_address_not_kept"
+    assert "stop" not in ctx.provider.calls

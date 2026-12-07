@@ -29,6 +29,14 @@ class AwsProvider:
     def instance_state(self) -> str:
         return self._instance()["State"]["Name"]
 
+    def public_address(self) -> str:
+        """Whether the VM's public address survives a stop. Only an Elastic IP does; an automatic public address
+        is released by the stop and cannot be kept, so the operation refuses before anything changes."""
+        if not self._instance().get("PublicIpAddress"):
+            return "kept"
+        found = self.ec2.describe_addresses(Filters=[{"Name": "instance-id", "Values": [self.instance_id]}])
+        return "kept" if found.get("Addresses") else "would_change"
+
     def stop_instance(self) -> None:
         self.ec2.stop_instances(InstanceIds=[self.instance_id])
 

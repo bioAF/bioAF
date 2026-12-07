@@ -245,6 +245,12 @@ class FakeEc2:
         self.mappings = {"/dev/sda1": ("vol-root", "attached"), "/dev/sdf": ("vol-data", "attached")}
         self.volumes = {"vol-root": {"State": "in-use", "Tags": []}, "vol-data": {"State": "in-use", "Tags": []}}
         self.snapshots = {}
+        self.public_ip = None
+        self.elastic = []
+
+    def describe_addresses(self, **kw):
+        self._rec("describe_addresses", **kw)
+        return {"Addresses": list(self.elastic)}
 
     def _rec(self, name, **kw):
         self.calls.append((name, kw))
@@ -257,6 +263,7 @@ class FakeEc2:
                     "Instances": [
                         {
                             "State": {"Name": self.state},
+                            **({"PublicIpAddress": self.public_ip} if self.public_ip else {}),
                             "Placement": {"AvailabilityZone": "us-east-1a"},
                             "RootDeviceName": "/dev/sda1",
                             "BlockDeviceMappings": [
@@ -442,3 +449,52 @@ def test_aws_deleting_a_snapshot_that_is_already_gone_succeeds():
     ec2.delete_snapshot = denied
     with pytest.raises(Denied):
         provider.delete_snapshot("snap-1")
+
+
+# -- The VM's public address across the recovery point's stop ------------------------------------------------
+
+GCP_EPHEMERAL = {**GCP_INSTANCE, "networkInterfaces": [{"accessConfigs": [{"natIP": "35.1.2.3"}]}]}
+ADDRESSES = "/regions/us-central1/addresses"
+
+
+def test_gcp_a_vm_without_a_public_address_has_nothing_to_keep():
+    provider, http = gcp()
+    assert provider.public_address() == "kept"
+    assert not any(m == "POST" for m, _, _ in http.calls)
+
+
+def test_gcp_a_reserved_address_in_use_is_kept():
+    provider, http = gcp(
+        {
+            ("GET", "/instances/bioaf"): GCP_EPHEMERAL,
+            ("GET", ADDRESSES): {"items": [{"name": "bioaf-ip", "address": "35.1.2.3", "status": "IN_USE"}]},
+        }
+    )
+    assert provider.public_address() == "kept"
+    assert not any(m == "POST" for m, _, _ in http.calls)
+
+
+def test_gcp_an_ephemeral_address_is_reserved_in_place_then_reported_kept_once_in_use():
+    # Promoting keeps the same address with no restart (what install-gcp.sh does for new installs).
+    provider, http = gcp({("GET", "/instances/bioaf"): GCP_EPHEMERAL, ("GET", ADDRESSES): {}})
+    assert provider.public_address() == "keeping"
+    posts = [(u, b) for m, u, b in http.calls if m == "POST"]
+    assert len(posts) == 1
+    url, body = posts[0]
+    assert url.endswith("/projects/app-p/regions/us-central1/addresses")
+    assert body["address"] == "35.1.2.3" and body["addressType"] == "EXTERNAL"
+    assert body["name"].startswith("bioaf-ip")
+    reserving = {"items": [{"name": body["name"], "address": "35.1.2.3", "status": "RESERVING"}]}
+    provider, http = gcp({("GET", "/instances/bioaf"): GCP_EPHEMERAL, ("GET", ADDRESSES): reserving})
+    assert provider.public_address() == "keeping"
+    assert not any(m == "POST" for m, _, _ in http.calls)
+
+
+def test_aws_a_public_address_without_an_elastic_ip_would_change():
+    provider, ec2 = aws()
+    ec2.public_ip, ec2.elastic = "54.1.2.3", []
+    assert provider.public_address() == "would_change"
+    ec2.elastic = [{"PublicIp": "54.1.2.3", "InstanceId": "i-1"}]
+    assert provider.public_address() == "kept"
+    ec2.public_ip, ec2.elastic = None, []
+    assert provider.public_address() == "kept"

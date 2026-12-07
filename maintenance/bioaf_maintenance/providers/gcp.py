@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import urllib.parse
 from collections.abc import Callable
 
 from bioaf_maintenance.operation import Disk
@@ -63,6 +64,35 @@ class GcpProvider:
 
     def instance_state(self) -> str:
         return self._instance().get("status", "UNKNOWN")
+
+    def public_address(self) -> str:
+        """Whether the VM's public address survives a stop. An ephemeral address is released by a stop, so it is
+        reserved in place first: the same address, no restart (as install-gcp.sh does for new installs)."""
+        ips = [
+            ac["natIP"]
+            for ni in self._instance().get("networkInterfaces", [])
+            for ac in ni.get("accessConfigs", [])
+            if ac.get("natIP")
+        ]
+        region = self.zone.rsplit("-", 1)[0]
+        collection = f"{API}/projects/{self.app_project}/regions/{region}/addresses"
+        state = "kept"
+        for ip in ips:
+            query = urllib.parse.quote(f'address="{ip}"')
+            found = [
+                a
+                for a in self.http("GET", f"{collection}?filter={query}", None).get("items", [])
+                if a.get("address") == ip
+            ]
+            if any(a.get("status") == "IN_USE" for a in found):
+                continue
+            if not found:
+                self._create(
+                    collection,
+                    {"name": resource_name("bioaf-ip", self.installation_id), "address": ip, "addressType": "EXTERNAL"},
+                )
+            state = "keeping"
+        return state
 
     def stop_instance(self) -> None:
         self.http("POST", self._instance_url + "/stop", None)

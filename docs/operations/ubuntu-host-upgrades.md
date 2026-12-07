@@ -72,7 +72,9 @@ Start from the portal (or from **Settings > Host Maintenance**, which links to i
 3. **Recovery point.** bioAF backs up the database, records evidence of what it serves (row counts and checksums
    of the lab's core records, that stored secrets decrypt, a storage probe, Work Node reachability, the server's
    SSH host keys and certificate), stops its services, uploads an encrypted bundle of the
-   server's keys and settings, stops the VM, snapshots every disk, and protects the snapshots (GCP: they live in
+   server's keys and settings, makes sure the server's public address survives the stop (GCP: an ephemeral
+   address is reserved in place; AWS: without an Elastic IP the operation stops here and bioAF starts again
+   unchanged), stops the VM, snapshots every disk, and protects the snapshots (GCP: they live in
    the recovery project; AWS: a 30-day governance lock). Only when every snapshot is complete and protected does
    the VM start again and the upgrade continue. Otherwise bioAF starts again unchanged.
 4. **Upgrade.** The current release is brought up to date, then Ubuntu's release upgrader runs without
