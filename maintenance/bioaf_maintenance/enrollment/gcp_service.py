@@ -16,7 +16,9 @@ import hmac
 import json
 import re
 import secrets
+import time
 import urllib.parse
+from collections.abc import Callable
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 SCOPE = "https://www.googleapis.com/auth/cloud-platform"
@@ -144,7 +146,9 @@ def _substitute(google, services: dict[str, str], body: dict) -> dict | None:
     return json.loads(text)
 
 
-def _configure_urls(google, services: dict[str, str], project: str | None) -> bool:
+def _configure_urls(
+    google, services: dict[str, str], project: str | None, sleep: Callable[[float], None] = time.sleep
+) -> bool:
     """Give each service the addresses it verifies against; False if they are not all known yet."""
     uris = {name: _service_uri(google, services, name) for name in services}
     number = _project_number(google, project)
@@ -163,20 +167,85 @@ def _configure_urls(google, services: dict[str, str], project: str | None) -> bo
         container = service["template"]["containers"][0]
         env = [e for e in container.get("env", []) if e["name"] not in extra]
         container["env"] = env + [{"name": k, "value": v} for k, v in extra.items()]
-        status, _ = google("PATCH", url, service)
+        status, answer = google("PATCH", url, service)
         if status >= 300:
             raise ProvisioningFailed("Configure the portal services' addresses", status)
+        _await_operation(google, url, answer, sleep, "Configure the portal services' addresses")
     return True
 
 
-def execute(plan: list, google) -> list[dict]:
+OPERATION_POLL_SECONDS = 5
+OPERATION_MAX_POLLS = 120
+
+
+def _await_operation(google, action_url: str, answer: dict, sleep: Callable[[float], None], step: str) -> dict:
+    """Wait for a Google long-running operation an action returned (Service Usage, Resource Manager, Cloud
+    Run, Workflows all answer this way); a body that is not an unfinished operation is returned as is."""
+    name = answer.get("name") if isinstance(answer, dict) else None
+    if not isinstance(name, str) or "operations/" not in name or answer.get("done") is not False:
+        if isinstance(answer, dict) and answer.get("error"):
+            raise ProvisioningFailed(step, 500)
+        return answer
+    parts = urllib.parse.urlsplit(action_url)
+    version = parts.path.lstrip("/").split("/", 1)[0]
+    poll = f"{parts.scheme}://{parts.netloc}/{version}/{name}"
+    for _ in range(OPERATION_MAX_POLLS):
+        sleep(OPERATION_POLL_SECONDS)
+        status, answer = google("GET", poll, None)
+        if status >= 300:
+            raise ProvisioningFailed(step, status)
+        if answer.get("done"):
+            if answer.get("error"):
+                raise ProvisioningFailed(step, 500)
+            return answer
+    raise ProvisioningFailed(step, 504)
+
+
+def _get_policy(google, resource: str) -> tuple[int, dict]:
+    """Each API reads policies its own way: Resource Manager by POST with options in the body, IAM by POST
+    with options as a query parameter, Cloud Run by GET."""
+    if resource.startswith("https://run.googleapis.com/"):
+        return google("GET", resource + ":getIamPolicy?options.requestedPolicyVersion=3", None)
+    if resource.startswith("https://iam.googleapis.com/"):
+        return google("POST", resource + ":getIamPolicy?options.requestedPolicyVersion=3", None)
+    return google("POST", resource + ":getIamPolicy", {"options": {"requestedPolicyVersion": 3}})
+
+
+def _enable_services(google, action, sleep: Callable[[float], None]) -> str:
+    base = action.url.removesuffix(":batchEnable")
+    wanted = action.body["serviceIds"]
+
+    def disabled() -> list[str]:
+        out = []
+        for service in wanted:
+            status, answer = google("GET", f"{base}/{service}", None)
+            if status >= 300 and status != 404:
+                raise ProvisioningFailed(action.description, status)
+            if status == 404 or answer.get("state") != "ENABLED":
+                out.append(service)
+        return out
+
+    missing = disabled()
+    if not missing:
+        return "exists"
+    status, answer = google("POST", action.url, {"serviceIds": missing})
+    if status >= 300:
+        raise ProvisioningFailed(action.description, status)
+    _await_operation(google, action.url, answer, sleep, action.description)
+    if disabled():
+        raise ProvisioningFailed(action.description, 409)
+    return "created"
+
+
+def execute(plan: list, google, *, sleep: Callable[[float], None] = time.sleep) -> list[dict]:
     """Run the plan with the administrator's token. ``google(method, url, body) -> (status, json)``.
 
     Creates are skipped when their resource exists. IAM bindings are read-modify-write with the policy's
     etag and version 3 (conditions), adding one binding and dropping none. Values only known after
     creation (service addresses, the IAP service agent) are filled in as they become known; a step whose
     values are not known yet, and console steps (``guided``), are reported as deferred for the follow-up.
-    The first failure stops the run; retrying is safe.
+    Long-running operations are waited for before the next step. The first failure stops the run;
+    retrying is safe.
     """
     log: list[dict] = []
     services: dict[str, str] = {}
@@ -185,8 +254,12 @@ def execute(plan: list, google) -> list[dict]:
             log.append({"kind": action.kind, "step": action.description, "outcome": "deferred"})
             continue
         if action.kind == "configure_urls":
-            done = _configure_urls(google, services, action.project)
+            done = _configure_urls(google, services, action.project, sleep)
             log.append({"kind": action.kind, "step": action.description, "outcome": "updated" if done else "deferred"})
+            continue
+        if action.kind == "enable_services":
+            outcome = _enable_services(google, action, sleep)
+            log.append({"kind": action.kind, "step": action.description, "outcome": outcome})
             continue
         if action.kind in ("iam_binding", "run_invoker", "iap_access"):
             member = action.body["member"]
@@ -197,7 +270,7 @@ def execute(plan: list, google) -> list[dict]:
                     continue
                 member = f"serviceAccount:service-{number}@gcp-sa-iap.iam.gserviceaccount.com"
             resource = action.url.removesuffix(":setIamPolicy").removesuffix("/iam")
-            status, policy = google("POST", resource + ":getIamPolicy", {"options": {"requestedPolicyVersion": 3}})
+            status, policy = _get_policy(google, resource)
             if status >= 300:
                 raise ProvisioningFailed(action.description, status)
             binding = {"role": action.body.get("role", "roles/run.invoker"), "members": [member]}
@@ -223,9 +296,10 @@ def execute(plan: list, google) -> list[dict]:
         if body is None:
             log.append({"kind": action.kind, "step": action.description, "outcome": "deferred"})
             continue
-        status, _ = google(action.method, action.url, body)
+        status, answer = google(action.method, action.url, body)
         if status >= 300:
             raise ProvisioningFailed(action.description, status)
+        _await_operation(google, action.url, answer, sleep, action.description)
         log.append(
             {
                 "kind": action.kind,

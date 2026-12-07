@@ -97,12 +97,14 @@ def plan(p: Params) -> list[Action]:
         )
     out.append(
         Action(
-            "create",
+            # Each service's state is checked (a lookup also answers for disabled services); the ones not
+            # enabled are enabled together and the run waits for that operation before going on.
+            "enable_services",
             "POST",
             f"https://serviceusage.googleapis.com/v1/projects/{rec}/services:batchEnable",
             {"serviceIds": [f"{a}.googleapis.com" for a in APIS]},
             rec,
-            f"https://serviceusage.googleapis.com/v1/projects/{rec}/services/run.googleapis.com",
+            None,
             "Enable the services the portal and coordinator use",
         )
     )
@@ -260,7 +262,6 @@ def plan(p: Params) -> list[Action]:
         "roles/cloudkms.cryptoKeyDecrypter",
         "roles/cloudkms.publicKeyViewer",
         "roles/workflows.invoker",
-        "roles/iam.serviceAccountTokenCreator",
     ):
         out.append(
             Action(
@@ -273,6 +274,20 @@ def plan(p: Params) -> list[Action]:
                 f"Recovery project: {role}",
             )
         )
+    # Bundle upload URLs are signed through IAM as the maintenance identity, so it may create tokens for
+    # itself only. A project-level grant would let it act as the retention identity, which may delete
+    # recovery snapshots.
+    out.append(
+        Action(
+            "iam_binding",
+            "POST",
+            f"{IAM}/projects/{rec}/serviceAccounts/{sa}:setIamPolicy",
+            {"member": member, "role": "roles/iam.serviceAccountTokenCreator"},
+            rec,
+            None,
+            "The maintenance identity may sign only as itself",
+        )
+    )
     ring = f"{KMS}/projects/{rec}/locations/{p.region}/keyRings"
     out.append(
         Action(

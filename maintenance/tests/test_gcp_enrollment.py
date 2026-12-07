@@ -115,7 +115,9 @@ def test_recovery_administrators_get_iap_access_only(plan):
 
 def test_every_create_is_idempotent(plan):
     assert all(
-        a.exists_url or a.method != "POST" or a.kind in ("iam_binding", "run_invoker", "iap_access", "deny")
+        a.exists_url
+        or a.method != "POST"
+        or a.kind in ("iam_binding", "run_invoker", "iap_access", "deny", "enable_services")
         for a in plan
     )
 
@@ -194,12 +196,14 @@ class FakeGoogle:
 
     def __call__(self, method, url, body=None):
         self.calls.append((method, url, body))
-        if method == "GET":
-            return (200, {}) if url in self.existing else (404, {})
-        if url.endswith(":getIamPolicy"):
+        if url.split("?")[0].endswith(":getIamPolicy"):
             return 200, self.policies.get(
-                url.replace(":getIamPolicy", ""), {"bindings": [], "etag": "e0", "version": 3}
+                url.split("?")[0].replace(":getIamPolicy", ""), {"bindings": [], "etag": "e0", "version": 3}
             )
+        if method == "GET":
+            if "serviceusage.googleapis.com" in url:
+                return 200, {"state": "ENABLED"}
+            return (200, {}) if url in self.existing else (404, {})
         if url.endswith(":setIamPolicy"):
             self.policies[url.replace(":setIamPolicy", "")] = body["policy"]
             return 200, body["policy"]
@@ -393,3 +397,116 @@ def test_a_forged_or_missing_session_cookie_is_refused(web):
     refused = _wsgi(app, "GET", "/oauth/callback", query="state=x&code=y", cookie="bioaf_enroll=forged")
     assert refused["status"] == 400
     assert calls == [] and executed == []
+
+
+# -- Review fixes: identity scope, API enablement, IAM policy reads -------------------------------------------
+
+
+def test_the_maintenance_identity_may_sign_only_as_itself(plan):
+    grants = [a for a in plan if a.kind == "iam_binding" and a.body["role"] == "roles/iam.serviceAccountTokenCreator"]
+    assert grants, "bundle upload URLs are signed through IAM as the maintenance identity"
+    sa = "bioaf-maintenance@bioaf-recovery-inst-1.iam.gserviceaccount.com"
+    assert all(
+        a.url == f"https://iam.googleapis.com/v1/projects/bioaf-recovery-inst-1/serviceAccounts/{sa}:setIamPolicy"
+        for a in grants
+    )
+    assert all(a.body["member"] == f"serviceAccount:{sa}" for a in grants)
+
+
+def test_no_project_wide_grant_lets_one_identity_act_as_another(plan):
+    impersonation = {
+        "roles/iam.serviceAccountTokenCreator",
+        "roles/iam.serviceAccountUser",
+        "roles/iam.serviceAccountKeyAdmin",
+        "roles/iam.workloadIdentityUser",
+        "roles/iam.serviceAccountOpenIdTokenCreator",
+    }
+    project_wide = [
+        a
+        for a in plan
+        if a.kind == "iam_binding" and a.url.endswith(":setIamPolicy") and "/serviceAccounts/" not in a.url
+    ]
+    assert not [a.body["role"] for a in project_wide if a.body["role"] in impersonation]
+
+
+class ServiceUsage(FakeGoogle):
+    """Service Usage as it behaves: a lookup answers 200 for disabled services too; enabling is an operation."""
+
+    def __init__(self, states, polls_until_done=2, enables=True):
+        super().__init__()
+        self.states = dict(states)
+        self.polls = polls_until_done
+        self.enables = enables
+
+    def __call__(self, method, url, body=None):
+        if "serviceusage.googleapis.com" not in url:
+            return super().__call__(method, url, body)
+        self.calls.append((method, url, body))
+        if method == "GET" and "/services/" in url:
+            return 200, {"name": url.split("/v1/", 1)[1], "state": self.states.get(url.rsplit("/", 1)[-1], "DISABLED")}
+        if method == "POST" and url.endswith("services:batchEnable"):
+            self.requested = body["serviceIds"]
+            return 200, {"name": "operations/acf.enable", "done": False}
+        if method == "GET" and url.endswith("/v1/operations/acf.enable"):
+            self.polls -= 1
+            if self.polls > 0:
+                return 200, {"name": "operations/acf.enable", "done": False}
+            if self.enables:
+                self.states.update({s: "ENABLED" for s in self.requested})
+            return 200, {"name": "operations/acf.enable", "done": True, "response": {}}
+        raise AssertionError((method, url))
+
+
+def _enable_only(plan):
+    return [a for a in plan if a.kind == "enable_services"]
+
+
+def test_disabled_services_are_enabled_and_waited_for_even_though_their_lookup_succeeds(plan):
+    google = ServiceUsage({"run.googleapis.com": "DISABLED"})
+    sleeps = []
+    log = gcp_service.execute(_enable_only(plan), google, sleep=sleeps.append)
+    assert set(google.requested) == {f"{a}.googleapis.com" for a in gcp_plan.APIS}
+    assert sleeps, "the enablement operation was waited for"
+    assert all(google.states[s] == "ENABLED" for s in google.requested)
+    assert log[-1]["outcome"] == "created"
+
+
+def test_only_services_not_yet_enabled_are_requested(plan):
+    enabled = {f"{a}.googleapis.com": "ENABLED" for a in gcp_plan.APIS}
+    google = ServiceUsage(dict(enabled, **{"workflows.googleapis.com": "DISABLED"}))
+    gcp_service.execute(_enable_only(plan), google, sleep=lambda s: None)
+    assert google.requested == ["workflows.googleapis.com"]
+    google = ServiceUsage(enabled)
+    log = gcp_service.execute(_enable_only(plan), google, sleep=lambda s: None)
+    assert not any(u.endswith("batchEnable") for _, u, _ in google.calls)
+    assert log[-1]["outcome"] == "exists"
+
+
+def test_enablement_that_finishes_without_enabling_stops_the_run(plan):
+    google = ServiceUsage({}, enables=False)
+    with pytest.raises(gcp_service.ProvisioningFailed):
+        gcp_service.execute(_enable_only(plan), google, sleep=lambda s: None)
+
+
+def test_cloud_run_and_service_account_policies_are_read_the_way_each_api_expects():
+    reads = []
+
+    class Google(FakeGoogle):
+        def __call__(self, method, url, body=None):
+            if ":getIamPolicy" in url:
+                reads.append(
+                    (method, url.split("?")[0].rsplit("/", 1)[-1], url.split("?")[1] if "?" in url else "", body)
+                )
+                return 200, {"bindings": [], "etag": "e0", "version": 3}
+            return super().__call__(method, url, body)
+
+    plan = [
+        a
+        for a in gcp_plan.plan(PARAMS)
+        if a.kind in ("iam_binding", "run_invoker") and ("run.googleapis.com" in a.url or "/serviceAccounts/" in a.url)
+    ]
+    gcp_service.execute(plan, Google())
+    run = [r for r in reads if r[1].startswith("bioaf-maintenance-") and "@" not in r[1]]
+    sa = [r for r in reads if "@" in r[1]]
+    assert run and all(m == "GET" and q == "options.requestedPolicyVersion=3" and b is None for m, _, q, b in run)
+    assert sa and all(m == "POST" and q == "options.requestedPolicyVersion=3" and b is None for m, _, q, b in sa)
