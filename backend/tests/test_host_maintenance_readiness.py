@@ -265,28 +265,16 @@ async def test_the_watch_job_does_not_count_itself_as_background_work(session):
     assert result.ready
 
 
-async def test_startup_restores_closed_admission_before_serving(session, monkeypatch, db_engine):
+async def test_startup_restores_closed_admission_before_serving(session, db_engine):
     from app import startup
-    from app.database import async_session_factory  # noqa: F401  (the step opens its own session)
 
     assert "host_maintenance_admission" in [s.name for s in startup.NORMAL_STEPS]
     await admission.close(session, "op-9")
     await session.commit()
     admission.forget()
     step = next(s for s in startup.NORMAL_STEPS if s.name == "host_maintenance_admission")
-    monkeypatch.setattr("app.database.async_session_factory", lambda: session_ctx(session))
+    # The step opens its own session from app.database, which the test fixtures route to the test database.
     await step.run(None)
     assert admission.closed_operation() == "op-9"
     await admission.reopen(session, "op-9")
     await session.commit()
-
-
-class session_ctx:
-    def __init__(self, session):
-        self.session = session
-
-    async def __aenter__(self):
-        return self.session
-
-    async def __aexit__(self, *exc):
-        return False
