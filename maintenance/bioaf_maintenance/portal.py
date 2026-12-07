@@ -361,6 +361,7 @@ class Portal:
             "recovery_points": [
                 {"id": p["id"], "stage": p.get("stage"), "created_at": p["created_at"]}
                 for p in self.store.list_recovery_points()
+                if not p.get("deleting")
             ],
         }
 
@@ -441,7 +442,7 @@ class Portal:
     def restore(self, email: str, *, point_id: str, confirm: bool) -> dict:
         installation = self._admin(email)
         point = self.store.get_recovery_point(point_id)
-        if point is None:
+        if point is None or point.get("deleting"):
             raise NotFound(point_id)
         if not confirm:
             raise Conflict("confirm that bioAF's database and server settings go back to this recovery point")
@@ -466,7 +467,8 @@ class Portal:
             raise Conflict("another maintenance operation is in progress") from None
         # Retention cannot run while this operation holds the Installation, but it may have deleted the point
         # between the read above and the claim: check again now that nothing else can.
-        if self.store.get_recovery_point(point_id) is None:
+        rechecked = self.store.get_recovery_point(point_id)
+        if rechecked is None or rechecked.get("deleting"):
             record = op.to_dict()
             record["state"], record["reason"] = "refused", "recovery_point_gone"
             self.store.save_operation(record, admitted)
@@ -517,17 +519,32 @@ class Retention:
         except Busy:
             return {"deleted": [], "skipped": "maintenance in progress"}
         deleted: list[str] = []
+
+        def fenced() -> bool:
+            # Within the work limit, and still the claim the Installation points to.
+            return self.now() - now < RETENTION_WORK_LIMIT and self.store.holds(claim["id"])
+
         try:
-            eligible = retention.eligible(self.store.list_recovery_points(), operations=[], now=now)
-            for point_id in eligible:
-                # Fence every deletion: within the work limit, and still the claim the Installation points to.
-                if self.now() - now >= RETENTION_WORK_LIMIT or not self.store.holds(claim["id"]):
+            points = self.store.list_recovery_points()
+            # Points whose deletion already started are finished first; the rest by the retention rules.
+            unfinished = [p["id"] for p in points if p.get("deleting")]
+            usable = [p for p in points if not p.get("deleting")]
+            for point_id in unfinished + retention.eligible(usable, operations=[], now=now):
+                if not fenced():
                     break
-                point = self.store.get_recovery_point(point_id)
+                # Unusable from here on: it is no longer offered or accepted for Restore, whatever happens next.
+                point = self.store.update_recovery_point(point_id, lambda p: p.update(deleting=True))
+                done = list(point.get("deleted_snapshots", []))
                 try:
-                    for disk in (point or {}).get("disks", []):
-                        self.provider.delete_snapshot(disk["snapshot"])
-                except Exception:  # noqa: BLE001 - keep the record; the next pass retries
+                    for disk in point.get("disks", []):
+                        if disk["snapshot"] in done:
+                            continue
+                        if not fenced():
+                            raise TimeoutError("retention stopped")
+                        self.provider.delete_snapshot(disk["snapshot"])  # an absent snapshot counts as deleted
+                        done.append(disk["snapshot"])
+                        self.store.update_recovery_point(point_id, lambda p: p.update(deleted_snapshots=list(done)))
+                except Exception:  # noqa: BLE001 - progress is saved; the next pass continues from it
                     continue
                 self.store.delete_recovery_point(point_id)
                 deleted.append(point_id)

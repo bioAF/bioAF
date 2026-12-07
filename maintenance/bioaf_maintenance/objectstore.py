@@ -190,6 +190,20 @@ class ObjectStore:
     def add_recovery_point(self, record: dict) -> bool:
         return self._create(f"recovery-points/{record['id']}.json", record)
 
+    def update_recovery_point(self, point_id: str, change: Callable[[dict], object]) -> dict:
+        name = f"recovery-points/{point_id}.json"
+        for _ in range(RETRIES):
+            record, generation = self._load(name)
+            if record is None:
+                raise LookupError(point_id)
+            change(record)
+            try:
+                self.blobs.put(name, _encode(record), if_generation=generation)
+            except PreconditionFailed:
+                continue
+            return record
+        raise Busy(point_id)
+
     def delete_recovery_point(self, point_id: str) -> None:
         self.blobs.delete(f"recovery-points/{point_id}.json")
 

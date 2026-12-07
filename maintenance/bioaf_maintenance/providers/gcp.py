@@ -122,8 +122,13 @@ class GcpProvider:
         return f"projects/{self.recovery_project}/global/snapshots/" in record.get("selfLink", "")
 
     def delete_snapshot(self, snapshot_id: str) -> None:
-        """Retention cleanup only (a separate identity in deployment); never during an operation."""
-        self.http("DELETE", f"{API}/projects/{self.recovery_project}/global/snapshots/{snapshot_id}", None)
+        """Retention cleanup only (a separate identity in deployment); never during an operation. A snapshot
+        that is already gone counts as deleted."""
+        try:
+            self.http("DELETE", f"{API}/projects/{self.recovery_project}/global/snapshots/{snapshot_id}", None)
+        except HttpError as exc:
+            if exc.status != 404:
+                raise
 
     # -- Restore, one idempotent step at a time ---------------------------------------------------------
 

@@ -664,7 +664,7 @@ def test_a_restore_requested_while_cleanup_runs_is_refused(setup):
     def delete(snapshot_id):
         try:
             app.restore("admin@lab.org", point_id="rp-old", confirm=True)
-        except portal.Conflict as exc:
+        except (portal.Conflict, portal.NotFound) as exc:
             refused.append(str(exc))
 
     app.context.provider.delete_snapshot = delete
@@ -877,3 +877,51 @@ def test_an_unresponsive_agent_can_be_resumed_once_it_is_back(setup):
     assert resumed["state"] == "preflight"
     app.tick(started["id"], attempt=2)
     assert poll(app, agent_key, clock)["command"]["command_id"] == command["command_id"]
+
+
+# -- Round 5: a partly deleted recovery point is never offered -------------------------------------------------
+
+
+def two_disk_old_points(store, clock):
+    for pid, days in (("rp-old", 90), ("rp-mid", 45)):
+        at = (clock() - datetime.timedelta(days=days)).isoformat()
+        store.add_recovery_point(
+            {
+                "id": pid,
+                "operation_id": "op-x",
+                "stage": "24.04",
+                "created_at": at,
+                "locked_until": at,
+                "disks": [
+                    {"disk": "boot", "device": "sda", "boot": True, "snapshot": f"{pid}-boot"},
+                    {"disk": "data", "device": "sdb", "boot": False, "snapshot": f"{pid}-data"},
+                ],
+            }
+        )
+
+
+def test_a_point_whose_deletion_stopped_part_way_is_never_offered_and_is_finished_later(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    two_disk_old_points(store, clock)
+    gone = set()
+    fail = {"rp-old-data"}
+
+    def delete(snapshot_id):
+        if snapshot_id in fail:
+            raise RuntimeError("temporarily unavailable")
+        gone.add(snapshot_id)
+
+    app.context.provider.delete_snapshot = delete
+    assert app.cleanup()["deleted"] == []
+    assert gone == {"rp-old-boot"}
+    assert [p["id"] for p in app.status("admin@lab.org")["recovery_points"]] == ["rp-mid"]
+    with pytest.raises((portal.Conflict, portal.NotFound)):
+        app.restore("admin@lab.org", point_id="rp-old", confirm=True)
+    assert store.get_recovery_point("rp-old")["deleted_snapshots"] == ["rp-old-boot"]
+    fail.clear()
+    attempts = []
+    app.context.provider.delete_snapshot = lambda sid: (attempts.append(sid), gone.add(sid))
+    assert app.cleanup()["deleted"] == ["rp-old"]
+    assert attempts == ["rp-old-data"]  # the boot snapshot is not asked for again
+    assert store.get_recovery_point("rp-old") is None

@@ -414,3 +414,31 @@ def test_aws_a_repeated_snapshot_request_finds_the_first_snapshot():
     assert provider.create_snapshot(disk, "op-1-24.04") == first
     assert provider.create_snapshot(Disk("vol-data", "/dev/sdf", False), "op-1-24.04") != first
     assert sum(1 for n, _ in ec2.calls if n == "create_snapshot") == 2
+
+
+def test_gcp_deleting_a_snapshot_that_is_already_gone_succeeds():
+    provider, _ = gcp({("DELETE", "/global/snapshots/s1"): missing})
+    provider.delete_snapshot("s1")
+
+
+def test_aws_deleting_a_snapshot_that_is_already_gone_succeeds():
+    provider, ec2 = aws()
+
+    class NotFound(Exception):
+        response = {"Error": {"Code": "InvalidSnapshot.NotFound"}}
+
+    def gone(**kw):
+        raise NotFound()
+
+    ec2.delete_snapshot = gone
+    provider.delete_snapshot("snap-1")
+
+    class Denied(Exception):
+        response = {"Error": {"Code": "UnauthorizedOperation"}}
+
+    def denied(**kw):
+        raise Denied()
+
+    ec2.delete_snapshot = denied
+    with pytest.raises(Denied):
+        provider.delete_snapshot("snap-1")

@@ -86,8 +86,15 @@ class AwsProvider:
         return bool(locked) and locked[0].get("LockState") in ("governance", "compliance", "compliance-cooloff")
 
     def delete_snapshot(self, snapshot_id: str) -> None:
-        """Retention cleanup only, after the governance lock has expired (a separate cleanup role)."""
-        self.ec2.delete_snapshot(SnapshotId=snapshot_id)
+        """Retention cleanup only, after the governance lock has expired (a separate cleanup role). A snapshot
+        that is already gone counts as deleted."""
+        try:
+            self.ec2.delete_snapshot(SnapshotId=snapshot_id)
+        except Exception as exc:  # noqa: BLE001
+            response = getattr(exc, "response", None)
+            code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+            if code != "InvalidSnapshot.NotFound":
+                raise
 
     # -- Restore, one idempotent step at a time ---------------------------------------------------------
 
