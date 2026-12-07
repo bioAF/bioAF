@@ -253,6 +253,9 @@ def _router(mode: str):  # pragma: no cover - deployed wiring, exercised in live
         start_coordinator=start_coordinator(
             raw, workflow=env["BIOAF_WORKFLOW"], coordinator_url=env["BIOAF_COORDINATOR_URL"]
         ),
+        recovery_public_key=lambda: raw(
+            "GET", f"https://cloudkms.googleapis.com/v1/{env['BIOAF_BUNDLE_KEY_VERSION']}/publicKey"
+        )["pem"],
     )
     return hosting.Router(app, mode=mode)
 
