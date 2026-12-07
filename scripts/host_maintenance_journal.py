@@ -50,7 +50,7 @@ PHASES = (
 # Phases after which the host may have changed: the journal can no longer be discarded.
 MUTATED = ("prereq_updating", "prereq_rebooting", "upgrading", "rebooting", "validating", "stage_complete", "finishing")
 TEXT_FIELDS = ("phase", "stage", "reason", "pinned_tag", "image_store", "data_root", "engine", "observed_os")
-JSON_FIELDS = ("disks", "recovery_points", "prior_services", "image_ids", "stage_results")
+JSON_FIELDS = ("disks", "recovery_points", "prior_services", "image_ids", "stage_results", "held_packages")
 OPERATION = re.compile(r"[A-Za-z0-9-]{1,64}")
 TEXT = re.compile(r"[A-Za-z0-9 ._:/+@=-]{0,200}")
 VERSION = re.compile(r"[0-9]{2}\.[0-9]{2}")

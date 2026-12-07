@@ -189,6 +189,384 @@ hm_step_refuse() {
     _hm_journal discard "$operation" || return "$HM_EX_REFUSED"
 }
 
+# ---------------------------------------------------------------------------
+# Steps that prepare and change the host. Paths under / honor BIOAF_HOST_ROOT (tests).
+# ---------------------------------------------------------------------------
+HM_APT_WAIT_SECONDS="${HM_APT_WAIT_SECONDS:-600}"
+HM_UPGRADE_POLL_SECONDS="${HM_UPGRADE_POLL_SECONDS:-30}"
+HM_UPGRADE_STALL_SECONDS="${HM_UPGRADE_STALL_SECONDS:-2700}"
+HM_SERVICES_STOP_ORDER="nginx frontend notebook-gateway backend db"
+HM_PAUSED_UNITS="apt-daily.timer apt-daily-upgrade.timer bioaf-update-agent"
+HM_UPGRADE_DROPIN="/etc/apt/apt.conf.d/99bioaf-release-upgrade"
+HM_PROMPT_PATTERN='Configuration file .* ==> Modified|conffile-prompt|\(Y/I/N/O/D/Z\)'
+
+_hm_root() { printf '%s%s\n' "${BIOAF_HOST_ROOT:-}" "$1"; }
+
+_hm_get() {
+    # _hm_get <field>: one journal field as text (JSON for structured fields).
+    _hm_journal get 2>/dev/null | python3 -I -c '
+import json, sys
+v = json.load(sys.stdin).get(sys.argv[1])
+print(json.dumps(v) if isinstance(v, (dict, list)) else ("" if v is None else v))' "$1"
+}
+
+_hm_fail() {
+    # _hm_fail <operation> <phase> <reason> <message>: record the outcome and report it.
+    _hm_journal set "$1" reason "$3" >/dev/null 2>&1 || true
+    _hm_phase "$1" "$2" || true
+    echo "$4"
+    return "$HM_EX_REFUSED"
+}
+
+_hm_write_root_file() {
+    # _hm_write_root_file <path> < content: replace a system file (root-owned, 0644).
+    local path
+    path="$(_hm_root "$1")"
+    sudo -n mkdir -p "$(dirname "$path")" && sudo -n tee "$path" >/dev/null && sudo -n chmod 644 "$path"
+}
+
+_hm_runtime() {
+    # Prints: engine store data_root (from docker info).
+    docker info --format '{{json .}}' 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    info = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+pairs = info.get("DriverStatus") or []
+store = "containerd" if any(isinstance(p, list) and len(p) == 2 and p[0] == "driver-type" and "containerd" in str(p[1]) for p in pairs) else "classic"
+print(info.get("ServerVersion") or "", store, info.get("DockerRootDir") or "")'
+}
+
+_hm_stop_services() {
+    local svc
+    for svc in $HM_SERVICES_STOP_ORDER; do
+        $DC stop "$svc" >/dev/null 2>&1 || true
+    done
+}
+
+hm_step_quiesce() {
+    # hm_step_quiesce <operation>: verified DB backup, record runtime and prior services, stop everything.
+    local operation="$1" stage waited=0 tag runtime engine store root units_json unit
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    stage="$(_hm_get stage)"
+    _hm_phase "$operation" quiescing
+    while pgrep -x 'apt|apt-get|dpkg|unattended-upgr|unattended-upgrade' >/dev/null 2>&1; do
+        if [ "$waited" -ge "$HM_APT_WAIT_SECONDS" ]; then
+            echo "A package manager is still running on the server, so maintenance did not continue."
+            return "$HM_EX_REFUSED"
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    ensure_backups_dir >/dev/null 2>&1 || true
+    if ! backup_database "$SCRIPT_DIR/backups/bioaf_pre_maintenance_${operation}_${stage}.sql.gz"; then
+        echo "The database backup failed, so maintenance did not continue."
+        return "$HM_EX_REFUSED"
+    fi
+    tag="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)"
+    [ -z "$tag" ] || _hm_journal set "$operation" pinned_tag "$tag" >/dev/null
+    if runtime="$(_hm_runtime)"; then
+        read -r engine store root <<< "$runtime"
+        [ -z "$engine" ] || _hm_journal set "$operation" engine "$engine" >/dev/null
+        [ -z "$store" ] || _hm_journal set "$operation" image_store "$store" >/dev/null
+        [ -z "$root" ] || _hm_journal set "$operation" data_root "$root" >/dev/null
+    fi
+    units_json="{"
+    for unit in $HM_PAUSED_UNITS; do
+        units_json="${units_json}$( [ "$units_json" = "{" ] || printf ', ')\"$unit\": {\"enabled\": \"$(systemctl is-enabled "$unit" 2>/dev/null | head -n 1)\", \"active\": \"$(systemctl is-active "$unit" 2>/dev/null | head -n 1)\"}"
+    done
+    _hm_journal record "$operation" prior_services "${units_json}}" >/dev/null
+    # shellcheck disable=SC2086  # fixed unit names
+    sudo -n systemctl stop $HM_PAUSED_UNITS >/dev/null 2>&1 || true
+    _hm_stop_services
+    sync
+}
+
+hm_step_bundle() {
+    # hm_step_bundle <operation> <recovery-public-key>: the encrypted recovery bundle for this stage.
+    # Encrypt-then-MAC: AES-256-CTR and HMAC-SHA256 with fresh random keys, both keys wrapped together with
+    # RSA-OAEP-SHA256 to the recovery boundary's public key. The host never holds the decryption key.
+    local operation="$1" pub="$2" stage dir base work paths=() rel
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    if [ ! -r "$pub" ]; then
+        echo "The recovery key is not available on this server, so no recovery bundle was made."
+        return "$HM_EX_REFUSED"
+    fi
+    if [ ! -f "$SCRIPT_DIR/docker/.env" ]; then
+        echo "This server's keyring file is missing, so no recovery bundle was made."
+        return "$HM_EX_REFUSED"
+    fi
+    stage="$(_hm_get stage)"
+    _hm_phase "$operation" bundling
+    dir="$(deploy_state_dir)/maintenance/bundles"
+    ( umask 077; mkdir -p "$dir" ) || return "$HM_EX_REFUSED"
+    base="$dir/${operation}-${stage}"
+    work="$(mktemp -d)" || return "$HM_EX_REFUSED"
+    for rel in docker/.env .bioaf-keyring docker/certs host-state/tls host-state/deployments.json \
+        host-state/host-maintenance.json host-state/ssh; do
+        [ -e "$SCRIPT_DIR/$rel" ] && paths+=("$rel")
+    done
+    if ! sudo -n tar -czf "$work/bundle.tgz" -C "$SCRIPT_DIR" "${paths[@]}" 2>/dev/null \
+        || ! python3 -I - "$SCRIPT_DIR" "$work/manifest.json" "${paths[@]}" <<'PY'
+import hashlib, json, os, sys
+root, out, rels = sys.argv[1], sys.argv[2], sys.argv[3:]
+files = []
+for rel in rels:
+    top = os.path.join(root, rel)
+    walk = [(top, [], [])] if os.path.isfile(top) else os.walk(top)
+    for base, _dirs, names in walk:
+        for name in ([""] if os.path.isfile(base) else names):
+            path = os.path.join(base, name) if name else base
+            try:
+                st = os.lstat(path)
+                with open(path, "rb") as handle:
+                    digest = hashlib.sha256(handle.read()).hexdigest()
+            except OSError:
+                digest = "unreadable"
+                st = os.lstat(path)
+            files.append({"path": os.path.relpath(path, root), "sha256": digest, "mode": oct(st.st_mode & 0o7777),
+                          "uid": st.st_uid, "gid": st.st_gid, "size": st.st_size})
+json.dump(files, open(out, "w"))
+PY
+    then
+        rm -rf "$work"
+        echo "The recovery bundle could not be assembled."
+        return "$HM_EX_REFUSED"
+    fi
+    local enc mac iv
+    if ! { enc="$(openssl rand -hex 32)" && mac="$(openssl rand -hex 32)" && iv="$(openssl rand -hex 16)"; }; then
+        rm -rf "$work"
+        echo "No random keys could be made for the recovery bundle."
+        return "$HM_EX_REFUSED"
+    fi
+    if ! openssl enc -aes-256-ctr -K "$enc" -iv "$iv" -in "$work/bundle.tgz" -out "$work/bundle.bin" \
+        || ! python3 -I -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1] + sys.argv[2]))' "$enc" "$mac" \
+            | openssl pkeyutl -encrypt -pubin -inkey "$pub" -pkeyopt rsa_padding_mode:oaep \
+                -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 -out "$work/wrapped" 2>/dev/null \
+        || ! python3 -I - "$work" "$operation" "$stage" "$iv" "$mac" <<'PY'
+import base64, datetime, hashlib, hmac, json, os, sys
+work, operation, stage, iv, mac_key = sys.argv[1:]
+data = open(os.path.join(work, "bundle.bin"), "rb").read()
+header = {
+    "schema": 1,
+    "operation_id": operation,
+    "stage": stage,
+    "alg": "RSA-OAEP-256+A256CTR+HS256",
+    "iv": iv,
+    "mac": hmac.new(bytes.fromhex(mac_key), bytes.fromhex(iv) + data, hashlib.sha256).hexdigest(),
+    "wrapped_key": base64.b64encode(open(os.path.join(work, "wrapped"), "rb").read()).decode(),
+    "ciphertext_sha256": hashlib.sha256(data).hexdigest(),
+    "manifest": json.load(open(os.path.join(work, "manifest.json"))),
+    "created_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(),
+}
+json.dump(header, open(os.path.join(work, "header.json"), "w"), sort_keys=True)
+PY
+    then
+        rm -rf "$work"
+        echo "The recovery bundle could not be encrypted."
+        return "$HM_EX_REFUSED"
+    fi
+    if ! { install -m 600 "$work/bundle.bin" "$base.bin" && install -m 600 "$work/header.json" "$base.json"; }; then
+        rm -rf "$work"
+        return "$HM_EX_REFUSED"
+    fi
+    rm -rf "$work"
+    _hm_phase "$operation" snapshotting
+}
+
+hm_step_prereq() {
+    # hm_step_prereq <operation>: hold the deferred runtime, bring the current release fully up to date.
+    local operation="$1" held to_hold=() pkg
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    _hm_phase "$operation" prereq_updating
+    held=" $( { apt-mark showhold 2>/dev/null || true; } | tr '\n' ' ') "
+    for pkg in $BIOAF_HOST_DEFERRED_PACKAGES; do
+        dpkg -s "$pkg" >/dev/null 2>&1 || continue
+        [[ "$held" == *" $pkg "* ]] || to_hold+=("$pkg")
+    done
+    if [ "${#to_hold[@]}" -gt 0 ]; then
+        if ! sudo -n apt-mark hold "${to_hold[@]}" >/dev/null; then
+            _hm_fail "$operation" failed_after_mutation hold_failed "The runtime packages could not be held."
+            return
+        fi
+    fi
+    _hm_journal record "$operation" held_packages "$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${to_hold[@]+"${to_hold[@]}"})" >/dev/null
+    if ! sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 \
+        || ! sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold dist-upgrade >/dev/null 2>&1; then
+        _hm_fail "$operation" failed_after_mutation prereq_update_failed \
+            "Updating the current release failed; maintenance is kept so the server can be resumed or restored."
+        return
+    fi
+    if [ -e "$(_hm_root /run/reboot-required)" ]; then
+        _hm_phase "$operation" prereq_rebooting
+        return "$HM_EX_REBOOT"
+    fi
+}
+
+hm_step_upgrade() {
+    # hm_step_upgrade <operation>: one adjacent LTS transition with Ubuntu's release upgrader.
+    local operation="$1" stage log pid rc=0 newest now
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    if ! grep -qE '^[[:space:]]*Prompt[[:space:]]*=[[:space:]]*lts' "$(_hm_root /etc/update-manager/release-upgrades)" 2>/dev/null; then
+        _hm_journal set "$operation" reason release_upgrades_not_lts >/dev/null 2>&1 || true
+        echo "Ubuntu's release upgrader is not set to offer LTS releases on this server, so the upgrade did not start."
+        return "$HM_EX_REFUSED"
+    fi
+    stage="$(_hm_get stage)"
+    _hm_phase "$operation" upgrading
+    printf '%s\n' '// bioAF host maintenance (dec-sec step 00): keep modified configuration, take new defaults for' \
+        '// untouched files, during a supervised release upgrade only. Removed when maintenance finishes.' \
+        'Dpkg::Options { "--force-confdef"; "--force-confold"; };' | _hm_write_root_file "$HM_UPGRADE_DROPIN" || {
+        _hm_fail "$operation" failed_after_mutation upgrade_setup_failed "The upgrade could not be prepared."
+        return
+    }
+    ( umask 077; mkdir -p "$SCRIPT_DIR/host-only/maintenance" )
+    log="$SCRIPT_DIR/host-only/maintenance/upgrade-${operation}-${stage}.log"
+    # The log belongs to the checkout owner (host-only/), not root: the redirect is meant to run unprivileged.
+    # shellcheck disable=SC2024
+    sudo -n env DEBIAN_FRONTEND=noninteractive do-release-upgrade -f DistUpgradeViewNonInteractive \
+        </dev/null >"$log" 2>&1 3>&- &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$HM_UPGRADE_POLL_SECONDS"
+        if grep -qE "$HM_PROMPT_PATTERN" "$log" 2>/dev/null; then
+            _hm_fail "$operation" paused_needs_attention upgrade_prompt \
+                "The upgrade is waiting on a question it cannot answer by itself; it was left running and needs attention."
+            return
+        fi
+        newest="$(python3 -I -c '
+import os, sys
+times = [os.path.getmtime(sys.argv[1])]
+for base, _d, names in os.walk(sys.argv[2]):
+    times += [os.path.getmtime(os.path.join(base, n)) for n in names]
+print(int(max(times)))' "$log" "${BIOAF_DIST_UPGRADE_LOG_DIR:-/var/log/dist-upgrade}" 2>/dev/null || date +%s)"
+        now="$(date +%s)"
+        if [ $((now - newest)) -ge "$HM_UPGRADE_STALL_SECONDS" ]; then
+            _hm_fail "$operation" paused_needs_attention upgrade_stalled \
+                "The upgrade has made no progress for a long time; it was left running and needs attention."
+            return
+        fi
+    done
+    wait "$pid" || rc=$?
+    if grep -qE "$HM_PROMPT_PATTERN" "$log" 2>/dev/null; then
+        _hm_fail "$operation" paused_needs_attention upgrade_prompt \
+            "The upgrade stopped at a question it could not answer by itself and needs attention."
+        return
+    fi
+    if [ "$rc" -ne 0 ]; then
+        _hm_fail "$operation" failed_after_mutation upgrade_failed \
+            "Ubuntu's release upgrade did not finish. Maintenance is kept so the server can be restored."
+        return
+    fi
+    _hm_phase "$operation" rebooting
+    return "$HM_EX_REBOOT"
+}
+
+_hm_docker_repo() {
+    # Docker's apt repository for the observed release only (the upgrader disables third-party sources).
+    local codename arch file line
+    codename="$(sed -n 's/^VERSION_CODENAME=//p' "$(_hm_root /etc/os-release)" | tr -d '"' | head -n 1)"
+    arch="$(dpkg --print-architecture 2>/dev/null)"
+    [[ "$codename" =~ ^[a-z]+$ ]] && [[ "$arch" =~ ^[a-z0-9]+$ ]] || return 1
+    file="$(_hm_root /etc/apt/sources.list.d/docker.list)"
+    line="deb [arch=${arch} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${codename} stable"
+    if [ "$(cat "$file" 2>/dev/null)" != "$line" ]; then
+        printf '%s\n' "$line" | _hm_write_root_file /etc/apt/sources.list.d/docker.list || return 1
+        sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 || true
+    fi
+}
+
+hm_step_validate() {
+    # hm_step_validate <operation>: after a reboot, prove the host before bioAF serves again.
+    local operation="$1" stage observed runtime engine store root tag
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    stage="$(_hm_get stage)"
+    _hm_phase "$operation" validating
+    observed="$(_hm_os_version)" || observed=""
+    _hm_journal set "$operation" observed_os "${observed:-unknown}" >/dev/null 2>&1 || true
+    [ "$observed" = "$stage" ] || { _hm_fail "$operation" failed_after_mutation os_mismatch \
+        "The server is not on the expected Ubuntu release after the upgrade; bioAF was not started."; return; }
+    [ -z "$(sudo -n dpkg --audit 2>/dev/null)" ] || { _hm_fail "$operation" failed_after_mutation packages_unhealthy \
+        "Some packages did not finish installing; bioAF was not started."; return; }
+    _hm_docker_repo || { _hm_fail "$operation" failed_after_mutation docker_repository \
+        "Docker's package source could not be set for this release; bioAF was not started."; return; }
+    if ! systemctl is-active docker >/dev/null 2>&1; then
+        sudo -n systemctl start docker >/dev/null 2>&1 || true
+        systemctl is-active docker >/dev/null 2>&1 || { _hm_fail "$operation" failed_after_mutation docker_unavailable \
+            "Docker is not running after the upgrade; bioAF was not started."; return; }
+    fi
+    runtime="$(_hm_runtime)" || { _hm_fail "$operation" failed_after_mutation docker_unavailable \
+        "Docker did not answer after the upgrade; bioAF was not started."; return; }
+    read -r engine store root <<< "$runtime"
+    [ "$store" = "$(_hm_get image_store)" ] || { _hm_fail "$operation" failed_after_mutation image_store_changed \
+        "Docker's image store changed during the upgrade; bioAF was not started so no data is hidden."; return; }
+    [ "$root" = "$(_hm_get data_root)" ] || { _hm_fail "$operation" failed_after_mutation data_root_changed \
+        "Docker's data directory changed during the upgrade; bioAF was not started."; return; }
+    tag="$(_hm_get pinned_tag)"
+    if [ -n "$tag" ]; then
+        docker image inspect "ghcr.io/bioaf/bioaf-backend:$tag" "ghcr.io/bioaf/bioaf-frontend:$tag" >/dev/null 2>&1 \
+            || { _hm_fail "$operation" failed_after_mutation pinned_images_missing \
+                "bioAF's images are missing after the upgrade; bioAF was not started."; return; }
+    fi
+    if ! ( BIOAF_MAINTENANCE_OPERATION="$operation" cmd_start ) >/dev/null 2>&1 || ! wait_for_backend_ready; then
+        _hm_stop_services
+        _hm_fail "$operation" failed_after_mutation application_not_ready \
+            "bioAF did not start correctly after the upgrade. It was stopped again; the server can be resumed or restored."
+        return
+    fi
+    _hm_phase "$operation" stage_complete
+}
+
+hm_step_advance() {
+    # hm_step_advance <operation>: move to the next stage after a completed one; 3 when none remains.
+    local operation="$1" next
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    [ "$(_hm_get phase)" = stage_complete ] || { echo "The current stage has not completed."; return "$HM_EX_REFUSED"; }
+    next="$(_hm_journal get | python3 -I -c '
+import json, sys
+j = json.load(sys.stdin)
+stages, stage = j.get("stages", []), j.get("stage")
+i = stages.index(stage) if stage in stages else len(stages)
+print(stages[i + 1] if i + 1 < len(stages) else "")')"
+    [ -n "$next" ] || { echo "No stage remains."; return "$HM_EX_REFUSED"; }
+    _hm_journal set "$operation" stage "$next" >/dev/null
+}
+
+hm_step_finish() {
+    # hm_step_finish <operation>: restore what maintenance paused and give bioAF back to its users.
+    local operation="$1" held units
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    _hm_phase "$operation" finishing
+    held="$(_hm_get held_packages | python3 -I -c 'import json,sys; print(" ".join(json.load(sys.stdin) or []))' 2>/dev/null)"
+    if [ -n "$held" ]; then
+        # shellcheck disable=SC2086  # package names from the policy
+        sudo -n apt-mark unhold $held >/dev/null 2>&1 || true
+    fi
+    sudo -n rm -f "$(_hm_root "$HM_UPGRADE_DROPIN")"
+    # shellcheck disable=SC2086  # fixed unit names, restored in the order they were paused
+    units="$(_hm_get prior_services | python3 -I -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    data = {}
+print(" ".join(u for u in sys.argv[1:] if isinstance(data.get(u), dict) and data[u].get("active") == "active"))' \
+        $HM_PAUSED_UNITS 2>/dev/null)"
+    if [ -n "$units" ]; then
+        # shellcheck disable=SC2086  # fixed unit names recorded by quiesce
+        sudo -n systemctl start $units >/dev/null 2>&1 || true
+    fi
+    _hm_backend_admission admission-reopen "$operation" >/dev/null 2>&1 || {
+        echo "bioAF could not reopen admission of new work."
+        return "$HM_EX_REFUSED"
+    }
+    rm -f "$(launch_gate_marker)"
+    host_os_publish_status >/dev/null 2>&1 || true
+    _hm_journal close "$operation"
+}
+
 host_maintenance_step() {
     local name="${1:-}"
     shift || true
@@ -199,6 +577,13 @@ host_maintenance_step() {
         close-admission) [ $# -eq 1 ] && hm_step_close_admission "$@" ;;
         readiness) [ $# -eq 1 ] && hm_step_readiness "$@" ;;
         refuse) [ $# -eq 2 ] && hm_step_refuse "$@" ;;
+        quiesce) [ $# -eq 1 ] && hm_step_quiesce "$@" ;;
+        bundle) [ $# -eq 2 ] && hm_step_bundle "$@" ;;
+        prereq) [ $# -eq 1 ] && hm_step_prereq "$@" ;;
+        upgrade) [ $# -eq 1 ] && hm_step_upgrade "$@" ;;
+        validate) [ $# -eq 1 ] && hm_step_validate "$@" ;;
+        advance) [ $# -eq 1 ] && hm_step_advance "$@" ;;
+        finish) [ $# -eq 1 ] && hm_step_finish "$@" ;;
         *)
             red "Unknown host maintenance step: $name"
             return "$HM_EX_USAGE"

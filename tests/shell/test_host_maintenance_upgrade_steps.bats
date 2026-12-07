@@ -1,0 +1,313 @@
+#!/usr/bin/env bats
+# shellcheck disable=SC2016  # stub bodies are single-quoted on purpose: they expand when the stub runs
+# Host maintenance steps that change the host (dec-sec step 00): quiesce, bundle, prereq, upgrade, validate,
+# advance and finish. They run only for the open journal's operation; the release upgrade is non-interactive
+# with a tested configuration-file policy and a watchdog that pauses (never kills) a stalled upgrade; and
+# post-reboot validation refuses to start bioAF on an unexpected OS or a changed Docker store. Every
+# system command is a stub that logs; nothing here changes the machine.
+
+REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+
+setup() {
+    TEST_DIR="$(mktemp -d)"
+    ROOT="$TEST_DIR/root"
+    STUBS="$TEST_DIR/bin"
+    export CALL_LOG="$TEST_DIR/calls.log"
+    export FAKE_STATE="$TEST_DIR/fake"
+    mkdir -p "$ROOT/etc/apt/sources.list.d" "$ROOT/etc/apt/apt.conf.d" "$ROOT/etc/update-manager" "$ROOT/run" \
+        "$ROOT/var/log/dist-upgrade" "$STUBS" "$FAKE_STATE"
+    : > "$CALL_LOG"
+    os_release 22.04 jammy
+    printf '[DEFAULT]\nPrompt=lts\n' > "$ROOT/etc/update-manager/release-upgrades"
+    ln -s "$(command -v python3)" "$STUBS/python3"
+    if [ -x /opt/homebrew/bin/openssl ]; then ln -s /opt/homebrew/bin/openssl "$STUBS/openssl"; fi
+    stub sudo 'if [ "$1" = -n ]; then shift; fi; "$@"'
+    stub env 'while [ "${1#*=}" != "$1" ]; do shift; done; "$@"'
+    stub dpkg 'case "$1" in --print-architecture) echo amd64 ;; --audit) ;; -s) [ "${FAKE_INSTALLED:-yes}" = yes ] ;; esac'
+    stub apt-mark 'case "$1" in showhold) cat "$FAKE_STATE/held" 2>/dev/null ;; hold|unhold) : ;; esac'
+    stub apt-get 'exit "${FAKE_APT_STATUS:-0}"'
+    stub pgrep 'exit 1'
+    stub sync ':'
+    stub systemctl 'case "$1" in
+        is-enabled) echo enabled ;;
+        is-active) [ "${FAKE_DOCKER_ACTIVE:-yes}" = yes ] && echo active || { echo inactive; exit 3; } ;;
+        *) : ;;
+    esac'
+    stub docker 'case "$*" in
+        "info --format {{json .}}") cat "$FAKE_STATE/docker-info" ;;
+        *"image inspect"*) [ "${FAKE_IMAGES:-yes}" = yes ] ;;
+        *"exec -T backend python -m app.cli.host_maintenance"*) : ;;
+        *) : ;;
+    esac'
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    stub do-release-upgrade 'echo "upgrading" >> "$FAKE_STATE/upgrade.log"; [ "${FAKE_UPGRADE_SLEEP:-0}" = 0 ] || sleep "$FAKE_UPGRADE_SLEEP"; [ -z "${FAKE_UPGRADE_PROMPT:-}" ] || echo "Configuration file /etc/ssh/sshd_config ==> Modified (by you or by a script) since installation." ; exit "${FAKE_UPGRADE_STATUS:-0}"'
+
+    CHECKOUT="$TEST_DIR/checkout"
+    mkdir -p "$CHECKOUT/scripts" "$CHECKOUT/docker/certs" "$CHECKOUT/update-status" "$CHECKOUT/update-gate" "$CHECKOUT/backups"
+    cp "$REPO/bioaf" "$CHECKOUT/"
+    cp -R "$REPO/installer" "$CHECKOUT/"
+    cp "$REPO/scripts/"*.py "$CHECKOUT/scripts/"
+    printf 'BIOAF_IMAGE_TAG=v2026.12.20\nBIOAF_ENCRYPTION_KEYS=fernet-key-material\n' > "$CHECKOUT/docker/.env"
+    printf 'cert\n' > "$CHECKOUT/docker/certs/server.crt"
+    journal begin op-1 os_upgrade 26.04 24.04,26.04
+}
+
+teardown() {
+    rm -rf "$TEST_DIR"
+}
+
+stub() {
+    printf '#!/usr/bin/env bash\necho "%s $*" >> "$CALL_LOG"\n%s\n' "$1" "$2" > "$STUBS/$1"
+    chmod +x "$STUBS/$1"
+}
+
+os_release() { printf 'ID=ubuntu\nVERSION_ID="%s"\nVERSION_CODENAME=%s\n' "$1" "$2" > "$ROOT/etc/os-release"; }
+journal() { python3 -I "$REPO/scripts/host_maintenance_journal.py" "$1" "$CHECKOUT/host-state" "${@:2}" >/dev/null; }
+jfield() { python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get(sys.argv[2]); print(json.dumps(v) if isinstance(v,(dict,list)) else v)' "$CHECKOUT/host-state/os-upgrade.json" "$1"; }
+
+# step <name> <args...>: ./bioaf host-os step with backup and service lifecycle functions stubbed in.
+step() {
+    run env PATH="$STUBS:/usr/bin:/bin" BIOAF_HOST_ROOT="$ROOT" BIOAF_DIST_UPGRADE_LOG_DIR="$ROOT/var/log/dist-upgrade" \
+        HM_UPGRADE_POLL_SECONDS="${HM_UPGRADE_POLL_SECONDS:-1}" HM_UPGRADE_STALL_SECONDS="${HM_UPGRADE_STALL_SECONDS:-60}" \
+        bash -c "source '$CHECKOUT/bioaf' >/dev/null
+            backup_database() { [ \"\${FAKE_BACKUP:-ok}\" = ok ] && echo dump > \"\$1\"; }
+            cmd_start() { echo \"start op=\${BIOAF_MAINTENANCE_OPERATION:-}\" >> '$CALL_LOG'; [ \"\${FAKE_START:-ok}\" = ok ]; }
+            wait_for_backend_ready() { [ \"\${FAKE_READY:-ok}\" = ok ]; }
+            host_maintenance_step $*"
+}
+
+# -- quiesce -------------------------------------------------------------------------------------------
+
+@test "quiesce backs up the database, records prior services and runtime, then stops services in order" {
+    step quiesce op-1
+    [ "$status" -eq 0 ]
+    [ -s "$CHECKOUT/backups/bioaf_pre_maintenance_op-1_24.04.sql.gz" ]
+    [ "$(jfield pinned_tag)" = v2026.12.20 ]
+    [ "$(jfield image_store)" = containerd ]
+    [ "$(jfield data_root)" = /var/lib/docker ]
+    [[ "$(jfield prior_services)" == *'"apt-daily-upgrade.timer"'* ]]
+    local order
+    order="$(grep -oE 'compose .* stop [a-z-]+' "$CALL_LOG" | awk '{print $NF}' | tr '\n' ' ')"
+    [ "$order" = "nginx frontend notebook-gateway backend db " ]
+    grep -q '^systemctl stop apt-daily.timer apt-daily-upgrade.timer bioaf-update-agent' "$CALL_LOG"
+    [ "$(jfield phase)" = quiescing ]
+}
+
+@test "quiesce stops before anything else when the database backup fails" {
+    FAKE_BACKUP=fail step quiesce op-1
+    [ "$status" -eq 3 ]
+    run grep -E 'compose .* stop|systemctl stop' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "quiesce waits for a running package manager and refuses when it does not finish" {
+    stub pgrep 'exit 0'
+    HM_APT_WAIT_SECONDS=2 step quiesce op-1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"package"* ]]
+    run grep -E 'compose .* stop' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+# -- bundle ----------------------------------------------------------------------------------------------
+
+@test "the bundle is encrypted to the recovery key, authenticated, and decrypts to the recorded files" {
+    [ -x "$STUBS/openssl" ] || skip "needs OpenSSL 3 for RSA-OAEP-SHA256"
+    "$STUBS/openssl" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$TEST_DIR/recovery.key" 2>/dev/null
+    "$STUBS/openssl" pkey -in "$TEST_DIR/recovery.key" -pubout -out "$TEST_DIR/recovery.pub"
+    step bundle op-1 "$TEST_DIR/recovery.pub"
+    [ "$status" -eq 0 ]
+    local base="$CHECKOUT/host-state/maintenance/bundles/op-1-24.04"
+    [ -s "$base.bin" ] && [ -s "$base.json" ]
+    run grep -c fernet-key-material "$base.bin"
+    [ "$output" = 0 ]
+    [ "$(jfield phase)" = snapshotting ]
+    # Decrypt as the recovery boundary would: unwrap the keys, check the MAC, decrypt, list the manifest.
+    python3 - "$base.json" "$base.bin" "$TEST_DIR/recovery.key" "$STUBS/openssl" "$TEST_DIR/out.tgz" <<'PY'
+import base64, hashlib, hmac, json, subprocess, sys
+header, blob, key, openssl, out = sys.argv[1:]
+h = json.load(open(header))
+assert h["alg"] == "RSA-OAEP-256+A256CTR+HS256"
+wrapped = base64.b64decode(h["wrapped_key"])
+keys = subprocess.run([openssl, "pkeyutl", "-decrypt", "-inkey", key, "-pkeyopt", "rsa_padding_mode:oaep",
+                       "-pkeyopt", "rsa_oaep_md:sha256", "-pkeyopt", "rsa_mgf1_md:sha256"],
+                      input=wrapped, capture_output=True, check=True).stdout
+enc, mac = keys[:32], keys[32:]
+data = open(blob, "rb").read()
+assert hmac.compare_digest(hmac.new(mac, bytes.fromhex(h["iv"]) + data, hashlib.sha256).hexdigest(), h["mac"])
+plain = subprocess.run([openssl, "enc", "-d", "-aes-256-ctr", "-K", enc.hex(), "-iv", h["iv"]],
+                       input=data, capture_output=True, check=True).stdout
+open(out, "wb").write(plain)
+names = {f["path"] for f in h["manifest"]}
+assert "docker/.env" in names and "docker/certs/server.crt" in names, names
+assert all(len(f["sha256"]) == 64 for f in h["manifest"])
+PY
+    tar -tzf "$TEST_DIR/out.tgz" | grep -qx 'docker/.env'
+}
+
+@test "a bundle without the recovery key or the keyring refuses" {
+    step bundle op-1 "$TEST_DIR/missing.pub"
+    [ "$status" -eq 3 ]
+    printf 'BIOAF_IMAGE_TAG=v1\n' > "$CHECKOUT/docker/.env"
+    rm -f "$CHECKOUT/docker/.env"
+    [ -x "$STUBS/openssl" ] || skip "needs OpenSSL 3"
+    "$STUBS/openssl" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$TEST_DIR/k" 2>/dev/null
+    "$STUBS/openssl" pkey -in "$TEST_DIR/k" -pubout -out "$TEST_DIR/k.pub"
+    step bundle op-1 "$TEST_DIR/k.pub"
+    [ "$status" -eq 3 ]
+}
+
+# -- prereq and upgrade -----------------------------------------------------------------------------------
+
+@test "prereq holds the deferred runtime, updates the current release, and asks for a reboot when needed" {
+    : > "$ROOT/run/reboot-required"
+    step prereq op-1
+    [ "$status" -eq 10 ]
+    grep -q '^apt-mark hold docker-ce' "$CALL_LOG"
+    grep -q 'apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade' "$CALL_LOG"
+    [ "$(jfield phase)" = prereq_rebooting ]
+}
+
+@test "prereq without a pending reboot moves straight on" {
+    step prereq op-1
+    [ "$status" -eq 0 ]
+    [ "$(jfield phase)" = prereq_updating ]
+}
+
+@test "a failed package update after changes started keeps maintenance and asks for attention" {
+    FAKE_APT_STATUS=100 step prereq op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield phase)" = failed_after_mutation ]
+}
+
+@test "the release upgrade runs non-interactively, keeps modified configuration, then asks for a reboot" {
+    step upgrade op-1
+    [ "$status" -eq 10 ]
+    grep -q '^do-release-upgrade -f DistUpgradeViewNonInteractive' "$CALL_LOG"
+    grep -q 'force-confold' "$ROOT/etc/apt/apt.conf.d/99bioaf-release-upgrade"
+    [ "$(jfield phase)" = rebooting ]
+}
+
+@test "a release-upgrade prompt or a stall pauses for attention and never kills the upgrader" {
+    FAKE_UPGRADE_PROMPT=1 step upgrade op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield phase)" = paused_needs_attention ]
+    [ "$(jfield reason)" = upgrade_prompt ]
+    journal set op-1 phase upgrading
+    : > "$CALL_LOG"
+    FAKE_UPGRADE_SLEEP=6 HM_UPGRADE_STALL_SECONDS=2 step upgrade op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = upgrade_stalled ]
+    run grep -E '^(kill|pkill) ' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "an upgrader error keeps maintenance after the host may have changed" {
+    FAKE_UPGRADE_STATUS=1 step upgrade op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield phase)" = failed_after_mutation ]
+}
+
+@test "the upgrade refuses when the upgrader would not offer LTS releases" {
+    printf '[DEFAULT]\nPrompt=never\n' > "$ROOT/etc/update-manager/release-upgrades"
+    step upgrade op-1
+    [ "$status" -eq 3 ]
+    run grep -q do-release-upgrade "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+# -- validate, advance, finish ------------------------------------------------------------------------------
+
+quiesced() {
+    step quiesce op-1
+    journal set op-1 phase rebooting
+    : > "$CALL_LOG"
+}
+
+@test "validation on the stage's release, with the same store and images, starts bioAF as the operation" {
+    quiesced
+    os_release 24.04 noble
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -qx 'start op=op-1' "$CALL_LOG"
+    [ "$(jfield phase)" = stage_complete ]
+}
+
+@test "validation on an unexpected release or with Docker down starts nothing" {
+    quiesced
+    step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = os_mismatch ]
+    run grep -q '^start' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    os_release 24.04 noble
+    journal set op-1 phase rebooting
+    FAKE_DOCKER_ACTIVE=no step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = docker_unavailable ]
+}
+
+@test "validation refuses a changed image store or data-root, or missing pinned images" {
+    quiesced
+    os_release 24.04 noble
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlay2","DriverStatus":[],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = image_store_changed ]
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/data/docker"}' > "$FAKE_STATE/docker-info"
+    journal set op-1 phase rebooting
+    step validate op-1
+    [ "$(jfield reason)" = data_root_changed ]
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    journal set op-1 phase rebooting
+    FAKE_IMAGES=no step validate op-1
+    [ "$(jfield reason)" = pinned_images_missing ]
+}
+
+@test "validation re-enables Docker's repository for the new release only" {
+    quiesced
+    os_release 24.04 noble
+    printf '# deb [arch=amd64] https://download.docker.com/linux/ubuntu jammy stable # disabled on upgrade to noble\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -qx 'deb \[arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg\] https://download.docker.com/linux/ubuntu noble stable' \
+        "$ROOT/etc/apt/sources.list.d/docker.list"
+}
+
+@test "a failed application start after the upgrade keeps maintenance with services stopped" {
+    quiesced
+    os_release 24.04 noble
+    FAKE_READY=fail step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield phase)" = failed_after_mutation ]
+    grep -q 'compose .* stop nginx' "$CALL_LOG"
+}
+
+@test "advance moves to the next stage, and reports when there is none" {
+    journal set op-1 phase stage_complete
+    step advance op-1
+    [ "$status" -eq 0 ]
+    [ "$(jfield stage)" = 26.04 ]
+    journal set op-1 phase stage_complete
+    step advance op-1
+    [ "$status" -eq 3 ]
+}
+
+@test "finish restores prior services and holds, reopens admission, and closes the journal" {
+    printf 'docker-ce\n' > "$FAKE_STATE/held"
+    step quiesce op-1
+    step prereq op-1
+    : > "$CALL_LOG"
+    : > "$ROOT/etc/apt/apt.conf.d/99bioaf-release-upgrade"
+    journal set op-1 phase stage_complete
+    step finish op-1
+    [ "$status" -eq 0 ]
+    grep -q '^systemctl start apt-daily.timer apt-daily-upgrade.timer bioaf-update-agent' "$CALL_LOG"
+    run grep -q 'apt-mark unhold docker-ce$' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    grep -q '^apt-mark unhold' "$CALL_LOG"
+    [ ! -e "$ROOT/etc/apt/apt.conf.d/99bioaf-release-upgrade" ]
+    [ "$(jfield phase)" = completed ]
+    [ ! -e "$CHECKOUT/update-gate/work-node-launch.closed" ]
+}
