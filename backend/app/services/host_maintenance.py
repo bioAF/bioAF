@@ -136,23 +136,27 @@ def read_status(now: datetime | None = None) -> HostStatus:
 
 
 # The only requests the backend may write for the host agent (scripts/update_host_io.py runs each by name).
-HOST_OPERATIONS = frozenset(
-    {
+# The request file is named from this table's value, never from the caller's text.
+HOST_OPERATIONS = {
+    name: name
+    for name in (
         "host-os-status",
         "host-updates-by-bioaf",
         "host-updates-by-organization",
         "host-maintenance-keygen",
         "host-maintenance-enroll",
-    }
-)
+    )
+}
 
 
 def request_operation(operation: str) -> None:
     """Write one fixed, argument-free host operation request for the host agent."""
     from app.config import settings
 
-    if operation not in HOST_OPERATIONS:
+    known = HOST_OPERATIONS.get(operation)
+    if known is None:
         raise ValueError(f"not a host operation: {operation!r}")
+    operation = known
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     name = f"{operation}-{stamp}-{secrets.token_hex(4)}.json"
     path = os.path.join(settings.update_requests_dir, name)

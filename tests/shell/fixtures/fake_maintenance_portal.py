@@ -12,7 +12,6 @@ import base64
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -68,13 +67,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        name = os.path.basename(self.path)
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.startswith("."):
-            self.send_response(400)
+        # Only the two upload addresses the tests use; the stored name never comes from the request.
+        stored = {"/upload/bin": "upload-bin", "/upload/json": "upload-json"}.get(self.path)
+        if stored is None:
+            self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        open(os.path.join(DIR, "upload-" + name), "wb").write(body)
+        open(os.path.join(DIR, stored), "wb").write(body)
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
