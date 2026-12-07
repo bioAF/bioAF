@@ -135,6 +135,9 @@ class Operation:
     vm_action_done: bool = False
     vm_start_requested: bool = False
     coordinator_attempt: int = 0
+    # When a tick last saved this operation, and whether its coordinator execution reported giving up.
+    last_tick_at: str | None = None
+    coordinator_stopped: bool = False
     lease_owner: str | None = None
     lease_until: str | None = None
     snapshots: list[dict] = field(default_factory=list)

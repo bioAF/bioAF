@@ -101,8 +101,8 @@ def _pem(public_key) -> str:
 def setup():
     agent_key = Ed25519PrivateKey.generate()
     portal_key = Ed25519PrivateKey.generate()
-    store = MemoryStore()
     clock = Clock()
+    store = MemoryStore(now=clock)
     identities = {"good-identity": "instance-123"}
     started_executions = []
     app = portal.Portal(
@@ -623,3 +623,167 @@ def test_a_resume_whose_start_timed_out_after_the_coordinator_began_is_kept(setu
     resumed = app.resume("admin@lab.org", stuck)
     assert resumed["state"] == "validate"
     assert store.get_operation(stuck)["state"] == "validate"
+
+
+# -- Retention and Restore never act on the same recovery point ------------------------------------------------
+
+
+def old_points(store, clock):
+    old = (clock() - datetime.timedelta(days=90)).isoformat()
+    mid = (clock() - datetime.timedelta(days=45)).isoformat()
+    for pid, at in (("rp-old", old), ("rp-mid", mid)):
+        store.add_recovery_point(
+            {
+                "id": pid,
+                "operation_id": "op-x",
+                "stage": "24.04",
+                "created_at": at,
+                "locked_until": at,
+                "disks": [{"disk": "d1", "device": "sda", "boot": True, "snapshot": f"s-{pid}"}],
+            }
+        )
+
+
+def test_cleanup_does_not_run_while_a_restore_owns_the_installation(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    old_points(store, clock)
+    deleted = []
+    app.context.provider.delete_snapshot = deleted.append
+    app.restore("admin@lab.org", point_id="rp-old", confirm=True)
+    assert app.cleanup()["deleted"] == []
+    assert deleted == [] and store.get_recovery_point("rp-old") is not None
+
+
+def test_a_restore_requested_while_cleanup_runs_is_refused(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    old_points(store, clock)
+    refused = []
+
+    def delete(snapshot_id):
+        try:
+            app.restore("admin@lab.org", point_id="rp-old", confirm=True)
+        except portal.Conflict as exc:
+            refused.append(str(exc))
+
+    app.context.provider.delete_snapshot = delete
+    assert app.cleanup()["deleted"] == ["rp-old"]
+    assert refused and store.open_operation() is None
+
+
+def test_a_restore_whose_point_was_deleted_before_it_was_admitted_changes_nothing(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    old_points(store, clock)
+    app.context.provider.delete_snapshot = lambda snapshot_id: None
+    real = store.get_recovery_point
+    calls = []
+
+    def get_point(point_id):
+        point = real(point_id)
+        if not calls:
+            calls.append(point_id)
+            app.cleanup()  # runs between Restore reading the point and claiming the Installation
+        return point
+
+    store.get_recovery_point = get_point
+    with pytest.raises(portal.Conflict):
+        app.restore("admin@lab.org", point_id="rp-old", confirm=True)
+    assert store.open_operation() is None
+    assert app.started_executions == []
+
+
+def test_an_abandoned_cleanup_claim_expires(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    store.admit_operation(
+        {"id": "retention-dead", "kind": "retention", "state": "retaining", "expires_at": "2020-01-01T00:00:00+00:00"}
+    )
+    assert store.open_operation() is None
+    app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+
+
+# -- A coordinator that stops never strands an operation ---------------------------------------------------------
+
+
+def running_operation(app, store, state="stopping_vm"):
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")["id"]
+    record, generation = store.load_operation(started)
+    record["state"], record["stages"], record["stage"] = state, ["24.04", "26.04"], "24.04"
+    record["last_tick_at"] = app.now().isoformat()
+    store.save_operation(record, generation)
+    return started
+
+
+def test_a_coordinator_that_gave_up_leaves_an_operation_the_administrator_can_resume(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    op_id = running_operation(app, store)
+    assert app.coordinator_failed(op_id, attempt=1) == {"state": "stopping_vm", "done": True}
+    status = app.status("admin@lab.org")["operation"]
+    assert status["state"] == "stopping_vm" and status["coordinator_stopped"] is True
+    assert app.tick(op_id, attempt=1)["done"] is True  # the stopped execution does nothing more
+    resumed = app.resume("admin@lab.org", op_id)
+    assert resumed["state"] == "stopping_vm" and resumed["coordinator_attempt"] == 2
+    assert app.started_executions[-1] == (op_id, 2)
+    assert app.tick(op_id, attempt=2)["state"] != "stopping_vm"
+
+
+def test_a_failure_report_from_a_superseded_execution_is_ignored(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    op_id = running_operation(app, store)
+    app.coordinator_failed(op_id, attempt=0)
+    assert store.get_operation(op_id).get("coordinator_stopped") is not True
+
+
+def test_an_operation_whose_coordinator_vanished_silently_can_be_restored_over(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    op_id = running_operation(app, store)
+    store.add_recovery_point(
+        {
+            "id": "rp-1",
+            "operation_id": op_id,
+            "stage": "24.04",
+            "created_at": T0.isoformat(),
+            "disks": [{"disk": "d1", "device": "sda", "boot": True, "snapshot": "s1"}],
+        }
+    )
+    with pytest.raises(portal.Conflict):
+        app.restore("admin@lab.org", point_id="rp-1", confirm=True)
+    clock.now = T0 + portal.STRANDED_AFTER + datetime.timedelta(seconds=1)
+    restore = app.restore("admin@lab.org", point_id="rp-1", confirm=True)
+    assert store.open_operation()["id"] == restore["id"]
+    assert store.get_operation(op_id)["state"] == "restored_over"
+
+
+def test_a_running_operation_cannot_be_resumed_out_from_under_its_coordinator(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    op_id = running_operation(app, store)
+    with pytest.raises(portal.Conflict):
+        app.resume("admin@lab.org", op_id)
+
+
+def test_a_running_cleanup_is_invisible_to_the_agent_and_never_treated_as_stranded(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    old_points(store, clock)
+    clock.now = T0
+    store.admit_operation(
+        {
+            "id": "retention-live",
+            "kind": "retention",
+            "state": "retaining",
+            "created_at": (T0 - datetime.timedelta(minutes=12)).isoformat(),
+            "expires_at": (T0 + datetime.timedelta(minutes=3)).isoformat(),
+        }
+    )
+    assert poll(app, agent_key, clock) == {}
+    assert app.status("admin@lab.org")["operation"] is None
+    with pytest.raises(portal.Conflict):
+        app.restore("admin@lab.org", point_id="rp-old", confirm=True)
+    with pytest.raises((portal.Conflict, portal.NotFound)):
+        app.resume("admin@lab.org", "retention-live")

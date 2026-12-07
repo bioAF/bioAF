@@ -42,6 +42,12 @@ COMMAND_ID = re.compile(r"[0-9a-f]{32}")
 # Longer than one tick can take (a Compute Engine operation is waited for up to 15 minutes); renewed at
 # each save, so a tick that died is taken over once its lease runs out.
 LEASE = datetime.timedelta(minutes=20)
+# Ticks come every 30 seconds while a coordinator runs. An open operation with no tick for this long, and no
+# live lease, has lost its coordinator (cancelled, timed out, or ended without reporting): it is stranded,
+# and the administrator may resume it in place or restore over it.
+STRANDED_AFTER = datetime.timedelta(minutes=10)
+# How long a retention pass may hold the Installation before its claim lapses (renewed per deletion).
+RETENTION_CLAIM = datetime.timedelta(minutes=15)
 
 
 class Unauthorized(Exception):
@@ -167,7 +173,7 @@ class Portal:
                 record["agent_boot_id"] = boot
 
         self.store.update_installation(seen)
-        record = self.store.open_operation()
+        record = self._open_maintenance()
         if record is None:
             return {}
         pending = op_mod.Operation.from_dict(record).pending
@@ -190,7 +196,7 @@ class Portal:
     def agent_ack(self, headers: dict, raw: bytes) -> dict:
         installation = self._installation()
         body = self._authenticate("/agent/ack", headers, raw, installation.get("agent_public_key"))
-        record = self.store.open_operation()
+        record = self._open_maintenance()
         command_id = body.get("command_id")
         if record is None or not isinstance(command_id, str) or not COMMAND_ID.fullmatch(command_id):
             return {"accepted": False}
@@ -224,11 +230,11 @@ class Portal:
         before each cloud action (``Context.checkpoint``) and at the end, each save conditional on the last.
         """
         record, generation = self.store.load_operation(operation_id)
-        if record is None:
+        if record is None or record.get("kind") == "retention":
             raise NotFound(operation_id)
         if attempt is not None and attempt != record.get("coordinator_attempt", 0):
             return {"state": record["state"], "done": True, "superseded": True}
-        if record["state"] in op_mod.TERMINAL:
+        if record["state"] in op_mod.TERMINAL or record.get("coordinator_stopped"):
             return {"state": record["state"], "done": True}
         now = self.now()
         lease_until = record.get("lease_until")
@@ -241,6 +247,7 @@ class Portal:
 
         def save(current: op_mod.Operation) -> None:
             current.lease_owner, current.lease_until = owner, (self.now() + LEASE).isoformat()
+            current.last_tick_at = self.now().isoformat()
             data = current.to_dict()
             saved["generation"] = self.store.save_operation(data, saved["generation"])
             saved["record"] = data
@@ -275,8 +282,44 @@ class Portal:
         for point in op.recovery_points:
             self.store.add_recovery_point(point)
         op.lease_owner, op.lease_until = None, None
+        op.last_tick_at = self.now().isoformat()
         self.store.save_operation(op.to_dict(), saved["generation"])
         return {"state": op.state, "done": op.state in op_mod.TERMINAL}
+
+    def coordinator_failed(self, operation_id: str, attempt: int | None = None) -> dict:
+        """The coordinator execution is ending without finishing (retries exhausted or its bound reached).
+        The operation keeps its state and is marked as having no coordinator, so the administrator can
+        Resume it in place or Restore over it. A report from a superseded execution changes nothing."""
+        record, generation = self.store.load_operation(operation_id)
+        if record is None or record.get("kind") == "retention":
+            raise NotFound(operation_id)
+        current = attempt is None or attempt == record.get("coordinator_attempt", 0)
+        if current and record["state"] not in op_mod.TERMINAL:
+            record["coordinator_stopped"] = True
+            record["lease_owner"], record["lease_until"] = None, None
+            try:
+                self.store.save_operation(record, generation)
+            except PreconditionFailed:
+                pass  # changed meanwhile (a Resume, or a tick still finishing): that state stands
+        return {"state": record["state"], "done": True}
+
+    def _open_maintenance(self) -> dict | None:
+        """The open maintenance operation, if any (a retention pass's claim is not one)."""
+        record = self.store.open_operation()
+        return None if record is None or record.get("kind") == "retention" else record
+
+    def _stranded(self, record: dict) -> bool:
+        """An open operation no coordinator is advancing."""
+        if record.get("kind") == "retention" or record["state"] in op_mod.TERMINAL:
+            return False
+        if record.get("coordinator_stopped"):
+            return True
+        now = self.now()
+        lease_until = record.get("lease_until")
+        if lease_until and datetime.datetime.fromisoformat(lease_until) > now:
+            return False
+        last = record.get("last_tick_at") or record.get("created_at")
+        return bool(last) and now - datetime.datetime.fromisoformat(last) > STRANDED_AFTER
 
     def cleanup(self) -> dict:
         """Daily retention pass (its own, narrower identity in deployment): delete only eligible points."""
@@ -303,9 +346,13 @@ class Portal:
             "enrollment": installation.get("enrollment"),
             "agent_last_seen": installation.get("agent_last_seen"),
             "operation": None
-            if record is None
+            if record is None or record.get("kind") == "retention"
             else {
-                k: record.get(k) for k in ("id", "kind", "target", "stage", "state", "reason", "since", "requested_by")
+                **{
+                    k: record.get(k)
+                    for k in ("id", "kind", "target", "stage", "state", "reason", "since", "requested_by")
+                },
+                "coordinator_stopped": self._stranded(record),
             },
             "recovery_points": [
                 {"id": p["id"], "stage": p.get("stage"), "created_at": p["created_at"]}
@@ -356,12 +403,19 @@ class Portal:
     def resume(self, email: str, operation_id: str) -> dict:
         self._admin(email)
         record, generation = self.store.load_operation(operation_id)
-        if record is None:
+        if record is None or record.get("kind") == "retention":
             raise NotFound(operation_id)
-        try:
-            op = op_mod.resume(op_mod.Operation.from_dict(record), now=self.now())
-        except op_mod.NotAllowed:
-            raise Conflict("this step cannot be retried; restore a recovery point instead") from None
+        if self._stranded(record):
+            # No coordinator is advancing it: start a new one where it stopped. Every state is safe to enter
+            # again (each cloud action is idempotent and recorded first; host steps are matched by identity).
+            op = op_mod.Operation.from_dict(record)
+            op.coordinator_stopped = False
+            op.lease_owner, op.lease_until = None, None
+        else:
+            try:
+                op = op_mod.resume(op_mod.Operation.from_dict(record), now=self.now())
+            except op_mod.NotAllowed:
+                raise Conflict("this step cannot be retried; restore a recovery point instead") from None
         # Each coordinator execution is one attempt with its own name; an earlier execution stops itself.
         op.coordinator_attempt = record.get("coordinator_attempt", 0) + 1
         try:
@@ -388,7 +442,7 @@ class Portal:
         if not confirm:
             raise Conflict("confirm that bioAF's database and server settings go back to this recovery point")
         current = self.store.open_operation()
-        if current is not None and current["state"] != "needs_attention":
+        if current is not None and current["state"] != "needs_attention" and not self._stranded(current):
             raise Conflict("another maintenance operation is in progress")
         op = op_mod.new_operation(
             f"op-{secrets.token_hex(6)}",
@@ -406,15 +460,25 @@ class Portal:
             admitted = self.store.admit_operation(op.to_dict(), replacing=replaced)
         except Busy:
             raise Conflict("another maintenance operation is in progress") from None
+        # Retention cannot run while this operation holds the Installation, but it may have deleted the point
+        # between the read above and the claim: check again now that nothing else can.
+        if self.store.get_recovery_point(point_id) is None:
+            record = op.to_dict()
+            record["state"], record["reason"] = "refused", "recovery_point_gone"
+            self.store.save_operation(record, admitted)
+            if replaced is not None:
+                self.store.reactivate(replaced, replacing=op.id)
+            raise Conflict("that recovery point no longer exists; choose another")
         if replaced is None:
             return self._launch(op, admitted)
-        # The operation that needs attention ends here; Restore takes over the host.
+        # The operation that needs attention (or lost its coordinator) ends here; Restore takes over the host.
         stuck, generation = self.store.load_operation(replaced)
+        prior_state = stuck["state"]
         stuck["state"] = "restored_over"
         stuck_generation = self.store.save_operation(stuck, generation)
 
         def put_back() -> None:
-            stuck["state"] = "needs_attention"
+            stuck["state"] = prior_state
             self.store.save_operation(stuck, stuck_generation)
             self.store.reactivate(replaced, replacing=op.id)
 
@@ -431,18 +495,45 @@ class Retention:
         self.store, self.provider, self.now = store, provider, now
 
     def cleanup(self) -> dict:
+        """Delete eligible recovery points while holding the Installation, the same create-only claim every
+        maintenance operation takes. So no Restore can select a point while retention may delete it, and
+        retention never runs while any operation (including one that needs attention) is open."""
         from bioaf_maintenance import retention
 
-        operations = [o for o in [self.store.open_operation()] if o]
-        eligible = retention.eligible(self.store.list_recovery_points(), operations=operations, now=self.now())
-        deleted = []
-        for point_id in eligible:
-            point = self.store.get_recovery_point(point_id)
+        now = self.now()
+        claim = {
+            "id": f"retention-{secrets.token_hex(6)}",
+            "kind": "retention",
+            "state": "retaining",
+            "created_at": now.isoformat(),
+            "expires_at": (now + RETENTION_CLAIM).isoformat(),
+        }
+        try:
+            generation = self.store.admit_operation(claim)
+        except Busy:
+            return {"deleted": [], "skipped": "maintenance in progress"}
+        deleted: list[str] = []
+        try:
+            eligible = retention.eligible(self.store.list_recovery_points(), operations=[], now=now)
+            for point_id in eligible:
+                # Renew the claim before each deletion; if it was lost (it lapsed and someone took over), stop.
+                claim["expires_at"] = (self.now() + RETENTION_CLAIM).isoformat()
+                try:
+                    generation = self.store.save_operation(claim, generation)
+                except PreconditionFailed:
+                    break
+                point = self.store.get_recovery_point(point_id)
+                try:
+                    for disk in (point or {}).get("disks", []):
+                        self.provider.delete_snapshot(disk["snapshot"])
+                except Exception:  # noqa: BLE001 - keep the record; the next pass retries
+                    continue
+                self.store.delete_recovery_point(point_id)
+                deleted.append(point_id)
+        finally:
+            claim["state"] = "completed"
             try:
-                for disk in (point or {}).get("disks", []):
-                    self.provider.delete_snapshot(disk["snapshot"])
-            except Exception:  # noqa: BLE001 - keep the record; the next pass retries
-                continue
-            self.store.delete_recovery_point(point_id)
-            deleted.append(point_id)
+                self.store.save_operation(claim, generation)
+            except PreconditionFailed:
+                pass
         return {"deleted": deleted}

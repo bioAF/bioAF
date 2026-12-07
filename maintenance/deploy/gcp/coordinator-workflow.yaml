@@ -1,8 +1,9 @@
 # bioAF host maintenance coordinator (dec-sec step 00), GCP Workflows.
-# Runs as the dedicated maintenance service account. One execution per maintenance operation: it calls the
+# Runs as the dedicated maintenance service account. One execution per coordinator attempt: it calls the
 # coordinator service's tick (Cloud Run, IAM invoker = this service account only) every 30 seconds until the
 # operation is finished. All decisions live in the portal's state machine; this loop only keeps it moving,
-# independently of the application VM and of any browser.
+# independently of the application VM and of any browser. If the loop gives up (retries exhausted or its
+# bound reached), it reports that first, so the operation is left resumable instead of stranded.
 main:
   params: [args]
   steps:
@@ -12,39 +13,66 @@ main:
           # Each Resume starts a new attempt; a tick from an older attempt is told to stop.
           - attempt: ${args.attempt}
           - tick_url: ${args.coordinator_url + "/coordinator/tick"}
+          - failed_url: ${args.coordinator_url + "/coordinator/failed"}
           - ticks: 0
           # 30 s per tick: a little over 40 hours, past the longest supported two-stage upgrade with reboots.
           - max_ticks: 5000
-    - tick:
+    - run:
         try:
-          call: http.post
-          args:
-            url: ${tick_url}
-            body:
-              operation_id: ${operation_id}
-              attempt: ${attempt}
-            auth:
-              type: OIDC
-            timeout: 120
-          result: answer
-        retry:
-          predicate: ${http.default_retry_predicate}
-          max_retries: 6
-          backoff:
-            initial_delay: 5
-            max_delay: 120
-            multiplier: 2
-    - count:
-        assign:
-          - ticks: ${ticks + 1}
-    - finished:
-        switch:
-          - condition: ${answer.body.done == true}
-            return: ${answer.body}
-          - condition: ${ticks >= max_ticks}
-            raise: "maintenance operation did not finish within the coordinator's bound"
-    - wait:
-        call: sys.sleep
-        args:
-          seconds: 30
-        next: tick
+          steps:
+            - tick:
+                try:
+                  call: http.post
+                  args:
+                    url: ${tick_url}
+                    body:
+                      operation_id: ${operation_id}
+                      attempt: ${attempt}
+                    auth:
+                      type: OIDC
+                    timeout: 120
+                  result: answer
+                retry:
+                  predicate: ${http.default_retry_predicate}
+                  max_retries: 6
+                  backoff:
+                    initial_delay: 5
+                    max_delay: 120
+                    multiplier: 2
+            - count:
+                assign:
+                  - ticks: ${ticks + 1}
+            - finished:
+                switch:
+                  - condition: ${answer.body.done == true}
+                    return: ${answer.body}
+                  - condition: ${ticks >= max_ticks}
+                    raise: "maintenance operation did not finish within the coordinator's bound"
+            - wait:
+                call: sys.sleep
+                args:
+                  seconds: 30
+                next: tick
+        except:
+          as: error
+          steps:
+            - report:
+                try:
+                  call: http.post
+                  args:
+                    url: ${failed_url}
+                    body:
+                      operation_id: ${operation_id}
+                      attempt: ${attempt}
+                    auth:
+                      type: OIDC
+                    timeout: 60
+                retry:
+                  predicate: ${http.default_retry_predicate}
+                  max_retries: 10
+                  backoff:
+                    initial_delay: 5
+                    max_delay: 300
+                    multiplier: 2
+            - stop:
+                raise: ${error}

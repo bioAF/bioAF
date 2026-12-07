@@ -259,9 +259,11 @@ def admin(event, context):  # pragma: no cover
 
 def coordinator(event, context):  # pragma: no cover
     attempt = event.get("attempt")
-    return _portal("coordinator").portal.tick(
-        str(event.get("operation_id", "")), attempt=attempt if isinstance(attempt, int) else None
-    )
+    attempt = attempt if isinstance(attempt, int) and not isinstance(attempt, bool) else None
+    portal = _portal("coordinator").portal
+    if event.get("failed") is True:
+        return portal.coordinator_failed(str(event.get("operation_id", "")), attempt=attempt)
+    return portal.tick(str(event.get("operation_id", "")), attempt=attempt)
 
 
 def cleanup(event, context):  # pragma: no cover - runs as the separate cleanup role

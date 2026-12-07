@@ -31,7 +31,7 @@ MAX_BODY = 64 * 1024
 ROUTES = {
     "agent": {("GET", "/agent/keys"), ("POST", "/agent/register"), ("POST", "/agent/poll"), ("POST", "/agent/ack")},
     "admin": {("GET", "/api/status"), ("POST", "/api/start"), ("POST", "/api/resume"), ("POST", "/api/restore")},
-    "coordinator": {("POST", "/coordinator/tick")},
+    "coordinator": {("POST", "/coordinator/tick"), ("POST", "/coordinator/failed")},
     # Retention cleanup runs as its own identity, the only one allowed to delete recovery snapshots.
     "cleanup": {("POST", "/coordinator/cleanup")},
 }
@@ -94,6 +94,8 @@ class Router:
                 attempt = body.get("attempt")
                 if attempt is not None and (not isinstance(attempt, int) or isinstance(attempt, bool)):
                     return 400, {"detail": "bad request"}
+                if path == "/coordinator/failed":
+                    return 200, self.portal.coordinator_failed(str(body.get("operation_id", "")), attempt=attempt)
                 return 200, self.portal.tick(str(body.get("operation_id", "")), attempt=attempt)
             if not identity:
                 return 401, {"detail": "sign in to the maintenance portal"}

@@ -33,8 +33,16 @@ class Busy(Exception):
     """Another operation is open, or the record kept changing under us."""
 
 
-def is_open(record: dict | None) -> bool:
-    return bool(record) and (record["state"] not in TERMINAL or record["state"] == "needs_attention")
+def is_open(record: dict | None, now: datetime.datetime | None = None) -> bool:
+    """Whether a record holds the Installation. A retention claim holds it only until it expires, so a
+    cleanup that died never blocks maintenance for long."""
+    if not record:
+        return False
+    if record.get("kind") == "retention":
+        expires = record.get("expires_at")
+        current = now or datetime.datetime.now(datetime.timezone.utc)
+        return record["state"] == "retaining" and bool(expires) and datetime.datetime.fromisoformat(expires) > current
+    return record["state"] not in TERMINAL or record["state"] == "needs_attention"
 
 
 class Blobs(Protocol):
@@ -71,8 +79,9 @@ def _encode(record: dict) -> bytes:
 
 
 class ObjectStore:
-    def __init__(self, blobs: Blobs) -> None:
+    def __init__(self, blobs: Blobs, now: Callable[[], datetime.datetime] | None = None) -> None:
         self.blobs = blobs
+        self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
 
     def _get(self, name: str) -> dict | None:
         data, _ = self.blobs.get(name)
@@ -131,7 +140,7 @@ class ObjectStore:
         pointer, pointer_generation = self._load(ACTIVE)
         if pointer:
             current = self.get_operation(pointer["operation_id"])
-            if is_open(current) and pointer["operation_id"] != replacing:
+            if is_open(current, self.now()) and pointer["operation_id"] != replacing:
                 raise Busy(pointer["operation_id"])
         name = f"operations/{record['id']}.json"
         generation = self.blobs.put(name, _encode(record), if_generation=0)
@@ -154,7 +163,7 @@ class ObjectStore:
         if not pointer:
             return None
         record = self.get_operation(pointer["operation_id"])
-        return record if is_open(record) else None
+        return record if is_open(record, self.now()) else None
 
     # -- Agent results -----------------------------------------------------------------------------------
 

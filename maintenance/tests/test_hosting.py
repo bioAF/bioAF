@@ -346,3 +346,29 @@ def test_contention_in_the_store_is_a_retryable_conflict_not_a_server_error():
     router = hosting.Router(Contended(), mode="admin")
     code, body = call(router, "POST", "/api/start", b'{"kind": "os_upgrade", "target": "26.04"}', identity="a@b.c")
     assert code == 409 and "try again" in body["detail"]
+
+
+def test_a_coordinator_that_gives_up_reports_it_on_both_clouds():
+    wf = (ROOT / "deploy" / "gcp" / "coordinator-workflow.yaml").read_text()
+    assert "/coordinator/failed" in wf and "except:" in wf
+    sm = json.loads((ROOT / "deploy" / "aws" / "coordinator-state-machine.json").read_text())
+    states = sm["States"]
+    assert states["Tick"]["Catch"][0]["Next"] == "ReportFailure"
+    report = states["ReportFailure"]
+    assert report["Parameters"]["Payload"]["failed"] is True
+    assert report["Parameters"]["Payload"]["attempt.$"] == "$.attempt"
+    assert any(c.get("Next") == "ReportFailure" for c in states["Finished"]["Choices"])
+    assert report["Next"] == "TooLong" or states[report["Next"]]["Type"] == "Fail"
+
+
+def test_the_coordinator_mode_routes_failure_reports():
+    seen = []
+
+    class P(FakePortal):
+        def coordinator_failed(self, operation_id, attempt=None):
+            seen.append((operation_id, attempt))
+            return {"state": "stopping_vm", "done": True}
+
+    router = hosting.Router(P(), mode="coordinator")
+    assert call(router, "POST", "/coordinator/failed", b'{"operation_id": "op-1", "attempt": 3}')[0] == 200
+    assert seen == [("op-1", 3)]

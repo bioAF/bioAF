@@ -15,5 +15,5 @@ __all__ = ["TERMINAL", "MemoryStore", "Store"]
 
 
 class MemoryStore(ObjectStore):
-    def __init__(self) -> None:
-        super().__init__(MemoryBlobs())
+    def __init__(self, now=None) -> None:
+        super().__init__(MemoryBlobs(), now)
