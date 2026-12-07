@@ -90,8 +90,9 @@ async def test_evidence_after_must_match_evidence_before():
     assert evidence.compare(before, json.loads(json.dumps(before))) == []
     after = dict(before, tables={"samples": {"count": 2, "checksum": "b"}}, keyring="failed", storage="failed")
     assert evidence.compare(before, after) == ["tables:samples", "keyring", "storage"]
-    # Something that could not be checked before is not required after.
-    assert evidence.compare(dict(before, work_nodes="unavailable"), dict(before, work_nodes="failed")) == []
+    # Something that could not be checked here (simulated compute) is not required after; a failure always is.
+    assert evidence.compare(dict(before, work_nodes="unavailable"), dict(before, work_nodes="unavailable")) == []
+    assert evidence.compare(dict(before, work_nodes="unavailable"), dict(before, work_nodes="failed")) == ["work_nodes"]
 
 
 async def test_the_cli_prints_evidence_and_compares_it(session, admin_user, monkeypatch, capsys):
@@ -117,3 +118,32 @@ async def test_the_cli_prints_evidence_and_compares_it(session, admin_user, monk
     changed["tables"] = {**recorded["tables"], "organizations": {"count": 0, "checksum": "x"}}
     assert await cli.run(["evidence-compare", "op-1", json.dumps(changed)]) == cli.EX_HELD
     assert "tables:organizations" in capsys.readouterr().out
+
+
+async def test_a_failed_check_is_never_an_acceptable_baseline_or_result():
+    healthy = {"tables": {}, "keyring": "ok", "storage": "ok", "work_nodes": "ok"}
+    for item in ("keyring", "storage", "work_nodes"):
+        broken = dict(healthy, **{item: "failed"})
+        assert item in evidence.compare(broken, broken)
+        assert item in evidence.compare(healthy, broken)
+        assert evidence.baseline_problems(broken) == [item]
+    assert evidence.baseline_problems(healthy) == []
+    assert evidence.baseline_problems(dict(healthy, keyring="none_stored", work_nodes="unavailable")) == []
+
+
+async def test_the_cli_refuses_a_baseline_with_a_failed_check(session, admin_user, monkeypatch, capsys):
+    from app.cli import host_maintenance as cli
+
+    monkeypatch.setattr(evidence, "default_storage", lambda: Storage(fail=True))
+    monkeypatch.setattr(evidence, "default_inventory", _inventory)
+
+    class _Ctx:
+        async def __aenter__(self):
+            return session
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(cli, "_session", lambda: _Ctx())
+    assert await cli.run(["evidence", "op-1"]) == cli.EX_HELD
+    assert "storage" in capsys.readouterr().out

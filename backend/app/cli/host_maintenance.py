@@ -79,6 +79,10 @@ async def _evidence(argv: list[str]) -> int:
         return EX_FAILED
     if recorded is None:
         print(json.dumps(current, sort_keys=True))
+        problems = evidence.baseline_problems(current)
+        if problems:
+            print("Not a usable baseline; these checks failed: " + " ".join(problems), file=sys.stderr)
+            return EX_HELD
         return EX_OK
     problems = evidence.compare(recorded, current)
     print(json.dumps({"match": not problems, "mismatches": problems}, sort_keys=True))

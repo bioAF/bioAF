@@ -141,16 +141,29 @@ def _simulated() -> bool:
     return is_simulated(settings.compute_mode)
 
 
+CHECKS = ("keyring", "storage", "work_nodes")
+
+
+def baseline_problems(recorded: dict) -> list[str]:
+    """Checks that failed when the baseline was taken. Maintenance must not proceed on such a baseline: a
+    failed check proves nothing afterwards, and two failures would otherwise compare equal."""
+    return [item for item in CHECKS if recorded.get(item) not in ("ok", "none_stored", "unavailable")]
+
+
 def compare(before: dict, after: dict) -> list[str]:
-    """What no longer matches, by name. Empty means bioAF serves what it served before maintenance."""
+    """What no longer matches, by name. Empty means bioAF serves what it served before maintenance. A check
+    that failed on either side is a mismatch; one that could not be run before is not required after."""
     problems = []
     before_tables, after_tables = before.get("tables", {}), after.get("tables", {})
     for table in sorted(before_tables):
         if after_tables.get(table) != before_tables[table]:
             problems.append(f"tables:{table}")
-    if before.get("keyring") != after.get("keyring"):
-        problems.append("keyring")
-    for item in ("storage", "work_nodes"):
-        if before.get(item) == "ok" and after.get(item) != "ok":
+    for item in CHECKS:
+        was, now = before.get(item), after.get(item)
+        if item in baseline_problems(before) or now == "failed":
+            problems.append(item)
+        elif item == "keyring" and was != now:
+            problems.append(item)
+        elif item != "keyring" and was == "ok" and now != "ok":
             problems.append(item)
     return problems
