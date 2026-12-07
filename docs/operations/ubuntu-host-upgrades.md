@@ -47,6 +47,9 @@ not recognize is never replaced.
      lets you create or choose the recovery project and its billing account. If your project has no Google
      organization, or recovery administrators are outside it, Google requires one guided step to create a sign-in
      client for the portal; the page links to it and checks it for you.
+   On GCP, setup ends by checking, permission by permission, that bioAF's own server identities cannot reach the
+   recovery project's snapshots, storage, key, secret or coordinator, or act as the maintenance identities. If any
+   check fails, setup stops and names it.
 3. bioAF gives the server the portal address. The maintenance agent registers with the portal and pins its keys.
 4. Sign in to the portal as a recovery administrator. On AWS this is a separate login (email, password and an
    authenticator code); on GCP it is your Google account. At least one recovery administrator is required before
@@ -57,20 +60,26 @@ not recognize is never replaced.
 Start from the portal (or from **Settings > Host Maintenance**, which links to it). Before anything changes:
 
 1. **Checks.** The server's release, architecture, packages, disk space, and any unfinished update or key
-   recovery. Anything missing is listed and nothing changes.
+   recovery. Anything missing is listed and nothing changes. A release upgrade is not offered when Docker is
+   installed from your organization's own package source (a mirror or proxy): bioAF never rewrites that source,
+   and an upgrade needs it moved to the new release. Move it yourself, or switch to Docker's public source, first.
 2. **Notice and drain.** Signed-in users see that maintenance is about to start. New work cannot start; saving
    and stopping work still works. bioAF waits up to 10 minutes for running work to settle. Running Work Nodes,
    notebooks and pipeline runs are listed with the person who owns them; ask them to save and stop, or stop them
    from the list (each stop saves first; a failed save keeps blocking). If work is still running when time is up,
    maintenance does not start and bioAF returns to normal.
-3. **Recovery point.** bioAF backs up the database, stops its services, uploads an encrypted bundle of the
+3. **Recovery point.** bioAF backs up the database, records evidence of what it serves (row counts and checksums
+   of the lab's core records, that stored secrets decrypt, a storage probe, Work Node reachability, the server's
+   SSH host keys and certificate), stops its services, uploads an encrypted bundle of the
    server's keys and settings, stops the VM, snapshots every disk, and protects the snapshots (GCP: they live in
    the recovery project; AWS: a 30-day governance lock). Only when every snapshot is complete and protected does
    the VM start again and the upgrade continue. Otherwise bioAF starts again unchanged.
 4. **Upgrade.** The current release is brought up to date, then Ubuntu's release upgrader runs without
    prompts, keeping changed configuration files. The server reboots.
 5. **Validation.** Before bioAF serves again: the expected Ubuntu release, healthy packages, Docker running with
-   the same image store and data directory, bioAF's images present, then bioAF starts and its health checks pass.
+   the same image store and data directory, bioAF's images present, then bioAF starts, its health checks pass, and
+   the evidence recorded before maintenance matches (and nginx serves the same certificate). If anything differs,
+   bioAF is stopped again and new work stays closed.
 6. From 22.04 the same operation then takes a fresh recovery point and upgrades to 26.04.
 7. **Finish.** Paused timers and the update agent restart, new work is allowed again, and the status refreshes.
 
@@ -94,12 +103,16 @@ The portal shows the step that failed and only the actions that are safe:
 Restore needs a separate confirmation: bioAF's database and server settings go back to the chosen recovery point
 (object-store research data is not rolled back). The coordinator stops the VM, creates disks from the recovery
 point and attaches them to the same VM with the same names, so the address, identity and permissions stay the
-same. The replaced disks are kept for investigation; delete them yourself when you no longer need them.
+same. The replaced disks are kept for investigation; delete them yourself when you no longer need them. Before new
+work is allowed again, the restored server passes the same validation as an upgrade, including the evidence
+comparison. If the coordinator stops before an operation finishes, the portal says so and offers **Resume** (it
+continues where it stopped) or **Restore**.
 
 ## Retention and cost
 
 The newest recovery point is always kept. Older ones are kept for at least 30 days after a newer one exists, and
-while any failed or restoring operation uses them; the coordinator then deletes them. Snapshots, the portal, the
+while any failed or restoring operation uses them; the coordinator then deletes them. Cleanup never runs while any
+maintenance operation is open, and a point it has started deleting is no longer offered for Restore. Snapshots, the portal, the
 coordinator and the key appear as cost categories; where billing data is not available the amount is shown as
 unavailable.
 
