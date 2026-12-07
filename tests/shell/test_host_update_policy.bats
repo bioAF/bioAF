@@ -211,3 +211,17 @@ PY
     [ -f "$(uu_file)" ]
     grep -q '"owner": "bioaf"' "$CHECKOUT/update-status/host-os.json"
 }
+
+@test "a failed removal of bioAF's files keeps bioAF as the owner and reports the failure" {
+    [ "$(id -u)" -ne 0 ] || skip "file permissions do not bind root"
+    # If bioAF's settings could not be removed they still apply, so ownership must not claim the organization.
+    bioaf policy-reconcile
+    [ -f "$(uu_file)" ]
+    chmod 555 "$BIOAF_APT_CONF_DIR"
+    run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-updates-by-organization
+    chmod 755 "$BIOAF_APT_CONF_DIR"
+    [ "$status" -ne 0 ]
+    [ "$(owner)" = bioaf ]
+    [ -f "$(uu_file)" ]
+    grep -q '"owner": "bioaf"' "$CHECKOUT/update-status/host-os.json"
+}

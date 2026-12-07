@@ -39,6 +39,9 @@ RESUMABLE = {
     "refuse_failed": "refusing",
     "restore_validation_failed": "restore_finish",
     "restore_disks_timeout": "restore_disks",
+    # The VM was not stopped: its public address could not be kept. Resume once it is reserved.
+    "restore_address_would_change": "restore_fencing",
+    "restore_address_not_kept": "restore_fencing",
     # Back to the state whose command went unanswered; the same command is delivered again.
     "agent_unresponsive": None,
 }
@@ -389,15 +392,18 @@ def _step(op: Operation, ctx: Context) -> bool:
 
     if state in ("stopping_vm", "restore_fencing"):
         current = p.instance_state().lower()
-        if state == "stopping_vm" and not op.vm_action_done and current == "running":
+        if not op.vm_action_done and current == "running":
             # A stop releases an ephemeral public address, and users reach bioAF by it (or by a DNS name for
-            # it). Nothing has changed yet, so a server whose address cannot be kept is given back unchanged.
+            # it). Nothing has changed yet: before an upgrade the server is given back unchanged; a restore stops
+            # for attention (Resume once the address is reserved) rather than lose the address.
             address = p.public_address()
             if address == "would_change" or (address != "kept" and now - _at(op.since) > VM_TIMEOUT):
-                op.refuse_reason = (
-                    "public_address_would_change" if address == "would_change" else "public_address_not_kept"
-                )
-                _enter(op, "refusing", now)
+                reason = "address_would_change" if address == "would_change" else "address_not_kept"
+                if state == "stopping_vm":
+                    op.refuse_reason = f"public_{reason}"
+                    _enter(op, "refusing", now)
+                else:
+                    _enter(op, "needs_attention", now, f"restore_{reason}")
                 return True
             if address != "kept":
                 return False

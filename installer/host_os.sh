@@ -306,27 +306,43 @@ host_os_policy_release() {
         rm -rf "$work"
         return 1
     fi
+    local status=0
     while IFS=$'\t' read -r identity template dest validate; do
         rendered="$work/$identity.rendered"
         managed_file_render "$identity/v1" "$template" > "$rendered"
         state="$(MF_PRIV="sudo -n" _mf_state "$dest" "$rendered" "")"
         case "$state" in
-            current | known) sudo -n rm -f "$dest" ;;
+            current | known)
+                if ! sudo -n rm -f "$dest" 2>/dev/null || [ -e "$dest" ]; then
+                    red "bioAF's update settings file $dest could not be removed."
+                    status=1
+                fi
+                ;;
         esac
     done < "$work/targets"
     rm -rf "$work"
+    return "$status"
 }
 
 host_updates_by() {
     # host_updates_by <bioaf|organization>: the fixed update-agent operations the backend may request.
     host_python_require || return 1
-    host_os_set_owner "$1" || return 1
-    if [ "$1" = bioaf ]; then
-        host_os_policy_reconcile || true
+    # The organization takes over only once bioAF's own files no longer apply: if they could not be removed,
+    # bioAF stays the owner (its settings are still in effect) and the failure is reported.
+    local status=0
+    if [ "$1" = organization ]; then
+        if host_os_policy_release; then
+            host_os_set_owner organization || status=1
+        else
+            status=1
+        fi
     else
-        host_os_policy_release || true
+        host_os_set_owner "$1" || return 1
+        # A file someone else changed is never overwritten; that shows as the policy state in the status.
+        host_os_policy_reconcile || true
     fi
-    host_os_publish_status
+    host_os_publish_status || status=1
+    return "$status"
 }
 
 cmd_host_os() {

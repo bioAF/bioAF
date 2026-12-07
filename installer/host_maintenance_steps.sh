@@ -278,25 +278,35 @@ store = "containerd" if any(isinstance(p, list) and len(p) == 2 and p[0] == "dri
 print(info.get("ServerVersion") or "", store, info.get("DockerRootDir") or "")'
 }
 
-_hm_package_manager_busy() {
-    # apt, dpkg or an unattended upgrade is changing packages: one of the locks they take is held. Checked
-    # by lock, not by process name (unattended-upgrades' always-running shutdown helper is named like the
-    # upgrader itself). Taking a lock that is free only probes it; it is released at once.
-    sudo -n python3 -I -c '
-import fcntl, os, sys
+_hm_package_manager_state() {
+    # Prints busy | idle | unknown. busy: apt, dpkg or an unattended upgrade holds one of the locks they take.
+    # Checked by lock, not by process name (unattended-upgrades' always-running shutdown helper is named like
+    # the upgrader itself). Taking a lock that is free only probes it; it is released at once. A lock file that
+    # does not exist is not held; one that cannot be opened, or a probe that cannot run, is unknown.
+    local answer
+    answer="$(sudo -n python3 -I -c '
+import errno, fcntl, os, sys
 for path in sys.argv[1:]:
     try:
         fd = os.open(path, os.O_RDWR)
-    except OSError:
+    except FileNotFoundError:
         continue
+    except OSError:
+        print("unknown")
+        sys.exit(0)
     try:
         fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
+        print("busy" if exc.errno in (errno.EAGAIN, errno.EACCES) else "unknown")
         sys.exit(0)
     finally:
         os.close(fd)
-sys.exit(1)' "$(_hm_root /var/lib/dpkg/lock-frontend)" "$(_hm_root /var/lib/dpkg/lock)" \
-        "$(_hm_root /var/lib/apt/lists/lock)" "$(_hm_root /var/cache/apt/archives/lock)" 2>/dev/null
+print("idle")' "$(_hm_root /var/lib/dpkg/lock-frontend)" "$(_hm_root /var/lib/dpkg/lock)" \
+        "$(_hm_root /var/lib/apt/lists/lock)" "$(_hm_root /var/cache/apt/archives/lock)" 2>/dev/null)"
+    case "$answer" in
+        busy | idle) echo "$answer" ;;
+        *) echo unknown ;;
+    esac
 }
 
 _hm_stop_services() {
@@ -372,7 +382,15 @@ hm_step_quiesce() {
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
     stage="$(_hm_get stage)"
     _hm_phase "$operation" quiescing
-    while _hm_package_manager_busy; do
+    while :; do
+        case "$(_hm_package_manager_state)" in
+            idle) break ;;
+            busy) ;;
+            *)
+                echo "Package activity on the server could not be checked, so maintenance did not continue."
+                return "$HM_EX_REFUSED"
+                ;;
+        esac
         if [ "$waited" -ge "$HM_APT_WAIT_SECONDS" ]; then
             echo "A package manager is still running on the server, so maintenance did not continue."
             return "$HM_EX_REFUSED"
@@ -665,9 +683,19 @@ _hm_docker_source() {
     # docker.list.disabled under its "could not be migrated" notice, or removed by the 24.04 upgrader, which
     # keeps only its docker.list.distUpgrade backup) | custom (anything else, including any deb822 .sources
     # file naming Docker: an organization's mirror, proxy or key, never rewritten by bioAF).
-    local dir file content
+    local dir file content src
     dir="$(_hm_root /etc/apt/sources.list.d)"
     file="$dir/docker.list"
+    # Any other active source naming Docker is the organization's, whatever bioAF's own file or leftovers say.
+    for src in "$(_hm_root /etc/apt/sources.list)" "$dir"/*.list; do
+        [ -f "$src" ] && [ "$src" != "$file" ] || continue
+        if grep -qiE '^[[:space:]]*deb(-src)?[[:space:]].*docker' "$src" 2>/dev/null; then echo custom; return 0; fi
+    done
+    for src in "$dir"/*.sources; do
+        [ -f "$src" ] || continue
+        grep -qiE '^[[:space:]]*Enabled:[[:space:]]*no' "$src" 2>/dev/null && continue
+        if grep -qi 'docker' "$src" 2>/dev/null; then echo custom; return 0; fi
+    done
     if [ -e "$file" ]; then
         content="$(cat "$file" 2>/dev/null)"
     elif [ -e "$file.disabled" ]; then
@@ -683,11 +711,7 @@ _hm_docker_source() {
         if [[ "$content" =~ $_HM_BIOAF_DOCKER_LINE ]]; then echo bioaf; else echo custom; fi
         return 0
     fi
-    if grep -lsqiE 'docker' "$dir"/*.sources 2>/dev/null; then
-        echo custom
-    else
-        echo none
-    fi
+    echo none
 }
 
 _hm_docker_repo() {

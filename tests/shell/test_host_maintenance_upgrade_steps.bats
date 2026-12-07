@@ -813,3 +813,69 @@ SRC
     python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["maintenance"]["operation"]; assert m["phase"] == "completed", m' \
         "$CHECKOUT/update-status/host-os.json"
 }
+
+@test "quiesce refuses when the package lock check cannot run" {
+    # Unknown is not idle: without the privileged probe, nothing shows apt or dpkg is not changing packages.
+    stub sudo 'if [ "$1" = -n ]; then shift; fi; [ "$1" = python3 ] && exit 1; "$@"'
+    HM_APT_WAIT_SECONDS=2 step quiesce op-1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"could not be checked"* ]]
+    run grep -E 'compose .* stop' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "quiesce refuses when a package lock cannot be opened" {
+    [ "$(id -u)" -ne 0 ] || skip "file permissions do not bind root"
+    mkdir -p "$ROOT/var/lib/dpkg"
+    : > "$ROOT/var/lib/dpkg/lock-frontend"
+    chmod 000 "$ROOT/var/lib/dpkg/lock-frontend"
+    HM_APT_WAIT_SECONDS=2 step quiesce op-1
+    chmod 644 "$ROOT/var/lib/dpkg/lock-frontend"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"could not be checked"* ]]
+}
+
+@test "a stale bioAF backup does not outrank an organization's active Docker source" {
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+    printf 'Types: deb\nURIs: https://mirror.corp.example/docker\nSuites: noble\nComponents: stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/corp-docker.sources"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list" ]
+}
+
+@test "an organization's Docker line in another .list file also makes the source the organization's" {
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+    printf 'deb https://mirror.corp.example/docker noble stable\n' > "$ROOT/etc/apt/sources.list.d/corp.list"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list" ]
+}
+
+@test "a disabled deb822 file naming Docker is not an active source" {
+    # The 22.04 -> 24.04 upgrader leaves disabled .sources files behind for other repositories.
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+    printf 'Enabled: no\nTypes: deb\nURIs: https://mirror.corp.example/docker\nSuites: jammy\nComponents: stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/old-docker.sources"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -q 'download.docker.com/linux/ubuntu noble stable' "$ROOT/etc/apt/sources.list.d/docker.list"
+}

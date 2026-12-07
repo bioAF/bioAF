@@ -37,6 +37,7 @@ class FakeProvider:
         self.protected: set[str] = set()
         self.fail_snapshot = False
         self.fail_protect = False
+        self.address_checks: list[int] = []
 
     def instance_state(self):
         return self.state
@@ -47,7 +48,7 @@ class FakeProvider:
 
     def public_address(self):
         answers = self.address if isinstance(self.address, list) else [self.address]
-        self.calls.append("address")
+        self.address_checks.append(len(self.calls))  # how many provider calls had happened by then
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
     def stop_instance(self):
@@ -535,7 +536,7 @@ def test_the_vm_stops_only_once_its_address_is_kept(ctx):
     drive(op, ctx, {})
     assert op.state == "completed"
     first_stop = ctx.provider.calls.index("stop")
-    assert ctx.provider.calls[:first_stop].count("address") == 3
+    assert sum(1 for n in ctx.provider.address_checks if n <= first_stop) == 3
 
 
 def test_an_address_that_is_never_kept_refuses_without_stopping(ctx):
@@ -546,3 +547,45 @@ def test_an_address_that_is_never_kept_refuses_without_stopping(ctx):
     assert op.state == "refused"
     assert op.reason == "public_address_not_kept"
     assert "stop" not in ctx.provider.calls
+
+
+ONE_DISK_POINT = {
+    "id": "rp-1",
+    "operation_id": "op-1",
+    "stage": "24.04",
+    "disks": [{"disk": "disk-boot", "device": "sda", "boot": True, "snapshot": "snap-1"}],
+}
+
+
+def test_a_restore_whose_address_would_change_stops_for_attention_without_stopping_the_vm(ctx):
+    # A restore stops the VM too; it must not repeat the live address loss.
+    ctx.provider.address = "would_change"
+    op = new_operation("op-2", "inst-1", "restore", "26.04", requested_by="a", now=T0, restore_point=ONE_DISK_POINT)
+    op.agent_boot_id = "boot-0"
+    drive(op, ctx, {})
+    assert op.state == "needs_attention"
+    assert op.reason == "restore_address_would_change"
+    assert "stop" not in ctx.provider.calls
+    assert not any(c.startswith(("create", "detach", "attach")) for c in ctx.provider.calls)
+
+
+def test_a_restore_waits_for_its_address_to_be_kept_then_proceeds(ctx):
+    ctx.provider.address = ["keeping", "kept"]
+    op = new_operation("op-2", "inst-1", "restore", "26.04", requested_by="a", now=T0, restore_point=ONE_DISK_POINT)
+    op.agent_boot_id = "boot-0"
+    drive(op, ctx, {})
+    assert op.state == "restored"
+    assert len(ctx.provider.address_checks) == 2
+    assert all(n <= ctx.provider.calls.index("stop") for n in ctx.provider.address_checks)
+
+
+def test_a_restore_stopped_for_its_address_can_be_resumed_once_the_address_is_kept(ctx):
+    ctx.provider.address = "would_change"
+    op = new_operation("op-2", "inst-1", "restore", "26.04", requested_by="a", now=T0, restore_point=ONE_DISK_POINT)
+    op.agent_boot_id = "boot-0"
+    drive(op, ctx, {})
+    assert op.state == "needs_attention"
+    ctx.provider.address = "kept"  # the administrator reserved the address
+    op_mod.resume(op, now=ctx.now())
+    drive(op, ctx, {})
+    assert op.state == "restored"
