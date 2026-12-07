@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 # The host maintenance agent (dec-sec step 00): scripts/host_maintenance_agent.py. It talks only outbound to
 # the Installation's maintenance portal, signs every request with its own key, pins the portal's key at
-# enrollment, and runs only signed, unexpired, in-sequence commands for this Installation, each mapped to
+# enrollment, and runs only signed, unexpired commands it has not already run for this Installation, each mapped to
 # one fixed `./bioaf host-os step`. A loopback fake portal stands in; ./bioaf is a stub that logs.
 
 REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
@@ -55,15 +55,17 @@ agent() {
 queue() { printf '%s' "$1" > "$PORTAL/queue.json"; }
 
 command_json() {
-    # command_json <name> <sequence> [args-json] [expires-in-seconds] [installation]
+    # command_json <name> <sequence> [args-json] [expires-in-seconds] [installation] [command-id] [operation]
     python3 - "$@" <<'PY'
-import datetime, json, sys
+import datetime, json, secrets, sys
 name, seq = sys.argv[1], int(sys.argv[2])
 args = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
 ttl = int(sys.argv[4]) if len(sys.argv) > 4 else 600
 inst = sys.argv[5] if len(sys.argv) > 5 else "inst-1"
+cid = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else secrets.token_hex(16)
+operation = sys.argv[7] if len(sys.argv) > 7 else "op-1"
 exp = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=ttl)).isoformat()
-print(json.dumps({"name": name, "operation_id": "op-1", "sequence": seq, "expires_at": exp,
+print(json.dumps({"name": name, "operation_id": operation, "command_id": cid, "sequence": seq, "expires_at": exp,
                   "installation_id": inst, "args": args}))
 PY
 }
@@ -156,13 +158,50 @@ last_request() { tail -n 1 "$PORTAL/requests.jsonl"; }
     [ "$(grep -c '"rejected"' "$PORTAL/requests.jsonl")" -eq 7 ]
 }
 
-@test "a repeated sequence number is acknowledged again but not executed again" {
+@test "a repeated command is acknowledged again with its first result but not executed again" {
     agent enroll
-    queue "[{\"command\": $(command_json quiesce 1)}, {\"command\": $(command_json quiesce 1)}]"
+    local cid=0123456789abcdef0123456789abcdef
+    queue "[{\"command\": $(command_json quiesce 1 '{}' 600 inst-1 $cid)}, {\"command\": $(command_json quiesce 1 '{}' 600 inst-1 $cid)}]"
     agent poll-once
     agent poll-once
     [ "$output" = duplicate ]
     [ "$(wc -l < "$CHECKOUT/bioaf-calls" | tr -d ' ')" = 1 ]
+    [[ "$(last_request)" == *'"command_id": "'$cid'"'*'"path": "/agent/ack"'* || "$(last_request)" == *'"path": "/agent/ack"'*'"command_id": "'$cid'"'* ]]
+}
+
+@test "a new operation's first command runs even though an earlier operation used the same sequence number" {
+    agent enroll
+    queue "[{\"command\": $(command_json quiesce 1)}, {\"command\": $(command_json quiesce 1 '{}' 600 inst-1 '' op-2)}]"
+    agent poll-once
+    [ "$output" = executed ]
+    agent poll-once
+    [ "$output" = executed ]
+    [ "$(wc -l < "$CHECKOUT/bioaf-calls" | tr -d ' ')" = 2 ]
+    grep -q 'step quiesce op-2' "$CHECKOUT/bioaf-calls"
+}
+
+@test "after the host's disks are restored to an older state, new commands still run" {
+    agent enroll
+    queue "[{\"command\": $(command_json quiesce 7)}]"
+    agent poll-once
+    cp "$CHECKOUT/host-state/maintenance/agent-state.json" "$TEST_DIR/older-state.json"
+    queue "[{\"command\": $(command_json validate 9)}]"
+    agent poll-once
+    cp "$TEST_DIR/older-state.json" "$CHECKOUT/host-state/maintenance/agent-state.json"
+    queue "[{\"command\": $(command_json refuse 1 '{"reason": "restored"}' 600 inst-1 '' op-9)}]"
+    agent poll-once
+    [ "$output" = executed ]
+    grep -q 'step refuse op-9 restored' "$CHECKOUT/bioaf-calls"
+}
+
+@test "a command without its identity never runs" {
+    agent enroll
+    local cmd
+    cmd="$(command_json quiesce 1 | python3 -c 'import json,sys; c=json.load(sys.stdin); c.pop("command_id"); print(json.dumps(c))')"
+    queue "[{\"command\": $cmd}]"
+    agent poll-once
+    [ "$output" = rejected ]
+    [ ! -e "$CHECKOUT/bioaf-calls" ]
 }
 
 @test "an empty poll does nothing and reports the journal phase" {

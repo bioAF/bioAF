@@ -304,8 +304,10 @@ quiesced() {
     step prereq op-1
     : > "$CALL_LOG"
     : > "$ROOT/etc/apt/apt.conf.d/99bioaf-release-upgrade"
+    os_release 26.04 resolute
+    journal set op-1 stage 26.04
     journal set op-1 phase stage_complete
-    step finish op-1
+    step finish op-1 26.04
     [ "$status" -eq 0 ]
     grep -q '^systemctl start apt-daily.timer apt-daily-upgrade.timer bioaf-update-agent' "$CALL_LOG"
     run grep -q 'apt-mark unhold docker-ce$' "$CALL_LOG"
@@ -314,6 +316,27 @@ quiesced() {
     [ ! -e "$ROOT/etc/apt/apt.conf.d/99bioaf-release-upgrade" ]
     [ "$(jfield phase)" = completed ]
     [ ! -e "$CHECKOUT/update-gate/work-node-launch.closed" ]
+}
+
+@test "finish refuses unless the host is on the requested target with its last stage complete" {
+    step quiesce op-1
+    : > "$CALL_LOG"
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase stage_complete
+    step finish op-1 26.04
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"not on Ubuntu 26.04"* ]]
+    [ "$(jfield phase)" = stage_complete ]
+    run grep -q 'admission-reopen' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    os_release 26.04 resolute
+    journal set op-1 stage 26.04
+    journal set op-1 phase validating
+    step finish op-1 26.04
+    [ "$status" -eq 3 ]
+    step finish op-1 "26.04; reboot"
+    [ "$status" -ne 0 ]
 }
 
 @test "refusing after services were stopped starts them again as the operation and restores paused units" {

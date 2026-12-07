@@ -7,7 +7,7 @@ The agent only ever makes outbound HTTPS requests to the Installation's maintena
 listens). Every request is signed with the agent's Ed25519 key (``host-state/maintenance/agent.key``,
 readable only by the checkout owner; containers never see ``host-state/``) and, on a cloud VM, carries the
 provider's instance identity proof. Every command the portal returns must be signed with the portal's key
-pinned at enrollment, be for this Installation, carry a fresh sequence number and an unexpired deadline,
+pinned at enrollment, be for this Installation, carry a command identity not already run and an unexpired deadline,
 and name one fixed step; the agent maps it to exactly one ``./bioaf host-os step`` call. No shell text,
 path or free-form argument ever travels in a command.
 
@@ -45,6 +45,9 @@ MAX_OUTPUT = 4096
 MAX_RESPONSE = 256 * 1024
 
 OPERATION = re.compile(r"[A-Za-z0-9-]{1,64}")
+COMMAND_ID = re.compile(r"[0-9a-f]{32}")
+# Results kept for recently run commands, so a repeated command is answered without running it again.
+RECENT_RESULTS = 32
 VERSION = re.compile(r"[0-9]{2}\.[0-9]{2}")
 IDENT = re.compile(r"[a-z_]{1,64}")
 INSTALLATION = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -65,7 +68,7 @@ COMMANDS: dict[str, tuple[str | None, tuple[tuple[str, re.Pattern | tuple | str]
     "apply-pending": ("apply-pending", ()),
     "validate": ("validate", ()),
     "advance": ("advance", ()),
-    "finish": ("finish", ()),
+    "finish": ("finish", (("target", VERSION),)),
     "upload-bundle": (None, (("stage", VERSION), ("bin_url", "storage_url"), ("json_url", "storage_url"))),
     "reboot": (None, ()),
 }
@@ -344,7 +347,7 @@ def _request(repo: str, enrollment: dict, method: str, path: str, body: dict) ->
 # -- Commands ------------------------------------------------------------------------------------
 
 
-def verify_command(enrollment: dict, envelope: dict, last_sequence: int) -> dict:
+def verify_command(enrollment: dict, envelope: dict, recent: dict[str, dict]) -> dict:
     command, signature = envelope.get("command"), envelope.get("signature")
     if not isinstance(command, dict) or not isinstance(signature, str):
         raise Rejected("unsigned command")
@@ -362,6 +365,9 @@ def verify_command(enrollment: dict, envelope: dict, last_sequence: int) -> dict
     sequence = command.get("sequence")
     if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 1:
         raise Rejected("invalid sequence")
+    command_id = command.get("command_id")
+    if not isinstance(command_id, str) or not COMMAND_ID.fullmatch(command_id):
+        raise Rejected("invalid command identity")
     try:
         expires = datetime.datetime.fromisoformat(command["expires_at"])
     except (KeyError, TypeError, ValueError):
@@ -381,7 +387,9 @@ def verify_command(enrollment: dict, envelope: dict, last_sequence: int) -> dict
             ok = isinstance(value, str) and bool(rule.fullmatch(value))
         if not ok:
             raise Rejected("invalid arguments")
-    if sequence <= last_sequence:
+    # Duplicates are recognized by the command's own random identity, never by sequence numbers: sequences
+    # restart with each operation, and a restored disk brings back older agent state.
+    if command_id in recent:
         command["duplicate"] = True
     return command
 
@@ -437,29 +445,33 @@ def poll_once(repo: str) -> str:
     if not enrollment or enrollment.get("state") != "enrolled":
         return "not_enrolled"
     agent_state_path = os.path.join(state_dir, "agent-state.json")
-    agent_state = _load(agent_state_path) or {"last_sequence": 0, "last_result": None}
+    stored = _load(agent_state_path) or {}
+    # Oldest first; a list, so the order survives the file (its keys are written sorted).
+    history = [e for e in stored.get("recent", []) if isinstance(e, dict) and "command_id" in e and "ack" in e]
+    recent = {e["command_id"]: e["ack"] for e in history}
     answer = _request(repo, enrollment, "POST", "/agent/poll", {"phase": _journal_phase(repo), "boot_id": _boot_id()})
     if not answer.get("command"):
         return "idle"
     try:
-        command = verify_command(enrollment, answer, int(agent_state.get("last_sequence", 0)))
+        command = verify_command(enrollment, answer, recent)
     except Rejected as reason:
         _request(repo, enrollment, "POST", "/agent/ack", {"rejected": str(reason)})
         return "rejected"
     if command.get("duplicate"):
-        _request(repo, enrollment, "POST", "/agent/ack", agent_state.get("last_result") or {})
+        _request(repo, enrollment, "POST", "/agent/ack", recent[command["command_id"]])
         return "duplicate"
     result = execute(repo, command)
     ack = {
         "operation_id": command["operation_id"],
+        "command_id": command["command_id"],
         "sequence": command["sequence"],
         "name": command["name"],
         "exit_code": result["exit_code"],
         "output": result["output"],
         "phase": _journal_phase(repo),
     }
-    agent_state = {"last_sequence": command["sequence"], "last_result": ack}
-    _write_private(agent_state_path, (json.dumps(agent_state, sort_keys=True) + "\n").encode())
+    history = (history + [{"command_id": command["command_id"], "ack": ack}])[-RECENT_RESULTS:]
+    _write_private(agent_state_path, (json.dumps({"recent": history}, sort_keys=True) + "\n").encode())
     _request(repo, enrollment, "POST", "/agent/ack", ack)
     if command["name"] == "reboot":
         subprocess.run(["sudo", "-n", "systemctl", "reboot"], check=False)

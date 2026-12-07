@@ -591,9 +591,17 @@ print(stages[i + 1] if i + 1 < len(stages) else "")')"
 }
 
 hm_step_finish() {
-    # hm_step_finish <operation>: restore what maintenance paused and give bioAF back to its users.
-    local operation="$1" held
+    # hm_step_finish <operation> <target>: restore what maintenance paused and give bioAF back to its users,
+    # only once the last stage is complete and the host is on the requested target release.
+    local operation="$1" target="$2" held observed
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    [[ "$target" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || { echo "Invalid target release."; return "$HM_EX_REFUSED"; }
+    observed="$(_hm_os_version)" || observed=""
+    if [ "$observed" != "$target" ] || [ "$(_hm_get stage)" != "$target" ]; then
+        echo "The server is not on Ubuntu $target; maintenance stays open."
+        return "$HM_EX_REFUSED"
+    fi
+    [ "$(_hm_get phase)" = stage_complete ] || { echo "The last stage has not completed."; return "$HM_EX_REFUSED"; }
     _hm_phase "$operation" finishing
     held="$(_hm_get held_packages | python3 -I -c 'import json,sys; print(" ".join(json.load(sys.stdin) or []))' 2>/dev/null)"
     if [ -n "$held" ]; then
@@ -628,7 +636,7 @@ host_maintenance_step() {
         apply-pending) [ $# -eq 1 ] && hm_step_apply_pending "$@" ;;
         validate) [ $# -eq 1 ] && hm_step_validate "$@" ;;
         advance) [ $# -eq 1 ] && hm_step_advance "$@" ;;
-        finish) [ $# -eq 1 ] && hm_step_finish "$@" ;;
+        finish) [ $# -eq 2 ] && hm_step_finish "$@" ;;
         *)
             red "Unknown host maintenance step: $name"
             return "$HM_EX_USAGE"
