@@ -51,7 +51,7 @@ INSTALLATION = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 KINDS = ("os_upgrade", "pending_maintenance", "restore")
 
 # Each command: its fixed step and how each argument is validated, in order.
-COMMANDS: dict[str, tuple[str | None, tuple[tuple[str, re.Pattern | tuple], ...]]] = {
+COMMANDS: dict[str, tuple[str | None, tuple[tuple[str, re.Pattern | tuple | str], ...]]] = {
     "status": (None, ()),
     "preflight": ("preflight", (("target", VERSION),)),
     "begin": ("begin", (("kind", KINDS), ("target", VERSION))),
@@ -65,8 +65,11 @@ COMMANDS: dict[str, tuple[str | None, tuple[tuple[str, re.Pattern | tuple], ...]
     "validate": ("validate", ()),
     "advance": ("advance", ()),
     "finish": ("finish", ()),
+    "upload-bundle": (None, (("stage", VERSION), ("bin_url", "storage_url"), ("json_url", "storage_url"))),
     "reboot": (None, ()),
 }
+# Signed upload addresses may point only at the providers' object storage endpoints.
+STORAGE_HOST = re.compile(r"(storage\.googleapis\.com|[a-z0-9.-]+\.s3(\.[a-z0-9-]+)?\.amazonaws\.com)")
 
 
 class Rejected(Exception):
@@ -182,6 +185,33 @@ def _portal_url(url: object) -> str:
     raise Rejected("the portal must use HTTPS")
 
 
+def _storage_url(url: object) -> bool:
+    if not isinstance(url, str) or len(url) > 4096:
+        return False
+    parts = urllib.parse.urlsplit(url)
+    if parts.username or parts.password or parts.fragment or not parts.hostname:
+        return False
+    if parts.scheme == "https" and STORAGE_HOST.fullmatch(parts.hostname):
+        return True
+    if parts.scheme == "http" and os.environ.get("BIOAF_MAINTENANCE_LOOPBACK_TEST") == "1":
+        try:
+            return ipaddress.ip_address(parts.hostname).is_loopback
+        except ValueError:
+            return False
+    return False
+
+
+def _upload(path: str, url: str) -> None:
+    with open(path, "rb") as handle:
+        data = handle.read()
+    req = urllib.request.Request(url, data=data, method="PUT", headers={"Content-Type": "application/octet-stream"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as response:  # noqa: S310 - validated storage URL
+            response.read(1024)
+    except (OSError, urllib.error.URLError):
+        raise Rejected("the recovery bundle could not be uploaded") from None
+
+
 def _public_key(pem: object) -> str:
     if not isinstance(pem, str) or len(pem) > 4096 or "PRIVATE" in pem:
         raise Rejected("invalid portal key")
@@ -197,6 +227,7 @@ def enroll(repo: str) -> dict:
         raise Rejected("no enrollment offer")
     portal = _portal_url(offer.get("portal_url"))
     portal_key = _public_key(offer.get("portal_public_key"))
+    recovery_key = _public_key(offer.get("recovery_public_key"))
     installation = offer.get("installation_id")
     provider = offer.get("provider", "none")
     if not isinstance(installation, str) or not INSTALLATION.fullmatch(installation):
@@ -216,6 +247,7 @@ def enroll(repo: str) -> dict:
         "provider": provider,
     }
     _write_private(path, (json.dumps(record, sort_keys=True) + "\n").encode())
+    _write_private(os.path.join(_state_dir(repo), "recovery-public.pem"), recovery_key.encode("ascii"))
     info = keygen(repo)
     _request(repo, record, "POST", "/agent/register", {"public_key": info["public_key"]})
     record["state"] = "enrolled"
@@ -321,7 +353,12 @@ def verify_command(enrollment: dict, envelope: dict, last_sequence: int) -> dict
         raise Rejected("invalid arguments")
     for arg, rule in COMMANDS[name][1]:
         value = args[arg]
-        ok = value in rule if isinstance(rule, tuple) else isinstance(value, str) and rule.fullmatch(value)
+        if rule == "storage_url":
+            ok = _storage_url(value)
+        elif isinstance(rule, tuple):
+            ok = value in rule
+        else:
+            ok = isinstance(value, str) and bool(rule.fullmatch(value))
         if not ok:
             raise Rejected("invalid arguments")
     if sequence <= last_sequence:
@@ -341,6 +378,14 @@ def execute(repo: str, command: dict) -> dict:
         argv = [os.path.join(repo, "bioaf"), "host-os", "status", "--json"]
     elif name == "reboot":
         return {"exit_code": 0, "output": "rebooting"}
+    elif name == "upload-bundle":
+        base = os.path.join(repo, STATE, "bundles", f"{command['operation_id']}-{command['args']['stage']}")
+        try:
+            _upload(base + ".bin", command["args"]["bin_url"])
+            _upload(base + ".json", command["args"]["json_url"])
+        except (OSError, Rejected) as exc:
+            return {"exit_code": 3, "output": str(exc) if isinstance(exc, Rejected) else "the bundle is missing"}
+        return {"exit_code": 0, "output": "uploaded"}
     else:
         argv = [os.path.join(repo, "bioaf"), "host-os", "step", step, command["operation_id"]]
         argv += [command["args"][arg] for arg, _ in rules]

@@ -23,6 +23,8 @@ setup() {
     chmod +x "$CHECKOUT/bioaf"
     "$OPENSSL" genpkey -algorithm ed25519 -out "$PORTAL/portal.key"
     "$OPENSSL" pkey -in "$PORTAL/portal.key" -pubout -out "$PORTAL/portal.pub"
+    "$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$PORTAL/recovery.key" 2>/dev/null
+    "$OPENSSL" pkey -in "$PORTAL/recovery.key" -pubout -out "$PORTAL/recovery.pub"
     python3 "$BATS_TEST_DIRNAME/fixtures/fake_maintenance_portal.py" "$PORTAL" "$PORTAL/portal.key" "$OPENSSL" &
     PORTAL_PID=$!
     for _ in $(seq 50); do [ -s "$PORTAL/port" ] && break; sleep 0.1; done
@@ -38,7 +40,9 @@ teardown() {
 offer() {
     python3 - "$CHECKOUT/update-status/host-maintenance-enrollment-offer.json" "$1" "$2" <<'PY'
 import json, sys
+rsa = open(sys.argv[3].replace("portal.pub", "recovery.pub")).read() if len(sys.argv) > 3 else ""
 json.dump({"schema": 1, "portal_url": sys.argv[2], "portal_public_key": open(sys.argv[3]).read(),
+           "recovery_public_key": rsa,
            "installation_id": "inst-1", "provider": "none"}, open(sys.argv[1], "w"))
 PY
 }
@@ -168,4 +172,30 @@ last_request() { tail -n 1 "$PORTAL/requests.jsonl"; }
     agent poll-once
     [ "$output" = idle ]
     [[ "$(last_request)" == *'"phase": "rebooting"'* ]]
+}
+
+
+@test "enrollment pins the recovery public key the bundle step encrypts to" {
+    agent enroll
+    cmp "$PORTAL/recovery.pub" "$CHECKOUT/host-state/maintenance/recovery-public.pem"
+}
+
+@test "upload-bundle sends this stage's encrypted bundle to the signed storage addresses only" {
+    agent enroll
+    mkdir -p "$CHECKOUT/host-state/maintenance/bundles"
+    printf 'CIPHERTEXT' > "$CHECKOUT/host-state/maintenance/bundles/op-1-24.04.bin"
+    printf '{"alg": "x"}' > "$CHECKOUT/host-state/maintenance/bundles/op-1-24.04.json"
+    queue "[{\"command\": $(command_json upload-bundle 1 "{\"stage\": \"24.04\", \"bin_url\": \"http://127.0.0.1:$PORT/upload/bin\", \"json_url\": \"http://127.0.0.1:$PORT/upload/json\"}")}]"
+    agent poll-once
+    [ "$output" = executed ]
+    [ "$(cat "$PORTAL/upload-bin")" = CIPHERTEXT ]
+    [ "$(cat "$PORTAL/upload-json")" = '{"alg": "x"}' ]
+    [[ "$(last_request)" == *'"exit_code": 0'* ]]
+}
+
+@test "upload-bundle refuses addresses outside cloud storage" {
+    agent enroll
+    queue "[{\"command\": $(command_json upload-bundle 1 '{"stage": "24.04", "bin_url": "https://evil.example.com/x", "json_url": "https://storage.googleapis.com/b/o"}')}]"
+    agent poll-once
+    [ "$output" = rejected ]
 }

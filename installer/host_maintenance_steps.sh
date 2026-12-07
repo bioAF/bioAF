@@ -178,8 +178,19 @@ PY
 
 hm_step_refuse() {
     # hm_step_refuse <operation> <reason>: before any change, give bioAF back to its users.
-    local operation="$1" reason="${2:-refused}"
+    local operation="$1" reason="${2:-refused}" phase
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    phase="$(_hm_get phase)"
+    case "$phase" in
+        quiescing | bundling | snapshotting | recovery_verified)
+            # Services were stopped for the recovery point: bring bioAF and the paused units back first.
+            if ! ( BIOAF_MAINTENANCE_OPERATION="$operation" cmd_start ) >/dev/null 2>&1; then
+                echo "bioAF could not be started again; the maintenance stays recorded."
+                return "$HM_EX_REFUSED"
+            fi
+            _hm_restore_units
+            ;;
+    esac
     _hm_backend_admission admission-reopen "$operation" || {
         echo "bioAF could not reopen admission; the maintenance stays recorded."
         return "$HM_EX_REFUSED"
@@ -243,6 +254,24 @@ _hm_stop_services() {
     for svc in $HM_SERVICES_STOP_ORDER; do
         $DC stop "$svc" >/dev/null 2>&1 || true
     done
+}
+
+_hm_restore_units() {
+    # Start the units quiesce paused that were active before, in the order they were paused.
+    local units
+    # shellcheck disable=SC2086  # fixed unit names
+    units="$(_hm_get prior_services | python3 -I -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    data = {}
+print(" ".join(u for u in sys.argv[1:] if isinstance(data.get(u), dict) and data[u].get("active") == "active"))' \
+        $HM_PAUSED_UNITS 2>/dev/null)"
+    if [ -n "$units" ]; then
+        # shellcheck disable=SC2086  # fixed unit names recorded by quiesce
+        sudo -n systemctl start $units >/dev/null 2>&1 || true
+    fi
 }
 
 hm_step_quiesce() {
@@ -536,7 +565,7 @@ print(stages[i + 1] if i + 1 < len(stages) else "")')"
 
 hm_step_finish() {
     # hm_step_finish <operation>: restore what maintenance paused and give bioAF back to its users.
-    local operation="$1" held units
+    local operation="$1" held
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
     _hm_phase "$operation" finishing
     held="$(_hm_get held_packages | python3 -I -c 'import json,sys; print(" ".join(json.load(sys.stdin) or []))' 2>/dev/null)"
@@ -545,19 +574,7 @@ hm_step_finish() {
         sudo -n apt-mark unhold $held >/dev/null 2>&1 || true
     fi
     sudo -n rm -f "$(_hm_root "$HM_UPGRADE_DROPIN")"
-    # shellcheck disable=SC2086  # fixed unit names, restored in the order they were paused
-    units="$(_hm_get prior_services | python3 -I -c '
-import json, sys
-try:
-    data = json.load(sys.stdin)
-except ValueError:
-    data = {}
-print(" ".join(u for u in sys.argv[1:] if isinstance(data.get(u), dict) and data[u].get("active") == "active"))' \
-        $HM_PAUSED_UNITS 2>/dev/null)"
-    if [ -n "$units" ]; then
-        # shellcheck disable=SC2086  # fixed unit names recorded by quiesce
-        sudo -n systemctl start $units >/dev/null 2>&1 || true
-    fi
+    _hm_restore_units
     _hm_backend_admission admission-reopen "$operation" >/dev/null 2>&1 || {
         echo "bioAF could not reopen admission of new work."
         return "$HM_EX_REFUSED"

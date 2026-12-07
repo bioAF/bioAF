@@ -315,3 +315,21 @@ quiesced() {
     [ "$(jfield phase)" = completed ]
     [ ! -e "$CHECKOUT/update-gate/work-node-launch.closed" ]
 }
+
+@test "refusing after services were stopped starts them again as the operation and restores paused units" {
+    step quiesce op-1
+    : > "$CALL_LOG"
+    step refuse op-1 bundle_unverified
+    [ "$status" -eq 0 ]
+    grep -qx 'start op=op-1' "$CALL_LOG"
+    grep -q '^systemctl start apt-daily.timer apt-daily-upgrade.timer bioaf-update-agent' "$CALL_LOG"
+    [ ! -e "$CHECKOUT/host-state/os-upgrade.json" ]
+}
+
+@test "refusing before services were stopped does not start anything" {
+    : > "$CALL_LOG"
+    step refuse op-1 drain_timeout
+    [ "$status" -eq 0 ]
+    run grep -q '^start' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
