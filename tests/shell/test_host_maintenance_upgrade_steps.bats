@@ -751,3 +751,14 @@ SRC
     [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list" ]
     grep -q mirror.corp.example "$ROOT/etc/apt/sources.list.d/docker.list.disabled"
 }
+
+@test "the status published at the end shows the operation's final state, not a step in progress" {
+    step quiesce op-1
+    os_release 26.04 resolute
+    journal set op-1 stage 26.04
+    journal set op-1 phase stage_complete
+    step finish op-1 26.04
+    [ "$status" -eq 0 ]
+    python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["maintenance"]["operation"]; assert m["phase"] == "completed", m' \
+        "$CHECKOUT/update-status/host-os.json"
+}

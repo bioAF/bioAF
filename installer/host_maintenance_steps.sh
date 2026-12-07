@@ -221,10 +221,11 @@ hm_step_refuse() {
     _hm_release_host "$operation" || return "$HM_EX_REFUSED"
     _hm_journal set "$operation" reason "$reason" >/dev/null 2>&1 || true
     if [ "$mutated" = True ]; then
-        _hm_journal close "$operation"
+        _hm_journal close "$operation" || return "$HM_EX_REFUSED"
     else
         _hm_journal discard "$operation" || return "$HM_EX_REFUSED"
     fi
+    host_os_publish_status >/dev/null 2>&1 || true
 }
 
 # ---------------------------------------------------------------------------
@@ -867,7 +868,6 @@ _hm_release_host() {
         return "$HM_EX_REFUSED"
     }
     rm -f "$(launch_gate_marker)"
-    host_os_publish_status >/dev/null 2>&1 || true
 }
 
 hm_step_finish() {
@@ -890,7 +890,8 @@ hm_step_finish() {
         *) echo "The last stage has not completed."; return "$HM_EX_REFUSED" ;;
     esac
     _hm_release_host "$operation" || return "$HM_EX_REFUSED"
-    _hm_journal close "$operation"
+    _hm_journal close "$operation" || return "$HM_EX_REFUSED"
+    host_os_publish_status >/dev/null 2>&1 || true  # after closing, so it shows the final state
 }
 
 hm_step_restored() {
@@ -925,7 +926,8 @@ hm_step_restored() {
     _hm_verify_served "$operation" "on the restored server" || return
     _hm_release_host "$operation" || return "$HM_EX_REFUSED"
     _hm_journal set "$operation" reason restored >/dev/null 2>&1 || true
-    _hm_journal close "$operation"
+    _hm_journal close "$operation" || return "$HM_EX_REFUSED"
+    host_os_publish_status >/dev/null 2>&1 || true
 }
 
 host_maintenance_step() {
