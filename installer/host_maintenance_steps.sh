@@ -525,7 +525,8 @@ PY
 hm_step_prereq() {
     # hm_step_prereq <operation>: hold the deferred runtime, bring the current release fully up to date.
     # The held runtime is brought up to date too (bioAF is stopped and the recovery point exists): Ubuntu's
-    # release upgrader refuses while any package, held or not, has an update on the current release.
+    # release upgrader refuses while any package, held or not, has an update on the current release. An
+    # upgrade clears a package's hold, so the runtime is held again before the release upgrade.
     local operation="$1" held to_hold=() installed=() pkg
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
     _hm_phase "$operation" prereq_updating
@@ -554,9 +555,10 @@ merged = [p for p in earlier if isinstance(p, str)]
 merged += [p for p in sys.argv[1:] if p not in merged]
 print(json.dumps(merged))' ${to_hold[@]+"${to_hold[@]}"})" >/dev/null
     if ! sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 \
-        || { [ "${#installed[@]}" -gt 0 ] && ! sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y \
+        || { [ "${#installed[@]}" -gt 0 ] && ! { sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y \
             -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --only-upgrade \
-            --allow-change-held-packages "${installed[@]}" >/dev/null 2>&1; } \
+            --allow-change-held-packages "${installed[@]}" >/dev/null 2>&1 \
+            && sudo -n apt-mark hold "${installed[@]}" >/dev/null; }; } \
         || ! sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef \
             -o Dpkg::Options::=--force-confold dist-upgrade >/dev/null 2>&1; then
         _hm_fail "$operation" failed_after_mutation prereq_update_failed \

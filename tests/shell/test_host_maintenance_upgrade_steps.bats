@@ -226,6 +226,10 @@ PY
     install="$(grep -n 'install --only-upgrade --allow-change-held-packages' "$CALL_LOG" | head -1 | cut -d: -f1)"
     dist="$(grep -n 'dist-upgrade' "$CALL_LOG" | head -1 | cut -d: -f1)"
     [ "$install" -lt "$dist" ]
+    # Upgrading a held package clears its hold (seen live), so the runtime is held again afterwards.
+    local rehold
+    rehold="$(grep -n '^apt-mark hold .*docker-ce' "$CALL_LOG" | tail -1 | cut -d: -f1)"
+    [ "$rehold" -gt "$install" ]
 }
 
 @test "prereq without a pending reboot moves straight on" {
@@ -450,8 +454,11 @@ first_hop_done() {
     step quiesce op-1
     step prereq op-1
     [ "$status" -eq 0 ]
-    # docker-ce was already held (by the first hop), so this hop did not hold it, yet the operation still owns it
-    run grep -q 'apt-mark hold.* docker-ce ' "$CALL_LOG"
+    # docker-ce was already held (by the first hop), so this hop did not take a new hold on it before updating,
+    # yet the operation still owns it
+    local install
+    install="$(grep -n 'install --only-upgrade' "$CALL_LOG" | head -1 | cut -d: -f1)"
+    run sh -c "head -n $((install - 1)) '$CALL_LOG' | grep -q 'apt-mark hold.* docker-ce '"
     [ "$status" -ne 0 ]
     [[ "$(jfield held_packages)" == '["docker-ce", '* ]]
     # The first hop's held runtime is still brought up to date for the release this hop starts from.
