@@ -577,3 +577,21 @@ def test_a_finished_resource_is_not_mistaken_for_an_operation():
 
     sa = [a for a in gcp_plan.plan(PARAMS) if a.url.endswith("/serviceAccounts")][:1]
     gcp_service.execute(sa, google, sleep=lambda s: (_ for _ in ()).throw(AssertionError("no wait expected")))
+
+
+def test_recovery_administrators_are_granted_access_on_the_iap_resource_for_the_admin_service():
+    iap = [a for a in gcp_plan.plan(PARAMS) if a.kind == "iap_access"]
+    assert all(
+        a.url
+        == "https://iap.googleapis.com/v1/projects/PROJECT_NUMBER/iap_web/cloud_run-us-central1/services/bioaf-maintenance-admin:setIamPolicy"
+        for a in iap
+    )
+    google = ServiceGoogle()
+    log = gcp_service.execute(iap, google)
+    resource = "https://iap.googleapis.com/v1/projects/987654321/iap_web/cloud_run-us-central1/services/bioaf-maintenance-admin"
+    assert {"role": "roles/iap.httpsResourceAccessor", "members": ["user:admin@lab.org"]} in google.policies[resource][
+        "bindings"
+    ]
+    assert log[-1]["outcome"] == "bound"
+    run_policy = "https://run.googleapis.com/v2/projects/bioaf-recovery-inst-1/locations/us-central1/services/bioaf-maintenance-admin"
+    assert "roles/iap.httpsResourceAccessor" not in json.dumps(google.policies.get(run_policy, {}))

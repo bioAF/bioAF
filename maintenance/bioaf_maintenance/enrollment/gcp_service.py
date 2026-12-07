@@ -285,6 +285,12 @@ def execute(plan: list, google, *, sleep: Callable[[float], None] = time.sleep) 
                     continue
                 member = f"serviceAccount:service-{number}@gcp-sa-iap.iam.gserviceaccount.com"
             resource = action.url.removesuffix(":setIamPolicy").removesuffix("/iam")
+            if "/projects/PROJECT_NUMBER/" in resource:
+                number = _project_number(google, action.project)
+                if not number:
+                    log.append({"kind": action.kind, "step": action.description, "outcome": "deferred"})
+                    continue
+                resource = resource.replace("/projects/PROJECT_NUMBER/", f"/projects/{number}/")
             status, policy = _get_policy(google, resource)
             if status >= 300:
                 raise ProvisioningFailed(action.description, status)

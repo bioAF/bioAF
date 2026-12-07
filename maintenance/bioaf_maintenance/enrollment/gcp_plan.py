@@ -513,9 +513,12 @@ def plan(p: Params) -> list[Action]:
     for admin in p.recovery_admins:
         out.append(
             Action(
+                # IAP access is granted on IAP's own resource for the service, not on the Cloud Run policy.
+                # The project number is filled in by the executor.
                 "iap_access",
                 "POST",
-                f"{services}/bioaf-maintenance-admin:setIamPolicy",
+                f"https://iap.googleapis.com/v1/projects/PROJECT_NUMBER/iap_web/cloud_run-{p.region}"
+                "/services/bioaf-maintenance-admin:setIamPolicy",
                 {"member": f"user:{admin}", "role": "roles/iap.httpsResourceAccessor"},
                 rec,
                 None,
