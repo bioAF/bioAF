@@ -47,7 +47,7 @@ setup() {
             [ "${FAKE_EVIDENCE_CAPTURE:-ok}" = ok ] || exit 1
             echo '"'"'{"keyring": "ok", "storage": "ok", "tables": {"samples": {"checksum": "c1", "count": 3}}, "work_nodes": "ok"}'"'"' ;;
         *"exec -T backend python -m app.cli.host_maintenance"*) [ "${FAKE_ADMISSION:-ok}" = ok ] ;;
-        *"ps -q --status running "*) args="$*"; svc="${args##* }"; [[ " ${FAKE_STILL_RUNNING:-} " == *" $svc "* ]] && echo "cid-$svc" || true ;;
+        *"ps -q --status running "*) [ -z "${FAKE_PS_FAIL:-}" ] || exit 1; args="$*"; svc="${args##* }"; [[ " ${FAKE_STILL_RUNNING:-} " == *" $svc "* ]] && echo "cid-$svc" || true ;;
         *) : ;;
     esac'
     printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
@@ -657,4 +657,33 @@ first_hop_done() {
     run grep -qE '^start|admission-reopen' "$CALL_LOG"
     [ "$status" -ne 0 ]
     [ "$(jfield phase)" = upgrading ]
+}
+
+@test "quiesce refuses when it cannot tell whether a service stopped" {
+    : > "$CALL_LOG"
+    FAKE_PS_FAIL=1 step quiesce op-1
+    [ "$status" -eq 3 ]
+    run grep -qE 'evidence |pg_dump' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "refusal reopens work only once bioAF is ready, on every path" {
+    # After services were stopped for the recovery point.
+    step quiesce op-1
+    : > "$CALL_LOG"
+    FAKE_READY=fail step refuse op-1 bundle_unverified
+    [ "$status" -eq 3 ]
+    run grep -q 'admission-reopen' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    [ -e "$CHECKOUT/host-state/os-upgrade.json" ]
+    step refuse op-1 bundle_unverified
+    [ "$status" -eq 0 ]
+    # Before anything stopped (a drain that did not settle).
+    journal begin op-2 os_upgrade 26.04 24.04,26.04
+    journal set op-2 phase draining
+    : > "$CALL_LOG"
+    FAKE_READY=fail step refuse op-2 work_still_running
+    [ "$status" -eq 3 ]
+    run grep -q 'admission-reopen' "$CALL_LOG"
+    [ "$status" -ne 0 ]
 }

@@ -212,6 +212,12 @@ hm_step_refuse() {
             fi
             ;;
     esac
+    # Work reopens only when bioAF is ready, on every path; otherwise the operation stays open and can be
+    # resumed (this step runs again).
+    if ! wait_for_backend_ready >/dev/null 2>&1; then
+        echo "bioAF is not ready, so new work was not reopened; the maintenance stays recorded."
+        return "$HM_EX_REFUSED"
+    fi
     _hm_release_host "$operation" || return "$HM_EX_REFUSED"
     _hm_journal set "$operation" reason "$reason" >/dev/null 2>&1 || true
     if [ "$mutated" = True ]; then
@@ -278,10 +284,15 @@ _hm_stop_services() {
 }
 
 _hm_still_running() {
-    # _hm_still_running <service...>: print those Compose still reports running.
-    local svc
+    # _hm_still_running <service...>: print those Compose reports running, and those it could not report on
+    # (marked "(unknown)"): a failed lookup is never taken as stopped.
+    local svc ids
     for svc in "$@"; do
-        [ -z "$($DC ps -q --status running "$svc" 2>/dev/null)" ] || printf '%s ' "$svc"
+        if ! ids="$($DC ps -q --status running "$svc" 2>/dev/null)"; then
+            printf '%s(unknown) ' "$svc"
+        elif [ -n "$ids" ]; then
+            printf '%s ' "$svc"
+        fi
     done
 }
 
