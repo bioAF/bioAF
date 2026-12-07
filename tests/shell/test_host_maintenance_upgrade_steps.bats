@@ -442,3 +442,25 @@ first_hop_done() {
     step finish op-1 26.04
     [ "$status" -eq 0 ]
 }
+
+@test "restore completion runs the same data checks as upgrade validation before starting anything" {
+    first_hop_done
+    step quiesce op-1
+    : > "$CALL_LOG"
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlay2","DriverStatus":[],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    step restored op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = image_store_changed ]
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/data/docker"}' > "$FAKE_STATE/docker-info"
+    step restored op-1
+    [ "$(jfield reason)" = data_root_changed ]
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    FAKE_IMAGES=no step restored op-1
+    [ "$(jfield reason)" = pinned_images_missing ]
+    run grep -qE '^start|admission-reopen' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    [ "$(jfield phase)" != completed ]
+    step restored op-1
+    [ "$status" -eq 0 ]
+    [ "$(jfield phase)" = completed ]
+}

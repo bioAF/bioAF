@@ -545,16 +545,12 @@ _hm_docker_repo() {
     fi
 }
 
-hm_step_validate() {
-    # hm_step_validate <operation>: after a reboot, prove the host before bioAF serves again.
-    local operation="$1" stage observed runtime engine store root tag
-    _hm_owned "$operation" || return "$HM_EX_REFUSED"
-    stage="$(_hm_get stage)"
-    _hm_phase "$operation" validating
-    observed="$(_hm_os_version)" || observed=""
-    _hm_journal set "$operation" observed_os "${observed:-unknown}" >/dev/null 2>&1 || true
-    [ "$observed" = "$stage" ] || { _hm_fail "$operation" failed_after_mutation os_mismatch \
-        "The server is not on the expected Ubuntu release after the upgrade; bioAF was not started."; return; }
+_hm_check_host() {
+    # _hm_check_host <operation> <when>: the checks that must pass before bioAF serves again after the host
+    # changed (an upgrade) or was put back (a restore): packages healthy, Docker's source for this release,
+    # Docker running, and the same image store, data directory and pinned images recorded before maintenance,
+    # so bioAF never starts on different data. <when> words the messages ("after the upgrade").
+    local operation="$1" when="$2" runtime engine store root tag
     [ -z "$(sudo -n dpkg --audit 2>/dev/null)" ] || { _hm_fail "$operation" failed_after_mutation packages_unhealthy \
         "Some packages did not finish installing; bioAF was not started."; return; }
     _hm_docker_repo || { _hm_fail "$operation" failed_after_mutation docker_repository \
@@ -562,27 +558,45 @@ hm_step_validate() {
     if ! systemctl is-active docker >/dev/null 2>&1; then
         sudo -n systemctl start docker >/dev/null 2>&1 || true
         systemctl is-active docker >/dev/null 2>&1 || { _hm_fail "$operation" failed_after_mutation docker_unavailable \
-            "Docker is not running after the upgrade; bioAF was not started."; return; }
+            "Docker is not running $when; bioAF was not started."; return; }
     fi
     runtime="$(_hm_runtime)" || { _hm_fail "$operation" failed_after_mutation docker_unavailable \
-        "Docker did not answer after the upgrade; bioAF was not started."; return; }
+        "Docker did not answer $when; bioAF was not started."; return; }
     read -r engine store root <<< "$runtime"
     [ "$store" = "$(_hm_get image_store)" ] || { _hm_fail "$operation" failed_after_mutation image_store_changed \
-        "Docker's image store changed during the upgrade; bioAF was not started so no data is hidden."; return; }
+        "Docker's image store is not the one recorded before maintenance; bioAF was not started so no data is hidden."; return; }
     [ "$root" = "$(_hm_get data_root)" ] || { _hm_fail "$operation" failed_after_mutation data_root_changed \
-        "Docker's data directory changed during the upgrade; bioAF was not started."; return; }
+        "Docker's data directory is not the one recorded before maintenance; bioAF was not started."; return; }
     tag="$(_hm_get pinned_tag)"
     if [ -n "$tag" ]; then
         docker image inspect "ghcr.io/bioaf/bioaf-backend:$tag" "ghcr.io/bioaf/bioaf-frontend:$tag" >/dev/null 2>&1 \
             || { _hm_fail "$operation" failed_after_mutation pinned_images_missing \
-                "bioAF's images are missing after the upgrade; bioAF was not started."; return; }
+                "bioAF's images are missing $when; bioAF was not started."; return; }
     fi
-    if ! ( BIOAF_MAINTENANCE_OPERATION="$operation" cmd_start ) >/dev/null 2>&1 || ! wait_for_backend_ready; then
+}
+
+_hm_start_checked() {
+    # _hm_start_checked <operation> <when>: start bioAF as the operation and wait until it is ready.
+    if ! ( BIOAF_MAINTENANCE_OPERATION="$1" cmd_start ) >/dev/null 2>&1 || ! wait_for_backend_ready; then
         _hm_stop_services
-        _hm_fail "$operation" failed_after_mutation application_not_ready \
-            "bioAF did not start correctly after the upgrade. It was stopped again; the server can be resumed or restored."
+        _hm_fail "$1" failed_after_mutation application_not_ready \
+            "bioAF did not start correctly $2. It was stopped again; the server can be resumed or restored."
         return
     fi
+}
+
+hm_step_validate() {
+    # hm_step_validate <operation>: after a reboot, prove the host before bioAF serves again.
+    local operation="$1" stage observed
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    stage="$(_hm_get stage)"
+    _hm_phase "$operation" validating
+    observed="$(_hm_os_version)" || observed=""
+    _hm_journal set "$operation" observed_os "${observed:-unknown}" >/dev/null 2>&1 || true
+    [ "$observed" = "$stage" ] || { _hm_fail "$operation" failed_after_mutation os_mismatch \
+        "The server is not on the expected Ubuntu release after the upgrade; bioAF was not started."; return; }
+    _hm_check_host "$operation" "after the upgrade" || return
+    _hm_start_checked "$operation" "after the upgrade" || return
     _hm_phase "$operation" stage_complete
 }
 
@@ -679,15 +693,8 @@ hm_step_restored() {
         echo "The restored server is not on the release its recovery point was taken on; bioAF was not started."
         return "$HM_EX_REFUSED"
     fi
-    if ! systemctl is-active docker >/dev/null 2>&1; then
-        sudo -n systemctl start docker >/dev/null 2>&1 || true
-        systemctl is-active docker >/dev/null 2>&1 || { echo "Docker is not running on the restored server."; return "$HM_EX_REFUSED"; }
-    fi
-    if ! ( BIOAF_MAINTENANCE_OPERATION="$operation" cmd_start ) >/dev/null 2>&1 || ! wait_for_backend_ready; then
-        _hm_stop_services
-        echo "bioAF did not start correctly on the restored server. It was stopped again."
-        return "$HM_EX_REFUSED"
-    fi
+    _hm_check_host "$operation" "on the restored server" || return
+    _hm_start_checked "$operation" "on the restored server" || return
     _hm_release_host "$operation" || return "$HM_EX_REFUSED"
     _hm_journal set "$operation" reason restored >/dev/null 2>&1 || true
     _hm_journal close "$operation"
