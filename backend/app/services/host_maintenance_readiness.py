@@ -68,6 +68,11 @@ async def _work_nodes(session: AsyncSession, inventory: Callable[[], Awaitable[l
     ).all()
     labels = [f"Work Node session {r.id} ({r.status})" for r in rows]
     known = {str(r.id) for r in rows}
+    from app.platform.platform_config_service import PlatformConfigService
+
+    if await PlatformConfigService.get(session, "compute_deployed") != "true":
+        # No compute is deployed, so the provider has no Work Node instances to list (and cannot answer).
+        return _rows("work_nodes", labels)
     try:
         instances = await inventory()
     except InventoryUnavailable:

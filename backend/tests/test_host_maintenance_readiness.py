@@ -146,19 +146,36 @@ async def test_an_instance_the_provider_still_lists_blocks_even_without_a_record
     async def one_instance():
         return [ManagedInstance(name="bioaf-wn-1", session_id=None)]
 
+    from app.platform.platform_config_service import PlatformConfigService
+
+    await PlatformConfigService.set(session, "compute_deployed", "true")
     result = await readiness.assess(session, owner=TaskOwner("t"), inventory=one_instance)
     assert _categories(result)["work_nodes"] == "blocking"
 
 
 async def test_an_unavailable_provider_inventory_is_unknown_and_not_ready(session):
+    from app.platform.platform_config_service import PlatformConfigService
     from app.platform.work_node_inventory import InventoryUnavailable
 
     async def broken():
         raise InventoryUnavailable("denied")
 
+    await PlatformConfigService.set(session, "compute_deployed", "true")
     result = await readiness.assess(session, owner=TaskOwner("t"), inventory=broken)
     assert _categories(result)["work_nodes"] == "unknown"
     assert not result.ready
+
+
+async def test_without_deployed_compute_there_are_no_work_node_instances_to_wait_for(session):
+    """Found on a live install that never deployed compute: the provider cannot answer, and nothing runs."""
+    from app.platform.work_node_inventory import InventoryUnavailable
+
+    async def never_called():
+        raise InventoryUnavailable("not deployed")
+
+    result = await readiness.assess(session, owner=TaskOwner("t"), inventory=never_called)
+    assert _categories(result)["work_nodes"] == "clear"
+    assert result.ready
 
 
 @pytest.mark.parametrize("status", ["pending", "starting", "running", "idle"])
