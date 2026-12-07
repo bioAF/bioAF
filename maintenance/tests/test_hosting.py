@@ -1,0 +1,275 @@
+"""Hosting the maintenance portal outside the VM (dec-sec step 00).
+
+- Object-storage state with conditional writes (GCS generations / S3 conditional puts): nonces are
+  create-only so a replayed agent request is refused even across portal instances.
+- One router for every deployment mode: ``agent`` (public, signature-authenticated), ``admin`` (behind
+  the platform's sign-in: IAP on Cloud Run, Cognito on API Gateway), ``coordinator`` (callable only by the
+  maintenance identity). Each mode serves only its own routes.
+- IAP's signed header is verified (ES256, audience, issuer, expiry) before an email is trusted.
+- The coordinator definitions loop on the portal's tick with the maintenance identity and stop when the
+  operation is finished.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import io
+import json
+import pathlib
+
+import pytest
+import yaml
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+from bioaf_maintenance import hosting
+from bioaf_maintenance.objectstore import MemoryBlobs, ObjectStore, PreconditionFailed
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+T0 = datetime.datetime(2026, 12, 10, 9, 0, tzinfo=datetime.timezone.utc)
+
+
+# -- Object store --------------------------------------------------------------------------------------
+
+
+def test_object_store_round_trips_records_and_finds_the_open_operation():
+    store = ObjectStore(MemoryBlobs())
+    store.put_installation({"installation_id": "i", "admins": []})
+    store.put_operation({"id": "op-1", "state": "completed"})
+    store.put_operation({"id": "op-2", "state": "draining"})
+    assert store.get_installation()["installation_id"] == "i"
+    assert store.open_operation()["id"] == "op-2"
+    store.put_recovery_point({"id": "rp-1", "created_at": "2026-12-01T00:00:00+00:00"})
+    assert [p["id"] for p in store.list_recovery_points()] == ["rp-1"]
+
+
+def test_nonces_are_create_only_across_instances():
+    blobs = MemoryBlobs()
+    a, b = ObjectStore(blobs), ObjectStore(blobs)
+    assert a.use_nonce("abc123abc123abc1", T0) is True
+    assert b.use_nonce("abc123abc123abc1", T0) is False
+
+
+def test_conditional_writes_refuse_a_stale_update():
+    blobs = MemoryBlobs()
+    blobs.put("x", b"1", if_generation=0)
+    _, gen = blobs.get("x")
+    blobs.put("x", b"2", if_generation=gen)
+    with pytest.raises(PreconditionFailed):
+        blobs.put("x", b"3", if_generation=gen)
+
+
+# -- IAP identity ------------------------------------------------------------------------------------
+
+
+def _jwt(key, claims, kid="k1"):
+    def b64(d):
+        return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+
+    signing_input = f"{b64({'alg': 'ES256', 'kid': kid})}.{b64(claims)}"
+    der = key.sign(signing_input.encode(), ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    sig = base64.urlsafe_b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).rstrip(b"=").decode()
+    return f"{signing_input}.{sig}"
+
+
+@pytest.fixture
+def iap():
+    key = ec.generate_private_key(ec.SECP256R1())
+    return key, {"k1": key.public_key()}
+
+
+def _claims(**over):
+    claims = {
+        "aud": "/projects/1/global/backendServices/2",
+        "iss": "https://cloud.google.com/iap",
+        "exp": int((T0 + datetime.timedelta(minutes=5)).timestamp()),
+        "iat": int(T0.timestamp()),
+        "email": "admin@lab.org",
+    }
+    claims.update(over)
+    return claims
+
+
+def test_a_valid_iap_assertion_yields_the_email(iap):
+    key, keys = iap
+    token = _jwt(key, _claims())
+    assert (
+        hosting.verify_iap(token, audience="/projects/1/global/backendServices/2", keys=keys, now=T0) == "admin@lab.org"
+    )
+
+
+@pytest.mark.parametrize("over", [{"aud": "other"}, {"iss": "https://evil"}, {"exp": int(T0.timestamp()) - 1}])
+def test_iap_assertions_with_wrong_audience_issuer_or_expiry_are_refused(iap, over):
+    key, keys = iap
+    token = _jwt(key, _claims(**over))
+    assert hosting.verify_iap(token, audience="/projects/1/global/backendServices/2", keys=keys, now=T0) is None
+
+
+def test_an_iap_assertion_signed_by_another_key_is_refused(iap):
+    _, keys = iap
+    other = ec.generate_private_key(ec.SECP256R1())
+    token = _jwt(other, _claims())
+    assert hosting.verify_iap(token, audience="/projects/1/global/backendServices/2", keys=keys, now=T0) is None
+
+
+# -- Router ------------------------------------------------------------------------------------------
+
+
+class FakePortal:
+    def __init__(self):
+        self.calls = []
+
+    def agent_poll(self, headers, raw):
+        self.calls.append(("poll", raw))
+        return {}
+
+    def agent_ack(self, headers, raw):
+        return {"accepted": True}
+
+    def agent_register(self, headers, raw):
+        return {"registered": True}
+
+    def status(self, email):
+        self.calls.append(("status", email))
+        return {"enrollment": "enrolled"}
+
+    def start(self, email, *, kind, target):
+        self.calls.append(("start", email, kind, target))
+        return {"id": "op-1"}
+
+    def resume(self, email, operation_id):
+        return {"id": operation_id}
+
+    def restore(self, email, *, point_id, confirm):
+        return {"id": "op-2"}
+
+    def tick(self, operation_id):
+        self.calls.append(("tick", operation_id))
+        return {"done": False}
+
+
+def call(router, method, path, body=b"", headers=None, identity=None):
+    environ = {
+        "REQUEST_METHOD": method,
+        "PATH_INFO": path,
+        "CONTENT_LENGTH": str(len(body)),
+        "wsgi.input": io.BytesIO(body),
+        "QUERY_STRING": "",
+    }
+    for k, v in (headers or {}).items():
+        environ["HTTP_" + k.upper().replace("-", "_")] = v
+    status = {}
+
+    def start_response(s, h):
+        status["code"] = int(s.split()[0])
+
+    out = b"".join(router.wsgi(environ, start_response, identity=identity))
+    return status["code"], json.loads(out or b"{}")
+
+
+@pytest.mark.parametrize(
+    "mode,path,allowed",
+    [
+        ("agent", "/agent/poll", True),
+        ("agent", "/api/status", False),
+        ("agent", "/coordinator/tick", False),
+        ("admin", "/api/status", True),
+        ("admin", "/agent/poll", False),
+        ("admin", "/coordinator/tick", False),
+        ("coordinator", "/coordinator/tick", True),
+        ("coordinator", "/agent/poll", False),
+        ("coordinator", "/api/status", False),
+    ],
+)
+def test_each_mode_serves_only_its_routes(mode, path, allowed):
+    router = hosting.Router(FakePortal(), mode=mode)
+    method = "GET" if path == "/api/status" else "POST"
+    body = json.dumps({"operation_id": "op-1"}).encode() if "tick" in path else b"{}"
+    code, _ = call(router, method, path, body, identity="admin@lab.org")
+    assert (code != 404) is allowed
+
+
+def test_admin_routes_use_only_the_verified_identity():
+    portal = FakePortal()
+    router = hosting.Router(portal, mode="admin")
+    code, _ = call(
+        router,
+        "POST",
+        "/api/start",
+        json.dumps({"kind": "os_upgrade", "target": "26.04"}).encode(),
+        headers={"X-Bioaf-User": "spoofed@evil.org", "Authorization": "Bearer app-jwt"},
+        identity=None,
+    )
+    assert code == 401
+    code, _ = call(
+        router,
+        "POST",
+        "/api/start",
+        json.dumps({"kind": "os_upgrade", "target": "26.04"}).encode(),
+        identity="admin@lab.org",
+    )
+    assert code == 200
+    assert portal.calls[-1] == ("start", "admin@lab.org", "os_upgrade", "26.04")
+
+
+def test_portal_errors_map_to_plain_statuses():
+    from bioaf_maintenance import portal as portal_mod
+
+    class Raising(FakePortal):
+        def start(self, email, *, kind, target):
+            raise portal_mod.Conflict("another maintenance operation is in progress")
+
+        def agent_poll(self, headers, raw):
+            raise portal_mod.Unauthorized("nonce")
+
+    admin = hosting.Router(Raising(), mode="admin")
+    code, body = call(admin, "POST", "/api/start", b'{"kind": "os_upgrade", "target": "26.04"}', identity="a@b.c")
+    assert code == 409 and "another maintenance" in body["detail"]
+    agent = hosting.Router(Raising(), mode="agent")
+    code, body = call(agent, "POST", "/agent/poll", b"{}")
+    assert code == 401 and body == {"detail": "unauthorized"}
+
+
+def test_lambda_events_reach_the_same_router_with_the_cognito_email():
+    portal = FakePortal()
+    router = hosting.Router(portal, mode="admin")
+    event = {
+        "rawPath": "/api/status",
+        "requestContext": {
+            "http": {"method": "GET"},
+            "authorizer": {"jwt": {"claims": {"email": "admin@lab.org", "email_verified": "true"}}},
+        },
+        "headers": {},
+        "body": None,
+        "isBase64Encoded": False,
+    }
+    answer = hosting.lambda_handler(router, event)
+    assert answer["statusCode"] == 200
+    assert portal.calls[-1] == ("status", "admin@lab.org")
+
+
+# -- Coordinator definitions ----------------------------------------------------------------------------
+
+
+def test_the_gcp_workflow_loops_on_tick_with_the_maintenance_identity_until_done():
+    wf = yaml.safe_load((ROOT / "deploy" / "gcp" / "coordinator-workflow.yaml").read_text())
+    text = json.dumps(wf)
+    assert "OIDC" in text
+    assert "/coordinator/tick" in text
+    assert "sys.sleep" in text
+    assert "done" in text
+    assert "max_ticks" in text
+
+
+def test_the_aws_state_machine_loops_on_tick_with_a_bounded_number_of_ticks():
+    sm = json.loads((ROOT / "deploy" / "aws" / "coordinator-state-machine.json").read_text())
+    states = sm["States"]
+    assert states[sm["StartAt"]]["Type"] in ("Pass", "Task")
+    assert any(s["Type"] == "Wait" for s in states.values())
+    assert any(s["Type"] == "Choice" for s in states.values())
+    tasks = [s for s in states.values() if s["Type"] == "Task"]
+    assert all("Retry" in t for t in tasks)
+    assert any(s["Type"] == "Fail" for s in states.values())

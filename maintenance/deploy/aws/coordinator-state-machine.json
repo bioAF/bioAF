@@ -1,0 +1,59 @@
+{
+  "Comment": "bioAF host maintenance coordinator (dec-sec step 00). Standard workflow, dedicated maintenance execution role. One execution per maintenance operation: invoke the portal's tick every 30 seconds until the operation is finished; all decisions live in the portal's state machine.",
+  "StartAt": "Init",
+  "States": {
+    "Init": {
+      "Type": "Pass",
+      "Parameters": {
+        "operation_id.$": "$.operation_id",
+        "ticks": 0
+      },
+      "Next": "Tick"
+    },
+    "Tick": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CoordinatorFunctionArn}",
+        "Payload": {
+          "operation_id.$": "$.operation_id"
+        }
+      },
+      "ResultSelector": {
+        "done.$": "$.Payload.done",
+        "state.$": "$.Payload.state"
+      },
+      "ResultPath": "$.answer",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 6,
+          "BackoffRate": 2.0,
+          "MaxDelaySeconds": 120
+        }
+      ],
+      "Next": "Count"
+    },
+    "Count": {
+      "Type": "Pass",
+      "Parameters": {
+        "operation_id.$": "$.operation_id",
+        "answer.$": "$.answer",
+        "ticks.$": "States.MathAdd($.ticks, 1)"
+      },
+      "Next": "Finished"
+    },
+    "Finished": {
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.answer.done", "BooleanEquals": true, "Next": "Done"},
+        {"Variable": "$.ticks", "NumericGreaterThanEquals": 5000, "Next": "TooLong"}
+      ],
+      "Default": "Wait"
+    },
+    "Wait": {"Type": "Wait", "Seconds": 30, "Next": "Tick"},
+    "Done": {"Type": "Succeed"},
+    "TooLong": {"Type": "Fail", "Error": "CoordinatorBound", "Cause": "The maintenance operation did not finish within the coordinator's bound."}
+  }
+}
