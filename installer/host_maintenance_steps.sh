@@ -145,7 +145,8 @@ hm_step_close_admission() {
         echo "bioAF could not close admission of new work."
         return "$HM_EX_REFUSED"
     }
-    ensure_update_gate_dir && : > "$(launch_gate_marker)"
+    # The backend refuses new launches with the maintenance message; the update's Work Node gate
+    # (update-gate/, answered by nginx as "bioAF is updating") is the update's alone and is not used here.
     _hm_phase "$operation" draining
 }
 
@@ -867,7 +868,6 @@ _hm_release_host() {
         echo "bioAF could not reopen admission of new work; maintenance stays open and can be resumed."
         return "$HM_EX_REFUSED"
     }
-    rm -f "$(launch_gate_marker)"
 }
 
 hm_step_finish() {

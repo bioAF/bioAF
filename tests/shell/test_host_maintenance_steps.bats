@@ -139,12 +139,13 @@ PY
     [ "$(journal_field phase)" = preflight ]
 }
 
-@test "close-admission closes the backend's admission and the Work Node launch gate, and records draining" {
+@test "close-admission closes the backend's admission, not the update's launch gate, and records draining" {
+    # Found live: the update's gate answers Work Node launches with "bioAF is updating" during maintenance.
     step begin op-1 os_upgrade 26.04
     step close-admission op-1
     [ "$status" -eq 0 ]
     grep -qx 'cli admission-close op-1' "$CALL_LOG.cli"
-    [ -e "$CHECKOUT/update-gate/work-node-launch.closed" ]
+    [ ! -e "$CHECKOUT/update-gate/work-node-launch.closed" ]
     [ "$(journal_field phase)" = draining ]
 }
 
@@ -175,7 +176,7 @@ PY
     [ "$status" -eq 4 ]
 }
 
-@test "refuse before any change reopens admission and the gate, and discards the journal" {
+@test "refuse before any change reopens admission and discards the journal" {
     step begin op-1 os_upgrade 26.04
     step close-admission op-1
     step refuse op-1 drain_timeout
