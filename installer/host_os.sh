@@ -224,6 +224,57 @@ host_os_set_owner() {
     esac
 }
 
+# ---------------------------------------------------------------------------
+# The host maintenance agent's unit (scripts/host_maintenance_agent.py), reconciled like the update agent's.
+# ---------------------------------------------------------------------------
+HOST_MAINTENANCE_SERVICE="bioaf-host-maintenance"
+HOST_MAINTENANCE_UNIT="${HOST_MAINTENANCE_UNIT:-/etc/systemd/system/bioaf-host-maintenance.service}"
+
+_host_maintenance_validate() {
+    local dir status=0
+    dir=$(mktemp -d) || return 1
+    cp "$1" "$dir/$HOST_MAINTENANCE_SERVICE.service" && systemd-analyze verify "$dir/$HOST_MAINTENANCE_SERVICE.service" || status=$?
+    rm -rf "$dir"
+    return "$status"
+}
+
+_host_maintenance_activate() {
+    sudo -n systemctl daemon-reload && sudo -n systemctl enable "$HOST_MAINTENANCE_SERVICE" \
+        && sudo -n systemctl restart "$HOST_MAINTENANCE_SERVICE"
+}
+
+host_maintenance_agent_reconcile() {
+    # Install or bring the agent's unit to this checkout's template; an operator's own unit is kept.
+    local work status=0
+    update_agent_identity || return 1
+    work=$(mktemp -d) || return 1
+    if ! update_agent_render "$SCRIPT_DIR/docker/$HOST_MAINTENANCE_SERVICE.service" "$SCRIPT_DIR" \
+        "$UPDATE_AGENT_USER" "$UPDATE_AGENT_GROUP" > "$work/unit"; then
+        rm -rf "$work"
+        return 1
+    fi
+    MF_PRIV="sudo -n" managed_file_reconcile host-maintenance-unit/v1 "$work/unit" "$HOST_MAINTENANCE_UNIT" "" \
+        _host_maintenance_validate _host_maintenance_activate "$SCRIPT_DIR/host-only" || status=$?
+    rm -rf "$work"
+    case "$MF_OUTCOME" in
+        installed | migrated | unchanged) return 0 ;;
+        operator_managed)
+            yellow "The host maintenance agent's unit is operator-managed; bioAF did not change it."
+            return 0
+            ;;
+        *)
+            yellow "The host maintenance agent's unit was not updated (${MF_OUTCOME})."
+            return "$(( status == 0 ? 1 : status ))"
+            ;;
+    esac
+}
+
+host_maintenance_agent() {
+    # host_maintenance_agent <keygen|enroll>: the fixed agent operations the backend may request.
+    host_python_require || return 1
+    python3 -I "$SCRIPT_DIR/scripts/host_maintenance_agent.py" "$1" "$SCRIPT_DIR"
+}
+
 ensure_host_maintenance() {
     # ensure_host_maintenance [--best-effort]: this release's host maintenance pieces, safe on every setup,
     # start and update: update policy where bioAF owns it, then a fresh status for the backend. Never
@@ -233,6 +284,10 @@ ensure_host_maintenance() {
     host_python_require || { [ "${1:-}" = "--best-effort" ] && return 0; return 1; }
     local status=0
     host_os_policy_reconcile "$@" || status=1
+    if ! host_maintenance_agent_reconcile; then
+        yellow "The host maintenance agent could not be configured; browser maintenance stays unavailable until it is."
+        [ "${1:-}" = "--best-effort" ] || status=1
+    fi
     if ! host_os_publish_status; then
         yellow "The host status could not be published for bioAF; Settings > Host Maintenance shows it as unknown."
         [ "${1:-}" = "--best-effort" ] || status=1

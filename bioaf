@@ -2851,6 +2851,8 @@ case "$command" in
     host-os-status) host_python_require && host_os_publish_status ;;
     host-updates-by-bioaf) host_updates_by bioaf ;;
     host-updates-by-organization) host_updates_by organization ;;
+    host-maintenance-keygen) host_maintenance_agent keygen ;;
+    host-maintenance-enroll) host_maintenance_agent enroll ;;
     help|-h|--help) cmd_help ;;
     *)
         red "Unknown command: $command"

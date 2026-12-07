@@ -54,6 +54,9 @@ OPERATIONS = {
     "host-os-status",
     "host-updates-by-bioaf",
     "host-updates-by-organization",
+    # The host maintenance agent's public key, and enrollment from bioAF's offer (the agent pins the portal).
+    "host-maintenance-keygen",
+    "host-maintenance-enroll",
 }
 DIAGNOSTICS_FILE = "ssh-recovery-diagnostics.json"
 DIAGNOSTIC_BOOLEANS = ("sshd_ok", "pubkey_auth", "guest_agent", "oslogin", "eic_package")
