@@ -198,3 +198,36 @@ PY
     step reboot-now op-1
     [ "$status" -eq 2 ]
 }
+
+# -- The deployment lock ------------------------------------------------------------------------------------
+
+hold_deploy_lock() {
+    mkdir -p "$CHECKOUT/host-state"
+    python3 -c '
+import fcntl, sys, time
+f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(60)
+' "$CHECKOUT/host-state/deployment.lock" "$TEST_DIR/locked" &
+    LOCK_PID=$!
+    for _ in $(seq 50); do [ -e "$TEST_DIR/locked" ] && break; sleep 0.1; done
+}
+
+@test "maintenance does not begin while a deployment holds the lock, and preflight says why" {
+    hold_deploy_lock
+    step preflight op-1 26.04
+    [ "$status" -eq 3 ]
+    [[ "$output" == *'deployment_in_progress'* ]]
+    step begin op-1 os_upgrade 26.04
+    [ "$status" -eq 3 ]
+    [ ! -e "$CHECKOUT/host-state/os-upgrade.json" ]
+    kill "$LOCK_PID"; wait "$LOCK_PID" 2>/dev/null || true
+    step begin op-1 os_upgrade 26.04
+    [ "$status" -eq 0 ]
+}
+
+@test "a deployment that takes the lock after maintenance began refuses as busy" {
+    step begin op-1 os_upgrade 26.04
+    [ "$status" -eq 0 ]
+    run env PATH="$STUBS:/usr/bin:/bin" BIOAF_HOST_ROOT="$ROOT" bash -c "source '$CHECKOUT/bioaf' >/dev/null; deploy_begin update v2026.12.20"
+    [ "$status" -eq 75 ]
+    [[ "$output" == *"maintenance"* ]]
+}

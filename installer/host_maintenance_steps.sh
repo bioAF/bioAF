@@ -102,6 +102,7 @@ hm_step_preflight() {
     _hm_inodes_ok / || blockers+=(inodes_low)
     # A release upgrade must move Docker's source to the new release; bioAF does that only for its own source.
     [ "$(_hm_docker_source)" != custom ] || blockers+=(docker_source_custom)
+    [ -z "${HM_DEPLOYMENT_BUSY:-}" ] || blockers+=(deployment_in_progress)
     [ ! -e "$(key_recovery_marker)" ] || blockers+=(key_recovery_unfinished)
     [ ! -e "$(release_unknown_marker)" ] || blockers+=(release_unknown)
     read -r state op _ <<< "$(host_maintenance_state)"
@@ -179,27 +180,45 @@ PY
 }
 
 hm_step_refuse() {
-    # hm_step_refuse <operation> <reason>: before any change, give bioAF back to its users.
-    local operation="$1" reason="${2:-refused}" phase
+    # hm_step_refuse <operation> <reason>: end the operation without changing the host further and give bioAF
+    # back to its users. Decided first, before anything is reopened:
+    # - nothing changed yet: bioAF restarts if it was stopped, the journal is discarded;
+    # - an earlier stage completed and was validated, and the current stage has not changed anything yet: bioAF
+    #   restarts on that release, what maintenance held or paused is released, and the journal closes as
+    #   completed with the reason (the host stays on the release it reached);
+    # - the host may be part-way through a change: refused, nothing reopened (Resume or Restore).
+    local operation="$1" reason="${2:-refused}" phase mutated
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
     phase="$(_hm_get phase)"
+    mutated="$(_hm_get mutated)"
+    if [ "$phase" = completed ]; then
+        return 0
+    fi
+    if [ "$mutated" = True ]; then
+        case "$phase" in
+            stage_complete | quiescing | bundling | snapshotting | recovery_verified) ;;
+            *)
+                echo "The server may be part-way through a change, so maintenance stays open; resume or restore it."
+                return "$HM_EX_REFUSED"
+                ;;
+        esac
+    fi
     case "$phase" in
         quiescing | bundling | snapshotting | recovery_verified)
-            # Services were stopped for the recovery point: bring bioAF and the paused units back first.
+            # Services were stopped for the recovery point: bring bioAF back first.
             if ! ( BIOAF_MAINTENANCE_OPERATION="$operation" cmd_start ) >/dev/null 2>&1; then
                 echo "bioAF could not be started again; the maintenance stays recorded."
                 return "$HM_EX_REFUSED"
             fi
-            _hm_restore_units
             ;;
     esac
-    _hm_backend_admission admission-reopen "$operation" || {
-        echo "bioAF could not reopen admission; the maintenance stays recorded."
-        return "$HM_EX_REFUSED"
-    }
-    rm -f "$(launch_gate_marker)"
+    _hm_release_host "$operation" || return "$HM_EX_REFUSED"
     _hm_journal set "$operation" reason "$reason" >/dev/null 2>&1 || true
-    _hm_journal discard "$operation" || return "$HM_EX_REFUSED"
+    if [ "$mutated" = True ]; then
+        _hm_journal close "$operation"
+    else
+        _hm_journal discard "$operation" || return "$HM_EX_REFUSED"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -258,13 +277,25 @@ _hm_stop_services() {
     done
 }
 
-_hm_stop_app_services() {
-    # Everything but the database: nothing can change bioAF's data any more, and the database stays up for the
-    # backup and the evidence.
+_hm_still_running() {
+    # _hm_still_running <service...>: print those Compose still reports running.
     local svc
-    for svc in $HM_SERVICES_STOP_ORDER; do
-        [ "$svc" = db ] || $DC stop "$svc" >/dev/null 2>&1 || true
+    for svc in "$@"; do
+        [ -z "$($DC ps -q --status running "$svc" 2>/dev/null)" ] || printf '%s ' "$svc"
     done
+}
+
+_hm_stop_app_services() {
+    # Everything but the database, verified: nothing can change bioAF's data any more, and the database stays up
+    # for the backup and the evidence. Prints the services that did not stop and fails if there are any.
+    local svc app=() still
+    for svc in $HM_SERVICES_STOP_ORDER; do
+        [ "$svc" = db ] && continue
+        app+=("$svc")
+        $DC stop "$svc" >/dev/null 2>&1 || true
+    done
+    still="$(_hm_still_running "${app[@]}")"
+    [ -z "$still" ] || { printf '%s' "$still"; return 1; }
 }
 
 _hm_database_only() {
@@ -303,7 +334,7 @@ print(" ".join(u for u in sys.argv[1:] if isinstance(data.get(u), dict) and data
 
 hm_step_quiesce() {
     # hm_step_quiesce <operation>: verified DB backup, record runtime and prior services, stop everything.
-    local operation="$1" stage waited=0 tag runtime engine store root units_json unit evidence
+    local operation="$1" stage waited=0 tag runtime engine store root units_json unit evidence still
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
     stage="$(_hm_get stage)"
     _hm_phase "$operation" quiescing
@@ -318,7 +349,10 @@ hm_step_quiesce() {
     # Settle first: with everything but the database stopped, no save can land after the backup and the
     # evidence, so both describe exactly what the recovery point will hold. (If this step refuses from here on,
     # the refuse step starts bioAF again.)
-    _hm_stop_app_services
+    if ! still="$(_hm_stop_app_services)"; then
+        echo "These bioAF services did not stop: ${still% }. Maintenance did not continue."
+        return "$HM_EX_REFUSED"
+    fi
     ensure_backups_dir >/dev/null 2>&1 || true
     if ! backup_database "$SCRIPT_DIR/backups/bioaf_pre_maintenance_${operation}_${stage}.sql.gz"; then
         echo "The database backup failed, so maintenance did not continue."
@@ -348,6 +382,10 @@ hm_step_quiesce() {
     # shellcheck disable=SC2086  # fixed unit names
     sudo -n systemctl stop $HM_PAUSED_UNITS >/dev/null 2>&1 || true
     $DC stop db >/dev/null 2>&1 || true  # the rest stopped before the backup
+    if [ -n "$(_hm_still_running db)" ]; then
+        echo "bioAF's database did not stop. Maintenance did not continue."
+        return "$HM_EX_REFUSED"
+    fi
     sync
 }
 
@@ -836,9 +874,26 @@ hm_step_restored() {
 }
 
 host_maintenance_step() {
-    local name="${1:-}"
+    local name="${1:-}" lock_status=0
     shift || true
     host_python_require || return 1
+    # Every step holds the deployment lock (installer/deployments.sh) while it runs, so maintenance never
+    # overlaps an update, build, setup or key recovery; deployments check the journal once they hold it. Begin
+    # and preflight do not wait; later steps wait briefly (a concurrent ./bioaf stop holds it for seconds).
+    if [ "${_BIOAF_DEPLOY_LOCK_HELD:-}" != 1 ]; then
+        case "$name" in
+            preflight | begin) DEPLOY_LOCK_WAIT=0 deploy_lock || lock_status=$? ;;
+            *) DEPLOY_LOCK_WAIT="${HM_DEPLOY_LOCK_WAIT:-60}" deploy_lock || lock_status=$? ;;
+        esac
+        if [ "$lock_status" = 0 ]; then
+            _BIOAF_DEPLOY_LOCK_HELD=1
+        elif [ "$name" = preflight ]; then
+            HM_DEPLOYMENT_BUSY=1
+        else
+            echo "Another bioAF update, build, setup or key recovery is running, so this maintenance step did not run."
+            return "$HM_EX_REFUSED"
+        fi
+    fi
     case "$name" in
         preflight) [ $# -eq 2 ] && hm_step_preflight "$@" ;;
         begin) [ $# -eq 3 ] && hm_step_begin "$@" ;;

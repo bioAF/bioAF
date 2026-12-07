@@ -142,6 +142,8 @@ class Operation:
     coordinator_stopped: bool = False
     # The state an operation was in when it stopped for attention, where Resume may return.
     attention_from: str | None = None
+    # The release an operation left the host on when it ended early after completing a stage (else None).
+    reached: str | None = None
     lease_owner: str | None = None
     lease_until: str | None = None
     snapshots: list[dict] = field(default_factory=list)
@@ -546,6 +548,10 @@ def _step(op: Operation, ctx: Context) -> bool:
         if a is None:
             return op.state != state
         if a.exit_code == EX_OK:
+            index = op.stages.index(op.stage) if op.stage in op.stages else 0
+            if op.kind == "os_upgrade" and index > 0:
+                # An earlier stage completed and was validated; the host stays on it.
+                op.reached = op.stages[index - 1]
             _enter(op, "refused", now, op.refuse_reason)
         else:
             _enter(op, "needs_attention", now, "refuse_failed")

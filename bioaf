@@ -1463,6 +1463,8 @@ deploy_begin() {
         red "ERROR: Could not take the deployment lock (host-state/deployment.lock)."
         return "$status"
     fi
+    # Checked again now that the lock is held: maintenance takes the same lock to begin, so this is atomic.
+    refuse_during_host_maintenance changed || return "$DEPLOY_BUSY"
     _BIOAF_DEPLOY_LOCK_HELD=1
     if earlier="$(deploy_interrupted)"; then
         yellow "An earlier $earlier did not finish; this $1 replaces it."
@@ -2280,6 +2282,7 @@ encryption_keys_lock() {
     fi
     [ "$status" = 0 ] || return 1
     _BIOAF_DEPLOY_LOCK_HELD=1
+    refuse_during_host_maintenance changed || return 1
 }
 
 activate_encryption_keys() {

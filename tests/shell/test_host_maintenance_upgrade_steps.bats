@@ -47,6 +47,7 @@ setup() {
             [ "${FAKE_EVIDENCE_CAPTURE:-ok}" = ok ] || exit 1
             echo '"'"'{"keyring": "ok", "storage": "ok", "tables": {"samples": {"checksum": "c1", "count": 3}}, "work_nodes": "ok"}'"'"' ;;
         *"exec -T backend python -m app.cli.host_maintenance"*) [ "${FAKE_ADMISSION:-ok}" = ok ] ;;
+        *"ps -q --status running "*) args="$*"; svc="${args##* }"; [[ " ${FAKE_STILL_RUNNING:-} " == *" $svc "* ]] && echo "cid-$svc" || true ;;
         *) : ;;
     esac'
     printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
@@ -616,4 +617,44 @@ first_hop_done() {
     step validate op-1
     [ "$status" -eq 3 ]
     [[ "$output" == *"certificate"* ]]
+}
+
+# -- Verified shutdown and refusal after a completed stage ----------------------------------------------------
+
+@test "quiesce refuses when a service did not stop, before the backup or the evidence" {
+    : > "$CALL_LOG"
+    FAKE_STILL_RUNNING=backend step quiesce op-1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"did not stop"* ]]
+    run grep -qE 'evidence |pg_dump' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    [ ! -e "$CHECKOUT/backups/bioaf_pre_maintenance_op-1_24.04.sql.gz" ]
+}
+
+@test "refusing the second hop before it changes anything keeps the first hop and closes the operation" {
+    first_hop_done
+    os_release 24.04 noble
+    FAKE_BACKUP=fail step quiesce op-1
+    [ "$status" -eq 3 ]
+    : > "$CALL_LOG"
+    step refuse op-1 backup_failed
+    [ "$status" -eq 0 ]
+    grep -qx 'start op=op-1' "$CALL_LOG"
+    grep -q 'admission-reopen' "$CALL_LOG"
+    grep -q '^apt-mark unhold docker-ce' "$CALL_LOG"
+    [ "$(jfield phase)" = completed ]
+    [ "$(jfield reason)" = backup_failed ]
+    step refuse op-1 backup_failed
+    [ "$status" -eq 0 ]
+}
+
+@test "refusing while the host may be part-way through a change keeps maintenance and admission closed" {
+    step quiesce op-1
+    journal set op-1 phase upgrading
+    : > "$CALL_LOG"
+    step refuse op-1 bundle_unverified
+    [ "$status" -eq 3 ]
+    run grep -qE '^start|admission-reopen' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    [ "$(jfield phase)" = upgrading ]
 }

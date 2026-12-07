@@ -354,7 +354,7 @@ class Portal:
             else {
                 **{
                     k: record.get(k)
-                    for k in ("id", "kind", "target", "stage", "state", "reason", "since", "requested_by")
+                    for k in ("id", "kind", "target", "stage", "state", "reason", "since", "requested_by", "reached")
                 },
                 "coordinator_stopped": self._stranded(record),
             },

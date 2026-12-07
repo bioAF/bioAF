@@ -481,3 +481,24 @@ def test_an_interrupted_vm_start_is_requested_again(ctx):
     ctx.provider.start_instance = real_start
     advance(op, ctx)
     assert ctx.provider.state == "RUNNING"
+
+
+def test_a_second_hop_refused_before_it_changes_anything_records_the_release_reached(ctx):
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    bundles = []
+
+    def bundle(o):
+        bundles.append(o.stage)
+        ack(o, 0 if len(bundles) == 1 else 3)
+
+    issued = drive(op, ctx, {"bundle": bundle})
+    assert op.state == "refused" and op.reason == "bundle_failed"
+    assert op.reached == "24.04"
+    assert issued[-1] == "refuse"
+
+
+def test_a_first_hop_refusal_reached_nothing(ctx):
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    drive(op, ctx, {"bundle": 3})
+    assert op.state == "refused" and op.reached is None
