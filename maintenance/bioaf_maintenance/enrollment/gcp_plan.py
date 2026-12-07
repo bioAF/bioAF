@@ -1,0 +1,411 @@
+"""The GCP maintenance enrollment plan (dec-sec step 00): every Google API call, in order.
+
+Executed by the bioAF enrollment service with the signed-in cloud administrator's short-lived token, after
+the administrator has seen this plan. Each create carries an ``exists_url`` so a retry after a partial
+enrollment reuses what is already there.
+
+Isolation: the recovery project holds the coordinator, the maintenance identity, the portal, recovery
+snapshots, bundles and keys. ``bioaf-app`` can impersonate ``bioaf-bootstrap`` (project-wide compute and
+IAM administration in the application project), so neither may reach the recovery project: no role is
+granted to them there and an IAM deny policy blocks them. The maintenance identity's grants in the
+application project are conditioned to the bioAF VM, its disks and zone operations.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import urllib.parse
+from dataclasses import dataclass, field
+
+RM = "https://cloudresourcemanager.googleapis.com/v3"
+IAM = "https://iam.googleapis.com/v1"
+KMS = "https://cloudkms.googleapis.com/v1"
+RUN = "https://run.googleapis.com/v2"
+WORKFLOW_SOURCE = pathlib.Path(__file__).resolve().parents[2] / "deploy" / "gcp" / "coordinator-workflow.yaml"
+MAINTENANCE_SA = "bioaf-maintenance"
+APIS = (
+    "run",
+    "workflows",
+    "workflowexecutions",
+    "cloudkms",
+    "secretmanager",
+    "iam",
+    "iap",
+    "storage",
+    "compute",
+    "cloudbilling",
+)
+DENIED_SERVICES = ("iam", "storage", "cloudkms", "secretmanager", "compute", "run", "workflows", "cloudresourcemanager")
+
+
+@dataclass
+class Params:
+    installation_id: str
+    app_project: str
+    zone: str
+    instance_name: str
+    instance_id: str
+    recovery_project: str
+    create_recovery_project: bool
+    billing_account: str | None
+    parent: str | None
+    region: str
+    portal_image: str
+    recovery_admins: list[str]
+    iap_audience_external: bool
+
+
+@dataclass
+class Action:
+    kind: str
+    method: str
+    url: str
+    body: dict = field(default_factory=dict)
+    project: str | None = None
+    exists_url: str | None = None
+    description: str = ""
+
+
+def _sa(p: Params) -> str:
+    return f"{MAINTENANCE_SA}@{p.recovery_project}.iam.gserviceaccount.com"
+
+
+def plan(p: Params) -> list[Action]:
+    rec, app, sa = p.recovery_project, p.app_project, _sa(p)
+    member = f"serviceAccount:{sa}"
+    out: list[Action] = []
+    if p.create_recovery_project:
+        body = {"projectId": rec, "displayName": "bioAF recovery", "labels": {"bioaf-recovery": "true"}}
+        if p.parent:
+            body["parent"] = p.parent
+        out.append(
+            Action("create", "POST", f"{RM}/projects", body, rec, f"{RM}/projects/{rec}", "Create the recovery project")
+        )
+    if p.billing_account:
+        out.append(
+            Action(
+                "update",
+                "PUT",
+                f"https://cloudbilling.googleapis.com/v1/projects/{rec}/billingInfo",
+                {"billingAccountName": p.billing_account},
+                rec,
+                None,
+                "Link billing",
+            )
+        )
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"https://serviceusage.googleapis.com/v1/projects/{rec}/services:batchEnable",
+            {"serviceIds": [f"{a}.googleapis.com" for a in APIS]},
+            rec,
+            f"https://serviceusage.googleapis.com/v1/projects/{rec}/services/run.googleapis.com",
+            "Enable the services the portal and coordinator use",
+        )
+    )
+    attachment = urllib.parse.quote(f"cloudresourcemanager.googleapis.com/projects/{rec}", safe="")
+    out.append(
+        Action(
+            "deny",
+            "POST",
+            f"https://iam.googleapis.com/v2/policies/{attachment}/denypolicies?policyId=bioaf-recovery-isolation",
+            {
+                "displayName": "bioAF recovery isolation",
+                "rules": [
+                    {
+                        "denyRule": {
+                            "deniedPrincipals": [
+                                f"principal://iam.googleapis.com/projects/-/serviceAccounts/bioaf-app@{app}.iam.gserviceaccount.com",
+                                f"principal://iam.googleapis.com/projects/-/serviceAccounts/bioaf-bootstrap@{app}.iam.gserviceaccount.com",
+                            ],
+                            "deniedPermissions": [f"{s}.googleapis.com/*" for s in DENIED_SERVICES],
+                        }
+                    }
+                ],
+            },
+            rec,
+            f"https://iam.googleapis.com/v2/policies/{attachment}/denypolicies/bioaf-recovery-isolation",
+            "Deny the bioAF app and bootstrap identities everything in the recovery project",
+        )
+    )
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"{IAM}/projects/{rec}/serviceAccounts",
+            {"accountId": MAINTENANCE_SA, "serviceAccount": {"displayName": "bioAF host maintenance"}},
+            rec,
+            f"{IAM}/projects/{rec}/serviceAccounts/{sa}",
+            "Create the maintenance identity",
+        )
+    )
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"{IAM}/projects/{app}/roles",
+            {
+                "roleId": "bioafHostMaintenance",
+                "role": {
+                    "title": "bioAF host maintenance",
+                    "includedPermissions": [
+                        "compute.instances.get",
+                        "compute.instances.stop",
+                        "compute.instances.start",
+                        "compute.instances.attachDisk",
+                        "compute.instances.detachDisk",
+                        "compute.disks.get",
+                        "compute.disks.create",
+                        "compute.disks.use",
+                        "compute.disks.createSnapshot",
+                        "compute.zoneOperations.get",
+                    ],
+                },
+            },
+            app,
+            f"{IAM}/projects/{app}/roles/bioafHostMaintenance",
+            "A narrow role for the bioAF VM and its disks",
+        )
+    )
+    scope = (
+        f'resource.name.startsWith("projects/{app}/zones/{p.zone}/instances/{p.instance_name}") || '
+        f'resource.name.startsWith("projects/{app}/zones/{p.zone}/disks/bioaf") || '
+        f'resource.name.startsWith("projects/{app}/zones/{p.zone}/operations/")'
+    )
+    out.append(
+        Action(
+            "iam_binding",
+            "POST",
+            f"{RM}/projects/{app}:setIamPolicy",
+            {
+                "member": member,
+                "role": f"projects/{app}/roles/bioafHostMaintenance",
+                "condition": {"title": "bioaf-vm-and-disks", "expression": scope},
+            },
+            app,
+            None,
+            "Let the maintenance identity act only on the bioAF VM and its disks",
+        )
+    )
+    for role in (
+        "roles/compute.storageAdmin",
+        "roles/cloudkms.cryptoKeyDecrypter",
+        "roles/cloudkms.publicKeyViewer",
+        "roles/workflows.invoker",
+        "roles/iam.serviceAccountTokenCreator",
+    ):
+        out.append(
+            Action(
+                "iam_binding",
+                "POST",
+                f"{RM}/projects/{rec}:setIamPolicy",
+                {"member": member, "role": role},
+                rec,
+                None,
+                f"Recovery project: {role}",
+            )
+        )
+    ring = f"{KMS}/projects/{rec}/locations/{p.region}/keyRings"
+    out.append(
+        Action(
+            "create", "POST", f"{ring}?keyRingId=bioaf-maintenance", {}, rec, f"{ring}/bioaf-maintenance", "Key ring"
+        )
+    )
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"{ring}/bioaf-maintenance/cryptoKeys?cryptoKeyId=bioaf-recovery-bundle",
+            {
+                "purpose": "ASYMMETRIC_DECRYPT",
+                "versionTemplate": {"algorithm": "RSA_DECRYPT_OAEP_3072_SHA256", "protectionLevel": "SOFTWARE"},
+            },
+            rec,
+            f"{ring}/bioaf-maintenance/cryptoKeys/bioaf-recovery-bundle",
+            "Recovery bundle key (non-exportable)",
+        )
+    )
+    bucket = f"bioaf-recovery-{p.installation_id}".lower()[:63]
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"https://storage.googleapis.com/storage/v1/b?project={rec}",
+            {
+                "name": bucket,
+                "location": p.region,
+                "iamConfiguration": {
+                    "uniformBucketLevelAccess": {"enabled": True},
+                    "publicAccessPrevention": "enforced",
+                },
+                "versioning": {"enabled": True},
+                "labels": {"bioaf-recovery": "true"},
+            },
+            rec,
+            f"https://storage.googleapis.com/storage/v1/b/{bucket}",
+            "Recovery state and bundles",
+        )
+    )
+    out.append(
+        Action(
+            "iam_binding",
+            "POST",
+            f"https://storage.googleapis.com/storage/v1/b/{bucket}/iam",
+            {"member": member, "role": "roles/storage.objectAdmin"},
+            rec,
+            None,
+            "Bucket access",
+        )
+    )
+    secrets_url = f"https://secretmanager.googleapis.com/v1/projects/{rec}/secrets"
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"{secrets_url}?secretId=bioaf-maintenance-signing",
+            {"replication": {"automatic": {}}},
+            rec,
+            f"{secrets_url}/bioaf-maintenance-signing",
+            "Portal command-signing key (generated by the portal on first start)",
+        )
+    )
+    for role in ("roles/secretmanager.secretAccessor", "roles/secretmanager.secretVersionAdder"):
+        out.append(
+            Action(
+                "iam_binding",
+                "POST",
+                f"{secrets_url}/bioaf-maintenance-signing:setIamPolicy",
+                {"member": member, "role": role},
+                rec,
+                None,
+                "Signing key access",
+            )
+        )
+    wf = f"https://workflows.googleapis.com/v1/projects/{rec}/locations/{p.region}/workflows"
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"{wf}?workflowId=bioaf-host-maintenance",
+            {
+                "sourceContents": WORKFLOW_SOURCE.read_text(),
+                "serviceAccount": sa,
+            },
+            rec,
+            f"{wf}/bioaf-host-maintenance",
+            "Maintenance coordinator",
+        )
+    )
+    services = f"{RUN}/projects/{rec}/locations/{p.region}/services"
+    common_env = {
+        "BIOAF_INSTALLATION_ID": p.installation_id,
+        "BIOAF_INSTANCE_ID": p.instance_id,
+        "BIOAF_APP_PROJECT": app,
+        "BIOAF_ZONE": p.zone,
+        "BIOAF_INSTANCE_NAME": p.instance_name,
+        "BIOAF_RECOVERY_PROJECT": rec,
+        "BIOAF_RECOVERY_BUCKET": bucket,
+        "BIOAF_MAINTENANCE_SA": sa,
+        "BIOAF_SIGNING_SECRET": f"projects/{rec}/secrets/bioaf-maintenance-signing",
+        "BIOAF_BUNDLE_KEY_VERSION": f"projects/{rec}/locations/{p.region}/keyRings/bioaf-maintenance/cryptoKeys/bioaf-recovery-bundle/cryptoKeyVersions/1",
+        "BIOAF_WORKFLOW": f"projects/{rec}/locations/{p.region}/workflows/bioaf-host-maintenance",
+        "BIOAF_RECOVERY_ADMINS": ",".join(p.recovery_admins),
+    }
+    for mode in ("agent", "admin", "coordinator"):
+        body = {
+            "template": {
+                "serviceAccount": sa,
+                "containers": [
+                    {
+                        "image": p.portal_image,
+                        "env": [{"name": k, "value": v} for k, v in {**common_env, "BIOAF_PORTAL_MODE": mode}.items()],
+                    }
+                ],
+            },
+            "ingress": "INGRESS_TRAFFIC_ALL",
+            "labels": {"bioaf-recovery": "true"},
+        }
+        if mode == "admin":
+            body["iapEnabled"] = True
+        out.append(
+            Action(
+                "create",
+                "POST",
+                f"{services}?serviceId=bioaf-maintenance-{mode}",
+                body,
+                rec,
+                f"{services}/bioaf-maintenance-{mode}",
+                f"Portal service ({mode})",
+            )
+        )
+    out.append(
+        Action(
+            "run_invoker",
+            "POST",
+            f"{services}/bioaf-maintenance-agent:setIamPolicy",
+            {"service": "bioaf-maintenance-agent", "member": "allUsers"},
+            rec,
+            None,
+            "Agents reach their endpoint; every request is signature-authenticated",
+        )
+    )
+    out.append(
+        Action(
+            "run_invoker",
+            "POST",
+            f"{services}/bioaf-maintenance-coordinator:setIamPolicy",
+            {"service": "bioaf-maintenance-coordinator", "member": member},
+            rec,
+            None,
+            "Only the maintenance identity may tick operations",
+        )
+    )
+    out.append(
+        Action(
+            "run_invoker",
+            "POST",
+            f"{services}/bioaf-maintenance-admin:setIamPolicy",
+            {"service": "bioaf-maintenance-admin", "member": "iap-service-agent"},
+            rec,
+            None,
+            "IAP forwards signed-in administrators",
+        )
+    )
+    out.append(
+        Action(
+            "configure_urls",
+            "PATCH",
+            f"{services}/bioaf-maintenance-agent",
+            {},
+            rec,
+            None,
+            "Give each service the URLs it verifies against (agent audience, coordinator URL, IAP audience)",
+        )
+    )
+    for admin in p.recovery_admins:
+        out.append(
+            Action(
+                "iap_access",
+                "POST",
+                f"{services}/bioaf-maintenance-admin:setIamPolicy",
+                {"member": f"user:{admin}", "role": "roles/iap.httpsResourceAccessor"},
+                rec,
+                None,
+                f"Recovery administrator {admin}",
+            )
+        )
+    if p.iap_audience_external or not p.parent:
+        out.append(
+            Action(
+                "guided",
+                "GET",
+                f"https://console.cloud.google.com/auth/clients?project={rec}",
+                {},
+                rec,
+                None,
+                "Create an OAuth client for IAP with an external audience in the recovery project, then return here. "
+                "Google's managed client only signs in users inside an organization.",
+            )
+        )
+    return out
