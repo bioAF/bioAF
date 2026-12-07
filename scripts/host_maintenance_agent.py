@@ -278,12 +278,17 @@ def _instance_identity(provider: str, audience: str) -> str | None:
             )
             with urllib.request.urlopen(token_req, timeout=5) as response:  # noqa: S310
                 token = response.read(256).decode("ascii")
-            doc_req = urllib.request.Request(
-                "http://169.254.169.254/latest/dynamic/instance-identity/rsa2048",
-                headers={"X-aws-ec2-metadata-token": token},
-            )
-            with urllib.request.urlopen(doc_req, timeout=5) as response:  # noqa: S310
-                return base64.b64encode(response.read(16384)).decode("ascii")
+            parts = {}
+            for part in ("document", "signature"):
+                req = urllib.request.Request(
+                    f"http://169.254.169.254/latest/dynamic/instance-identity/{part}",
+                    headers={"X-aws-ec2-metadata-token": token},
+                )
+                with urllib.request.urlopen(req, timeout=5) as response:  # noqa: S310
+                    raw = response.read(16384)
+                # The document travels base64-encoded; the signature already is.
+                parts[part] = base64.b64encode(raw).decode("ascii") if part == "document" else raw.decode("ascii").strip()
+            return base64.b64encode(json.dumps(parts).encode()).decode("ascii")
     except (OSError, urllib.error.URLError):
         return None
     return None
