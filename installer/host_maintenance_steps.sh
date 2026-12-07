@@ -647,18 +647,33 @@ print(int(max(times)))' "$log" "${BIOAF_DIST_UPGRADE_LOG_DIR:-/var/log/dist-upgr
     return "$HM_EX_REBOOT"
 }
 
+_HM_BIOAF_DOCKER_LINE='^(#\ )?deb\ \[arch=[a-z0-9]+\ signed-by=/etc/apt/keyrings/docker\.gpg\]\ https://download\.docker\.com/linux/ubuntu\ [a-z]+\ stable(\ \#\ disabled\ on\ upgrade\ to\ [a-z]+)?$'
+
 _hm_docker_source() {
-    # How Docker's apt source is set up: none | bioaf (the one line bioAF's installer writes, for any release,
-    # possibly commented out by the release upgrader) | custom (anything else: an organization's mirror,
-    # proxy or key, which bioAF never rewrites).
-    local file content
-    file="$(_hm_root /etc/apt/sources.list.d/docker.list)"
-    [ -e "$file" ] || { echo none; return 0; }
-    content="$(cat "$file" 2>/dev/null)"
-    if [[ "$content" =~ ^(#\ )?deb\ \[arch=[a-z0-9]+\ signed-by=/etc/apt/keyrings/docker\.gpg\]\ https://download\.docker\.com/linux/ubuntu\ [a-z]+\ stable(\ \#\ disabled\ on\ upgrade\ to\ [a-z]+)?$ ]]; then
-        echo bioaf
+    # How Docker's apt source is set up: none | bioaf (the one line bioAF's installer writes, for any release:
+    # in docker.list, commented out there by the release upgrader, or moved by the 26.04 upgrader to
+    # docker.list.disabled under its "could not be migrated" notice) | custom (anything else, including any
+    # deb822 .sources file naming Docker: an organization's mirror, proxy or key, never rewritten by bioAF).
+    local dir file content
+    dir="$(_hm_root /etc/apt/sources.list.d)"
+    file="$dir/docker.list"
+    if [ -e "$file" ]; then
+        content="$(cat "$file" 2>/dev/null)"
+    elif [ -e "$file.disabled" ]; then
+        # Only the upgrader's notice lines and blank lines may surround the one line.
+        content="$(grep -vE '^# (This file could not be automatically migrated|Please see sources\.list|for details on how to migrate)|^$' \
+            "$file.disabled" 2>/dev/null)"
     else
+        content=""
+    fi
+    if [ -n "$content" ]; then
+        if [[ "$content" =~ $_HM_BIOAF_DOCKER_LINE ]]; then echo bioaf; else echo custom; fi
+        return 0
+    fi
+    if grep -lsqiE 'docker' "$dir"/*.sources 2>/dev/null; then
         echo custom
+    else
+        echo none
     fi
 }
 
@@ -672,6 +687,7 @@ _hm_docker_repo() {
     [[ "$codename" =~ ^[a-z]+$ ]] && [[ "$arch" =~ ^[a-z0-9]+$ ]] || return 1
     file="$(_hm_root /etc/apt/sources.list.d/docker.list)"
     line="deb [arch=${arch} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu ${codename} stable"
+    sudo -n rm -f "$(_hm_root /etc/apt/sources.list.d/docker.list.disabled)"  # ours; replaced by the line below
     if [ "$(cat "$file" 2>/dev/null)" != "$line" ]; then
         printf '%s\n' "$line" | _hm_write_root_file /etc/apt/sources.list.d/docker.list || return 1
         sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 || true

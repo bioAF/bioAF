@@ -231,3 +231,12 @@ f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w"
     [ "$status" -eq 75 ]
     [[ "$output" == *"maintenance"* ]]
 }
+
+@test "preflight treats a deb822 Docker source as the organization's" {
+    mkdir -p "$ROOT/etc/apt/sources.list.d"
+    printf 'Types: deb\nURIs: https://download.docker.com/linux/ubuntu\nSuites: jammy\nComponents: stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.sources"
+    step preflight op-1 26.04
+    [ "$status" -eq 3 ]
+    [[ "$output" == *'docker_source_custom'* ]]
+}

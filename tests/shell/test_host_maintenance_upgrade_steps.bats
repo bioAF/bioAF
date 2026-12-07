@@ -716,3 +716,38 @@ first_hop_done() {
     run grep -q 'admission-reopen' "$CALL_LOG"
     [ "$status" -ne 0 ]
 }
+
+@test "validation restores bioAF's Docker source after the upgrader disabled it as docker.list.disabled" {
+    # Exactly what do-release-upgrade 24.04 -> 26.04 left on a live host.
+    quiesced
+    os_release 26.04 resolute
+    journal set op-1 stage 26.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    cat > "$ROOT/etc/apt/sources.list.d/docker.list.disabled" <<'SRC'
+# This file could not be automatically migrated to a .sources file during the upgrade.
+# Please see sources.list(5) (or https://manpages.ubuntu.com/manpages/man5/sources.list.5.html)
+# for details on how to migrate manually.
+
+# deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable
+SRC
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -qx 'deb \[arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg\] https://download.docker.com/linux/ubuntu resolute stable' \
+        "$ROOT/etc/apt/sources.list.d/docker.list"
+    [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list.disabled" ]
+}
+
+@test "an organization's Docker source disabled by the upgrader, or in deb822 form, is left alone" {
+    quiesced
+    os_release 26.04 resolute
+    journal set op-1 stage 26.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf '# This file could not be automatically migrated to a .sources file during the upgrade.\n\n# deb https://mirror.corp.example/docker noble stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.disabled"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list" ]
+    grep -q mirror.corp.example "$ROOT/etc/apt/sources.list.d/docker.list.disabled"
+}
