@@ -333,3 +333,24 @@ quiesced() {
     run grep -q '^start' "$CALL_LOG"
     [ "$status" -ne 0 ]
 }
+
+@test "apply-pending installs the deferred runtime updates and other pending updates, then asks for a reboot if needed" {
+    journal discard op-1
+    journal begin op-2 pending_maintenance 22.04 22.04
+    step quiesce op-2
+    : > "$CALL_LOG"
+    : > "$ROOT/run/reboot-required"
+    step apply-pending op-2
+    [ "$status" -eq 10 ]
+    grep -q 'apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --only-upgrade docker-ce' "$CALL_LOG"
+    grep -q 'apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade' "$CALL_LOG"
+    [ "$(jfield phase)" = rebooting ]
+}
+
+@test "apply-pending failure keeps maintenance for attention" {
+    journal discard op-1
+    journal begin op-2 pending_maintenance 22.04 22.04
+    FAKE_APT_STATUS=100 step apply-pending op-2
+    [ "$status" -eq 3 ]
+    [ "$(jfield phase)" = failed_after_mutation ]
+}

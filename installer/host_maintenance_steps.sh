@@ -434,6 +434,33 @@ hm_step_prereq() {
     fi
 }
 
+hm_step_apply_pending() {
+    # hm_step_apply_pending <operation>: the deferred runtime updates and any other pending updates on the
+    # current release, with the same configuration-file policy as an upgrade.
+    local operation="$1" pkg installed=()
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    _hm_phase "$operation" prereq_updating
+    for pkg in $BIOAF_HOST_DEFERRED_PACKAGES; do
+        dpkg -s "$pkg" >/dev/null 2>&1 && installed+=("$pkg")
+    done
+    if ! {
+        sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 \
+            && { [ "${#installed[@]}" -eq 0 ] || sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y \
+                -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --only-upgrade \
+                "${installed[@]}" >/dev/null 2>&1; } \
+            && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef \
+                -o Dpkg::Options::=--force-confold dist-upgrade >/dev/null 2>&1
+    }; then
+        _hm_fail "$operation" failed_after_mutation pending_update_failed \
+            "Installing the pending updates failed; maintenance is kept so the server can be resumed or restored."
+        return
+    fi
+    if [ -e "$(_hm_root /run/reboot-required)" ]; then
+        _hm_phase "$operation" rebooting
+        return "$HM_EX_REBOOT"
+    fi
+}
+
 hm_step_upgrade() {
     # hm_step_upgrade <operation>: one adjacent LTS transition with Ubuntu's release upgrader.
     local operation="$1" stage log pid rc=0 newest now
@@ -598,6 +625,7 @@ host_maintenance_step() {
         bundle) [ $# -eq 2 ] && hm_step_bundle "$@" ;;
         prereq) [ $# -eq 1 ] && hm_step_prereq "$@" ;;
         upgrade) [ $# -eq 1 ] && hm_step_upgrade "$@" ;;
+        apply-pending) [ $# -eq 1 ] && hm_step_apply_pending "$@" ;;
         validate) [ $# -eq 1 ] && hm_step_validate "$@" ;;
         advance) [ $# -eq 1 ] && hm_step_advance "$@" ;;
         finish) [ $# -eq 1 ] && hm_step_finish "$@" ;;

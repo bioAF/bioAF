@@ -62,6 +62,7 @@ COMMANDS: dict[str, tuple[str | None, tuple[tuple[str, re.Pattern | tuple | str]
     "bundle": ("bundle", ()),
     "prereq": ("prereq", ()),
     "upgrade": ("upgrade", ()),
+    "apply-pending": ("apply-pending", ()),
     "validate": ("validate", ()),
     "advance": ("advance", ()),
     "finish": ("finish", ()),
