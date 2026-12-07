@@ -2189,12 +2189,19 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_host_maintenance_evidence.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_host_maintenance_readiness.py": {
    "category": "real_commit",
    "evidence": [
     "fixture:db_engine",
     "fixture:session",
-    "async_session_factory",
     "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"

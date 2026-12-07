@@ -278,7 +278,7 @@ print(" ".join(u for u in sys.argv[1:] if isinstance(data.get(u), dict) and data
 
 hm_step_quiesce() {
     # hm_step_quiesce <operation>: verified DB backup, record runtime and prior services, stop everything.
-    local operation="$1" stage waited=0 tag runtime engine store root units_json unit
+    local operation="$1" stage waited=0 tag runtime engine store root units_json unit evidence
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
     stage="$(_hm_get stage)"
     _hm_phase "$operation" quiescing
@@ -293,6 +293,14 @@ hm_step_quiesce() {
     ensure_backups_dir >/dev/null 2>&1 || true
     if ! backup_database "$SCRIPT_DIR/backups/bioaf_pre_maintenance_${operation}_${stage}.sql.gz"; then
         echo "The database backup failed, so maintenance did not continue."
+        return "$HM_EX_REFUSED"
+    fi
+    # Evidence of what bioAF serves, recorded while it still runs (admission is closed and work has drained),
+    # so validation after the upgrade or a restore can prove it serves the same data.
+    if ! evidence="$($DC exec -T backend python -m app.cli.host_maintenance evidence "$operation" 2>/dev/null)" \
+        || ! _hm_journal record "$operation" evidence "$evidence" >/dev/null \
+        || ! _hm_journal record "$operation" host_evidence "$(_hm_host_evidence)" >/dev/null; then
+        echo "bioAF's data could not be recorded before maintenance, so maintenance did not continue."
         return "$HM_EX_REFUSED"
     fi
     tag="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)"
@@ -594,6 +602,70 @@ _hm_check_host() {
     fi
 }
 
+_hm_fingerprint() {
+    # _hm_fingerprint <file...>: one SHA-256 over the files' contents in the order given ("" if none exist).
+    python3 -I -c '
+import hashlib, os, sys
+paths = [p for p in sys.argv[1:] if os.path.isfile(p)]
+if paths:
+    digest = hashlib.sha256()
+    for p in paths:
+        digest.update(open(p, "rb").read())
+    print(digest.hexdigest())
+else:
+    print("")' "$@"
+}
+
+_hm_host_evidence() {
+    # The host's identity as users and Work Nodes see it: its SSH host keys and bioAF's TLS certificate.
+    local keys=() key
+    for key in "$(_hm_root /etc/ssh)"/ssh_host_*_key.pub; do
+        [ -e "$key" ] && keys+=("$key")
+    done
+    python3 -I -c 'import json, sys; print(json.dumps({"ssh_host_keys": sys.argv[1], "certificate": sys.argv[2]}))' \
+        "$(_hm_fingerprint ${keys[@]+"${keys[@]}"})" "$(_hm_fingerprint "$SCRIPT_DIR/docker/certs/server.crt")"
+}
+
+_hm_certificate_served() {
+    # nginx serves bioAF's certificate (the leaf it presents equals the one on disk).
+    local served expected
+    served="$(openssl s_client -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 2>/dev/null)" || return 1
+    expected="$(openssl x509 -in "$SCRIPT_DIR/docker/certs/server.crt" 2>/dev/null)" || return 1
+    [ -n "$served" ] && [ "$served" = "$expected" ]
+}
+
+_hm_verify_evidence() {
+    # _hm_verify_evidence <operation> <when>: with bioAF started, compare against the evidence recorded before
+    # maintenance. Anything that differs stops bioAF again and keeps admission closed.
+    local operation="$1" when="$2" recorded host mismatches="" answer
+    recorded="$(_hm_get evidence)"
+    host="$(_hm_get host_evidence)"
+    if [ -z "$recorded" ] || [ -z "$host" ]; then
+        mismatches="evidence_missing"
+    else
+        mismatches="$(python3 -I -c '
+import json, sys
+before, now = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+print(" ".join(k for k in sorted(before) if before.get(k) != now.get(k)))' "$host" "$(_hm_host_evidence)")"
+        _hm_certificate_served || mismatches="${mismatches:+$mismatches }certificate_served"
+        if ! answer="$($DC exec -T backend python -m app.cli.host_maintenance evidence-compare "$operation" "$recorded" 2>/dev/null)"; then
+            answer="$(printf '%s' "$answer" | python3 -I -c '
+import json, sys
+try:
+    print(" ".join(json.load(sys.stdin).get("mismatches", [])) or "evidence_unavailable")
+except ValueError:
+    print("evidence_unavailable")')"
+            mismatches="${mismatches:+$mismatches }$answer"
+        fi
+    fi
+    if [ -n "$mismatches" ]; then
+        _hm_stop_services
+        _hm_fail "$operation" failed_after_mutation evidence_mismatch \
+            "bioAF started $when, but this differs from before maintenance: $mismatches. It was stopped again; the server can be resumed or restored."
+        return
+    fi
+}
+
 _hm_start_checked() {
     # _hm_start_checked <operation> <when>: start bioAF as the operation and wait until it is ready.
     if ! ( BIOAF_MAINTENANCE_OPERATION="$1" cmd_start ) >/dev/null 2>&1 || ! wait_for_backend_ready; then
@@ -616,6 +688,7 @@ hm_step_validate() {
         "The server is not on the expected Ubuntu release after the upgrade; bioAF was not started."; return; }
     _hm_check_host "$operation" "after the upgrade" || return
     _hm_start_checked "$operation" "after the upgrade" || return
+    _hm_verify_evidence "$operation" "after the upgrade" || return
     _hm_phase "$operation" stage_complete
 }
 
@@ -714,6 +787,7 @@ hm_step_restored() {
     fi
     _hm_check_host "$operation" "on the restored server" || return
     _hm_start_checked "$operation" "on the restored server" || return
+    _hm_verify_evidence "$operation" "on the restored server" || return
     _hm_release_host "$operation" || return "$HM_EX_REFUSED"
     _hm_journal set "$operation" reason restored >/dev/null 2>&1 || true
     _hm_journal close "$operation"

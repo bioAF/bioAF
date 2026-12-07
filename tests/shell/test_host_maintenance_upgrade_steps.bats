@@ -40,6 +40,12 @@ setup() {
     stub docker 'case "$*" in
         "info --format {{json .}}") cat "$FAKE_STATE/docker-info" ;;
         *"image inspect"*) [ "${FAKE_IMAGES:-yes}" = yes ] ;;
+        *"exec -T backend python -m app.cli.host_maintenance evidence-compare"*)
+            if [ "${FAKE_EVIDENCE:-match}" = match ]; then echo '"'"'{"match": true, "mismatches": []}'"'"'
+            else echo '"'"'{"match": false, "mismatches": ["tables:samples"]}'"'"'; exit 3; fi ;;
+        *"exec -T backend python -m app.cli.host_maintenance evidence "*)
+            [ "${FAKE_EVIDENCE_CAPTURE:-ok}" = ok ] || exit 1
+            echo '"'"'{"keyring": "ok", "storage": "ok", "tables": {"samples": {"checksum": "c1", "count": 3}}, "work_nodes": "ok"}'"'"' ;;
         *"exec -T backend python -m app.cli.host_maintenance"*) [ "${FAKE_ADMISSION:-ok}" = ok ] ;;
         *) : ;;
     esac'
@@ -53,6 +59,8 @@ setup() {
     cp "$REPO/scripts/"*.py "$CHECKOUT/scripts/"
     printf 'BIOAF_IMAGE_TAG=v2026.12.20\nBIOAF_ENCRYPTION_KEYS=fernet-key-material\n' > "$CHECKOUT/docker/.env"
     printf 'cert\n' > "$CHECKOUT/docker/certs/server.crt"
+    mkdir -p "$ROOT/etc/ssh"
+    printf 'ssh-ed25519 AAAAhostkey\n' > "$ROOT/etc/ssh/ssh_host_ed25519_key.pub"
     journal begin op-1 os_upgrade 26.04 24.04,26.04
 }
 
@@ -77,6 +85,7 @@ step() {
             backup_database() { [ \"\${FAKE_BACKUP:-ok}\" = ok ] && echo dump > \"\$1\"; }
             cmd_start() { echo \"start op=\${BIOAF_MAINTENANCE_OPERATION:-}\" >> '$CALL_LOG'; [ \"\${FAKE_START:-ok}\" = ok ]; }
             wait_for_backend_ready() { [ \"\${FAKE_READY:-ok}\" = ok ]; }
+            _hm_certificate_served() { [ \"\${FAKE_TLS:-ok}\" = ok ]; }
             host_maintenance_step $*"
 }
 
@@ -489,4 +498,64 @@ first_hop_done() {
     step restored op-1
     [ "$status" -eq 0 ]
     grep -q 'mirror.corp.example' "$ROOT/etc/apt/sources.list.d/docker.list"
+}
+
+# -- Evidence: bioAF serves what it served before maintenance --------------------------------------------------
+
+@test "quiesce records bioAF's data evidence and the host's identity before stopping anything" {
+    step quiesce op-1
+    [ "$status" -eq 0 ]
+    [[ "$(jfield evidence)" == *'"samples"'* ]]
+    [[ "$(jfield host_evidence)" == *'"ssh_host_keys": "'[0-9a-f]* ]]
+    [[ "$(jfield host_evidence)" == *'"certificate": "'[0-9a-f]* ]]
+}
+
+@test "quiesce refuses when the evidence cannot be recorded, before anything stops" {
+    : > "$CALL_LOG"
+    FAKE_EVIDENCE_CAPTURE=fail step quiesce op-1
+    [ "$status" -eq 3 ]
+    run grep -q 'compose .* stop' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "validation stops bioAF again when its data differs from before the upgrade" {
+    quiesced
+    os_release 24.04 noble
+    FAKE_EVIDENCE=differs step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = evidence_mismatch ]
+    [[ "$output" == *"tables:samples"* ]]
+    grep -q 'compose .* stop nginx' "$CALL_LOG"
+    [ "$(jfield phase)" = failed_after_mutation ]
+    run grep -q 'admission-reopen' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "validation stops bioAF again when the SSH host keys or the served certificate changed" {
+    quiesced
+    os_release 24.04 noble
+    printf 'ssh-ed25519 AAAAother\n' > "$ROOT/etc/ssh/ssh_host_ed25519_key.pub"
+    step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = evidence_mismatch ]
+    [[ "$output" == *"ssh_host_keys"* ]]
+    printf 'ssh-ed25519 AAAAhostkey\n' > "$ROOT/etc/ssh/ssh_host_ed25519_key.pub"
+    journal set op-1 phase rebooting
+    FAKE_TLS=wrong step validate op-1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"certificate"* ]]
+    journal set op-1 phase rebooting
+    step validate op-1
+    [ "$status" -eq 0 ]
+}
+
+@test "restore completion compares the same evidence before reopening admission" {
+    first_hop_done
+    step quiesce op-1
+    : > "$CALL_LOG"
+    FAKE_EVIDENCE=differs step restored op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = evidence_mismatch ]
+    run grep -q 'admission-reopen' "$CALL_LOG"
+    [ "$status" -ne 0 ]
 }

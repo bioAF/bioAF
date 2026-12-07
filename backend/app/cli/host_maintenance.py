@@ -5,13 +5,17 @@ new host-dependent work before a maintenance operation, and to reopen it afterwa
 that closed admission may reopen it. The serving process picks the change up within a few seconds (its
 watch job) and publishes readiness while admission is closed.
 
-Commands: ``admission-close <operation>``, ``admission-reopen <operation>``.
-Exit status: 0 done; 2 bad arguments; 3 another operation holds admission; 1 the database was unavailable.
+Commands: ``admission-close <operation>``, ``admission-reopen <operation>``, ``evidence <operation>`` (prints
+the evidence JSON the host records before maintenance), ``evidence-compare <operation> <recorded-json>``
+(collects it again and prints what no longer matches).
+Exit status: 0 done; 2 bad arguments; 3 another operation holds admission, or the evidence does not match;
+1 the database was unavailable.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sys
 
@@ -43,9 +47,49 @@ def _session():
     return _Ctx()
 
 
+async def _evidence(argv: list[str]) -> int:
+    from app.services import host_maintenance_evidence as evidence
+
+    if not _OPERATION.fullmatch(argv[1]) or len(argv) != (2 if argv[0] == "evidence" else 3):
+        print(
+            "Usage: python -m app.cli.host_maintenance evidence <operation> | evidence-compare <operation> <json>",
+            file=sys.stderr,
+        )
+        return EX_USAGE
+    recorded = None
+    if argv[0] == "evidence-compare":
+        try:
+            recorded = json.loads(argv[2])
+        except ValueError:
+            return EX_USAGE
+        if not isinstance(recorded, dict):
+            return EX_USAGE
+    try:
+        from app.adapters.registry import initialize_adapters
+
+        async with _session() as session:
+            try:
+                await initialize_adapters(session)
+            except Exception:  # noqa: BLE001 - storage and Work Node items then report unavailable
+                pass
+        async with _session() as session:
+            current = await evidence.collect(session, operation=argv[1])
+    except Exception as exc:  # noqa: BLE001 - one fixed line
+        print(f"Host maintenance evidence could not be collected ({type(exc).__name__}).", file=sys.stderr)
+        return EX_FAILED
+    if recorded is None:
+        print(json.dumps(current, sort_keys=True))
+        return EX_OK
+    problems = evidence.compare(recorded, current)
+    print(json.dumps({"match": not problems, "mismatches": problems}, sort_keys=True))
+    return EX_HELD if problems else EX_OK
+
+
 async def run(argv: list[str]) -> int:
     from app.services import host_maintenance_admission as admission
 
+    if len(argv) >= 2 and argv[0] in ("evidence", "evidence-compare"):
+        return await _evidence(argv)
     if len(argv) != 2 or argv[0] not in ("admission-close", "admission-reopen") or not _OPERATION.fullmatch(argv[1]):
         print("Usage: python -m app.cli.host_maintenance admission-close|admission-reopen <operation>", file=sys.stderr)
         return EX_USAGE
