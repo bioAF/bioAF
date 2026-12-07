@@ -77,6 +77,10 @@ class GcpProvider:
         record = self.http("GET", f"{API}/projects/{self.recovery_project}/global/snapshots/{snapshot_id}", None)
         return f"projects/{self.recovery_project}/global/snapshots/" in record.get("selfLink", "")
 
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Retention cleanup only (a separate identity in deployment); never during an operation."""
+        self.http("DELETE", f"{API}/projects/{self.recovery_project}/global/snapshots/{snapshot_id}", None)
+
     def restore(self, point: dict) -> list[str]:
         displaced = []
         for entry in point.get("disks", []):

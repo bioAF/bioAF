@@ -23,6 +23,7 @@ KMS = "https://cloudkms.googleapis.com/v1"
 RUN = "https://run.googleapis.com/v2"
 WORKFLOW_SOURCE = pathlib.Path(__file__).resolve().parents[2] / "deploy" / "gcp" / "coordinator-workflow.yaml"
 MAINTENANCE_SA = "bioaf-maintenance"
+CLEANUP_SA = "bioaf-maintenance-cleanup"
 APIS = (
     "run",
     "workflows",
@@ -34,6 +35,7 @@ APIS = (
     "storage",
     "compute",
     "cloudbilling",
+    "cloudscheduler",
 )
 DENIED_SERVICES = ("iam", "storage", "cloudkms", "secretmanager", "compute", "run", "workflows", "cloudresourcemanager")
 
@@ -188,8 +190,72 @@ def plan(p: Params) -> list[Action]:
             "Let the maintenance identity act only on the bioAF VM and its disks",
         )
     )
+    # Recovery snapshots: the maintenance identity creates, reads and restores from them; only the separate
+    # retention identity may delete them.
+    for role_id, title, permissions in (
+        (
+            "bioafRecoverySnapshots",
+            "bioAF recovery snapshots (no delete)",
+            [
+                "compute.snapshots.create",
+                "compute.snapshots.get",
+                "compute.snapshots.list",
+                "compute.snapshots.setLabels",
+                "compute.snapshots.useReadOnly",
+                "compute.globalOperations.get",
+            ],
+        ),
+        (
+            "bioafRecoveryCleanup",
+            "bioAF recovery retention (delete only)",
+            [
+                "compute.snapshots.get",
+                "compute.snapshots.list",
+                "compute.snapshots.delete",
+                "compute.globalOperations.get",
+            ],
+        ),
+    ):
+        out.append(
+            Action(
+                "create",
+                "POST",
+                f"{IAM}/projects/{rec}/roles",
+                {"roleId": role_id, "role": {"title": title, "includedPermissions": permissions}},
+                rec,
+                f"{IAM}/projects/{rec}/roles/{role_id}",
+                title,
+            )
+        )
+    cleanup_sa = f"{CLEANUP_SA}@{rec}.iam.gserviceaccount.com"
+    cleanup_member = f"serviceAccount:{cleanup_sa}"
+    out.append(
+        Action(
+            "create",
+            "POST",
+            f"{IAM}/projects/{rec}/serviceAccounts",
+            {"accountId": CLEANUP_SA, "serviceAccount": {"displayName": "bioAF recovery retention"}},
+            rec,
+            f"{IAM}/projects/{rec}/serviceAccounts/{cleanup_sa}",
+            "Create the retention identity",
+        )
+    )
+    for who, role in (
+        (member, f"projects/{rec}/roles/bioafRecoverySnapshots"),
+        (cleanup_member, f"projects/{rec}/roles/bioafRecoveryCleanup"),
+    ):
+        out.append(
+            Action(
+                "iam_binding",
+                "POST",
+                f"{RM}/projects/{rec}:setIamPolicy",
+                {"member": who, "role": role},
+                rec,
+                None,
+                f"Recovery project: {role}",
+            )
+        )
     for role in (
-        "roles/compute.storageAdmin",
         "roles/cloudkms.cryptoKeyDecrypter",
         "roles/cloudkms.publicKeyViewer",
         "roles/workflows.invoker",
@@ -258,6 +324,17 @@ def plan(p: Params) -> list[Action]:
             "Bucket access",
         )
     )
+    out.append(
+        Action(
+            "iam_binding",
+            "POST",
+            f"https://storage.googleapis.com/storage/v1/b/{bucket}/iam",
+            {"member": cleanup_member, "role": "roles/storage.objectAdmin"},
+            rec,
+            None,
+            "Retention identity: recovery point records",
+        )
+    )
     secrets_url = f"https://secretmanager.googleapis.com/v1/projects/{rec}/secrets"
     out.append(
         Action(
@@ -312,10 +389,11 @@ def plan(p: Params) -> list[Action]:
         "BIOAF_WORKFLOW": f"projects/{rec}/locations/{p.region}/workflows/bioaf-host-maintenance",
         "BIOAF_RECOVERY_ADMINS": ",".join(p.recovery_admins),
     }
-    for mode in ("agent", "admin", "coordinator"):
+    for mode in ("agent", "admin", "coordinator", "cleanup"):
+        identity = f"{CLEANUP_SA}@{rec}.iam.gserviceaccount.com" if mode == "cleanup" else sa
         body = {
             "template": {
-                "serviceAccount": sa,
+                "serviceAccount": identity,
                 "containers": [
                     {
                         "image": p.portal_image,
@@ -359,6 +437,39 @@ def plan(p: Params) -> list[Action]:
             rec,
             None,
             "Only the maintenance identity may tick operations",
+        )
+    )
+    out.append(
+        Action(
+            "run_invoker",
+            "POST",
+            f"{services}/bioaf-maintenance-cleanup:setIamPolicy",
+            {"service": "bioaf-maintenance-cleanup", "member": cleanup_member},
+            rec,
+            None,
+            "Only the retention identity's schedule may run cleanup",
+        )
+    )
+    jobs = f"https://cloudscheduler.googleapis.com/v1/projects/{rec}/locations/{p.region}/jobs"
+    out.append(
+        Action(
+            "create",
+            "POST",
+            jobs,
+            {
+                "name": f"projects/{rec}/locations/{p.region}/jobs/bioaf-recovery-retention",
+                "schedule": "17 3 * * *",
+                "timeZone": "Etc/UTC",
+                # The executor replaces SERVICE_URL with the cleanup service's URL once it exists.
+                "httpTarget": {
+                    "uri": "SERVICE_URL:bioaf-maintenance-cleanup/coordinator/cleanup",
+                    "httpMethod": "POST",
+                    "oidcToken": {"serviceAccountEmail": cleanup_sa},
+                },
+            },
+            rec,
+            f"{jobs}/bioaf-recovery-retention",
+            "Daily recovery point retention",
         )
     )
     out.append(

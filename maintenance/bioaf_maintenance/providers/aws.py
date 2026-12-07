@@ -73,6 +73,10 @@ class AwsProvider:
         locked = self.ec2.describe_locked_snapshots(SnapshotIds=[snapshot_id]).get("Snapshots", [])
         return bool(locked) and locked[0].get("LockState") in ("governance", "compliance", "compliance-cooloff")
 
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Retention cleanup only, after the governance lock has expired (a separate cleanup role)."""
+        self.ec2.delete_snapshot(SnapshotId=snapshot_id)
+
     def restore(self, point: dict) -> list[str]:
         zone = self._instance()["Placement"]["AvailabilityZone"]
         displaced = []

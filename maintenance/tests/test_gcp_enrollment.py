@@ -97,8 +97,9 @@ def test_three_portal_services_from_the_pinned_image_with_the_right_access(plan)
         assert container["image"] == PARAMS.portal_image
         env = {e["name"]: e["value"] for e in container["env"]}
         modes[env["BIOAF_PORTAL_MODE"]] = s
-        assert s.body["template"]["serviceAccount"] == "bioaf-maintenance@bioaf-recovery-inst-1.iam.gserviceaccount.com"
-    assert set(modes) == {"agent", "admin", "coordinator"}
+        expected = "bioaf-maintenance-cleanup" if env["BIOAF_PORTAL_MODE"] == "cleanup" else "bioaf-maintenance"
+        assert s.body["template"]["serviceAccount"] == f"{expected}@bioaf-recovery-inst-1.iam.gserviceaccount.com"
+    assert set(modes) == {"agent", "admin", "coordinator", "cleanup"}
     assert modes["admin"].body.get("iapEnabled") is True
     invokers = [a for a in plan if a.kind == "run_invoker"]
     by_service = {a.body["service"]: a.body["member"] for a in invokers}
@@ -238,3 +239,50 @@ def test_execution_stops_at_the_first_failure_and_reports_it():
     with pytest.raises(gcp_service.ProvisioningFailed) as err:
         gcp_service.execute(plan, failing)
     assert err.value.step == plan[0].description
+
+
+def test_only_the_retention_identity_may_delete_recovery_snapshots(plan):
+    roles = {
+        a.body["roleId"]: a.body["role"]["includedPermissions"]
+        for a in plan
+        if a.url.endswith("/roles") and "roleId" in a.body
+    }
+    assert "compute.snapshots.delete" in roles["bioafRecoveryCleanup"]
+    assert "compute.snapshots.delete" not in roles["bioafRecoverySnapshots"]
+    assert all("compute.snapshots.delete" not in perms for rid, perms in roles.items() if rid != "bioafRecoveryCleanup")
+    maint = [
+        a for a in plan if a.kind == "iam_binding" and a.body["member"].startswith("serviceAccount:bioaf-maintenance@")
+    ]
+    assert not any(a.body["role"] in ("roles/compute.storageAdmin", "roles/compute.admin") for a in maint)
+
+
+class ServiceGoogle(FakeGoogle):
+    """Answers service and project lookups the way Cloud Run and Resource Manager do."""
+
+    def __call__(self, method, url, body=None):
+        if method == "GET" and "/services/bioaf-maintenance-" in url and url in self.existing:
+            name = url.rsplit("/", 1)[-1]
+            return 200, {"uri": f"https://{name}-xyz.a.run.app", "template": {"containers": [{"env": []}]}}
+        if method == "GET" and url.endswith("/v3/projects/bioaf-recovery-inst-1"):
+            return 200, {"name": "projects/987654321"}
+        return super().__call__(method, url, body)
+
+
+def test_execution_fills_in_service_addresses_the_iap_agent_and_the_verification_urls():
+    plan = gcp_plan.plan(PARAMS)
+    services = {a.exists_url for a in plan if "/services/bioaf-maintenance-" in (a.exists_url or "")}
+    google = ServiceGoogle(existing=services)
+    gcp_service.execute(plan, google)
+    scheduler = [b for m, u, b in google.calls if m == "POST" and u.endswith("/jobs")]
+    assert scheduler[0]["httpTarget"]["uri"] == "https://bioaf-maintenance-cleanup-xyz.a.run.app/coordinator/cleanup"
+    admin_policy = google.policies[
+        "https://run.googleapis.com/v2/projects/bioaf-recovery-inst-1/locations/us-central1/services/bioaf-maintenance-admin"
+    ]
+    members = {m for b in admin_policy["bindings"] for m in b["members"]}
+    assert "serviceAccount:service-987654321@gcp-sa-iap.iam.gserviceaccount.com" in members
+    patches = {u.rsplit("/", 1)[-1]: b for m, u, b in google.calls if m == "PATCH"}
+    env = {e["name"]: e["value"] for e in patches["bioaf-maintenance-agent"]["template"]["containers"][0]["env"]}
+    assert env["BIOAF_AGENT_AUDIENCE"] == "https://bioaf-maintenance-agent-xyz.a.run.app"
+    env = {e["name"]: e["value"] for e in patches["bioaf-maintenance-admin"]["template"]["containers"][0]["env"]}
+    assert env["BIOAF_IAP_AUDIENCE"] == "/projects/987654321/locations/us-central1/services/bioaf-maintenance-admin"
+    assert env["BIOAF_COORDINATOR_URL"] == "https://bioaf-maintenance-coordinator-xyz.a.run.app"

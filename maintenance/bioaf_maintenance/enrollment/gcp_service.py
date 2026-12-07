@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import urllib.parse
@@ -116,25 +117,90 @@ class ProvisioningFailed(Exception):
         self.status = status
 
 
+def _service_uri(google, services: dict[str, str], name: str) -> str | None:
+    url = services.get(name)
+    if not url:
+        return None
+    status, body = google("GET", url, None)
+    return body.get("uri") if status == 200 and isinstance(body, dict) else None
+
+
+def _project_number(google, project: str | None) -> str | None:
+    if not project:
+        return None
+    status, body = google("GET", f"https://cloudresourcemanager.googleapis.com/v3/projects/{project}", None)
+    name = body.get("name", "") if status == 200 and isinstance(body, dict) else ""
+    return name.split("/", 1)[1] if name.startswith("projects/") else None
+
+
+def _substitute(google, services: dict[str, str], body: dict) -> dict | None:
+    """Replace SERVICE_URL:<name> with that service's address; None if one is not known yet."""
+    text = json.dumps(body)
+    for name in re.findall(r"SERVICE_URL:([a-z0-9-]+)", text):
+        uri = _service_uri(google, services, name)
+        if not uri:
+            return None
+        text = text.replace(f"SERVICE_URL:{name}", uri)
+    return json.loads(text)
+
+
+def _configure_urls(google, services: dict[str, str], project: str | None) -> bool:
+    """Give each service the addresses it verifies against; False if they are not all known yet."""
+    uris = {name: _service_uri(google, services, name) for name in services}
+    number = _project_number(google, project)
+    if not all(uris.values()) or not number:
+        return False
+    region = next(iter(services.values())).split("/locations/", 1)[1].split("/", 1)[0]
+    extra = {
+        "BIOAF_AGENT_AUDIENCE": uris.get("bioaf-maintenance-agent", ""),
+        "BIOAF_COORDINATOR_URL": uris.get("bioaf-maintenance-coordinator", ""),
+        "BIOAF_IAP_AUDIENCE": f"/projects/{number}/locations/{region}/services/bioaf-maintenance-admin",
+    }
+    for url in services.values():
+        status, service = google("GET", url, None)
+        if status != 200:
+            return False
+        container = service["template"]["containers"][0]
+        env = [e for e in container.get("env", []) if e["name"] not in extra]
+        container["env"] = env + [{"name": k, "value": v} for k, v in extra.items()]
+        status, _ = google("PATCH", url, service)
+        if status >= 300:
+            raise ProvisioningFailed("Configure the portal services' addresses", status)
+    return True
+
+
 def execute(plan: list, google) -> list[dict]:
     """Run the plan with the administrator's token. ``google(method, url, body) -> (status, json)``.
 
     Creates are skipped when their resource exists. IAM bindings are read-modify-write with the policy's
-    etag and version 3 (conditions), adding one binding and dropping none. Steps that need the
-    administrator in Google's console (``guided``) and URL configuration that needs created services are
-    deferred to the follow-up the service shows. The first failure stops the run; retrying is safe.
+    etag and version 3 (conditions), adding one binding and dropping none. Values only known after
+    creation (service addresses, the IAP service agent) are filled in as they become known; a step whose
+    values are not known yet, and console steps (``guided``), are reported as deferred for the follow-up.
+    The first failure stops the run; retrying is safe.
     """
     log: list[dict] = []
+    services: dict[str, str] = {}
     for action in plan:
-        if action.kind in ("guided", "configure_urls"):
+        if action.kind == "guided":
             log.append({"kind": action.kind, "step": action.description, "outcome": "deferred"})
             continue
+        if action.kind == "configure_urls":
+            done = _configure_urls(google, services, action.project)
+            log.append({"kind": action.kind, "step": action.description, "outcome": "updated" if done else "deferred"})
+            continue
         if action.kind in ("iam_binding", "run_invoker", "iap_access"):
+            member = action.body["member"]
+            if member == "iap-service-agent":
+                number = _project_number(google, action.project)
+                if not number:
+                    log.append({"kind": action.kind, "step": action.description, "outcome": "deferred"})
+                    continue
+                member = f"serviceAccount:service-{number}@gcp-sa-iap.iam.gserviceaccount.com"
             resource = action.url.removesuffix(":setIamPolicy").removesuffix("/iam")
             status, policy = google("POST", resource + ":getIamPolicy", {"options": {"requestedPolicyVersion": 3}})
             if status >= 300:
                 raise ProvisioningFailed(action.description, status)
-            binding = {"role": action.body.get("role", "roles/run.invoker"), "members": [action.body["member"]]}
+            binding = {"role": action.body.get("role", "roles/run.invoker"), "members": [member]}
             if "condition" in action.body:
                 binding["condition"] = action.body["condition"]
             bindings = list(policy.get("bindings", []))
@@ -146,12 +212,18 @@ def execute(plan: list, google) -> list[dict]:
                 raise ProvisioningFailed(action.description, status)
             log.append({"kind": action.kind, "step": action.description, "outcome": "bound"})
             continue
+        if "/services?serviceId=" in action.url and action.exists_url:
+            services[action.exists_url.rsplit("/", 1)[-1]] = action.exists_url
         if action.exists_url:
             status, _ = google("GET", action.exists_url, None)
             if status == 200:
                 log.append({"kind": action.kind, "step": action.description, "outcome": "exists"})
                 continue
-        status, _ = google(action.method, action.url, action.body)
+        body = _substitute(google, services, action.body)
+        if body is None:
+            log.append({"kind": action.kind, "step": action.description, "outcome": "deferred"})
+            continue
+        status, _ = google(action.method, action.url, body)
         if status >= 300:
             raise ProvisioningFailed(action.description, status)
         log.append(

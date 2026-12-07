@@ -342,3 +342,56 @@ def test_the_portal_publishes_its_command_key_and_the_recovery_key(setup):
         keys["portal_public_key"]
         == portal_key.public_key().public_bytes(s.Encoding.PEM, s.PublicFormat.SubjectPublicKeyInfo).decode()
     )
+
+
+def test_cleanup_deletes_only_eligible_recovery_points_and_their_snapshots(setup):
+    app, agent_key, _, store, clock = setup
+    deleted = []
+    app.context.provider.delete_snapshot = deleted.append
+    old = (clock() - datetime.timedelta(days=90)).isoformat()
+    mid = (clock() - datetime.timedelta(days=45)).isoformat()
+    new = (clock() - datetime.timedelta(days=1)).isoformat()
+    for pid, at, snap in (("rp-old", old, "s-old"), ("rp-mid", mid, "s-mid"), ("rp-new", new, "s-new")):
+        store.put_recovery_point(
+            {
+                "id": pid,
+                "operation_id": "op-x",
+                "created_at": at,
+                "locked_until": at,
+                "disks": [{"disk": "d", "device": "sda", "boot": True, "snapshot": snap}],
+            }
+        )
+    result = app.cleanup()
+    assert result == {"deleted": ["rp-old"]}
+    assert deleted == ["s-old"]
+    assert [p["id"] for p in store.list_recovery_points()] == ["rp-mid", "rp-new"]
+
+
+def test_cleanup_keeps_a_point_whose_snapshot_could_not_be_deleted(setup):
+    app, _, _, store, clock = setup
+
+    def refuse(snapshot_id):
+        raise RuntimeError("locked")
+
+    app.context.provider.delete_snapshot = refuse
+    old = (clock() - datetime.timedelta(days=90)).isoformat()
+    store.put_recovery_point(
+        {
+            "id": "rp-old",
+            "operation_id": "op-x",
+            "created_at": old,
+            "locked_until": old,
+            "disks": [{"disk": "d", "device": "sda", "boot": True, "snapshot": "s-old"}],
+        }
+    )
+    store.put_recovery_point(
+        {
+            "id": "rp-new",
+            "operation_id": "op-y",
+            "created_at": clock().isoformat(),
+            "locked_until": clock().isoformat(),
+            "disks": [],
+        }
+    )
+    assert app.cleanup() == {"deleted": []}
+    assert store.get_recovery_point("rp-old") is not None

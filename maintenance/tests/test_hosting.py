@@ -281,3 +281,13 @@ def test_the_aws_state_machine_loops_on_tick_with_a_bounded_number_of_ticks():
 def test_the_agent_endpoint_publishes_the_portal_keys():
     code, body = call(hosting.Router(FakePortal(), mode="agent"), "GET", "/agent/keys")
     assert code == 200 and body == {"portal_public_key": "P", "recovery_public_key": "R"}
+
+
+def test_cleanup_is_its_own_mode_and_the_coordinator_cannot_delete():
+    class P(FakePortal):
+        def cleanup(self):
+            return {"deleted": []}
+
+    assert call(hosting.Router(P(), mode="cleanup"), "POST", "/coordinator/cleanup")[0] == 200
+    assert call(hosting.Router(P(), mode="coordinator"), "POST", "/coordinator/cleanup")[0] == 404
+    assert call(hosting.Router(P(), mode="cleanup"), "POST", "/coordinator/tick", b'{"operation_id": "x"}')[0] == 404

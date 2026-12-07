@@ -200,6 +200,86 @@ Resources:
                 Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:bioaf-host-maintenance-*"
 
   # ---------------------------------------------------------------------------------------------------
+  # Retention cleanup: the only identity that may delete recovery snapshots (after their locks expire).
+  # ---------------------------------------------------------------------------------------------------
+  CleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: bioAF recovery point retention (dec-sec step 00).
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+      Policies:
+        - PolicyName: bioaf-recovery-retention
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadSnapshots
+                Effect: Allow
+                Action:
+                  - ec2:DescribeSnapshots
+                  - ec2:DescribeLockedSnapshots
+                Resource: "*"
+              - Sid: DeleteExpiredRecoverySnapshots
+                Effect: Allow
+                Action: ec2:DeleteSnapshot
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/bioaf:recovery: !Ref InstallationId
+              - Sid: RecoveryState
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt RecoveryBucket.Arn
+                  - !Sub "${RecoveryBucket.Arn}/state/*"
+
+  CleanupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "bioaf-host-maintenance-cleanup-${InstallationId}"
+      Runtime: python3.12
+      Handler: bioaf_maintenance.aws_entry.cleanup
+      Role: !GetAtt CleanupRole.Arn
+      Timeout: 300
+      Code:
+        S3Bucket: !Ref PortalArtifactBucket
+        S3Key: !Ref PortalArtifactKey
+      Environment:
+        Variables:
+          BIOAF_INSTALLATION_ID: !Ref InstallationId
+          BIOAF_INSTANCE_ID: !Ref InstanceId
+          BIOAF_RECOVERY_BUCKET: !Ref RecoveryBucket
+
+  CleanupSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Daily bioAF recovery point retention.
+      ScheduleExpression: rate(1 day)
+      State: ENABLED
+      Targets:
+        - Id: cleanup
+          Arn: !GetAtt CleanupFunction.Arn
+
+  CleanupInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CleanupFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CleanupSchedule.Arn
+
+  # ---------------------------------------------------------------------------------------------------
   # The application role may not touch recovery snapshots or maintenance resources.
   # ---------------------------------------------------------------------------------------------------
   ApplicationRoleRecoveryDeny:
@@ -241,7 +321,9 @@ Resources:
               - sts:AssumeRole
               - iam:PassRole
               - iam:*
-            Resource: !GetAtt MaintenanceRole.Arn
+            Resource:
+              - !GetAtt MaintenanceRole.Arn
+              - !GetAtt CleanupRole.Arn
           - Sid: NoMaintenanceResources
             Effect: Deny
             Action: "*"

@@ -208,6 +208,24 @@ class Portal:
         self.store.put_operation(op.to_dict())
         return {"state": op.state, "done": op.state in op_mod.TERMINAL}
 
+    def cleanup(self) -> dict:
+        """Daily retention pass (its own, narrower identity in deployment): delete only eligible points."""
+        from bioaf_maintenance import retention
+
+        operations = [o for o in [self.store.open_operation()] if o]
+        eligible = retention.eligible(self.store.list_recovery_points(), operations=operations, now=self.now())
+        deleted = []
+        for point_id in eligible:
+            point = self.store.get_recovery_point(point_id)
+            try:
+                for disk in (point or {}).get("disks", []):
+                    self.context.provider.delete_snapshot(disk["snapshot"])
+            except Exception:  # noqa: BLE001 - keep the record; the next pass retries
+                continue
+            self.store.delete_recovery_point(point_id)
+            deleted.append(point_id)
+        return {"deleted": deleted}
+
     # -- Administrators ------------------------------------------------------------------------------
 
     def _installation(self) -> dict:

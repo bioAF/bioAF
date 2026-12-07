@@ -128,6 +128,16 @@ def test_portal_code_comes_from_the_release_pinned_artifact(template):
     for fn in functions.values():
         code = fn["Properties"]["Code"]
         assert "PortalArtifactKey" in json.dumps(code)
-        assert fn["Properties"]["Role"] == {"GetAtt": "MaintenanceRole.Arn"} or "MaintenanceRole" in json.dumps(
-            fn["Properties"]["Role"]
-        )
+        expected = "CleanupRole" if fn["Properties"]["Handler"].endswith(".cleanup") else "MaintenanceRole"
+        assert expected in json.dumps(fn["Properties"]["Role"])
+
+
+def test_only_the_cleanup_role_may_delete_recovery_snapshots_and_only_tagged_ones(template):
+    roles = _resources(template, "AWS::IAM::Role")
+    holders = [n for n, r in roles.items() if "ec2:DeleteSnapshot" in json.dumps(r["Properties"].get("Policies", []))]
+    assert holders == ["CleanupRole"]
+    text = json.dumps(roles["CleanupRole"]["Properties"]["Policies"])
+    assert "aws:ResourceTag/bioaf:recovery" in text
+    assert "ec2:UnlockSnapshot" not in text
+    schedule = _resources(template, "AWS::Events::Rule")
+    assert schedule and "rate(1 day)" in json.dumps(schedule)

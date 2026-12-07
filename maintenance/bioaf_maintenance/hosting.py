@@ -31,6 +31,8 @@ ROUTES = {
     "agent": {("GET", "/agent/keys"), ("POST", "/agent/register"), ("POST", "/agent/poll"), ("POST", "/agent/ack")},
     "admin": {("GET", "/api/status"), ("POST", "/api/start"), ("POST", "/api/resume"), ("POST", "/api/restore")},
     "coordinator": {("POST", "/coordinator/tick")},
+    # Retention cleanup runs as its own identity, the only one allowed to delete recovery snapshots.
+    "cleanup": {("POST", "/coordinator/cleanup")},
 }
 
 
@@ -85,6 +87,8 @@ class Router:
             body = json.loads(raw or b"{}")
             if not isinstance(body, dict):
                 return 400, {"detail": "bad request"}
+            if self.mode == "cleanup":
+                return 200, self.portal.cleanup()
             if self.mode == "coordinator":
                 return 200, self.portal.tick(str(body.get("operation_id", "")))
             if not identity:

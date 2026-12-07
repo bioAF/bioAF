@@ -201,3 +201,27 @@ def admin(event, context):  # pragma: no cover
 
 def coordinator(event, context):  # pragma: no cover
     return _portal("coordinator").portal.tick(str(event.get("operation_id", "")))
+
+
+def cleanup(event, context):  # pragma: no cover - runs as the separate cleanup role
+    import boto3
+
+    from bioaf_maintenance import portal as portal_mod
+    from bioaf_maintenance.providers.aws import AwsProvider
+
+    env = os.environ
+    store = ObjectStore(S3Blobs(s3=boto3.client("s3"), bucket=env["BIOAF_RECOVERY_BUCKET"], prefix="state/"))
+    app = portal_mod.Portal(
+        store=store,
+        installation_id=env["BIOAF_INSTALLATION_ID"],
+        instance_id=env["BIOAF_INSTANCE_ID"],
+        signing_key=Ed25519PrivateKey.generate(),  # never used: cleanup issues no commands
+        provider=AwsProvider(
+            ec2=boto3.client("ec2"), instance_id=env["BIOAF_INSTANCE_ID"], installation_id=env["BIOAF_INSTALLATION_ID"]
+        ),
+        bundles=None,  # type: ignore[arg-type]
+        verify_instance_identity=lambda proof: None,
+        now=lambda: datetime.datetime.now(datetime.timezone.utc),
+        start_coordinator=lambda operation_id: None,
+    )
+    return app.cleanup()
