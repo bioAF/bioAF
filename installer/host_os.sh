@@ -265,6 +265,7 @@ cmd_host_os() {
         publish-status) host_os_publish_status ;;
         policy-reconcile) host_os_policy_reconcile "$@" ;;
         set-owner) host_os_set_owner "$@" ;;
+        step) host_maintenance_step "$@" ;;
         *)
             red "Unknown host-os command: $sub"
             exit 1

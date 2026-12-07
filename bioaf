@@ -76,6 +76,10 @@ if [ -f "$SCRIPT_DIR/installer/host_os_policy.sh" ] && [ -f "$SCRIPT_DIR/install
     source "$SCRIPT_DIR/installer/host_os_policy.sh"
     # shellcheck source=installer/host_os.sh
     source "$SCRIPT_DIR/installer/host_os.sh"
+    if [ -f "$SCRIPT_DIR/installer/host_maintenance_steps.sh" ]; then
+        # shellcheck source=installer/host_maintenance_steps.sh
+        source "$SCRIPT_DIR/installer/host_maintenance_steps.sh"
+    fi
 fi
 # The host I/O program shared with the update agent, read now so an update that checks out another
 # release keeps using the code this process started with.
