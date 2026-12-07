@@ -485,7 +485,11 @@ def plan(p: Params) -> list[Action]:
                 "httpTarget": {
                     "uri": "SERVICE_URL:bioaf-maintenance-cleanup/coordinator/cleanup",
                     "httpMethod": "POST",
-                    "oidcToken": {"serviceAccountEmail": cleanup_sa},
+                    # The service's root URL: the default audience would be the full URI, path included.
+                    "oidcToken": {
+                        "serviceAccountEmail": cleanup_sa,
+                        "audience": "SERVICE_URL:bioaf-maintenance-cleanup",
+                    },
                 },
             },
             rec,

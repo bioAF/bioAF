@@ -659,3 +659,12 @@ def test_portal_service_request_timeouts_bound_what_a_request_can_outlive(plan):
     assert timeout["bioaf-maintenance-cleanup"] <= portal.RETENTION_WORK_LIMIT.total_seconds()
     # A tick may wait up to 15 minutes on a Compute Engine operation and must not be cut off first.
     assert timeout["bioaf-maintenance-coordinator"] > 900
+
+
+def test_the_retention_schedule_uses_the_cleanup_services_root_as_the_token_audience():
+    plan = gcp_plan.plan(PARAMS)
+    services = {a.exists_url for a in plan if "/services/bioaf-maintenance-" in (a.exists_url or "")}
+    google = ServiceGoogle(existing=services)
+    gcp_service.execute(plan, google)
+    job = next(b for m, u, b in google.calls if m == "POST" and u.endswith("/jobs"))
+    assert job["httpTarget"]["oidcToken"]["audience"] == "https://bioaf-maintenance-cleanup-xyz.a.run.app"
