@@ -90,7 +90,10 @@ class Router:
             if self.mode == "cleanup":
                 return 200, self.portal.cleanup()
             if self.mode == "coordinator":
-                return 200, self.portal.tick(str(body.get("operation_id", "")))
+                attempt = body.get("attempt")
+                if attempt is not None and (not isinstance(attempt, int) or isinstance(attempt, bool)):
+                    return 400, {"detail": "bad request"}
+                return 200, self.portal.tick(str(body.get("operation_id", "")), attempt=attempt)
             if not identity:
                 return 401, {"detail": "sign in to the maintenance portal"}
             if path == "/api/status":
@@ -132,6 +135,11 @@ class Router:
             ],
         )
         return [out]
+
+
+def cleanup_router(*, store: Any, provider: Any, now: Callable[[], datetime.datetime]) -> Router:
+    """The retention service: only the store and the provider (no signing key, bundles or identity checks)."""
+    return Router(portal_mod.Retention(store=store, provider=provider, now=now), mode="cleanup")
 
 
 def lambda_handler(router: Router, event: dict) -> dict:

@@ -149,7 +149,7 @@ class FakePortal:
     def restore(self, email, *, point_id, confirm):
         return {"id": "op-2"}
 
-    def tick(self, operation_id):
+    def tick(self, operation_id, attempt=None):
         self.calls.append(("tick", operation_id))
         return {"done": False}
 
@@ -291,3 +291,46 @@ def test_cleanup_is_its_own_mode_and_the_coordinator_cannot_delete():
     assert call(hosting.Router(P(), mode="cleanup"), "POST", "/coordinator/cleanup")[0] == 200
     assert call(hosting.Router(P(), mode="coordinator"), "POST", "/coordinator/cleanup")[0] == 404
     assert call(hosting.Router(P(), mode="cleanup"), "POST", "/coordinator/tick", b'{"operation_id": "x"}')[0] == 404
+
+
+def test_coordinator_ticks_carry_the_execution_attempt():
+    seen = []
+
+    class P(FakePortal):
+        def tick(self, operation_id, attempt=None):
+            seen.append((operation_id, attempt))
+            return {"state": "draining", "done": False}
+
+    router = hosting.Router(P(), mode="coordinator")
+    assert call(router, "POST", "/coordinator/tick", b'{"operation_id": "op-1", "attempt": 2}')[0] == 200
+    assert call(router, "POST", "/coordinator/tick", b'{"operation_id": "op-1", "attempt": "2"}')[0] == 400
+    assert seen == [("op-1", 2)]
+
+
+def test_both_coordinator_definitions_pass_their_attempt_to_every_tick():
+    wf = (ROOT / "deploy" / "gcp" / "coordinator-workflow.yaml").read_text()
+    assert "attempt: ${args.attempt}" in wf.replace("- attempt", "attempt")
+    assert "attempt: ${attempt}" in wf
+    sm = json.loads((ROOT / "deploy" / "aws" / "coordinator-state-machine.json").read_text())
+    assert sm["States"]["Init"]["Parameters"]["attempt.$"] == "$.attempt"
+    assert sm["States"]["Tick"]["Parameters"]["Payload"]["attempt.$"] == "$.attempt"
+    assert sm["States"]["Count"]["Parameters"]["attempt.$"] == "$.attempt"
+
+
+def test_the_retention_router_needs_only_the_store_and_the_provider():
+    from bioaf_maintenance.store import MemoryStore
+
+    deleted = []
+
+    class Provider:
+        def delete_snapshot(self, snapshot_id):
+            deleted.append(snapshot_id)
+
+    store = MemoryStore()
+    old = (T0 - datetime.timedelta(days=90)).isoformat()
+    mid = (T0 - datetime.timedelta(days=45)).isoformat()
+    store.add_recovery_point({"id": "rp-old", "created_at": old, "locked_until": old, "disks": [{"snapshot": "s-old"}]})
+    store.add_recovery_point({"id": "rp-mid", "created_at": mid, "locked_until": mid, "disks": [{"snapshot": "s-mid"}]})
+    router = hosting.cleanup_router(store=store, provider=Provider(), now=lambda: T0)
+    assert call(router, "POST", "/coordinator/cleanup") == (200, {"deleted": ["rp-old"]})
+    assert deleted == ["s-old"]

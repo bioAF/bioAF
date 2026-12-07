@@ -11,6 +11,7 @@ import base64
 import datetime
 import json
 import os
+import zlib
 from collections.abc import Callable
 from typing import Any
 
@@ -21,45 +22,65 @@ from bioaf_maintenance import bundle
 from bioaf_maintenance.objectstore import ObjectStore, PreconditionFailed
 
 UPLOAD_TTL = 900
+# The one secret version that holds the portal's signing key. Writing it with this client request token is
+# create-once: a second writer with a different key gets ResourceExistsException and reads the first key.
+SIGNING_KEY_VERSION = "bioaf-maintenance-portal-signing-key-v1"
 
 
 class ConditionalFailed(Exception):
     """Raised by fakes; boto3 raises ClientError with PreconditionFailed / ConditionalRequestConflict."""
 
 
+def _error_code(exc: Exception) -> str | None:
+    response = getattr(exc, "response", None)
+    return response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+
+
 def _conditional_error(exc: Exception) -> bool:
-    if isinstance(exc, ConditionalFailed):
-        return True
-    code = getattr(exc, "response", {}).get("Error", {}).get("Code") if hasattr(exc, "response") else None
-    return code in ("PreconditionFailed", "ConditionalRequestConflict")
+    return isinstance(exc, ConditionalFailed) or _error_code(exc) in (
+        "PreconditionFailed",
+        "ConditionalRequestConflict",
+    )
 
 
 class S3Blobs:
+    """S3 objects with conditional writes. A generation here is a number standing for the ETag a read or
+    write returned; a conditional write sends that exact ETag back (``If-Match``)."""
+
     def __init__(self, *, s3: Any, bucket: str, prefix: str) -> None:
         self.s3, self.bucket, self.prefix = s3, bucket, prefix
+        self._etags: dict[tuple[str, int], str] = {}
+
+    def _generation(self, name: str, etag: str) -> int:
+        generation = zlib.crc32(f"{name}\n{etag}".encode()) or 1
+        self._etags[(name, generation)] = etag
+        return generation
 
     def get(self, name: str) -> tuple[bytes | None, int]:
         try:
             answer = self.s3.get_object(Bucket=self.bucket, Key=self.prefix + name)
-        except Exception:  # noqa: BLE001 - NoSuchKey and friends: absent
-            return None, 0
-        # The ETag stands in for a generation; callers pass it back unchanged.
-        self._etags = getattr(self, "_etags", {})
-        self._etags[name] = answer["ETag"]
-        return answer["Body"].read(), hash(answer["ETag"]) & 0x7FFFFFFF or 1
+        except Exception as exc:  # noqa: BLE001
+            if _error_code(exc) in ("NoSuchKey", "404"):
+                return None, 0
+            raise  # anything else is a failure, never "absent"
+        return answer["Body"].read(), self._generation(name, answer["ETag"])
 
-    def put(self, name: str, data: bytes, *, if_generation: int | None = None) -> None:
+    def put(self, name: str, data: bytes, *, if_generation: int | None = None) -> int:
         kwargs: dict[str, Any] = {}
         if if_generation == 0:
             kwargs["IfNoneMatch"] = "*"
         elif if_generation is not None:
-            kwargs["IfMatch"] = getattr(self, "_etags", {}).get(name, "")
+            etag = self._etags.get((name, if_generation))
+            if etag is None:
+                raise PreconditionFailed(name)
+            kwargs["IfMatch"] = etag
         try:
-            self.s3.put_object(Bucket=self.bucket, Key=self.prefix + name, Body=data, **kwargs)
+            answer = self.s3.put_object(Bucket=self.bucket, Key=self.prefix + name, Body=data, **kwargs)
         except Exception as exc:  # noqa: BLE001
             if _conditional_error(exc):
                 raise PreconditionFailed(name) from None
             raise
+        return self._generation(name, (answer or {}).get("ETag", ""))
 
     def list(self, prefix: str) -> list[str]:
         answer = self.s3.list_objects_v2(Bucket=self.bucket, Prefix=self.prefix + prefix)
@@ -105,27 +126,78 @@ class S3Bundles:
         return bundle.verify(header, blob, decrypt_key=decrypt, operation_id=operation_id, stage=stage).ok
 
 
-def start_coordinator(sfn: Any, state_machine_arn: str) -> Callable[[str], None]:
-    def start(operation_id: str) -> None:
-        sfn.start_execution(
-            stateMachineArn=state_machine_arn, name=operation_id, input=json.dumps({"operation_id": operation_id})
-        )
+def start_coordinator(sfn: Any, state_machine_arn: str) -> Callable[[str, int], None]:
+    """One execution per attempt. Execution names cannot be reused for 90 days, so each attempt (start, and
+    each Resume) has its own name; starting the same attempt twice is the same execution."""
+
+    def start(operation_id: str, attempt: int) -> None:
+        try:
+            sfn.start_execution(
+                stateMachineArn=state_machine_arn,
+                name=f"{operation_id}-{attempt}",
+                input=json.dumps({"operation_id": operation_id, "attempt": attempt}),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if _error_code(exc) != "ExecutionAlreadyExists":
+                raise
 
     return start
 
 
-def signing_key(read: Callable[[], str | None], write: Callable[[str], None]) -> Ed25519PrivateKey:
-    """The portal's command-signing key: generated once, then always the same."""
+def signing_key(read: Callable[[], str | None], create: Callable[[str], None]) -> Ed25519PrivateKey:
+    """The portal's command-signing key: generated once, then always the same.
+
+    ``read`` returns None only when the key is confirmed absent and raises on any other failure, so a
+    transient error never mints a second key. ``create`` stores a key unless one is already stored; the key
+    used is whatever is stored afterwards, so concurrent first starts all agree on the first key stored.
+    """
     stored = read()
-    if stored:
-        return Ed25519PrivateKey.from_private_bytes(base64.b64decode(stored))
-    key = Ed25519PrivateKey.generate()
-    write(
-        base64.b64encode(
-            key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
-        ).decode()
-    )
-    return key
+    if not stored:
+        key = Ed25519PrivateKey.generate()
+        create(
+            base64.b64encode(
+                key.private_bytes(
+                    serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption()
+                )
+            ).decode()
+        )
+        stored = read()
+        if not stored:
+            raise RuntimeError("the portal signing key could not be stored")
+    return Ed25519PrivateKey.from_private_bytes(base64.b64decode(stored))
+
+
+def secret_reader(client: Any, secret_id: str) -> Callable[[], str | None]:
+    def read() -> str | None:
+        try:
+            answer = client.get_secret_value(SecretId=secret_id, VersionId=SIGNING_KEY_VERSION)
+        except Exception as exc:  # noqa: BLE001
+            if _error_code(exc) == "ResourceNotFoundException":
+                return None
+            raise
+        return answer.get("SecretString") or None
+
+    return read
+
+
+def secret_creator(client: Any, secret_id: str) -> Callable[[str], None]:
+    def create(value: str) -> None:
+        try:
+            client.put_secret_value(SecretId=secret_id, SecretString=value, ClientRequestToken=SIGNING_KEY_VERSION)
+        except Exception as exc:  # noqa: BLE001
+            if _error_code(exc) != "ResourceExistsException":
+                raise
+
+    return create
+
+
+def initial_installation(env: dict) -> dict:
+    return {
+        "installation_id": env["BIOAF_INSTALLATION_ID"],
+        "admins": [a.strip() for a in env.get("BIOAF_RECOVERY_ADMINS", "").split(",") if a.strip()],
+        "agent_public_key": None,
+        "enrollment": "enrolling",
+    }
 
 
 def _portal(mode: str):  # pragma: no cover - deployed wiring, exercised in live rehearsal
@@ -139,23 +211,9 @@ def _portal(mode: str):  # pragma: no cover - deployed wiring, exercised in live
     s3, kms = boto3.client("s3"), boto3.client("kms")
     secrets = boto3.client("secretsmanager")
     secret_id = env["BIOAF_SIGNING_SECRET"]
-
-    def read_secret() -> str | None:
-        try:
-            return secrets.get_secret_value(SecretId=secret_id).get("SecretString") or None
-        except Exception:  # noqa: BLE001
-            return None
-
     store = ObjectStore(S3Blobs(s3=s3, bucket=env["BIOAF_RECOVERY_BUCKET"], prefix="state/"))
     if store.get_installation() is None:
-        store.put_installation(
-            {
-                "installation_id": env["BIOAF_INSTALLATION_ID"],
-                "admins": [a.strip() for a in env.get("BIOAF_RECOVERY_ADMINS", "").split(",") if a.strip()],
-                "agent_public_key": None,
-                "enrollment": "enrolling",
-            }
-        )
+        store.create_installation(initial_installation(env))
     region = boto3.session.Session().region_name
     account = boto3.client("sts").get_caller_identity()["Account"]
     # AWS's published certificate for this region's instance identity signatures. The release build packages
@@ -168,7 +226,7 @@ def _portal(mode: str):  # pragma: no cover - deployed wiring, exercised in live
         store=store,
         installation_id=env["BIOAF_INSTALLATION_ID"],
         instance_id=env["BIOAF_INSTANCE_ID"],
-        signing_key=signing_key(read_secret, lambda v: secrets.put_secret_value(SecretId=secret_id, SecretString=v)),
+        signing_key=signing_key(secret_reader(secrets, secret_id), secret_creator(secrets, secret_id)),
         provider=AwsProvider(
             ec2=boto3.client("ec2"), instance_id=env["BIOAF_INSTANCE_ID"], installation_id=env["BIOAF_INSTALLATION_ID"]
         ),
@@ -200,7 +258,10 @@ def admin(event, context):  # pragma: no cover
 
 
 def coordinator(event, context):  # pragma: no cover
-    return _portal("coordinator").portal.tick(str(event.get("operation_id", "")))
+    attempt = event.get("attempt")
+    return _portal("coordinator").portal.tick(
+        str(event.get("operation_id", "")), attempt=attempt if isinstance(attempt, int) else None
+    )
 
 
 def cleanup(event, context):  # pragma: no cover - runs as the separate cleanup role
@@ -211,17 +272,9 @@ def cleanup(event, context):  # pragma: no cover - runs as the separate cleanup 
 
     env = os.environ
     store = ObjectStore(S3Blobs(s3=boto3.client("s3"), bucket=env["BIOAF_RECOVERY_BUCKET"], prefix="state/"))
-    app = portal_mod.Portal(
-        store=store,
-        installation_id=env["BIOAF_INSTALLATION_ID"],
-        instance_id=env["BIOAF_INSTANCE_ID"],
-        signing_key=Ed25519PrivateKey.generate(),  # never used: cleanup issues no commands
-        provider=AwsProvider(
-            ec2=boto3.client("ec2"), instance_id=env["BIOAF_INSTANCE_ID"], installation_id=env["BIOAF_INSTALLATION_ID"]
-        ),
-        bundles=None,  # type: ignore[arg-type]
-        verify_instance_identity=lambda proof: None,
-        now=lambda: datetime.datetime.now(datetime.timezone.utc),
-        start_coordinator=lambda operation_id: None,
+    provider = AwsProvider(
+        ec2=boto3.client("ec2"), instance_id=env["BIOAF_INSTANCE_ID"], installation_id=env["BIOAF_INSTALLATION_ID"]
     )
-    return app.cleanup()
+    return portal_mod.Retention(
+        store=store, provider=provider, now=lambda: datetime.datetime.now(datetime.timezone.utc)
+    ).cleanup()

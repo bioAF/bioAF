@@ -18,6 +18,14 @@ from bioaf_maintenance import aws_entry, gcp_entry
 from bioaf_maintenance.objectstore import PreconditionFailed
 
 
+class ClientError(Exception):
+    """Shaped like botocore's ClientError."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
+
+
 class FakeS3:
     def __init__(self):
         self.objects = {}
@@ -29,7 +37,7 @@ class FakeS3:
 
     def get_object(self, Bucket, Key, **kw):  # noqa: N803
         if Key not in self.objects:
-            raise KeyError(Key)
+            raise ClientError("NoSuchKey")
         data, etag = self.objects[Key]
 
         class Body:
@@ -44,8 +52,10 @@ class FakeS3:
             raise aws_entry.ConditionalFailed()
         if "IfMatch" in kw and (current is None or current[1] != kw["IfMatch"]):
             raise aws_entry.ConditionalFailed()
-        etag = f'"{len(self.objects) + 1}-{len(Body)}"'
+        self.writes = getattr(self, "writes", 0) + 1
+        etag = f'"{self.writes}-{len(Body)}"'
         self.objects[Key] = (Body, etag)
+        return {"ETag": etag}
 
     def list_objects_v2(self, Bucket, Prefix, **kw):  # noqa: N803
         return {"Contents": [{"Key": k} for k in sorted(self.objects) if k.startswith(Prefix)]}
@@ -96,15 +106,32 @@ def test_s3_blobs_implement_create_only_and_compare_and_swap():
     assert data is None and gen == 0
 
 
-def test_aws_coordinator_start_names_the_execution_for_the_operation():
+def test_aws_coordinator_executions_are_named_per_attempt():
     calls = []
 
     class Sfn:
         def start_execution(self, **kw):
             calls.append(kw)
 
-    aws_entry.start_coordinator(Sfn(), "arn:sm")("op-1")
-    assert calls == [{"stateMachineArn": "arn:sm", "name": "op-1", "input": json.dumps({"operation_id": "op-1"})}]
+    aws_entry.start_coordinator(Sfn(), "arn:sm")("op-1", 2)
+    assert calls == [
+        {"stateMachineArn": "arn:sm", "name": "op-1-2", "input": json.dumps({"operation_id": "op-1", "attempt": 2})}
+    ]
+
+
+def test_an_aws_execution_that_already_exists_for_this_attempt_counts_as_started():
+    class Sfn:
+        def start_execution(self, **kw):
+            raise ClientError("ExecutionAlreadyExists")
+
+    aws_entry.start_coordinator(Sfn(), "arn:sm")("op-1", 1)
+
+    class Down:
+        def start_execution(self, **kw):
+            raise ClientError("ServiceUnavailable")
+
+    with pytest.raises(ClientError):
+        aws_entry.start_coordinator(Down(), "arn:sm")("op-1", 1)
 
 
 def test_the_signing_key_is_created_once_then_reused():
@@ -113,13 +140,86 @@ def test_the_signing_key_is_created_once_then_reused():
     def read():
         return store.get("v")
 
-    def write(value):
-        store["v"] = value
+    def create(value):
+        store.setdefault("v", value)
 
-    first = aws_entry.signing_key(read, write)
-    second = aws_entry.signing_key(read, write)
+    first = aws_entry.signing_key(read, create)
+    second = aws_entry.signing_key(read, create)
     assert isinstance(first, Ed25519PrivateKey)
     assert first.private_bytes_raw() == second.private_bytes_raw()
+
+
+def test_a_failed_secret_read_never_replaces_the_signing_key():
+    written = []
+
+    def read():
+        raise RuntimeError("secret service unavailable")
+
+    with pytest.raises(RuntimeError):
+        aws_entry.signing_key(read, written.append)
+    assert written == []
+
+
+def test_concurrent_first_starts_all_use_the_key_that_was_stored_first():
+    winner = Ed25519PrivateKey.generate()
+    import base64
+
+    from cryptography.hazmat.primitives import serialization
+
+    stored = base64.b64encode(
+        winner.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    ).decode()
+    answers = iter([None, stored])  # absent when first read; another instance stored its key meanwhile
+
+    key = aws_entry.signing_key(lambda: next(answers), lambda value: None)
+    assert key.private_bytes_raw() == winner.private_bytes_raw()
+
+
+def test_aws_signing_secret_reads_tell_absence_from_failure_and_writes_are_create_once():
+    class Secrets:
+        def __init__(self, error=None):
+            self.error, self.puts = error, []
+
+        def get_secret_value(self, **kw):
+            assert kw["VersionId"] == aws_entry.SIGNING_KEY_VERSION
+            if self.error:
+                raise ClientError(self.error)
+            return {"SecretString": "stored"}
+
+        def put_secret_value(self, **kw):
+            self.puts.append(kw)
+            raise ClientError("ResourceExistsException")
+
+    assert aws_entry.secret_reader(Secrets(), "sid")() == "stored"
+    assert aws_entry.secret_reader(Secrets("ResourceNotFoundException"), "sid")() is None
+    with pytest.raises(ClientError):
+        aws_entry.secret_reader(Secrets("ThrottlingException"), "sid")()
+    client = Secrets()
+    aws_entry.secret_creator(client, "sid")("value")  # another instance already created it: not an error
+    assert client.puts[0]["ClientRequestToken"] == aws_entry.SIGNING_KEY_VERSION
+
+
+def test_s3_reads_fail_loudly_unless_the_object_is_absent():
+    class S3(FakeS3):
+        def get_object(self, Bucket, Key, **kw):  # noqa: N803
+            raise ClientError("AccessDenied" if Key.endswith("denied") else "NoSuchKey")
+
+    blobs = aws_entry.S3Blobs(s3=S3(), bucket="rb", prefix="state/")
+    assert blobs.get("missing") == (None, 0)
+    with pytest.raises(ClientError):
+        blobs.get("denied")
+
+
+def test_s3_conditional_writes_use_the_etag_of_the_read_they_follow():
+    s3 = FakeS3()
+    blobs = aws_entry.S3Blobs(s3=s3, bucket="rb", prefix="state/")
+    blobs.put("x", b"1", if_generation=0)
+    _, first = blobs.get("x")
+    s3.put_object(Bucket="rb", Key="state/x", Body=b"other writer")
+    _, second = blobs.get("x")
+    with pytest.raises(PreconditionFailed):
+        blobs.put("x", b"stale", if_generation=first)
+    assert blobs.put("x", b"fresh", if_generation=second)
 
 
 # -- GCP ---------------------------------------------------------------------------------------------------
@@ -136,14 +236,18 @@ def test_gcp_workflow_start_passes_the_operation_and_coordinator_url():
         http,
         workflow="projects/rec-p/locations/us-central1/workflows/bioaf-host-maintenance",
         coordinator_url="https://coord.run.app",
-    )("op-1")
+    )("op-1", 3)
     method, url, body = calls[0]
     assert method == "POST"
     assert (
         url
         == "https://workflowexecutions.googleapis.com/v1/projects/rec-p/locations/us-central1/workflows/bioaf-host-maintenance/executions"
     )
-    assert json.loads(body["argument"]) == {"operation_id": "op-1", "coordinator_url": "https://coord.run.app"}
+    assert json.loads(body["argument"]) == {
+        "operation_id": "op-1",
+        "attempt": 3,
+        "coordinator_url": "https://coord.run.app",
+    }
 
 
 def test_gcp_kms_decrypt_uses_the_asymmetric_key_version():
@@ -248,3 +352,42 @@ def test_google_jwks_become_verification_keys():
 
     keys = gcp_entry.jwks_keys({"keys": [{"kid": "a", "kty": "RSA", "n": b64(nums.n), "e": b64(nums.e)}]})
     assert keys["a"].public_numbers() == nums
+
+
+def test_gcs_reads_fail_loudly_unless_the_object_is_absent_and_writes_return_the_generation():
+    session = FakeSession()
+    blobs = gcp_entry.GcsBlobs(session=session, bucket="rb", prefix="state/")
+    assert blobs.put("a", b"1", if_generation=0) == 1
+    assert blobs.get("missing") == (None, 0)
+
+    class Failing(FakeSession):
+        def request(self, method, url, **kw):
+            return FakeResponse(503, {})
+
+    with pytest.raises(RuntimeError):
+        gcp_entry.GcsBlobs(session=Failing(), bucket="rb", prefix="state/").get("a")
+
+
+def test_gcp_signing_secret_reads_the_first_version_and_tells_absence_from_failure():
+    class Session:
+        def __init__(self, status):
+            self.status, self.urls = status, []
+
+        def request(self, method, url, **kw):
+            self.urls.append(url)
+            import base64
+
+            return FakeResponse(self.status, {"payload": {"data": base64.b64encode(b"stored").decode()}})
+
+    ok = Session(200)
+    assert gcp_entry.secret_reader(ok, "projects/p/secrets/s")() == "stored"
+    assert ok.urls == ["https://secretmanager.googleapis.com/v1/projects/p/secrets/s/versions/1:access"]
+    assert gcp_entry.secret_reader(Session(404), "projects/p/secrets/s")() is None
+    with pytest.raises(RuntimeError):
+        gcp_entry.secret_reader(Session(503), "projects/p/secrets/s")()
+
+
+def test_the_gcp_retention_service_never_builds_the_full_portal(monkeypatch):
+    sentinel = object()
+    monkeypatch.setattr(gcp_entry, "_cleanup_router", lambda: sentinel)
+    assert gcp_entry._router("cleanup") is sentinel

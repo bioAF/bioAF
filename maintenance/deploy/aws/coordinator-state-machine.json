@@ -6,6 +6,7 @@
       "Type": "Pass",
       "Parameters": {
         "operation_id.$": "$.operation_id",
+        "attempt.$": "$.attempt",
         "ticks": 0
       },
       "Next": "Tick"
@@ -16,7 +17,8 @@
       "Parameters": {
         "FunctionName": "${CoordinatorFunctionArn}",
         "Payload": {
-          "operation_id.$": "$.operation_id"
+          "operation_id.$": "$.operation_id",
+          "attempt.$": "$.attempt"
         }
       },
       "ResultSelector": {
@@ -26,7 +28,9 @@
       "ResultPath": "$.answer",
       "Retry": [
         {
-          "ErrorEquals": ["States.ALL"],
+          "ErrorEquals": [
+            "States.ALL"
+          ],
           "IntervalSeconds": 5,
           "MaxAttempts": 6,
           "BackoffRate": 2.0,
@@ -39,6 +43,7 @@
       "Type": "Pass",
       "Parameters": {
         "operation_id.$": "$.operation_id",
+        "attempt.$": "$.attempt",
         "answer.$": "$.answer",
         "ticks.$": "States.MathAdd($.ticks, 1)"
       },
@@ -47,13 +52,31 @@
     "Finished": {
       "Type": "Choice",
       "Choices": [
-        {"Variable": "$.answer.done", "BooleanEquals": true, "Next": "Done"},
-        {"Variable": "$.ticks", "NumericGreaterThanEquals": 5000, "Next": "TooLong"}
+        {
+          "Variable": "$.answer.done",
+          "BooleanEquals": true,
+          "Next": "Done"
+        },
+        {
+          "Variable": "$.ticks",
+          "NumericGreaterThanEquals": 5000,
+          "Next": "TooLong"
+        }
       ],
       "Default": "Wait"
     },
-    "Wait": {"Type": "Wait", "Seconds": 30, "Next": "Tick"},
-    "Done": {"Type": "Succeed"},
-    "TooLong": {"Type": "Fail", "Error": "CoordinatorBound", "Cause": "The maintenance operation did not finish within the coordinator's bound."}
+    "Wait": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "Tick"
+    },
+    "Done": {
+      "Type": "Succeed"
+    },
+    "TooLong": {
+      "Type": "Fail",
+      "Error": "CoordinatorBound",
+      "Cause": "The maintenance operation did not finish within the coordinator's bound."
+    }
   }
 }

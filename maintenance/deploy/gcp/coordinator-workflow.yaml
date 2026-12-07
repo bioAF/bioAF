@@ -9,6 +9,8 @@ main:
     - init:
         assign:
           - operation_id: ${args.operation_id}
+          # Each Resume starts a new attempt; a tick from an older attempt is told to stop.
+          - attempt: ${args.attempt}
           - tick_url: ${args.coordinator_url + "/coordinator/tick"}
           - ticks: 0
           # 30 s per tick: a little over 40 hours, past the longest supported two-stage upgrade with reboots.
@@ -20,6 +22,7 @@ main:
             url: ${tick_url}
             body:
               operation_id: ${operation_id}
+              attempt: ${attempt}
             auth:
               type: OIDC
             timeout: 120

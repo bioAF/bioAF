@@ -18,6 +18,14 @@ API = "https://compute.googleapis.com/compute/v1"
 Http = Callable[[str, str, dict | None], dict]
 
 
+class HttpError(RuntimeError):
+    """A Google API call answered with an error status."""
+
+    def __init__(self, status: int, message: str = "") -> None:
+        super().__init__(message or f"HTTP {status}")
+        self.status = status
+
+
 class GcpProvider:
     def __init__(
         self, *, http: Http, app_project: str, zone: str, instance: str, recovery_project: str, installation_id: str

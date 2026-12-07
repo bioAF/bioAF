@@ -24,12 +24,19 @@ from bioaf_maintenance.objectstore import ObjectStore, PreconditionFailed
 Http = Callable[..., dict]
 
 
-def start_coordinator(http: Http, *, workflow: str, coordinator_url: str) -> Callable[[str], None]:
-    def start(operation_id: str) -> None:
+def start_coordinator(http: Http, *, workflow: str, coordinator_url: str) -> Callable[[str, int], None]:
+    """One Workflows execution per attempt (Workflows names executions itself); the attempt rides along so a
+    superseded execution stops at its next tick."""
+
+    def start(operation_id: str, attempt: int) -> None:
         http(
             "POST",
             f"https://workflowexecutions.googleapis.com/v1/{workflow}/executions",
-            {"argument": json.dumps({"operation_id": operation_id, "coordinator_url": coordinator_url})},
+            {
+                "argument": json.dumps(
+                    {"operation_id": operation_id, "attempt": attempt, "coordinator_url": coordinator_url}
+                )
+            },
         )
 
     return start
@@ -101,13 +108,17 @@ class GcsBlobs:
         meta = self.session.request("GET", self._object_url(name), timeout=30)
         if meta.status_code == 404:
             return None, 0
+        if meta.status_code != 200:
+            raise RuntimeError(f"storage read failed ({meta.status_code})")  # never mistaken for "absent"
         generation = int(meta.json()["generation"])
         body = self.session.request(
             "GET", self._object_url(name), params={"alt": "media", "generation": generation}, timeout=30
         )
+        if body.status_code != 200:
+            raise RuntimeError(f"storage read failed ({body.status_code})")
         return body.content, generation
 
-    def put(self, name: str, data: bytes, *, if_generation: int | None = None) -> None:
+    def put(self, name: str, data: bytes, *, if_generation: int | None = None) -> int:
         params: dict[str, Any] = {"uploadType": "media", "name": self.prefix + name}
         if if_generation is not None:
             params["ifGenerationMatch"] = if_generation
@@ -123,6 +134,7 @@ class GcsBlobs:
             raise PreconditionFailed(name)
         if answer.status_code >= 300:
             raise RuntimeError(f"storage write failed ({answer.status_code})")
+        return int(answer.json()["generation"])
 
     def list(self, prefix: str) -> list[str]:
         answer = self.session.request(
@@ -169,25 +181,82 @@ class GcsBundles:
         return bundle.verify(header, blob, decrypt_key=self.decrypt, operation_id=operation_id, stage=stage).ok
 
 
+SECRET_API = "https://secretmanager.googleapis.com/v1"
+
+
+def secret_reader(session: Any, secret: str) -> Callable[[], str | None]:
+    """The signing key is the secret's first version: concurrent first starts may add more versions, but
+    every instance reads version 1, so all agree. Only a 404 means absent; any other failure raises."""
+
+    def read() -> str | None:
+        answer = session.request("GET", f"{SECRET_API}/{secret}/versions/1:access", timeout=30)
+        if answer.status_code == 404:
+            return None
+        if answer.status_code != 200:
+            raise RuntimeError(f"signing key read failed ({answer.status_code})")
+        return base64.b64decode(answer.json()["payload"]["data"]).decode()
+
+    return read
+
+
+def _http(session: Any) -> Http:
+    from bioaf_maintenance.providers.gcp import HttpError
+
+    def raw(method: str, url: str, body: dict | None = None) -> dict:
+        answer = session.request(method, url, json=body, timeout=60)
+        if answer.status_code >= 400:
+            raise HttpError(answer.status_code, f"{method} {url.split('?')[0]} failed ({answer.status_code})")
+        return answer.json() if answer.content else {}
+
+    return raw
+
+
+def _provider(http: Http):
+    from bioaf_maintenance.providers.gcp import GcpProvider
+
+    env = os.environ
+    return GcpProvider(
+        http=compute_http(http),
+        app_project=env["BIOAF_APP_PROJECT"],
+        zone=env["BIOAF_ZONE"],
+        instance=env["BIOAF_INSTANCE_NAME"],
+        recovery_project=env["BIOAF_RECOVERY_PROJECT"],
+        installation_id=env["BIOAF_INSTALLATION_ID"],
+    )
+
+
+def _cleanup_router():  # pragma: no cover - deployed wiring, exercised in live rehearsal
+    """The retention service, as the cleanup identity: state and snapshots only. That identity cannot read
+    the signing key or use the bundle key, so none of that is touched here."""
+    import google.auth
+    from google.auth.transport.requests import AuthorizedSession
+
+    from bioaf_maintenance import hosting
+
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    session = AuthorizedSession(creds)
+    store = ObjectStore(GcsBlobs(session=session, bucket=os.environ["BIOAF_RECOVERY_BUCKET"], prefix="state/"))
+    return hosting.cleanup_router(
+        store=store, provider=_provider(_http(session)), now=lambda: datetime.datetime.now(datetime.timezone.utc)
+    )
+
+
 def _router(mode: str):  # pragma: no cover - deployed wiring, exercised in live rehearsal
+    if mode == "cleanup":
+        return _cleanup_router()
     import google.auth
     from google.auth.transport.requests import AuthorizedSession, Request
     from google.cloud import storage
 
     from bioaf_maintenance import hosting, identity
     from bioaf_maintenance import portal as portal_mod
-    from bioaf_maintenance.aws_entry import signing_key
-    from bioaf_maintenance.providers.gcp import GcpProvider
+    from bioaf_maintenance.aws_entry import initial_installation, signing_key
 
     env = os.environ
     creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     session = AuthorizedSession(creds)
 
-    def raw(method: str, url: str, body: dict | None = None) -> dict:
-        answer = session.request(method, url, json=body, timeout=60)
-        if answer.status_code >= 400:
-            raise RuntimeError(f"{method} {url.split('?')[0]} failed ({answer.status_code})")
-        return answer.json() if answer.content else {}
+    raw = _http(session)
 
     def token() -> str:
         creds.refresh(Request())
@@ -195,45 +264,23 @@ def _router(mode: str):  # pragma: no cover - deployed wiring, exercised in live
 
     secret = env["BIOAF_SIGNING_SECRET"]
 
-    def read_secret() -> str | None:
-        answer = session.request(
-            "GET", f"https://secretmanager.googleapis.com/v1/{secret}/versions/latest:access", timeout=30
-        )
-        if answer.status_code != 200:
-            return None
-        return base64.b64decode(answer.json()["payload"]["data"]).decode()
-
-    def write_secret(value: str) -> None:
+    def add_secret_version(value: str) -> None:
         raw(
             "POST",
-            f"https://secretmanager.googleapis.com/v1/{secret}:addVersion",
+            f"{SECRET_API}/{secret}:addVersion",
             {"payload": {"data": base64.b64encode(value.encode()).decode()}},
         )
 
     store = ObjectStore(GcsBlobs(session=session, bucket=env["BIOAF_RECOVERY_BUCKET"], prefix="state/"))
     if store.get_installation() is None:
-        store.put_installation(
-            {
-                "installation_id": env["BIOAF_INSTALLATION_ID"],
-                "admins": [a.strip() for a in env.get("BIOAF_RECOVERY_ADMINS", "").split(",") if a.strip()],
-                "agent_public_key": None,
-                "enrollment": "enrolling",
-            }
-        )
+        store.create_installation(initial_installation(env))
     google_keys = jwks_keys(raw("GET", "https://www.googleapis.com/oauth2/v3/certs"))
     app = portal_mod.Portal(
         store=store,
         installation_id=env["BIOAF_INSTALLATION_ID"],
         instance_id=env["BIOAF_INSTANCE_ID"],
-        signing_key=signing_key(read_secret, write_secret),
-        provider=GcpProvider(
-            http=compute_http(raw),
-            app_project=env["BIOAF_APP_PROJECT"],
-            zone=env["BIOAF_ZONE"],
-            instance=env["BIOAF_INSTANCE_NAME"],
-            recovery_project=env["BIOAF_RECOVERY_PROJECT"],
-            installation_id=env["BIOAF_INSTALLATION_ID"],
-        ),
+        signing_key=signing_key(secret_reader(session, secret), add_secret_version),
+        provider=_provider(raw),
         bundles=GcsBundles(
             bucket=storage.Client(credentials=creds, project=env["BIOAF_RECOVERY_PROJECT"]).bucket(
                 env["BIOAF_RECOVERY_BUCKET"]
