@@ -53,7 +53,7 @@ async def tables(session: AsyncSession) -> dict[str, dict]:
 async def keyring(session: AsyncSession) -> str:
     from app.cli.rotate_encryption_keys import present_encrypted_columns
     from app.platform import encryption_service
-    from app.platform.platform_config_service import SENSITIVE_PLATFORM_CONFIG_KEYS
+    from app.platform.platform_config_service import SENSITIVE_PLATFORM_CONFIG_KEYS, PlatformConfigService
 
     values: list[str] = []
     for table, column in await present_encrypted_columns(session):
@@ -65,14 +65,12 @@ async def keyring(session: AsyncSession) -> str:
         if value:
             values.append(value)
     if SENSITIVE_PLATFORM_CONFIG_KEYS:
-        rows = (
-            await session.execute(
-                text(
-                    "SELECT value FROM platform_config WHERE key = ANY(:keys) AND value IS NOT NULL AND value != ''"
-                ).bindparams(keys=list(SENSITIVE_PLATFORM_CONFIG_KEYS))
-            )
-        ).fetchall()
-        values += [r[0] for r in rows if encryption_service.looks_like_ciphertext(r[0])]
+        stored = await PlatformConfigService.export_all(session)
+        values += [
+            v
+            for k, v in stored.items()
+            if k in SENSITIVE_PLATFORM_CONFIG_KEYS and v and encryption_service.looks_like_ciphertext(v)
+        ]
     if not values:
         return "none_stored"
     for value in values:
