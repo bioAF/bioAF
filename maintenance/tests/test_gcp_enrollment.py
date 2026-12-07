@@ -286,3 +286,110 @@ def test_execution_fills_in_service_addresses_the_iap_agent_and_the_verification
     env = {e["name"]: e["value"] for e in patches["bioaf-maintenance-admin"]["template"]["containers"][0]["env"]}
     assert env["BIOAF_IAP_AUDIENCE"] == "/projects/987654321/locations/us-central1/services/bioaf-maintenance-admin"
     assert env["BIOAF_COORDINATOR_URL"] == "https://bioaf-maintenance-coordinator-xyz.a.run.app"
+
+
+# -- The enrollment service's web flow ---------------------------------------------------------------------
+
+
+def _wsgi(app, method, path, *, query="", cookie=None, body=b""):
+    import io
+
+    environ = {
+        "REQUEST_METHOD": method,
+        "PATH_INFO": path,
+        "QUERY_STRING": query,
+        "wsgi.input": io.BytesIO(body),
+        "CONTENT_LENGTH": str(len(body)),
+    }
+    if cookie:
+        environ["HTTP_COOKIE"] = cookie
+    out = {}
+
+    def start_response(status, headers):
+        out["status"] = int(status.split()[0])
+        out["headers"] = dict(headers)
+
+    out["body"] = b"".join(app(environ, start_response)).decode()
+    return out
+
+
+ENROLL_QUERY = urllib.parse.urlencode(
+    {
+        "installation_id": "inst-1",
+        "app_project": "app-p",
+        "zone": "us-central1-a",
+        "instance_name": "bioaf",
+        "instance_id": "123456789",
+        "recovery_admin": "admin@lab.org",
+        "return_url": "https://203.0.113.7/settings/host-maintenance",
+    }
+)
+
+
+@pytest.fixture
+def web():
+    calls = []
+
+    def token_exchange(body):
+        calls.append(body)
+        return "ya29.short-lived"
+
+    executed = []
+
+    def run(plan, token):
+        executed.append((len(plan), token))
+        return {
+            "portal_url": "https://bioaf-maintenance-agent-xyz.a.run.app",
+            "admin_portal_url": "https://bioaf-maintenance-admin-xyz.a.run.app",
+        }
+
+    app = gcp_service.WebApp(
+        service=gcp_service.EnrollmentService(
+            client_id="c", redirect_uri="https://enroll.bioaf.example/oauth/callback", state_secret=b"s" * 32
+        ),
+        cookie_secret=b"k" * 32,
+        portal_image=PARAMS.portal_image,
+        token_exchange=token_exchange,
+        run=run,
+    )
+    return app, calls, executed
+
+
+def test_the_plan_is_shown_before_any_sign_in(web):
+    app, calls, executed = web
+    page = _wsgi(app, "GET", "/enroll", query=ENROLL_QUERY)
+    assert page["status"] == 200
+    assert "bioaf-recovery-inst-1" in page["body"]
+    assert "Snapshot storage" in page["body"]
+    assert calls == [] and executed == []
+
+
+def test_approving_signs_in_with_google_and_keeps_the_session_in_a_signed_cookie(web):
+    app, *_ = web
+    start = _wsgi(app, "POST", "/enroll/approve", body=ENROLL_QUERY.encode())
+    assert start["status"] == 302
+    assert start["headers"]["Location"].startswith("https://accounts.google.com/o/oauth2/v2/auth?")
+    cookie = start["headers"]["Set-Cookie"]
+    assert "HttpOnly" in cookie and "Secure" in cookie and "SameSite=Lax" in cookie
+
+
+def test_the_callback_runs_the_plan_with_the_token_once_and_returns_public_values(web):
+    app, calls, executed = web
+    start = _wsgi(app, "POST", "/enroll/approve", body=ENROLL_QUERY.encode())
+    cookie = start["headers"]["Set-Cookie"].split(";")[0]
+    state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(start["headers"]["Location"]).query))["state"]
+    done = _wsgi(
+        app, "GET", "/oauth/callback", query=urllib.parse.urlencode({"state": state, "code": "abc"}), cookie=cookie
+    )
+    assert done["status"] == 302
+    assert done["headers"]["Location"].startswith("https://203.0.113.7/settings/host-maintenance#")
+    assert "ya29" not in done["headers"]["Location"] and "ya29" not in done["body"]
+    assert executed and executed[0][1] == "ya29.short-lived"
+    assert "Max-Age=0" in done["headers"]["Set-Cookie"]
+
+
+def test_a_forged_or_missing_session_cookie_is_refused(web):
+    app, calls, executed = web
+    refused = _wsgi(app, "GET", "/oauth/callback", query="state=x&code=y", cookie="bioaf_enroll=forged")
+    assert refused["status"] == 400
+    assert calls == [] and executed == []

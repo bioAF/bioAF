@@ -234,3 +234,166 @@ def execute(plan: list, google) -> list[dict]:
             }
         )
     return log
+
+
+# -- Web flow --------------------------------------------------------------------------------------------------
+# Page wording and layout are placeholders pending the step's UI review; the behavior is what is tested.
+
+COOKIE = "bioaf_enroll"
+COOKIE_TTL = 900
+COST_CATEGORIES = ("Snapshot storage", "Portal and coordinator services", "Recovery key", "Recovery storage")
+
+
+def _sign_cookie(secret: bytes, data: dict) -> str:
+    raw = base64.urlsafe_b64encode(json.dumps(data, sort_keys=True).encode()).decode()
+    mac = hmac.new(secret, raw.encode(), hashlib.sha256).hexdigest()
+    return f"{raw}.{mac}"
+
+
+def _read_cookie(secret: bytes, header: str | None) -> dict | None:
+    for part in (header or "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name != COOKIE or "." not in value:
+            continue
+        raw, mac = value.rsplit(".", 1)
+        if not hmac.compare_digest(mac, hmac.new(secret, raw.encode(), hashlib.sha256).hexdigest()):
+            return None
+        try:
+            return json.loads(base64.urlsafe_b64decode(raw))
+        except ValueError:
+            return None
+    return None
+
+
+def _params_from(request: dict, portal_image: str):
+    from bioaf_maintenance.enrollment import gcp_plan
+
+    installation = request.get("installation_id", "")
+    if not INSTALLATION.fullmatch(installation or ""):
+        raise Refused("installation")
+    for key in ("app_project", "zone", "instance_name", "instance_id"):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", request.get(key, "") or ""):
+            raise Refused(key)
+    admin = request.get("recovery_admin", "")
+    if not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,255}", admin or ""):
+        raise Refused("recovery administrator")
+    return gcp_plan.Params(
+        installation_id=installation,
+        app_project=request["app_project"],
+        zone=request["zone"],
+        instance_name=request["instance_name"],
+        instance_id=request["instance_id"],
+        recovery_project=f"bioaf-recovery-{installation}".lower()[:30].rstrip("-"),
+        create_recovery_project=True,
+        billing_account=request.get("billing_account") or None,
+        parent=request.get("parent") or None,
+        region=request["zone"].rsplit("-", 1)[0],
+        portal_image=portal_image,
+        recovery_admins=[admin],
+        iap_audience_external=not request.get("parent"),
+    )
+
+
+class WebApp:
+    """WSGI app for the enrollment service. ``token_exchange`` and ``run`` are injected (Google calls)."""
+
+    def __init__(self, *, service: EnrollmentService, cookie_secret: bytes, portal_image: str, token_exchange, run):
+        self.service = service
+        self.cookie_secret = cookie_secret
+        self.portal_image = portal_image
+        self.token_exchange = token_exchange
+        self.run = run
+
+    def __call__(self, environ, start_response):
+        method, path = environ["REQUEST_METHOD"], environ["PATH_INFO"]
+        try:
+            if method == "GET" and path == "/enroll":
+                return self._show_plan(environ, start_response)
+            if method == "POST" and path == "/enroll/approve":
+                return self._approve(environ, start_response)
+            if method == "GET" and path == "/oauth/callback":
+                return self._callback(environ, start_response)
+        except Refused as reason:
+            return self._page(start_response, 400, f"<p>This enrollment request is not valid ({reason}).</p>")
+        except ProvisioningFailed as failure:
+            return self._page(
+                start_response, 502, f"<p>Setup stopped at: {failure.step}. Nothing is lost; try again.</p>"
+            )
+        return self._page(start_response, 404, "<p>Not found.</p>")
+
+    def _page(self, start_response, status, html, headers=()):
+        body = f"<!doctype html><meta charset=utf-8><title>bioAF maintenance setup</title>{html}".encode()
+        start_response(
+            f"{status} {'OK' if status == 200 else 'Error'}",
+            [
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Content-Length", str(len(body))),
+                ("Cache-Control", "no-store"),
+                ("Referrer-Policy", "no-referrer"),
+                ("Content-Security-Policy", "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'"),
+                *headers,
+            ],
+        )
+        return [body]
+
+    def _show_plan(self, environ, start_response):
+        import html as html_mod
+
+        request = dict(urllib.parse.parse_qsl(environ.get("QUERY_STRING", "")))
+        params = _params_from(request, self.portal_image)
+        _https(request.get("return_url"))
+        from bioaf_maintenance.enrollment import gcp_plan
+
+        steps = "".join(f"<li>{html_mod.escape(a.description)}</li>" for a in gcp_plan.plan(params))
+        costs = "".join(f"<li>{c}</li>" for c in COST_CATEGORIES)
+        hidden = "".join(
+            f'<input type=hidden name="{html_mod.escape(k)}" value="{html_mod.escape(v)}">' for k, v in request.items()
+        )
+        return self._page(
+            start_response,
+            200,
+            (
+                f"<h1>Set up bioAF maintenance</h1><p>Recovery project: {html_mod.escape(params.recovery_project)}</p>"
+                f"<h2>What will be created</h2><ol>{steps}</ol><h2>Recurring costs</h2><ul>{costs}</ul>"
+                f'<form method=post action="/enroll/approve">{hidden}<button>Approve and sign in with Google</button></form>'
+            ),
+        )
+
+    def _approve(self, environ, start_response):
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        request = dict(urllib.parse.parse_qsl(environ["wsgi.input"].read(min(length, 16384)).decode()))
+        _params_from(request, self.portal_image)
+        url, session = self.service.begin(request)
+        session["request"] = request
+        cookie = (
+            f"{COOKIE}={_sign_cookie(self.cookie_secret, session)}; Max-Age={COOKIE_TTL}; Path=/; "
+            "HttpOnly; Secure; SameSite=Lax"
+        )
+        start_response("302 Found", [("Location", url), ("Set-Cookie", cookie), ("Cache-Control", "no-store")])
+        return [b""]
+
+    def _callback(self, environ, start_response):
+        from bioaf_maintenance.enrollment import gcp_plan
+
+        session = _read_cookie(self.cookie_secret, environ.get("HTTP_COOKIE"))
+        if not session:
+            raise Refused("session")
+        query = dict(urllib.parse.parse_qsl(environ.get("QUERY_STRING", "")))
+        code = self.service.check_callback(session, query)
+        request = session["request"]
+        params = _params_from(request, self.portal_image)
+        token = self.token_exchange(self.service.token_request(session, code))
+        try:
+            result = self.run(gcp_plan.plan(params), token)
+        finally:
+            del token  # used for this request only; never stored or returned
+        redirect = self.service.complete(
+            session["return_url"],
+            portal_url=result["portal_url"],
+            portal_public_key=result.get("portal_public_key", ""),
+            recovery_public_key=result.get("recovery_public_key", ""),
+            admin_portal_url=result["admin_portal_url"],
+        )
+        clear = f"{COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax"
+        start_response("302 Found", [("Location", redirect), ("Set-Cookie", clear), ("Cache-Control", "no-store")])
+        return [b""]
