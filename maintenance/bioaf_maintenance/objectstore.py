@@ -158,6 +158,11 @@ class ObjectStore:
             raise Busy("the active operation changed")
         self.blobs.put(ACTIVE, _encode({"operation_id": operation_id}), if_generation=generation)
 
+    def holds(self, operation_id: str) -> bool:
+        """Whether the Installation is still claimed by this operation (and not taken over since)."""
+        pointer = self._get(ACTIVE)
+        return bool(pointer) and pointer.get("operation_id") == operation_id
+
     def open_operation(self) -> dict | None:
         pointer = self._get(ACTIVE)
         if not pointer:

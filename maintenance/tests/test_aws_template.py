@@ -244,3 +244,10 @@ def test_the_application_role_is_denied_every_deployed_function_and_state_machin
     resources = [r for s in _statements(deny) if s["Sid"] == "NoMaintenanceResources" for r in _resources_of(s) if r]
     for name, arn in arns.items():
         assert any(fnmatch.fnmatchcase(arn, r) for r in resources), f"{name} ({arn}) is not denied to the app"
+
+
+def test_the_retention_function_cannot_outlive_its_claim(template):
+    from bioaf_maintenance import portal
+
+    timeout = template["Resources"]["CleanupFunction"]["Properties"]["Timeout"]
+    assert timeout <= portal.RETENTION_WORK_LIMIT.total_seconds()

@@ -787,3 +787,93 @@ def test_a_running_cleanup_is_invisible_to_the_agent_and_never_treated_as_strand
         app.restore("admin@lab.org", point_id="rp-old", confirm=True)
     with pytest.raises((portal.Conflict, portal.NotFound)):
         app.resume("admin@lab.org", "retention-live")
+
+
+# -- Round 4: fenced retention, resumable commands -------------------------------------------------------------
+
+
+def test_a_retention_worker_that_lost_its_claim_deletes_nothing_more(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    old_points(store, clock)
+    store.add_recovery_point(
+        {
+            "id": "rp-older",
+            "operation_id": "op-x",
+            "stage": "24.04",
+            "created_at": (clock() - datetime.timedelta(days=120)).isoformat(),
+            "locked_until": (clock() - datetime.timedelta(days=120)).isoformat(),
+            "disks": [{"disk": "d1", "device": "sda", "boot": True, "snapshot": "s-rp-older"}],
+        }
+    )
+    deleted = []
+
+    def delete(snapshot_id):
+        deleted.append(snapshot_id)
+        if len(deleted) == 1:
+            # The worker stalls past its claim; a Restore takes the Installation and selects the next point.
+            clock.now = clock.now + portal.RETENTION_CLAIM + datetime.timedelta(seconds=1)
+            app.restore("admin@lab.org", point_id="rp-old", confirm=True)
+
+    app.context.provider.delete_snapshot = delete
+    app.cleanup()
+    assert deleted == ["s-rp-older"]
+    assert store.get_recovery_point("rp-old") is not None
+
+
+def test_a_retention_worker_stops_at_its_work_limit_even_while_it_still_holds_the_claim(setup):
+    app, agent_key, _, store, clock = setup
+    old_points(store, clock)
+    store.add_recovery_point(
+        {
+            "id": "rp-older",
+            "operation_id": "op-x",
+            "stage": "24.04",
+            "created_at": (clock() - datetime.timedelta(days=120)).isoformat(),
+            "locked_until": (clock() - datetime.timedelta(days=120)).isoformat(),
+            "disks": [{"disk": "d1", "device": "sda", "boot": True, "snapshot": "s-rp-older"}],
+        }
+    )
+    deleted = []
+
+    def delete(snapshot_id):
+        deleted.append(snapshot_id)
+        clock.now = clock.now + portal.RETENTION_WORK_LIMIT
+
+    app.context.provider.delete_snapshot = delete
+    app.cleanup()
+    assert deleted == ["s-rp-older"]
+    assert portal.RETENTION_WORK_LIMIT * 2 <= portal.RETENTION_CLAIM
+
+
+def test_resuming_after_a_long_strand_redelivers_the_same_command_with_a_fresh_deadline(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    app.tick(started["id"], attempt=1)
+    first = poll(app, agent_key, clock)["command"]
+    clock.now = T0 + datetime.timedelta(minutes=31)
+    assert app.status("admin@lab.org")["operation"]["coordinator_stopped"] is True
+    app.resume("admin@lab.org", started["id"])
+    assert app.tick(started["id"], attempt=2)["state"] == "preflight"
+    again = poll(app, agent_key, clock)["command"]
+    assert again["command_id"] == first["command_id"]  # the agent answers a repeat without running it twice
+    assert datetime.datetime.fromisoformat(again["expires_at"]) > clock()
+    send_ack(app, agent_key, clock, again, output='{"stages": ["24.04", "26.04"]}')
+    assert app.tick(started["id"], attempt=2)["state"] != "needs_attention"
+
+
+def test_an_unresponsive_agent_can_be_resumed_once_it_is_back(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    app.tick(started["id"], attempt=1)
+    command = poll(app, agent_key, clock)["command"]
+    for minutes in range(5, 30, 5):
+        clock.now = T0 + datetime.timedelta(minutes=minutes)
+        app.tick(started["id"], attempt=1)
+    assert store.get_operation(started["id"])["reason"] == "agent_unresponsive"
+    resumed = app.resume("admin@lab.org", started["id"])
+    assert resumed["state"] == "preflight"
+    app.tick(started["id"], attempt=2)
+    assert poll(app, agent_key, clock)["command"]["command_id"] == command["command_id"]

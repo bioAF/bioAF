@@ -39,6 +39,8 @@ RESUMABLE = {
     "refuse_failed": "refusing",
     "restore_validation_failed": "restore_finish",
     "restore_disks_timeout": "restore_disks",
+    # Back to the state whose command went unanswered; the same command is delivered again.
+    "agent_unresponsive": None,
 }
 STOPPED = ("stopped", "terminated")
 EX_OK, EX_REFUSED, EX_UNKNOWN, EX_REBOOT = 0, 3, 4, 10
@@ -138,6 +140,8 @@ class Operation:
     # When a tick last saved this operation, and whether its coordinator execution reported giving up.
     last_tick_at: str | None = None
     coordinator_stopped: bool = False
+    # The state an operation was in when it stopped for attention, where Resume may return.
+    attention_from: str | None = None
     lease_owner: str | None = None
     lease_until: str | None = None
     snapshots: list[dict] = field(default_factory=list)
@@ -246,8 +250,17 @@ def _result(
         return op.ack
     timeout = LONG_COMMAND_TIMEOUT if name in LONG_COMMANDS else COMMAND_TIMEOUT
     if now - _at(pending.issued_at) > timeout:
+        op.attention_from = op.state
         _enter(op, "needs_attention", now, "agent_unresponsive")
     return None
+
+
+def redeliver(op: Operation, now: datetime.datetime) -> None:
+    """Give the pending command a fresh deadline under the same identity. An agent that already ran it
+    answers from its recorded result instead of running it again; one that never saw it runs it now."""
+    if op.pending is not None:
+        op.pending.issued_at = _iso(now)
+        op.pending.expires_at = _iso(now + COMMAND_LIFETIME)
 
 
 def _reboot_then(op: Operation, ctx: Context, then: str) -> None:
@@ -626,8 +639,28 @@ def resume(op: Operation, *, now: datetime.datetime) -> Operation:
     """Retry the safe step for an operation that needs attention (browser Resume)."""
     if op.state != "needs_attention" or op.reason not in RESUMABLE:
         raise NotAllowed(op.reason or op.state)
-    op.pending = None
-    op.ack = None
-    _enter(op, RESUMABLE[op.reason], now)
+    target = RESUMABLE[op.reason]
+    if target is None:
+        if not op.attention_from:
+            raise NotAllowed(op.reason)
+        _enter(op, op.attention_from, now)
+        redeliver(op, now)
+    else:
+        op.pending = None
+        op.ack = None
+        _enter(op, target, now)
     op.reason = None
+    op.attention_from = None
+    return op
+
+
+def restart_after_stranding(op: Operation, now: datetime.datetime) -> Operation:
+    """Continue an operation whose coordinator stopped, in the state it was in. Time-based limits start
+    again from now (they measure waiting, and nothing waited while no coordinator ran), and the pending
+    command is delivered again under its identity."""
+    op.since = _iso(now)
+    if op.drain_started_at:
+        op.drain_started_at = _iso(now)
+    op.wait_until = None
+    redeliver(op, now)
     return op

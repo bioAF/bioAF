@@ -317,10 +317,23 @@ def _iap_keys() -> dict:  # pragma: no cover
     return {kid: serialization.load_pem_public_key(pem.encode()) for kid, pem in keys.items()}
 
 
-def wsgi_app(environ: dict, start_response: Any):  # pragma: no cover - Cloud Run entry point
+def hard_deadline(seconds: float, end: Callable[[int], None] = os._exit):
+    """End this process after ``seconds``, whatever it is doing. Cloud Run's request timeout only ends the
+    response; a stalled worker could otherwise go on deleting after its retention claim lapsed."""
+    import threading
+
+    timer = threading.Timer(seconds, end, (75,))
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def wsgi_app(environ: dict, start_response: Any):
     from bioaf_maintenance import hosting
+    from bioaf_maintenance.portal import RETENTION_WORK_LIMIT
 
     mode = os.environ["BIOAF_PORTAL_MODE"]
+    deadline = hard_deadline(RETENTION_WORK_LIMIT.total_seconds()) if mode == "cleanup" else None
     router = _router(mode)
     identity = None
     if mode == "admin":
@@ -330,4 +343,8 @@ def wsgi_app(environ: dict, start_response: Any):  # pragma: no cover - Cloud Ru
             keys=_iap_keys(),
             now=datetime.datetime.now(datetime.timezone.utc),
         )
-    return router.wsgi(environ, start_response, identity=identity)
+    try:
+        return router.wsgi(environ, start_response, identity=identity)
+    finally:
+        if deadline is not None:
+            deadline.cancel()  # finished in time: nothing is left to stop

@@ -411,6 +411,9 @@ def plan(p: Params) -> list[Action]:
         identity = f"{CLEANUP_SA}@{rec}.iam.gserviceaccount.com" if mode == "cleanup" else sa
         body = {
             "template": {
+                # Request timeouts: retention may not outlive its claim (portal.RETENTION_WORK_LIMIT); a tick may
+                # wait 15 minutes on a Compute Engine operation.
+                "timeout": {"cleanup": "300s", "coordinator": "1200s"}.get(mode, "60s"),
                 "serviceAccount": identity,
                 "containers": [
                     {

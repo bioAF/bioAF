@@ -30,6 +30,8 @@ main:
                       attempt: ${attempt}
                     auth:
                       type: OIDC
+                      # The service's root URL: the default audience would include the request path.
+                      audience: ${args.coordinator_url}
                     timeout: 120
                   result: answer
                 retry:
@@ -66,6 +68,8 @@ main:
                       attempt: ${attempt}
                     auth:
                       type: OIDC
+                      # The service's root URL: the default audience would include the request path.
+                      audience: ${args.coordinator_url}
                     timeout: 60
                 retry:
                   predicate: ${http.default_retry_predicate}

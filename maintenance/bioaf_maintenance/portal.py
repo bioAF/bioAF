@@ -46,7 +46,11 @@ LEASE = datetime.timedelta(minutes=20)
 # live lease, has lost its coordinator (cancelled, timed out, or ended without reporting): it is stranded,
 # and the administrator may resume it in place or restore over it.
 STRANDED_AFTER = datetime.timedelta(minutes=10)
-# How long a retention pass may hold the Installation before its claim lapses (renewed per deletion).
+# A retention pass holds the Installation for RETENTION_CLAIM and acts only within RETENTION_WORK_LIMIT of
+# its start, checking before each deletion that it still holds the claim. The hosting platform ends the
+# request at the work limit (Lambda and Cloud Run timeouts), so a stalled worker cannot act after its claim
+# lapses and another operation takes over.
+RETENTION_WORK_LIMIT = datetime.timedelta(minutes=5)
 RETENTION_CLAIM = datetime.timedelta(minutes=15)
 
 
@@ -408,7 +412,7 @@ class Portal:
         if self._stranded(record):
             # No coordinator is advancing it: start a new one where it stopped. Every state is safe to enter
             # again (each cloud action is idempotent and recorded first; host steps are matched by identity).
-            op = op_mod.Operation.from_dict(record)
+            op = op_mod.restart_after_stranding(op_mod.Operation.from_dict(record), self.now())
             op.coordinator_stopped = False
             op.lease_owner, op.lease_until = None, None
         else:
@@ -516,11 +520,8 @@ class Retention:
         try:
             eligible = retention.eligible(self.store.list_recovery_points(), operations=[], now=now)
             for point_id in eligible:
-                # Renew the claim before each deletion; if it was lost (it lapsed and someone took over), stop.
-                claim["expires_at"] = (self.now() + RETENTION_CLAIM).isoformat()
-                try:
-                    generation = self.store.save_operation(claim, generation)
-                except PreconditionFailed:
+                # Fence every deletion: within the work limit, and still the claim the Installation points to.
+                if self.now() - now >= RETENTION_WORK_LIMIT or not self.store.holds(claim["id"]):
                     break
                 point = self.store.get_recovery_point(point_id)
                 try:

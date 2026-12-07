@@ -391,3 +391,31 @@ def test_the_gcp_retention_service_never_builds_the_full_portal(monkeypatch):
     sentinel = object()
     monkeypatch.setattr(gcp_entry, "_cleanup_router", lambda: sentinel)
     assert gcp_entry._router("cleanup") is sentinel
+
+
+def test_the_gcp_retention_process_ends_itself_at_the_work_limit():
+    import threading
+
+    ended = threading.Event()
+    timer = gcp_entry.hard_deadline(0.05, end=lambda code: ended.set())
+    assert ended.wait(2)
+    assert timer.daemon
+
+
+def test_the_gcp_retention_deadline_is_the_portal_work_limit(monkeypatch):
+    from bioaf_maintenance import portal
+
+    seen = []
+    monkeypatch.setattr(
+        gcp_entry,
+        "hard_deadline",
+        lambda seconds, end=None: (
+            seen.append(seconds) or type("T", (), {"cancel": lambda self: seen.append("cancelled")})()
+        ),
+    )
+    monkeypatch.setattr(
+        gcp_entry, "_router", lambda mode: type("R", (), {"wsgi": lambda self, e, s, identity: [b""]})()
+    )
+    monkeypatch.setenv("BIOAF_PORTAL_MODE", "cleanup")
+    gcp_entry.wsgi_app({}, lambda *a: None)
+    assert seen == [portal.RETENTION_WORK_LIMIT.total_seconds(), "cancelled"]

@@ -372,3 +372,22 @@ def test_the_coordinator_mode_routes_failure_reports():
     router = hosting.Router(P(), mode="coordinator")
     assert call(router, "POST", "/coordinator/failed", b'{"operation_id": "op-1", "attempt": 3}')[0] == 200
     assert seen == [("op-1", 3)]
+
+
+def test_workflow_requests_use_the_coordinator_services_root_as_the_token_audience():
+    wf = yaml.safe_load((ROOT / "deploy" / "gcp" / "coordinator-workflow.yaml").read_text())
+    calls = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("call") == "http.post":
+                calls.append(node["args"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(wf)
+    assert len(calls) == 2
+    assert all(c["auth"] == {"type": "OIDC", "audience": "${args.coordinator_url}"} for c in calls)

@@ -648,3 +648,14 @@ def test_every_google_api_the_portal_calls_is_enabled_including_iam_credentials_
     # Bundle upload URLs are V4-signed through IAM Credentials signBlob (no key file).
     called.add("iamcredentials")
     assert called <= set(gcp_plan.APIS), called - set(gcp_plan.APIS)
+
+
+def test_portal_service_request_timeouts_bound_what_a_request_can_outlive(plan):
+    from bioaf_maintenance import portal
+
+    services = {a.url.rsplit("=", 1)[-1]: a.body for a in plan if "/services?serviceId=" in a.url}
+    timeout = {name: int(body["template"]["timeout"].rstrip("s")) for name, body in services.items()}
+    # Retention cannot outlive its claim: the platform ends the request before the claim can lapse.
+    assert timeout["bioaf-maintenance-cleanup"] <= portal.RETENTION_WORK_LIMIT.total_seconds()
+    # A tick may wait up to 15 minutes on a Compute Engine operation and must not be cut off first.
+    assert timeout["bioaf-maintenance-coordinator"] > 900
