@@ -216,6 +216,18 @@ PY
     [ "$(jfield phase)" = prereq_rebooting ]
 }
 
+@test "prereq brings the held runtime up to date for this release, so the release upgrader finds nothing pending" {
+    # Live 22.04 -> 26.04: between hops the held Docker packages were 22.04 builds with 24.04 builds available,
+    # and do-release-upgrade refused ("Please install all available updates for your release").
+    step prereq op-1
+    [ "$status" -eq 0 ]
+    grep -q 'apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --only-upgrade --allow-change-held-packages docker-ce' "$CALL_LOG"
+    local install dist
+    install="$(grep -n 'install --only-upgrade --allow-change-held-packages' "$CALL_LOG" | head -1 | cut -d: -f1)"
+    dist="$(grep -n 'dist-upgrade' "$CALL_LOG" | head -1 | cut -d: -f1)"
+    [ "$install" -lt "$dist" ]
+}
+
 @test "prereq without a pending reboot moves straight on" {
     step prereq op-1
     [ "$status" -eq 0 ]
@@ -442,6 +454,8 @@ first_hop_done() {
     run grep -q 'apt-mark hold.* docker-ce ' "$CALL_LOG"
     [ "$status" -ne 0 ]
     [[ "$(jfield held_packages)" == '["docker-ce", '* ]]
+    # The first hop's held runtime is still brought up to date for the release this hop starts from.
+    grep -q 'install --only-upgrade --allow-change-held-packages docker-ce' "$CALL_LOG"
 }
 
 @test "restoring the second hop's recovery point finishes as restored even though the first hop changed the host" {
