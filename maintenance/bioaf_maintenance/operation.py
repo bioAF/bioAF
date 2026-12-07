@@ -17,6 +17,7 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import secrets
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Protocol
 
@@ -27,6 +28,7 @@ LONG_COMMAND_TIMEOUT = datetime.timedelta(hours=8)
 BOOT_TIMEOUT = datetime.timedelta(minutes=20)
 VM_TIMEOUT = datetime.timedelta(minutes=10)
 SNAPSHOT_TIMEOUT = datetime.timedelta(hours=3)
+RESTORE_TIMEOUT = datetime.timedelta(hours=1)
 COMMAND_LIFETIME = datetime.timedelta(minutes=15)
 LONG_COMMANDS = ("prereq", "upgrade", "apply-pending")
 TERMINAL = ("completed", "refused", "needs_attention", "restored")
@@ -36,7 +38,9 @@ RESUMABLE = {
     "finish_failed": "finish",
     "refuse_failed": "refusing",
     "restore_validation_failed": "restore_finish",
+    "restore_disks_timeout": "restore_disks",
 }
+STOPPED = ("stopped", "terminated")
 EX_OK, EX_REFUSED, EX_UNKNOWN, EX_REBOOT = 0, 3, 4, 10
 
 
@@ -59,11 +63,13 @@ class Command:
     args: dict[str, str]
     issued_at: str
     expires_at: str
+    # Random and never reused: the agent and the portal match results by it, across operations and restores.
+    command_id: str = ""
 
 
 @dataclass
 class Ack:
-    sequence: int
+    command_id: str
     exit_code: int
     output: str = ""
     phase: str | None = None
@@ -78,7 +84,12 @@ class Provider(Protocol):
     def snapshot_state(self, snapshot_id: str) -> str: ...
     def protect_snapshot(self, snapshot_id: str) -> None: ...
     def snapshot_protected(self, snapshot_id: str) -> bool: ...
-    def restore(self, point: dict) -> list[str]: ...
+    # Restore, one idempotent step at a time so an interrupted restore can be driven again.
+    def create_restored_disk(self, entry: dict, point_id: str) -> str: ...
+    def disk_ready(self, disk_id: str) -> bool: ...
+    def attached_disk(self, device: str) -> str | None: ...
+    def detach_disk(self, device: str) -> None: ...
+    def attach_disk(self, disk_id: str, device: str, boot: bool) -> None: ...
     def delete_snapshot(self, snapshot_id: str) -> None: ...
 
 
@@ -87,11 +98,18 @@ class Bundles(Protocol):
     def verify(self, operation_id: str, stage: str) -> bool: ...
 
 
+def _no_checkpoint(op: Operation) -> None:
+    return None
+
+
 @dataclass
 class Context:
     provider: Provider
     bundles: Bundles
     now: Callable[[], datetime.datetime]
+    # Saves the operation durably (the portal's conditional write). Called before every cloud action that
+    # changes something, so the action is never taken without a record of the intent; raises if the save fails.
+    checkpoint: Callable[[Operation], None] = _no_checkpoint
 
 
 @dataclass
@@ -115,12 +133,17 @@ class Operation:
     wait_until: str | None = None
     drain_started_at: str | None = None
     vm_action_done: bool = False
+    vm_start_requested: bool = False
+    coordinator_attempt: int = 0
+    lease_owner: str | None = None
+    lease_until: str | None = None
     snapshots: list[dict] = field(default_factory=list)
     refuse_reason: str | None = None
     reason: str | None = None
     recovery_points: list[dict] = field(default_factory=list)
     restore_point: dict | None = None
     displaced_disks: list[str] = field(default_factory=list)
+    restore_progress: list[dict] = field(default_factory=list)
     history: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -182,6 +205,7 @@ def _enter(op: Operation, state: str, now: datetime.datetime, reason: str | None
     op.since = _iso(now)
     op.wait_until = None
     op.vm_action_done = False
+    op.vm_start_requested = False
     entry: dict[str, Any] = {"state": state, "at": _iso(now)}
     if reason:
         op.reason = reason
@@ -200,6 +224,7 @@ def _issue(
         args=args,
         issued_at=_iso(now),
         expires_at=_iso(now + COMMAND_LIFETIME),
+        command_id=secrets.token_hex(16),
     )
     if name == "reboot":
         op.boot_baseline = op.agent_boot_id
@@ -214,7 +239,7 @@ def _result(
     if pending is None or pending.name != name or _at(pending.issued_at) < _at(op.since):
         _issue(op, name, args, now, operation_id=operation_id)
         return None
-    if op.ack is not None and op.ack.sequence == pending.sequence:
+    if op.ack is not None and op.ack.command_id == pending.command_id:
         return op.ack
     timeout = LONG_COMMAND_TIMEOUT if name in LONG_COMMANDS else COMMAND_TIMEOUT
     if now - _at(pending.issued_at) > timeout:
@@ -342,10 +367,15 @@ def _step(op: Operation, ctx: Context) -> bool:
         return True
 
     if state in ("stopping_vm", "restore_fencing"):
-        if not op.vm_action_done:
-            p.stop_instance()
-            op.vm_action_done = True
-        if p.instance_state() in ("STOPPED", "TERMINATED", "stopped"):
+        current = p.instance_state().lower()
+        if current not in STOPPED:
+            if not op.vm_action_done:
+                op.vm_action_done = True
+                ctx.checkpoint(op)
+            if current == "running":
+                p.stop_instance()  # idempotent; asked again if an earlier request was lost
+            current = p.instance_state().lower()
+        if current in STOPPED:
             if state == "stopping_vm":
                 op.snapshots = []
                 _enter(op, "snapshotting", now)
@@ -359,11 +389,16 @@ def _step(op: Operation, ctx: Context) -> bool:
 
     if state == "snapshotting":
         if not op.snapshots:
-            label = f"bioaf-recovery-{op.id}-{op.stage}"
+            label = f"{op.id}-{op.stage}"
             op.snapshots = [
-                {"disk": d.id, "device": d.device, "boot": d.boot, "snapshot": p.create_snapshot(d, label)}
-                for d in p.disks()
+                {"disk": d.id, "device": d.device, "boot": d.boot, "label": label, "snapshot": None} for d in p.disks()
             ]
+            ctx.checkpoint(op)
+        for s in op.snapshots:
+            if s["snapshot"] is None:
+                # The provider finds a snapshot already made for this label and device instead of a second one.
+                s["snapshot"] = p.create_snapshot(Disk(s["disk"], s["device"], s["boot"]), s["label"])
+                ctx.checkpoint(op)
         states = [p.snapshot_state(s["snapshot"]) for s in op.snapshots]
         if any(s == "failed" for s in states):
             return _snapshot_failed(op, ctx, "recovery_point_failed")
@@ -392,7 +427,6 @@ def _step(op: Operation, ctx: Context) -> bool:
 
     if state in ("starting_vm", "restore_starting"):
         op.boot_baseline = op.agent_boot_id
-        p.start_instance()
         _enter(op, "awaiting_boot", now)
         if state == "restore_starting":
             op.after_boot = "restore_finish"
@@ -400,6 +434,9 @@ def _step(op: Operation, ctx: Context) -> bool:
             op.after_boot = "refusing"
         else:
             op.after_boot = "recovery_verified"
+        op.vm_start_requested = True
+        ctx.checkpoint(op)
+        p.start_instance()
         return True
 
     if state == "rebooting":
@@ -412,6 +449,8 @@ def _step(op: Operation, ctx: Context) -> bool:
         return True
 
     if state == "awaiting_boot":
+        if op.vm_start_requested and p.instance_state().lower() in STOPPED:
+            p.start_instance()  # the earlier start request was lost; starting is idempotent
         if op.agent_boot_id and op.agent_boot_id != op.boot_baseline:
             _enter(op, op.after_boot or "needs_attention", now)
             op.after_boot = None
@@ -461,19 +500,26 @@ def _step(op: Operation, ctx: Context) -> bool:
         return True
 
     if state == "advance_stage":
+        remaining = op.stages[op.stages.index(op.stage) + 1 :] if op.stage in op.stages else []
+        if not remaining:
+            # The last stage completed: finishing is only right if that stage is the requested target.
+            if op.stage == op.target:
+                _enter(op, "finish", now)
+            else:
+                _enter(op, "needs_attention", now, "target_not_reached")
+            return True
         a = _result(op, "advance", {}, ctx)
         if a is None:
             return op.state != state
-        remaining = op.stages[op.stages.index(op.stage) + 1 :] if op.stage in op.stages else []
-        if a.exit_code == EX_OK and remaining:
+        if a.exit_code == EX_OK:
             op.stage = remaining[0]
             _enter(op, "quiesce", now)
         else:
-            _enter(op, "finish", now)
+            _enter(op, "needs_attention", now, "advance_failed")
         return True
 
     if state == "finish":
-        a = _result(op, "finish", {}, ctx)
+        a = _result(op, "finish", {"target": op.target}, ctx)
         if a is None:
             return op.state != state
         _enter(op, "completed", now) if a.exit_code == EX_OK else _enter(op, "needs_attention", now, "finish_failed")
@@ -490,9 +536,7 @@ def _step(op: Operation, ctx: Context) -> bool:
         return True
 
     if state == "restore_disks":
-        op.displaced_disks = p.restore(op.restore_point or {})
-        _enter(op, "restore_starting", now)
-        return True
+        return _restore_disks(op, ctx)
 
     if state == "restore_finish":
         original = (op.restore_point or {}).get("operation_id")
@@ -506,6 +550,57 @@ def _step(op: Operation, ctx: Context) -> bool:
         return True
 
     return False
+
+
+def _restore_disks(op: Operation, ctx: Context) -> bool:
+    """Swap each disk for one made from the recovery point, recording progress before each change.
+
+    Every provider step is idempotent (a restored disk is found by its recorded name; detach and attach look
+    at what is on the device now), so a tick that fails part-way is simply driven again from the saved record.
+    Displaced disks are kept.
+    """
+    now, p = ctx.now(), ctx.provider
+    point = op.restore_point or {}
+    if not op.restore_progress:
+        op.restore_progress = [
+            {
+                "device": d["device"],
+                "boot": bool(d.get("boot")),
+                "original": d["disk"],
+                "snapshot": d["snapshot"],
+                "name": f"bioaf-restored-{op.id}-{i}".lower(),
+                "disk": None,
+                "done": False,
+            }
+            for i, d in enumerate(point.get("disks", []))
+        ]
+        ctx.checkpoint(op)
+    for entry in op.restore_progress:
+        if entry["done"]:
+            continue
+        if entry["disk"] is None:
+            entry["disk"] = p.create_restored_disk(entry, point.get("id", ""))
+            ctx.checkpoint(op)
+        for _ in range(3):
+            if not p.disk_ready(entry["disk"]):
+                break
+            current = p.attached_disk(entry["device"])
+            if current == entry["disk"]:
+                entry["done"] = True
+                ctx.checkpoint(op)
+                break
+            if current is None:
+                p.attach_disk(entry["disk"], entry["device"], entry["boot"])
+            else:
+                p.detach_disk(entry["device"])
+        if not entry["done"]:
+            if now - _at(op.since) > RESTORE_TIMEOUT:
+                _enter(op, "needs_attention", now, "restore_disks_timeout")
+                return True
+            return False
+    op.displaced_disks = [e["original"] for e in op.restore_progress]
+    _enter(op, "restore_starting", now)
+    return True
 
 
 def _snapshot_failed(op: Operation, ctx: Context, reason: str) -> bool:

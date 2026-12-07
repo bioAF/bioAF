@@ -8,6 +8,11 @@ application token is never an input here.
 Agents sign each request (method, path, body hash, timestamp, nonce, Installation) with the Ed25519 key
 they registered; registration itself must also carry the provider's instance identity for this
 Installation's VM. Commands are signed with the portal's key so the agent can verify them.
+
+Concurrency: agent requests, coordinator ticks and administrator requests run independently. Admission is
+one create-only claim; agent results are their own create-only objects; the coordinator holds a lease on
+the operation while it acts and saves the operation (conditionally) before each cloud action, so an action
+is never taken without a durable record of it and two ticks never act at once.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from bioaf_maintenance import operation as op_mod
+from bioaf_maintenance.objectstore import Busy, PreconditionFailed
 from bioaf_maintenance.store import Store
 
 MAX_SKEW = datetime.timedelta(minutes=5)
@@ -32,6 +38,10 @@ MAX_BODY = 64 * 1024
 MAX_OUTPUT = 4096
 BOOT_ID = re.compile(r"[0-9a-f-]{8,64}")
 VERSION = re.compile(r"[0-9]{2}\.[0-9]{2}")
+COMMAND_ID = re.compile(r"[0-9a-f]{32}")
+# Longer than one tick can take (a Compute Engine operation is waited for up to 15 minutes); renewed at
+# each save, so a tick that died is taken over once its lease runs out.
+LEASE = datetime.timedelta(minutes=20)
 
 
 class Unauthorized(Exception):
@@ -62,7 +72,7 @@ class Portal:
         bundles: op_mod.Bundles,
         verify_instance_identity: Callable[[str], str | None],
         now: Callable[[], datetime.datetime],
-        start_coordinator: Callable[[str], None],
+        start_coordinator: Callable[[str, int], None],
         recovery_public_key: Callable[[], str] = lambda: "",
     ) -> None:
         self.start_coordinator = start_coordinator
@@ -135,34 +145,40 @@ class Portal:
         if registered and registered != offered:
             raise Unauthorized("another agent key is registered")
         self._authenticate("/agent/register", headers, raw, offered)
-        installation["agent_public_key"] = offered
-        installation["enrollment"] = "enrolled"
-        self.store.put_installation(installation)
+
+        def enroll(record: dict) -> None:
+            if record.get("agent_public_key") not in (None, offered):
+                raise Unauthorized("another agent key is registered")
+            record["agent_public_key"] = offered
+            record["enrollment"] = "enrolled"
+
+        self.store.update_installation(enroll)
         return {"registered": True}
 
     def agent_poll(self, headers: dict, raw: bytes) -> dict:
         installation = self._installation()
         body = self._authenticate("/agent/poll", headers, raw, installation.get("agent_public_key"))
-        installation["agent_last_seen"] = self.now().isoformat()
         boot = body.get("boot_id")
-        if isinstance(boot, str) and BOOT_ID.fullmatch(boot):
-            installation["agent_boot_id"] = boot
-        self.store.put_installation(installation)
+
+        def seen(record: dict) -> None:
+            # The coordinator reads the boot ID from here; the operation record is the coordinator's alone.
+            record["agent_last_seen"] = self.now().isoformat()
+            if isinstance(boot, str) and BOOT_ID.fullmatch(boot):
+                record["agent_boot_id"] = boot
+
+        self.store.update_installation(seen)
         record = self.store.open_operation()
         if record is None:
             return {}
-        if isinstance(boot, str) and BOOT_ID.fullmatch(boot):
-            record["agent_boot_id"] = boot
-            self.store.put_operation(record)
-        op = op_mod.Operation.from_dict(record)
-        pending = op.pending
-        if pending is None or (op.ack is not None and op.ack.sequence == pending.sequence):
+        pending = op_mod.Operation.from_dict(record).pending
+        if pending is None or not pending.command_id or self.store.get_ack(pending.command_id) is not None:
             return {}
         if datetime.datetime.fromisoformat(pending.expires_at) <= self.now():
             return {}
         command = {
             "name": pending.name,
             "operation_id": pending.operation_id,
+            "command_id": pending.command_id,
             "sequence": pending.sequence,
             "expires_at": pending.expires_at,
             "installation_id": self.installation_id,
@@ -175,56 +191,85 @@ class Portal:
         installation = self._installation()
         body = self._authenticate("/agent/ack", headers, raw, installation.get("agent_public_key"))
         record = self.store.open_operation()
-        if record is None or not isinstance(body.get("sequence"), int):
+        command_id = body.get("command_id")
+        if record is None or not isinstance(command_id, str) or not COMMAND_ID.fullmatch(command_id):
             return {"accepted": False}
         pending = record.get("pending")
-        if not pending or body["sequence"] != pending["sequence"] or body.get("name") != pending["name"]:
+        if (
+            not pending
+            or command_id != pending.get("command_id")
+            or body.get("name") != pending["name"]
+            or body.get("operation_id") != pending["operation_id"]
+        ):
             return {"accepted": False}
         exit_code = body.get("exit_code")
         if not isinstance(exit_code, int) or isinstance(exit_code, bool):
             return {"accepted": False}
         output = body.get("output") if isinstance(body.get("output"), str) else ""
         phase = body.get("phase") if isinstance(body.get("phase"), str) else None
-        record["ack"] = {
-            "sequence": body["sequence"],
-            "exit_code": exit_code,
-            "output": output[:MAX_OUTPUT],
-            "phase": phase,
-        }
-        self.store.put_operation(record)
+        # Create-only and separate from the operation record: the first result for a command is the result.
+        self.store.add_ack(
+            command_id,
+            {"command_id": command_id, "exit_code": exit_code, "output": output[:MAX_OUTPUT], "phase": phase},
+        )
         return {"accepted": True}
 
     # -- Coordinator ---------------------------------------------------------------------------------
 
-    def tick(self, operation_id: str) -> dict:
-        """Called by the coordinator's loop: advance one operation and report whether it is finished."""
-        record = self.store.get_operation(operation_id)
+    def tick(self, operation_id: str, attempt: int | None = None) -> dict:
+        """Called by the coordinator's loop: advance one operation and report whether it is finished.
+
+        A tick from an execution other than the operation's current attempt stops that execution. A tick
+        while another holds the lease does nothing. Otherwise the tick takes the lease, saves the operation
+        before each cloud action (``Context.checkpoint``) and at the end, each save conditional on the last.
+        """
+        record, generation = self.store.load_operation(operation_id)
         if record is None:
             raise NotFound(operation_id)
-        op = op_mod.advance(op_mod.Operation.from_dict(record), self.context)
+        if attempt is not None and attempt != record.get("coordinator_attempt", 0):
+            return {"state": record["state"], "done": True, "superseded": True}
+        if record["state"] in op_mod.TERMINAL:
+            return {"state": record["state"], "done": True}
+        now = self.now()
+        lease_until = record.get("lease_until")
+        if lease_until and datetime.datetime.fromisoformat(lease_until) > now:
+            return {"state": record["state"], "done": False, "busy": True}
+        owner = secrets.token_hex(8)
+        op = op_mod.Operation.from_dict(record)
+        op.lease_owner, op.lease_until = owner, (now + LEASE).isoformat()
+        saved = {"generation": generation}
+
+        def save(current: op_mod.Operation) -> None:
+            current.lease_owner, current.lease_until = owner, (self.now() + LEASE).isoformat()
+            saved["generation"] = self.store.save_operation(current.to_dict(), saved["generation"])
+
+        try:
+            save(op)
+        except PreconditionFailed:
+            return {"state": record["state"], "done": False, "busy": True}
+        installation = self.store.get_installation() or {}
+        if installation.get("agent_boot_id"):
+            op.agent_boot_id = installation["agent_boot_id"]
+        if op.pending is not None and op.pending.command_id:
+            answer = self.store.get_ack(op.pending.command_id)
+            op.ack = op_mod.Ack(**answer) if answer else op.ack
+        context = op_mod.Context(
+            provider=self.context.provider, bundles=self.context.bundles, now=self.now, checkpoint=save
+        )
+        try:
+            op_mod.advance(op, context)
+        except PreconditionFailed:
+            # Someone else changed the operation; nothing was done after our last save. The next tick goes on.
+            return {"state": record["state"], "done": False, "busy": True}
         for point in op.recovery_points:
-            if self.store.get_recovery_point(point["id"]) is None:
-                self.store.put_recovery_point(point)
-        self.store.put_operation(op.to_dict())
+            self.store.add_recovery_point(point)
+        op.lease_owner, op.lease_until = None, None
+        self.store.save_operation(op.to_dict(), saved["generation"])
         return {"state": op.state, "done": op.state in op_mod.TERMINAL}
 
     def cleanup(self) -> dict:
         """Daily retention pass (its own, narrower identity in deployment): delete only eligible points."""
-        from bioaf_maintenance import retention
-
-        operations = [o for o in [self.store.open_operation()] if o]
-        eligible = retention.eligible(self.store.list_recovery_points(), operations=operations, now=self.now())
-        deleted = []
-        for point_id in eligible:
-            point = self.store.get_recovery_point(point_id)
-            try:
-                for disk in (point or {}).get("disks", []):
-                    self.context.provider.delete_snapshot(disk["snapshot"])
-            except Exception:  # noqa: BLE001 - keep the record; the next pass retries
-                continue
-            self.store.delete_recovery_point(point_id)
-            deleted.append(point_id)
-        return {"deleted": deleted}
+        return Retention(store=self.store, provider=self.context.provider, now=self.now).cleanup()
 
     # -- Administrators ------------------------------------------------------------------------------
 
@@ -263,38 +308,57 @@ class Portal:
             raise Conflict("maintenance is not set up yet")
         if kind not in ("os_upgrade", "pending_maintenance") or not VERSION.fullmatch(target):
             raise Conflict("unsupported request")
-        if self.store.open_operation() is not None:
-            raise Conflict("another maintenance operation is in progress")
         op = op_mod.new_operation(
             f"op-{secrets.token_hex(6)}", self.installation_id, kind, target, requested_by=email, now=self.now()
         )
         op.agent_boot_id = installation.get("agent_boot_id")
+        op.coordinator_attempt = 1
+        try:
+            self.store.admit_operation(op.to_dict())
+        except Busy:
+            raise Conflict("another maintenance operation is in progress") from None
         return self._launch(op)
 
-    def _launch(self, op: op_mod.Operation) -> dict:
-        """Record the operation and start its coordinator execution; nothing stays open if that fails."""
-        op_mod.advance(op, self.context)
-        self.store.put_operation(op.to_dict())
+    def _launch(self, op: op_mod.Operation, *, on_failure: Callable[[], None] | None = None) -> dict:
+        """Start the coordinator for an admitted operation. Nothing on the host or cloud has changed yet:
+        the coordinator takes every action, after the record exists. If it cannot start, the operation is
+        closed as refused (and ``on_failure`` puts back what admission replaced)."""
         try:
-            self.start_coordinator(op.id)
-        except Exception:  # noqa: BLE001 - any provider failure: close the operation as refused
-            op.state, op.reason, op.pending = "refused", "coordinator_unavailable", None
-            self.store.put_operation(op.to_dict())
+            self.start_coordinator(op.id, op.coordinator_attempt)
+        except Exception:  # noqa: BLE001 - any provider failure
+            record, generation = self.store.load_operation(op.id)
+            if record is not None:
+                record["state"], record["reason"] = "refused", "coordinator_unavailable"
+                self.store.save_operation(record, generation)
+            if on_failure is not None:
+                on_failure()
             raise Conflict("the maintenance coordinator could not be started; nothing was changed") from None
         return op.to_dict()
 
     def resume(self, email: str, operation_id: str) -> dict:
         self._admin(email)
-        record = self.store.get_operation(operation_id)
+        record, generation = self.store.load_operation(operation_id)
         if record is None:
             raise NotFound(operation_id)
         try:
             op = op_mod.resume(op_mod.Operation.from_dict(record), now=self.now())
         except op_mod.NotAllowed:
             raise Conflict("this step cannot be retried; restore a recovery point instead") from None
-        self.store.put_operation(op.to_dict())
-        # The previous execution ended when the operation needed attention; Resume starts a new one.
-        self.start_coordinator(op.id)
+        # Each coordinator execution is one attempt with its own name; an earlier execution stops itself.
+        op.coordinator_attempt = record.get("coordinator_attempt", 0) + 1
+        try:
+            resumed_generation = self.store.save_operation(op.to_dict(), generation)
+        except PreconditionFailed:
+            raise Conflict("the operation changed; reload and try again") from None
+        try:
+            self.start_coordinator(op.id, op.coordinator_attempt)
+        except Exception:  # noqa: BLE001 - put the operation back as it was, still resumable
+            record["coordinator_attempt"] = op.coordinator_attempt
+            try:
+                self.store.save_operation(record, resumed_generation)
+            except PreconditionFailed:
+                pass
+            raise Conflict("the maintenance coordinator could not be started; try Resume again") from None
         return op.to_dict()
 
     def restore(self, email: str, *, point_id: str, confirm: bool) -> dict:
@@ -304,13 +368,9 @@ class Portal:
             raise NotFound(point_id)
         if not confirm:
             raise Conflict("confirm that bioAF's database and server settings go back to this recovery point")
-        record = self.store.open_operation()
-        if record is not None and record["state"] != "needs_attention":
+        current = self.store.open_operation()
+        if current is not None and current["state"] != "needs_attention":
             raise Conflict("another maintenance operation is in progress")
-        if record is not None:
-            # The operation that needs attention ends here; Restore takes over the host.
-            record["state"] = "restored_over"
-            self.store.put_operation(record)
         op = op_mod.new_operation(
             f"op-{secrets.token_hex(6)}",
             self.installation_id,
@@ -321,4 +381,49 @@ class Portal:
             restore_point=point,
         )
         op.agent_boot_id = installation.get("agent_boot_id")
-        return self._launch(op)
+        op.coordinator_attempt = 1
+        replaced = current["id"] if current else None
+        try:
+            self.store.admit_operation(op.to_dict(), replacing=replaced)
+        except Busy:
+            raise Conflict("another maintenance operation is in progress") from None
+        if replaced is None:
+            return self._launch(op)
+        # The operation that needs attention ends here; Restore takes over the host.
+        stuck, generation = self.store.load_operation(replaced)
+        stuck["state"] = "restored_over"
+        stuck_generation = self.store.save_operation(stuck, generation)
+
+        def put_back() -> None:
+            stuck["state"] = "needs_attention"
+            self.store.save_operation(stuck, stuck_generation)
+            self.store.reactivate(replaced, replacing=op.id)
+
+        return self._launch(op, on_failure=put_back)
+
+
+class Retention:
+    """The retention pass alone: the store and the provider, nothing that signs or decrypts.
+
+    Deployed with its own identity, which can delete snapshots but cannot read the portal's signing key.
+    """
+
+    def __init__(self, *, store: Store, provider: op_mod.Provider, now: Callable[[], datetime.datetime]) -> None:
+        self.store, self.provider, self.now = store, provider, now
+
+    def cleanup(self) -> dict:
+        from bioaf_maintenance import retention
+
+        operations = [o for o in [self.store.open_operation()] if o]
+        eligible = retention.eligible(self.store.list_recovery_points(), operations=operations, now=self.now())
+        deleted = []
+        for point_id in eligible:
+            point = self.store.get_recovery_point(point_id)
+            try:
+                for disk in (point or {}).get("disks", []):
+                    self.provider.delete_snapshot(disk["snapshot"])
+            except Exception:  # noqa: BLE001 - keep the record; the next pass retries
+                continue
+            self.store.delete_recovery_point(point_id)
+            deleted.append(point_id)
+        return {"deleted": deleted}

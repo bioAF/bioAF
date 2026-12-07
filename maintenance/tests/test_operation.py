@@ -69,9 +69,39 @@ class FakeProvider:
     def snapshot_protected(self, snapshot_id):
         return snapshot_id in self.protected
 
-    def restore(self, point):
-        self.calls.append(f"restore {point['id']}")
-        return [f"displaced-{d['disk']}" for d in point["disks"]]
+    # Restore primitives: each idempotent, so an interrupted restore can be driven again.
+    attached = None
+    created = None
+    fail_attach_once = False
+
+    def _disks(self):
+        if self.attached is None:
+            self.attached, self.created = {"sda": "disk-boot", "sdb": "disk-data"}, {}
+        return self.attached
+
+    def create_restored_disk(self, entry, point_id):
+        self._disks()
+        if entry["name"] not in self.created:
+            self.calls.append(f"create {entry['name']}")
+            self.created[entry["name"]] = f"restored-{entry['original']}"
+        return self.created[entry["name"]]
+
+    def disk_ready(self, disk_id):
+        return True
+
+    def attached_disk(self, device):
+        return self._disks().get(device)
+
+    def detach_disk(self, device):
+        self.calls.append(f"detach {device}")
+        self._disks().pop(device, None)
+
+    def attach_disk(self, disk_id, device, boot):
+        if self.fail_attach_once:
+            self.fail_attach_once = False
+            raise RuntimeError("attach interrupted")
+        self.calls.append(f"attach {disk_id} {device}")
+        self._disks()[device] = disk_id
 
 
 class FakeBundles:
@@ -96,7 +126,7 @@ def ctx():
 def ack(op: Operation, exit_code: int = 0, output: str = "", phase: str | None = None):
     """The agent ran the pending command."""
     assert op.pending is not None, "no command was issued"
-    op.ack = Ack(sequence=op.pending.sequence, exit_code=exit_code, output=output, phase=phase)
+    op.ack = Ack(command_id=op.pending.command_id, exit_code=exit_code, output=output, phase=phase)
 
 
 def boot(op: Operation, boot_id: str):
@@ -110,7 +140,7 @@ def drive(op, ctx, script):
         advance(op, ctx)
         if op.state in ("completed", "refused", "needs_attention", "restored"):
             return issued
-        if op.pending is not None and (op.ack is None or op.ack.sequence != op.pending.sequence):
+        if op.pending is not None and (op.ack is None or op.ack.command_id != op.pending.command_id):
             name = op.pending.name
             issued.append(name)
             answer = script.get(name, 0)
@@ -207,7 +237,7 @@ def test_a_host_that_does_not_come_back_needs_attention(ctx):
         advance(op, ctx)
         if op.state == "needs_attention":
             break
-        if op.pending is not None and (op.ack is None or op.ack.sequence != op.pending.sequence):
+        if op.pending is not None and (op.ack is None or op.ack.command_id != op.pending.command_id):
             ack(op, 0, output='{"stages": ["24.04", "26.04"]}')
             continue
         ctx.now.tick(60)  # never reports a new boot
@@ -263,8 +293,9 @@ def test_restore_puts_the_recovery_point_back_on_the_same_vm_and_returns_bioaf(c
     op.agent_boot_id = "boot-0"
     issued = drive(op, ctx, {})
     assert op.state == "restored"
-    assert ctx.provider.calls[:3] == ["stop", "restore rp-1", "start"]
-    assert op.displaced_disks == ["displaced-disk-boot"]
+    name = op.restore_progress[0]["name"]
+    assert ctx.provider.calls == ["stop", f"create {name}", "detach sda", "attach restored-disk-boot sda", "start"]
+    assert op.displaced_disks == ["disk-boot"]
     # the restored disks carry the original operation's journal, which a refuse closes cleanly
     assert issued == ["refuse"]
     assert op.pending.args == {"reason": "restored"}
@@ -291,16 +322,166 @@ def test_commands_are_sequenced_and_carry_the_operation(ctx):
     assert op.pending.operation_id == "op-1"
 
 
-def test_the_history_records_each_transition_with_time(ctx):
-    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
-    drive(op, ctx, {"preflight": 3})
-    states = [h["state"] for h in op.history]
-    assert states[0] == "preflight" and states[-1] == "refused"
-    assert all("at" in h for h in op.history)
+def test_every_command_has_an_identity_no_other_operation_reuses(ctx):
+    first = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    second = new_operation("op-2", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    advance(first, ctx)
+    advance(second, ctx)
+    assert first.pending.sequence == second.pending.sequence == 1
+    assert len(first.pending.command_id) == 32
+    assert first.pending.command_id != second.pending.command_id
 
 
-def test_operations_round_trip_through_storage_form(ctx):
+def test_an_ack_for_another_command_is_not_this_commands_result(ctx):
     op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
     advance(op, ctx)
-    again = Operation.from_dict(op.to_dict())
-    assert again.to_dict() == op.to_dict()
+    op.ack = Ack(command_id="0" * 32, exit_code=0, output='{"stages": ["24.04", "26.04"]}')
+    advance(op, ctx)
+    assert op.state == "preflight"
+
+
+# -- Stage transitions ----------------------------------------------------------------------------------------
+
+
+def test_a_failed_stage_advance_needs_attention_and_never_reports_success(ctx):
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    issued = drive(op, ctx, {"advance": 3})
+    assert op.state == "needs_attention"
+    assert op.reason == "advance_failed"
+    assert op.stage == "24.04"
+    assert "finish" not in issued
+
+
+def test_finishing_needs_the_final_stage_to_be_the_target(ctx):
+    def short_preflight(op):
+        ack(op, 0, output='{"stages": ["24.04"]}')
+
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    issued = drive(op, ctx, {"preflight": short_preflight})
+    assert op.state == "needs_attention"
+    assert op.reason == "target_not_reached"
+    assert "finish" not in issued and "advance" not in issued
+
+
+def test_the_finish_command_names_the_target_the_host_must_be_on(ctx):
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    seen = {}
+
+    def finish(o):
+        seen.update(o.pending.args)
+        ack(o, 0)
+
+    drive(op, ctx, {"finish": finish})
+    assert op.state == "completed"
+    assert seen == {"target": "26.04"}
+
+
+# -- Intent before every cloud action -------------------------------------------------------------------------
+
+
+class Checkpoints:
+    """The portal's durable save: records what was stored, or fails like a lost conditional write."""
+
+    def __init__(self):
+        self.saved: list[dict] = []
+        self.fail = False
+
+    def __call__(self, op):
+        if self.fail:
+            raise RuntimeError("the record could not be saved")
+        self.saved.append(op.to_dict())
+
+
+def _drive_until_raises(op, ctx):
+    """Answer every command successfully until an advance raises (a failed save or a lost cloud request)."""
+    for _ in range(200):
+        try:
+            advance(op, ctx)
+        except RuntimeError:
+            return
+        if op.pending is not None and (op.ack is None or op.ack.command_id != op.pending.command_id):
+            ack(op, 0, output='{"stages": ["24.04", "26.04"]}')
+            continue
+        if op.state == "awaiting_boot":
+            boot(op, f"boot-{ctx.now().timestamp()}")
+        ctx.now.tick(10)
+    raise AssertionError(f"nothing raised; ended in {op.state}")
+
+
+@pytest.mark.parametrize("vm_state,call", [("RUNNING", "stop"), ("STOPPED", "snapshot disk-boot")])
+def test_no_cloud_action_happens_unless_its_intent_was_saved_first(ctx, vm_state, call):
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    ctx.provider.state = vm_state
+    checkpoints = Checkpoints()
+    checkpoints.fail = True
+    ctx.checkpoint = checkpoints
+    _drive_until_raises(op, ctx)
+    assert call not in ctx.provider.calls
+
+
+def test_a_restore_records_its_intent_before_the_vm_or_disks_change(ctx):
+    op = new_operation(
+        "op-2", "inst-1", "restore", "24.04", requested_by="a", now=T0, restore_point=RESTORE_POINT
+    )
+    checkpoints = Checkpoints()
+    checkpoints.fail = True
+    ctx.checkpoint = checkpoints
+    with pytest.raises(RuntimeError):
+        advance(op, ctx)
+    assert ctx.provider.calls == []
+
+
+RESTORE_POINT = {
+    "id": "rp-1",
+    "operation_id": "op-1",
+    "stage": "24.04",
+    "disks": [
+        {"disk": "disk-boot", "device": "sda", "boot": True, "snapshot": "snap-1"},
+        {"disk": "disk-data", "device": "sdb", "boot": False, "snapshot": "snap-2"},
+    ],
+}
+
+
+def test_an_interrupted_restore_resumes_from_its_saved_progress_without_duplicating_disks(ctx):
+    op = new_operation(
+        "op-2", "inst-1", "restore", "24.04", requested_by="a", now=T0, restore_point=RESTORE_POINT
+    )
+    op.agent_boot_id = "boot-0"
+    checkpoints = Checkpoints()
+    ctx.checkpoint = checkpoints
+    ctx.provider.fail_attach_once = True
+    with pytest.raises(RuntimeError):
+        for _ in range(10):
+            advance(op, ctx)
+    # The coordinator's next tick starts from the last durable record, not the half-changed memory copy.
+    op = Operation.from_dict(checkpoints.saved[-1])
+    drive(op, ctx, {})
+    assert op.state == "restored"
+    creates = [c for c in ctx.provider.calls if c.startswith("create ")]
+    assert len(creates) == 2
+    assert ctx.provider.attached == {"sda": "restored-disk-boot", "sdb": "restored-disk-data"}
+    assert sorted(op.displaced_disks) == ["disk-boot", "disk-data"]
+
+
+def test_an_interrupted_vm_start_is_requested_again(ctx):
+    op = new_operation("op-1", "inst-1", "os_upgrade", "26.04", requested_by="a", now=T0)
+    op.agent_boot_id = "boot-0"
+    checkpoints = Checkpoints()
+    ctx.checkpoint = checkpoints
+    real_start = ctx.provider.start_instance
+
+    def lost_start():
+        raise RuntimeError("start request lost")
+
+    ctx.provider.start_instance = lost_start
+    _drive_until_raises(op, ctx)
+    op = Operation.from_dict(checkpoints.saved[-1])
+    assert op.state == "awaiting_boot" and op.vm_start_requested
+    assert ctx.provider.state == "STOPPED"
+    ctx.provider.start_instance = real_start
+    advance(op, ctx)
+    assert ctx.provider.state == "RUNNING"

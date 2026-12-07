@@ -36,12 +36,12 @@ T0 = datetime.datetime(2026, 12, 10, 9, 0, tzinfo=datetime.timezone.utc)
 
 def test_object_store_round_trips_records_and_finds_the_open_operation():
     store = ObjectStore(MemoryBlobs())
-    store.put_installation({"installation_id": "i", "admins": []})
-    store.put_operation({"id": "op-1", "state": "completed"})
-    store.put_operation({"id": "op-2", "state": "draining"})
+    store.create_installation({"installation_id": "i", "admins": []})
+    store.admit_operation({"id": "op-1", "state": "completed"})
+    store.admit_operation({"id": "op-2", "state": "draining"})
     assert store.get_installation()["installation_id"] == "i"
     assert store.open_operation()["id"] == "op-2"
-    store.put_recovery_point({"id": "rp-1", "created_at": "2026-12-01T00:00:00+00:00"})
+    store.add_recovery_point({"id": "rp-1", "created_at": "2026-12-01T00:00:00+00:00"})
     assert [p["id"] for p in store.list_recovery_points()] == ["rp-1"]
 
 

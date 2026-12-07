@@ -37,14 +37,20 @@ class Clock:
 class Provider:
     def __init__(self):
         self.state = "RUNNING"
+        self.calls = []
+        self.on_stop = None
 
     def instance_state(self):
         return self.state
 
     def stop_instance(self):
+        self.calls.append("stop")
+        if self.on_stop:
+            self.on_stop()
         self.state = "STOPPED"
 
     def start_instance(self):
+        self.calls.append("start")
         self.state = "RUNNING"
 
     def disks(self):
@@ -62,8 +68,21 @@ class Provider:
     def snapshot_protected(self, sid):
         return True
 
-    def restore(self, point):
-        return ["displaced"]
+    def create_restored_disk(self, entry, point_id):
+        self.calls.append("create")
+        return "restored"
+
+    def disk_ready(self, disk_id):
+        return True
+
+    def attached_disk(self, device):
+        return "restored" if "attach" in self.calls else "d1"
+
+    def detach_disk(self, device):
+        self.calls.append("detach")
+
+    def attach_disk(self, disk_id, device, boot):
+        self.calls.append("attach")
 
 
 class Bundles:
@@ -87,7 +106,7 @@ def setup():
     identities = {"good-identity": "instance-123"}
     started_executions = []
     app = portal.Portal(
-        start_coordinator=started_executions.append,
+        start_coordinator=lambda operation_id, attempt: started_executions.append((operation_id, attempt)),
         recovery_public_key=lambda: "RECOVERY-PEM",
         store=store,
         installation_id="inst-1",
@@ -98,7 +117,7 @@ def setup():
         verify_instance_identity=lambda token: identities.get(token),
         now=clock,
     )
-    store.put_installation(
+    store.create_installation(
         {"installation_id": "inst-1", "admins": ["admin@lab.org"], "agent_public_key": None, "enrollment": "enrolling"}
     )
     app.started_executions = started_executions
@@ -123,6 +142,33 @@ def register(app, agent_key, clock):
     body = {"public_key": _pem(agent_key.public_key())}
     headers, raw = signed(agent_key, "/agent/register", body, clock, nonce="reg")
     return app.agent_register(headers, raw)
+
+
+_nonces = iter(range(10**6))
+
+
+def poll(app, agent_key, clock, boot_id="b1"):
+    headers, raw = signed(agent_key, "/agent/poll", {"phase": None, "boot_id": boot_id}, clock, nonce=f"p{next(_nonces)}")
+    return app.agent_poll(headers, raw)
+
+
+def send_ack(app, agent_key, clock, command, exit_code=0, output=""):
+    body = {
+        "operation_id": command["operation_id"],
+        "command_id": command["command_id"],
+        "sequence": command["sequence"],
+        "name": command["name"],
+        "exit_code": exit_code,
+        "output": output,
+    }
+    headers, raw = signed(agent_key, "/agent/ack", body, clock, nonce=f"a{next(_nonces)}")
+    return app.agent_ack(headers, raw)
+
+
+def set_state(store, operation_id, state, reason=None):
+    record, generation = store.load_operation(operation_id)
+    record["state"], record["reason"] = state, reason
+    store.save_operation(record, generation)
 
 
 # -- Agent authentication --------------------------------------------------------------------------
@@ -178,52 +224,115 @@ def test_an_admin_start_issues_a_signed_command_the_agent_can_verify(setup):
     register(app, agent_key, clock)
     started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
     assert started["state"] == "preflight"
-    headers, raw = signed(agent_key, "/agent/poll", {"phase": None, "boot_id": "b1"}, clock, nonce="p1")
-    answer = app.agent_poll(headers, raw)
+    app.tick(started["id"], attempt=1)
+    answer = poll(app, agent_key, clock)
     command = answer["command"]
     assert command["name"] == "preflight"
     assert command["installation_id"] == "inst-1"
+    assert len(command["command_id"]) == 32
     canonical = json.dumps(command, sort_keys=True, separators=(",", ":")).encode()
     portal_key.public_key().verify(base64.b64decode(answer["signature"]), canonical)
+
+
+def test_starting_records_the_operation_and_leaves_every_action_to_the_coordinator(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    record = store.get_operation(started["id"])
+    assert record["pending"] is None and record["coordinator_attempt"] == 1
+    assert app.context.provider.calls == []
+    assert app.started_executions == [(started["id"], 1)]
 
 
 def test_an_ack_counts_only_for_the_pending_command(setup):
     app, agent_key, _, store, clock = setup
     register(app, agent_key, clock)
     started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
-    headers, raw = signed(agent_key, "/agent/poll", {"phase": None, "boot_id": "b1"}, clock, nonce="p1")
-    command = app.agent_poll(headers, raw)["command"]
-    wrong = {
-        "operation_id": started["id"],
-        "sequence": command["sequence"] + 5,
-        "name": "preflight",
-        "exit_code": 0,
-        "output": "",
-    }
-    headers, raw = signed(agent_key, "/agent/ack", wrong, clock, nonce="a1")
-    app.agent_ack(headers, raw)
-    assert store.get_operation(started["id"])["ack"] is None
-    right = dict(wrong, sequence=command["sequence"], output='{"stages": ["24.04", "26.04"]}')
-    headers, raw = signed(agent_key, "/agent/ack", right, clock, nonce="a2")
-    app.agent_ack(headers, raw)
-    assert store.get_operation(started["id"])["ack"]["sequence"] == command["sequence"]
-    app.tick(started["id"])
+    app.tick(started["id"], attempt=1)
+    command = poll(app, agent_key, clock)["command"]
+    assert send_ack(app, agent_key, clock, dict(command, command_id="0" * 32)) == {"accepted": False}
+    assert send_ack(app, agent_key, clock, dict(command, operation_id="op-other")) == {"accepted": False}
+    out = '{"stages": ["24.04", "26.04"]}'
+    assert send_ack(app, agent_key, clock, command, output=out) == {"accepted": True}
+    assert poll(app, agent_key, clock) == {}
+    app.tick(started["id"], attempt=1)
     assert store.get_operation(started["id"])["state"] == "begin"
 
 
-def test_polls_record_the_boot_id_the_coordinator_waits_for(setup):
+def test_a_later_operations_first_command_is_not_answered_by_an_earlier_result(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    first = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    app.tick(first["id"], attempt=1)
+    old = poll(app, agent_key, clock)["command"]
+    send_ack(app, agent_key, clock, old, exit_code=3)
+    app.tick(first["id"], attempt=1)
+    set_state(store, first["id"], "refused")
+    second = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    app.tick(second["id"], attempt=1)
+    new = poll(app, agent_key, clock)["command"]
+    assert new["sequence"] == old["sequence"] and new["command_id"] != old["command_id"]
+    assert send_ack(app, agent_key, clock, old, exit_code=3) == {"accepted": False}
+    app.tick(second["id"], attempt=1)
+    assert store.get_operation(second["id"])["state"] == "preflight"
+
+
+def test_agent_polls_and_acks_never_rewrite_the_operation_record(setup):
     app, agent_key, _, store, clock = setup
     register(app, agent_key, clock)
     started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
-    headers, raw = signed(
-        agent_key,
-        "/agent/poll",
-        {"phase": "rebooting", "boot_id": "6f1c2d3e-0007-0000-0000-000000000007"},
-        clock,
-        nonce="p9",
-    )
-    app.agent_poll(headers, raw)
+    app.tick(started["id"], attempt=1)
+    _, generation = store.load_operation(started["id"])
+    command = poll(app, agent_key, clock, boot_id="6f1c2d3e-0007-0000-0000-000000000007")["command"]
+    send_ack(app, agent_key, clock, command, output='{"stages": ["24.04", "26.04"]}')
+    assert store.load_operation(started["id"])[1] == generation
+    assert store.get_installation()["agent_boot_id"] == "6f1c2d3e-0007-0000-0000-000000000007"
+    app.tick(started["id"], attempt=1)
     assert store.get_operation(started["id"])["agent_boot_id"] == "6f1c2d3e-0007-0000-0000-000000000007"
+
+
+def test_two_simultaneous_starts_admit_one_operation(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    blobs = store.blobs
+    real_get = blobs.get
+    raced = {}
+
+    def get(name):
+        answer = real_get(name)
+        if name == "active.json" and not raced:
+            raced["running"] = True
+            raced["second"] = app.start("admin@lab.org", kind="pending_maintenance", target="22.04")
+        return answer
+
+    blobs.get = get
+    with pytest.raises(portal.Conflict):
+        app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    assert store.open_operation()["id"] == raced["second"]["id"]
+    assert [e[0] for e in app.started_executions] == [raced["second"]["id"]]
+
+
+def test_a_tick_that_is_already_running_is_not_run_twice(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    record, generation = store.load_operation(started["id"])
+    record["state"], record["stages"], record["stage"] = "stopping_vm", ["24.04", "26.04"], "24.04"
+    store.save_operation(record, generation)
+    nested = []
+    app.context.provider.on_stop = lambda: nested.append(app.tick(started["id"], attempt=1))
+    app.tick(started["id"], attempt=1)
+    assert nested == [{"state": "stopping_vm", "done": False, "busy": True}]
+    assert app.context.provider.calls.count("stop") == 1
+
+
+def test_a_tick_from_a_superseded_coordinator_execution_stops_without_acting(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    _, generation = store.load_operation(started["id"])
+    assert app.tick(started["id"], attempt=0) == {"state": "preflight", "done": True, "superseded": True}
+    assert store.load_operation(started["id"])[1] == generation
 
 
 # -- Administrators ------------------------------------------------------------------------------
@@ -255,7 +364,7 @@ def test_one_operation_at_a_time(setup):
 def test_restore_needs_an_explicit_confirmation_of_the_rollback(setup):
     app, agent_key, _, store, clock = setup
     register(app, agent_key, clock)
-    store.put_recovery_point(
+    store.add_recovery_point(
         {
             "id": "rp-op-1-24.04",
             "operation_id": "op-1",
@@ -268,6 +377,7 @@ def test_restore_needs_an_explicit_confirmation_of_the_rollback(setup):
         app.restore("admin@lab.org", point_id="rp-op-1-24.04", confirm=False)
     started = app.restore("admin@lab.org", point_id="rp-op-1-24.04", confirm=True)
     assert started["kind"] == "restore"
+    assert app.context.provider.calls == []  # the VM changes only from the coordinator, after the record exists
     with pytest.raises(portal.NotFound):
         app.restore("admin@lab.org", point_id="rp-missing", confirm=True)
 
@@ -275,7 +385,7 @@ def test_restore_needs_an_explicit_confirmation_of_the_rollback(setup):
 def test_status_shows_operation_phase_and_dated_recovery_points_without_snapshot_ids(setup):
     app, agent_key, _, store, clock = setup
     register(app, agent_key, clock)
-    store.put_recovery_point(
+    store.add_recovery_point(
         {
             "id": "rp-op-1-24.04",
             "operation_id": "op-1",
@@ -293,37 +403,77 @@ def test_status_shows_operation_phase_and_dated_recovery_points_without_snapshot
 def test_a_restore_over_an_operation_that_needs_attention_ends_it_and_takes_over(setup):
     app, agent_key, _, store, clock = setup
     register(app, agent_key, clock)
-    stuck = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
-    record = store.get_operation(stuck["id"])
-    record["state"], record["reason"] = "needs_attention", "upgrade_failed"
-    store.put_operation(record)
-    store.put_recovery_point(
+    stuck = stuck_operation(app, store)
+    restore = app.restore("admin@lab.org", point_id="rp-1", confirm=True)
+    assert store.get_operation(stuck)["state"] == "restored_over"
+    assert store.open_operation()["id"] == restore["id"]
+
+
+def stuck_operation(app, store, reason="upgrade_failed"):
+    stuck = app.start("admin@lab.org", kind="os_upgrade", target="26.04")["id"]
+    set_state(store, stuck, "needs_attention", reason)
+    store.add_recovery_point(
         {
             "id": "rp-1",
-            "operation_id": stuck["id"],
+            "operation_id": stuck,
             "stage": "24.04",
             "created_at": T0.isoformat(),
             "disks": [{"disk": "d1", "device": "sda", "boot": True, "snapshot": "s1"}],
         }
     )
-    restore = app.restore("admin@lab.org", point_id="rp-1", confirm=True)
-    assert store.get_operation(stuck["id"])["state"] == "restored_over"
-    assert store.open_operation()["id"] == restore["id"]
+    return stuck
+
+
+def broken(operation_id, attempt):
+    raise RuntimeError("coordinator unavailable")
+
+
+def test_a_restore_whose_coordinator_cannot_start_leaves_the_stuck_operation_as_it_was(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    stuck = stuck_operation(app, store)
+    app.start_coordinator = broken
+    with pytest.raises(portal.Conflict):
+        app.restore("admin@lab.org", point_id="rp-1", confirm=True)
+    assert store.open_operation()["id"] == stuck
+    assert store.get_operation(stuck)["state"] == "needs_attention"
+    assert store.get_operation(stuck)["reason"] == "upgrade_failed"
+    assert app.context.provider.calls == []
+
+
+def test_resume_starts_a_new_coordinator_attempt(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    stuck = stuck_operation(app, store, reason="validation_failed")
+    resumed = app.resume("admin@lab.org", stuck)
+    assert resumed["state"] == "validate" and resumed["coordinator_attempt"] == 2
+    assert app.started_executions[-1] == (stuck, 2)
+    assert app.tick(stuck, attempt=1)["done"] is True  # the earlier execution, if still alive, stops
+
+
+def test_a_resume_whose_coordinator_cannot_start_stays_resumable(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    stuck = stuck_operation(app, store, reason="validation_failed")
+    app.start_coordinator = broken
+    with pytest.raises(portal.Conflict):
+        app.resume("admin@lab.org", stuck)
+    record = store.get_operation(stuck)
+    assert record["state"] == "needs_attention" and record["reason"] == "validation_failed"
+    app.start_coordinator = lambda operation_id, attempt: app.started_executions.append((operation_id, attempt))
+    assert app.resume("admin@lab.org", stuck)["state"] == "validate"
 
 
 def test_starting_an_operation_starts_its_coordinator_execution(setup):
     app, agent_key, _, _, clock = setup
     register(app, agent_key, clock)
     started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
-    assert app.started_executions == [started["id"]]
+    assert app.started_executions == [(started["id"], 1)]
 
 
 def test_a_coordinator_that_cannot_start_leaves_no_open_operation(setup):
     app, agent_key, _, store, clock = setup
     register(app, agent_key, clock)
-
-    def broken(operation_id):
-        raise RuntimeError("workflows unavailable")
 
     app.start_coordinator = broken
     with pytest.raises(portal.Conflict):
@@ -352,7 +502,7 @@ def test_cleanup_deletes_only_eligible_recovery_points_and_their_snapshots(setup
     mid = (clock() - datetime.timedelta(days=45)).isoformat()
     new = (clock() - datetime.timedelta(days=1)).isoformat()
     for pid, at, snap in (("rp-old", old, "s-old"), ("rp-mid", mid, "s-mid"), ("rp-new", new, "s-new")):
-        store.put_recovery_point(
+        store.add_recovery_point(
             {
                 "id": pid,
                 "operation_id": "op-x",
@@ -375,7 +525,7 @@ def test_cleanup_keeps_a_point_whose_snapshot_could_not_be_deleted(setup):
 
     app.context.provider.delete_snapshot = refuse
     old = (clock() - datetime.timedelta(days=90)).isoformat()
-    store.put_recovery_point(
+    store.add_recovery_point(
         {
             "id": "rp-old",
             "operation_id": "op-x",
@@ -384,7 +534,7 @@ def test_cleanup_keeps_a_point_whose_snapshot_could_not_be_deleted(setup):
             "disks": [{"disk": "d", "device": "sda", "boot": True, "snapshot": "s-old"}],
         }
     )
-    store.put_recovery_point(
+    store.add_recovery_point(
         {
             "id": "rp-new",
             "operation_id": "op-y",
