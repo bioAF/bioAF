@@ -187,3 +187,60 @@ def test_the_installation_id_parameter_accepts_exactly_installation_uuids(templa
     assert re.fullmatch(pattern, INSTALLATION)
     for bad in ("inst-1", INSTALLATION.upper(), INSTALLATION + "x", "a" * 128, "3f2b9c4e.8a71"):
         assert not re.fullmatch(pattern, bad), bad
+
+
+def _sub(value):
+    """Render a !Sub string for one installation in one account and region."""
+    if isinstance(value, dict) and "Sub" in value:
+        value = value["Sub"]
+    if not isinstance(value, str):
+        return None
+    for key, real in {
+        "${InstallationId}": INSTALLATION,
+        "${AWS::AccountId}": ACCOUNT,
+        "${AWS::Partition}": "aws",
+        "${AWS::Region}": "us-east-1",
+    }.items():
+        value = value.replace(key, real)
+    return None if "${" in value else value
+
+
+def _deployed_arns(template):
+    arns = {}
+    for name, resource in template["Resources"].items():
+        props = resource.get("Properties", {})
+        if resource["Type"] == "AWS::Lambda::Function":
+            arns[name] = f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:{_sub(props['FunctionName'])}"
+        if resource["Type"] == "AWS::StepFunctions::StateMachine":
+            arns[name] = f"arn:aws:states:us-east-1:{ACCOUNT}:stateMachine:{_sub(props['StateMachineName'])}"
+    return arns
+
+
+def _resources_of(statement):
+    resources = statement["Resource"]
+    return [_sub(r) for r in (resources if isinstance(resources, list) else [resources])]
+
+
+def test_the_maintenance_role_may_start_this_coordinator_and_invoke_its_tick(template):
+    import fnmatch
+
+    arns = _deployed_arns(template)
+    role = template["Resources"]["MaintenanceRole"]["Properties"]["Policies"][0]["PolicyDocument"]
+    by_sid = {s["Sid"]: s for s in _statements(role)}
+    start = [r for r in _resources_of(by_sid["RunCoordinator"]) if r]
+    invoke = [r for r in _resources_of(by_sid["InvokeCoordinatorTick"]) if r]
+    assert any(fnmatch.fnmatchcase(arns["CoordinatorStateMachine"], r) for r in start), start
+    assert any(fnmatch.fnmatchcase(arns["CoordinatorFunction"], r) for r in invoke), invoke
+    # Scoped to this installation: another installation's coordinator in the same account is not covered.
+    other = arns["CoordinatorFunction"].replace(INSTALLATION, "00000000-0000-4000-8000-000000000000")
+    assert not any(fnmatch.fnmatchcase(other, r) for r in invoke)
+
+
+def test_the_application_role_is_denied_every_deployed_function_and_state_machine(template):
+    import fnmatch
+
+    arns = _deployed_arns(template)
+    deny = template["Resources"]["ApplicationRoleRecoveryDeny"]["Properties"]["PolicyDocument"]
+    resources = [r for s in _statements(deny) if s["Sid"] == "NoMaintenanceResources" for r in _resources_of(s) if r]
+    for name, arn in arns.items():
+        assert any(fnmatch.fnmatchcase(arn, r) for r in resources), f"{name} ({arn}) is not denied to the app"

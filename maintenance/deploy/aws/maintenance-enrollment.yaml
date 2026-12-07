@@ -193,11 +193,12 @@ Resources:
                 Effect: Allow
                 Action:
                   - states:StartExecution
-                Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:bioaf-host-maintenance-*"
+                # Exact names (not GetAtt, which would make the role depend on what runs as it).
+                Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:bioaf-host-maintenance-${InstallationId}"
               - Sid: InvokeCoordinatorTick
                 Effect: Allow
                 Action: lambda:InvokeFunction
-                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:bioaf-host-maintenance-*"
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:bioaf-hm-coordinator-${InstallationId}"
 
   # ---------------------------------------------------------------------------------------------------
   # Retention cleanup: the only identity that may delete recovery snapshots (after their locks expire).
@@ -333,7 +334,7 @@ Resources:
               - !GetAtt BundleKey.Arn
               - !Ref PortalSigningSecret
               - !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:bioaf-host-maintenance-*"
-              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:bioaf-host-maintenance-*"
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:bioaf-hm-*"
               - !Sub "arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*"
 
   # ---------------------------------------------------------------------------------------------------
