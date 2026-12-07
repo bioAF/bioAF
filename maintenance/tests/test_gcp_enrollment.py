@@ -117,7 +117,7 @@ def test_every_create_is_idempotent(plan):
     assert all(
         a.exists_url
         or a.method != "POST"
-        or a.kind in ("iam_binding", "run_invoker", "iap_access", "deny", "enable_services")
+        or a.kind in ("iam_binding", "run_invoker", "iap_access", "deny", "enable_services", "verify_isolation")
         for a in plan
     )
 
@@ -196,6 +196,8 @@ class FakeGoogle:
 
     def __call__(self, method, url, body=None):
         self.calls.append((method, url, body))
+        if url == "https://policytroubleshooter.googleapis.com/v3/iam:troubleshoot":
+            return 200, {"overallAccessState": "CANNOT_ACCESS"}
         if url.split("?")[0].endswith("/iam") and "storage.googleapis.com" in url:
             key = url.split("?")[0].removesuffix("/iam")
             if method == "PUT":
@@ -235,7 +237,7 @@ def test_execution_skips_what_exists_and_merges_iam_bindings_without_dropping_ot
     )
     assert app_policy["version"] == 3
     assert [entry["outcome"] for entry in log if entry["kind"] == "guided"] == []
-    assert all(entry["outcome"] in ("created", "exists", "updated", "bound", "deferred") for entry in log)
+    assert all(entry["outcome"] in ("created", "exists", "updated", "bound", "deferred", "verified") for entry in log)
 
 
 def test_execution_stops_at_the_first_failure_and_reports_it():
@@ -668,3 +670,85 @@ def test_the_retention_schedule_uses_the_cleanup_services_root_as_the_token_audi
     gcp_service.execute(plan, google)
     job = next(b for m, u, b in google.calls if m == "POST" and u.endswith("/jobs"))
     assert job["httpTarget"]["oidcToken"]["audience"] == "https://bioaf-maintenance-cleanup-xyz.a.run.app"
+
+
+# -- Isolation is verified, not assumed -------------------------------------------------------------------------
+
+TROUBLESHOOT = "https://policytroubleshooter.googleapis.com/v3/iam:troubleshoot"
+APP = "bioaf-app@app-p.iam.gserviceaccount.com"
+BOOTSTRAP = "bioaf-bootstrap@app-p.iam.gserviceaccount.com"
+
+
+def test_enrollment_ends_by_verifying_the_app_and_bootstrap_identities_are_shut_out(plan):
+    verify = plan[-1] if plan[-1].kind == "verify_isolation" else next(a for a in plan if a.kind == "verify_isolation")
+    assert plan.index(verify) > max(i for i, a in enumerate(plan) if a.kind in ("deny", "iam_binding", "create"))
+    checks = {(c["principal"], c["resource"], c["permission"]) for c in verify.body["checks"]}
+    rec, sa = "bioaf-recovery-inst-1", "bioaf-maintenance@bioaf-recovery-inst-1.iam.gserviceaccount.com"
+    cleanup = "bioaf-maintenance-cleanup@bioaf-recovery-inst-1.iam.gserviceaccount.com"
+    for who in (APP, BOOTSTRAP):
+        assert (who, f"//cloudresourcemanager.googleapis.com/projects/{rec}", "compute.snapshots.delete") in checks
+        assert (
+            who,
+            "//storage.googleapis.com/projects/_/buckets/bioaf-recovery-inst-1",
+            "storage.objects.delete",
+        ) in checks
+        for identity in (sa, cleanup):
+            for permission in (
+                "iam.serviceAccounts.getAccessToken",
+                "iam.serviceAccounts.actAs",
+                "iam.serviceAccountKeys.create",
+            ):
+                assert (who, f"//iam.googleapis.com/projects/{rec}/serviceAccounts/{identity}", permission) in checks
+        assert any(c[0] == who and "secretmanager" in c[1] for c in checks)
+        assert any(c[0] == who and "cloudkms" in c[1] for c in checks)
+        assert any(c[0] == who and "workflows" in c[1] for c in checks)
+
+
+class Troubleshooter(FakeGoogle):
+    def __init__(self, can=()):
+        super().__init__()
+        self.can = set(can)
+        self.asked = []
+
+    def __call__(self, method, url, body=None):
+        if url == TROUBLESHOOT:
+            t = body["accessTuple"]
+            self.asked.append((t["principal"], t["fullResourceName"], t["permission"]))
+            state = (
+                self.can.get(t["permission"], "CAN_ACCESS")
+                if isinstance(self.can, dict)
+                else ("CAN_ACCESS" if t["permission"] in self.can else "CANNOT_ACCESS")
+            )
+            return 200, {"overallAccessState": state}
+        return super().__call__(method, url, body)
+
+
+def _verify_only():
+    return [a for a in gcp_plan.plan(PARAMS) if a.kind == "verify_isolation"]
+
+
+def test_verification_passes_only_when_every_check_cannot_access():
+    google = Troubleshooter()
+    log = gcp_service.execute(_verify_only(), google)
+    assert log[-1]["outcome"] == "verified"
+    assert len(google.asked) == len(_verify_only()[0].body["checks"])
+
+
+def test_any_access_the_app_or_bootstrap_still_has_stops_enrollment_and_names_it():
+    google = Troubleshooter(can={"iam.serviceAccounts.getAccessToken"})
+    with pytest.raises(gcp_service.ProvisioningFailed) as failed:
+        gcp_service.execute(_verify_only(), google)
+    assert "iam.serviceAccounts.getAccessToken" in failed.value.step
+
+
+def test_an_access_state_that_cannot_be_determined_is_not_treated_as_isolated():
+    google = Troubleshooter()
+    google.can = {"compute.snapshots.delete": "UNKNOWN_INFO"}
+
+    def answer(method, url, body=None):
+        if url == TROUBLESHOOT and body["accessTuple"]["permission"] != "compute.snapshots.delete":
+            return 200, {"overallAccessState": "CANNOT_ACCESS"}
+        return google(method, url, body)
+
+    with pytest.raises(gcp_service.ProvisioningFailed):
+        gcp_service.execute(_verify_only(), answer)

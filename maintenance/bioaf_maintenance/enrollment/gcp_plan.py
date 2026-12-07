@@ -534,6 +534,7 @@ def plan(p: Params) -> list[Action]:
                 f"Recovery administrator {admin}",
             )
         )
+    out.append(_verify_isolation(p, bucket))
     if p.iap_audience_external or not p.parent:
         out.append(
             Action(
@@ -548,3 +549,66 @@ def plan(p: Params) -> list[Action]:
             )
         )
     return out
+
+
+ISOLATION_TROUBLESHOOTER = "https://policytroubleshooter.googleapis.com/v3/iam:troubleshoot"
+
+
+def _verify_isolation(p: Params, bucket: str) -> Action:
+    """The last provisioning step: prove, per permission, that the bioAF app and bootstrap identities cannot
+    reach recovery resources or act as either maintenance identity. Creating the deny policy and leaving
+    them out of every grant is the mechanism; this is the check that the result holds (Policy Troubleshooter
+    evaluates allow and deny policies for a given principal)."""
+    rec, region = p.recovery_project, p.region
+    maintenance = f"{MAINTENANCE_SA}@{rec}.iam.gserviceaccount.com"
+    cleanup = f"{CLEANUP_SA}@{rec}.iam.gserviceaccount.com"
+    resources: list[tuple[str, tuple[str, ...]]] = [
+        (
+            f"//cloudresourcemanager.googleapis.com/projects/{rec}",
+            ("compute.snapshots.delete", "compute.snapshots.useReadOnly", "resourcemanager.projects.setIamPolicy"),
+        ),
+        (
+            f"//storage.googleapis.com/projects/_/buckets/{bucket}",
+            ("storage.objects.get", "storage.objects.create", "storage.objects.delete"),
+        ),
+        (
+            f"//cloudkms.googleapis.com/projects/{rec}/locations/{region}/keyRings/bioaf-maintenance"
+            "/cryptoKeys/bioaf-recovery-bundle",
+            ("cloudkms.cryptoKeyVersions.useToDecrypt",),
+        ),
+        (
+            f"//secretmanager.googleapis.com/projects/{rec}/secrets/bioaf-maintenance-signing",
+            ("secretmanager.versions.access",),
+        ),
+        (
+            f"//workflows.googleapis.com/projects/{rec}/locations/{region}/workflows/bioaf-host-maintenance",
+            ("workflows.executions.create",),
+        ),
+    ]
+    impersonation = (
+        "iam.serviceAccounts.getAccessToken",
+        "iam.serviceAccounts.actAs",
+        "iam.serviceAccounts.signBlob",
+        "iam.serviceAccountKeys.create",
+    )
+    for identity in (maintenance, cleanup):
+        resources.append((f"//iam.googleapis.com/projects/{rec}/serviceAccounts/{identity}", impersonation))
+    principals = (
+        f"bioaf-app@{p.app_project}.iam.gserviceaccount.com",
+        f"bioaf-bootstrap@{p.app_project}.iam.gserviceaccount.com",
+    )
+    checks = [
+        {"principal": who, "resource": resource, "permission": permission}
+        for who in principals
+        for resource, permissions in resources
+        for permission in permissions
+    ]
+    return Action(
+        "verify_isolation",
+        "POST",
+        ISOLATION_TROUBLESHOOTER,
+        {"checks": checks},
+        rec,
+        None,
+        "Verify the bioAF app and bootstrap identities cannot reach recovery resources or act as maintenance",
+    )

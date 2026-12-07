@@ -261,6 +261,32 @@ def _enable_services(google, action, sleep: Callable[[float], None]) -> str:
     return "created"
 
 
+def _verify_isolation(google, action) -> None:
+    """Every check must come back CANNOT_ACCESS. Access, or an access state Google cannot determine, stops
+    enrollment and names the check: isolation is never assumed. (The deployed caller bills these calls to
+    the enrollment service's own project, where Policy Troubleshooter is enabled.)"""
+    for check in action.body["checks"]:
+        status, answer = google(
+            "POST",
+            action.url,
+            {
+                "accessTuple": {
+                    "principal": check["principal"],
+                    "fullResourceName": check["resource"],
+                    "permission": check["permission"],
+                }
+            },
+        )
+        state = answer.get("overallAccessState") if status < 300 and isinstance(answer, dict) else None
+        if state != "CANNOT_ACCESS":
+            who = check["principal"].split("@", 1)[0]
+            raise ProvisioningFailed(
+                f"Isolation check: {who} {'can' if state == 'CAN_ACCESS' else 'may be able to'} use "
+                f"{check['permission']} on {check['resource'].rsplit('/', 1)[-1]}",
+                status if status >= 300 else 409,
+            )
+
+
 def execute(plan: list, google, *, sleep: Callable[[float], None] = time.sleep) -> list[dict]:
     """Run the plan with the administrator's token. ``google(method, url, body) -> (status, json)``.
 
@@ -280,6 +306,10 @@ def execute(plan: list, google, *, sleep: Callable[[float], None] = time.sleep) 
         if action.kind == "configure_urls":
             done = _configure_urls(google, services, action.project, sleep)
             log.append({"kind": action.kind, "step": action.description, "outcome": "updated" if done else "deferred"})
+            continue
+        if action.kind == "verify_isolation":
+            _verify_isolation(google, action)
+            log.append({"kind": action.kind, "step": action.description, "outcome": "verified"})
             continue
         if action.kind == "enable_services":
             outcome = _enable_services(google, action, sleep)
