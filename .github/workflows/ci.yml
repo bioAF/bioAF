@@ -228,6 +228,13 @@ jobs:
       - name: Mypy type check
         run: mypy . --ignore-missing-imports
 
+      # The host maintenance portal and coordinator (dec-sec step 00) are deployed outside the VM but linted with the
+      # backend's toolchain.
+      - name: Maintenance portal lint
+        run: |
+          ruff check ../maintenance
+          ruff format --check ../maintenance
+
       # The checked-in internal OpenAPI artifact must match the API; offline, writes nothing.
       - name: Internal OpenAPI schema is current
         run: python -m app.cli.export_openapi --check
@@ -319,6 +326,11 @@ jobs:
           # Read by the coverage comment: a failed run's coverage is partial.
           echo "$status" > test-artifacts/exit-status
           exit $status
+
+      # The host maintenance portal and coordinator (dec-sec step 00): no database, no cloud; fakes only.
+      - name: Maintenance portal tests
+        if: always()
+        run: python -m pytest ../maintenance/tests -c ../maintenance/pyproject.toml --rootdir ../maintenance -q -p no:cacheprovider
 
       # The reviewed unit selection (tests/support/unit_selection.py), measured on its own and reported
       # in its own table; not gated. It gets an unreachable database URL: it must not need PostgreSQL.
