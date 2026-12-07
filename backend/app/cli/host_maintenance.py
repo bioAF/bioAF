@@ -35,6 +35,9 @@ def _session():
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     class _Ctx:
+        # Adapters read their configuration (a cloud region, for one) through a session factory.
+        factory = None
+
         async def __aenter__(self):
             self.session = factory()
             return self.session
@@ -44,7 +47,9 @@ def _session():
             await engine.dispose()
             return False
 
-    return _Ctx()
+    ctx = _Ctx()
+    ctx.factory = factory
+    return ctx
 
 
 async def _evidence(argv: list[str]) -> int:
@@ -67,12 +72,12 @@ async def _evidence(argv: list[str]) -> int:
     try:
         from app.adapters.registry import initialize_adapters
 
-        async with _session() as session:
+        ctx = _session()
+        async with ctx as session:
             try:
-                await initialize_adapters(session)
-            except Exception:  # noqa: BLE001 - storage and Work Node items then report unavailable
-                pass
-        async with _session() as session:
+                await initialize_adapters(session, session_factory=getattr(ctx, "factory", None))
+            except Exception:  # noqa: BLE001 - storage and Work Node checks then fail and are reported
+                await session.rollback()
             current = await evidence.collect(session, operation=argv[1])
     except Exception as exc:  # noqa: BLE001 - one fixed line
         print(f"Host maintenance evidence could not be collected ({type(exc).__name__}).", file=sys.stderr)

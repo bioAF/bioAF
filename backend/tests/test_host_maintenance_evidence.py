@@ -166,3 +166,32 @@ async def test_what_is_not_deployed_yet_is_unavailable_not_failed(session, admin
     await PlatformConfigService.set(session, "compute_deployed", "true")
     collected = await evidence.collect(session, operation="op-1")
     assert (collected["storage"], collected["work_nodes"]) == ("failed", "failed")
+
+
+async def test_the_cli_initializes_adapters_with_a_session_factory(session, admin_user, monkeypatch, capsys):
+    """Found live on AWS: without a factory the EC2 Work Node adapter cannot read its region."""
+    from app.adapters import registry
+    from app.cli import host_maintenance as cli
+
+    seen = {}
+
+    async def initialize(s, session_factory=None):
+        seen["factory"] = session_factory
+
+    monkeypatch.setattr(registry, "initialize_adapters", initialize)
+    monkeypatch.setattr(evidence, "default_storage", lambda: Storage())
+    monkeypatch.setattr(evidence, "default_inventory", _inventory)
+    marker = object()
+
+    class _Ctx:
+        factory = marker
+
+        async def __aenter__(self):
+            return session
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(cli, "_session", lambda: _Ctx())
+    await cli.run(["evidence", "op-1"])
+    assert seen["factory"] is marker
