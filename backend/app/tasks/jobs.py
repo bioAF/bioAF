@@ -509,6 +509,12 @@ def _foundation_bucket_guard() -> Iteration:
     return iteration
 
 
+async def _host_maintenance_watch(session) -> None:
+    from app.services import host_maintenance_readiness
+
+    await host_maintenance_readiness.watch(session)
+
+
 def _job(role, prepare, first, interval, message, enabled=None) -> PeriodicJob:
     return PeriodicJob(
         role=role, prepare=prepare, first_delay=first, interval=interval, error_message=message, enabled=enabled
@@ -626,4 +632,7 @@ PERIODIC_JOBS: list[PeriodicJob] = [
         "Notebook gateway port reconciliation error: %s",
     ),
     _job("idempotency-cleanup", _idempotency_cleanup, HOUR, HOUR, "Idempotency cleanup error: %s"),
+    # Host maintenance (dec-sec step 00): mirror the durable admission flag, and while it is closed publish
+    # readiness for the host agent every few seconds.
+    _job("host-maintenance-watch", _with_session(_host_maintenance_watch), 5, 5, "Host maintenance watch error: %s"),
 ]
