@@ -119,13 +119,41 @@ step() {
     grep -qx 'start op=op-1' "$CALL_LOG"
 }
 
-@test "quiesce waits for a running package manager and refuses when it does not finish" {
-    stub pgrep 'exit 0'
+@test "quiesce waits while apt or dpkg holds its lock and refuses when it does not finish" {
+    mkdir -p "$ROOT/var/lib/dpkg"
+    : > "$ROOT/var/lib/dpkg/lock-frontend"
+    python3 -c '
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR); fcntl.lockf(fd, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(30)
+' "$ROOT/var/lib/dpkg/lock-frontend" "$TEST_DIR/locked" &
+    local holder=$!
+    for _ in $(seq 50); do [ -e "$TEST_DIR/locked" ] && break; sleep 0.1; done
     HM_APT_WAIT_SECONDS=2 step quiesce op-1
+    kill "$holder"; wait "$holder" 2>/dev/null || true
     [ "$status" -eq 3 ]
     [[ "$output" == *"package"* ]]
     run grep -E 'compose .* stop' "$CALL_LOG"
     [ "$status" -ne 0 ]
+}
+
+@test "unattended-upgrades' always-running shutdown helper is not a package operation" {
+    # Its process name is truncated to "unattended-upgr", like the upgrader's (found on a live 24.04 host).
+    stub pgrep 'exit 0'
+    mkdir -p "$ROOT/var/lib/dpkg"
+    : > "$ROOT/var/lib/dpkg/lock-frontend"
+    HM_APT_WAIT_SECONDS=2 step quiesce op-1
+    [ "$status" -eq 0 ]
+}
+
+@test "the bundle is made only after quiesce completed" {
+    [ -x "$STUBS/openssl" ] || skip "needs OpenSSL 3"
+    "$STUBS/openssl" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$TEST_DIR/k" 2>/dev/null
+    "$STUBS/openssl" pkey -in "$TEST_DIR/k" -pubout -out "$TEST_DIR/k.pub"
+    step bundle op-1 "$TEST_DIR/k.pub"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"stopped"* ]]
+    [ ! -e "$CHECKOUT/host-state/maintenance/bundles/op-1-24.04.bin" ]
+    [ "$(jfield phase)" != snapshotting ]
 }
 
 # -- bundle ----------------------------------------------------------------------------------------------
@@ -134,6 +162,7 @@ step() {
     [ -x "$STUBS/openssl" ] || skip "needs OpenSSL 3 for RSA-OAEP-SHA256"
     "$STUBS/openssl" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$TEST_DIR/recovery.key" 2>/dev/null
     "$STUBS/openssl" pkey -in "$TEST_DIR/recovery.key" -pubout -out "$TEST_DIR/recovery.pub"
+    step quiesce op-1
     step bundle op-1 "$TEST_DIR/recovery.pub"
     [ "$status" -eq 0 ]
     local base="$CHECKOUT/host-state/maintenance/bundles/op-1-24.04"

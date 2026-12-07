@@ -276,6 +276,27 @@ store = "containerd" if any(isinstance(p, list) and len(p) == 2 and p[0] == "dri
 print(info.get("ServerVersion") or "", store, info.get("DockerRootDir") or "")'
 }
 
+_hm_package_manager_busy() {
+    # apt, dpkg or an unattended upgrade is changing packages: one of the locks they take is held. Checked
+    # by lock, not by process name (unattended-upgrades' always-running shutdown helper is named like the
+    # upgrader itself). Taking a lock that is free only probes it; it is released at once.
+    sudo -n python3 -I -c '
+import fcntl, os, sys
+for path in sys.argv[1:]:
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        continue
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(0)
+    finally:
+        os.close(fd)
+sys.exit(1)' "$(_hm_root /var/lib/dpkg/lock-frontend)" "$(_hm_root /var/lib/dpkg/lock)" \
+        "$(_hm_root /var/lib/apt/lists/lock)" "$(_hm_root /var/cache/apt/archives/lock)" 2>/dev/null
+}
+
 _hm_stop_services() {
     local svc
     for svc in $HM_SERVICES_STOP_ORDER; do
@@ -349,7 +370,7 @@ hm_step_quiesce() {
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
     stage="$(_hm_get stage)"
     _hm_phase "$operation" quiescing
-    while pgrep -x 'apt|apt-get|dpkg|unattended-upgr|unattended-upgrade' >/dev/null 2>&1; do
+    while _hm_package_manager_busy; do
         if [ "$waited" -ge "$HM_APT_WAIT_SECONDS" ]; then
             echo "A package manager is still running on the server, so maintenance did not continue."
             return "$HM_EX_REFUSED"
@@ -406,6 +427,13 @@ hm_step_bundle() {
     # RSA-OAEP-SHA256 to the recovery boundary's public key. The host never holds the decryption key.
     local operation="$1" pub="$2" stage dir base work paths=() rel
     _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    # Only after quiesce completed: its evidence is recorded and bioAF, database included, is stopped.
+    # shellcheck disable=SC2086  # fixed service names
+    if [ "$(_hm_get phase)" != quiescing ] || [ -z "$(_hm_get evidence)" ] \
+        || [ -n "$(_hm_still_running $HM_SERVICES_STOP_ORDER)" ]; then
+        echo "bioAF has not been stopped for the recovery point yet, so no recovery bundle was made."
+        return "$HM_EX_REFUSED"
+    fi
     if [ ! -r "$pub" ]; then
         echo "The recovery key is not available on this server, so no recovery bundle was made."
         return "$HM_EX_REFUSED"
