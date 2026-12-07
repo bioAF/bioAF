@@ -42,6 +42,8 @@ RESET_STATE: tuple[tuple[str, str], ...] = (
     ("app.services.vocabulary_validator", "_cache"),
     ("app.services.storage_write_admission", "_in_flight"),
     ("app.services.storage_write_admission", "_paused_mirror"),
+    # The in-memory mirror of the durable host maintenance admission flag.
+    ("app.services.host_maintenance_admission", "_closed_operation"),
     ("app.adapters.storage.workers", "_running"),
     ("app.services.work_node_service", "_LAUNCHING"),
     ("app.services.upgrade_service", "_version_cache"),

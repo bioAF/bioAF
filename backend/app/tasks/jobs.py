@@ -631,8 +631,8 @@ PERIODIC_JOBS: list[PeriodicJob] = [
         6 * HOUR,
         "Notebook gateway port reconciliation error: %s",
     ),
-    _job("idempotency-cleanup", _idempotency_cleanup, HOUR, HOUR, "Idempotency cleanup error: %s"),
     # Host maintenance (dec-sec step 00): mirror the durable admission flag, and while it is closed publish
     # readiness for the host agent every few seconds.
     _job("host-maintenance-watch", _with_session(_host_maintenance_watch), 5, 5, "Host maintenance watch error: %s"),
+    _job("idempotency-cleanup", _idempotency_cleanup, HOUR, HOUR, "Idempotency cleanup error: %s"),
 ]
