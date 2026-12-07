@@ -18,6 +18,9 @@ setup() {
     mkdir -p "$BIN" "$PORTAL" "$CHECKOUT/update-status" "$CHECKOUT/scripts"
     ln -s "$OPENSSL" "$BIN/openssl"
     ln -s "$(command -v python3)" "$BIN/python3"
+    printf '#!/usr/bin/env bash\necho "$*" >> "%s/reboots"\n' "$TEST_DIR" > "$BIN/sudo"
+    chmod +x "$BIN/sudo"
+    printf '6f1c2d3e-0000-0000-0000-000000000001\n' > "$TEST_DIR/boot_id"
     cp "$REPO/scripts/host_maintenance_agent.py" "$CHECKOUT/scripts/"
     printf '#!/usr/bin/env bash\necho "$*" >> "%s/bioaf-calls"\nexit "${FAKE_STEP_STATUS:-0}"\n' "$CHECKOUT" > "$CHECKOUT/bioaf"
     chmod +x "$CHECKOUT/bioaf"
@@ -48,9 +51,11 @@ PY
 }
 
 agent() {
-    run env PATH="$BIN:/usr/bin:/bin" BIOAF_MAINTENANCE_LOOPBACK_TEST=1 \
+    run env PATH="$BIN:/usr/bin:/bin" BIOAF_MAINTENANCE_LOOPBACK_TEST=1 BIOAF_BOOT_ID_FILE="$TEST_DIR/boot_id" \
         python3 -I "$CHECKOUT/scripts/host_maintenance_agent.py" "$1" "$CHECKOUT"
 }
+
+reboots() { [ -e "$TEST_DIR/reboots" ] && wc -l < "$TEST_DIR/reboots" | tr -d ' ' || echo 0; }
 
 queue() { printf '%s' "$1" > "$PORTAL/queue.json"; }
 
@@ -256,4 +261,40 @@ PY
     [ "$status" -eq 0 ]
     grep -q "$(sed -n 2p "$PORTAL/portal.pub")" "$CHECKOUT/host-state/maintenance/enrollment.json"
     cmp "$PORTAL/recovery.pub" "$CHECKOUT/host-state/maintenance/recovery-public.pem"
+}
+
+@test "a reboot is requested even when its acknowledgement is lost, and again until the boot changes" {
+    agent enroll
+    local cid=fedcba9876543210fedcba9876543210
+    : > "$PORTAL/fail-ack"
+    queue "[{\"command\": $(command_json reboot 4 '{}' 600 inst-1 $cid)}]"
+    agent poll-once
+    [ "$output" = executed ]
+    [ "$(reboots)" = 1 ]
+    grep -q 'systemctl reboot' "$TEST_DIR/reboots"
+    agent poll-once
+    [ "$(reboots)" = 2 ]
+    rm -f "$PORTAL/fail-ack"
+    printf '6f1c2d3e-0000-0000-0000-000000000002\n' > "$TEST_DIR/boot_id"
+    queue "[{\"command\": $(command_json reboot 4 '{}' 600 inst-1 $cid)}]"
+    agent poll-once
+    [ "$output" = duplicate ]
+    [ "$(reboots)" = 2 ]
+    [[ "$(last_request)" == *'"path": "/agent/ack"'* ]]
+    agent poll-once
+    [ "$(reboots)" = 2 ]
+}
+
+@test "a lost acknowledgement for an ordinary step is sent again on the next delivery" {
+    agent enroll
+    local cid=00112233445566778899aabbccddeeff
+    : > "$PORTAL/fail-ack"
+    queue "[{\"command\": $(command_json quiesce 2 '{}' 600 inst-1 $cid)}]"
+    agent poll-once
+    [ "$output" = executed ]
+    rm -f "$PORTAL/fail-ack"
+    queue "[{\"command\": $(command_json quiesce 2 '{}' 600 inst-1 $cid)}]"
+    agent poll-once
+    [ "$output" = duplicate ]
+    [ "$(wc -l < "$CHECKOUT/bioaf-calls" | tr -d ' ')" = 1 ]
 }

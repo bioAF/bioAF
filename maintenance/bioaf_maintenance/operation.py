@@ -540,7 +540,7 @@ def _step(op: Operation, ctx: Context) -> bool:
 
     if state == "restore_finish":
         original = (op.restore_point or {}).get("operation_id")
-        a = _result(op, "refuse", {"reason": "restored"}, ctx, operation_id=original)
+        a = _result(op, "restored", {}, ctx, operation_id=original)
         if a is None:
             return op.state != state
         if a.exit_code == EX_OK:

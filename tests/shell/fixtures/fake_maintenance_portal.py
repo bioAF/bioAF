@@ -95,6 +95,11 @@ class Handler(BaseHTTPRequestHandler):
         with open(os.path.join(DIR, "requests.jsonl"), "a") as log:
             log.write(json.dumps({"path": self.path, "body": data, "signature_ok": signature_ok}) + "\n")
         answer = {}
+        if self.path == "/agent/ack" and os.path.exists(os.path.join(DIR, "fail-ack")):
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/agent/poll":
             queue_path = os.path.join(DIR, "queue.json")
             queue = json.load(open(queue_path)) if os.path.exists(queue_path) else []

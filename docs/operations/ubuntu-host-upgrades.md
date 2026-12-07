@@ -111,7 +111,7 @@ These run on the server only through the agents; no user types them.
 | --- | --- |
 | `./bioaf host-os status [--json]` | Read-only status (no APT lock, no prompts, bounded) |
 | `./bioaf host-os policy-reconcile [--best-effort]` | bioAF's update settings, when bioAF owns them |
-| `./bioaf host-os step <name> <operation> ...` | One fixed maintenance step (preflight, begin, close-admission, readiness, refuse, quiesce, bundle, prereq, upgrade, apply-pending, validate, advance, finish) |
+| `./bioaf host-os step <name> <operation> ...` | One fixed maintenance step (preflight, begin, close-admission, readiness, refuse, quiesce, bundle, prereq, upgrade, apply-pending, validate, advance, finish, restored) |
 
 - The journal `host-state/os-upgrade.json` survives reboots. While it is open, `start`, `restart`, `setup`,
   `update` and `build` refuse (an update refuses as busy, so the update agent keeps the request); `stop` and

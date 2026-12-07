@@ -69,6 +69,7 @@ COMMANDS: dict[str, tuple[str | None, tuple[tuple[str, re.Pattern | tuple | str]
     "validate": ("validate", ()),
     "advance": ("advance", ()),
     "finish": ("finish", (("target", VERSION),)),
+    "restored": ("restored", ()),
     "upload-bundle": (None, (("stage", VERSION), ("bin_url", "storage_url"), ("json_url", "storage_url"))),
     "reboot": (None, ()),
 }
@@ -449,16 +450,32 @@ def poll_once(repo: str) -> str:
     # Oldest first; a list, so the order survives the file (its keys are written sorted).
     history = [e for e in stored.get("recent", []) if isinstance(e, dict) and "command_id" in e and "ack" in e]
     recent = {e["command_id"]: e["ack"] for e in history}
-    answer = _request(repo, enrollment, "POST", "/agent/poll", {"phase": _journal_phase(repo), "boot_id": _boot_id()})
+    reboot = stored.get("reboot") if isinstance(stored.get("reboot"), dict) else None
+    boot = _boot_id()
+
+    def save() -> None:
+        state = {"recent": history}
+        if reboot:
+            state["reboot"] = reboot
+        _write_private(agent_state_path, (json.dumps(state, sort_keys=True) + "\n").encode())
+
+    if reboot and reboot.get("boot_id") != boot:
+        reboot = None  # the host restarted: the reboot this agent asked for happened
+        save()
+    answer = _request(repo, enrollment, "POST", "/agent/poll", {"phase": _journal_phase(repo), "boot_id": boot})
     if not answer.get("command"):
+        if reboot:
+            _request_reboot()  # asked for before, but this is still the same boot
         return "idle"
     try:
         command = verify_command(enrollment, answer, recent)
     except Rejected as reason:
-        _request(repo, enrollment, "POST", "/agent/ack", {"rejected": str(reason)})
+        _ack(repo, enrollment, {"rejected": str(reason)})
         return "rejected"
     if command.get("duplicate"):
-        _request(repo, enrollment, "POST", "/agent/ack", recent[command["command_id"]])
+        _ack(repo, enrollment, recent[command["command_id"]])
+        if reboot and reboot.get("command_id") == command["command_id"]:
+            _request_reboot()
         return "duplicate"
     result = execute(repo, command)
     ack = {
@@ -471,11 +488,28 @@ def poll_once(repo: str) -> str:
         "phase": _journal_phase(repo),
     }
     history = (history + [{"command_id": command["command_id"], "ack": ack}])[-RECENT_RESULTS:]
-    _write_private(agent_state_path, (json.dumps({"recent": history}, sort_keys=True) + "\n").encode())
-    _request(repo, enrollment, "POST", "/agent/ack", ack)
     if command["name"] == "reboot":
-        subprocess.run(["sudo", "-n", "systemctl", "reboot"], check=False)
+        # Recorded before anything is sent: until the boot identity changes, every poll asks again, so a lost
+        # acknowledgement or a failed request never leaves the host waiting for a reboot that never comes.
+        reboot = {"command_id": command["command_id"], "boot_id": boot}
+    save()
+    _ack(repo, enrollment, ack)
+    if reboot:
+        _request_reboot()
     return "executed"
+
+
+def _ack(repo: str, enrollment: dict, ack: dict) -> None:
+    """Send a result. A lost acknowledgement is not fatal: the portal serves the command again and the
+    agent answers it from its recorded result without running it twice."""
+    try:
+        _request(repo, enrollment, "POST", "/agent/ack", ack)
+    except Rejected:
+        pass
+
+
+def _request_reboot() -> None:
+    subprocess.run(["sudo", "-n", "systemctl", "reboot"], check=False)
 
 
 def run(repo: str) -> int:

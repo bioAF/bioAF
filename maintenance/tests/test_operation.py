@@ -296,9 +296,9 @@ def test_restore_puts_the_recovery_point_back_on_the_same_vm_and_returns_bioaf(c
     name = op.restore_progress[0]["name"]
     assert ctx.provider.calls == ["stop", f"create {name}", "detach sda", "attach restored-disk-boot sda", "start"]
     assert op.displaced_disks == ["disk-boot"]
-    # the restored disks carry the original operation's journal, which a refuse closes cleanly
-    assert issued == ["refuse"]
-    assert op.pending.args == {"reason": "restored"}
+    # the restored disks carry the original operation's journal; its own restore step proves the host and closes it
+    assert issued == ["restored"]
+    assert op.pending.args == {}
     assert op.pending.operation_id == "op-1"
 
 

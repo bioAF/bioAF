@@ -40,7 +40,7 @@ setup() {
     stub docker 'case "$*" in
         "info --format {{json .}}") cat "$FAKE_STATE/docker-info" ;;
         *"image inspect"*) [ "${FAKE_IMAGES:-yes}" = yes ] ;;
-        *"exec -T backend python -m app.cli.host_maintenance"*) : ;;
+        *"exec -T backend python -m app.cli.host_maintenance"*) [ "${FAKE_ADMISSION:-ok}" = ok ] ;;
         *) : ;;
     esac'
     printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
@@ -376,4 +376,69 @@ quiesced() {
     FAKE_APT_STATUS=100 step apply-pending op-2
     [ "$status" -eq 3 ]
     [ "$(jfield phase)" = failed_after_mutation ]
+}
+
+# -- Second hop: holds, restore completion, finish continuation -----------------------------------------------
+
+first_hop_done() {
+    # The first hop (22.04 -> 24.04) changed the host and held docker-ce; the second hop has started.
+    printf 'docker-ce\n' > "$FAKE_STATE/held"
+    journal record op-1 held_packages '["docker-ce"]'
+    journal set op-1 phase stage_complete
+    journal set op-1 stage 26.04
+    os_release 24.04 noble
+}
+
+@test "the second hop keeps the holds the first hop made, so finish releases them" {
+    first_hop_done
+    step quiesce op-1
+    step prereq op-1
+    [ "$status" -eq 0 ]
+    # docker-ce was already held (by the first hop), so this hop did not hold it, yet the operation still owns it
+    run grep -q 'apt-mark hold.* docker-ce ' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    [[ "$(jfield held_packages)" == '["docker-ce", '* ]]
+}
+
+@test "restoring the second hop's recovery point finishes as restored even though the first hop changed the host" {
+    first_hop_done
+    step quiesce op-1
+    journal set op-1 phase snapshotting
+    : > "$CALL_LOG"
+    step restored op-1
+    [ "$status" -eq 0 ]
+    grep -qx 'start op=op-1' "$CALL_LOG"
+    grep -q 'admission-reopen' "$CALL_LOG"
+    grep -q '^apt-mark unhold docker-ce' "$CALL_LOG"
+    [ "$(jfield phase)" = completed ]
+    [ "$(jfield reason)" = restored ]
+    step restored op-1
+    [ "$status" -eq 0 ]
+}
+
+@test "restore completion refuses a host that is not on the recovery point's release" {
+    first_hop_done
+    step quiesce op-1
+    os_release 26.04 resolute
+    : > "$CALL_LOG"
+    step restored op-1
+    [ "$status" -eq 3 ]
+    run grep -q '^start' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    [ "$(jfield phase)" != completed ]
+}
+
+@test "finish continues after a transient failure and is safe to repeat" {
+    step quiesce op-1
+    os_release 26.04 resolute
+    journal set op-1 stage 26.04
+    journal set op-1 phase stage_complete
+    FAKE_ADMISSION=fail step finish op-1 26.04
+    [ "$status" -eq 3 ]
+    [ "$(jfield phase)" = finishing ]
+    step finish op-1 26.04
+    [ "$status" -eq 0 ]
+    [ "$(jfield phase)" = completed ]
+    step finish op-1 26.04
+    [ "$status" -eq 0 ]
 }

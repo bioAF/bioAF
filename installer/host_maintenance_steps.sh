@@ -420,7 +420,18 @@ hm_step_prereq() {
             return
         fi
     fi
-    _hm_journal record "$operation" held_packages "$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1:]))' ${to_hold[@]+"${to_hold[@]}"})" >/dev/null
+    # The operation owns every hold it made, across all hops: earlier hops' holds are already held now, so
+    # they are kept from the journal rather than recomputed.
+    _hm_journal record "$operation" held_packages "$(_hm_get held_packages | python3 -I -c '
+import json, sys
+text = sys.stdin.read().strip()
+try:
+    earlier = json.loads(text) if text else []
+except ValueError:
+    earlier = []
+merged = [p for p in earlier if isinstance(p, str)]
+merged += [p for p in sys.argv[1:] if p not in merged]
+print(json.dumps(merged))' ${to_hold[@]+"${to_hold[@]}"})" >/dev/null
     if ! sudo -n env DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 \
         || ! sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef \
             -o Dpkg::Options::=--force-confold dist-upgrade >/dev/null 2>&1; then
@@ -590,20 +601,21 @@ print(stages[i + 1] if i + 1 < len(stages) else "")')"
     _hm_journal set "$operation" stage "$next" >/dev/null
 }
 
-hm_step_finish() {
-    # hm_step_finish <operation> <target>: restore what maintenance paused and give bioAF back to its users,
-    # only once the last stage is complete and the host is on the requested target release.
-    local operation="$1" target="$2" held observed
-    _hm_owned "$operation" || return "$HM_EX_REFUSED"
-    [[ "$target" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || { echo "Invalid target release."; return "$HM_EX_REFUSED"; }
-    observed="$(_hm_os_version)" || observed=""
-    if [ "$observed" != "$target" ] || [ "$(_hm_get stage)" != "$target" ]; then
-        echo "The server is not on Ubuntu $target; maintenance stays open."
-        return "$HM_EX_REFUSED"
-    fi
-    [ "$(_hm_get phase)" = stage_complete ] || { echo "The last stage has not completed."; return "$HM_EX_REFUSED"; }
-    _hm_phase "$operation" finishing
-    held="$(_hm_get held_packages | python3 -I -c 'import json,sys; print(" ".join(json.load(sys.stdin) or []))' 2>/dev/null)"
+_hm_held_packages() {
+    _hm_get held_packages | python3 -I -c '
+import json, sys
+text = sys.stdin.read().strip()
+try:
+    value = json.loads(text) if text else []
+except ValueError:
+    value = []
+print(" ".join(p for p in value if isinstance(p, str)) if isinstance(value, list) else "")'
+}
+
+_hm_release_host() {
+    # _hm_release_host <operation>: give the host back after maintenance. Every part is safe to repeat.
+    local operation="$1" held
+    held="$(_hm_held_packages)"
     if [ -n "$held" ]; then
         # shellcheck disable=SC2086  # package names from the policy
         sudo -n apt-mark unhold $held >/dev/null 2>&1 || true
@@ -611,11 +623,73 @@ hm_step_finish() {
     sudo -n rm -f "$(_hm_root "$HM_UPGRADE_DROPIN")"
     _hm_restore_units
     _hm_backend_admission admission-reopen "$operation" >/dev/null 2>&1 || {
-        echo "bioAF could not reopen admission of new work."
+        echo "bioAF could not reopen admission of new work; maintenance stays open and can be resumed."
         return "$HM_EX_REFUSED"
     }
     rm -f "$(launch_gate_marker)"
     host_os_publish_status >/dev/null 2>&1 || true
+}
+
+hm_step_finish() {
+    # hm_step_finish <operation> <target>: restore what maintenance paused and give bioAF back to its users,
+    # only once the last stage is complete and the host is on the requested target release. A finish that
+    # stopped part-way (phase finishing) continues; a finished operation answers done.
+    local operation="$1" target="$2" observed phase
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    [[ "$target" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || { echo "Invalid target release."; return "$HM_EX_REFUSED"; }
+    observed="$(_hm_os_version)" || observed=""
+    if [ "$observed" != "$target" ] || [ "$(_hm_get stage)" != "$target" ]; then
+        echo "The server is not on Ubuntu $target; maintenance stays open."
+        return "$HM_EX_REFUSED"
+    fi
+    phase="$(_hm_get phase)"
+    case "$phase" in
+        completed) return 0 ;;
+        stage_complete) _hm_phase "$operation" finishing ;;
+        finishing) ;;
+        *) echo "The last stage has not completed."; return "$HM_EX_REFUSED" ;;
+    esac
+    _hm_release_host "$operation" || return "$HM_EX_REFUSED"
+    _hm_journal close "$operation"
+}
+
+hm_step_restored() {
+    # hm_step_restored <operation>: after the maintenance portal put a recovery point back, prove the host
+    # and give bioAF back. The restored disks carry the journal as it was at that recovery point, which may
+    # already record changes from an earlier hop, so this path never discards it: it closes it as restored.
+    local operation="$1" stage kind observed expected phase
+    _hm_owned "$operation" || return "$HM_EX_REFUSED"
+    phase="$(_hm_get phase)"
+    if [ "$phase" = completed ]; then
+        [ "$(_hm_get reason)" = restored ] && return 0
+        echo "This maintenance already finished."
+        return "$HM_EX_REFUSED"
+    fi
+    stage="$(_hm_get stage)"
+    kind="$(_hm_get kind)"
+    observed="$(_hm_os_version)" || observed=""
+    # A recovery point is taken before its stage changes anything: the host is on the release before it.
+    if [ "$kind" = os_upgrade ]; then
+        expected="$(host_os_next_target "$observed" 2>/dev/null || true)"
+        [ -n "$observed" ] && [ "$expected" = "$stage" ] || {
+            echo "The restored server is not on the release its recovery point was taken on; bioAF was not started."
+            return "$HM_EX_REFUSED"
+        }
+    elif [ "$observed" != "$stage" ]; then
+        echo "The restored server is not on the release its recovery point was taken on; bioAF was not started."
+        return "$HM_EX_REFUSED"
+    fi
+    if ! systemctl is-active docker >/dev/null 2>&1; then
+        sudo -n systemctl start docker >/dev/null 2>&1 || true
+        systemctl is-active docker >/dev/null 2>&1 || { echo "Docker is not running on the restored server."; return "$HM_EX_REFUSED"; }
+    fi
+    if ! ( BIOAF_MAINTENANCE_OPERATION="$operation" cmd_start ) >/dev/null 2>&1 || ! wait_for_backend_ready; then
+        _hm_stop_services
+        echo "bioAF did not start correctly on the restored server. It was stopped again."
+        return "$HM_EX_REFUSED"
+    fi
+    _hm_release_host "$operation" || return "$HM_EX_REFUSED"
+    _hm_journal set "$operation" reason restored >/dev/null 2>&1 || true
     _hm_journal close "$operation"
 }
 
@@ -637,6 +711,7 @@ host_maintenance_step() {
         validate) [ $# -eq 1 ] && hm_step_validate "$@" ;;
         advance) [ $# -eq 1 ] && hm_step_advance "$@" ;;
         finish) [ $# -eq 2 ] && hm_step_finish "$@" ;;
+        restored) [ $# -eq 1 ] && hm_step_restored "$@" ;;
         *)
             red "Unknown host maintenance step: $name"
             return "$HM_EX_USAGE"
