@@ -547,3 +547,23 @@ def test_cleanup_keeps_a_point_whose_snapshot_could_not_be_deleted(setup):
     )
     assert app.cleanup() == {"deleted": []}
     assert store.get_recovery_point("rp-old") is not None
+
+
+def test_a_tick_that_fails_part_way_releases_its_lease_and_keeps_only_what_was_saved(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    record, generation = store.load_operation(started["id"])
+    record["state"], record["stages"], record["stage"] = "stopping_vm", ["24.04", "26.04"], "24.04"
+    store.save_operation(record, generation)
+
+    def unavailable():
+        raise RuntimeError("compute unavailable")
+
+    app.context.provider.on_stop = unavailable
+    with pytest.raises(RuntimeError):
+        app.tick(started["id"], attempt=1)
+    saved = store.get_operation(started["id"])
+    assert saved["lease_until"] is None and saved["state"] == "stopping_vm" and saved["vm_action_done"] is True
+    app.context.provider.on_stop = None
+    assert app.tick(started["id"], attempt=1).get("busy") is None

@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from bioaf_maintenance import portal as portal_mod
+from bioaf_maintenance.objectstore import Busy, PreconditionFailed
 
 IAP_ISSUER = "https://cloud.google.com/iap"
 MAX_BODY = 64 * 1024
@@ -113,6 +114,8 @@ class Router:
             return 404, {"detail": "not found"}
         except portal_mod.Conflict as exc:
             return 409, {"detail": str(exc)}
+        except (Busy, PreconditionFailed):
+            return 409, {"detail": "maintenance state changed at the same time; try again"}
         except ValueError:
             return 400, {"detail": "bad request"}
 

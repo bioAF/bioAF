@@ -237,11 +237,13 @@ class Portal:
         owner = secrets.token_hex(8)
         op = op_mod.Operation.from_dict(record)
         op.lease_owner, op.lease_until = owner, (now + LEASE).isoformat()
-        saved = {"generation": generation}
+        saved: dict = {"generation": generation, "record": None}
 
         def save(current: op_mod.Operation) -> None:
             current.lease_owner, current.lease_until = owner, (self.now() + LEASE).isoformat()
-            saved["generation"] = self.store.save_operation(current.to_dict(), saved["generation"])
+            data = current.to_dict()
+            saved["generation"] = self.store.save_operation(data, saved["generation"])
+            saved["record"] = data
 
         try:
             save(op)
@@ -261,6 +263,15 @@ class Portal:
         except PreconditionFailed:
             # Someone else changed the operation; nothing was done after our last save. The next tick goes on.
             return {"state": record["state"], "done": False, "busy": True}
+        except Exception:
+            # A cloud or storage failure part-way: keep exactly what was last saved and release the lease, so
+            # the coordinator's retry continues from the durable record instead of waiting the lease out.
+            last = dict(saved["record"], lease_owner=None, lease_until=None)
+            try:
+                self.store.save_operation(last, saved["generation"])
+            except PreconditionFailed:
+                pass
+            raise
         for point in op.recovery_points:
             self.store.add_recovery_point(point)
         op.lease_owner, op.lease_until = None, None

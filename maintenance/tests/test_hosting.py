@@ -334,3 +334,15 @@ def test_the_retention_router_needs_only_the_store_and_the_provider():
     router = hosting.cleanup_router(store=store, provider=Provider(), now=lambda: T0)
     assert call(router, "POST", "/coordinator/cleanup") == (200, {"deleted": ["rp-old"]})
     assert deleted == ["s-old"]
+
+
+def test_contention_in_the_store_is_a_retryable_conflict_not_a_server_error():
+    from bioaf_maintenance.objectstore import Busy
+
+    class Contended(FakePortal):
+        def start(self, email, *, kind, target):
+            raise Busy("installation")
+
+    router = hosting.Router(Contended(), mode="admin")
+    code, body = call(router, "POST", "/api/start", b'{"kind": "os_upgrade", "target": "26.04"}', identity="a@b.c")
+    assert code == 409 and "try again" in body["detail"]
