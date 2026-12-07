@@ -199,3 +199,11 @@ last_request() { tail -n 1 "$PORTAL/requests.jsonl"; }
     agent poll-once
     [ "$output" = rejected ]
 }
+
+@test "each poll reports this boot's identity so the portal can tell the host restarted" {
+    agent enroll
+    printf '6f1c2d3e-1111-2222-3333-444455556666\n' > "$TEST_DIR/boot_id"
+    BIOAF_BOOT_ID_FILE="$TEST_DIR/boot_id" run env PATH="$BIN:/usr/bin:/bin" BIOAF_MAINTENANCE_LOOPBACK_TEST=1 \
+        BIOAF_BOOT_ID_FILE="$TEST_DIR/boot_id" python3 -I "$CHECKOUT/scripts/host_maintenance_agent.py" poll-once "$CHECKOUT"
+    [[ "$(last_request)" == *'"boot_id": "6f1c2d3e-1111-2222-3333-444455556666"'* ]]
+}

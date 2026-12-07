@@ -395,6 +395,16 @@ def execute(repo: str, command: dict) -> dict:
     return {"exit_code": done.returncode, "output": _clean_output(done.stdout + done.stderr)}
 
 
+def _boot_id() -> str | None:
+    """This boot's identity: a reboot or VM restart changes it, so the portal knows the host came back."""
+    try:
+        with open(os.environ.get("BIOAF_BOOT_ID_FILE", "/proc/sys/kernel/random/boot_id"), encoding="ascii") as handle:
+            value = handle.read(64).strip()
+    except OSError:
+        return None
+    return value if re.fullmatch(r"[0-9a-f-]{8,64}", value) else None
+
+
 def _journal_phase(repo: str) -> str | None:
     journal = _load(os.path.join(repo, "host-state", "os-upgrade.json"))
     return journal.get("phase") if journal else None
@@ -408,7 +418,7 @@ def poll_once(repo: str) -> str:
         return "not_enrolled"
     agent_state_path = os.path.join(state_dir, "agent-state.json")
     agent_state = _load(agent_state_path) or {"last_sequence": 0, "last_result": None}
-    answer = _request(repo, enrollment, "POST", "/agent/poll", {"phase": _journal_phase(repo)})
+    answer = _request(repo, enrollment, "POST", "/agent/poll", {"phase": _journal_phase(repo), "boot_id": _boot_id()})
     if not answer.get("command"):
         return "idle"
     try:
