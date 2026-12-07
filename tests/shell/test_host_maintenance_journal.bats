@@ -22,7 +22,7 @@ field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.ar
     [ "$(field phase)" = requested ]
     [ "$(field stage)" = 24.04 ]
     [ "$(field target)" = 26.04 ]
-    [ "$(stat -f %Lp "$STATE/os-upgrade.json" 2>/dev/null || stat -c %a "$STATE/os-upgrade.json")" = 600 ]
+    [ "$(stat -c %a "$STATE/os-upgrade.json" 2>/dev/null || stat -f %Lp "$STATE/os-upgrade.json")" = 600 ]
 }
 
 @test "a second operation cannot open while one is open; the same one may retry" {

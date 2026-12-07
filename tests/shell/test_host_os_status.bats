@@ -281,7 +281,7 @@ bioaf() {
     [ "$status" -eq 0 ]
     output="$(cat "$CHECKOUT/update-status/host-os.json")"
     [ "$(field schema)" = 1 ]
-    [ "$(stat -f %Lp "$CHECKOUT/update-status/host-os.json" 2>/dev/null || stat -c %a "$CHECKOUT/update-status/host-os.json")" = 644 ]
+    [ "$(stat -c %a "$CHECKOUT/update-status/host-os.json" 2>/dev/null || stat -f %Lp "$CHECKOUT/update-status/host-os.json")" = 644 ]
     [ -z "$(find "$CHECKOUT/update-status" -name '*.tmp*')" ]
 }
 

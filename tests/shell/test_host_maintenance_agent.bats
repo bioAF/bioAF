@@ -81,8 +81,8 @@ last_request() { tail -n 1 "$PORTAL/requests.jsonl"; }
     agent keygen
     [ "$status" -eq 0 ]
     [[ "$output" == sha256:* ]]
-    [ "$(stat -f %Lp "$CHECKOUT/host-state/maintenance/agent.key" 2>/dev/null || stat -c %a "$CHECKOUT/host-state/maintenance/agent.key")" = 600 ]
-    [ "$(stat -f %Lp "$CHECKOUT/host-state/maintenance" 2>/dev/null || stat -c %a "$CHECKOUT/host-state/maintenance")" = 700 ]
+    [ "$(stat -c %a "$CHECKOUT/host-state/maintenance/agent.key" 2>/dev/null || stat -f %Lp "$CHECKOUT/host-state/maintenance/agent.key")" = 600 ]
+    [ "$(stat -c %a "$CHECKOUT/host-state/maintenance" 2>/dev/null || stat -f %Lp "$CHECKOUT/host-state/maintenance")" = 700 ]
     grep -q 'BEGIN PUBLIC KEY' "$CHECKOUT/update-status/host-maintenance-agent.json"
     run grep -rl 'PRIVATE KEY' "$CHECKOUT/update-status"
     [ "$status" -ne 0 ]
