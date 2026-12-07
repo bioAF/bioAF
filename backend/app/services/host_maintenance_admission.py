@@ -25,6 +25,12 @@ logger = logging.getLogger("bioaf.host_maintenance_admission")
 KEY = "host_maintenance_admission"
 REFUSAL = "Host maintenance is about to start, so new work cannot start now. Saving and stopping work still works."
 
+# What every signed-in user sees while maintenance holds admission (wording subject to the UI review).
+NOTICE = (
+    "bioAF server maintenance is starting soon. New work cannot be started now; save your work. "
+    "bioAF will be unavailable during the maintenance and returns when it finishes."
+)
+
 _closed_operation: str | None = None
 
 

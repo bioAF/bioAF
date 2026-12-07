@@ -36253,6 +36253,46 @@
         ]
       }
     },
+    "/api/host-maintenance/notice": {
+      "get": {
+        "description": "The maintenance notice every signed-in user sees while host maintenance holds admission.",
+        "operationId": "get_notice_api_host_maintenance_notice_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Notice",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/readiness": {
+      "get": {
+        "description": "What would block host maintenance now: each category clear, blocking (with items) or unknown.",
+        "operationId": "get_readiness_api_host_maintenance_readiness_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Readiness",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
     "/api/host-maintenance/status": {
       "get": {
         "operationId": "get_host_status_api_host_maintenance_status_get",

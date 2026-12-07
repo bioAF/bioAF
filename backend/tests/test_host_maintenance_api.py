@@ -236,3 +236,52 @@ async def test_owner_choice_when_the_host_cannot_be_asked_reports_it(
         (await session.execute(select(AuditLog).where(AuditLog.entity_type == "host_updates_owner"))).scalars().all()
     )
     assert entries == []
+
+
+# -- Readiness and notice -----------------------------------------------------------------------
+
+
+async def test_readiness_lists_every_category_for_an_admin(client: AsyncClient, admin_headers, monkeypatch):
+    from app.services import host_maintenance_readiness
+
+    async def none():
+        return []
+
+    monkeypatch.setattr(host_maintenance_readiness, "default_inventory", none)
+    response = await client.get("/api/host-maintenance/readiness", headers=admin_headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ready"] is True
+    assert {c["name"] for c in body["categories"]} >= {"work_nodes", "notebooks", "pipeline_runs"}
+
+
+async def test_readiness_needs_infrastructure_configure(client: AsyncClient, view_headers):
+    response = await client.get("/api/host-maintenance/readiness", headers=view_headers)
+    assert response.status_code == 403
+
+
+async def test_every_signed_in_user_sees_the_maintenance_notice_only_while_admission_is_closed(
+    client: AsyncClient, session, admin_user
+):
+    from app.services import host_maintenance_admission as admission
+
+    headers = await _headers(session, admin_user, "plain_user", [])
+    body = (await client.get("/api/host-maintenance/notice", headers=headers)).json()
+    assert body == {"active": False, "message": None}
+    await admission.close(session, "op-3")
+    await session.commit()
+    await admission.refresh(session)
+    try:
+        body = (await client.get("/api/host-maintenance/notice", headers=headers)).json()
+        assert body["active"] is True
+        assert "maintenance" in body["message"].lower()
+        assert "op-3" not in body["message"]
+    finally:
+        await admission.reopen(session, "op-3")
+        await session.commit()
+        await admission.refresh(session)
+
+
+async def test_the_notice_needs_a_signed_in_user(client: AsyncClient):
+    response = await client.get("/api/host-maintenance/notice")
+    assert response.status_code == 401

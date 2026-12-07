@@ -8,7 +8,7 @@ is a fixed host-agent request; the host applies it and publishes a fresh status.
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies import require_permission
+from app.api.dependencies import require_permission, signed_in
 from app.database import get_session
 from app.schemas.host_maintenance import HostRequestAccepted, HostStatusResponse, UpdatesOwnerRequest
 from app.services import host_maintenance
@@ -61,3 +61,26 @@ async def put_updates_owner(
     )
     await session.commit()
     return HostRequestAccepted(requested=f"host-updates-by-{body.owner}")
+
+
+@router.get("/readiness")
+async def get_readiness(
+    current_user: dict = require_permission("infrastructure", "configure"),
+    session: AsyncSession = Depends(get_session),
+):
+    """What would block host maintenance now: each category clear, blocking (with items) or unknown."""
+    from app import runtime
+    from app.services import host_maintenance_readiness as readiness
+
+    result = await readiness.assess(session, owner=runtime.current_owner(), inventory=readiness.default_inventory)
+    return readiness.as_dict(result)
+
+
+@router.get("/notice")
+async def get_notice(current_user: dict = signed_in()):
+    """The maintenance notice every signed-in user sees while host maintenance holds admission."""
+    from app.services import host_maintenance_admission as admission
+
+    if admission.closed_operation() is None:
+        return {"active": False, "message": None}
+    return {"active": True, "message": admission.NOTICE}

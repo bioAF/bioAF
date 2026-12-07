@@ -2623,6 +2623,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/host-maintenance/notice": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Notice
+         * @description The maintenance notice every signed-in user sees while host maintenance holds admission.
+         */
+        get: operations["get_notice_api_host_maintenance_notice_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/host-maintenance/readiness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Readiness
+         * @description What would block host maintenance now: each category clear, blocking (with items) or unknown.
+         */
+        get: operations["get_readiness_api_host_maintenance_readiness_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/host-maintenance/status": {
         parameters: {
             query?: never;
@@ -23631,6 +23671,46 @@ export interface operations {
         };
     };
     system_status_api_health_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_notice_api_host_maintenance_notice_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_readiness_api_host_maintenance_readiness_get: {
         parameters: {
             query?: never;
             header?: never;
