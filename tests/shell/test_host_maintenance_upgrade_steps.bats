@@ -738,6 +738,36 @@ SRC
     [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list.disabled" ]
 }
 
+@test "validation restores bioAF's Docker source after the upgrader removed it, keeping only docker.list.distUpgrade" {
+    # Exactly what do-release-upgrade 22.04 -> 24.04 left on a live host: no docker.list, no .sources for
+    # Docker, only the upgrader's backup of the original line.
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -qx 'deb \[arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg\] https://download.docker.com/linux/ubuntu noble stable' \
+        "$ROOT/etc/apt/sources.list.d/docker.list"
+}
+
+@test "an organization's Docker source the upgrader removed, kept only as docker.list.distUpgrade, is not replaced" {
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb https://mirror.corp.example/docker jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list" ]
+    grep -q mirror.corp.example "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+}
+
 @test "an organization's Docker source disabled by the upgrader, or in deb822 form, is left alone" {
     quiesced
     os_release 26.04 resolute

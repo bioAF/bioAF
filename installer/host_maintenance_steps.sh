@@ -653,9 +653,10 @@ _HM_BIOAF_DOCKER_LINE='^(#\ )?deb\ \[arch=[a-z0-9]+\ signed-by=/etc/apt/keyrings
 
 _hm_docker_source() {
     # How Docker's apt source is set up: none | bioaf (the one line bioAF's installer writes, for any release:
-    # in docker.list, commented out there by the release upgrader, or moved by the 26.04 upgrader to
-    # docker.list.disabled under its "could not be migrated" notice) | custom (anything else, including any
-    # deb822 .sources file naming Docker: an organization's mirror, proxy or key, never rewritten by bioAF).
+    # in docker.list, commented out there by the release upgrader, moved by the 26.04 upgrader to
+    # docker.list.disabled under its "could not be migrated" notice, or removed by the 24.04 upgrader, which
+    # keeps only its docker.list.distUpgrade backup) | custom (anything else, including any deb822 .sources
+    # file naming Docker: an organization's mirror, proxy or key, never rewritten by bioAF).
     local dir file content
     dir="$(_hm_root /etc/apt/sources.list.d)"
     file="$dir/docker.list"
@@ -665,6 +666,8 @@ _hm_docker_source() {
         # Only the upgrader's notice lines and blank lines may surround the one line.
         content="$(grep -vE '^# (This file could not be automatically migrated|Please see sources\.list|for details on how to migrate)|^$' \
             "$file.disabled" 2>/dev/null)"
+    elif [ -e "$file.distUpgrade" ]; then
+        content="$(grep -vE '^$' "$file.distUpgrade" 2>/dev/null)"
     else
         content=""
     fi
