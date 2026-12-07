@@ -295,12 +295,36 @@ ensure_host_maintenance() {
     return "$status"
 }
 
+host_os_policy_release() {
+    # When an administrator hands updates to the organization, bioAF's own files stop applying: each policy
+    # file that is still exactly bioAF's (current or a known earlier version) is removed. A file anyone changed
+    # is left as it is. Choosing bioAF again writes them back.
+    local work identity template dest validate rendered state
+    sudo -n true 2>/dev/null || return 1
+    work="$(mktemp -d)" || return 1
+    if ! _host_policy_targets "$work" > "$work/targets"; then
+        rm -rf "$work"
+        return 1
+    fi
+    while IFS=$'\t' read -r identity template dest validate; do
+        rendered="$work/$identity.rendered"
+        managed_file_render "$identity/v1" "$template" > "$rendered"
+        state="$(MF_PRIV="sudo -n" _mf_state "$dest" "$rendered" "")"
+        case "$state" in
+            current | known) sudo -n rm -f "$dest" ;;
+        esac
+    done < "$work/targets"
+    rm -rf "$work"
+}
+
 host_updates_by() {
     # host_updates_by <bioaf|organization>: the fixed update-agent operations the backend may request.
     host_python_require || return 1
     host_os_set_owner "$1" || return 1
     if [ "$1" = bioaf ]; then
         host_os_policy_reconcile || true
+    else
+        host_os_policy_release || true
     fi
     host_os_publish_status
 }

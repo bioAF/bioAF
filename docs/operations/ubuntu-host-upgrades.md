@@ -29,7 +29,8 @@ bioAF manages automatic security updates unless your organization does:
   updates (installing them restarts every bioAF container). Pending runtime updates and needed restarts appear on
   the status page with an **Install pending maintenance** action.
 - If the server already has its own update settings, bioAF leaves them alone and asks you to choose who manages
-  updates. Choosing **Organization** means bioAF writes no update settings and only reports.
+  updates. Choosing **Organization** means bioAF writes no update settings and only reports; its own settings files are
+  removed if nobody has changed them (a changed file is left as it is). Choosing **bioAF** again writes them back.
 
 bioAF's settings are three files: `/etc/apt/apt.conf.d/52bioaf-auto-upgrades`,
 `/etc/apt/apt.conf.d/52bioaf-unattended-upgrades` and `/etc/needrestart/conf.d/50-bioaf.conf`. A file bioAF does

@@ -183,6 +183,22 @@ assert d["reconciled_at"]
 PY
 }
 
+@test "choosing the organization in bioAF removes bioAF's own unchanged files, so its settings no longer apply" {
+    # Found live: bioAF's 52bioaf-* files sort after the distribution's and kept overriding the organization.
+    bioaf policy-reconcile
+    [ -f "$(uu_file)" ]
+    printf '# bioaf-managed: needrestart/v1 sha256=0\nedited by the organization\n' > "$BIOAF_NEEDRESTART_CONF_DIR/50-bioaf.conf"
+    run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-updates-by-organization
+    [ "$status" -eq 0 ]
+    [ "$(owner)" = organization ]
+    [ ! -e "$(uu_file)" ]
+    [ ! -e "$BIOAF_APT_CONF_DIR/52bioaf-auto-upgrades" ]
+    grep -q "edited by the organization" "$BIOAF_NEEDRESTART_CONF_DIR/50-bioaf.conf"
+    run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-updates-by-bioaf
+    [ "$status" -eq 0 ]
+    [ -f "$(uu_file)" ]
+}
+
 @test "the agent operations set the owner, reconcile for bioAF, and publish a fresh status" {
     run env PATH="$STUBS:/usr/bin:/bin" bash "$CHECKOUT/bioaf" host-updates-by-organization
     [ "$status" -eq 0 ]
