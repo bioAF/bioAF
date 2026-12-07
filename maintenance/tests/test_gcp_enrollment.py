@@ -196,6 +196,12 @@ class FakeGoogle:
 
     def __call__(self, method, url, body=None):
         self.calls.append((method, url, body))
+        if url.split("?")[0].endswith("/iam") and "storage.googleapis.com" in url:
+            key = url.split("?")[0].removesuffix("/iam")
+            if method == "PUT":
+                self.policies[key] = body
+                return 200, body
+            return 200, self.policies.get(key, {"bindings": [], "etag": "e0", "version": 3})
         if url.split("?")[0].endswith(":getIamPolicy"):
             return 200, self.policies.get(
                 url.split("?")[0].replace(":getIamPolicy", ""), {"bindings": [], "etag": "e0", "version": 3}
@@ -510,3 +516,64 @@ def test_cloud_run_and_service_account_policies_are_read_the_way_each_api_expect
     sa = [r for r in reads if "@" in r[1]]
     assert run and all(m == "GET" and q == "options.requestedPolicyVersion=3" and b is None for m, _, q, b in run)
     assert sa and all(m == "POST" and q == "options.requestedPolicyVersion=3" and b is None for m, _, q, b in sa)
+
+
+def test_bucket_policies_use_cloud_storages_own_iam_calls():
+    calls = []
+
+    class Google(FakeGoogle):
+        def __call__(self, method, url, body=None):
+            if "storage.googleapis.com" in url and "/iam" in url:
+                calls.append((method, url, body))
+                if method == "GET":
+                    return 200, {
+                        "bindings": [{"role": "roles/storage.legacyBucketOwner", "members": ["projectOwner:p"]}],
+                        "etag": "CAE=",
+                    }
+                return 200, body
+            return super().__call__(method, url, body)
+
+    plan = [a for a in gcp_plan.plan(PARAMS) if a.url.endswith("/iam")]
+    assert plan
+    gcp_service.execute(plan, Google())
+    gets = [c for c in calls if c[0] == "GET"]
+    puts = [c for c in calls if c[0] == "PUT"]
+    assert gets and all(u.endswith("/iam?optionsRequestedPolicyVersion=3") and b is None for _, u, b in gets)
+    assert len(puts) == len(plan) and all(u.endswith("/iam") for _, u, _ in puts)
+    body = puts[-1][2]
+    assert "policy" not in body and body["etag"] == "CAE=" and body["version"] == 3
+    assert {"role": "roles/storage.legacyBucketOwner", "members": ["projectOwner:p"]} in body["bindings"]
+    assert not any(":getIamPolicy" in u or ":setIamPolicy" in u for _, u, _ in calls)
+
+
+def test_an_operation_without_a_done_field_is_unfinished_and_is_waited_for():
+    polls = []
+
+    def google(method, url, body=None):
+        if method == "GET" and url == "https://cloudresourcemanager.googleapis.com/v3/projects/bioaf-recovery-inst-1":
+            return 404, {}
+        if method == "POST" and url == "https://cloudresourcemanager.googleapis.com/v3/projects":
+            return 200, {"name": "operations/cp.123"}
+        if method == "GET" and url.endswith("/v3/operations/cp.123"):
+            polls.append(url)
+            return 200, (
+                {"name": "operations/cp.123", "done": True, "response": {}}
+                if len(polls) > 1
+                else {"name": "operations/cp.123"}
+            )
+        raise AssertionError((method, url))
+
+    create = [a for a in gcp_plan.plan(PARAMS) if a.description == "Create the recovery project"]
+    sleeps = []
+    gcp_service.execute(create, google, sleep=sleeps.append)
+    assert len(polls) == 2 and len(sleeps) == 2
+
+
+def test_a_finished_resource_is_not_mistaken_for_an_operation():
+    def google(method, url, body=None):
+        if method == "GET":
+            return 404, {}
+        return 200, {"name": "projects/rec/serviceAccounts/bioaf-maintenance@rec.iam.gserviceaccount.com"}
+
+    sa = [a for a in gcp_plan.plan(PARAMS) if a.url.endswith("/serviceAccounts")][:1]
+    gcp_service.execute(sa, google, sleep=lambda s: (_ for _ in ()).throw(AssertionError("no wait expected")))

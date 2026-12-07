@@ -182,7 +182,8 @@ def _await_operation(google, action_url: str, answer: dict, sleep: Callable[[flo
     """Wait for a Google long-running operation an action returned (Service Usage, Resource Manager, Cloud
     Run, Workflows all answer this way); a body that is not an unfinished operation is returned as is."""
     name = answer.get("name") if isinstance(answer, dict) else None
-    if not isinstance(name, str) or "operations/" not in name or answer.get("done") is not False:
+    # Unfinished operations often omit "done" entirely; only done == true means finished.
+    if not isinstance(name, str) or "operations/" not in name or answer.get("done") is True:
         if isinstance(answer, dict) and answer.get("error"):
             raise ProvisioningFailed(step, 500)
         return answer
@@ -201,14 +202,28 @@ def _await_operation(google, action_url: str, answer: dict, sleep: Callable[[flo
     raise ProvisioningFailed(step, 504)
 
 
+def _is_bucket(resource: str) -> bool:
+    return resource.startswith("https://storage.googleapis.com/storage/v1/b/")
+
+
 def _get_policy(google, resource: str) -> tuple[int, dict]:
     """Each API reads policies its own way: Resource Manager by POST with options in the body, IAM by POST
-    with options as a query parameter, Cloud Run by GET."""
+    with options as a query parameter, Cloud Run by GET, Cloud Storage by GET on the bucket's /iam."""
+    if _is_bucket(resource):
+        return google("GET", resource + "/iam?optionsRequestedPolicyVersion=3", None)
     if resource.startswith("https://run.googleapis.com/"):
         return google("GET", resource + ":getIamPolicy?options.requestedPolicyVersion=3", None)
     if resource.startswith("https://iam.googleapis.com/"):
         return google("POST", resource + ":getIamPolicy?options.requestedPolicyVersion=3", None)
     return google("POST", resource + ":getIamPolicy", {"options": {"requestedPolicyVersion": 3}})
+
+
+def _set_policy(google, resource: str, policy: dict) -> tuple[int, dict]:
+    """Cloud Storage replaces a bucket policy with PUT on /iam and the policy itself as the body; the others
+    POST :setIamPolicy with {"policy": ...}."""
+    if _is_bucket(resource):
+        return google("PUT", resource + "/iam", policy)
+    return google("POST", resource + ":setIamPolicy", {"policy": policy})
 
 
 def _enable_services(google, action, sleep: Callable[[float], None]) -> str:
@@ -280,7 +295,7 @@ def execute(plan: list, google, *, sleep: Callable[[float], None] = time.sleep) 
             if binding not in bindings:
                 bindings.append(binding)
             new_policy = {"bindings": bindings, "etag": policy.get("etag"), "version": 3}
-            status, _ = google("POST", resource + ":setIamPolicy", {"policy": new_policy})
+            status, _ = _set_policy(google, resource, new_policy)
             if status >= 300:
                 raise ProvisioningFailed(action.description, status)
             log.append({"kind": action.kind, "step": action.description, "outcome": "bound"})
