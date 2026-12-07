@@ -134,8 +134,11 @@ async def test_a_failed_check_is_never_an_acceptable_baseline_or_result():
 async def test_the_cli_refuses_a_baseline_with_a_failed_check(session, admin_user, monkeypatch, capsys):
     from app.cli import host_maintenance as cli
 
+    from app.platform.platform_config_service import PlatformConfigService
+
     monkeypatch.setattr(evidence, "default_storage", lambda: Storage(fail=True))
     monkeypatch.setattr(evidence, "default_inventory", _inventory)
+    await PlatformConfigService.set(session, "storage_deployed", "true")
 
     class _Ctx:
         async def __aenter__(self):
@@ -147,3 +150,19 @@ async def test_the_cli_refuses_a_baseline_with_a_failed_check(session, admin_use
     monkeypatch.setattr(cli, "_session", lambda: _Ctx())
     assert await cli.run(["evidence", "op-1"]) == cli.EX_HELD
     assert "storage" in capsys.readouterr().out
+
+
+async def test_what_is_not_deployed_yet_is_unavailable_not_failed(session, admin_user, monkeypatch):
+    """An Installation that has not deployed storage or compute can still be maintained."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    monkeypatch.setattr(evidence, "default_storage", lambda: Storage(fail=True))
+    monkeypatch.setattr(evidence, "default_inventory", _unreachable)
+    monkeypatch.setattr(evidence, "_simulated", lambda: False)
+    collected = await evidence.collect(session, operation="op-1")
+    assert (collected["storage"], collected["work_nodes"]) == ("unavailable", "unavailable")
+    assert evidence.baseline_problems(collected) == []
+    await PlatformConfigService.set(session, "storage_deployed", "true")
+    await PlatformConfigService.set(session, "compute_deployed", "true")
+    collected = await evidence.collect(session, operation="op-1")
+    assert (collected["storage"], collected["work_nodes"]) == ("failed", "failed")

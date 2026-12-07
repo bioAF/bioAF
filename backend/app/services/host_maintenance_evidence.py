@@ -10,8 +10,8 @@ reopens only if they match. Each item is a fixed, sanitized value: counts and di
 - ``storage``: one probe object is written, read back and deleted in the system bucket.
 - ``work_nodes``: the configured Work Node provider's inventory answers.
 
-``storage`` and ``work_nodes`` may be ``unavailable`` (simulated compute, no storage configured); an item
-that could not be checked before maintenance is not required afterwards.
+``storage`` and ``work_nodes`` are ``unavailable`` until storage or compute is deployed (or with simulated
+compute); an item that could not be checked before maintenance is not required afterwards.
 """
 
 from __future__ import annotations
@@ -126,11 +126,18 @@ async def work_nodes(inventory: Callable[[], Awaitable[list]]) -> str:
 
 
 async def collect(session: AsyncSession, *, operation: str) -> dict:
+    from app.platform.platform_config_service import PlatformConfigService
+
+    # Storage and Work Nodes are checked once they are deployed; before that there is nothing to check, and
+    # an Installation that has not deployed them yet can still be maintained.
+    deployed = await PlatformConfigService.get_many(session, ["storage_deployed", "compute_deployed"])
+    storage_deployed = deployed.get("storage_deployed") == "true"
+    compute_deployed = deployed.get("compute_deployed") == "true" and not _simulated()
     return {
         "tables": await tables(session),
         "keyring": await keyring(session),
-        "storage": await storage(default_storage, operation=operation),
-        "work_nodes": "unavailable" if _simulated() else await work_nodes(default_inventory),
+        "storage": await storage(default_storage, operation=operation) if storage_deployed else "unavailable",
+        "work_nodes": await work_nodes(default_inventory) if compute_deployed else "unavailable",
     }
 
 
