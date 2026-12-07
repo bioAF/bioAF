@@ -325,22 +325,29 @@ class Portal:
         op.agent_boot_id = installation.get("agent_boot_id")
         op.coordinator_attempt = 1
         try:
-            self.store.admit_operation(op.to_dict())
+            admitted = self.store.admit_operation(op.to_dict())
         except Busy:
             raise Conflict("another maintenance operation is in progress") from None
-        return self._launch(op)
+        return self._launch(op, admitted)
 
-    def _launch(self, op: op_mod.Operation, *, on_failure: Callable[[], None] | None = None) -> dict:
-        """Start the coordinator for an admitted operation. Nothing on the host or cloud has changed yet:
-        the coordinator takes every action, after the record exists. If it cannot start, the operation is
-        closed as refused (and ``on_failure`` puts back what admission replaced)."""
+    def _launch(self, op: op_mod.Operation, admitted: int, *, on_failure: Callable[[], None] | None = None) -> dict:
+        """Start the coordinator for an admitted operation. The coordinator takes every action, after the
+        record exists, and its first save (the lease) changes the record's generation.
+
+        A failed start is uncertain: the cloud may have accepted it before the call failed. So the operation is
+        closed as refused only by a write conditional on the record being exactly as admitted. If that write
+        loses, the coordinator is already running and owns the operation: the start succeeded. If it wins, a
+        coordinator that starts later finds the operation refused and does nothing.
+        """
         try:
             self.start_coordinator(op.id, op.coordinator_attempt)
-        except Exception:  # noqa: BLE001 - any provider failure
-            record, generation = self.store.load_operation(op.id)
-            if record is not None:
-                record["state"], record["reason"] = "refused", "coordinator_unavailable"
-                self.store.save_operation(record, generation)
+        except Exception:  # noqa: BLE001 - any provider failure, including a timeout after acceptance
+            record = op.to_dict()
+            record["state"], record["reason"] = "refused", "coordinator_unavailable"
+            try:
+                self.store.save_operation(record, admitted)
+            except PreconditionFailed:
+                return self.store.get_operation(op.id) or op.to_dict()
             if on_failure is not None:
                 on_failure()
             raise Conflict("the maintenance coordinator could not be started; nothing was changed") from None
@@ -363,12 +370,13 @@ class Portal:
             raise Conflict("the operation changed; reload and try again") from None
         try:
             self.start_coordinator(op.id, op.coordinator_attempt)
-        except Exception:  # noqa: BLE001 - put the operation back as it was, still resumable
+        except Exception:  # noqa: BLE001 - uncertain: see _launch
             record["coordinator_attempt"] = op.coordinator_attempt
             try:
+                # Back to needs attention (still resumable) only if no coordinator has touched it since.
                 self.store.save_operation(record, resumed_generation)
             except PreconditionFailed:
-                pass
+                return self.store.get_operation(op.id) or op.to_dict()
             raise Conflict("the maintenance coordinator could not be started; try Resume again") from None
         return op.to_dict()
 
@@ -395,11 +403,11 @@ class Portal:
         op.coordinator_attempt = 1
         replaced = current["id"] if current else None
         try:
-            self.store.admit_operation(op.to_dict(), replacing=replaced)
+            admitted = self.store.admit_operation(op.to_dict(), replacing=replaced)
         except Busy:
             raise Conflict("another maintenance operation is in progress") from None
         if replaced is None:
-            return self._launch(op)
+            return self._launch(op, admitted)
         # The operation that needs attention ends here; Restore takes over the host.
         stuck, generation = self.store.load_operation(replaced)
         stuck["state"] = "restored_over"
@@ -410,7 +418,7 @@ class Portal:
             self.store.save_operation(stuck, stuck_generation)
             self.store.reactivate(replaced, replacing=op.id)
 
-        return self._launch(op, on_failure=put_back)
+        return self._launch(op, admitted, on_failure=put_back)
 
 
 class Retention:

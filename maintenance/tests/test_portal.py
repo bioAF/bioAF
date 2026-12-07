@@ -567,3 +567,59 @@ def test_a_tick_that_fails_part_way_releases_its_lease_and_keeps_only_what_was_s
     assert saved["lease_until"] is None and saved["state"] == "stopping_vm" and saved["vm_action_done"] is True
     app.context.provider.on_stop = None
     assert app.tick(started["id"], attempt=1).get("busy") is None
+
+
+def started_then_timed_out(app):
+    """The cloud accepted the start and the coordinator began acting, but the call still reported failure."""
+
+    def start(operation_id, attempt):
+        app.started_executions.append((operation_id, attempt))
+        app.tick(operation_id, attempt=attempt)
+        raise TimeoutError("the start request timed out")
+
+    return start
+
+
+def test_a_start_that_timed_out_after_the_coordinator_began_is_not_reported_as_unchanged(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    app.start_coordinator = started_then_timed_out(app)
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    record = store.get_operation(started["id"])
+    assert record["state"] != "refused" and record["pending"] is not None
+    assert store.open_operation()["id"] == started["id"]
+
+
+def test_a_restore_whose_start_timed_out_after_the_vm_changed_keeps_ownership(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    stuck = stuck_operation(app, store)
+    app.start_coordinator = started_then_timed_out(app)
+    restore = app.restore("admin@lab.org", point_id="rp-1", confirm=True)
+    assert "stop" in app.context.provider.calls
+    assert store.get_operation(restore["id"])["state"] != "refused"
+    assert store.get_operation(stuck)["state"] == "restored_over"
+    assert store.open_operation()["id"] == restore["id"]
+
+
+def test_a_coordinator_that_starts_after_its_start_was_given_up_does_nothing(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    app.start_coordinator = broken
+    with pytest.raises(portal.Conflict):
+        app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    refused = next(r for r in (store.get_operation(n.split("/")[1][:-5]) for n in store.blobs.list("operations/")))
+    assert refused["state"] == "refused"
+    assert app.tick(refused["id"], attempt=1)["done"] is True
+    assert store.get_operation(refused["id"])["pending"] is None
+    assert app.context.provider.calls == []
+
+
+def test_a_resume_whose_start_timed_out_after_the_coordinator_began_is_kept(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+    stuck = stuck_operation(app, store, reason="validation_failed")
+    app.start_coordinator = started_then_timed_out(app)
+    resumed = app.resume("admin@lab.org", stuck)
+    assert resumed["state"] == "validate"
+    assert store.get_operation(stuck)["state"] == "validate"
