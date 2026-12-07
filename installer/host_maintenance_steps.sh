@@ -258,6 +258,31 @@ _hm_stop_services() {
     done
 }
 
+_hm_stop_app_services() {
+    # Everything but the database: nothing can change bioAF's data any more, and the database stays up for the
+    # backup and the evidence.
+    local svc
+    for svc in $HM_SERVICES_STOP_ORDER; do
+        [ "$svc" = db ] || $DC stop "$svc" >/dev/null 2>&1 || true
+    done
+}
+
+_hm_database_only() {
+    # Start the database alone and wait until it accepts connections.
+    local tries=0
+    $DC up -d db >/dev/null 2>&1 || return 1
+    until $DC exec -T db pg_isready -U bioaf >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        [ "$tries" -lt "${HM_DB_READY_TRIES:-60}" ] || return 1
+        sleep 2
+    done
+}
+
+_hm_evidence_cli() {
+    # A one-off backend container (no other service started) runs the evidence CLI against the database.
+    $DC run --rm --no-deps -T backend python -m app.cli.host_maintenance "$@"
+}
+
 _hm_restore_units() {
     # Start the units quiesce paused that were active before, in the order they were paused.
     local units
@@ -290,14 +315,18 @@ hm_step_quiesce() {
         sleep 2
         waited=$((waited + 2))
     done
+    # Settle first: with everything but the database stopped, no save can land after the backup and the
+    # evidence, so both describe exactly what the recovery point will hold. (If this step refuses from here on,
+    # the refuse step starts bioAF again.)
+    _hm_stop_app_services
     ensure_backups_dir >/dev/null 2>&1 || true
     if ! backup_database "$SCRIPT_DIR/backups/bioaf_pre_maintenance_${operation}_${stage}.sql.gz"; then
         echo "The database backup failed, so maintenance did not continue."
         return "$HM_EX_REFUSED"
     fi
-    # Evidence of what bioAF serves, recorded while it still runs (admission is closed and work has drained),
-    # so validation after the upgrade or a restore can prove it serves the same data.
-    if ! evidence="$($DC exec -T backend python -m app.cli.host_maintenance evidence "$operation" 2>/dev/null)" \
+    # Evidence of what bioAF serves, from that settled state, so validation after the upgrade or a restore can
+    # prove it serves the same data. A baseline with a failed check is refused (the CLI exits non-zero).
+    if ! evidence="$(_hm_evidence_cli evidence "$operation" 2>/dev/null)" \
         || ! _hm_journal record "$operation" evidence "$evidence" >/dev/null \
         || ! _hm_journal record "$operation" host_evidence "$(_hm_host_evidence)" >/dev/null; then
         echo "bioAF's data could not be recorded before maintenance, so maintenance did not continue."
@@ -318,7 +347,7 @@ hm_step_quiesce() {
     _hm_journal record "$operation" prior_services "${units_json}}" >/dev/null
     # shellcheck disable=SC2086  # fixed unit names
     sudo -n systemctl stop $HM_PAUSED_UNITS >/dev/null 2>&1 || true
-    _hm_stop_services
+    $DC stop db >/dev/null 2>&1 || true  # the rest stopped before the backup
     sync
 }
 
@@ -617,26 +646,28 @@ else:
 }
 
 _hm_host_evidence() {
-    # The host's identity as users and Work Nodes see it: its SSH host keys and bioAF's TLS certificate.
+    # The host's identity as users and Work Nodes see it: its SSH host keys and bioAF's TLS certificate (the
+    # installer's and nginx's path, installer/tls.sh).
     local keys=() key
     for key in "$(_hm_root /etc/ssh)"/ssh_host_*_key.pub; do
         [ -e "$key" ] && keys+=("$key")
     done
     python3 -I -c 'import json, sys; print(json.dumps({"ssh_host_keys": sys.argv[1], "certificate": sys.argv[2]}))' \
-        "$(_hm_fingerprint ${keys[@]+"${keys[@]}"})" "$(_hm_fingerprint "$SCRIPT_DIR/docker/certs/server.crt")"
+        "$(_hm_fingerprint ${keys[@]+"${keys[@]}"})" "$(_hm_fingerprint "$TLS_CERTS_DIR/tls.crt")"
 }
 
 _hm_certificate_served() {
     # nginx serves bioAF's certificate (the leaf it presents equals the one on disk).
     local served expected
     served="$(openssl s_client -connect 127.0.0.1:443 </dev/null 2>/dev/null | openssl x509 2>/dev/null)" || return 1
-    expected="$(openssl x509 -in "$SCRIPT_DIR/docker/certs/server.crt" 2>/dev/null)" || return 1
+    expected="$(openssl x509 -in "$TLS_CERTS_DIR/tls.crt" 2>/dev/null)" || return 1
     [ -n "$served" ] && [ "$served" = "$expected" ]
 }
 
-_hm_verify_evidence() {
-    # _hm_verify_evidence <operation> <when>: with bioAF started, compare against the evidence recorded before
-    # maintenance. Anything that differs stops bioAF again and keeps admission closed.
+_hm_verify_data() {
+    # _hm_verify_data <operation> <when>: before bioAF serves anyone, with only the database running, compare
+    # against the evidence recorded from the settled state before maintenance. Anything that differs keeps
+    # bioAF stopped and admission closed.
     local operation="$1" when="$2" recorded host mismatches="" answer
     recorded="$(_hm_get evidence)"
     host="$(_hm_get host_evidence)"
@@ -647,8 +678,9 @@ _hm_verify_evidence() {
 import json, sys
 before, now = json.loads(sys.argv[1]), json.loads(sys.argv[2])
 print(" ".join(k for k in sorted(before) if before.get(k) != now.get(k)))' "$host" "$(_hm_host_evidence)")"
-        _hm_certificate_served || mismatches="${mismatches:+$mismatches }certificate_served"
-        if ! answer="$($DC exec -T backend python -m app.cli.host_maintenance evidence-compare "$operation" "$recorded" 2>/dev/null)"; then
+        if ! _hm_database_only; then
+            mismatches="${mismatches:+$mismatches }database_unavailable"
+        elif ! answer="$(_hm_evidence_cli evidence-compare "$operation" "$recorded" 2>/dev/null)"; then
             answer="$(printf '%s' "$answer" | python3 -I -c '
 import json, sys
 try:
@@ -661,9 +693,17 @@ except ValueError:
     if [ -n "$mismatches" ]; then
         _hm_stop_services
         _hm_fail "$operation" failed_after_mutation evidence_mismatch \
-            "bioAF started $when, but this differs from before maintenance: $mismatches. It was stopped again; the server can be resumed or restored."
+            "$when, this differs from before maintenance: $mismatches. bioAF was not started; the server can be resumed or restored."
         return
     fi
+}
+
+_hm_verify_served() {
+    # _hm_verify_served <operation> <when>: once started, nginx presents bioAF's own certificate.
+    _hm_certificate_served && return 0
+    _hm_stop_services
+    _hm_fail "$1" failed_after_mutation evidence_mismatch \
+        "bioAF started $2, but nginx does not serve its certificate (certificate_served). It was stopped again; the server can be resumed or restored."
 }
 
 _hm_start_checked() {
@@ -687,8 +727,9 @@ hm_step_validate() {
     [ "$observed" = "$stage" ] || { _hm_fail "$operation" failed_after_mutation os_mismatch \
         "The server is not on the expected Ubuntu release after the upgrade; bioAF was not started."; return; }
     _hm_check_host "$operation" "after the upgrade" || return
+    _hm_verify_data "$operation" "After the upgrade" || return
     _hm_start_checked "$operation" "after the upgrade" || return
-    _hm_verify_evidence "$operation" "after the upgrade" || return
+    _hm_verify_served "$operation" "after the upgrade" || return
     _hm_phase "$operation" stage_complete
 }
 
@@ -786,8 +827,9 @@ hm_step_restored() {
         return "$HM_EX_REFUSED"
     fi
     _hm_check_host "$operation" "on the restored server" || return
+    _hm_verify_data "$operation" "On the restored server" || return
     _hm_start_checked "$operation" "on the restored server" || return
-    _hm_verify_evidence "$operation" "on the restored server" || return
+    _hm_verify_served "$operation" "on the restored server" || return
     _hm_release_host "$operation" || return "$HM_EX_REFUSED"
     _hm_journal set "$operation" reason restored >/dev/null 2>&1 || true
     _hm_journal close "$operation"

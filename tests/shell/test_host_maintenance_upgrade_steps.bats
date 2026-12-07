@@ -40,10 +40,10 @@ setup() {
     stub docker 'case "$*" in
         "info --format {{json .}}") cat "$FAKE_STATE/docker-info" ;;
         *"image inspect"*) [ "${FAKE_IMAGES:-yes}" = yes ] ;;
-        *"exec -T backend python -m app.cli.host_maintenance evidence-compare"*)
+        *"backend python -m app.cli.host_maintenance evidence-compare"*)
             if [ "${FAKE_EVIDENCE:-match}" = match ]; then echo '"'"'{"match": true, "mismatches": []}'"'"'
             else echo '"'"'{"match": false, "mismatches": ["tables:samples"]}'"'"'; exit 3; fi ;;
-        *"exec -T backend python -m app.cli.host_maintenance evidence "*)
+        *"backend python -m app.cli.host_maintenance evidence "*)
             [ "${FAKE_EVIDENCE_CAPTURE:-ok}" = ok ] || exit 1
             echo '"'"'{"keyring": "ok", "storage": "ok", "tables": {"samples": {"checksum": "c1", "count": 3}}, "work_nodes": "ok"}'"'"' ;;
         *"exec -T backend python -m app.cli.host_maintenance"*) [ "${FAKE_ADMISSION:-ok}" = ok ] ;;
@@ -58,7 +58,7 @@ setup() {
     cp -R "$REPO/installer" "$CHECKOUT/"
     cp "$REPO/scripts/"*.py "$CHECKOUT/scripts/"
     printf 'BIOAF_IMAGE_TAG=v2026.12.20\nBIOAF_ENCRYPTION_KEYS=fernet-key-material\n' > "$CHECKOUT/docker/.env"
-    printf 'cert\n' > "$CHECKOUT/docker/certs/server.crt"
+    printf 'cert\n' > "$CHECKOUT/docker/certs/tls.crt"
     mkdir -p "$ROOT/etc/ssh"
     printf 'ssh-ed25519 AAAAhostkey\n' > "$ROOT/etc/ssh/ssh_host_ed25519_key.pub"
     journal begin op-1 os_upgrade 26.04 24.04,26.04
@@ -106,11 +106,16 @@ step() {
     [ "$(jfield phase)" = quiescing ]
 }
 
-@test "quiesce stops before anything else when the database backup fails" {
+@test "quiesce refuses when the database backup fails, before the recovery point, so refuse restarts bioAF" {
     FAKE_BACKUP=fail step quiesce op-1
     [ "$status" -eq 3 ]
-    run grep -E 'compose .* stop|systemctl stop' "$CALL_LOG"
+    run grep -E 'compose .* stop db|systemctl stop' "$CALL_LOG"
     [ "$status" -ne 0 ]
+    [ "$(jfield phase)" = quiescing ]
+    : > "$CALL_LOG"
+    step refuse op-1 backup_failed
+    [ "$status" -eq 0 ]
+    grep -qx 'start op=op-1' "$CALL_LOG"
 }
 
 @test "quiesce waits for a running package manager and refuses when it does not finish" {
@@ -152,7 +157,7 @@ plain = subprocess.run([openssl, "enc", "-d", "-aes-256-ctr", "-K", enc.hex(), "
                        input=data, capture_output=True, check=True).stdout
 open(out, "wb").write(plain)
 names = {f["path"] for f in h["manifest"]}
-assert "docker/.env" in names and "docker/certs/server.crt" in names, names
+assert "docker/.env" in names and "docker/certs/tls.crt" in names, names
 assert all(len(f["sha256"]) == 64 for f in h["manifest"])
 PY
     tar -tzf "$TEST_DIR/out.tgz" | grep -qx 'docker/.env'
@@ -510,12 +515,17 @@ first_hop_done() {
     [[ "$(jfield host_evidence)" == *'"certificate": "'[0-9a-f]* ]]
 }
 
-@test "quiesce refuses when the evidence cannot be recorded, before anything stops" {
+@test "quiesce refuses when the evidence cannot be recorded, before the recovery point, so refuse restarts bioAF" {
     : > "$CALL_LOG"
     FAKE_EVIDENCE_CAPTURE=fail step quiesce op-1
     [ "$status" -eq 3 ]
-    run grep -q 'compose .* stop' "$CALL_LOG"
+    run grep -q 'compose .* stop db' "$CALL_LOG"
     [ "$status" -ne 0 ]
+    [ "$(jfield phase)" = quiescing ]
+    : > "$CALL_LOG"
+    step refuse op-1 evidence_unavailable
+    [ "$status" -eq 0 ]
+    grep -qx 'start op=op-1' "$CALL_LOG"
 }
 
 @test "validation stops bioAF again when its data differs from before the upgrade" {
@@ -558,4 +568,52 @@ first_hop_done() {
     [ "$(jfield reason)" = evidence_mismatch ]
     run grep -q 'admission-reopen' "$CALL_LOG"
     [ "$status" -ne 0 ]
+}
+
+@test "evidence is captured with only the database running, after the backup, before the recovery point" {
+    : > "$CALL_LOG"
+    step quiesce op-1
+    [ "$status" -eq 0 ]
+    local stop_backend capture backup stop_db
+    stop_backend="$(grep -n 'compose .* stop backend' "$CALL_LOG" | head -n 1 | cut -d: -f1)"
+    capture="$(grep -n 'run --rm --no-deps -T backend python -m app.cli.host_maintenance evidence ' "$CALL_LOG" | head -n 1 | cut -d: -f1)"
+    stop_db="$(grep -n 'compose .* stop db' "$CALL_LOG" | head -n 1 | cut -d: -f1)"
+    [ -n "$stop_backend" ] && [ -n "$capture" ] && [ -n "$stop_db" ]
+    [ "$stop_backend" -lt "$capture" ] && [ "$capture" -lt "$stop_db" ]
+    run grep -q 'exec -T backend python -m app.cli.host_maintenance evidence ' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "validation compares the evidence before bioAF serves anyone" {
+    quiesced
+    os_release 24.04 noble
+    step validate op-1
+    [ "$status" -eq 0 ]
+    local compare start
+    compare="$(grep -n 'run --rm --no-deps -T backend python -m app.cli.host_maintenance evidence-compare' "$CALL_LOG" | head -n 1 | cut -d: -f1)"
+    start="$(grep -n '^start op=op-1' "$CALL_LOG" | head -n 1 | cut -d: -f1)"
+    [ -n "$compare" ] && [ -n "$start" ] && [ "$compare" -lt "$start" ]
+    grep -q 'compose .* up -d db' "$CALL_LOG"
+}
+
+@test "a data mismatch found before serving never starts bioAF" {
+    quiesced
+    os_release 24.04 noble
+    FAKE_EVIDENCE=differs step validate op-1
+    [ "$status" -eq 3 ]
+    run grep -q '^start op=' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "the certificate checked is the one the installer and nginx use" {
+    quiesced
+    os_release 24.04 noble
+    printf 'other\n' > "$CHECKOUT/docker/certs/server.crt"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    journal set op-1 phase rebooting
+    printf 'renewed\n' > "$CHECKOUT/docker/certs/tls.crt"
+    step validate op-1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"certificate"* ]]
 }
