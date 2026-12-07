@@ -4,12 +4,13 @@ Compute Engine REST, called as the dedicated maintenance service account (``http
 Recovery snapshots live in the separate recovery project, where neither the bioAF app identity nor the
 bootstrap identity has any role; that project boundary is the snapshots' protection. Restore creates disks
 from those snapshots in the application project and swaps them onto the stopped original VM with the
-original device names and boot flag. Displaced disks are never deleted here.
+original device names and boot flag, one idempotent step at a time. Displaced disks are never deleted here.
 """
 
 from __future__ import annotations
 
-import secrets
+import hashlib
+import re
 from collections.abc import Callable
 
 from bioaf_maintenance.operation import Disk
@@ -24,6 +25,22 @@ class HttpError(RuntimeError):
     def __init__(self, status: int, message: str = "") -> None:
         super().__init__(message or f"HTTP {status}")
         self.status = status
+
+
+def resource_name(*parts: str) -> str:
+    """A Compute Engine resource name for these parts: lowercase letters, digits and hyphens, starting with a
+    letter, at most 63 characters. Stable for the same parts (so a repeated request finds the first resource),
+    and distinct for different parts even when they are shortened (a digest of the original is appended)."""
+    raw = "-".join(parts)
+    cleaned = re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", raw.lower())).strip("-")
+    if not cleaned[:1].isalpha():
+        cleaned = f"b-{cleaned}".rstrip("-")
+    return f"{cleaned[:54].rstrip('-')}-{hashlib.sha256(raw.encode()).hexdigest()[:8]}"
+
+
+def label_value(value: str) -> str:
+    """A Compute Engine label value: lowercase letters, digits, underscores and hyphens, at most 63."""
+    return re.sub(r"[^a-z0-9_-]", "-", value.lower())[:63]
 
 
 class GcpProvider:
@@ -60,15 +77,34 @@ class GcpProvider:
             out.append(Disk(id=source.rsplit("/", 1)[-1], device=d.get("deviceName", ""), boot=bool(d.get("boot"))))
         return out
 
+    def _exists(self, url: str) -> bool:
+        try:
+            self.http("GET", url, None)
+        except HttpError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        return True
+
+    def _create(self, collection: str, body: dict) -> None:
+        try:
+            self.http("POST", collection, body)
+        except HttpError as exc:
+            if exc.status != 409:  # 409: an earlier, interrupted request already created it
+                raise
+
     def create_snapshot(self, disk: Disk, label: str) -> str:
-        name = f"{label}-{disk.device}-{secrets.token_hex(3)}".lower()[:62].rstrip("-")
+        name = resource_name("bioaf-rp", label, disk.device)
+        collection = f"{API}/projects/{self.recovery_project}/global/snapshots"
+        if self._exists(f"{collection}/{name}"):
+            return name
         body = {
             "name": name,
             "sourceDisk": f"projects/{self.app_project}/zones/{self.zone}/disks/{disk.id}",
-            "labels": {"bioaf-recovery": self.installation_id.lower()[:63], "bioaf-boot": str(disk.boot).lower()},
+            "labels": {"bioaf-recovery": label_value(self.installation_id), "bioaf-boot": str(disk.boot).lower()},
             "description": f"bioAF recovery point ({label}), device {disk.device}",
         }
-        self.http("POST", f"{API}/projects/{self.recovery_project}/global/snapshots", body)
+        self._create(collection, body)
         return name
 
     def snapshot_state(self, snapshot_id: str) -> str:
@@ -89,28 +125,49 @@ class GcpProvider:
         """Retention cleanup only (a separate identity in deployment); never during an operation."""
         self.http("DELETE", f"{API}/projects/{self.recovery_project}/global/snapshots/{snapshot_id}", None)
 
-    def restore(self, point: dict) -> list[str]:
-        displaced = []
-        for entry in point.get("disks", []):
-            new_name = f"{entry['disk']}-restored-{secrets.token_hex(3)}"[:62]
-            self.http(
-                "POST",
-                f"{API}/projects/{self.app_project}/zones/{self.zone}/disks",
-                {
-                    "name": new_name,
-                    "sourceSnapshot": f"projects/{self.recovery_project}/global/snapshots/{entry['snapshot']}",
-                    "labels": {"bioaf-restored-from": point["id"].lower()[:63]},
-                },
-            )
-            self.http("POST", f"{self._instance_url}/detachDisk?deviceName={entry['device']}", None)
-            self.http(
-                "POST",
-                f"{self._instance_url}/attachDisk",
-                {
-                    "source": f"projects/{self.app_project}/zones/{self.zone}/disks/{new_name}",
-                    "deviceName": entry["device"],
-                    "boot": bool(entry.get("boot")),
-                },
-            )
-            displaced.append(entry["disk"])
-        return displaced
+    # -- Restore, one idempotent step at a time ---------------------------------------------------------
+
+    @property
+    def _disks_url(self) -> str:
+        return f"{API}/projects/{self.app_project}/zones/{self.zone}/disks"
+
+    def create_restored_disk(self, entry: dict, point_id: str) -> str:
+        name = resource_name(entry["name"])
+        if self._exists(f"{self._disks_url}/{name}"):
+            return name
+        body = {
+            "name": name,
+            "sourceSnapshot": f"projects/{self.recovery_project}/global/snapshots/{entry['snapshot']}",
+            "labels": {"bioaf-restored-from": label_value(point_id)},
+        }
+        original = self.http("GET", f"{self._disks_url}/{entry['original']}", None)
+        if original.get("type"):
+            body["type"] = original["type"]  # the same disk type as the disk it replaces
+        self._create(self._disks_url, body)
+        return name
+
+    def disk_ready(self, disk_id: str) -> bool:
+        return self.http("GET", f"{self._disks_url}/{disk_id}", None).get("status") == "READY"
+
+    def attached_disk(self, device: str) -> str | None:
+        for d in self._instance().get("disks", []):
+            if d.get("deviceName") == device:
+                return d.get("source", "").rsplit("/", 1)[-1] or None
+        return None
+
+    def detach_disk(self, device: str) -> None:
+        if self.attached_disk(device) is not None:
+            self.http("POST", f"{self._instance_url}/detachDisk?deviceName={device}", None)
+
+    def attach_disk(self, disk_id: str, device: str, boot: bool) -> None:
+        if self.attached_disk(device) == disk_id:
+            return
+        self.http(
+            "POST",
+            f"{self._instance_url}/attachDisk",
+            {
+                "source": f"projects/{self.app_project}/zones/{self.zone}/disks/{disk_id}",
+                "deviceName": device,
+                "boot": boot,
+            },
+        )

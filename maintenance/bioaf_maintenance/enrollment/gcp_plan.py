@@ -159,6 +159,7 @@ def plan(p: Params) -> list[Action]:
                         "compute.instances.detachDisk",
                         "compute.disks.get",
                         "compute.disks.create",
+                        "compute.disks.setLabels",
                         "compute.disks.use",
                         "compute.disks.createSnapshot",
                         "compute.zoneOperations.get",

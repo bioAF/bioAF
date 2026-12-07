@@ -5,7 +5,7 @@ Recovery snapshots carry the ``bioaf:recovery`` tag, never ``bioaf:installation`
 role may delete), and get a governance-mode EBS Snapshot Lock; unlocking is reserved to cloud
 administrators. Restore creates volumes from the snapshots in the instance's Availability Zone with the
 original type, performance and encryption key, and swaps them onto the stopped original instance with the
-original device names. Displaced volumes are never deleted here.
+original device names, one idempotent step at a time. Displaced volumes are never deleted here.
 """
 
 from __future__ import annotations
@@ -45,6 +45,18 @@ class AwsProvider:
         ]
 
     def create_snapshot(self, disk: Disk, label: str) -> str:
+        # EC2 has no idempotency token for snapshots: a snapshot already made for this label and device (an
+        # earlier request whose answer was lost) is found by its tags and used instead of a second one.
+        existing = self.ec2.describe_snapshots(
+            OwnerIds=["self"],
+            Filters=[
+                {"Name": "tag:bioaf:recovery-point", "Values": [label]},
+                {"Name": "tag:bioaf:device", "Values": [disk.device]},
+            ],
+        ).get("Snapshots", [])
+        usable = [s for s in existing if s.get("State") not in ("error", "recoverable")]
+        if usable:
+            return usable[0]["SnapshotId"]
         answer = self.ec2.create_snapshot(
             VolumeId=disk.id,
             Description=f"bioAF recovery point ({label}), device {disk.device}",
@@ -77,29 +89,58 @@ class AwsProvider:
         """Retention cleanup only, after the governance lock has expired (a separate cleanup role)."""
         self.ec2.delete_snapshot(SnapshotId=snapshot_id)
 
-    def restore(self, point: dict) -> list[str]:
+    # -- Restore, one idempotent step at a time ---------------------------------------------------------
+
+    def create_restored_disk(self, entry: dict, point_id: str) -> str:
+        name = entry["name"]
+        found = self.ec2.describe_volumes(Filters=[{"Name": "tag:bioaf:restore-name", "Values": [name]}])["Volumes"]
+        usable = [v for v in found if v.get("State") not in ("deleting", "deleted", "error")]
+        if usable:
+            return usable[0]["VolumeId"]
         zone = self._instance()["Placement"]["AvailabilityZone"]
-        displaced = []
-        for entry in point.get("disks", []):
-            original = self.ec2.describe_volumes(VolumeIds=[entry["disk"]])["Volumes"][0]
-            params: dict[str, Any] = {
-                "SnapshotId": entry["snapshot"],
-                "AvailabilityZone": zone,
-                "VolumeType": original.get("VolumeType", "gp3"),
-                "Encrypted": bool(original.get("Encrypted")),
-                "TagSpecifications": [
-                    {"ResourceType": "volume", "Tags": [{"Key": "bioaf:restored-from", "Value": point["id"]}]}
-                ],
-            }
-            if original.get("KmsKeyId"):
-                params["KmsKeyId"] = original["KmsKeyId"]
-            for key in ("Iops", "Throughput"):
-                if original.get(key):
-                    params[key] = original[key]
-            new_volume = self.ec2.create_volume(**params)["VolumeId"]
-            self.ec2.get_waiter("volume_available").wait(VolumeIds=[new_volume])
-            self.ec2.detach_volume(VolumeId=entry["disk"], InstanceId=self.instance_id)
-            self.ec2.get_waiter("volume_available").wait(VolumeIds=[entry["disk"]])
-            self.ec2.attach_volume(VolumeId=new_volume, InstanceId=self.instance_id, Device=entry["device"])
-            displaced.append(entry["disk"])
-        return displaced
+        original = self.ec2.describe_volumes(VolumeIds=[entry["original"]])["Volumes"][0]
+        params: dict[str, Any] = {
+            "SnapshotId": entry["snapshot"],
+            "AvailabilityZone": zone,
+            "VolumeType": original.get("VolumeType", "gp3"),
+            "Encrypted": bool(original.get("Encrypted")),
+            "ClientToken": name[:64],  # a repeated request returns the same volume
+            "TagSpecifications": [
+                {
+                    "ResourceType": "volume",
+                    "Tags": [
+                        {"Key": "bioaf:restored-from", "Value": point_id},
+                        {"Key": "bioaf:restore-name", "Value": name},
+                    ],
+                }
+            ],
+        }
+        if original.get("KmsKeyId"):
+            params["KmsKeyId"] = original["KmsKeyId"]
+        for key in ("Iops", "Throughput"):
+            if original.get(key):
+                params[key] = original[key]
+        return self.ec2.create_volume(**params)["VolumeId"]
+
+    def disk_ready(self, disk_id: str) -> bool:
+        return self.ec2.describe_volumes(VolumeIds=[disk_id])["Volumes"][0].get("State") in ("available", "in-use")
+
+    def _mapping(self, device: str) -> dict | None:
+        for m in self._instance().get("BlockDeviceMappings", []):
+            if m.get("DeviceName") == device and "Ebs" in m:
+                return m["Ebs"]
+        return None
+
+    def attached_disk(self, device: str) -> str | None:
+        mapping = self._mapping(device)
+        return mapping["VolumeId"] if mapping else None
+
+    def detach_disk(self, device: str) -> None:
+        mapping = self._mapping(device)
+        if mapping and mapping.get("Status", "attached") in ("attached", "attaching"):
+            self.ec2.detach_volume(VolumeId=mapping["VolumeId"], InstanceId=self.instance_id)
+
+    def attach_disk(self, disk_id: str, device: str, boot: bool) -> None:
+        if self.attached_disk(device) == disk_id:
+            return
+        self.ec2.attach_volume(VolumeId=disk_id, InstanceId=self.instance_id, Device=device)
