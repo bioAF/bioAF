@@ -20,7 +20,11 @@ setup() {
     os_release 22.04 jammy
     printf '[DEFAULT]\nPrompt=lts\n' > "$ROOT/etc/update-manager/release-upgrades"
     ln -s "$(command -v python3)" "$STUBS/python3"
-    if [ -x /opt/homebrew/bin/openssl ]; then ln -s /opt/homebrew/bin/openssl "$STUBS/openssl"; fi
+    # OpenSSL 3 or newer for RSA-OAEP-SHA256 (Homebrew's on macOS, the system one on Linux).
+    local c
+    for c in /opt/homebrew/bin/openssl "$(command -v openssl)"; do
+        if [ -x "$c" ] && "$c" version 2>/dev/null | grep -qE '^OpenSSL [3-9]'; then ln -s "$c" "$STUBS/openssl"; break; fi
+    done
     stub sudo 'if [ "$1" = -n ]; then shift; fi; "$@"'
     stub env 'while [ "${1#*=}" != "$1" ]; do shift; done; "$@"'
     stub dpkg 'case "$1" in --print-architecture) echo amd64 ;; --audit) ;; -s) [ "${FAKE_INSTALLED:-yes}" = yes ] ;; esac'
