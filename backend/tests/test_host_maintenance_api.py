@@ -285,3 +285,13 @@ async def test_every_signed_in_user_sees_the_maintenance_notice_only_while_admis
 async def test_the_notice_needs_a_signed_in_user(client: AsyncClient):
     response = await client.get("/api/host-maintenance/notice")
     assert response.status_code == 401
+
+
+@pytest.mark.parametrize("operation", ["../escape", "host-updates-by-nobody", "host-os-status/../../x", ""])
+def test_only_bioafs_fixed_host_operations_are_written(host_dirs, operation):
+    from app.services import host_maintenance
+
+    _, requests_dir = host_dirs
+    with pytest.raises(ValueError):
+        host_maintenance.request_operation(operation)
+    assert os.listdir(requests_dir) == []

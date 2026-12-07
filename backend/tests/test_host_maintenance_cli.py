@@ -27,7 +27,8 @@ def cli_session(monkeypatch, session):
 
 async def test_close_then_reopen(cli_session, capsys):
     assert await cli.run(["admission-close", "op-5"]) == 0
-    assert (await admission.current(cli_session))["operation_id"] == "op-5"
+    closed = await admission.current(cli_session)
+    assert closed is not None and closed["operation_id"] == "op-5"
     assert await cli.run(["admission-reopen", "op-5"]) == 0
     assert await admission.current(cli_session) is None
     assert capsys.readouterr().out.count("\n") == 2

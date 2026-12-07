@@ -18,6 +18,11 @@ import pytest
 
 from bioaf_maintenance.enrollment import gcp_plan, gcp_service
 
+
+def _host(url):
+    return urllib.parse.urlsplit(url).hostname
+
+
 PARAMS = gcp_plan.Params(
     installation_id="inst-1",
     app_project="app-p",
@@ -203,7 +208,7 @@ class FakeGoogle:
         self.calls.append((method, url, body))
         if url == "https://policytroubleshooter.googleapis.com/v3/iam:troubleshoot":
             return 200, {"overallAccessState": "CANNOT_ACCESS"}
-        if url.split("?")[0].endswith("/iam") and "storage.googleapis.com" in url:
+        if url.split("?")[0].endswith("/iam") and _host(url) == "storage.googleapis.com":
             key = url.split("?")[0].removesuffix("/iam")
             if method == "PUT":
                 self.policies[key] = body
@@ -214,7 +219,7 @@ class FakeGoogle:
                 url.split("?")[0].replace(":getIamPolicy", ""), {"bindings": [], "etag": "e0", "version": 3}
             )
         if method == "GET":
-            if "serviceusage.googleapis.com" in url:
+            if _host(url) == "serviceusage.googleapis.com":
                 return 200, {"state": "ENABLED"}
             return (200, {}) if url in self.existing else (404, {})
         if url.endswith(":setIamPolicy"):
@@ -516,7 +521,8 @@ def test_cloud_run_and_service_account_policies_are_read_the_way_each_api_expect
     plan = [
         a
         for a in gcp_plan.plan(PARAMS)
-        if a.kind in ("iam_binding", "run_invoker") and ("run.googleapis.com" in a.url or "/serviceAccounts/" in a.url)
+        if a.kind in ("iam_binding", "run_invoker")
+        and (_host(a.url) == "run.googleapis.com" or "/serviceAccounts/" in a.url)
     ]
     gcp_service.execute(plan, Google())
     run = [r for r in reads if r[1].startswith("bioaf-maintenance-") and "@" not in r[1]]
@@ -530,7 +536,7 @@ def test_bucket_policies_use_cloud_storages_own_iam_calls():
 
     class Google(FakeGoogle):
         def __call__(self, method, url, body=None):
-            if "storage.googleapis.com" in url and "/iam" in url:
+            if _host(url) == "storage.googleapis.com" and "/iam" in url:
                 calls.append((method, url, body))
                 if method == "GET":
                     return 200, {

@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -67,7 +68,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        name = self.path.rsplit("/", 1)[-1]
+        name = os.path.basename(self.path)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.startswith("."):
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         open(os.path.join(DIR, "upload-" + name), "wb").write(body)
         self.send_response(200)
         self.send_header("Content-Length", "0")

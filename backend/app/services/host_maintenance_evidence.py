@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,7 +46,7 @@ async def tables(session: AsyncSession) -> dict[str, dict]:
                 text(f"SELECT count(*), md5(coalesce(string_agg(t::text, '|' ORDER BY t::text), '')) FROM {table} t")
             )
         ).one()
-        out[table] = {"count": int(count), "checksum": checksum}
+        out[table] = {"count": int(cast(int, count)), "checksum": checksum}
     return out
 
 

@@ -83,9 +83,11 @@ def test_the_application_role_is_denied_recovery_snapshot_changes_and_maintenanc
 def test_the_maintenance_role_cannot_unlock_snapshots_and_is_assumable_only_by_its_services(template):
     roles = _resources(template, "AWS::IAM::Role")
     maintenance = roles["MaintenanceRole"]["Properties"]
-    principals = json.dumps(maintenance["AssumeRolePolicyDocument"])
-    assert "states.amazonaws.com" in principals and "lambda.amazonaws.com" in principals
-    assert "ec2.amazonaws.com" not in principals
+    services = set()
+    for statement in maintenance["AssumeRolePolicyDocument"]["Statement"]:
+        service = statement.get("Principal", {}).get("Service", [])
+        services.update([service] if isinstance(service, str) else service)
+    assert services == {"states.amazonaws.com", "lambda.amazonaws.com"}
     text = json.dumps(maintenance["Policies"])
     assert "ec2:UnlockSnapshot" not in text
     assert "ec2:DeleteSnapshot" not in text
