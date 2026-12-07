@@ -85,7 +85,9 @@ def setup():
     store = MemoryStore()
     clock = Clock()
     identities = {"good-identity": "instance-123"}
+    started_executions = []
     app = portal.Portal(
+        start_coordinator=started_executions.append,
         store=store,
         installation_id="inst-1",
         instance_id="instance-123",
@@ -98,6 +100,7 @@ def setup():
     store.put_installation(
         {"installation_id": "inst-1", "admins": ["admin@lab.org"], "agent_public_key": None, "enrollment": "enrolling"}
     )
+    app.started_executions = started_executions
     return app, agent_key, portal_key, store, clock
 
 
@@ -305,3 +308,23 @@ def test_a_restore_over_an_operation_that_needs_attention_ends_it_and_takes_over
     restore = app.restore("admin@lab.org", point_id="rp-1", confirm=True)
     assert store.get_operation(stuck["id"])["state"] == "restored_over"
     assert store.open_operation()["id"] == restore["id"]
+
+
+def test_starting_an_operation_starts_its_coordinator_execution(setup):
+    app, agent_key, _, _, clock = setup
+    register(app, agent_key, clock)
+    started = app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    assert app.started_executions == [started["id"]]
+
+
+def test_a_coordinator_that_cannot_start_leaves_no_open_operation(setup):
+    app, agent_key, _, store, clock = setup
+    register(app, agent_key, clock)
+
+    def broken(operation_id):
+        raise RuntimeError("workflows unavailable")
+
+    app.start_coordinator = broken
+    with pytest.raises(portal.Conflict):
+        app.start("admin@lab.org", kind="os_upgrade", target="26.04")
+    assert store.open_operation() is None

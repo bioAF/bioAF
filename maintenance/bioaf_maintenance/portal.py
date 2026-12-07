@@ -62,7 +62,9 @@ class Portal:
         bundles: op_mod.Bundles,
         verify_instance_identity: Callable[[str], str | None],
         now: Callable[[], datetime.datetime],
+        start_coordinator: Callable[[str], None],
     ) -> None:
+        self.start_coordinator = start_coordinator
         self.store = store
         self.installation_id = installation_id
         self.instance_id = instance_id
@@ -238,8 +240,18 @@ class Portal:
             f"op-{secrets.token_hex(6)}", self.installation_id, kind, target, requested_by=email, now=self.now()
         )
         op.agent_boot_id = installation.get("agent_boot_id")
+        return self._launch(op)
+
+    def _launch(self, op: op_mod.Operation) -> dict:
+        """Record the operation and start its coordinator execution; nothing stays open if that fails."""
         op_mod.advance(op, self.context)
         self.store.put_operation(op.to_dict())
+        try:
+            self.start_coordinator(op.id)
+        except Exception:  # noqa: BLE001 - any provider failure: close the operation as refused
+            op.state, op.reason, op.pending = "refused", "coordinator_unavailable", None
+            self.store.put_operation(op.to_dict())
+            raise Conflict("the maintenance coordinator could not be started; nothing was changed") from None
         return op.to_dict()
 
     def resume(self, email: str, operation_id: str) -> dict:
@@ -252,6 +264,8 @@ class Portal:
         except op_mod.NotAllowed:
             raise Conflict("this step cannot be retried; restore a recovery point instead") from None
         self.store.put_operation(op.to_dict())
+        # The previous execution ended when the operation needed attention; Resume starts a new one.
+        self.start_coordinator(op.id)
         return op.to_dict()
 
     def restore(self, email: str, *, point_id: str, confirm: bool) -> dict:
@@ -278,6 +292,4 @@ class Portal:
             restore_point=point,
         )
         op.agent_boot_id = installation.get("agent_boot_id")
-        op_mod.advance(op, self.context)
-        self.store.put_operation(op.to_dict())
-        return op.to_dict()
+        return self._launch(op)
