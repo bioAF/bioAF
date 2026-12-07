@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 
+from app.api.host_maintenance import _installation_id as REAL_INSTALLATION_ID
 from app.config import settings
 from app.services import host_maintenance_enrollment as enrollment
 from app.services.ssh_recovery import HostIdentity
@@ -204,3 +205,21 @@ async def test_enrollment_needs_infrastructure_configure_and_a_person(
 
     viewer = await _headers(session, admin_user, "enroll_viewer", ["view"])
     assert (await client.post("/api/host-maintenance/enrollment/start", headers=viewer)).status_code == 403
+
+
+async def test_the_installation_id_does_not_depend_on_sharing_installation_metrics(session):
+    """Maintenance needs a stable Installation identity even where the administrator declined metrics."""
+    import uuid
+
+    from app.services.install_metrics.state import InstallMetricsService
+
+    assert (await InstallMetricsService.read(session)).installation_id is None
+    first = await enrollment.installation_id(session)
+    await session.commit()
+    assert uuid.UUID(first) and first == first.lower()
+    assert await enrollment.installation_id(session) == first
+    assert (await InstallMetricsService.read(session)).installation_id is None
+
+
+async def test_the_enrollment_route_gets_its_installation_id_without_metrics(session):
+    assert await REAL_INSTALLATION_ID(session) == await enrollment.installation_id(session)

@@ -122,3 +122,21 @@ def record(provider: str, admin_portal: str | None, by: str) -> str:
             "by": by,
         }
     )
+
+
+INSTALLATION_KEY = "host_maintenance_installation_id"
+
+
+async def installation_id(session) -> str:
+    """This Installation's identity for host maintenance: a UUID created once and then kept.
+
+    It is its own record, not the installation-metrics identifier, so maintenance works whether or not an
+    administrator chose to share installation metrics. Concurrent first calls agree (insert if absent).
+    The caller commits.
+    """
+    import uuid
+
+    from app.platform.platform_config_service import PlatformConfigService
+
+    stored = await PlatformConfigService.insert_if_absent(session, INSTALLATION_KEY, str(uuid.uuid4()))
+    return str(uuid.UUID(stored))

@@ -92,12 +92,9 @@ async def get_notice(current_user: dict = signed_in()):
 
 
 async def _installation_id(session: AsyncSession) -> str:
-    from app.services.install_metrics.state import InstallMetricsService
+    from app.services import host_maintenance_enrollment as enrollment
 
-    state = await InstallMetricsService.read(session)
-    if not state.installation_id:
-        raise HTTPException(503, "This Installation has no ID yet; finish setup first.")
-    return state.installation_id
+    return await enrollment.installation_id(session)
 
 
 @router.post("/enrollment/start")
