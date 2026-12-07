@@ -595,3 +595,56 @@ def test_recovery_administrators_are_granted_access_on_the_iap_resource_for_the_
     assert log[-1]["outcome"] == "bound"
     run_policy = "https://run.googleapis.com/v2/projects/bioaf-recovery-inst-1/locations/us-central1/services/bioaf-maintenance-admin"
     assert "roles/iap.httpsResourceAccessor" not in json.dumps(google.policies.get(run_policy, {}))
+
+
+# How each Google API reads a resource's IAM policy (method, where the version option goes).
+POLICY_READS = {
+    "cloudresourcemanager.googleapis.com": ("POST", "body"),
+    "iap.googleapis.com": ("POST", "body"),
+    "iam.googleapis.com": ("POST", "query"),
+    "run.googleapis.com": ("GET", "query"),
+    "secretmanager.googleapis.com": ("GET", "query"),
+    "cloudkms.googleapis.com": ("GET", "query"),
+    "storage.googleapis.com": ("GET", "storage"),
+}
+
+
+def test_every_policy_in_the_plan_is_read_the_way_its_api_requires():
+    reads = []
+
+    class Google(ServiceGoogle):
+        def __call__(self, method, url, body=None):
+            path = url.split("?")[0]
+            if path.endswith(":getIamPolicy") or (path.endswith("/iam") and method == "GET"):
+                reads.append((method, url, body))
+                return 200, {"bindings": [], "etag": "e0", "version": 3}
+            return super().__call__(method, url, body)
+
+    actions = [a for a in gcp_plan.plan(PARAMS) if a.kind in ("iam_binding", "run_invoker", "iap_access")]
+    hosts = {urllib.parse.urlsplit(a.url).netloc for a in actions}
+    assert hosts <= set(POLICY_READS), hosts - set(POLICY_READS)
+    gcp_service.execute(actions, Google())
+    assert {urllib.parse.urlsplit(u).netloc for _, u, _ in reads} == hosts
+    for method, url, body in reads:
+        want, where = POLICY_READS[urllib.parse.urlsplit(url).netloc]
+        assert method == want, url
+        if where == "body":
+            assert body == {"options": {"requestedPolicyVersion": 3}} and "?" not in url, url
+        elif where == "query":
+            assert body is None and url.endswith(":getIamPolicy?options.requestedPolicyVersion=3"), url
+        else:
+            assert body is None and url.endswith("/iam?optionsRequestedPolicyVersion=3"), url
+
+
+def test_every_google_api_the_portal_calls_is_enabled_including_iam_credentials_for_signed_urls():
+    import pathlib
+    import re
+
+    root = pathlib.Path(gcp_plan.__file__).resolve().parents[1]
+    called = set()
+    for path in [*root.glob("*.py"), *root.glob("providers/*.py")]:
+        called |= set(re.findall(r"https://([a-z0-9]+)\.googleapis\.com", path.read_text()))
+    called -= {"www"}  # Google's public certificates, not an API
+    # Bundle upload URLs are V4-signed through IAM Credentials signBlob (no key file).
+    called.add("iamcredentials")
+    assert called <= set(gcp_plan.APIS), called - set(gcp_plan.APIS)

@@ -31,6 +31,8 @@ APIS = (
     "cloudkms",
     "secretmanager",
     "iam",
+    # Bundle upload URLs are V4-signed through IAM Credentials signBlob as the maintenance identity.
+    "iamcredentials",
     "iap",
     "storage",
     "compute",

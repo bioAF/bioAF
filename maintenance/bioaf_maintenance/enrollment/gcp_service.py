@@ -206,16 +206,25 @@ def _is_bucket(resource: str) -> bool:
     return resource.startswith("https://storage.googleapis.com/storage/v1/b/")
 
 
+# How each API reads a policy: Cloud Run, Secret Manager and Cloud KMS by GET with the version option as a
+# query parameter; IAM (service accounts) by POST with it as a query parameter and no body; Resource Manager
+# and IAP by POST with options in the body; Cloud Storage by GET on the bucket's /iam.
+_POLICY_BY_GET = ("run.googleapis.com", "secretmanager.googleapis.com", "cloudkms.googleapis.com")
+_POLICY_BY_POST_QUERY = ("iam.googleapis.com",)
+_POLICY_BY_POST_BODY = ("cloudresourcemanager.googleapis.com", "iap.googleapis.com")
+
+
 def _get_policy(google, resource: str) -> tuple[int, dict]:
-    """Each API reads policies its own way: Resource Manager by POST with options in the body, IAM by POST
-    with options as a query parameter, Cloud Run by GET, Cloud Storage by GET on the bucket's /iam."""
+    host = urllib.parse.urlsplit(resource).netloc
     if _is_bucket(resource):
         return google("GET", resource + "/iam?optionsRequestedPolicyVersion=3", None)
-    if resource.startswith("https://run.googleapis.com/"):
+    if host in _POLICY_BY_GET:
         return google("GET", resource + ":getIamPolicy?options.requestedPolicyVersion=3", None)
-    if resource.startswith("https://iam.googleapis.com/"):
+    if host in _POLICY_BY_POST_QUERY:
         return google("POST", resource + ":getIamPolicy?options.requestedPolicyVersion=3", None)
-    return google("POST", resource + ":getIamPolicy", {"options": {"requestedPolicyVersion": 3}})
+    if host in _POLICY_BY_POST_BODY:
+        return google("POST", resource + ":getIamPolicy", {"options": {"requestedPolicyVersion": 3}})
+    raise ValueError(f"no known IAM policy read for {host}")
 
 
 def _set_policy(google, resource: str, policy: dict) -> tuple[int, dict]:
