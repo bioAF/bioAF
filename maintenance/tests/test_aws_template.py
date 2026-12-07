@@ -141,3 +141,49 @@ def test_only_the_cleanup_role_may_delete_recovery_snapshots_and_only_tagged_one
     assert "ec2:UnlockSnapshot" not in text
     schedule = _resources(template, "AWS::Events::Rule")
     assert schedule and "rate(1 day)" in json.dumps(schedule)
+
+
+# Real Installation IDs are UUIDs (the install metrics state); the account ID is 12 digits.
+INSTALLATION = "3f2b9c4e-8a71-4d0e-b6a5-91c2e7d4f018"
+ACCOUNT = "123456789012"
+LIMITS = {
+    # (resource type, property): (max length, allowed characters)
+    ("AWS::Lambda::Function", "FunctionName"): (64, r"[A-Za-z0-9_-]+"),
+    ("AWS::StepFunctions::StateMachine", "StateMachineName"): (80, r"[A-Za-z0-9_-]+"),
+    ("AWS::Cognito::UserPoolDomain", "Domain"): (63, r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"),
+    ("AWS::ApiGatewayV2::Api", "Name"): (128, r".+"),
+}
+
+
+def _render(value):
+    if isinstance(value, dict) and "Sub" in value:
+        value = value["Sub"]
+    if not isinstance(value, str):
+        return None
+    return value.replace("${InstallationId}", INSTALLATION).replace("${AWS::AccountId}", ACCOUNT)
+
+
+def test_generated_names_fit_aws_limits_for_a_real_installation_id(template):
+    import re
+
+    checked = 0
+    for name, resource in template["Resources"].items():
+        for (kind, prop), (limit, chars) in LIMITS.items():
+            if resource["Type"] != kind or prop not in resource.get("Properties", {}):
+                continue
+            rendered = _render(resource["Properties"][prop])
+            if rendered is None or "${" in rendered:
+                continue
+            checked += 1
+            assert len(rendered) <= limit, f"{name}.{prop} is {len(rendered)} characters: {rendered}"
+            assert re.fullmatch(chars, rendered), f"{name}.{prop}: {rendered}"
+    assert checked >= 6
+
+
+def test_the_installation_id_parameter_accepts_exactly_installation_uuids(template):
+    import re
+
+    pattern = template["Parameters"]["InstallationId"]["AllowedPattern"]
+    assert re.fullmatch(pattern, INSTALLATION)
+    for bad in ("inst-1", INSTALLATION.upper(), INSTALLATION + "x", "a" * 128, "3f2b9c4e.8a71"):
+        assert not re.fullmatch(pattern, bad), bad

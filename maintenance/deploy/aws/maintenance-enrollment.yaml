@@ -9,8 +9,8 @@ Description: >-
 Parameters:
   InstallationId:
     Type: String
-    AllowedPattern: "^[A-Za-z0-9._:-]{1,128}$"
-    Description: bioAF Installation ID (from bioAF).
+    AllowedPattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    Description: bioAF Installation ID (from bioAF; a lowercase UUID). Generated resource names are sized for it.
   InstanceId:
     Type: String
     AllowedPattern: "^i-[0-9a-f]{8,17}$"
@@ -247,7 +247,7 @@ Resources:
   CleanupFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub "bioaf-host-maintenance-cleanup-${InstallationId}"
+      FunctionName: !Sub "bioaf-hm-cleanup-${InstallationId}"
       Runtime: python3.12
       Handler: bioaf_maintenance.aws_entry.cleanup
       Role: !GetAtt CleanupRole.Arn
@@ -386,7 +386,7 @@ Resources:
     Type: AWS::Cognito::UserPoolDomain
     Properties:
       UserPoolId: !Ref RecoveryUserPool
-      Domain: !Sub "bioaf-recovery-${AWS::AccountId}-${InstallationId}"
+      Domain: !Sub "bioaf-recovery-${InstallationId}"
 
   FirstRecoveryAdministrator:
     Type: AWS::Cognito::UserPoolUser
@@ -407,7 +407,7 @@ Resources:
   AgentFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub "bioaf-host-maintenance-agent-${InstallationId}"
+      FunctionName: !Sub "bioaf-hm-agent-${InstallationId}"
       Runtime: python3.12
       Handler: bioaf_maintenance.aws_entry.agent
       Role: !GetAtt MaintenanceRole.Arn
@@ -428,7 +428,7 @@ Resources:
   AdminFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub "bioaf-host-maintenance-admin-${InstallationId}"
+      FunctionName: !Sub "bioaf-hm-admin-${InstallationId}"
       Runtime: python3.12
       Handler: bioaf_maintenance.aws_entry.admin
       Role: !GetAtt MaintenanceRole.Arn
@@ -449,7 +449,7 @@ Resources:
   CoordinatorFunction:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: !Sub "bioaf-host-maintenance-coordinator-${InstallationId}"
+      FunctionName: !Sub "bioaf-hm-coordinator-${InstallationId}"
       Runtime: python3.12
       Handler: bioaf_maintenance.aws_entry.coordinator
       Role: !GetAtt MaintenanceRole.Arn
