@@ -1,0 +1,194 @@
+#!/usr/bin/env bats
+# shellcheck disable=SC2016  # stub bodies are single-quoted on purpose: they expand when the stub runs
+# The cryptography diagnostics command line (dec-sec step 01): python3 scripts/security/crypto_diagnostics.py.
+# Every argument and target is checked before anything runs (exit 2, the rejected value never echoed). With
+# no targets it only inspects local capabilities: no network, no image pull, no container. Exit 0 means every
+# requested inspection completed, 1 a valid partial report, 3 no report could be delivered. The tools are stubs
+# on a PATH that holds nothing else, so a call that should not happen is visible in the call log.
+
+REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+
+setup() {
+    TEST_DIR="$(mktemp -d)"
+    STUBS="$TEST_DIR/bin"
+    export CALL_LOG="$TEST_DIR/calls.log"
+    FAKE="$TEST_DIR/fake"
+    mkdir -p "$STUBS" "$FAKE"
+    : > "$CALL_LOG"
+    ln -s "$(command -v python3)" "$STUBS/python3"
+    local tool
+    for tool in cat sleep; do ln -s "$(command -v "$tool")" "$STUBS/$tool"; done
+    stub openssl 'case "$1" in
+        version) echo "OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026)" ;;
+        list) printf "  { 2.16.840.1.101.3.4.4.2, id-alg-ml-kem-768, ML-KEM-768, MLKEM768 } @ default\n" ;;
+        *) echo "unexpected openssl $*" >&2; exit 9 ;;
+    esac'
+    stub ssh 'case "$1" in
+        -V) echo "OpenSSH_10.0p2 Ubuntu-5, OpenSSL 3.5.3 16 Sep 2025" >&2 ;;
+        -Q) printf "curve25519-sha256\nsntrup761x25519-sha512\nmlkem768x25519-sha256\necdh-sha2-nistp256\n" ;;
+        *) exit 9 ;;
+    esac'
+    stub docker 'case "$*" in
+        "info --format {{json .}}") echo "{\"ServerVersion\":\"29.1.2\",\"Driver\":\"overlayfs\",\"DriverStatus\":[[\"driver-type\",\"io.containerd.snapshotter.v1\"]],\"DockerRootDir\":\"/var/lib/docker\"}" ;;
+        "version --format {{.Server.APIVersion}}") echo 1.52 ;;
+        *) echo "unexpected docker $*" >&2; exit 9 ;;
+    esac'
+}
+
+teardown() {
+    rm -rf "$TEST_DIR"
+}
+
+# stub <tool> <body>: a logging stand-in. The collector passes tools no environment beyond PATH and locale, so
+# the log path is baked in and failure switches are files: fake <TOOL>_STATUS <code>, fake <TOOL>_SLEEP <s>.
+stub() {
+    local name
+    name="$(upper "$1")"
+    printf '#!/bin/bash\necho "%s $*" >> "%s"\n[ ! -f "%s/%s_SLEEP" ] || sleep "$(cat "%s/%s_SLEEP")"\n[ ! -f "%s/%s_STATUS" ] || exit "$(cat "%s/%s_STATUS")"\n%s\n' \
+        "$1" "$CALL_LOG" "$FAKE" "$name" "$FAKE" "$name" "$FAKE" "$name" "$FAKE" "$name" "$2" > "$STUBS/$1"
+    chmod +x "$STUBS/$1"
+}
+
+fake() { printf '%s' "$2" > "$FAKE/$1"; }
+
+upper() { printf '%s' "$1" | tr 'a-z-' 'A-Z_'; }
+
+diag() {
+    run env -i PATH="$STUBS" HOME="$TEST_DIR" ${EXTRA_ENV:-} \
+        python3 -I "$REPO/scripts/security/crypto_diagnostics.py" "$@"
+}
+
+field() { printf '%s' "$output" | python3 -c "import json,sys; d=json.load(sys.stdin); v=d
+for k in sys.argv[1].split('.'):
+    v=v[k] if not isinstance(v,list) else v[int(k)]
+print(json.dumps(v) if isinstance(v,(dict,list)) else v)" "$1"; }
+
+@test "invalid invocations and unsafe targets exit 2 before anything runs, without echoing the input" {
+    local args
+    while IFS= read -r args; do
+        : > "$CALL_LOG"
+        eval "diag $args"
+        [ "$status" -eq 2 ] || { echo "args: $args gave $status"; return 1; }
+        [ ! -s "$CALL_LOG" ] || { echo "args: $args ran: $(cat "$CALL_LOG")"; return 1; }
+        [[ "$output" != *SECRETPW* ]] || { echo "args: $args echoed the secret"; return 1; }
+    done <<'CASES'
+--tls-target 'admin:SECRETPW@example.org:443' --client host
+--tls-target 'https://example.org:443' --client host
+--tls-target 'example.org:443/path?token=SECRETPW' --client host
+--tls-target 'example.org;rm -rf /:443' --client host
+--tls-target 'exa mple.org:443' --client host
+--tls-target 'example.org' --client host
+--tls-target 'example.org:0' --client host
+--tls-target 'example.org:65536' --client host
+--tls-target 'example.org:44x' --client host
+--tls-target '-bad.example.org:443' --client host
+--tls-target example.org:443
+--client host
+--client sideways --tls-target example.org:443
+--allow-pull
+--allow-pull --client host --tls-target example.org:443
+--tls-target a.org:1 --tls-target b.org:1 --tls-target c.org:1 --tls-target d.org:1 --tls-target e.org:1 --tls-target f.org:1 --tls-target g.org:1 --tls-target h.org:1 --tls-target i.org:1 --client host
+--timeout 0
+--timeout 3600
+--verify-name 'bad name' --tls-target example.org:443 --client host
+--unknown-option
+--ca-file /nonexistent/ca.pem --tls-target example.org:443 --client host
+CASES
+}
+
+@test "a CA file holding a private key is refused, and its contents are not echoed" {
+    printf -- '-----BEGIN PRIVATE KEY-----\nSECRETPW\n-----END PRIVATE KEY-----\n' > "$TEST_DIR/bundle.pem"
+    diag --ca-file "$TEST_DIR/bundle.pem" --tls-target example.org:443 --client host
+    [ "$status" -eq 2 ]
+    [ ! -s "$CALL_LOG" ]
+    [[ "$output" != *SECRETPW* ]]
+}
+
+@test "the default run reports schema 1 local capabilities without network, pulls or containers" {
+    diag
+    [ "$status" -eq 0 ]
+    [ "$(field schema)" = 1 ]
+    [ "$(field completeness)" = complete ]
+    [ "$(field host.tools.openssl.version)" = "OpenSSL 3.5.9 29 Sep 2026" ]
+    [ "$(field host.tools.openssl.ml_kem)" = True ]
+    [ "$(field host.tools.openssl.evidence_class)" = library_capability ]
+    [ "$(field host.tools.ssh.version)" = "OpenSSH_10.0p2 Ubuntu-5, OpenSSL 3.5.3 16 Sep 2025" ]
+    [ "$(field host.tools.ssh.hybrid_kex)" = '["mlkem768x25519-sha256", "sntrup761x25519-sha512"]' ]
+    [ "$(field docker.image_store)" = containerd ]
+    [ "$(field docker.engine)" = 29.1.2 ]
+    [ "$(field observations)" = '[]' ]
+    run grep -E 's_client|docker (run|pull|create|load)|ssh -v' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "the report identifies the collector files it ran from" {
+    diag
+    [ "$status" -eq 0 ]
+    [ "$(field collector.schema_version)" = 1 ]
+    [ "$(field collector.files.0.path)" = scripts/security/crypto_diagnostics.py ]
+    [ "$(field collector.files.0.sha256)" = "$(shasum -a 256 "$REPO/scripts/security/crypto_diagnostics.py" | cut -d' ' -f1)" ]
+    [ "$(field collector.files.1.path)" = scripts/docker_runtime.py ]
+}
+
+@test "a missing tool is reported absent and the inspection still completes" {
+    rm "$STUBS/openssl" "$STUBS/ssh" "$STUBS/docker"
+    diag
+    [ "$status" -eq 0 ]
+    [ "$(field host.tools.openssl.present)" = False ]
+    [ "$(field host.tools.ssh.present)" = False ]
+    [ "$(field docker.present)" = False ]
+    [ "$(field docker.image_store)" = unknown ]
+}
+
+@test "a tool that fails, hangs or answers nonsense makes a partial report with exit 1" {
+    fake DOCKER_STATUS 1
+    diag
+    [ "$status" -eq 1 ]
+    [ "$(field completeness)" = partial ]
+    [[ "$(field errors)" == *docker_unavailable* ]]
+    [ "$(field docker.image_store)" = unknown ]
+
+    rm "$FAKE/DOCKER_STATUS"
+    fake OPENSSL_SLEEP 5
+    EXTRA_ENV="BIOAF_DIAG_PROBE_TIMEOUT=1" diag
+    [ "$status" -eq 1 ]
+    [[ "$(field errors)" == *openssl_timeout* ]]
+    [ "$(field host.tools.openssl.version)" = None ]
+
+    rm "$FAKE/OPENSSL_SLEEP"
+    stub ssh 'case "$1" in -V) echo "\$(curl evil) <script>" >&2 ;; -Q) printf "curve25519-sha256\n" ;; esac'
+    diag
+    [ "$status" -eq 1 ]
+    [ "$(field host.tools.ssh.version)" = None ]
+    [[ "$(field errors)" == *ssh_output_unreadable* ]]
+    [[ "$output" != *evil* ]]
+}
+
+@test "oversized tool output is bounded and does not reach the report" {
+    stub openssl 'case "$1" in version) head -c 3000000 /dev/zero | tr "\0" A ;; list) : ;; esac'
+    ln -s "$(command -v head)" "$STUBS/head"
+    ln -s "$(command -v tr)" "$STUBS/tr"
+    diag
+    [ "$status" -eq 1 ]
+    [[ "$(field errors)" == *openssl_output_unreadable* ]]
+    [ "${#output}" -lt 200000 ]
+}
+
+@test "the report can be written to an explicitly named file; an unwritable one exits 3" {
+    diag --output "$TEST_DIR/report.json"
+    [ "$status" -eq 0 ]
+    python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["schema"] == 1' "$TEST_DIR/report.json"
+    diag --output "$TEST_DIR/no/such/dir/report.json"
+    [ "$status" -eq 3 ]
+    [[ "$output" == *report_output_failed* ]]
+}
+
+@test "secret-bearing environment never reaches the tools or the report" {
+    stub openssl 'declare -x >> "$CALL_LOG"; case "$1" in version) echo "OpenSSL 3.5.9 29 Sep 2026" ;; esac'
+    EXTRA_ENV="BIOAF_JWT_SECRET_KEY=SECRETPW AWS_SECRET_ACCESS_KEY=SECRETPW" diag
+    [ "$status" -eq 0 ]
+    [[ "$output" != *SECRETPW* ]]
+    grep -q '^openssl version' "$CALL_LOG"
+    run grep -c SECRETPW "$CALL_LOG"
+    [ "$output" = 0 ]
+}

@@ -12,11 +12,22 @@ See ``docs/operations/crypto-diagnostics.md``.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import binascii
 import datetime
 import hashlib
+import importlib.util
+import ipaddress
+import json
+import os
 import re
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import threading
 
 # TLS key-establishment groups by class. Only these are classified; anything else is reported as seen and
 # left unknown rather than guessed.
@@ -196,3 +207,356 @@ def observe_tls(text: str, returncode: int) -> dict:
     else:
         result.update(status="unknown", error="unclassified_group")
     return result
+
+
+# --- invocation ----------------------------------------------------------------------------------------
+
+SCHEMA_VERSION = 1
+EXIT_COMPLETE, EXIT_PARTIAL, EXIT_USAGE, EXIT_FATAL = 0, 1, 2, 3
+MAX_TARGETS = 8
+MAX_OUTPUT_BYTES = 256 * 1024
+MAX_CA_BYTES = 1024 * 1024
+CLIENTS = ("host", "container")
+HYBRID_SSH_KEX = frozenset({"mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"})
+_LABEL = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_PORT = re.compile(r"^[0-9]{1,5}$")
+_OPENSSL_VERSION = re.compile(
+    r"^((?:OpenSSL|LibreSSL) [0-9][0-9A-Za-z.-]{0,30}(?: [0-9]{1,2} [A-Z][a-z]{2} [0-9]{4})?)"
+)
+_SSH_VERSION = re.compile(r"^OpenSSH_[0-9][0-9A-Za-z.]{0,20}(?:[ ,][A-Za-z0-9 ._,+()-]{0,100})?$")
+_KEX_NAME = re.compile(r"^[a-z0-9@.+-]{1,64}$")
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
+COLLECTOR_FILES = (
+    ("scripts/security/crypto_diagnostics.py", os.path.abspath(__file__)),
+    ("scripts/docker_runtime.py", os.path.join(os.path.dirname(_SCRIPT_DIR), "docker_runtime.py")),
+)
+
+
+class UsageError(Exception):
+    """An invalid invocation. The message never repeats the rejected value."""
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # argparse would echo the offending argument
+        raise UsageError("invalid arguments; see --help")
+
+
+def _valid_host(host: str) -> str:
+    """'dns' or 'ip' for a host name or address that is safe to pass to a probe, else UsageError."""
+    try:
+        ipaddress.ip_address(host)
+        return "ip"
+    except ValueError:
+        pass
+    if len(host) > 253 or not all(_LABEL.match(label) for label in host.split(".")):
+        raise UsageError("a target host must be a DNS name or an IP address")
+    return "dns"
+
+
+def parse_target(text: str) -> dict:
+    """host:port (or [IPv6]:port) into {host, port, host_kind}; anything else is a UsageError."""
+    if text.startswith("["):
+        host, sep, port = text[1:].partition("]:")
+        if not sep or ":" not in host:
+            raise UsageError("a target must be host:port")
+    else:
+        host, sep, port = text.rpartition(":")
+        if not sep:
+            raise UsageError("a target must be host:port")
+    if not _PORT.match(port) or not 1 <= int(port) <= 65535:
+        raise UsageError("a target port must be 1-65535")
+    return {"host": host, "port": int(port), "host_kind": _valid_host(host)}
+
+
+def _check_ca_file(path: str) -> str:
+    if not os.path.isfile(path) or os.path.getsize(path) > MAX_CA_BYTES:
+        raise UsageError("--ca-file must be a readable public PEM certificate bundle")
+    try:
+        with open(path, encoding="ascii") as handle:
+            text = handle.read(MAX_CA_BYTES)
+    except (OSError, UnicodeDecodeError):
+        raise UsageError("--ca-file must be a readable public PEM certificate bundle") from None
+    begins = re.findall(r"-----BEGIN ([A-Z0-9 ]+)-----", text)
+    if not begins or any(kind != "CERTIFICATE" for kind in begins):
+        raise UsageError("--ca-file must hold only public certificates")
+    return os.path.abspath(path)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = _Parser(
+        prog="crypto_diagnostics.py",
+        description="Read-only bioAF cryptography diagnostics (docs/operations/crypto-diagnostics.md).",
+    )
+    parser.add_argument("--tls-target", action="append", default=[], metavar="HOST:PORT")
+    parser.add_argument("--client", action="append", default=[], choices=CLIENTS)
+    parser.add_argument("--verify-name", metavar="NAME")
+    parser.add_argument("--ca-file", metavar="PEM")
+    parser.add_argument("--allow-pull", action="store_true")
+    parser.add_argument("--image-metadata", metavar="JSON")
+    parser.add_argument("--container-network", choices=("bridge", "host"), default="bridge")
+    parser.add_argument("--timeout", type=int, metavar="SECONDS")
+    parser.add_argument("--output", metavar="FILE")
+    args = parser.parse_args(argv)
+    if len(args.tls_target) > MAX_TARGETS:
+        raise UsageError(f"at most {MAX_TARGETS} targets")
+    args.targets = [parse_target(t) for t in args.tls_target]
+    if bool(args.targets) != bool(args.client):
+        raise UsageError("--tls-target and --client are used together")
+    args.client = sorted(set(args.client), key=CLIENTS.index)
+    if args.allow_pull and "container" not in args.client:
+        raise UsageError("--allow-pull needs --client container and a target")
+    if args.verify_name is not None:
+        _valid_host(args.verify_name)
+    if args.ca_file is not None:
+        args.ca_file = _check_ca_file(args.ca_file)
+    if args.timeout is None:
+        args.timeout = _default_timeout()
+    elif not 1 <= args.timeout <= 120:
+        raise UsageError("--timeout must be 1-120 seconds")
+    return args
+
+
+def _default_timeout() -> float:
+    try:
+        return min(120.0, max(0.1, float(os.environ.get("BIOAF_DIAG_PROBE_TIMEOUT", "10"))))
+    except ValueError:
+        return 10.0
+
+
+# --- bounded tools -------------------------------------------------------------------------------------
+
+
+def _tool_env() -> dict:
+    """The only environment a tool sees: no credentials or application settings pass through."""
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "LANG": "C"}
+
+
+def _drain(stream, sink: list) -> None:
+    size = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            return
+        if size <= MAX_OUTPUT_BYTES:
+            sink.append(chunk)
+        size += len(chunk)
+
+
+def run_tool(args: list[str], timeout: float, stdin: bytes | None = None) -> dict:
+    """Run one fixed-argument tool. {state: ok|absent|failed|timeout|oversized, code, stdout, stderr}."""
+    if shutil.which(args[0], path=_tool_env()["PATH"]) is None:
+        return {"state": "absent", "code": None, "stdout": "", "stderr": ""}
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_tool_env(),
+            start_new_session=True,
+        )
+    except OSError:
+        return {"state": "failed", "code": None, "stdout": "", "stderr": ""}
+    out: list = []
+    err: list = []
+    readers = [
+        threading.Thread(target=_drain, args=(proc.stdout, out)),
+        threading.Thread(target=_drain, args=(proc.stderr, err)),
+    ]
+    for reader in readers:
+        reader.daemon = True
+        reader.start()
+    if stdin is not None:
+        try:
+            proc.stdin.write(stdin)
+            proc.stdin.close()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # the tool and anything it started (own session)
+        except OSError:
+            proc.kill()
+        proc.wait()
+        return {"state": "timeout", "code": None, "stdout": "", "stderr": ""}
+    for reader in readers:
+        reader.join(timeout=2)
+    stdout, stderr = b"".join(out), b"".join(err)
+    if len(stdout) > MAX_OUTPUT_BYTES or len(stderr) > MAX_OUTPUT_BYTES:
+        return {"state": "oversized", "code": proc.returncode, "stdout": "", "stderr": ""}
+    return {
+        "state": "ok" if proc.returncode == 0 else "failed",
+        "code": proc.returncode,
+        "stdout": stdout.decode("utf-8", "replace"),
+        "stderr": stderr.decode("utf-8", "replace"),
+    }
+
+
+def _tool_error(name: str, result: dict, errors: list) -> None:
+    category = {"timeout": "timeout", "oversized": "output_unreadable"}.get(result["state"], "failed")
+    errors.append(f"{name}_{category}")
+
+
+# --- local inspection ----------------------------------------------------------------------------------
+
+
+def _docker_runtime_module():
+    path = COLLECTOR_FILES[1][1]
+    spec = importlib.util.spec_from_file_location("bioaf_docker_runtime", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def inspect_openssl(timeout: float, errors: list) -> dict:
+    tool = {"present": False, "version": None, "ml_kem": None, "evidence_class": "library_capability"}
+    version = run_tool(["openssl", "version"], timeout)
+    if version["state"] == "absent":
+        return tool
+    tool["present"] = True
+    if version["state"] != "ok":
+        _tool_error("openssl", version, errors)
+        return tool
+    match = _OPENSSL_VERSION.match(version["stdout"].splitlines()[0] if version["stdout"] else "")
+    if not match:
+        errors.append("openssl_output_unreadable")
+        return tool
+    tool["version"] = match.group(1)
+    kems = run_tool(["openssl", "list", "-kem-algorithms"], timeout)
+    if kems["state"] == "ok":
+        tool["ml_kem"] = "ML-KEM-768" in kems["stdout"] or "MLKEM768" in kems["stdout"]
+    return tool
+
+
+def inspect_ssh(timeout: float, errors: list) -> dict:
+    tool = {"present": False, "version": None, "hybrid_kex": None, "evidence_class": "library_capability"}
+    version = run_tool(["ssh", "-V"], timeout)
+    if version["state"] == "absent":
+        return tool
+    tool["present"] = True
+    if version["state"] != "ok":
+        _tool_error("ssh", version, errors)
+        return tool
+    line = (version["stderr"] or version["stdout"]).strip().splitlines()
+    if not line or not _SSH_VERSION.match(line[0]):
+        errors.append("ssh_output_unreadable")
+        return tool
+    tool["version"] = line[0]
+    kex = run_tool(["ssh", "-Q", "kex"], timeout)
+    if kex["state"] == "ok":
+        names = [n.strip() for n in kex["stdout"].splitlines() if _KEX_NAME.match(n.strip())]
+        tool["hybrid_kex"] = sorted(HYBRID_SSH_KEX.intersection(names))
+    else:
+        _tool_error("ssh_kex", kex, errors)
+    return tool
+
+
+def inspect_docker(timeout: float, errors: list) -> dict:
+    docker = {"present": False, "engine": None, "api": None, "storage_driver": None, "image_store": "unknown"}
+    info = run_tool(["docker", "info", "--format", "{{json .}}"], timeout)
+    if info["state"] == "absent":
+        return docker
+    docker["present"] = True
+    try:
+        runtime = _docker_runtime_module()
+    except (OSError, SyntaxError, ImportError):
+        errors.append("docker_runtime_helper_missing")
+        return docker
+    parsed = runtime.parse_info(info["stdout"]) if info["state"] == "ok" else None
+    if parsed is None:
+        errors.append("docker_unavailable")
+        return docker
+    docker["engine"] = _safe(str(parsed.get("ServerVersion")).split(" ")[0])
+    docker["storage_driver"] = _safe(str(parsed.get("Driver", "")))
+    docker["image_store"] = runtime.classify_image_store(parsed)
+    if docker["image_store"] == "unknown":
+        errors.append("image_store_unrecognized")
+    api = run_tool(["docker", "version", "--format", "{{.Server.APIVersion}}"], timeout)
+    docker["api"] = _safe(api["stdout"].strip()) if api["state"] == "ok" else None
+    return docker
+
+
+def _os_release() -> dict:
+    fields = {"id": None, "version_id": None}
+    try:
+        with open("/etc/os-release", encoding="utf-8", errors="replace") as handle:
+            text = handle.read(65536)
+    except OSError:
+        return fields
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        if key in ("ID", "VERSION_ID"):
+            fields[key.lower()] = _safe(value.strip().strip('"'))
+    return fields
+
+
+def _collector_identity() -> dict:
+    files = []
+    for rel, path in COLLECTOR_FILES:
+        try:
+            with open(path, "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()
+        except OSError:
+            digest = None
+        files.append({"path": rel, "sha256": digest})
+    return {"schema_version": SCHEMA_VERSION, "files": files}
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def collect(args: argparse.Namespace) -> dict:
+    errors: list = []
+    report = {
+        "schema": SCHEMA_VERSION,
+        "generated_at": _now(),
+        "collector": _collector_identity(),
+        "host": {
+            "os_release": _os_release(),
+            "python": {"version": sys.version.split()[0], "ssl_library": _safe(ssl.OPENSSL_VERSION, _TEXT)},
+            "tools": {"openssl": inspect_openssl(args.timeout, errors), "ssh": inspect_ssh(args.timeout, errors)},
+        },
+        "docker": inspect_docker(args.timeout, errors),
+        "observations": [],
+    }
+    report["errors"] = sorted(set(errors))
+    report["completeness"] = "partial" if errors else "complete"
+    return report
+
+
+def write_report(report: dict, path: str | None) -> None:
+    text = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if path is None:
+        sys.stdout.write(text)
+        return
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+def main(argv: list[str]) -> int:
+    try:
+        args = parse_args(argv)
+    except UsageError as exc:
+        print(f"crypto_diagnostics: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        report = collect(args)
+    except Exception:  # noqa: BLE001  any unexpected failure is fatal and reported without detail
+        print("crypto_diagnostics: collector_failed", file=sys.stderr)
+        return EXIT_FATAL
+    try:
+        write_report(report, args.output)
+    except OSError:
+        print("crypto_diagnostics: report_output_failed", file=sys.stderr)
+        return EXIT_FATAL
+    return EXIT_PARTIAL if report["errors"] else EXIT_COMPLETE
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
