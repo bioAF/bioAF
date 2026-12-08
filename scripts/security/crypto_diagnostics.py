@@ -493,6 +493,73 @@ def _os_release() -> dict:
     return fields
 
 
+def _verification(target: dict, verify_name: str | None) -> tuple[str, str]:
+    name = verify_name or target["host"]
+    return name, _valid_host(name)
+
+
+def _file_sha256(path: str) -> str | None:
+    try:
+        with open(path, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def s_client_args(target: dict, verify_name: str, verify_kind: str, ca_path: str | None) -> list[str]:
+    """Fixed arguments for one verified handshake: peer-name check, abort on any verification error."""
+    host = f"[{target['host']}]" if ":" in target["host"] else target["host"]
+    args = ["openssl", "s_client", "-connect", f"{host}:{target['port']}", "-verify_return_error"]
+    if verify_kind == "dns":
+        args += ["-servername", verify_name, "-verify_hostname", verify_name]
+    else:
+        args += ["-verify_ip", verify_name]
+    if ca_path:
+        args += ["-CAfile", ca_path]
+    return args
+
+
+def tls_row(target: dict, verify_name: str, verify_kind: str, client: dict, trust_store: str, route: str) -> dict:
+    return {
+        "id": f"tls:{target['host']}:{target['port']}:{client['mode']}",
+        "kind": "tls",
+        "evidence_class": "live_handshake",
+        "observed_at": _now(),
+        "target": {
+            "host": target["host"],
+            "port": target["port"],
+            "verify_name": verify_name,
+            "verify_kind": verify_kind,
+        },
+        "route": route,
+        "client": client,
+        "offered_groups": "client_default",
+        "trust_store": trust_store,
+    }
+
+
+def probe_tls_host(target: dict, args: argparse.Namespace, openssl: dict) -> dict:
+    verify_name, verify_kind = _verification(target, args.verify_name)
+    trust_store = f"ca_file:{_file_sha256(args.ca_file)}" if args.ca_file else "client_default"
+    client = {"mode": "host", "tool": "openssl", "version": openssl.get("version")}
+    row = tls_row(target, verify_name, verify_kind, client, trust_store, "collector_host")
+    result = run_tool(s_client_args(target, verify_name, verify_kind, args.ca_file), args.timeout)
+    if result["state"] in ("ok", "failed"):
+        row.update(observe_tls(result["stdout"], result["code"]))
+    else:
+        row.update(observe_tls("", 1))
+        row["error"] = {"absent": "client_absent", "timeout": "timeout"}.get(result["state"], "output_unreadable")
+    return row
+
+
+def _unavailable_row(target: dict, args: argparse.Namespace, mode: str, error: str) -> dict:
+    verify_name, verify_kind = _verification(target, args.verify_name)
+    row = tls_row(target, verify_name, verify_kind, {"mode": mode}, "unknown", "unknown")
+    row.update(observe_tls("", 1))
+    row["error"] = error
+    return row
+
+
 def _collector_identity() -> dict:
     files = []
     for rel, path in COLLECTOR_FILES:
@@ -523,6 +590,15 @@ def collect(args: argparse.Namespace) -> dict:
         "docker": inspect_docker(args.timeout, errors),
         "observations": [],
     }
+    for target in args.targets:
+        for mode in args.client:
+            if mode == "host":
+                row = probe_tls_host(target, args, report["host"]["tools"]["openssl"])
+            else:
+                row = _unavailable_row(target, args, mode, "container_probe_unavailable")
+            if row["status"] in ("inspection_error", "unknown"):
+                errors.append(f"tls_{row['error'] or row['status']}")
+            report["observations"].append(row)
     report["errors"] = sorted(set(errors))
     report["completeness"] = "partial" if errors else "complete"
     return report

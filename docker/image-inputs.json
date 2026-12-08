@@ -19,6 +19,34 @@
       "status_reason": "The selected foundation is the public GHCR copy of DHI Community Python 3.12 (Debian); the backend switches when the copy workflow has published it."
     },
     {
+      "name": "tls-probe-client",
+      "reference": "docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+      "amd64_digest": "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+      "source_owner": "Docker Official Images (python)",
+      "version": "Python 3.12.16, Debian 13 (trixie), OpenSSL 3.5.9 CLI with X25519MLKEM768",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/tls-probe-client.ref"
+      ],
+      "support_horizon": "Python 3.12 security support to 2028-10",
+      "status": "pinned",
+      "role": "The cryptography diagnostics' TLS probe client (docs/operations/crypto-diagnostics.md): fixtures, CI and the operator's optional container probes. Its own entry so a backend base change never changes the probe client; an update needs renewed protocol, store and platform proof."
+    },
+    {
+      "name": "classical-tls-client",
+      "reference": "python:3.10.22-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370",
+      "amd64_digest": "sha256:db6ee5170ebce0f4d165af242e8e77addc08bd9ffc37e8b1815752cf027aa4f8",
+      "source_owner": "Docker Official Images (python)",
+      "version": "Python 3.10.22, Debian 12 (bookworm), OpenSSL 3.0.22 (no ML-KEM)",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/classical-client.ref"
+      ],
+      "support_horizon": "Test fixture only: the host Python 3.10 minimum with a classical-only OpenSSL",
+      "status": "pinned",
+      "role": "Test-only classical-only TLS client and Python 3.10 runtime for the cryptography diagnostics tests."
+    },
+    {
       "name": "uv",
       "reference": "ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff",
       "amd64_digest": "sha256:a12ede1e6dc90d3b3e600d0901731e71f0ab0f4d72683ea097b76c19c43cc8df",
@@ -138,7 +166,8 @@
       "kind": "service",
       "consumers": [
         "docker/docker-compose.yml",
-        "scripts/ci/frontend_image_smoke.sh"
+        "scripts/ci/frontend_image_smoke.sh",
+        "tests/shell/fixtures/crypto/images/tls-peer.ref"
       ],
       "support_horizon": "Mainline: replaced by each mainline release",
       "status": "pinned"
