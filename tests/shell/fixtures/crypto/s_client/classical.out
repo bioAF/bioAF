@@ -1,0 +1,84 @@
+CONNECTED(00000009)
+---
+Certificate chain
+ 0 s:CN=probe.test
+   i:CN=fixture-ca
+   a:PKEY: EC, (prime256v1); sigalg: ecdsa-with-SHA256
+   v:NotBefore: Dec  8 04:15:45 2026 GMT; NotAfter: Dec  9 04:15:45 2026 GMT
+---
+Server certificate
+-----BEGIN CERTIFICATE-----
+MIIBjDCCATGgAwIBAgIUGzaz6dE8poJd435HPKdqUnGrxPkwCgYIKoZIzj0EAwIw
+FTETMBEGA1UEAwwKZml4dHVyZS1jYTAeFw0yNjEyMDgwNDE1NDVaFw0yNjEyMDkw
+NDE1NDVaMBUxEzARBgNVBAMMCnByb2JlLnRlc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAS4r6kadutsSXOXKHL6QoIKE+su1IvyzC310zqu70Eu+Dv040XCEsQO
+W+BWMNhHiqjb75zGsaQezv6kL2P4jlYHo18wXTAbBgNVHREEFDASggpwcm9iZS50
+ZXN0hwR/AAABMB0GA1UdDgQWBBRzUQIt+0GyDul/q0PMGIOqw76EiTAfBgNVHSME
+GDAWgBThiMWZh+Cw6+AfaUcx7ACpiE3g2zAKBggqhkjOPQQDAgNJADBGAiEAoMKN
+CYs/l1JLt/o8R77DGX6ojz4otxYQCR5vBNEpJwYCIQCnkb31C0zv6xwWVSlInGss
+REcL+f22eeCvKnUugz79yg==
+-----END CERTIFICATE-----
+subject=CN=probe.test
+issuer=CN=fixture-ca
+---
+No client certificate CA names sent
+Peer signing digest: SHA256
+Peer signature type: ecdsa_secp256r1_sha256
+Peer Temp Key: X25519, 253 bits
+---
+SSL handshake has read 797 bytes and written 398 bytes
+Verification: OK
+Verified peername: probe.test
+---
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Protocol: TLSv1.3
+Server public key is 256 bit
+This TLS version forbids renegotiation.
+Compression: NONE
+Expansion: NONE
+No ALPN negotiated
+Early data was not sent
+Verify return code: 0 (ok)
+---
+---
+Post-Handshake New Session Ticket arrived:
+SSL-Session:
+    Protocol  : TLSv1.3
+    Cipher    : TLS_AES_256_GCM_SHA384
+    Session-ID: REDACTED
+    Session-ID-ctx: 
+    Resumption PSK: REDACTED
+    PSK identity: None
+    PSK identity hint: None
+    SRP username: None
+    TLS session ticket lifetime hint: 300 (seconds)
+    TLS session ticket: REDACTED
+
+    Start Time: 1796703348
+    Timeout   : 7200 (sec)
+    Verify return code: 0 (ok)
+    Extended master secret: no
+    Max Early Data: 0
+---
+read R BLOCK
+---
+Post-Handshake New Session Ticket arrived:
+SSL-Session:
+    Protocol  : TLSv1.3
+    Cipher    : TLS_AES_256_GCM_SHA384
+    Session-ID: REDACTED
+    Session-ID-ctx: 
+    Resumption PSK: REDACTED
+    PSK identity: None
+    PSK identity hint: None
+    SRP username: None
+    TLS session ticket lifetime hint: 300 (seconds)
+    TLS session ticket: REDACTED
+
+    Start Time: 1796703348
+    Timeout   : 7200 (sec)
+    Verify return code: 0 (ok)
+    Extended master secret: no
+    Max Early Data: 0
+---
+read R BLOCK

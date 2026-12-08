@@ -1,0 +1,186 @@
+{
+  "collector": {
+    "files": [
+      {
+        "path": "scripts/security/crypto_diagnostics.py",
+        "sha256": "<sha256 of this file in the reviewed release>"
+      },
+      {
+        "path": "scripts/docker_runtime.py",
+        "sha256": "<sha256 of this file in the reviewed release>"
+      }
+    ],
+    "schema_version": 1
+  },
+  "completeness": "complete",
+  "docker": {
+    "api": "1.52",
+    "engine": "29.1.2",
+    "image_store": "classic",
+    "present": true,
+    "storage_driver": "overlay2"
+  },
+  "errors": [],
+  "generated_at": "2026-12-08T05:00:00Z",
+  "host": {
+    "os_release": {
+      "id": "ubuntu",
+      "version_id": "24.04"
+    },
+    "python": {
+      "ssl_library": "OpenSSL 3.0.13 30 Jan 2024",
+      "version": "3.12.3"
+    },
+    "tools": {
+      "openssl": {
+        "evidence_class": "library_capability",
+        "ml_kem": false,
+        "present": true,
+        "version": "OpenSSL 3.0.13 30 Jan 2024"
+      },
+      "ssh": {
+        "evidence_class": "library_capability",
+        "hybrid_kex": [
+          "sntrup761x25519-sha512@openssh.com"
+        ],
+        "present": true,
+        "version": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024"
+      }
+    }
+  },
+  "installation": {
+    "candidate_tag": null,
+    "checkout_revision": "0000000000000000000000000000000000000000",
+    "checkout_tag": "v2026.12.15",
+    "deployment": {
+      "backend": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "backend_init": null,
+      "frontend": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "local_tag": null,
+      "recorded_at": null,
+      "tag": "v2026.12.15"
+    },
+    "update_pending": false
+  },
+  "observations": [
+    {
+      "certificate_error": null,
+      "cipher": "TLS_AES_256_GCM_SHA384",
+      "client": {
+        "mode": "host",
+        "tool": "openssl",
+        "version": "OpenSSL 3.0.13 30 Jan 2024"
+      },
+      "error": null,
+      "evidence_class": "live_handshake",
+      "id": "tls:probe.test:443:host",
+      "kind": "tls",
+      "negotiated_group": "X25519",
+      "observed_at": "2026-12-08T05:00:01Z",
+      "offered_groups": "client_default",
+      "peer_leaf_not_after": "2026-12-09T04:15:45Z",
+      "peer_leaf_sha256": "dc6148e8db0eb9cecbb953c8683970e1a3ebf603bccf85b75eb089434327ffc2",
+      "peer_signature_type": "ecdsa_secp256r1_sha256",
+      "protocol": "TLSv1.3",
+      "route": "collector_host",
+      "status": "classical_observed",
+      "target": {
+        "host": "probe.test",
+        "port": 443,
+        "verify_kind": "dns",
+        "verify_name": "probe.test"
+      },
+      "trust": "verified",
+      "trust_error": null,
+      "trust_store": "client_default",
+      "unverified_group": null
+    },
+    {
+      "certificate_error": null,
+      "cipher": "TLS_AES_256_GCM_SHA384",
+      "client": {
+        "api": "1.52",
+        "approved_config_digest": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6",
+        "approved_index_digest": "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+        "approved_manifest_digest": "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+        "engine": "29.1.2",
+        "identity_kind": "config",
+        "image_reference": "docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+        "image_store": "classic",
+        "local_id": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6",
+        "mode": "container",
+        "openssl_version": "OpenSSL 3.5.9 29 Sep 2026",
+        "platform": "linux/amd64",
+        "pulled": false,
+        "repo_digests": [
+          "python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+        ],
+        "tool": "openssl",
+        "verification": "typed_local_id"
+      },
+      "error": null,
+      "evidence_class": "live_handshake",
+      "id": "tls:probe.test:443:container",
+      "kind": "tls",
+      "negotiated_group": "X25519MLKEM768",
+      "observed_at": "2026-12-08T05:00:01Z",
+      "offered_groups": "client_default",
+      "peer_leaf_not_after": "2026-12-09T04:15:45Z",
+      "peer_leaf_sha256": "dc6148e8db0eb9cecbb953c8683970e1a3ebf603bccf85b75eb089434327ffc2",
+      "peer_signature_type": "ecdsa_secp256r1_sha256",
+      "protocol": "TLSv1.3",
+      "route": "container_host_network",
+      "status": "hybrid_observed",
+      "target": {
+        "host": "probe.test",
+        "port": 443,
+        "verify_kind": "dns",
+        "verify_name": "probe.test"
+      },
+      "trust": "verified",
+      "trust_error": null,
+      "trust_store": "probe_image_default",
+      "unverified_group": null
+    },
+    {
+      "authenticated": true,
+      "client": {
+        "mode": "host",
+        "tool": "ssh",
+        "version": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024"
+      },
+      "error": null,
+      "evidence_class": "live_handshake",
+      "host_key_algorithm": "ssh-ed25519",
+      "host_key_sha256": "SHA256:ZLZjuaHO/MCtgLppfolSo+l5lhPgmgNusLAWS4dgAcs",
+      "id": "ssh:ssh.test:2222:host",
+      "kex": "sntrup761x25519-sha512@openssh.com",
+      "kind": "ssh",
+      "known_hosts": "file:<sha256 of the known_hosts file>",
+      "observed_at": "2026-12-08T05:00:02Z",
+      "route": "collector_host",
+      "status": "hybrid_observed",
+      "target": {
+        "host": "ssh.test",
+        "port": 2222,
+        "user": "probe"
+      },
+      "trust": "verified",
+      "unverified_kex": null
+    }
+  ],
+  "schema": 1,
+  "serving_containers": [
+    {
+      "compose_project": "docker",
+      "container": "aaa111aaa111",
+      "error": null,
+      "evidence_class": "library_capability",
+      "image": "nginx:1.31.10-alpine",
+      "image_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "service": "nginx",
+      "source": "nginx -V",
+      "tls_library": "OpenSSL 3.5.9 29 Sep 2026"
+    }
+  ]
+}

@@ -1,0 +1,186 @@
+# Cryptography diagnostics
+
+`scripts/security/crypto_diagnostics.py` reports which cryptography a bioAF Installation actually uses for key
+establishment and what real TLS connections negotiate, so you can see where post-quantum (hybrid ML-KEM)
+protection is in place and where it is not. It is read-only: it changes no configuration, keys, certificates,
+containers or data, needs no database or application secrets, and never reads `docker/.env` or private keys.
+
+The source inventory of every connection and key it relates to is in [crypto-inventory.md](crypto-inventory.md).
+
+## What it does and does not tell you
+
+- **Local capability** (the default): the host's `openssl`, OpenSSH client and Python, the Docker runtime and
+  image store, each running bioAF service's own TLS library (`nginx -V`, the backend's Python `ssl`, the
+  frontend's Node), the checkout's revision and the deployment generation `host-state/deployments.json` records
+  as running. Capability is not negotiation: a library that supports ML-KEM may still negotiate a classical group.
+- **Live TLS observations** (only for targets you name): one verified handshake per target and client, recording
+  the protocol, cipher, negotiated group, peer signature type, trust result, and the SHA-256 and expiry of the
+  certificate the peer presented on that same connection.
+- **Live SSH observations** (only for a server and account you name): the key exchange of one authenticated
+  connection with a pinned host key.
+- An observation describes that client's connection over that route. It does not certify what a browser, a
+  cloud SDK, a Kubernetes pod or a Work Node negotiates; those paths stay unmeasured in the inventory until they
+  are observed directly.
+- A hybrid key exchange does not make the certificate or SSH identity post-quantum. Key establishment and
+  authentication are reported separately.
+
+## Requirements
+
+- `python3` 3.10 or newer (the host minimum; nothing to install).
+- Optional: `openssl` for local capability and host-tool probes, `ssh` for OpenSSH capability, and Docker access
+  (the user that runs bioAF) for runtime, service and container-probe inspection. A missing tool is reported,
+  not installed.
+
+## Running it
+
+From the Installation's checkout (the release carries the script):
+
+```bash
+cd ~/bioAF
+python3 scripts/security/crypto_diagnostics.py --output ~/crypto-report.json
+```
+
+Options:
+
+| Option | Meaning |
+| --- | --- |
+| `--tls-target HOST:PORT` | A listener to probe (up to 8; DNS name, IPv4 or `[IPv6]`). Needs `--client`. Nothing is probed without it. |
+| `--client host` / `--client container` | Which TLS client makes the handshake. Both may be given; each is its own observation. |
+| `--verify-name NAME` | The DNS name or IP the certificate must match (default: the target host). |
+| `--ca-file PEM` | An explicit public CA bundle (only `CERTIFICATE` blocks are accepted). Default: the client's own public trust store. |
+| `--allow-pull` | With `--client container`: allow pulling the approved probe image if it is not already present. |
+| `--image-metadata JSON` | The reviewed `docker/image-inputs.json` to take the probe image identity from (default: the one beside the script). |
+| `--container-network bridge\|host` | Network for container probes (default `bridge`). Use `host` on Linux to reach a listener on the host's loopback. |
+| `--checkout DIR` | The bioAF checkout to describe (default: the one the script is in). |
+| `--ssh-target HOST:PORT` | An SSH server to observe once. Needs the three options below. |
+| `--ssh-user NAME`, `--ssh-identity FILE`, `--ssh-known-hosts FILE` | The account, its private key file (read only by `ssh`, never by the collector) and a `known_hosts` file holding the server's public host key. |
+| `--timeout SECONDS` | Per command and handshake, 1-120 (default 10). |
+| `--output FILE` | Write the JSON report to FILE instead of standard output. |
+
+Exit status describes whether the requested inspection completed, not how secure anything is:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Everything requested completed. Classical results can still be present. |
+| `1` | A valid but partial report: a tool, container, Docker, trust check, timeout, image or cleanup prevented a requested inspection. `errors` names each category. |
+| `2` | Invalid invocation or unsafe target (for example a URL, credentials or shell characters). Nothing ran. |
+| `3` | No report could be delivered (output failure, or the run was interrupted; any probe container was removed first). |
+
+## Choosing a TLS client
+
+Ubuntu 22.04 and 24.04 ship OpenSSL 3.0, which cannot offer ML-KEM, so `--client host` on those hosts always
+negotiates a classical group, whatever the server supports. Ubuntu 26.04's OpenSSL 3.5 can. To measure whether
+a listener negotiates hybrid key exchange from any host, use `--client container`: a short-lived container from
+the approved probe image (Python 3.12 Debian image with OpenSSL 3.5, recorded as `tls-probe-client` in
+`docker/image-inputs.json`).
+
+Examples (run on the Installation's server; bioAF's certificate covers its public IP or name):
+
+```bash
+# From outside: probe the public listeners with both clients.
+python3 scripts/security/crypto_diagnostics.py --tls-target bioaf.example.org:443 \
+    --tls-target bioaf.example.org:8443 --client host --client container
+
+# On the server: loopback route to nginx, verifying the certificate's public IP.
+python3 scripts/security/crypto_diagnostics.py --tls-target 127.0.0.1:443 --verify-name 203.0.113.10 \
+    --client container --container-network host
+```
+
+The report keeps every route and client separate. A loopback observation does not prove the externally routed
+path, and a host-tool result never overrides a container result for the same target.
+
+### Trust
+
+Verification is never disabled. A wrong name, untrusted issuer or expired certificate is reported as
+`trust: failed` with the reason, and never as a negotiated result, even though the handshake may have selected
+a hybrid group.
+
+- **Public certificates** (Let's Encrypt IP or DNS certificates): the client's public trust store is enough.
+  Renewal changes the recorded fingerprint and expiry; that is evidence, not a new pin.
+- **Private CA**: ask your PKI administrator (or your organization's internal CA distribution) for the public
+  root and intermediate certificates as PEM. Save them to a separate file outside bioAF's certificate directory
+  and pass it with `--ca-file`. Never point it at `docker/certs` or any file holding a private key; such a file
+  is refused. For container probes the bundle is piped into the container; no host directory is mounted.
+
+## SSH observations
+
+`--ssh-target` runs one `ssh -v` connection that executes `true`, with strict host-key checking against the
+`known_hosts` file you give, no SSH agent, no configuration file and no password prompts. The negotiated key
+exchange is reported only when the host key verified and the user key authenticated: OpenSSH settles the key
+exchange before it checks the host key, so a refused connection still shows an algorithm, and that is never
+counted. A changed or unknown host key is `trust: failed`; a refused user key is `authentication_failed`.
+The host's OpenSSH client decides what is offered (Ubuntu 22.04 and 24.04 offer the hybrid
+`sntrup761x25519-sha512@openssh.com`; 26.04 also offers `mlkem768x25519-sha256`).
+
+## The container probe
+
+The probe image is found only by the local image identities the reviewed `docker/image-inputs.json` approves
+for your Docker image store, checked for `linux/amd64`, and run by that identity with `--pull=never` in a fresh
+container that is read-only, unprivileged, without capabilities, without bioAF's environment or volumes, and
+removed afterwards. A tag that merely matches the probe's name is never used.
+
+Docker reports a different local identity depending on the image store and how the image arrived:
+
+| Image store (`docker info`) | How the image arrived | Approved local identity |
+| --- | --- | --- |
+| classic (`overlay2` and other graph drivers) | pull, or load of either archive below | config `sha256:d497f3e5...` |
+| containerd (`driver-type io.containerd.snapshotter.v1`) | pull | index `sha256:5b5fe805...` (accepted only through its approved linux/amd64 manifest) |
+| containerd | load of an archive saved on containerd with `--platform linux/amd64` | manifest `sha256:4a68d316...` |
+| containerd | load of an archive saved on a classic store | `sha256:8c2e8c32...` |
+
+The full values are in `docker/image-inputs.json` (`tls-probe-client` > `identities`). The report records the
+image store, the identity kind and value it matched, any repository digests Docker shows (an archive load has
+none), and the probe's OpenSSL version. If the store is not recognized, the image is missing, the identity or
+platform does not match, or the metadata is inconsistent, nothing is run and the report is partial (exit 1).
+
+**Connected servers:** pass `--allow-pull` once; only the approved pin is pulled, then verified like any other
+image. Without the flag the collector never contacts a registry. bioAF's install, setup and update never pull
+the probe image.
+
+**Disconnected servers:**
+
+1. On a connected machine with Docker: `docker pull --platform linux/amd64 <tls-probe-client reference>` and
+   `docker save --platform linux/amd64 <reference> -o tls-probe-client.tar`.
+2. Move `tls-probe-client.tar` and the reviewed `docker/image-inputs.json` through your normal artifact process.
+3. On the server: `docker load -i tls-probe-client.tar`, then run the collector with `--client container`
+   (and `--image-metadata` if the checkout's own file is not the reviewed one). The loaded image has no
+   repository digest; it is verified by its approved local identity instead.
+
+A pulled or loaded probe image stays in Docker's image cache until you remove it
+(`docker image rm <identity from the report>`); it does not affect bioAF.
+
+## Fresh installations, upgrades and older releases
+
+- **Fresh installation:** the checkout includes the script; it works before `./bioaf setup` (no database or
+  secrets needed) and after.
+- **After an update:** `./bioaf update` checks out the new release, which carries the script. Nothing is rerun
+  and nothing runs automatically.
+- **An older release you are not upgrading:** copy the fixed file set from a reviewed bioAF release into a fresh
+  directory outside the checkout, keeping the layout:
+
+  | File | Purpose |
+  | --- | --- |
+  | `scripts/security/crypto_diagnostics.py` | The collector |
+  | `scripts/docker_runtime.py` | The Docker image-store classifier it uses |
+  | `docker/image-inputs.json` | Only for `--client container`: the reviewed probe identity |
+
+  Take the SHA-256 of each file from a trusted copy of that release (for example
+  `git -C <trusted clone> show <tag>:<path> | sha256sum`), not from the copied files. Copy them over your existing
+  SSH or SCP access, check the hashes, and run with `--checkout` pointing at the Installation's checkout:
+
+  ```bash
+  mkdir -m 700 /tmp/bioaf-crypto && cd /tmp/bioaf-crypto   # the copied files go here, same relative paths
+  sha256sum scripts/security/crypto_diagnostics.py scripts/docker_runtime.py
+  python3 scripts/security/crypto_diagnostics.py --checkout ~/bioAF --output ~/crypto-report.json
+  rm -rf /tmp/bioaf-crypto
+  ```
+
+  The report's `collector.files` repeats the hashes it ran from, separately from the checkout revision and the
+  running deployment, so a newer collector inspecting older containers is visible as such.
+
+## Keeping the evidence
+
+Reports contain host names, image identities, certificate fingerprints and library versions; they contain no
+secrets. Keep them with your other operational records, and compare runs by observation time, client identity and
+certificate fingerprint. Record a finding in the inventory only after reviewing it; the collector never edits
+the inventory.
