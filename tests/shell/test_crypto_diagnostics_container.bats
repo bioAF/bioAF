@@ -240,3 +240,18 @@ assert "cleanup" not in rows[8447], rows[8447]'
     [ "$(probe_containers offline-containerd)" = 0 ]
     docker rm -f "$collector" >/dev/null
 }
+
+@test "a caller's verified-TLS Docker settings are kept: a plaintext daemon is refused, not silently used" {
+    mkdir -p "$CRYPTO_WORK/client-certs"
+    run crypto_run --rm --user 65532:65532 --read-only --tmpfs /tmp --network "$CRYPTO_NET" \
+        -e HOME=/tmp -e "DOCKER_HOST=tcp://offline-classic:2375" -e DOCKER_TLS_VERIFY=1 -e DOCKER_CERT_PATH=/certs \
+        -v "$CRYPTO_WORK/client-certs:/certs:ro" \
+        -v "$CRYPTO_WORK/bin/docker:/usr/local/bin/docker:ro" -v "$REPO:/src:ro" \
+        "$(crypto_image classical-client)" python3 -I /src/scripts/security/crypto_diagnostics.py
+    [ "$status" -eq 1 ]
+    printf '%s' "$output" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+assert d["docker"]["engine"] is None, d["docker"]
+assert "docker_unavailable" in d["errors"], d["errors"]
+assert d["serving_containers"] == [], d["serving_containers"]'
+}
