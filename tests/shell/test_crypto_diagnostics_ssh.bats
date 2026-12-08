@@ -11,6 +11,7 @@ REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
 
 setup_file() {
     crypto_fixture_begin
+    crypto_require_images tls-probe-client
     local keys="$CRYPTO_WORK/ssh" image net
     mkdir -p "$keys"
     image="$(crypto_build_sshd)"

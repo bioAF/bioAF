@@ -7,6 +7,7 @@ load crypto_fixture
 
 setup() {
     crypto_fixture_begin
+    crypto_require_images tls-probe-client dind
 }
 
 teardown() {

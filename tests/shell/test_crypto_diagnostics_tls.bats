@@ -11,6 +11,7 @@ REPO="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
 
 setup_file() {
     crypto_fixture_begin
+    crypto_require_images tls-peer tls-probe-client classical-client
     local pki="$CRYPTO_WORK/pki" net peer
     mkdir -p "$pki"
     crypto_pki "$pki"

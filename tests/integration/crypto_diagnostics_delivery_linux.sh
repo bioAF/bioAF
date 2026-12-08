@@ -17,6 +17,7 @@ BATS_TEST_DIRNAME="$REPO/tests/shell"
 source "$REPO/tests/shell/crypto_fixture.bash"
 
 crypto_fixture_begin
+crypto_require_images dind
 trap 'crypto_fixture_end || { echo "FAIL: the Linux host container was not fully removed" >&2; exit 1; }' EXIT
 
 net="$(crypto_network delivery)"

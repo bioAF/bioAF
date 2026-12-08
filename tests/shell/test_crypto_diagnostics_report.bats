@@ -21,7 +21,7 @@ setup() {
     : > "$TEST_DIR/id_fixture"
     printf '[ssh.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLE\n' > "$TEST_DIR/known_hosts"
     printf '#!/bin/bash\ncase "$*" in\n  "info --format {{json .}}") echo "{\\"ServerVersion\\":\\"29.1.2\\",\\"Driver\\":\\"overlay2\\",\\"DriverStatus\\":[],\\"DockerRootDir\\":\\"/var/lib/docker\\"}" ;;\n  "version --format {{.Server.APIVersion}}") echo 1.52 ;;\n  "ps "*) echo "aaa111aaa111|nginx|docker|nginx:1.31.10-alpine" ;;\n  "inspect --format {{.Image}} aaa111aaa111") echo sha256:1111111111111111111111111111111111111111111111111111111111111111 ;;\n  "exec aaa111aaa111 nginx -V") echo "built with OpenSSL 3.5.9 29 Sep 2026" >&2 ;;\n  *) exit 1 ;;\nesac\n' > "$STUBS/docker"
-    chmod +x "$STUBS"/*
+    chmod +x "$STUBS/openssl" "$STUBS/ssh" "$STUBS/docker"  # not the linked system tools
     CHECKOUT="$TEST_DIR/checkout"
     mkdir -p "$CHECKOUT/host-state"
     : > "$CHECKOUT/bioaf"

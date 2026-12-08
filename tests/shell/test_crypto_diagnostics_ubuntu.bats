@@ -13,6 +13,7 @@ RELEASES="22.04 24.04 26.04"
 
 setup_file() {
     crypto_fixture_begin
+    crypto_require_images tls-peer tls-probe-client ubuntu-22.04 ubuntu-24.04 ubuntu-26.04
     local pki="$CRYPTO_WORK/pki" net release
     mkdir -p "$pki"
     crypto_pki "$pki"

@@ -14,6 +14,7 @@ PROBE_INDEX="sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec1
 
 setup_file() {
     crypto_fixture_begin
+    crypto_require_images tls-peer tls-probe-client classical-client dind
     local pki="$CRYPTO_WORK/pki" net store mode name outer peer_id
     mkdir -p "$pki" "$CRYPTO_WORK/bin" "$CRYPTO_WORK/images"
     crypto_pki "$pki"

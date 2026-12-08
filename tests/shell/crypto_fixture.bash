@@ -137,11 +137,23 @@ crypto_network() {
     docker network create "${labels[@]}" "$1-$CRYPTO_RUN_ID" >/dev/null && echo "$1-$CRYPTO_RUN_ID"
 }
 
-# crypto_run <docker run args...>: a fresh labeled container (detached or --rm, as the caller asks).
+# crypto_require_images <name...>: make the named pinned images (fixtures/crypto/images/<name>.ref) present for
+# linux/amd64 before any test output is captured, pulling quietly by digest only what is missing.
+crypto_require_images() {
+    local name ref
+    for name in "$@"; do
+        ref="$(crypto_image "$name")"
+        docker image inspect --platform linux/amd64 "$ref" >/dev/null 2>&1 && continue
+        docker pull -q --platform linux/amd64 "$ref" >/dev/null || { echo "could not pull pinned image $name" >&2; return 1; }
+    done
+}
+
+# crypto_run <docker run args...>: a fresh labeled container (detached or --rm, as the caller asks). Never pulls:
+# images come from crypto_require_images, so pull output can never mix into a test's captured output.
 crypto_run() {
     local labels=()
     mapfile -t labels < <(crypto_labels)
-    docker run "${labels[@]}" --platform linux/amd64 "$@"
+    docker run "${labels[@]}" --platform linux/amd64 --pull=never "$@"
 }
 
 # crypto_remove_images <filter> <what>: remove images built for a run and verify none remains.
