@@ -503,6 +503,88 @@ def inspect_docker(timeout: float, errors: list) -> dict:
     return docker
 
 
+# bioAF's Compose services and the fixed, read-only command that makes each one report the TLS library its own
+# process loads. The database serves only the internal Compose network without TLS.
+SERVING_COMMANDS = {
+    "nginx": ["nginx", "-V"],
+    "backend": ["python", "-I", "-c", "import ssl; print(ssl.OPENSSL_VERSION)"],
+    "notebook-gateway": ["python", "-I", "-c", "import ssl; print(ssl.OPENSSL_VERSION)"],
+    "frontend": ["node", "-p", "process.versions.openssl"],
+    "db": None,
+}
+_CONTAINER_ID = re.compile(r"^[0-9a-f]{12,64}$")
+_IMAGE_NAME = re.compile(r"^[A-Za-z0-9./:@_-]{1,255}$")
+_NGINX_SSL = re.compile(
+    r"^(running|built) with ((?:OpenSSL|LibreSSL|BoringSSL) [0-9][0-9A-Za-z.-]{0,30}(?: [0-9]{1,2} [A-Z][a-z]{2} [0-9]{4})?)\s*$"
+)
+_NODE_SSL = re.compile(r"^[0-9]{1,2}\.[0-9]{1,3}\.[0-9]{1,3}[a-z]?(?:\+[a-z]{1,10})?$")
+
+
+def _serving_library(service: str, output: dict) -> str | None:
+    if service == "nginx":
+        found = {}
+        for line in output["stderr"].splitlines():
+            match = _NGINX_SSL.match(line.strip())
+            if match:
+                found[match.group(1)] = match.group(2)
+        return found.get("running") or found.get("built")
+    text = output["stdout"].strip()
+    if service == "frontend":
+        return f"OpenSSL {text}" if _NODE_SSL.match(text) else None
+    match = _OPENSSL_VERSION.match(text)
+    return match.group(1) if match and match.group(1) == text else None
+
+
+def inspect_serving(docker: dict, timeout: float, errors: list) -> list:
+    """bioAF's running Compose services, each with the TLS library its own process reports."""
+    if not docker.get("present") or not docker.get("engine"):
+        return []
+    listing = run_tool(
+        [
+            "docker",
+            "ps",
+            "--filter",
+            "label=com.docker.compose.service",
+            "--format",
+            '{{.ID}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.project"}}|{{.Image}}',
+        ],
+        timeout,
+    )
+    if listing["state"] != "ok":
+        errors.append("serving_containers_unreadable")
+        return []
+    rows = []
+    for line in listing["stdout"].splitlines()[:50]:
+        parts = line.strip().split("|")
+        if len(parts) != 4 or parts[1] not in SERVING_COMMANDS or not _CONTAINER_ID.match(parts[0]):
+            continue
+        container, service, project, image = parts
+        row = {
+            "service": service,
+            "compose_project": _safe(project),
+            "container": container[:12],
+            "image": image if _IMAGE_NAME.match(image) else None,
+            "image_id": None,
+            "tls_library": None,
+            "source": "not_applicable",
+            "evidence_class": "library_capability",
+            "error": None,
+        }
+        image_id = run_tool(["docker", "inspect", "--format", "{{.Image}}", container], timeout)
+        if image_id["state"] == "ok" and _DIGEST.match(image_id["stdout"].strip()):
+            row["image_id"] = image_id["stdout"].strip()
+        command = SERVING_COMMANDS[service]
+        if command is not None:
+            row["source"] = " ".join(command[:2]) if service == "nginx" else command[0]
+            result = run_tool(["docker", "exec", container] + command, timeout)
+            row["tls_library"] = _serving_library(service, result) if result["state"] == "ok" else None
+            if row["tls_library"] is None:
+                row["error"] = "timeout" if result["state"] == "timeout" else "output_unreadable"
+                errors.append(f"serving_{service.replace('-', '_')}_unreadable")
+        rows.append(row)
+    return rows
+
+
 def _os_release() -> dict:
     fields = {"id": None, "version_id": None}
     try:
@@ -842,6 +924,7 @@ def collect(args: argparse.Namespace) -> dict:
         "docker": inspect_docker(args.timeout, errors),
         "observations": [],
     }
+    report["serving_containers"] = inspect_serving(report["docker"], args.timeout, errors)
     container = prepare_container_client(args, report["docker"]) if "container" in args.client else None
     for target in args.targets:
         for mode in args.client:

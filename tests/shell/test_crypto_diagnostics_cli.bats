@@ -31,6 +31,7 @@ setup() {
     stub docker 'case "$*" in
         "info --format {{json .}}") echo "{\"ServerVersion\":\"29.1.2\",\"Driver\":\"overlayfs\",\"DriverStatus\":[[\"driver-type\",\"io.containerd.snapshotter.v1\"]],\"DockerRootDir\":\"/var/lib/docker\"}" ;;
         "version --format {{.Server.APIVersion}}") echo 1.52 ;;
+        "ps --filter label=com.docker.compose.service --format "*) : ;;
         *) echo "unexpected docker $*" >&2; exit 9 ;;
     esac'
 }
@@ -197,6 +198,7 @@ CASES
     stub docker 'declare -x >> "'"$TEST_DIR"'/docker-env"; case "$*" in
         "info --format {{json .}}") echo "{\"ServerVersion\":\"29.1.2\",\"Driver\":\"overlay2\",\"DriverStatus\":[],\"DockerRootDir\":\"/var/lib/docker\"}" ;;
         "version --format {{.Server.APIVersion}}") echo 1.52 ;;
+        "ps "*) : ;;
     esac'
     EXTRA_ENV="DOCKER_HOST=tcp://daemon.test:2375 BIOAF_JWT_SECRET_KEY=SECRETPW AWS_SECRET_ACCESS_KEY=SECRETPW" diag
     [ "$status" -eq 0 ]
@@ -204,4 +206,64 @@ CASES
     grep -q 'DOCKER_HOST="tcp://daemon.test:2375"' "$TEST_DIR/docker-env"
     run grep -c SECRETPW "$TEST_DIR/docker-env"
     [ "$output" = 0 ]
+}
+
+# serving_stub [nginx -V stderr]: a docker stand-in with bioAF's Compose services running.
+serving_stub() {
+    printf '%s\n' "${1:-built with OpenSSL 3.5.9 29 Sep 2026}" > "$FAKE/nginx-V"
+    stub docker 'case "$*" in
+        "info --format {{json .}}") echo "{\"ServerVersion\":\"29.1.2\",\"Driver\":\"overlay2\",\"DriverStatus\":[],\"DockerRootDir\":\"/var/lib/docker\"}" ;;
+        "version --format {{.Server.APIVersion}}") echo 1.52 ;;
+        "ps --filter label=com.docker.compose.service --format "*)
+            printf "%s\n" "aaa111aaa111|nginx|docker|nginx:1.31.10-alpine@sha256:7fc0" "bbb222bbb222|backend|docker|ghcr.io/bioaf/bioaf-backend:v2026.12.15" \
+                "ccc333ccc333|frontend|docker|ghcr.io/bioaf/bioaf-frontend:v2026.12.15" "ddd444ddd444|db|docker|postgres:16" "eee555eee555|unrelated|other|busybox" ;;
+        "inspect --format {{.Image}} aaa111aaa111") echo sha256:1111111111111111111111111111111111111111111111111111111111111111 ;;
+        "inspect --format {{.Image}} bbb222bbb222") echo sha256:2222222222222222222222222222222222222222222222222222222222222222 ;;
+        "inspect --format {{.Image}} ccc333ccc333") echo sha256:3333333333333333333333333333333333333333333333333333333333333333 ;;
+        "inspect --format {{.Image}} ddd444ddd444") echo sha256:4444444444444444444444444444444444444444444444444444444444444444 ;;
+        "exec aaa111aaa111 nginx -V") printf "nginx version: nginx/1.31.10\n" >&2; cat "'"$FAKE"'/nginx-V" >&2 ;;
+        "exec bbb222bbb222 python -I -c import ssl; print(ssl.OPENSSL_VERSION)") echo "OpenSSL 3.5.9 29 Sep 2026" ;;
+        "exec ccc333ccc333 node -p process.versions.openssl") echo "3.5.9" ;;
+        *) echo "unexpected docker $*" >&2; exit 9 ;;
+    esac'
+}
+
+service() { printf '%s' "$output" | python3 -c 'import json,sys
+rows=[r for r in json.load(sys.stdin)["serving_containers"] if r["service"]==sys.argv[1]]
+v=rows[0] if rows else None
+for k in sys.argv[2].split(".") if v is not None else []: v=v[k]
+print(json.dumps(v) if isinstance(v,(dict,list)) else v)' "$1" "$2"; }
+
+@test "running bioAF services report the TLS library their own process loads, by fixed read-only commands" {
+    serving_stub
+    diag
+    [ "$status" -eq 0 ]
+    [ "$(service nginx tls_library)" = "OpenSSL 3.5.9 29 Sep 2026" ]
+    [ "$(service nginx source)" = "nginx -V" ]
+    [ "$(service nginx image_id)" = sha256:1111111111111111111111111111111111111111111111111111111111111111 ]
+    [ "$(service nginx evidence_class)" = library_capability ]
+    [ "$(service backend tls_library)" = "OpenSSL 3.5.9 29 Sep 2026" ]
+    [ "$(service backend image)" = ghcr.io/bioaf/bioaf-backend:v2026.12.15 ]
+    [ "$(service frontend tls_library)" = "OpenSSL 3.5.9" ]
+    [ "$(service db tls_library)" = None ]
+    [ "$(service db source)" = not_applicable ]
+    [ "$(service unrelated service)" = None ]
+    run grep -E 'exec ddd444ddd444|eee555eee555' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "a library nginx loads at run time wins over the one it was built with" {
+    serving_stub "$(printf 'built with OpenSSL 3.5.9 29 Sep 2026\nrunning with OpenSSL 3.5.10 1 Jan 2027')"
+    diag
+    [ "$(service nginx tls_library)" = "OpenSSL 3.5.10 1 Jan 2027" ]
+}
+
+@test "a serving container that cannot be read is a partial result, never another process's library" {
+    serving_stub "garbage"
+    diag
+    [ "$status" -eq 1 ]
+    [ "$(service nginx tls_library)" = None ]
+    [ "$(service nginx error)" = output_unreadable ]
+    [[ "$(field errors)" == *serving_nginx_unreadable* ]]
+    [ "$(service backend tls_library)" = "OpenSSL 3.5.9 29 Sep 2026" ]
 }

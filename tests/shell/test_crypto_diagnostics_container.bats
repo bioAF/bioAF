@@ -36,7 +36,9 @@ setup_file() {
             peer_id="$(crypto_in_dind "$name" load -q < "$CRYPTO_WORK/images/tls-peer.tar" | sed -n 's/^Loaded image ID: //p')"
             [ -n "$peer_id" ] || { echo "the nginx archive did not load into $name" >&2; return 1; }
             printf '%s' "$peer_id" > "$CRYPTO_WORK/peer-$name.id"
+            # Labeled like bioAF's Compose nginx, so the collector inspects it as a serving container.
             crypto_in_dind "$name" run -d --platform linux/amd64 --pull=never -p 8443:8443 -v /pki:/pki:ro \
+                --label com.docker.compose.service=nginx --label com.docker.compose.project=docker \
                 "$peer_id" nginx -c /pki/nginx.conf -g 'daemon off;' >/dev/null
         done
     done
@@ -82,6 +84,20 @@ probe_containers() { crypto_in_dind "$1" ps -aq --filter label=bioaf.diagnostics
         [ "$(row host status)" = classical_observed ]
         [ "$(pulls "offline-$store")" = "$before" ]
         [ "$(probe_containers "offline-$store")" = 0 ]
+    done
+}
+
+@test "a running nginx service reports the OpenSSL its own process loads" {
+    local store
+    for store in $STORES; do
+        diag "offline-$store" --client host
+        [ "$status" -eq 0 ] || { echo "$store: $output"; return 1; }
+        printf '%s' "$output" | python3 -c 'import json,sys
+rows=[r for r in json.load(sys.stdin)["serving_containers"] if r["service"]=="nginx"]
+assert len(rows)==1, rows
+assert rows[0]["tls_library"].startswith("OpenSSL 3.5.9"), rows[0]
+assert rows[0]["source"]=="nginx -V", rows[0]
+assert rows[0]["image_id"].startswith("sha256:"), rows[0]'
     done
 }
 
