@@ -6,6 +6,8 @@ group finally negotiated. Group names are normalized by their IANA code point, s
 and the summary's `X25519` compare equal. Exits non-zero when the output holds no handshake at all.
 """
 
+from __future__ import annotations
+
 import json
 import re
 import sys
