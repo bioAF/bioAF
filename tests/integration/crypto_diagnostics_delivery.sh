@@ -90,6 +90,11 @@ SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
 BIOAF_ENCRYPTION_KEYS=$(python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
 BIOAF_IMAGE_TAG=$OLD_TAG
 ENV
+# A throwaway self-signed certificate, as install.sh makes for an installation without one, so nginx serves.
+mkdir -p "$A/docker/certs"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj "/CN=localhost" \
+    -keyout "$A/docker/certs/tls.key" -out "$A/docker/certs/tls.crt" >/dev/null 2>&1 || fail "no test certificate"
+chmod 600 "$A/docker/certs/tls.key"
 (cd "$A" && ./bioaf start > "$WORK/start.log" 2>&1 || true)
 for attempt in 1 2 3 4 5 6; do
     (cd "$A" && ./bioaf migrate > "$WORK/migrate.log" 2>&1) && break
@@ -144,6 +149,7 @@ services = {row["service"]: row for row in report["serving_containers"] if row["
 assert services["nginx"]["tls_library"].startswith("OpenSSL 3.5"), services.get("nginx")
 assert services["backend"]["tls_library"].startswith("OpenSSL 3.5"), services.get("backend")
 assert services["db"]["source"] == "not_applicable", services.get("db")
+assert report["errors"] == [] and report["completeness"] == "complete", report["errors"]
 assert report["observations"] == [], report["observations"]
 PY
 
