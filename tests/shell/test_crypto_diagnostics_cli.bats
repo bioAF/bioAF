@@ -397,3 +397,21 @@ PY
     [ "$(field observations.0.certificate_error)" = leaf_unreadable ]
     [ "$(field observations.0.peer_leaf_sha256)" = None ]
 }
+
+@test "malformed probe metadata is a sanitized metadata error that keeps the other observations" {
+    stub openssl 'case "$1" in version) echo "OpenSSL 3.5.9 29 Sep 2026" ;; list) echo MLKEM768 ;; s_client) cat "'"$REPO"'/tests/shell/fixtures/crypto/s_client/hybrid.out" ;; esac'
+    local meta
+    for meta in '[]' '{"images": null}' '{"images": "x"}' '{"images": [7, null]}' \
+        '{"images": [{"name": "tls-probe-client", "reference": 5, "identities": []}]}' \
+        '{"images": [{"name": "tls-probe-client", "reference": "a:b@sha256:0", "identities": {"local_ids": "x"}}]}' 'null' '"text"'; do
+        printf '%s' "$meta" > "$TEST_DIR/meta.json"
+        diag --tls-target probe.test:443 --client host --client container --image-metadata "$TEST_DIR/meta.json"
+        [ "$status" -eq 1 ] || { echo "$meta: $status $output"; return 1; }
+        printf '%s' "$output" | python3 -c 'import json,sys
+d=json.load(sys.stdin)
+rows={o["client"]["mode"]: o for o in d["observations"]}
+assert rows["host"]["status"] == "hybrid_observed", rows["host"]
+assert rows["container"]["error"] in ("probe_metadata_invalid", "probe_metadata_missing"), rows["container"]
+assert d["completeness"] == "partial"' || { echo "metadata: $meta"; return 1; }
+    done
+}

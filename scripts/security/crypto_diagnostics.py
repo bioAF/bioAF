@@ -778,7 +778,10 @@ def load_probe_metadata(path: str) -> dict:
             data = json.load(handle)
     except (OSError, ValueError):
         raise ProbeUnavailable("probe_metadata_missing") from None
-    entries = [e for e in data.get("images", []) if isinstance(e, dict) and e.get("name") == PROBE_ENTRY]
+    images = data.get("images") if isinstance(data, dict) else None
+    if not isinstance(images, list):
+        raise ProbeUnavailable("probe_metadata_invalid")
+    entries = [e for e in images if isinstance(e, dict) and e.get("name") == PROBE_ENTRY]
     if len(entries) != 1:
         raise ProbeUnavailable("probe_metadata_missing")
     entry = entries[0]
@@ -801,7 +804,7 @@ def load_probe_metadata(path: str) -> dict:
             ok = ok and kind in _KINDS.get(store, ()) and bool(_DIGEST.match(local_id))
             ok = ok and {"config": local_id == config, "index": local_id == index}.get(kind, True)
             ok = ok and (kind != "manifest" or local_id == manifest)
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, AttributeError):
         ok = False
     if not ok:
         raise ProbeUnavailable("probe_metadata_invalid")
