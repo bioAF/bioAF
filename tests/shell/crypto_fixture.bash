@@ -34,7 +34,17 @@ crypto_owner_ended() {
     local host="$1" pid="$2"
     [ "$host" = "$(_crypto_host)" ] || [ "$host" = "$(crypto_host_id)" ] || return 1
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    ! kill -0 "$pid" 2>/dev/null
+    # Only "no such process" means ended. kill -0 also fails when the process exists but belongs to someone
+    # else (permission denied); that, and any other uncertainty, keeps the resources.
+    python3 -I -c '
+import os, sys
+try:
+    os.kill(int(sys.argv[1]), 0)
+except ProcessLookupError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+sys.exit(1)' "$pid"
 }
 
 # _crypto_query <kind> <filter>: ids of matching containers, networks or volumes. Fails if Docker cannot answer:
