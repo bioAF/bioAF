@@ -93,13 +93,22 @@ The collector reports what the client's default offer negotiated. To check that 
 group, offer the classical group first from an OpenSSL 3.5 client; it then sends only an `X25519` key share:
 
 ```bash
-openssl s_client -connect bioaf.example.org:443 -groups X25519:X25519MLKEM768 -verify_return_error \
-    -verify_hostname bioaf.example.org -msg </dev/null 2>&1 | grep -E "ServerHello|Negotiated TLS1.3 group|Peer Temp Key"
+host=bioaf.example.org port=443
+out="$(timeout 20 openssl s_client -connect "$host:$port" -groups X25519:X25519MLKEM768 -verify_return_error \
+    -verify_hostname "$host" -msg </dev/null 2>&1)"; status=$?
+echo "openssl exit status: $status"
+printf '%s\n' "$out" | grep -E "ServerHello|^Verification|Negotiated TLS1.3 group|Peer Temp Key"
 ```
 
-Two ServerHello lines (the first is the server's retry request) followed by
+The result counts only if the exit status is `0` and the output includes `Verification: OK`. Status `124` means the
+handshake did not finish within 20 seconds; any other non-zero status, or a `Verification error` line, means the
+connection failed or the certificate did not verify, so nothing about the key exchange can be concluded. Never
+retry with verification disabled.
+
+For a verified connection, two ServerHello lines (the first is the server's retry request) followed by
 `Negotiated TLS1.3 group: X25519MLKEM768` mean the server asked for and got the hybrid share. One ServerHello and
-`Peer Temp Key: X25519` means it accepted the classical share. Repeat for `:8443`.
+`Peer Temp Key: X25519` means it accepted the classical share. Repeat with `port=8443`. The output is kept in a
+shell variable, not a file, because it includes session details.
 
 ### Trust
 
