@@ -6942,6 +6942,35 @@
         "title": "EnforceHttpsResponse",
         "type": "object"
       },
+      "EnrollmentCompleteRequest": {
+        "additionalProperties": false,
+        "description": "Public values the provider's approval returned (the portal addresses).",
+        "properties": {
+          "admin_portal_url": {
+            "title": "Admin Portal Url",
+            "type": "string"
+          },
+          "portal_url": {
+            "title": "Portal Url",
+            "type": "string"
+          },
+          "provider": {
+            "enum": [
+              "aws",
+              "gcp"
+            ],
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "portal_url",
+          "admin_portal_url"
+        ],
+        "title": "EnrollmentCompleteRequest",
+        "type": "object"
+      },
       "EnvironmentCreateRequest": {
         "properties": {
           "description": {
@@ -9791,6 +9820,62 @@
           }
         },
         "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "HostRequestAccepted": {
+        "properties": {
+          "requested": {
+            "title": "Requested",
+            "type": "string"
+          }
+        },
+        "required": [
+          "requested"
+        ],
+        "title": "HostRequestAccepted",
+        "type": "object"
+      },
+      "HostStatusResponse": {
+        "properties": {
+          "age_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Age Seconds"
+          },
+          "report": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report"
+          },
+          "state": {
+            "enum": [
+              "current",
+              "stale",
+              "unknown"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "report",
+          "age_seconds"
+        ],
+        "title": "HostStatusResponse",
         "type": "object"
       },
       "ImpactPipelineRun": {
@@ -26738,6 +26823,25 @@
         "title": "UpdateStatusResponse",
         "type": "object"
       },
+      "UpdatesOwnerRequest": {
+        "additionalProperties": false,
+        "description": "Who manages the host's automatic security-update configuration.",
+        "properties": {
+          "owner": {
+            "enum": [
+              "bioaf",
+              "organization"
+            ],
+            "title": "Owner",
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner"
+        ],
+        "title": "UpdatesOwnerRequest",
+        "type": "object"
+      },
       "UpgradeHistoryItem": {
         "properties": {
           "completed_at": {
@@ -36175,6 +36279,210 @@
         "summary": "System Status",
         "tags": [
           "health"
+        ]
+      }
+    },
+    "/api/host-maintenance/enrollment": {
+      "get": {
+        "operationId": "get_enrollment_api_host_maintenance_enrollment_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Enrollment",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/enrollment/complete": {
+      "post": {
+        "description": "The approval returned: publish the portal address to the host and ask the agent to enroll.",
+        "operationId": "complete_enrollment_api_host_maintenance_enrollment_complete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrollmentCompleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRequestAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Complete Enrollment",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/enrollment/start": {
+      "post": {
+        "description": "Ask the host for the agent key and return the provider's one-time approval page.",
+        "operationId": "start_enrollment_api_host_maintenance_enrollment_start_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Start Enrollment",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/notice": {
+      "get": {
+        "description": "The maintenance notice every signed-in user sees while host maintenance holds admission.",
+        "operationId": "get_notice_api_host_maintenance_notice_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Notice",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/readiness": {
+      "get": {
+        "description": "What would block host maintenance now: each category clear, blocking (with items) or unknown.",
+        "operationId": "get_readiness_api_host_maintenance_readiness_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Readiness",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/status": {
+      "get": {
+        "operationId": "get_host_status_api_host_maintenance_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Host Status",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/status/refresh": {
+      "post": {
+        "operationId": "refresh_host_status_api_host_maintenance_status_refresh_post",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRequestAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Refresh Host Status",
+        "tags": [
+          "host-maintenance"
+        ]
+      }
+    },
+    "/api/host-maintenance/updates-owner": {
+      "put": {
+        "operationId": "put_updates_owner_api_host_maintenance_updates_owner_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatesOwnerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostRequestAccepted"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Updates Owner",
+        "tags": [
+          "host-maintenance"
         ]
       }
     },

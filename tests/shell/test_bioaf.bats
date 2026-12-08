@@ -1277,6 +1277,28 @@ STUB
     [[ "$output" != *"All services started"* ]]
 }
 
+@test "start brings host maintenance up to date best-effort, and starts services even if that fails" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"; mkdir -p "$tmp/host-state"
+    stubs="DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'; ensure_pinned_image_tag() { :; }; ensure_backups_dir() { :; }; wait_for_db() { :; }; cmd_status() { :; }; sleep() { :; }; ensure_cloud_logging() { :; }; ensure_update_agent() { :; }"
+    run env FAKE_LOG="$tmp/log" bash -c "source '$BIOAF_SCRIPT' >/dev/null; $stubs
+        ensure_host_maintenance() { echo \"host_maintenance \$*\" >> '$tmp/log'; return 1; }; cmd_start"
+    [ "$status" -eq 0 ]
+    grep -qx 'host_maintenance --best-effort' "$tmp/log"
+    [ "$(grep -E '^(host_maintenance|up)' "$tmp/log" | head -1 | cut -d' ' -f1)" = host_maintenance ]
+    grep -q '^up' "$tmp/log"
+}
+
+@test "host maintenance does nothing on a host without systemd" {
+    tmp="$(mktemp -d)"
+    run env PATH="/usr/bin:/bin" bash -c "source '$BIOAF_SCRIPT' >/dev/null; SCRIPT_DIR='$tmp'
+        command() { [ \"\$2\" = systemctl ] && return 1; builtin command \"\$@\"; }
+        host_os_policy_reconcile() { echo reconcile; }; host_os_publish_status() { echo publish; }
+        ensure_host_maintenance --best-effort"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *reconcile* ]]
+    [[ "$output" != *publish* ]]
+}
+
 @test "start resumes a backend left frozen by an update that was killed, before starting services" {
     tmp="$(mktemp -d)"; make_fake_dc "$tmp"; mkdir -p "$tmp/host-state"
     stubs="DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'; ensure_pinned_image_tag() { :; }; ensure_backups_dir() { :; }; wait_for_db() { :; }; cmd_status() { :; }; sleep() { :; }; ensure_cloud_logging() { :; }; ensure_update_agent() { :; }"

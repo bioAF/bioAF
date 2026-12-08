@@ -1,0 +1,26 @@
+[Unit]
+Description=bioAF Host Maintenance Agent
+Documentation=https://github.com/bioAF/bioAF
+# Not tied to Docker: after an OS upgrade this agent must run even if Docker does not, to report and to
+# continue or recover the maintenance operation.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# __BIOAF_DIR__ is replaced during installation with the actual repo path
+ExecStart=/usr/bin/env python3 -I __BIOAF_DIR__/scripts/host_maintenance_agent.py run __BIOAF_DIR__
+WorkingDirectory=__BIOAF_DIR__
+Restart=always
+RestartSec=10
+
+# Run as the user who owns the repo (set during installation)
+User=__BIOAF_USER__
+Group=__BIOAF_GROUP__
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bioaf-host-maintenance
+
+[Install]
+WantedBy=multi-user.target

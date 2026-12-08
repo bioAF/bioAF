@@ -1,0 +1,117 @@
+{
+  "Comment": "bioAF host maintenance coordinator (dec-sec step 00). Standard workflow, dedicated maintenance execution role. One execution per maintenance operation: invoke the portal's tick every 30 seconds until the operation is finished; all decisions live in the portal's state machine. If it gives up, it reports that first so the operation is resumable.",
+  "StartAt": "Init",
+  "States": {
+    "Init": {
+      "Type": "Pass",
+      "Parameters": {
+        "operation_id.$": "$.operation_id",
+        "attempt.$": "$.attempt",
+        "ticks": 0
+      },
+      "Next": "Tick"
+    },
+    "Tick": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CoordinatorFunctionArn}",
+        "Payload": {
+          "operation_id.$": "$.operation_id",
+          "attempt.$": "$.attempt"
+        }
+      },
+      "ResultSelector": {
+        "done.$": "$.Payload.done",
+        "state.$": "$.Payload.state"
+      },
+      "ResultPath": "$.answer",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 6,
+          "BackoffRate": 2.0,
+          "MaxDelaySeconds": 120
+        }
+      ],
+      "Next": "Count",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "ReportFailure"
+        }
+      ]
+    },
+    "Count": {
+      "Type": "Pass",
+      "Parameters": {
+        "operation_id.$": "$.operation_id",
+        "attempt.$": "$.attempt",
+        "answer.$": "$.answer",
+        "ticks.$": "States.MathAdd($.ticks, 1)"
+      },
+      "Next": "Finished"
+    },
+    "Finished": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.answer.done",
+          "BooleanEquals": true,
+          "Next": "Done"
+        },
+        {
+          "Variable": "$.ticks",
+          "NumericGreaterThanEquals": 5000,
+          "Next": "ReportFailure"
+        }
+      ],
+      "Default": "Wait"
+    },
+    "Wait": {
+      "Type": "Wait",
+      "Seconds": 30,
+      "Next": "Tick"
+    },
+    "Done": {
+      "Type": "Succeed"
+    },
+    "TooLong": {
+      "Type": "Fail",
+      "Error": "CoordinatorStopped",
+      "Cause": "The maintenance coordinator stopped before the operation finished; it was reported so the operation can be resumed or restored."
+    },
+    "ReportFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Comment": "The coordinator is giving up: mark the operation as having no coordinator so it can be resumed or restored over.",
+      "Parameters": {
+        "FunctionName": "${CoordinatorFunctionArn}",
+        "Payload": {
+          "operation_id.$": "$.operation_id",
+          "attempt.$": "$.attempt",
+          "failed": true
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 10,
+          "BackoffRate": 2.0,
+          "MaxDelaySeconds": 300
+        }
+      ],
+      "Next": "TooLong"
+    }
+  }
+}

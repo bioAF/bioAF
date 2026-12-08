@@ -1,0 +1,4 @@
+// bioAF host update policy (dec-sec step 00): refresh package lists and run unattended security
+// updates daily. Overrides the distribution's 20auto-upgrades by sorting later.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";

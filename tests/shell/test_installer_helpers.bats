@@ -281,3 +281,18 @@ loader() {
         [ "$status" -eq 0 ]
     done
 }
+
+@test "install-gcp.sh describes the VM it will create with the supported Ubuntu release" {
+    answers n
+    run_installer file install-gcp.sh
+    reached install-gcp.sh
+    [[ "$output" == *"Ubuntu 26.04 LTS"* ]]
+    [[ "$output" != *"22.04"* ]]
+}
+
+@test "piped install-gcp.sh downloads the host policy helper like its other helpers" {
+    answers n
+    run_installer piped install-gcp.sh
+    reached install-gcp.sh
+    grep -q '^curl https://raw.githubusercontent.com/bioAF/bioAF/main/installer/host_os_policy.sh$' "$CALL_LOG"
+}

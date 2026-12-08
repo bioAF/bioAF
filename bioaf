@@ -70,6 +70,17 @@ if [ -f "$SCRIPT_DIR/installer/tls.sh" ]; then
     # shellcheck source=installer/tls.sh
     source "$SCRIPT_DIR/installer/tls.sh"
 fi
+# The supported Ubuntu host policy and host OS maintenance commands (dec-sec step 00).
+if [ -f "$SCRIPT_DIR/installer/host_os_policy.sh" ] && [ -f "$SCRIPT_DIR/installer/host_os.sh" ]; then
+    # shellcheck source=installer/host_os_policy.sh
+    source "$SCRIPT_DIR/installer/host_os_policy.sh"
+    # shellcheck source=installer/host_os.sh
+    source "$SCRIPT_DIR/installer/host_os.sh"
+    if [ -f "$SCRIPT_DIR/installer/host_maintenance_steps.sh" ]; then
+        # shellcheck source=installer/host_maintenance_steps.sh
+        source "$SCRIPT_DIR/installer/host_maintenance_steps.sh"
+    fi
+fi
 # The host I/O program shared with the update agent, read now so an update that checks out another
 # release keeps using the code this process started with.
 HOST_IO_PY="$(cat "$SCRIPT_DIR/scripts/update_host_io.py" 2>/dev/null || true)"
@@ -583,6 +594,7 @@ cmd_setup() {
     # re-exec under `sg docker` to activate docker-group membership, every flag
     # (--prefill, --local-build, --version, --verbose) must survive the hop.
     local -a _setup_args=("$@")
+    refuse_during_host_maintenance "set up" || exit 1
 
     # Parse flags
     local setup_version=""
@@ -743,6 +755,10 @@ for v in cfg.get('volumes', {}).values():
     # After any checkout, so the unit and agent code installed are the ones
     # that will run (this script's own functions render the checked-out template).
     step "Configure update agent (idempotent)" -- ensure_update_agent
+    # Automatic security updates (bioAF-managed unless the host has its own settings) and host status for
+    # Settings > Host Maintenance (dec-sec step 00). Serving does not depend on it.
+    # A warning only: bioAF shows what is missing under Settings > Host Maintenance.
+    maybe_step "Configure automatic security updates and host status (idempotent)" -- ensure_host_maintenance
 
     # One deployment operation at a time, from here until setup exits (installer/deployments.sh).
     deploy_begin setup "${setup_version:+v$setup_version}" || exit $?
@@ -909,10 +925,39 @@ refuse_during_key_recovery() {
     return 1
 }
 
+host_maintenance_state() {
+    # The host maintenance journal (dec-sec step 00): none | completed | active <id> <phase> | damaged.
+    # No journal needs no python3, so commands keep their own interpreter checks and messages.
+    if [ ! -e "$SCRIPT_DIR/host-state/os-upgrade.json" ] && [ ! -L "$SCRIPT_DIR/host-state/os-upgrade.json" ]; then
+        echo none
+        return 0
+    fi
+    [ -n "$HOST_IO_PY" ] || { echo damaged; return 0; }
+    python3 -I -c "$HOST_IO_PY" maintenance-state "$SCRIPT_DIR" 2>/dev/null || echo damaged
+}
+
+refuse_during_host_maintenance() {
+    # refuse_during_host_maintenance <verb>: while a maintenance operation owns the host, nothing else
+    # starts, updates or rebuilds bioAF. The operation itself passes its ID in BIOAF_MAINTENANCE_OPERATION.
+    local state operation phase
+    read -r state operation phase <<< "$(host_maintenance_state)"
+    case "$state" in
+        none | completed) return 0 ;;
+        active)
+            [ -n "${BIOAF_MAINTENANCE_OPERATION:-}" ] && [ "$BIOAF_MAINTENANCE_OPERATION" = "$operation" ] && return 0
+            red "Host maintenance is in progress (${phase//_/ }), so nothing was $1."
+            ;;
+        *) red "Host maintenance records on this server could not be read, so nothing was $1." ;;
+    esac
+    red "Follow the maintenance in bioAF's maintenance portal or Settings > Host Maintenance; it restarts bioAF when it finishes."
+    return 1
+}
+
 cmd_start() {
     host_python_require || exit 1
     lifecycle_lock started || exit 1
     refuse_during_key_recovery || exit 1
+    refuse_during_host_maintenance started || exit 1
     if [ -e "$(release_unknown_marker)" ]; then
         # An interrupted update resumed a backend whose release could not be read; starting with the
         # pinned release could replace it, and any older work node keys it holds, without the update gate.
@@ -934,6 +979,10 @@ cmd_start() {
         red "ERROR: Could not configure Cloud Logging collection; services were not started."
         exit 1
     fi
+
+    # Host maintenance (dec-sec step 00): update policy where bioAF owns it and a fresh host status. Never
+    # waits on APT, never prompts, and a problem only warns: serving does not depend on it.
+    ensure_host_maintenance --best-effort || true
 
     # The update agent is not needed to serve, so a problem with it is reported and start continues.
     if ! ensure_update_agent; then
@@ -1033,6 +1082,7 @@ cmd_restart() {
     host_python_require || exit 1
     lifecycle_lock restarted || exit 1
     refuse_during_key_recovery || exit 1
+    refuse_during_host_maintenance restarted || exit 1
     cmd_stop
     echo ""
     cmd_start
@@ -1413,6 +1463,8 @@ deploy_begin() {
         red "ERROR: Could not take the deployment lock (host-state/deployment.lock)."
         return "$status"
     fi
+    # Checked again now that the lock is held: maintenance takes the same lock to begin, so this is atomic.
+    refuse_during_host_maintenance changed || return "$DEPLOY_BUSY"
     _BIOAF_DEPLOY_LOCK_HELD=1
     if earlier="$(deploy_interrupted)"; then
         yellow "An earlier $earlier did not finish; this $1 replaces it."
@@ -1698,6 +1750,8 @@ cmd_release_stale_update_gate() {
     if [ -e "$(release_unknown_marker)" ]; then return 0; fi
     # An unfinished keyring recovery stopped the backend on purpose; only ./bioaf recover-encryption-keys restarts it.
     if [ -e "$(key_recovery_marker)" ]; then return 0; fi
+    # A maintenance operation stopped the services on purpose and restarts them itself (dec-sec step 00).
+    case "$(host_maintenance_state)" in none | completed) ;; *) return 0 ;; esac
     (
         DEPLOY_LOCK_WAIT=0
         deploy_lock >/dev/null 2>&1 || exit 0
@@ -1846,6 +1900,8 @@ update_work_node_gate() {
 
 cmd_update() {
     host_python_require || exit 1
+    # A maintenance operation owns the host: busy, so the update agent keeps the request for later.
+    refuse_during_host_maintenance updated || exit "$DEPLOY_BUSY"
     local target_version="${1:-}"
     local current_version
     # Use the running container's image tag, NOT the on-disk pyproject.toml.
@@ -2081,6 +2137,7 @@ cmd_update() {
 }
 
 cmd_build() {
+    refuse_during_host_maintenance built || exit 1
     # `build` is the local-dev counterpart to `update` -- it produces a new
     # image at the worktree's version and pins it as the deployed tag, so the
     # next `start`/`restart` runs that build instead of whatever was there
@@ -2225,6 +2282,7 @@ encryption_keys_lock() {
     fi
     [ "$status" = 0 ] || return 1
     _BIOAF_DEPLOY_LOCK_HELD=1
+    refuse_during_host_maintenance changed || return 1
 }
 
 activate_encryption_keys() {
@@ -2788,6 +2846,16 @@ case "$command" in
     contain-notebook-exposure) cmd_contain_notebook_exposure "$@" ;;
     tls-install-uploaded) cmd_tls_install_uploaded ;;
     reset-install-metrics-identity) cmd_reset_install_metrics_identity "$@" ;;
+    # Host OS status and maintenance steps (dec-sec step 00), run by bioAF's agents; not in help.
+    host-os) cmd_host_os "$@" ;;
+    # Host step setup, start and the target's install.sh run during any release's update (dec-sec step 00).
+    ensure-host-maintenance) ensure_host_maintenance ;;
+    # Fixed update-agent operations the backend may request (dec-sec step 00).
+    host-os-status) host_python_require && host_os_publish_status ;;
+    host-updates-by-bioaf) host_updates_by bioaf ;;
+    host-updates-by-organization) host_updates_by organization ;;
+    host-maintenance-keygen) host_maintenance_agent keygen ;;
+    host-maintenance-enroll) host_maintenance_agent enroll ;;
     help|-h|--help) cmd_help ;;
     *)
         red "Unknown command: $command"
