@@ -90,10 +90,13 @@ SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
 BIOAF_ENCRYPTION_KEYS=$(python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
 BIOAF_IMAGE_TAG=$OLD_TAG
 ENV
-(cd "$A" && ./bioaf start >/dev/null 2>&1 || true)
+(cd "$A" && ./bioaf start > "$WORK/start.log" 2>&1 || true)
 for attempt in 1 2 3 4 5 6; do
-    (cd "$A" && ./bioaf migrate >/dev/null 2>&1) && break
-    [ "$attempt" = 6 ] && fail "could not install $OLD_TAG"
+    (cd "$A" && ./bioaf migrate > "$WORK/migrate.log" 2>&1) && break
+    if [ "$attempt" = 6 ]; then
+        tail -n 30 "$WORK/start.log" "$WORK/migrate.log" >&2 || true
+        fail "could not install $OLD_TAG"
+    fi
     sleep 5
 done
 dc "$A" restart backend >/dev/null 2>&1
