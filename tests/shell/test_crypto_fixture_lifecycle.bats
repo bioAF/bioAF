@@ -53,3 +53,49 @@ volumes_of() { docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}
     docker inspect "$live" >/dev/null
     kill "$holder"
 }
+
+# with_failing_docker <command...>: run a fixture function with a docker CLI whose every call fails.
+with_failing_docker() {
+    local stubs="$CRYPTO_WORK/failing-bin"
+    mkdir -p "$stubs"
+    printf '#!/bin/bash\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n' > "$stubs/docker"
+    chmod +x "$stubs/docker"
+    run env PATH="$stubs:$PATH" bash -c 'source "$1"; shift; "$@"' _ "$BATS_TEST_DIRNAME/crypto_fixture.bash" "$@"
+}
+
+@test "cleanup that cannot query Docker is unverified and fails, never reported clean" {
+    with_failing_docker env CRYPTO_RUN_ID="$CRYPTO_RUN_ID" CRYPTO_WORK="$CRYPTO_WORK/never" bash -c \
+        'source "'"$BATS_TEST_DIRNAME"'/crypto_fixture.bash"; crypto_fixture_end'
+    [ "$status" -ne 0 ]
+    [[ "$output" == *unverified* ]]
+}
+
+@test "stale cleanup that cannot query Docker fails rather than finding nothing" {
+    with_failing_docker crypto_remove_stale
+    [ "$status" -ne 0 ]
+    [[ "$output" == *unverified* ]]
+}
+
+@test "a run's ownership is decided by host and process: another host's run is never stale here" {
+    run bash -c 'source "$1"; crypto_owner_ended "some-other-host" 999999' _ "$BATS_TEST_DIRNAME/crypto_fixture.bash"
+    [ "$status" -ne 0 ]
+    run bash -c 'source "$1"; crypto_owner_ended "$(crypto_host_id)" 999999' _ "$BATS_TEST_DIRNAME/crypto_fixture.bash"
+    [ "$status" -eq 0 ]
+    run bash -c 'source "$1"; crypto_owner_ended "$(crypto_host_id)" "$$"' _ "$BATS_TEST_DIRNAME/crypto_fixture.bash"
+    [ "$status" -ne 0 ]
+}
+
+@test "a delivery run from another host is never removed as stale, and an ended one from this host is" {
+    local other="decsec01d-0000aaaa-999999-1" mine
+    mine="decsec01d-$(crypto_host_id)-999999-2"
+    docker volume create --label "com.docker.compose.project=$other" "${other}_pgdata" >/dev/null
+    docker volume create --label "com.docker.compose.project=$mine" "${mine}_pgdata" >/dev/null
+    run bash -c 'source "$1"; crypto_remove_stale_delivery_runs' _ "$BATS_TEST_DIRNAME/crypto_fixture.bash"
+    docker volume inspect "${other}_pgdata" >/dev/null
+    local kept=$?
+    docker volume rm "${other}_pgdata" >/dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$kept" -eq 0 ]
+    run docker volume inspect "${mine}_pgdata"
+    [ "$status" -ne 0 ]
+}

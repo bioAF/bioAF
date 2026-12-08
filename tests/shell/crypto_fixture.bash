@@ -25,13 +25,35 @@ crypto_require_docker() {
 
 _crypto_host() { hostname 2>/dev/null || uname -n; }
 
-# _crypto_owned <kind> [filter]: ids of owned resources (containers, networks or volumes).
-_crypto_owned() {
-    local kind="$1" filter="${2:-label=bioaf.test.owner=$CRYPTO_OWNER}"
+# crypto_host_id: a short stable id of this host, for names that cannot carry labels (Compose projects).
+crypto_host_id() { _crypto_host | python3 -I -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.read().strip().encode()).hexdigest()[:8])'; }
+
+# crypto_owner_ended <host or host id> <pid>: true only for a run started on this host whose process has ended.
+# A run from another host (a shared or remote daemon) is never treated as ended here.
+crypto_owner_ended() {
+    local host="$1" pid="$2"
+    [ "$host" = "$(_crypto_host)" ] || [ "$host" = "$(crypto_host_id)" ] || return 1
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    ! kill -0 "$pid" 2>/dev/null
+}
+
+# _crypto_query <kind> <filter>: ids of matching containers, networks or volumes. Fails if Docker cannot answer:
+# an unanswered query is never "nothing there".
+_crypto_query() {
+    local kind="$1" filter="$2"
     case "$kind" in
         container) docker ps -aq --filter "$filter" ;;
         network) docker network ls -q --filter "$filter" ;;
         volume) docker volume ls -q --filter "$filter" ;;
+        *) return 2 ;;
+    esac
+}
+
+_crypto_remove() {
+    case "$1" in
+        container) docker rm -f -v "$2" >/dev/null 2>&1 ;;
+        network) docker network rm "$2" >/dev/null 2>&1 ;;
+        volume) docker volume rm "$2" >/dev/null 2>&1 ;;
     esac
 }
 
@@ -39,26 +61,47 @@ _crypto_label() {
     docker "$1" inspect --format "{{ index .${2} \"$3\" }}" "$4" 2>/dev/null
 }
 
-# crypto_remove_stale: remove owned leftovers from runs on this host whose process has ended.
+# crypto_remove_matching <filter> <what>: remove every container, network and volume matching the filter, then
+# verify none remains. Fails, naming what, if a query fails (cleanup unverified) or anything remains.
+crypto_remove_matching() {
+    local filter="$1" what="$2" kind ids id remaining=""
+    for kind in container network volume; do
+        if ! ids="$(_crypto_query "$kind" "$filter")"; then
+            echo "Cleanup of $what is unverified: Docker could not list ${kind}s." >&2
+            return 1
+        fi
+        for id in $ids; do _crypto_remove "$kind" "$id" || true; done
+    done
+    for kind in container network volume; do
+        if ! ids="$(_crypto_query "$kind" "$filter")"; then
+            echo "Cleanup of $what is unverified: Docker could not list ${kind}s." >&2
+            return 1
+        fi
+        [ -z "$ids" ] || remaining="$remaining $kind"
+    done
+    if [ -n "$remaining" ]; then
+        echo "Resources of $what were not removed:$remaining" >&2
+        return 1
+    fi
+}
+
+# crypto_remove_stale: remove owned leftovers of runs started on this host whose process has ended.
 crypto_remove_stale() {
-    local kind id host pid labels_path
+    local kind ids id host pid labels_path
     for kind in container network volume; do
         case "$kind" in
             container) labels_path="Config.Labels" ;;
             *) labels_path="Labels" ;;
         esac
-        for id in $(_crypto_owned "$kind"); do
+        if ! ids="$(_crypto_query "$kind" "label=bioaf.test.owner=$CRYPTO_OWNER")"; then
+            echo "Stale cleanup is unverified: Docker could not list ${kind}s." >&2
+            return 1
+        fi
+        for id in $ids; do
             host="$(_crypto_label "$kind" "$labels_path" bioaf.test.host "$id")"
             pid="$(_crypto_label "$kind" "$labels_path" bioaf.test.pid "$id")"
-            [ "$host" = "$(_crypto_host)" ] || continue
-            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                continue
-            fi
-            case "$kind" in
-                container) docker rm -f -v "$id" >/dev/null ;;
-                network) docker network rm "$id" >/dev/null ;;
-                volume) docker volume rm "$id" >/dev/null ;;
-            esac || { echo "Could not remove stale test $kind $id." >&2; return 1; }
+            crypto_owner_ended "$host" "$pid" || continue
+            _crypto_remove "$kind" "$id" || { echo "Could not remove stale test $kind $id." >&2; return 1; }
         done
     done
 }
@@ -84,7 +127,7 @@ crypto_network() {
     docker network create "${labels[@]}" "$1-$CRYPTO_RUN_ID" >/dev/null && echo "$1-$CRYPTO_RUN_ID"
 }
 
-# crypto_container <docker run args...>: a fresh labeled container (detached or --rm, as the caller asks).
+# crypto_run <docker run args...>: a fresh labeled container (detached or --rm, as the caller asks).
 crypto_run() {
     local labels=()
     mapfile -t labels < <(crypto_labels)
@@ -92,19 +135,57 @@ crypto_run() {
 }
 
 crypto_fixture_end() {
-    local remaining="" kind id
+    local status=0
     [ -n "${CRYPTO_RUN_ID:-}" ] || return 0
-    for id in $(_crypto_owned container "label=bioaf.test.run=$CRYPTO_RUN_ID"); do docker rm -f -v "$id" >/dev/null 2>&1; done
-    for id in $(_crypto_owned network "label=bioaf.test.run=$CRYPTO_RUN_ID"); do docker network rm "$id" >/dev/null 2>&1; done
-    for id in $(_crypto_owned volume "label=bioaf.test.run=$CRYPTO_RUN_ID"); do docker volume rm "$id" >/dev/null 2>&1; done
-    for kind in container network volume; do
-        [ -z "$(_crypto_owned "$kind" "label=bioaf.test.run=$CRYPTO_RUN_ID")" ] || remaining="$remaining $kind"
+    crypto_remove_matching "label=bioaf.test.run=$CRYPTO_RUN_ID" "test run $CRYPTO_RUN_ID" || status=1
+    [ -z "${CRYPTO_WORK:-}" ] || rm -rf "$CRYPTO_WORK" || status=1
+    return "$status"
+}
+
+# --- delivery runs (tests/integration/crypto_diagnostics_delivery.sh) -------------------------------------
+# A release's Compose resources cannot carry these labels (its own updater recreates them), so a delivery run's
+# owner is in its Compose project name: decsec01d-<host id>-<pid>-<random>, with candidate version
+# 9999.<random>.<pid> and the matching git and image tags.
+CRYPTO_DELIVERY_REPOS="bioaf-backend bioaf-backend-init bioaf-frontend"
+
+crypto_delivery_project() { echo "decsec01d-$(crypto_host_id)-$1-$2"; }
+
+# crypto_remove_delivery_run <repo> <project> <version>: remove one delivery run's Compose resources, candidate
+# image tags and git tag, and verify all are gone.
+crypto_remove_delivery_run() {
+    local repo_dir="$1" project="$2" version="$3" status=0 image remaining=""
+    crypto_remove_matching "label=com.docker.compose.project=$project" "delivery run $project" || status=1
+    for image in $CRYPTO_DELIVERY_REPOS; do
+        docker image rm "ghcr.io/bioaf/$image:v$version" >/dev/null 2>&1 || true
+        if docker image inspect "ghcr.io/bioaf/$image:v$version" >/dev/null 2>&1; then
+            remaining="$remaining $image:v$version"
+        elif ! docker image ls -q >/dev/null 2>&1; then
+            remaining="$remaining images-unverified"
+        fi
     done
-    [ -z "${CRYPTO_WORK:-}" ] || rm -rf "$CRYPTO_WORK"
+    git -C "$repo_dir" tag -d "v$version" >/dev/null 2>&1 || true
+    ! git -C "$repo_dir" rev-parse -q --verify "refs/tags/v$version" >/dev/null || remaining="$remaining git-tag"
     if [ -n "$remaining" ]; then
-        echo "Test resources of run $CRYPTO_RUN_ID were not removed:$remaining" >&2
+        echo "Delivery run $project left:$remaining" >&2
+        status=1
+    fi
+    return "$status"
+}
+
+# crypto_remove_stale_delivery_runs [repo]: remove delivery runs started on this host whose process has ended.
+crypto_remove_stale_delivery_runs() {
+    local repo_dir="${1:-.}" listing projects project rest host pid rand status=0
+    if ! listing="$(docker ps -a --format '{{.Label "com.docker.compose.project"}}' && docker volume ls --format '{{.Label "com.docker.compose.project"}}')"; then
+        echo "Stale delivery cleanup is unverified: Docker could not list resources." >&2
         return 1
     fi
+    projects="$(printf '%s\n' "$listing" | grep -E '^decsec01d-[0-9a-f]{8}-[0-9]+-[0-9]+$' | sort -u || true)"
+    for project in $projects; do
+        rest="${project#decsec01d-}"; host="${rest%%-*}"; rest="${rest#*-}"; pid="${rest%%-*}"; rand="${rest#*-}"
+        crypto_owner_ended "$host" "$pid" || continue
+        crypto_remove_delivery_run "$repo_dir" "$project" "9999.$rand.$pid" || status=1
+    done
+    return "$status"
 }
 
 # crypto_pki <dir>: a throwaway CA, a server certificate for probe.test and 127.0.0.1, a renewal of it under a

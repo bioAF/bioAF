@@ -21,12 +21,14 @@ set -euo pipefail
 OLD_TAG="${1:-v2026.12.15}"
 REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 CANDIDATE_COMMIT="$(git -C "$REPO" rev-parse HEAD)"
-# This run's identity: the Compose project, candidate version, git tag and image tags all carry this process,
-# so concurrent runs share nothing and an ended run's leftovers are recognizable.
+# Shared ownership and verified cleanup with the bats fixtures (tests/shell/crypto_fixture.bash): this run's
+# Compose project, candidate version, git tag and image tags carry this host's id and this process, so runs never
+# share state, and only an ended run from this host is ever removed as stale.
+# shellcheck source-path=SCRIPTDIR source=../shell/crypto_fixture.bash
+source "$REPO/tests/shell/crypto_fixture.bash"
 RUN_RAND="$RANDOM"
 CANDIDATE_VERSION="9999.$RUN_RAND.$$"
-PROJECT="decsec01d-$$-$RUN_RAND"
-RELEASE_REPOS="bioaf-backend bioaf-backend-init bioaf-frontend"
+PROJECT="$(crypto_delivery_project "$$" "$RUN_RAND")"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bioaf-delivery-$$.XXXXXX")"
 EVENTS="$WORK/image-events.log"
 EVENTS_PID=""
@@ -54,51 +56,20 @@ wait_ready() {
     fail "readiness was $got"
 }
 
-# remove_run <project> <version>: remove one run's Compose containers, networks and volumes, its candidate image
-# tags and git tag, then verify none remain. Names what remains and returns nonzero if anything does.
-remove_run() {
-    local project="$1" version="$2" filter="label=com.docker.compose.project=$1" remaining="" id repo
-    for id in $(docker ps -aq --filter "$filter"); do docker rm -f -v "$id" >/dev/null 2>&1 || true; done
-    for id in $(docker network ls -q --filter "$filter"); do docker network rm "$id" >/dev/null 2>&1 || true; done
-    for id in $(docker volume ls -q --filter "$filter"); do docker volume rm "$id" >/dev/null 2>&1 || true; done
-    for repo in $RELEASE_REPOS; do docker image rm "ghcr.io/bioaf/$repo:v$version" >/dev/null 2>&1 || true; done
-    git -C "$REPO" tag -d "v$version" >/dev/null 2>&1 || true
-    [ -z "$(docker ps -aq --filter "$filter")" ] || remaining="$remaining containers"
-    [ -z "$(docker network ls -q --filter "$filter")" ] || remaining="$remaining networks"
-    [ -z "$(docker volume ls -q --filter "$filter")" ] || remaining="$remaining volumes"
-    for repo in $RELEASE_REPOS; do
-        ! docker image inspect "ghcr.io/bioaf/$repo:v$version" >/dev/null 2>&1 || remaining="$remaining $repo:v$version"
-    done
-    ! git -C "$REPO" rev-parse -q --verify "refs/tags/v$version" >/dev/null || remaining="$remaining git-tag"
-    [ -z "$remaining" ] || { echo "run $project left:$remaining" >&2; return 1; }
-}
-
-# remove_stale: leftovers of earlier runs of this script whose process has ended; a live run is left alone.
-remove_stale() {
-    local project rest pid rand status=0
-    for project in $( { docker ps -a --format '{{.Label "com.docker.compose.project"}}'
-        docker volume ls --format '{{.Label "com.docker.compose.project"}}'; } | grep '^decsec01d-[0-9]*-[0-9]*$' | sort -u); do
-        rest="${project#decsec01d-}"; pid="${rest%%-*}"; rand="${rest#*-}"
-        kill -0 "$pid" 2>/dev/null && continue
-        remove_run "$project" "9999.$rand.$pid" || status=1
-    done
-    return "$status"
-}
-
 teardown() {
     local status=$?
     [ -z "$EVENTS_PID" ] || kill "$EVENTS_PID" 2>/dev/null || true
     if [ -f "$WORK/a/docker/.env" ]; then dc "$WORK/a" down -v >/dev/null 2>&1 || true; fi
-    remove_run "$PROJECT" "$CANDIDATE_VERSION" || { echo "FAIL: cleanup did not complete" >&2; status=1; }
+    crypto_remove_delivery_run "$REPO" "$PROJECT" "$CANDIDATE_VERSION" || { echo "FAIL: cleanup did not complete" >&2; status=1; }
     rm -rf "$WORK" || { echo "FAIL: could not remove $WORK" >&2; status=1; }
     exit "$status"
 }
 trap teardown EXIT
 
-remove_stale || fail "leftovers of an ended earlier run could not be removed"
+crypto_remove_stale_delivery_runs "$REPO" || fail "leftovers of an ended earlier run could not be removed (or Docker could not be queried)"
 
 say "The $OLD_TAG images, also tagged as the candidate v$CANDIDATE_VERSION"
-for repo in bioaf-backend bioaf-backend-init bioaf-frontend; do
+for repo in $CRYPTO_DELIVERY_REPOS; do
     docker image inspect "ghcr.io/bioaf/$repo:$OLD_TAG" >/dev/null 2>&1 \
         || docker pull -q --platform linux/amd64 "ghcr.io/bioaf/$repo:$OLD_TAG" >/dev/null
     docker tag "ghcr.io/bioaf/$repo:$OLD_TAG" "ghcr.io/bioaf/$repo:v$CANDIDATE_VERSION"
