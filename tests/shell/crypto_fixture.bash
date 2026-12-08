@@ -136,8 +136,20 @@ EOF
 crypto_docker_cli() {
     local labels=() id
     mapfile -t labels < <(crypto_labels)
+    local vols v status=0
     id="$(docker create "${labels[@]}" --platform linux/amd64 "$(crypto_image dind)")" || return 1
-    docker cp "$id:/usr/local/bin/docker" "$1/docker" >/dev/null && docker rm -f "$id" >/dev/null && chmod 0755 "$1/docker"
+    # The image declares VOLUME /var/lib/docker, so creating it made an unlabeled anonymous volume: remove the
+    # container with its volumes and prove they are gone.
+    vols="$(docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' "$id")"
+    docker cp "$id:/usr/local/bin/docker" "$1/docker" >/dev/null && chmod 0755 "$1/docker" || status=1
+    docker rm -f -v "$id" >/dev/null || status=1
+    for v in $vols; do
+        if docker volume inspect "$v" >/dev/null 2>&1; then
+            echo "anonymous volume $v of the CLI copy container was not removed" >&2
+            status=1
+        fi
+    done
+    return "$status"
 }
 
 # crypto_dind <name> <classic|containerd> <offline|connected> <network> [extra docker run args...]: a fresh
