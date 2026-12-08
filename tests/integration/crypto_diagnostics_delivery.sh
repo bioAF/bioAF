@@ -11,16 +11,23 @@
 #   - removing the collector leaves bioAF serving.
 # This branch changes no service image input, so the candidate's service images are OLD_TAG's published images
 # under the candidate tag; the script refuses to run if backend/, frontend/, their Dockerfiles or the Compose
-# file differ from OLD_TAG. Needs Docker, git, python3 3.10+, host ports 80 and 443. Leaves nothing running.
+# file differ from OLD_TAG. Needs a Linux Docker host (a release backend-init refuses the UID 0 owner Docker Desktop
+# for macOS shows on bind mounts), git, python3 3.10+, host ports 80 and 443. Every run has its own identity,
+# removes leftovers of ended runs first, and fails if its own cleanup does not complete.
 #
 #   tests/integration/crypto_diagnostics_delivery.sh v2026.12.15
 set -euo pipefail
 
 OLD_TAG="${1:-v2026.12.15}"
-CANDIDATE_VERSION="9999.0.1"
 REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 CANDIDATE_COMMIT="$(git -C "$REPO" rev-parse HEAD)"
-WORK="$(mktemp -d)"
+# This run's identity: the Compose project, candidate version, git tag and image tags all carry this process,
+# so concurrent runs share nothing and an ended run's leftovers are recognizable.
+RUN_RAND="$RANDOM"
+CANDIDATE_VERSION="9999.$RUN_RAND.$$"
+PROJECT="decsec01d-$$-$RUN_RAND"
+RELEASE_REPOS="bioaf-backend bioaf-backend-init bioaf-frontend"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/bioaf-delivery-$$.XXXXXX")"
 EVENTS="$WORK/image-events.log"
 EVENTS_PID=""
 
@@ -47,17 +54,48 @@ wait_ready() {
     fail "readiness was $got"
 }
 
-teardown() {
-    [ -z "$EVENTS_PID" ] || kill "$EVENTS_PID" 2>/dev/null || true
-    [ -f "$WORK/a/docker/.env" ] && dc "$WORK/a" down -v >/dev/null 2>&1 || true
-    git -C "$REPO" tag -d "v$CANDIDATE_VERSION" >/dev/null 2>&1 || true
-    local repo
-    for repo in bioaf-backend bioaf-backend-init bioaf-frontend; do
-        docker image rm "ghcr.io/bioaf/$repo:v$CANDIDATE_VERSION" >/dev/null 2>&1 || true
+# remove_run <project> <version>: remove one run's Compose containers, networks and volumes, its candidate image
+# tags and git tag, then verify none remain. Names what remains and returns nonzero if anything does.
+remove_run() {
+    local project="$1" version="$2" filter="label=com.docker.compose.project=$1" remaining="" id repo
+    for id in $(docker ps -aq --filter "$filter"); do docker rm -f -v "$id" >/dev/null 2>&1 || true; done
+    for id in $(docker network ls -q --filter "$filter"); do docker network rm "$id" >/dev/null 2>&1 || true; done
+    for id in $(docker volume ls -q --filter "$filter"); do docker volume rm "$id" >/dev/null 2>&1 || true; done
+    for repo in $RELEASE_REPOS; do docker image rm "ghcr.io/bioaf/$repo:v$version" >/dev/null 2>&1 || true; done
+    git -C "$REPO" tag -d "v$version" >/dev/null 2>&1 || true
+    [ -z "$(docker ps -aq --filter "$filter")" ] || remaining="$remaining containers"
+    [ -z "$(docker network ls -q --filter "$filter")" ] || remaining="$remaining networks"
+    [ -z "$(docker volume ls -q --filter "$filter")" ] || remaining="$remaining volumes"
+    for repo in $RELEASE_REPOS; do
+        ! docker image inspect "ghcr.io/bioaf/$repo:v$version" >/dev/null 2>&1 || remaining="$remaining $repo:v$version"
     done
-    rm -rf "$WORK"
+    ! git -C "$REPO" rev-parse -q --verify "refs/tags/v$version" >/dev/null || remaining="$remaining git-tag"
+    [ -z "$remaining" ] || { echo "run $project left:$remaining" >&2; return 1; }
+}
+
+# remove_stale: leftovers of earlier runs of this script whose process has ended; a live run is left alone.
+remove_stale() {
+    local project rest pid rand status=0
+    for project in $( { docker ps -a --format '{{.Label "com.docker.compose.project"}}'
+        docker volume ls --format '{{.Label "com.docker.compose.project"}}'; } | grep '^decsec01d-[0-9]*-[0-9]*$' | sort -u); do
+        rest="${project#decsec01d-}"; pid="${rest%%-*}"; rand="${rest#*-}"
+        kill -0 "$pid" 2>/dev/null && continue
+        remove_run "$project" "9999.$rand.$pid" || status=1
+    done
+    return "$status"
+}
+
+teardown() {
+    local status=$?
+    [ -z "$EVENTS_PID" ] || kill "$EVENTS_PID" 2>/dev/null || true
+    if [ -f "$WORK/a/docker/.env" ]; then dc "$WORK/a" down -v >/dev/null 2>&1 || true; fi
+    remove_run "$PROJECT" "$CANDIDATE_VERSION" || { echo "FAIL: cleanup did not complete" >&2; status=1; }
+    rm -rf "$WORK" || { echo "FAIL: could not remove $WORK" >&2; status=1; }
+    exit "$status"
 }
 trap teardown EXIT
+
+remove_stale || fail "leftovers of an ended earlier run could not be removed"
 
 say "The $OLD_TAG images, also tagged as the candidate v$CANDIDATE_VERSION"
 for repo in bioaf-backend bioaf-backend-init bioaf-frontend; do
@@ -74,7 +112,7 @@ git -C "$A" tag -f "v$CANDIDATE_VERSION" "$CANDIDATE_COMMIT" >/dev/null
 git -C "$REPO" tag -f "v$CANDIDATE_VERSION" "$CANDIDATE_COMMIT" >/dev/null
 [ ! -e "$A/scripts/security/crypto_diagnostics.py" ] || fail "$OLD_TAG already carries the collector"
 cat > "$A/docker/.env" <<ENV
-COMPOSE_PROJECT_NAME=decsec01delivery
+COMPOSE_PROJECT_NAME=$PROJECT
 POSTGRES_PASSWORD=decsec01pw
 DATABASE_URL=postgresql+asyncpg://bioaf:decsec01pw@db:5432/bioaf
 SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_hex(32))")
@@ -115,7 +153,7 @@ for f in scripts/security/crypto_diagnostics.py scripts/docker_runtime.py; do
 done
 python3 "$A/scripts/security/crypto_diagnostics.py" --checkout "$A" --output "$WORK/report.json" \
     || [ $? -eq 1 ] || fail "the delivered collector could not produce a report"
-python3 - "$WORK/report.json" "$CANDIDATE_VERSION" "$CANDIDATE_COMMIT" <<'PY' || fail "the report does not describe the updated Installation"
+python3 - "$WORK/report.json" "$CANDIDATE_VERSION" "$CANDIDATE_COMMIT" "$PROJECT" <<'PY' || fail "the report does not describe the updated Installation"
 import json, sys
 report, version, commit = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
 install = report["installation"]
@@ -123,7 +161,7 @@ assert install["checkout_revision"] == commit, install
 assert install["checkout_tag"] == f"v{version}", install
 assert install["deployment"] and install["deployment"]["tag"] == f"v{version}", install
 assert install["update_pending"] is False, install
-services = {row["service"]: row for row in report["serving_containers"] if row["compose_project"] == "decsec01delivery"}
+services = {row["service"]: row for row in report["serving_containers"] if row["compose_project"] == sys.argv[4]}
 assert services["nginx"]["tls_library"].startswith("OpenSSL 3.5"), services.get("nginx")
 assert services["backend"]["tls_library"].startswith("OpenSSL 3.5"), services.get("backend")
 assert services["db"]["source"] == "not_applicable", services.get("db")
