@@ -27,6 +27,8 @@ row says otherwise; no live Installation has been measured yet.
 - Host clients: Ubuntu 22.04 (OpenSSL 3.0.2) and 24.04 (OpenSSL 3.0.13) offer no ML-KEM and negotiate `X25519`;
   Ubuntu 26.04 (OpenSSL 3.5.5) negotiates `X25519MLKEM768`. OpenSSH clients: 22.04 and 24.04 offer the hybrid
   `sntrup761x25519-sha512@openssh.com`; 26.04 also offers `mlkem768x25519-sha256`.
+- SSH: Debian OpenSSH 10.0p1 client and server negotiate `mlkem768x25519-sha256` by default and `curve25519-sha256`
+  when the server is limited to it, on authenticated connections with a pinned host key (fixture).
 - The backend base image (Python 3.12, OpenSSL 3.5.9) and the frontend (Node, OpenSSL 3.5.9) link libraries that
   support ML-KEM. Python 3.12 cannot report a negotiated group, so backend connections stay unmeasured.
 

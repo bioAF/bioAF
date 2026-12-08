@@ -214,6 +214,81 @@ def observe_tls(text: str, returncode: int) -> dict:
     return result
 
 
+# --- SSH --------------------------------------------------------------------------------------------------
+
+CLASSICAL_SSH_KEX = frozenset(
+    {
+        "curve25519-sha256",
+        "curve25519-sha256@libssh.org",
+        "ecdh-sha2-nistp256",
+        "ecdh-sha2-nistp384",
+        "ecdh-sha2-nistp521",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group16-sha512",
+        "diffie-hellman-group18-sha512",
+        "diffie-hellman-group-exchange-sha256",
+        "diffie-hellman-group14-sha1",
+        "diffie-hellman-group1-sha1",
+    }
+)
+_SSH_FINGERPRINT = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
+
+
+def observe_ssh(text: str, returncode: int) -> dict:
+    """One SSH observation from ``ssh -v`` stderr and its exit status.
+
+    OpenSSH negotiates the key exchange before it verifies the host key and authenticates, so the algorithm is
+    reported only for a connection whose host key verified and whose user authenticated.
+    """
+    kex = host_key_algorithm = host_key = None
+    for line in text.splitlines():
+        if line.startswith("debug1: kex: algorithm: "):
+            kex = _safe(line[len("debug1: kex: algorithm: ") :].strip(), _KEX_NAME)
+        elif line.startswith("debug1: kex: host key algorithm: "):
+            host_key_algorithm = _safe(line[len("debug1: kex: host key algorithm: ") :].strip(), _KEX_NAME)
+        elif line.startswith("debug1: Server host key: "):
+            parts = line[len("debug1: Server host key: ") :].split()
+            if len(parts) == 2 and _SSH_FINGERPRINT.match(parts[1]):
+                host_key = parts[1]
+    changed = "REMOTE HOST IDENTIFICATION HAS CHANGED" in text
+    unknown = "host key is known for" in text and "requested strict checking" in text
+    denied = "Permission denied (" in text
+    authenticated = any(line.startswith("Authenticated to ") for line in text.splitlines())
+    result = {
+        "status": "inspection_error",
+        "kex": None,
+        "unverified_kex": None,
+        "host_key_algorithm": host_key_algorithm,
+        "host_key_sha256": host_key,
+        "trust": "unknown",
+        "authenticated": False,
+        "error": None,
+    }
+    if changed or unknown or "Host key verification failed." in text:
+        result.update(trust="failed", unverified_kex=kex, error="host_key_changed" if changed else "host_key_unknown")
+        return result
+    if host_key is not None:
+        result["trust"] = "verified"
+    if denied:
+        result.update(error="authentication_failed", unverified_kex=kex)
+        return result
+    if returncode != 0 or not authenticated or host_key is None:
+        result.update(
+            error="authentication_unobservable" if returncode == 0 else "connection_failed", unverified_kex=kex
+        )
+        return result
+    result.update(authenticated=True, kex=kex)
+    if kex is None:
+        result.update(status="unknown", error="negotiation_unobservable")
+    elif kex in HYBRID_SSH_KEX:
+        result["status"] = "hybrid_observed"
+    elif kex in CLASSICAL_SSH_KEX:
+        result["status"] = "classical_observed"
+    else:
+        result.update(status="unknown", error="unclassified_kex")
+    return result
+
+
 # --- invocation ----------------------------------------------------------------------------------------
 
 SCHEMA_VERSION = 1
@@ -288,6 +363,23 @@ def _check_ca_file(path: str) -> str:
     return os.path.abspath(path)
 
 
+_SSH_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def _check_known_hosts(path: str) -> str:
+    """A known_hosts file: public host keys only. The collector never reads the identity (ssh does)."""
+    if not os.path.isfile(path) or os.path.getsize(path) > MAX_CA_BYTES:
+        raise UsageError("--ssh-known-hosts must be a readable known_hosts file")
+    try:
+        with open(path, encoding="ascii") as handle:
+            text = handle.read(MAX_CA_BYTES)
+    except (OSError, UnicodeDecodeError):
+        raise UsageError("--ssh-known-hosts must be a readable known_hosts file") from None
+    if "PRIVATE KEY" in text or not text.strip():
+        raise UsageError("--ssh-known-hosts must hold only public host keys")
+    return os.path.abspath(path)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = _Parser(
         prog="crypto_diagnostics.py",
@@ -303,6 +395,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--timeout", type=int, metavar="SECONDS")
     parser.add_argument("--output", metavar="FILE")
     parser.add_argument("--checkout", metavar="DIR")
+    parser.add_argument("--ssh-target", metavar="HOST:PORT")
+    parser.add_argument("--ssh-user", metavar="NAME")
+    parser.add_argument("--ssh-identity", metavar="FILE")
+    parser.add_argument("--ssh-known-hosts", metavar="FILE")
     args = parser.parse_args(argv)
     if len(args.tls_target) > MAX_TARGETS:
         raise UsageError(f"at most {MAX_TARGETS} targets")
@@ -316,6 +412,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         _valid_host(args.verify_name)
     if args.ca_file is not None:
         args.ca_file = _check_ca_file(args.ca_file)
+    ssh_args = (args.ssh_target, args.ssh_user, args.ssh_identity, args.ssh_known_hosts)
+    if any(a is not None for a in ssh_args):
+        if any(a is None for a in ssh_args):
+            raise UsageError("--ssh-target needs --ssh-user, --ssh-identity and --ssh-known-hosts")
+        args.ssh = parse_target(args.ssh_target)
+        if not _SSH_USER.match(args.ssh_user):
+            raise UsageError("--ssh-user must be a plain account name")
+        if not os.path.isfile(args.ssh_identity):
+            raise UsageError("--ssh-identity must be a readable key file")
+        args.ssh_identity = os.path.abspath(args.ssh_identity)
+        args.ssh_known_hosts = _check_known_hosts(args.ssh_known_hosts)
+    else:
+        args.ssh = None
     if args.checkout is not None:
         if not _is_checkout(args.checkout):
             raise UsageError("--checkout must be a bioAF checkout directory")
@@ -981,6 +1090,42 @@ def probe_tls_container(target: dict, args: argparse.Namespace, context: dict) -
     return row
 
 
+def ssh_args(target: dict, user: str, identity: str, known_hosts: str, timeout: float) -> list[str]:
+    """One verbose, strict, agentless and config-free connection that runs `true` once authenticated."""
+    return [
+        "ssh", "-v", "-F", "/dev/null",
+        "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={known_hosts}", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "IdentitiesOnly=yes", "-o", f"IdentityFile={identity}", "-o", "IdentityAgent=none",
+        "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
+        "-o", f"ConnectTimeout={max(1, int(timeout))}",
+        "-p", str(target["port"]), "-l", user, "--", target["host"], "true",
+    ]  # fmt: skip
+
+
+def probe_ssh(args: argparse.Namespace, ssh_tool: dict) -> dict:
+    target = args.ssh
+    row = {
+        "id": f"ssh:{target['host']}:{target['port']}:host",
+        "kind": "ssh",
+        "evidence_class": "live_handshake",
+        "observed_at": _now(),
+        "target": {"host": target["host"], "port": target["port"], "user": args.ssh_user},
+        "route": "collector_host",
+        "client": {"mode": "host", "tool": "ssh", "version": ssh_tool.get("version")},
+        "known_hosts": f"file:{_file_sha256(args.ssh_known_hosts)}",
+    }
+    result = run_tool(
+        ssh_args(target, args.ssh_user, args.ssh_identity, args.ssh_known_hosts, args.timeout), args.timeout
+    )
+    if result["state"] in ("ok", "failed"):
+        row.update(observe_ssh(result["stderr"], result["code"]))
+    else:
+        row.update(observe_ssh("", 255))
+        row["error"] = {"absent": "client_absent", "timeout": "timeout"}.get(result["state"], "output_unreadable")
+    return row
+
+
 def _collector_identity() -> dict:
     files = []
     for rel, path in COLLECTOR_FILES:
@@ -1025,6 +1170,11 @@ def collect(args: argparse.Namespace) -> dict:
             if row["status"] in ("inspection_error", "unknown"):
                 errors.append(f"tls_{row['error'] or row['status']}")
             report["observations"].append(row)
+    if args.ssh is not None:
+        row = probe_ssh(args, report["host"]["tools"]["ssh"])
+        if row["status"] in ("inspection_error", "unknown"):
+            errors.append(f"ssh_{row['error'] or row['status']}")
+        report["observations"].append(row)
     if container and container["cleanup_failed"]:
         errors.append("probe_cleanup_failed")
     report["errors"] = sorted(set(errors))

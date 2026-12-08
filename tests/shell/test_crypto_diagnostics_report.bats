@@ -16,7 +16,10 @@ setup() {
     ln -s "$(command -v cat)" "$STUBS/cat"
     printf '#!/bin/bash\ncase "$1" in\n  version) echo "OpenSSL 3.0.13 30 Jan 2024 (Library: OpenSSL 3.0.13 30 Jan 2024)" ;;\n  list) echo RSA ;;\n  s_client) cat "%s" ;;\nesac\n' \
         "$REPO/tests/shell/fixtures/crypto/s_client/classical.out" > "$STUBS/openssl"
-    printf '#!/bin/bash\ncase "$1" in -V) echo "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024" >&2 ;; -Q) echo sntrup761x25519-sha512@openssh.com ;; esac\n' > "$STUBS/ssh"
+    printf '#!/bin/bash\ncase "$1" in -V) echo "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024" >&2 ;; -Q) echo sntrup761x25519-sha512@openssh.com ;; -v) cat "%s" >&2 ;; esac\n' \
+        "$REPO/tests/shell/fixtures/crypto/ssh/hybrid.err" > "$STUBS/ssh"
+    : > "$TEST_DIR/id_fixture"
+    printf '[ssh.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLE\n' > "$TEST_DIR/known_hosts"
     printf '#!/bin/bash\ncase "$*" in\n  "info --format {{json .}}") echo "{\\"ServerVersion\\":\\"29.1.2\\",\\"Driver\\":\\"overlay2\\",\\"DriverStatus\\":[],\\"DockerRootDir\\":\\"/var/lib/docker\\"}" ;;\n  "version --format {{.Server.APIVersion}}") echo 1.52 ;;\n  "ps "*) echo "aaa111aaa111|nginx|docker|nginx:1.31.10-alpine" ;;\n  "inspect --format {{.Image}} aaa111aaa111") echo sha256:1111111111111111111111111111111111111111111111111111111111111111 ;;\n  "exec aaa111aaa111 nginx -V") echo "built with OpenSSL 3.5.9 29 Sep 2026" >&2 ;;\n  *) exit 1 ;;\nesac\n' > "$STUBS/docker"
     chmod +x "$STUBS"/*
     CHECKOUT="$TEST_DIR/checkout"
@@ -31,7 +34,9 @@ teardown() {
 
 report() {
     env -i PATH="$STUBS" HOME="$TEST_DIR" python3 -I "$REPO/scripts/security/crypto_diagnostics.py" \
-        --checkout "$CHECKOUT" --tls-target probe.test:443 --client host --client container > "$TEST_DIR/report.json" || true
+        --checkout "$CHECKOUT" --tls-target probe.test:443 --client host --client container \
+        --ssh-target ssh.test:2222 --ssh-user probe --ssh-identity "$TEST_DIR/id_fixture" \
+        --ssh-known-hosts "$TEST_DIR/known_hosts" > "$TEST_DIR/report.json" || true
 }
 
 # shape <file>: every key path in the JSON, with list items collapsed and rows keyed by client mode.
@@ -45,7 +50,8 @@ def walk(value, path, out):
     elif isinstance(value, list) and value and isinstance(value[0], dict):
         for item in value:
             mode = item.get("client", {}).get("mode") if isinstance(item.get("client"), dict) else None
-            walk(item, f"{path}[{mode or ''}]", out)
+            kind = item.get("kind")
+            walk(item, f"{path}[{kind + '/' if kind else ''}{mode or ''}]", out)
     else:
         out.add(path)
 data = json.load(open(sys.argv[1]))
@@ -55,10 +61,10 @@ print("\n".join(sorted(out)))
 PY
 }
 
-@test "the example is schema version 1 with a host and a container observation" {
-    run python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schema"]==1; print(sorted(o["client"]["mode"] for o in d["observations"]))' "$EXAMPLE"
+@test "the example is schema version 1 with host and container TLS observations and an SSH observation" {
+    run python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schema"]==1; print(sorted(o["kind"] + "/" + o["client"]["mode"] for o in d["observations"]))' "$EXAMPLE"
     [ "$status" -eq 0 ]
-    [ "$output" = "['container', 'host']" ]
+    [ "$output" = "['ssh/host', 'tls/container', 'tls/host']" ]
 }
 
 @test "the collector's report has exactly the documented example's fields" {

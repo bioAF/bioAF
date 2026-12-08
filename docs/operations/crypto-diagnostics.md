@@ -16,6 +16,8 @@ The source inventory of every connection and key it relates to is in [crypto-inv
 - **Live TLS observations** (only for targets you name): one verified handshake per target and client, recording
   the protocol, cipher, negotiated group, peer signature type, trust result, and the SHA-256 and expiry of the
   certificate the peer presented on that same connection.
+- **Live SSH observations** (only for a server and account you name): the key exchange of one authenticated
+  connection with a pinned host key.
 - An observation describes that client's connection over that route. It does not certify what a browser, a
   cloud SDK, a Kubernetes pod or a Work Node negotiates; those paths stay unmeasured in the inventory until they
   are observed directly.
@@ -50,6 +52,8 @@ Options:
 | `--image-metadata JSON` | The reviewed `docker/image-inputs.json` to take the probe image identity from (default: the one beside the script). |
 | `--container-network bridge\|host` | Network for container probes (default `bridge`). Use `host` on Linux to reach a listener on the host's loopback. |
 | `--checkout DIR` | The bioAF checkout to describe (default: the one the script is in). |
+| `--ssh-target HOST:PORT` | An SSH server to observe once. Needs the three options below. |
+| `--ssh-user NAME`, `--ssh-identity FILE`, `--ssh-known-hosts FILE` | The account, its private key file (read only by `ssh`, never by the collector) and a `known_hosts` file holding the server's public host key. |
 | `--timeout SECONDS` | Per command and handshake, 1-120 (default 10). |
 | `--output FILE` | Write the JSON report to FILE instead of standard output. |
 
@@ -97,6 +101,16 @@ a hybrid group.
   root and intermediate certificates as PEM. Save them to a separate file outside bioAF's certificate directory
   and pass it with `--ca-file`. Never point it at `docker/certs` or any file holding a private key; such a file
   is refused. For container probes the bundle is piped into the container; no host directory is mounted.
+
+## SSH observations
+
+`--ssh-target` runs one `ssh -v` connection that executes `true`, with strict host-key checking against the
+`known_hosts` file you give, no SSH agent, no configuration file and no password prompts. The negotiated key
+exchange is reported only when the host key verified and the user key authenticated: OpenSSH settles the key
+exchange before it checks the host key, so a refused connection still shows an algorithm, and that is never
+counted. A changed or unknown host key is `trust: failed`; a refused user key is `authentication_failed`.
+The host's OpenSSH client decides what is offered (Ubuntu 22.04 and 24.04 offer the hybrid
+`sntrup761x25519-sha512@openssh.com`; 26.04 also offers `mlkem768x25519-sha256`).
 
 ## The container probe
 

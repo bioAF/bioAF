@@ -144,10 +144,45 @@ crypto_run() {
     docker run "${labels[@]}" --platform linux/amd64 "$@"
 }
 
+# crypto_remove_images <filter> <what>: remove images built for a run and verify none remains.
+crypto_remove_images() {
+    local filter="$1" what="$2" ids id
+    if ! ids="$(docker image ls -q --filter "$filter")"; then
+        echo "Cleanup of $what images is unverified: Docker could not list images." >&2
+        return 1
+    fi
+    for id in $ids; do docker image rm -f "$id" >/dev/null 2>&1 || true; done
+    if ! ids="$(docker image ls -q --filter "$filter")"; then
+        echo "Cleanup of $what images is unverified: Docker could not list images." >&2
+        return 1
+    fi
+    [ -z "$ids" ] || { echo "Images of $what were not removed: $ids" >&2; return 1; }
+}
+
+# OpenSSH from Debian trixie, exactly this version, for the SSH fixture (client and server).
+CRYPTO_OPENSSH_VERSION="1:10.0p1-7+deb13u4"
+
+# crypto_build_sshd: a fresh fixture image (never cached) from the pinned probe base with Debian's OpenSSH at
+# CRYPTO_OPENSSH_VERSION and an unlocked account "probe". Labeled with this run, so the run's end removes it.
+# Prints the image reference.
+crypto_build_sshd() {
+    local labels=() tag="bioaf-crypto-sshd:$CRYPTO_RUN_ID"
+    mapfile -t labels < <(crypto_labels)
+    docker build -q --no-cache --platform linux/amd64 "${labels[@]}" -t "$tag" - >/dev/null <<EOF || return 1
+FROM $(crypto_image tls-probe-client)
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends openssh-server=$CRYPTO_OPENSSH_VERSION openssh-client=$CRYPTO_OPENSSH_VERSION \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m probe && usermod -p '*' probe && mkdir -p /run/sshd
+EOF
+    echo "$tag"
+}
+
 crypto_fixture_end() {
     local status=0
     [ -n "${CRYPTO_RUN_ID:-}" ] || return 0
     crypto_remove_matching "label=bioaf.test.run=$CRYPTO_RUN_ID" "test run $CRYPTO_RUN_ID" || status=1
+    crypto_remove_images "label=bioaf.test.run=$CRYPTO_RUN_ID" "test run $CRYPTO_RUN_ID" || status=1
     [ -z "${CRYPTO_WORK:-}" ] || rm -rf "$CRYPTO_WORK" || status=1
     return "$status"
 }

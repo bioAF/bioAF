@@ -141,6 +141,32 @@
       "trust_error": null,
       "trust_store": "probe_image_default",
       "unverified_group": null
+    },
+    {
+      "authenticated": true,
+      "client": {
+        "mode": "host",
+        "tool": "ssh",
+        "version": "OpenSSH_9.6p1 Ubuntu-3ubuntu13.20, OpenSSL 3.0.13 30 Jan 2024"
+      },
+      "error": null,
+      "evidence_class": "live_handshake",
+      "host_key_algorithm": "ssh-ed25519",
+      "host_key_sha256": "SHA256:ZLZjuaHO/MCtgLppfolSo+l5lhPgmgNusLAWS4dgAcs",
+      "id": "ssh:ssh.test:2222:host",
+      "kex": "sntrup761x25519-sha512@openssh.com",
+      "kind": "ssh",
+      "known_hosts": "file:<sha256 of the known_hosts file>",
+      "observed_at": "2026-12-08T05:00:02Z",
+      "route": "collector_host",
+      "status": "hybrid_observed",
+      "target": {
+        "host": "ssh.test",
+        "port": 2222,
+        "user": "probe"
+      },
+      "trust": "verified",
+      "unverified_kex": null
     }
   ],
   "schema": 1,

@@ -415,3 +415,62 @@ assert rows["container"]["error"] in ("probe_metadata_invalid", "probe_metadata_
 assert d["completeness"] == "partial"' || { echo "metadata: $meta"; return 1; }
     done
 }
+
+# ssh_files: an identity path and a known_hosts file for SSH observation arguments.
+ssh_files() {
+    : > "$TEST_DIR/id_test"
+    printf '[ssh.test]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLE\n' > "$TEST_DIR/known_hosts"
+}
+
+@test "SSH observation needs a user, an identity and a known_hosts file, all checked before anything runs" {
+    ssh_files
+    printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nSECRETPW\n-----END OPENSSH PRIVATE KEY-----\n' > "$TEST_DIR/bad_hosts"
+    local args
+    while IFS= read -r args; do
+        : > "$CALL_LOG"
+        eval "diag $args"
+        [ "$status" -eq 2 ] || { echo "args: $args gave $status"; return 1; }
+        [ ! -s "$CALL_LOG" ] || { echo "args: $args ran: $(cat "$CALL_LOG")"; return 1; }
+        [[ "$output" != *SECRETPW* ]]
+    done <<CASES
+--ssh-target ssh.test:2222
+--ssh-target ssh.test:2222 --ssh-user probe --ssh-identity $TEST_DIR/id_test
+--ssh-target ssh.test:2222 --ssh-user probe --ssh-known-hosts $TEST_DIR/known_hosts
+--ssh-target ssh.test:2222 --ssh-identity $TEST_DIR/id_test --ssh-known-hosts $TEST_DIR/known_hosts
+--ssh-target ssh.test:2222 --ssh-user 'root;id' --ssh-identity $TEST_DIR/id_test --ssh-known-hosts $TEST_DIR/known_hosts
+--ssh-target ssh.test:2222 --ssh-user probe --ssh-identity $TEST_DIR/missing --ssh-known-hosts $TEST_DIR/known_hosts
+--ssh-target ssh.test:2222 --ssh-user probe --ssh-identity $TEST_DIR/id_test --ssh-known-hosts $TEST_DIR/bad_hosts
+--ssh-target 'u@ssh.test:2222' --ssh-user probe --ssh-identity $TEST_DIR/id_test --ssh-known-hosts $TEST_DIR/known_hosts
+--ssh-user probe --ssh-identity $TEST_DIR/id_test --ssh-known-hosts $TEST_DIR/known_hosts
+CASES
+}
+
+@test "an SSH observation runs strict, agentless, config-free ssh and records the authenticated key exchange" {
+    ssh_files
+    stub ssh 'case "$1" in
+        -V) echo "OpenSSH_10.0p2 Debian-7+deb13u4, OpenSSL 3.5.9 29 Sep 2026" >&2 ;;
+        -Q) echo mlkem768x25519-sha256 ;;
+        -v) cat "'"$REPO"'/tests/shell/fixtures/crypto/ssh/hybrid.err" >&2 ;;
+    esac'
+    diag --ssh-target ssh.test:2222 --ssh-user probe --ssh-identity "$TEST_DIR/id_test" --ssh-known-hosts "$TEST_DIR/known_hosts"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(field observations.0.kind)" = ssh ]
+    [ "$(field observations.0.status)" = hybrid_observed ]
+    [ "$(field observations.0.kex)" = mlkem768x25519-sha256 ]
+    [[ "$(field observations.0.known_hosts)" == file:* ]]
+    local call
+    call="$(grep '^ssh -v' "$CALL_LOG")"
+    for opt in "-F /dev/null" "BatchMode=yes" "StrictHostKeyChecking=yes" "GlobalKnownHostsFile=/dev/null" \
+        "IdentitiesOnly=yes" "IdentityAgent=none" "PasswordAuthentication=no" "-p 2222" "-l probe" "-- ssh.test true"; do
+        [[ "$call" == *"$opt"* ]] || { echo "missing $opt in: $call"; return 1; }
+    done
+}
+
+@test "an SSH host-key failure is a partial result" {
+    ssh_files
+    stub ssh 'case "$1" in -V) echo "OpenSSH_10.0p2 Debian-7+deb13u4, OpenSSL 3.5.9 29 Sep 2026" >&2 ;; -Q) : ;; -v) cat "'"$REPO"'/tests/shell/fixtures/crypto/ssh/wronghost.err" >&2; exit 255 ;; esac'
+    diag --ssh-target ssh.test:2222 --ssh-user probe --ssh-identity "$TEST_DIR/id_test" --ssh-known-hosts "$TEST_DIR/known_hosts"
+    [ "$status" -eq 1 ]
+    [ "$(field observations.0.trust)" = failed ]
+    [[ "$(field errors)" == *ssh_host_key_changed* ]]
+}
