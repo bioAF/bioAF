@@ -11,6 +11,14 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.15
+
+### Fixes
+
+- **Host maintenance reads each entry of a deb822 `.sources` file on its own.** An organization's enabled
+  Docker entry is now respected even when the same file also has a disabled entry, so maintenance no longer
+  re-adds Docker's public repository beside it. Disabled entries and comments naming Docker still do not count.
+
 ## v2026.12.14
 
 ### Infrastructure
