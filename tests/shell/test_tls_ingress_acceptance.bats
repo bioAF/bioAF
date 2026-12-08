@@ -53,12 +53,21 @@ start_ingress() {
     crypto_run -d --network "$CRYPTO_NET" --network-alias "$alias" "${args[@]}" > "$CRYPTO_WORK/id-$alias"
 }
 
-# wait_listener <alias> <port>: until that listener completes a handshake (bounded).
+# Deadlines. s_client is stopped inside its container after ATTEMPT_SECONDS; the docker client around it after
+# CLIENT_SECONDS, in case Docker itself stalls. A listener gets READY_SECONDS in all to complete a handshake.
+ATTEMPT_SECONDS=10
+CLIENT_SECONDS=20
+READY_SECONDS=60
+
+# wait_listener <alias> <port> [seconds]: until that listener completes a handshake, failing after the deadline.
 wait_listener() {
-    local tries=0
-    until crypto_run --rm --network "$CRYPTO_NET" "$(crypto_image tls-probe-client)" \
-        sh -c "openssl s_client -connect $1:$2 </dev/null >/dev/null 2>&1"; do
-        tries=$((tries + 1)); [ "$tries" -lt 30 ] || { echo "nginx fixture $1:$2 did not start" >&2; return 1; }
+    local deadline=$((SECONDS + ${3:-$READY_SECONDS}))
+    until crypto_deadline "$CLIENT_SECONDS" crypto_run --rm --network "$CRYPTO_NET" "$(crypto_image tls-probe-client)" \
+        sh -c "timeout $ATTEMPT_SECONDS openssl s_client -connect $1:$2 </dev/null >/dev/null 2>&1"; do
+        [ "$SECONDS" -lt "$deadline" ] || {
+            echo "nginx fixture $1:$2 did not complete a handshake within ${3:-$READY_SECONDS} s" >&2
+            return 1
+        }
         sleep 1
     done
 }
@@ -95,6 +104,10 @@ def handler(name):
 servers = [http.server.ThreadingHTTPServer(("0.0.0.0", p), handler(n)) for p, n in NAMES.items()]
 for s in servers[1:]: threading.Thread(target=s.serve_forever, daemon=True).start()
 servers[0].serve_forever()' >/dev/null
+    # Accepts TCP and never answers: a listener that hangs mid-handshake.
+    crypto_run -d --network "$CRYPTO_NET" --network-alias silent.test "$(crypto_image tls-probe-client)" \
+        python3 -I -c 'import socket,time; s=socket.socket(); s.bind(("0.0.0.0",8447)); s.listen(8); c=[]
+while True: c.append(s.accept())' >/dev/null
     start_ingress probe.test "$pki/srv"
     start_ingress expired.test "$pki/expired"
     for port in $LISTENERS; do
@@ -109,13 +122,17 @@ teardown_file() {
 
 # handshake <port> <s_client args...>: one verified handshake from the probe client to probe.test:<port>.
 # Sets $facts (key-share facts, tests/shell/fixtures/crypto/tls_trace.py) and $label (the collector's
-# classification of the same output).
-handshake() {
-    local port="$1" out="$CRYPTO_WORK/handshake.out" rc
-    shift
-    crypto_run --rm --network "$CRYPTO_NET" -v "$CRYPTO_PKI/ca.crt:/ca/ca.crt:ro" \
-        "$(crypto_image tls-probe-client)" sh -c 'openssl s_client -connect "probe.test:$0" -verify_return_error \
-            -verify_hostname probe.test -CAfile /ca/ca.crt -trace "$@" </dev/null 2>&1' "$port" "$@" > "$out"
+# classification of the same output). Fails if the handshake does not finish within its deadline.
+handshake() { handshake_to probe.test "$@"; }
+
+handshake_to() {
+    local host="$1" port="$2" out="$CRYPTO_WORK/handshake.out" rc
+    shift 2
+    crypto_deadline "$CLIENT_SECONDS" crypto_run --rm --network "$CRYPTO_NET" -v "$CRYPTO_PKI/ca.crt:/ca/ca.crt:ro" \
+        "$(crypto_image tls-probe-client)" sh -c 'limit="$0" target="$1:$2"; shift 2
+            timeout "$limit" openssl s_client -connect "$target" -verify_return_error \
+            -verify_hostname probe.test -CAfile /ca/ca.crt -trace "$@" </dev/null 2>&1' \
+        "$ATTEMPT_SECONDS" "$host" "$port" "$@" > "$out"
     rc=$?
     facts="$(python3 -I "$REPO/tests/shell/fixtures/crypto/tls_trace.py" < "$out")" || return 1
     label="$(python3 -I -c '
@@ -136,7 +153,8 @@ diag() {
     local image="$1" network="$CRYPTO_NET"
     shift
     if [ "$1" = --netns ]; then network="container:$(cat "$CRYPTO_WORK/id-$2")"; shift 2; fi
-    run crypto_run --rm --user 65532:65532 --read-only --network "$network" \
+    # The collector bounds each probe itself (default 10 s); this bounds the whole run.
+    run crypto_deadline 60 crypto_run --rm --user 65532:65532 --read-only --network "$network" \
         -v "$REPO:/src:ro" -v "$CRYPTO_PKI/ca.crt:/ca/ca.crt:ro" \
         "$(crypto_image "$image")" python3 -I /src/scripts/security/crypto_diagnostics.py "$@"
 }
@@ -149,7 +167,7 @@ print(v)' "$1" "$2"; }
 
 # fetch <url> [header]: status and body of one verified request from the probe client.
 fetch() {
-    run crypto_run --rm --network "$CRYPTO_NET" -v "$CRYPTO_PKI/ca.crt:/ca/ca.crt:ro" \
+    run crypto_deadline "$CLIENT_SECONDS" crypto_run --rm --network "$CRYPTO_NET" -v "$CRYPTO_PKI/ca.crt:/ca/ca.crt:ro" \
         "$(crypto_image tls-probe-client)" python3 -I -c '
 import ssl, sys, urllib.error, urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -269,4 +287,21 @@ except urllib.error.HTTPError as e:
     [ "$output" = "200 notebook-gateway edge=None" ]
     fetch http://probe.test/projects
     [ "$output" = "301 https://probe.test/projects" ]
+}
+
+running() { docker ps -q --filter "label=bioaf.test.run=$CRYPTO_RUN_ID" | sort; }
+
+@test "a listener that accepts but never completes TLS fails within its deadline and leaves no client behind" {
+    local before start
+    before="$(running)"
+    start=$SECONDS
+    run handshake_to silent.test 8447 -groups X25519MLKEM768
+    [ "$status" -ne 0 ]
+    [ $((SECONDS - start)) -le $((CLIENT_SECONDS + 5)) ]
+    start=$SECONDS
+    run wait_listener silent.test 8447 12
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"silent.test:8447 did not complete a handshake within 12 s"* ]]
+    [ $((SECONDS - start)) -le $((12 + CLIENT_SECONDS + 5)) ]
+    [ "$(running)" = "$before" ]
 }
