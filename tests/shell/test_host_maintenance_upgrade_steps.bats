@@ -879,3 +879,49 @@ SRC
     [ "$status" -eq 0 ]
     grep -q 'download.docker.com/linux/ubuntu noble stable' "$ROOT/etc/apt/sources.list.d/docker.list"
 }
+
+@test "an enabled Docker entry in a deb822 file that also has a disabled entry is the organization's" {
+    # Each Deb822 entry is enabled or disabled on its own; one disabled entry does not disable the file.
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+    printf 'Enabled: no\nTypes: deb\nURIs: https://mirror.corp.example/other\nSuites: jammy\nComponents: main\n\nTypes: deb\nURIs: https://mirror.corp.example/docker\nSuites: noble\nComponents: stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/corp.sources"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    [ ! -e "$ROOT/etc/apt/sources.list.d/docker.list" ]
+}
+
+@test "a disabled Docker entry beside an enabled unrelated entry is not an active Docker source" {
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+    printf 'Types: deb\nURIs: https://mirror.corp.example/other\nSuites: noble\nComponents: main\n\nenabled: No\nTypes: deb\nURIs: https://mirror.corp.example/docker\nSuites: jammy\nComponents: stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/corp.sources"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -q 'download.docker.com/linux/ubuntu noble stable' "$ROOT/etc/apt/sources.list.d/docker.list"
+}
+
+@test "a commented-out Docker mention in an enabled deb822 entry is not an active Docker source" {
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 stage 24.04
+    journal set op-1 phase rebooting
+    rm -f "$ROOT/etc/apt/sources.list.d/docker.list"
+    printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable\n' \
+        > "$ROOT/etc/apt/sources.list.d/docker.list.distUpgrade"
+    printf '# formerly https://mirror.corp.example/docker\nTypes: deb\nURIs: https://mirror.corp.example/other\nSuites: noble\nComponents: main\n' \
+        > "$ROOT/etc/apt/sources.list.d/corp.sources"
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -q 'download.docker.com/linux/ubuntu noble stable' "$ROOT/etc/apt/sources.list.d/docker.list"
+}
