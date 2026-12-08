@@ -677,12 +677,27 @@ print(int(max(times)))' "$log" "${BIOAF_DIST_UPGRADE_LOG_DIR:-/var/log/dist-upgr
 
 _HM_BIOAF_DOCKER_LINE='^(#\ )?deb\ \[arch=[a-z0-9]+\ signed-by=/etc/apt/keyrings/docker\.gpg\]\ https://download\.docker\.com/linux/ubuntu\ [a-z]+\ stable(\ \#\ disabled\ on\ upgrade\ to\ [a-z]+)?$'
 
+_hm_deb822_names_docker() {
+    # _hm_deb822_names_docker <file>: whether any enabled entry of a deb822 .sources file names Docker. Entries
+    # are separated by blank lines and each is enabled or disabled on its own ("Enabled: no", any case);
+    # comment lines are ignored.
+    awk '
+        function finish() { if (docker && !disabled) found = 1; docker = 0; disabled = 0 }
+        /^[[:space:]]*$/ { finish(); next }
+        /^#/ { next }
+        { line = tolower($0) }
+        line ~ /^enabled:[[:space:]]*no[[:space:]]*$/ { disabled = 1 }
+        line ~ /docker/ { docker = 1 }
+        END { finish(); exit found ? 0 : 1 }
+    ' "$1" 2>/dev/null
+}
+
 _hm_docker_source() {
     # How Docker's apt source is set up: none | bioaf (the one line bioAF's installer writes, for any release:
     # in docker.list, commented out there by the release upgrader, moved by the 26.04 upgrader to
     # docker.list.disabled under its "could not be migrated" notice, or removed by the 24.04 upgrader, which
-    # keeps only its docker.list.distUpgrade backup) | custom (anything else, including any deb822 .sources
-    # file naming Docker: an organization's mirror, proxy or key, never rewritten by bioAF).
+    # keeps only its docker.list.distUpgrade backup) | custom (anything else, including any enabled deb822
+    # .sources entry naming Docker: an organization's mirror, proxy or key, never rewritten by bioAF).
     local dir file content src
     dir="$(_hm_root /etc/apt/sources.list.d)"
     file="$dir/docker.list"
@@ -693,8 +708,7 @@ _hm_docker_source() {
     done
     for src in "$dir"/*.sources; do
         [ -f "$src" ] || continue
-        grep -qiE '^[[:space:]]*Enabled:[[:space:]]*no' "$src" 2>/dev/null && continue
-        if grep -qi 'docker' "$src" 2>/dev/null; then echo custom; return 0; fi
+        if _hm_deb822_names_docker "$src"; then echo custom; return 0; fi
     done
     if [ -e "$file" ]; then
         content="$(cat "$file" 2>/dev/null)"
