@@ -127,13 +127,18 @@ for f in scripts/security/crypto_diagnostics.py scripts/docker_runtime.py; do
 done
 python3 "$A/scripts/security/crypto_diagnostics.py" --checkout "$A" --output "$WORK/report.json" \
     || [ $? -eq 1 ] || fail "the delivered collector could not produce a report"
-python3 - "$WORK/report.json" "$CANDIDATE_VERSION" "$CANDIDATE_COMMIT" "$PROJECT" <<'PY' || fail "the report does not describe the updated Installation"
+running_backend="$(docker inspect --format '{{.Image}}' "$(dc "$A" ps -q backend)")"
+running_frontend="$(docker inspect --format '{{.Image}}' "$(dc "$A" ps -q frontend)")"
+python3 - "$WORK/report.json" "$CANDIDATE_VERSION" "$CANDIDATE_COMMIT" "$PROJECT" "$running_backend" "$running_frontend" <<'PY' || fail "the report does not describe the updated Installation"
 import json, sys
 report, version, commit = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
 install = report["installation"]
 assert install["checkout_revision"] == commit, install
 assert install["checkout_tag"] == f"v{version}", install
-assert install["deployment"] and install["deployment"]["tag"] == f"v{version}", install
+# The candidate reuses the release's images, so the record keeps that generation (a tag is not identity):
+# what must hold is that the recorded generation is what is actually running.
+assert install["deployment"]["backend"] == sys.argv[5], (install, sys.argv[5])
+assert install["deployment"]["frontend"] == sys.argv[6], (install, sys.argv[6])
 assert install["update_pending"] is False, install
 services = {row["service"]: row for row in report["serving_containers"] if row["compose_project"] == sys.argv[4]}
 assert services["nginx"]["tls_library"].startswith("OpenSSL 3.5"), services.get("nginx")
