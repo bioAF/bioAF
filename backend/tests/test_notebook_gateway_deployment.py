@@ -169,7 +169,6 @@ def test_the_backend_reads_the_host_certificate_report_read_only(compose):
     assert "/tls-report/" in (ROOT / ".gitignore").read_text()
 
 
-
 def test_nginx_is_recreated_whenever_its_config_changes():
     """nginx renders docker/nginx.conf only when its container starts, and `docker compose up -d` (as ./bioaf
     update runs it) recreates a container only when its service definition changes, never for a changed
@@ -180,6 +179,7 @@ def test_nginx_is_recreated_whenever_its_config_changes():
     compose = yaml.safe_load((ROOT / "docker" / "docker-compose.yml").read_text())
     digest = hashlib.sha256((ROOT / "docker" / "nginx.conf").read_bytes()).hexdigest()
     assert compose["services"]["nginx"]["labels"]["bioaf.nginx-config-sha256"] == digest
+
 
 def test_nginx_follows_recreated_application_containers_by_name():
     conf = (ROOT / "docker" / "nginx.conf").read_text()
