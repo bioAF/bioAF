@@ -172,3 +172,55 @@ probe_containers() { crypto_in_dind "$1" ps -aq --filter label=bioaf.diagnostics
     [ "$(row container client.pulled)" = False ]
     [ "$(probe_containers offline-classic)" = 0 ]
 }
+
+# silent <dind> <image id>: a listener inside that daemon that accepts and never answers, on port 8447.
+silent() {
+    crypto_in_dind "$1" run -d --pull=never --platform linux/amd64 -p 8447:8447 "$2" \
+        python3 -c 'import socket,time; s=socket.socket(); s.bind(("0.0.0.0",8447)); s.listen(); c=s.accept(); time.sleep(600)' >/dev/null
+}
+
+@test "a probe that times out is stopped and its container removed, keeping the other observations" {
+    # Classic: the image pulled by the --allow-pull test. Containerd: the archive loaded offline.
+    silent connected-classic sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6
+    silent offline-containerd sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
+    local name
+    for name in connected-classic offline-containerd; do
+        run crypto_run --rm --user 65532:65532 --read-only --tmpfs /tmp --network "$CRYPTO_NET" \
+            -e HOME=/tmp -e "DOCKER_HOST=tcp://$name:2375" \
+            -v "$CRYPTO_WORK/bin/docker:/usr/local/bin/docker:ro" -v "$REPO:/src:ro" -v "$CRYPTO_PKI/ca.crt:/ca/ca.crt:ro" \
+            "$(crypto_image classical-client)" python3 -I /src/scripts/security/crypto_diagnostics.py \
+            --tls-target "$name:8447" --tls-target "$name:8443" --verify-name probe.test --ca-file /ca/ca.crt \
+            --client container --container-network host --timeout 5
+        [ "$status" -eq 1 ] || { echo "$name: $output"; return 1; }
+        printf '%s' "$output" | python3 -c 'import json,sys
+rows={o["target"]["port"]: o for o in json.load(sys.stdin)["observations"]}
+assert rows[8447]["error"] == "timeout", rows[8447]
+assert rows[8443]["status"] == "hybrid_observed", rows[8443]
+assert "cleanup" not in rows[8447], rows[8447]'
+        [ "$(probe_containers "$name")" = 0 ]
+    done
+}
+
+@test "an interrupted collector removes its running probe container and reports no partial result" {
+    local collector
+    collector="diag-interrupt-$CRYPTO_RUN_ID"
+    crypto_run -d --name "$collector" --user 65532:65532 --read-only --tmpfs /tmp --network "$CRYPTO_NET" \
+        -e HOME=/tmp -e "DOCKER_HOST=tcp://offline-containerd:2375" \
+        -v "$CRYPTO_WORK/bin/docker:/usr/local/bin/docker:ro" -v "$REPO:/src:ro" -v "$CRYPTO_PKI/ca.crt:/ca/ca.crt:ro" \
+        "$(crypto_image classical-client)" python3 -I /src/scripts/security/crypto_diagnostics.py \
+        --tls-target offline-containerd:8447 --verify-name probe.test --ca-file /ca/ca.crt \
+        --client container --container-network host --timeout 60 >/dev/null
+    local tries=0
+    until [ "$(probe_containers offline-containerd)" = 1 ]; do
+        tries=$((tries + 1)); [ "$tries" -lt 60 ] || { echo "the probe container never started"; return 1; }
+        sleep 1
+    done
+    docker kill --signal TERM "$collector" >/dev/null
+    run docker wait "$collector"
+    [ "$output" = 3 ]
+    run docker logs "$collector"
+    [[ "$output" == *interrupted* ]]
+    [[ "$output" != *'"observations"'* ]]
+    [ "$(probe_containers offline-containerd)" = 0 ]
+    docker rm -f "$collector" >/dev/null
+}

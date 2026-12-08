@@ -351,6 +351,22 @@ def _drain(stream, sink: list) -> None:
         size += len(chunk)
 
 
+class Interrupted(Exception):
+    """SIGINT or SIGTERM arrived: remove what this run started and deliver no report."""
+
+
+def _interrupt(signum, frame) -> None:
+    raise Interrupted()
+
+
+def _kill_group(proc) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        proc.kill()
+    proc.wait()
+
+
 def run_tool(args: list[str], timeout: float, stdin: bytes | None = None, docker: bool = False) -> dict:
     """Run one fixed-argument tool. {state: ok|absent|failed|timeout|oversized, code, stdout, stderr}."""
     env = _tool_env(docker=docker or args[0] == "docker")
@@ -384,12 +400,11 @@ def run_tool(args: list[str], timeout: float, stdin: bytes | None = None, docker
             pass
     try:
         proc.wait(timeout=timeout)
+    except Interrupted:
+        _kill_group(proc)
+        raise
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)  # the tool and anything it started (own session)
-        except OSError:
-            proc.kill()
-        proc.wait()
+        _kill_group(proc)  # the tool and anything it started (its own session)
         return {"state": "timeout", "code": None, "stdout": "", "stderr": ""}
     for reader in readers:
         reader.join(timeout=2)
@@ -861,11 +876,21 @@ def main(argv: list[str]) -> int:
     except UsageError as exc:
         print(f"crypto_diagnostics: {exc}", file=sys.stderr)
         return EXIT_USAGE
+    signal.signal(signal.SIGTERM, _interrupt)
+    signal.signal(signal.SIGINT, _interrupt)
     try:
         report = collect(args)
+    except Interrupted:
+        for name in sorted(ACTIVE_CONTAINERS):
+            _remove_container(name, 10)
+        print("crypto_diagnostics: interrupted", file=sys.stderr)
+        return EXIT_FATAL
     except Exception:  # noqa: BLE001  any unexpected failure is fatal and reported without detail
         print("crypto_diagnostics: collector_failed", file=sys.stderr)
         return EXIT_FATAL
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     try:
         write_report(report, args.output)
     except OSError:
