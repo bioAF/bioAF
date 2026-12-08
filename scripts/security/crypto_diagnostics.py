@@ -298,6 +298,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--container-network", choices=("bridge", "host"), default="bridge")
     parser.add_argument("--timeout", type=int, metavar="SECONDS")
     parser.add_argument("--output", metavar="FILE")
+    parser.add_argument("--checkout", metavar="DIR")
     args = parser.parse_args(argv)
     if len(args.tls_target) > MAX_TARGETS:
         raise UsageError(f"at most {MAX_TARGETS} targets")
@@ -311,6 +312,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         _valid_host(args.verify_name)
     if args.ca_file is not None:
         args.ca_file = _check_ca_file(args.ca_file)
+    if args.checkout is not None:
+        if not _is_checkout(args.checkout):
+            raise UsageError("--checkout must be a bioAF checkout directory")
+        args.checkout = os.path.abspath(args.checkout)
+    elif _is_checkout(_ROOT):
+        args.checkout = _ROOT
     if args.timeout is None:
         args.timeout = _default_timeout()
     elif not 1 <= args.timeout <= 120:
@@ -583,6 +590,63 @@ def inspect_serving(docker: dict, timeout: float, errors: list) -> list:
                 errors.append(f"serving_{service.replace('-', '_')}_unreadable")
         rows.append(row)
     return rows
+
+
+_GIT_REVISION = re.compile(r"^[0-9a-f]{40}$")
+_RELEASE_TAG = re.compile(r"^v[0-9]{1,4}\.[0-9]{1,2}\.[0-9]{1,4}$|^v[0-9]+\.[0-9]+\.[0-9]+$")
+_GENERATION_KEYS = ("tag", "backend", "frontend", "backend_init", "local_tag", "recorded_at")
+_SAFE_VALUE = re.compile(r"^[A-Za-z0-9._:+-]{1,128}$")
+
+
+def _is_checkout(path: str) -> bool:
+    return os.path.isdir(path) and os.path.isfile(os.path.join(path, "bioaf"))
+
+
+def inspect_installation(checkout: str | None, timeout: float, errors: list) -> dict | None:
+    """The installed checkout's source revision and the deployment generation its record says is running.
+
+    Reads only git metadata and host-state/deployments.json's identity fields; never docker/.env or keys.
+    """
+    if checkout is None:
+        return None
+    found = {
+        "checkout_revision": None,
+        "checkout_tag": None,
+        "deployment": None,
+        "update_pending": False,
+        "candidate_tag": None,
+    }
+    revision = run_tool(["git", "-C", checkout, "rev-parse", "HEAD"], timeout)
+    if revision["state"] == "ok" and _GIT_REVISION.match(revision["stdout"].strip()):
+        found["checkout_revision"] = revision["stdout"].strip()
+        tag = run_tool(["git", "-C", checkout, "describe", "--tags", "--exact-match", "HEAD"], timeout)
+        if tag["state"] == "ok" and _RELEASE_TAG.match(tag["stdout"].strip()):
+            found["checkout_tag"] = tag["stdout"].strip()
+    record_path = os.path.join(checkout, "host-state", "deployments.json")
+    if not os.path.exists(record_path):
+        return found
+    try:
+        if os.path.getsize(record_path) > 1024 * 1024:
+            raise ValueError("too large")
+        with open(record_path, encoding="utf-8") as handle:
+            record = json.load(handle)
+        if not isinstance(record, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError):
+        errors.append("deployment_record_unreadable")
+        return found
+    current = record.get("current")
+    if isinstance(current, dict):
+        found["deployment"] = {
+            key: current[key] if isinstance(current.get(key), str) and _SAFE_VALUE.match(current[key]) else None
+            for key in _GENERATION_KEYS
+        }
+    candidate = record.get("candidate")
+    if isinstance(candidate, dict):
+        found["update_pending"] = True
+        tag = candidate.get("tag")
+        found["candidate_tag"] = tag if isinstance(tag, str) and _SAFE_VALUE.match(tag) else None
+    return found
 
 
 def _os_release() -> dict:
@@ -925,6 +989,7 @@ def collect(args: argparse.Namespace) -> dict:
         "observations": [],
     }
     report["serving_containers"] = inspect_serving(report["docker"], args.timeout, errors)
+    report["installation"] = inspect_installation(args.checkout, args.timeout, errors)
     container = prepare_container_client(args, report["docker"]) if "container" in args.client else None
     for target in args.targets:
         for mode in args.client:

@@ -267,3 +267,67 @@ print(json.dumps(v) if isinstance(v,(dict,list)) else v)' "$1" "$2"; }
     [[ "$(field errors)" == *serving_nginx_unreadable* ]]
     [ "$(service backend tls_library)" = "OpenSSL 3.5.9 29 Sep 2026" ]
 }
+
+# install_checkout: an installed checkout with its deployment record and a docker/.env holding a sentinel secret.
+install_checkout() {
+    CHECKOUT="$TEST_DIR/checkout"
+    mkdir -p "$CHECKOUT/host-state" "$CHECKOUT/docker"
+    : > "$CHECKOUT/bioaf"
+    printf 'BIOAF_JWT_SECRET_KEY=SECRETPW\nPOSTGRES_PASSWORD=SECRETPW\n' > "$CHECKOUT/docker/.env"
+    printf '%s\n' '{"current": {"tag": "v2026.12.14", "backend": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "frontend": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "backend_init": "sha256:3333333333333333333333333333333333333333333333333333333333333333", "local_tag": "gen-111111111111-222222222222-333333333333", "recorded_at": "2026-12-08T00:00:00Z", "recovery": {"backups": ["SECRETPW-path"]}}}' > "$CHECKOUT/host-state/deployments.json"
+    stub git 'case "$*" in
+        *"rev-parse HEAD") echo 0123456789abcdef0123456789abcdef01234567 ;;
+        *"describe --tags --exact-match HEAD") echo v2026.12.15 ;;
+        *) exit 9 ;;
+    esac'
+}
+
+@test "the installed checkout and the running deployment are reported separately from the collector" {
+    install_checkout
+    diag --checkout "$CHECKOUT"
+    [ "$status" -eq 0 ]
+    [ "$(field installation.checkout_revision)" = 0123456789abcdef0123456789abcdef01234567 ]
+    [ "$(field installation.checkout_tag)" = v2026.12.15 ]
+    [ "$(field installation.deployment.tag)" = v2026.12.14 ]
+    [ "$(field installation.deployment.backend)" = sha256:1111111111111111111111111111111111111111111111111111111111111111 ]
+    [ "$(field installation.deployment.backend_init)" = sha256:3333333333333333333333333333333333333333333333333333333333333333 ]
+    [ "$(field installation.update_pending)" = False ]
+    [[ "$output" != *SECRETPW* ]]
+}
+
+@test "an interrupted update is visible as a pending candidate next to what is actually running" {
+    install_checkout
+    python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["candidate"]={"operation":"update","tag":"v2026.12.15","started_at":"2026-12-08T01:00:00Z"}; json.dump(d,open(p,"w"))' "$CHECKOUT/host-state/deployments.json"
+    diag --checkout "$CHECKOUT"
+    [ "$status" -eq 0 ]
+    [ "$(field installation.update_pending)" = True ]
+    [ "$(field installation.candidate_tag)" = v2026.12.15 ]
+    [ "$(field installation.deployment.tag)" = v2026.12.14 ]
+}
+
+@test "a fresh checkout before setup has no deployment and still completes" {
+    install_checkout
+    rm -rf "$CHECKOUT/host-state"
+    diag --checkout "$CHECKOUT"
+    [ "$status" -eq 0 ]
+    [ "$(field installation.deployment)" = None ]
+    [ "$(field completeness)" = complete ]
+}
+
+@test "a damaged deployment record is a partial result, never treated as no deployment" {
+    install_checkout
+    printf '{"current": ' > "$CHECKOUT/host-state/deployments.json"
+    diag --checkout "$CHECKOUT"
+    [ "$status" -eq 1 ]
+    [[ "$(field errors)" == *deployment_record_unreadable* ]]
+    [ "$(field installation.deployment)" = None ]
+}
+
+@test "--checkout must name a bioAF checkout" {
+    diag --checkout "$TEST_DIR/nowhere"
+    [ "$status" -eq 2 ]
+    mkdir -p "$TEST_DIR/plain"
+    diag --checkout "$TEST_DIR/plain"
+    [ "$status" -eq 2 ]
+    [ ! -s "$CALL_LOG" ]
+}
