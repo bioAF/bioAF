@@ -37,6 +37,10 @@ path remain unmeasured live.
 
 - The pinned nginx (`nginx:1.31.10-alpine`, OpenSSL 3.5.9) with bioAF's production TLS settings negotiates
   `X25519MLKEM768` with a client that offers it, and `X25519` with one that does not.
+- Both listeners, run as `docker/docker-compose.yml` runs them (the production template rendered by the image),
+  prefer the hybrid group with no explicit group setting: a client that lists `X25519` first and sends only an
+  `X25519` key share is asked to retry with `X25519MLKEM768` and negotiates it. Classical TLS 1.3 clients and
+  TLS 1.2 clients (ECDHE) keep access and are reported as classical (`tests/shell/test_tls_ingress_acceptance.bats`).
 - Host clients: Ubuntu 22.04 (OpenSSL 3.0.2) and 24.04 (OpenSSL 3.0.13) offer no ML-KEM and negotiate `X25519`;
   Ubuntu 26.04 (OpenSSL 3.5.5) negotiates `X25519MLKEM768`. OpenSSH clients: 22.04 and 24.04 offer the hybrid
   `sntrup761x25519-sha512@openssh.com`; 26.04 also offers `mlkem768x25519-sha256`.
@@ -49,7 +53,7 @@ path remain unmeasured live.
 
 | ID | Path (initiator to peer) | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| TLS-01 | Browser to nginx `:443` (application, API) | All application data, session JWTs | `docker/nginx.conf` | TLS 1.2/1.3, groups library default; server certificate below (SIG-01) | Public internet to the VM | live (one GCP Installation): hybrid | Step 02: make hybrid explicit and prove compatibility on every supported host |
+| TLS-01 | Browser to nginx `:443` (application, API) | All application data, session JWTs | `docker/nginx.conf` | TLS 1.2/1.3, groups library default; server certificate below (SIG-01) | Public internet to the VM | live (one GCP Installation): hybrid; fixture: hybrid preferred, classical retained | Step 02: library defaults already prefer hybrid, so no explicit group setting; prove workflows, renewal and upgrade on GCP and AWS Installations |
 | TLS-02 | Browser to nginx `:8443` (notebook gateway origin) | Notebook sessions, cookies | `docker/nginx.conf` | Same as TLS-01 | Public internet to the VM | live (one GCP Installation): hybrid | As TLS-01 |
 | TLS-03 | Browser or ACME CA to nginx `:80` | Health check, ACME HTTP-01, redirect | `docker/nginx.conf` | Plaintext by design; everything else redirects to HTTPS | Public internet | source | Keep; documented limitation |
 | TLS-04 | nginx to backend `:8000`, frontend `:3000`, notebook gateway `:8001` | All proxied traffic | `docker/docker-compose.yml` | Plaintext HTTP on the Compose network; shared edge token header | Inside the VM | source | Record as internal plaintext hop; ingress protection is not end-to-end |
