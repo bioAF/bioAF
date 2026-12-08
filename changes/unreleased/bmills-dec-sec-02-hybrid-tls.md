@@ -7,3 +7,6 @@
   classical. See [Cryptography diagnostics](docs/operations/crypto-diagnostics.md).
 - **The cryptography report now recognizes verified TLS 1.2 connections.** They were reported as an
   inspection error; they are now reported as classical.
+- **Setup right after a new cloud VM starts no longer reports Docker missing.** If the VM's first-boot
+  script is still installing Docker, `./bioaf setup` waits for it (up to 15 minutes) instead of failing
+  with "docker compose ... NOT FOUND".

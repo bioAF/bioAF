@@ -95,8 +95,46 @@ read_env_value() {
 # ---------------------------------------------------------------------------
 # Prerequisite checks
 # ---------------------------------------------------------------------------
+# first_boot_running: true while a new cloud VM's first-boot script is still provisioning it. That script
+# installs Docker and its Compose plugin (cloud-init user-data from install-aws.sh, the startup script from
+# install-gcp.sh), and the worksheet tells the operator to run setup as soon as the VM is up.
+first_boot_running() {
+    if command -v cloud-init >/dev/null 2>&1; then
+        case "$(cloud-init status 2>/dev/null)" in
+            *"status: running"*) return 0 ;;
+        esac
+    fi
+    if command -v systemctl >/dev/null 2>&1 \
+        && [ "$(systemctl is-active google-startup-scripts.service 2>/dev/null)" = activating ]; then
+        return 0
+    fi
+    return 1
+}
+
+# wait_for_first_boot: sleep and check until first-boot provisioning finishes, for at most
+# BIOAF_FIRST_BOOT_WAIT_SECONDS (default 900). A host with no provisioning in progress is not delayed. If it
+# is still running at the deadline, say so; the prerequisite check then reports what is missing.
+wait_for_first_boot() {
+    local limit="${BIOAF_FIRST_BOOT_WAIT_SECONDS:-900}" poll="${BIOAF_FIRST_BOOT_POLL_SECONDS:-5}"
+    first_boot_running || return 0
+    echo "Waiting for this server's first-boot setup to finish installing Docker (up to $limit seconds)..."
+    local deadline=$((SECONDS + limit))
+    while first_boot_running; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            yellow "This server's first-boot setup is still running after $limit seconds."
+            echo "If a prerequisite is reported missing below, wait a few minutes and run setup again."
+            echo ""
+            return 0
+        fi
+        sleep "$poll"
+    done
+    green "First-boot setup finished."
+    echo ""
+}
+
 check_prereqs() {
     check_os
+    wait_for_first_boot
 
     local missing=0
 
