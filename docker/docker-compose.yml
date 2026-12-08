@@ -202,6 +202,11 @@ services:
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, NET_BIND_SERVICE, SETGID, SETUID]
     image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    # nginx renders nginx.conf only at start, and `docker compose up -d` (./bioaf update) recreates nginx only
+    # when this definition changes, never for a changed mounted file. The config's hash makes a release that
+    # changes the config change the definition too (backend/tests/test_notebook_gateway_deployment.py checks it).
+    labels:
+      bioaf.nginx-config-sha256: "9a1dea6148f74c1f6f1364f6127a7fae94c88bdcefdf91371939fc94c2ba288c"
     environment:
       NGINX_ENVSUBST_FILTER: "^BIOAF_"
       # Added to every API request nginx proxies, after X-Real-IP is overwritten with the peer nginx saw.
@@ -224,18 +229,10 @@ services:
       # create an empty mount and the location block returns 404 until
       # certbot writes the first challenge.
       - ${LETSENCRYPT_WEBROOT:-/var/www/letsencrypt}:/var/www/letsencrypt:ro
-    # restart: Compose restarts nginx after it recreates one of these (./bioaf update and restart leave an
-    # unchanged nginx running), so nginx renders the current template and finds the new containers.
     depends_on:
-      frontend:
-        condition: service_started
-        restart: true
-      backend:
-        condition: service_started
-        restart: true
-      notebook-gateway:
-        condition: service_started
-        restart: true
+      - frontend
+      - backend
+      - notebook-gateway
     deploy:
       resources:
         limits:

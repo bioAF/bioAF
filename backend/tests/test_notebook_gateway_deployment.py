@@ -169,16 +169,17 @@ def test_the_backend_reads_the_host_certificate_report_read_only(compose):
     assert "/tls-report/" in (ROOT / ".gitignore").read_text()
 
 
-def test_nginx_restarts_when_compose_recreates_an_application_service():
-    """./bioaf update and restart recreate the application containers with `docker compose up -d`, leaving an
-    unchanged nginx running; Compose restarts nginx after it recreates any service nginx proxies to, so nginx
-    renders the current template and finds the new containers."""
-    compose = yaml.safe_load((ROOT / "docker" / "docker-compose.yml").read_text())
-    depends_on = compose["services"]["nginx"]["depends_on"]
-    assert set(depends_on) == {"frontend", "backend", "notebook-gateway"}
-    for service in depends_on.values():
-        assert service == {"condition": "service_started", "restart": True}
 
+def test_nginx_is_recreated_whenever_its_config_changes():
+    """nginx renders docker/nginx.conf only when its container starts, and `docker compose up -d` (as ./bioaf
+    update runs it) recreates a container only when its service definition changes, never for a changed
+    bind-mounted file. The definition carries the config's hash, so a release that changes the config also
+    changes the definition and every update to it starts nginx on the new config."""
+    import hashlib
+
+    compose = yaml.safe_load((ROOT / "docker" / "docker-compose.yml").read_text())
+    digest = hashlib.sha256((ROOT / "docker" / "nginx.conf").read_bytes()).hexdigest()
+    assert compose["services"]["nginx"]["labels"]["bioaf.nginx-config-sha256"] == digest
 
 def test_nginx_follows_recreated_application_containers_by_name():
     conf = (ROOT / "docker" / "nginx.conf").read_text()
