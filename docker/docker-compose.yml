@@ -224,10 +224,18 @@ services:
       # create an empty mount and the location block returns 404 until
       # certbot writes the first challenge.
       - ${LETSENCRYPT_WEBROOT:-/var/www/letsencrypt}:/var/www/letsencrypt:ro
+    # restart: Compose restarts nginx after it recreates one of these (./bioaf update and restart leave an
+    # unchanged nginx running), so nginx renders the current template and finds the new containers.
     depends_on:
-      - frontend
-      - backend
-      - notebook-gateway
+      frontend:
+        condition: service_started
+        restart: true
+      backend:
+        condition: service_started
+        restart: true
+      notebook-gateway:
+        condition: service_started
+        restart: true
     deploy:
       resources:
         limits:
