@@ -30,7 +30,50 @@
       ],
       "support_horizon": "Python 3.12 security support to 2028-10",
       "status": "pinned",
-      "role": "The cryptography diagnostics' TLS probe client (docs/operations/crypto-diagnostics.md): fixtures, CI and the operator's optional container probes. Its own entry so a backend base change never changes the probe client; an update needs renewed protocol, store and platform proof."
+      "role": "The cryptography diagnostics' TLS probe client (docs/operations/crypto-diagnostics.md): fixtures, CI and the operator's optional container probes. Its own entry so a backend base change never changes the probe client; an update needs renewed protocol, store and platform proof.",
+      "identities": {
+        "platform": "linux/amd64",
+        "index_digest": "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+        "manifest_digest": "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+        "config_digest": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6",
+        "local_ids": [
+          {
+            "store": "classic",
+            "kind": "config",
+            "id": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6",
+            "routes": [
+              "pull",
+              "load-classic-archive",
+              "load-containerd-archive"
+            ]
+          },
+          {
+            "store": "containerd",
+            "kind": "index",
+            "id": "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+            "routes": [
+              "pull"
+            ]
+          },
+          {
+            "store": "containerd",
+            "kind": "manifest",
+            "id": "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+            "routes": [
+              "load-containerd-archive"
+            ]
+          },
+          {
+            "store": "containerd",
+            "kind": "docker-archive-manifest",
+            "id": "sha256:8c2e8c324641b4e5f5717816d34d1d2667f5762f459e0817ad6ead5b0cbb6a65",
+            "routes": [
+              "load-classic-archive"
+            ]
+          }
+        ],
+        "measured_with": "Docker Engine 29.10.1, classic overlay2 and containerd overlayfs stores (2026-12-08)"
+      }
     },
     {
       "name": "classical-tls-client",
@@ -45,6 +88,20 @@
       "support_horizon": "Test fixture only: the host Python 3.10 minimum with a classical-only OpenSSL",
       "status": "pinned",
       "role": "Test-only classical-only TLS client and Python 3.10 runtime for the cryptography diagnostics tests."
+    },
+    {
+      "name": "docker-dind",
+      "reference": "docker:29.10.1-dind@sha256:ba3c464db263a529ec4d41fe7249631ec4aeaf420d5f44ae5035f9cb6cb5b25a",
+      "amd64_digest": "sha256:7cf9bd36769c77fbcdad6eb3d272dff7036ce951202b264ff24918e361d68671",
+      "source_owner": "Docker Official Images (docker)",
+      "version": "Docker Engine 29.10.1, Alpine",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/dind.ref"
+      ],
+      "support_horizon": "Test fixture only: disposable classic and containerd daemons for the diagnostics' image-store tests",
+      "status": "pinned",
+      "role": "Test-only Docker-in-Docker daemons with empty data roots, one per image store."
     },
     {
       "name": "uv",

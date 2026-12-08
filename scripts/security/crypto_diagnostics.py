@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import secrets
 import signal
 import ssl
 import subprocess
@@ -327,9 +328,16 @@ def _default_timeout() -> float:
 # --- bounded tools -------------------------------------------------------------------------------------
 
 
-def _tool_env() -> dict:
-    """The only environment a tool sees: no credentials or application settings pass through."""
-    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "LANG": "C"}
+DOCKER_ENV = ("HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
+
+
+def _tool_env(docker: bool = False) -> dict:
+    """The only environment a tool sees: no credentials or application settings pass through. The docker CLI
+    also gets the locations that select its daemon and its own config file (never their contents)."""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C", "LANG": "C"}
+    if docker:
+        env.update({key: os.environ[key] for key in DOCKER_ENV if key in os.environ})
+    return env
 
 
 def _drain(stream, sink: list) -> None:
@@ -343,9 +351,10 @@ def _drain(stream, sink: list) -> None:
         size += len(chunk)
 
 
-def run_tool(args: list[str], timeout: float, stdin: bytes | None = None) -> dict:
+def run_tool(args: list[str], timeout: float, stdin: bytes | None = None, docker: bool = False) -> dict:
     """Run one fixed-argument tool. {state: ok|absent|failed|timeout|oversized, code, stdout, stderr}."""
-    if shutil.which(args[0], path=_tool_env()["PATH"]) is None:
+    env = _tool_env(docker=docker or args[0] == "docker")
+    if shutil.which(args[0], path=env["PATH"]) is None:
         return {"state": "absent", "code": None, "stdout": "", "stderr": ""}
     try:
         proc = subprocess.Popen(
@@ -353,7 +362,7 @@ def run_tool(args: list[str], timeout: float, stdin: bytes | None = None) -> dic
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=_tool_env(),
+            env=env,
             start_new_session=True,
         )
     except OSError:
@@ -552,11 +561,239 @@ def probe_tls_host(target: dict, args: argparse.Namespace, openssl: dict) -> dic
     return row
 
 
-def _unavailable_row(target: dict, args: argparse.Namespace, mode: str, error: str) -> dict:
+# --- optional container probe --------------------------------------------------------------------------
+
+PROBE_ENTRY = "tls-probe-client"
+PROBE_PLATFORM = "linux/amd64"
+PROBE_LABEL = "bioaf.diagnostics=probe"
+PULL_TIMEOUT = 600
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_PIN = re.compile(r"^[a-z0-9.-]+(?::[0-9]+)?(?:/[a-z0-9._-]+)*:[A-Za-z0-9._-]+@(sha256:[0-9a-f]{64})$")
+_REPO_DIGEST = re.compile(r"^[a-z0-9./_-]{1,200}@sha256:[0-9a-f]{64}$")
+_KINDS = {"classic": ("config",), "containerd": ("index", "manifest", "docker-archive-manifest")}
+# Runs inside the probe container: an optional CA bundle arrives on stdin into private tmpfs (the daemon may
+# be remote, so no host path is mounted), then exactly one handshake with the fixed arguments that follow.
+_PROBE_SCRIPT = (
+    'umask 077; head -c 1048576 > /tmp/ca.pem; [ -s /tmp/ca.pem ] && set -- "$@" -CAfile /tmp/ca.pem; '
+    'exec openssl "$@" </dev/null'
+)
+ACTIVE_CONTAINERS: set = set()
+
+
+class ProbeUnavailable(Exception):
+    """The container probe cannot run; the argument is the sanitized error category."""
+
+
+def default_metadata_path() -> str:
+    return os.path.join(_ROOT, "docker", "image-inputs.json")
+
+
+def load_probe_metadata(path: str) -> dict:
+    """The approved probe entry with typed local identities, checked for internal consistency."""
+    try:
+        if os.path.getsize(path) > 2 * 1024 * 1024:
+            raise ProbeUnavailable("probe_metadata_invalid")
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        raise ProbeUnavailable("probe_metadata_missing") from None
+    entries = [e for e in data.get("images", []) if isinstance(e, dict) and e.get("name") == PROBE_ENTRY]
+    if len(entries) != 1:
+        raise ProbeUnavailable("probe_metadata_missing")
+    entry = entries[0]
+    pin = _PIN.match(str(entry.get("reference", "")))
+    ids = entry.get("identities")
+    try:
+        index, manifest, config = ids["index_digest"], ids["manifest_digest"], ids["config_digest"]
+        local = ids["local_ids"]
+        ok = (
+            pin is not None
+            and ids["platform"] == PROBE_PLATFORM
+            and index == pin.group(1)
+            and manifest == entry.get("amd64_digest")
+            and all(_DIGEST.match(d) for d in (index, manifest, config))
+            and isinstance(local, list)
+            and local
+        )
+        for item in local:
+            store, kind, local_id = item["store"], item["kind"], item["id"]
+            ok = ok and kind in _KINDS.get(store, ()) and bool(_DIGEST.match(local_id))
+            ok = ok and {"config": local_id == config, "index": local_id == index}.get(kind, True)
+            ok = ok and (kind != "manifest" or local_id == manifest)
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise ProbeUnavailable("probe_metadata_invalid")
+    return {"reference": entry["reference"], "index": index, "manifest": manifest, "config": config, "local": local}
+
+
+def _inspect(image: str, timeout: float, platform: bool) -> tuple[str, str, str, list] | None:
+    fmt = "{{.Id}}|{{.Os}}|{{.Architecture}}|{{json .RepoDigests}}"
+    args = (
+        ["docker", "image", "inspect"] + (["--platform", PROBE_PLATFORM] if platform else []) + ["--format", fmt, image]
+    )
+    result = run_tool(args, timeout)
+    if result["state"] != "ok":
+        return None
+    parts = result["stdout"].strip().split("|", 3)
+    if len(parts) != 4 or not _DIGEST.match(parts[0]):
+        return None
+    try:
+        digests = json.loads(parts[3]) or []
+    except ValueError:
+        digests = []
+    return parts[0], parts[1], parts[2], sorted(d for d in digests if isinstance(d, str) and _REPO_DIGEST.match(d))
+
+
+def find_probe_image(meta: dict, store: str, timeout: float) -> tuple[dict | None, list, bool]:
+    """(approved local identity found, its observed repo digests, whether an approved ID lacked linux/amd64)."""
+    mismatch = False
+    for item in meta["local"]:
+        if item["store"] != store:
+            continue
+        seen = _inspect(item["id"], timeout, platform=True)
+        expected = meta["manifest"] if item["kind"] == "index" else item["id"]
+        if seen and seen[0] == expected and f"{seen[1]}/{seen[2]}" == PROBE_PLATFORM:
+            # An index ID is accepted only through its approved linux/amd64 manifest (checked just above).
+            return item, seen[3], False
+        if seen or _inspect(item["id"], timeout, platform=False):
+            mismatch = True
+    return None, [], mismatch
+
+
+def _remove_container(name: str, timeout: float) -> bool:
+    run_tool(["docker", "rm", "-f", "-v", name], timeout)
+    left = run_tool(["docker", "ps", "-aq", "--filter", f"name=^{name}$"], timeout)
+    gone = left["state"] == "ok" and not left["stdout"].strip()
+    if gone:
+        ACTIVE_CONTAINERS.discard(name)
+    return gone
+
+
+def run_probe_container(
+    image_id: str, network: str, command: list[str], ca_bytes: bytes, timeout: float
+) -> tuple[dict, bool]:
+    """One fresh, locked-down, never-pulled container running a fixed command. (result, removed)."""
+    name = f"bioaf-crypto-probe-{os.getpid()}-{secrets.token_hex(4)}"
+    ACTIVE_CONTAINERS.add(name)
+    args = [
+        "docker",
+        "run",
+        "-i",
+        "--rm",
+        "--name",
+        name,
+        "--label",
+        PROBE_LABEL,
+        "--pull=never",
+        "--platform",
+        PROBE_PLATFORM,
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,size=4m,mode=1777",
+        "--user",
+        "65532:65532",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--memory",
+        "256m",
+        "--pids-limit",
+        "64",
+        "--network",
+        network,
+        image_id,
+        "sh",
+        "-c",
+        _PROBE_SCRIPT,
+        "sh",
+    ] + command
+    result = run_tool(args, timeout, stdin=ca_bytes)
+    removed = _remove_container(name, timeout)
+    return result, removed
+
+
+def prepare_container_client(args: argparse.Namespace, docker: dict) -> dict:
+    """The verified probe client for this run, or the reason there is none (no execution in that case)."""
+    client = {
+        "mode": "container",
+        "tool": "openssl",
+        "platform": PROBE_PLATFORM,
+        "image_reference": None,
+        "approved_index_digest": None,
+        "approved_manifest_digest": None,
+        "approved_config_digest": None,
+        "image_store": docker.get("image_store"),
+        "engine": docker.get("engine"),
+        "api": docker.get("api"),
+        "local_id": None,
+        "identity_kind": None,
+        "repo_digests": None,
+        "verification": None,
+        "pulled": False,
+        "openssl_version": None,
+    }
+    context = {"client": client, "image_id": None, "error": None, "cleanup_failed": False}
+    try:
+        meta = load_probe_metadata(args.image_metadata or default_metadata_path())
+        client.update(
+            image_reference=meta["reference"],
+            approved_index_digest=meta["index"],
+            approved_manifest_digest=meta["manifest"],
+            approved_config_digest=meta["config"],
+        )
+        if not docker.get("present") or not docker.get("engine"):
+            raise ProbeUnavailable("docker_unavailable")
+        if docker.get("image_store") not in _KINDS:
+            raise ProbeUnavailable("image_store_unrecognized")
+        found, digests, mismatch = find_probe_image(meta, docker["image_store"], args.timeout)
+        if found is None and args.allow_pull:
+            client["pulled"] = (
+                run_tool(["docker", "pull", "--platform", PROBE_PLATFORM, meta["reference"]], PULL_TIMEOUT)["state"]
+                == "ok"
+            )
+            if not client["pulled"]:
+                raise ProbeUnavailable("probe_image_pull_failed")
+            found, digests, mismatch = find_probe_image(meta, docker["image_store"], args.timeout)
+        if found is None:
+            raise ProbeUnavailable("probe_image_platform_mismatch" if mismatch else "probe_image_missing")
+        client.update(
+            local_id=found["id"], identity_kind=found["kind"], repo_digests=digests, verification="typed_local_id"
+        )
+        context["image_id"] = found["id"]
+        version, removed = run_probe_container(found["id"], "none", ["version"], b"", args.timeout)
+        context["cleanup_failed"] = not removed
+        match = _OPENSSL_VERSION.match(version["stdout"]) if version["state"] == "ok" else None
+        client["openssl_version"] = match.group(1) if match else None
+    except ProbeUnavailable as exc:
+        context["error"] = str(exc)
+    return context
+
+
+def probe_tls_container(target: dict, args: argparse.Namespace, context: dict) -> dict:
     verify_name, verify_kind = _verification(target, args.verify_name)
-    row = tls_row(target, verify_name, verify_kind, {"mode": mode}, "unknown", "unknown")
-    row.update(observe_tls("", 1))
-    row["error"] = error
+    trust_store = f"ca_file:{_file_sha256(args.ca_file)}" if args.ca_file else "probe_image_default"
+    route = "container_host_network" if args.container_network == "host" else "container_bridge"
+    row = tls_row(target, verify_name, verify_kind, dict(context["client"]), trust_store, route)
+    if context["error"] or context["image_id"] is None:
+        row.update(observe_tls("", 1))
+        row["error"] = context["error"] or "probe_image_missing"
+        return row
+    command = s_client_args(target, verify_name, verify_kind, None)[1:]
+    ca_bytes = b""
+    if args.ca_file:
+        with open(args.ca_file, "rb") as handle:
+            ca_bytes = handle.read(MAX_CA_BYTES)
+    result, removed = run_probe_container(context["image_id"], args.container_network, command, ca_bytes, args.timeout)
+    if result["state"] in ("ok", "failed"):
+        row.update(observe_tls(result["stdout"], result["code"]))
+    else:
+        row.update(observe_tls("", 1))
+        row["error"] = "timeout" if result["state"] == "timeout" else "output_unreadable"
+    if not removed:
+        row["cleanup"] = "failed"
+        context["cleanup_failed"] = True
     return row
 
 
@@ -590,15 +827,18 @@ def collect(args: argparse.Namespace) -> dict:
         "docker": inspect_docker(args.timeout, errors),
         "observations": [],
     }
+    container = prepare_container_client(args, report["docker"]) if "container" in args.client else None
     for target in args.targets:
         for mode in args.client:
             if mode == "host":
                 row = probe_tls_host(target, args, report["host"]["tools"]["openssl"])
             else:
-                row = _unavailable_row(target, args, mode, "container_probe_unavailable")
+                row = probe_tls_container(target, args, container)
             if row["status"] in ("inspection_error", "unknown"):
                 errors.append(f"tls_{row['error'] or row['status']}")
             report["observations"].append(row)
+    if container and container["cleanup_failed"]:
+        errors.append("probe_cleanup_failed")
     report["errors"] = sorted(set(errors))
     report["completeness"] = "partial" if errors else "complete"
     return report

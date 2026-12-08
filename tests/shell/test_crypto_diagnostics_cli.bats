@@ -192,3 +192,16 @@ CASES
     run grep -c SECRETPW "$CALL_LOG"
     [ "$output" = 0 ]
 }
+
+@test "the docker CLI gets only the settings that locate its daemon, never other environment" {
+    stub docker 'declare -x >> "'"$TEST_DIR"'/docker-env"; case "$*" in
+        "info --format {{json .}}") echo "{\"ServerVersion\":\"29.1.2\",\"Driver\":\"overlay2\",\"DriverStatus\":[],\"DockerRootDir\":\"/var/lib/docker\"}" ;;
+        "version --format {{.Server.APIVersion}}") echo 1.52 ;;
+    esac'
+    EXTRA_ENV="DOCKER_HOST=tcp://daemon.test:2375 BIOAF_JWT_SECRET_KEY=SECRETPW AWS_SECRET_ACCESS_KEY=SECRETPW" diag
+    [ "$status" -eq 0 ]
+    [ "$(field docker.image_store)" = classic ]
+    grep -q 'DOCKER_HOST="tcp://daemon.test:2375"' "$TEST_DIR/docker-env"
+    run grep -c SECRETPW "$TEST_DIR/docker-env"
+    [ "$output" = 0 ]
+}

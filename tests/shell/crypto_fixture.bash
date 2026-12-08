@@ -130,3 +130,49 @@ EOF
         chmod 0644 ca.crt srv.crt renewed.crt expired.crt *.key
         rm -f ca.key ca.srl *.csr'
 }
+
+# crypto_docker_cli <dir>: the pinned dind image's static linux/amd64 docker CLI, copied out of a fresh
+# (never started) labeled container, for running the collector inside a pinned client container.
+crypto_docker_cli() {
+    local labels=() id
+    mapfile -t labels < <(crypto_labels)
+    id="$(docker create "${labels[@]}" --platform linux/amd64 "$(crypto_image dind)")" || return 1
+    docker cp "$id:/usr/local/bin/docker" "$1/docker" >/dev/null && docker rm -f "$id" >/dev/null && chmod 0755 "$1/docker"
+}
+
+# crypto_dind <name> <classic|containerd> <offline|connected> <network> [extra docker run args...]: a fresh
+# Docker-in-Docker daemon with an empty data root and the requested image store, reachable as
+# tcp://<name>:2375 on <network>. Offline daemons send registry traffic to a closed proxy, so no pull can
+# succeed; daemon debug logging records every API call, so a pull attempt is visible in `docker logs`.
+crypto_dind() {
+    local name="$1" store="$2" mode="$3" network="$4" conf snapshotter=false
+    shift 4
+    [ "$store" = containerd ] && snapshotter=true
+    conf="$CRYPTO_WORK/daemon-$name.json"
+    if [ "$mode" = offline ]; then
+        printf '{"debug": true, "features": {"containerd-snapshotter": %s}, "proxies": {"http-proxy": "http://127.0.0.1:9", "https-proxy": "http://127.0.0.1:9"}}\n' "$snapshotter" > "$conf"
+    else
+        printf '{"debug": true, "features": {"containerd-snapshotter": %s}}\n' "$snapshotter" > "$conf"
+    fi
+    crypto_run -d --privileged --name "$name-$CRYPTO_RUN_ID" --network "$network" --network-alias "$name" \
+        -e DOCKER_TLS_CERTDIR= -v "$conf:/etc/docker/daemon.json:ro" "$@" "$(crypto_image dind)" >/dev/null || return 1
+    local tries=0
+    until docker exec "$name-$CRYPTO_RUN_ID" docker info >/dev/null 2>&1; do
+        tries=$((tries + 1)); [ "$tries" -lt 90 ] || { echo "dind $name did not start" >&2; return 1; }
+        sleep 1
+    done
+    local actual
+    actual="$(docker exec "$name-$CRYPTO_RUN_ID" docker info --format '{{json .}}' \
+        | python3 -I "$BATS_TEST_DIRNAME/../../scripts/docker_runtime.py" store)"
+    if [ "$actual" != "$store" ]; then
+        echo "dind $name reports image store '$actual', expected '$store'" >&2
+        return 1
+    fi
+}
+
+# crypto_in_dind <name> <docker args...>: the docker CLI inside that daemon's container.
+crypto_in_dind() {
+    local name="$1"
+    shift
+    docker exec -i "$name-$CRYPTO_RUN_ID" docker "$@"
+}
