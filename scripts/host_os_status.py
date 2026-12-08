@@ -247,6 +247,17 @@ def updates_section(policy: dict, state_dir: str, errors: list[str]) -> dict:
     return section
 
 
+def _docker_runtime():
+    """The shared strict Docker store classifier, loaded by path (python3 -I does not add this directory)."""
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docker_runtime.py")
+    spec = importlib.util.spec_from_file_location("bioaf_docker_runtime", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def runtime_section(errors: list[str]) -> dict:
     unknown = {
         "engine": None,
@@ -256,26 +267,21 @@ def runtime_section(errors: list[str]) -> dict:
         "image_store": "unknown",
         "data_root": None,
     }
-    out = _run(["docker", "info", "--format", "{{json .}}"])
-    try:
-        info = json.loads(out) if out else None
-    except ValueError:
-        info = None
-    if not isinstance(info, dict) or not info.get("ServerVersion"):
+    runtime = _docker_runtime()
+    info = runtime.parse_info(_run(["docker", "info", "--format", "{{json .}}"]))
+    if info is None:
         errors.append("docker_unavailable")
         return unknown
-    status = info.get("DriverStatus") or []
-    containerd = any(
-        isinstance(pair, list) and len(pair) == 2 and pair[0] == "driver-type" and "containerd" in str(pair[1])
-        for pair in status
-    )
+    store = runtime.classify_image_store(info)
+    if store == "unknown":
+        errors.append("image_store_unrecognized")
     data_root = info.get("DockerRootDir")
     return {
         "engine": _clean(str(info.get("ServerVersion"))),
         "api": _clean(_run(["docker", "version", "--format", "{{.Server.APIVersion}}"])),
         "compose": _clean(_run(["docker", "compose", "version", "--short"])),
         "storage_driver": _clean(str(info.get("Driver", ""))),
-        "image_store": "containerd" if containerd else "classic",
+        "image_store": store,
         "data_root": data_root if isinstance(data_root, str) and data_root.startswith("/") and len(data_root) < 256 else None,
     }
 

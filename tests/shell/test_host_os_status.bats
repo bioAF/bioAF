@@ -195,6 +195,20 @@ SIM
     [ "$(field runtime.storage_driver)" = overlay2 ]
 }
 
+@test "a readable but unrecognized Docker store is unknown, not classic" {
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_DOCKER_INFO_FILE"
+    status
+    [ "$status" -eq 0 ]
+    [ "$(field runtime.engine)" = 29.1.2 ]
+    [ "$(field runtime.storage_driver)" = overlayfs ]
+    [ "$(field runtime.image_store)" = unknown ]
+    [[ "$(field errors)" == *image_store_unrecognized* ]]
+    [[ "$(field errors)" != *docker_unavailable* ]]
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlay2","DriverStatus":[["driver-type","io.containerd.snapshotter.v1"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_DOCKER_INFO_FILE"
+    status
+    [ "$(field runtime.image_store)" = unknown ]
+}
+
 @test "an unreachable Docker daemon leaves the runtime unknown" {
     FAKE_DOCKER_STATUS=1 status
     [ "$status" -eq 0 ]
@@ -246,7 +260,8 @@ checkout() {
     mkdir -p "$CHECKOUT/scripts" "$CHECKOUT/docker"
     cp "$REPO/bioaf" "$CHECKOUT/"
     cp -R "$REPO/installer" "$CHECKOUT/"
-    cp "$REPO/scripts/host_os_status.py" "$REPO/scripts/update_host_io.py" "$CHECKOUT/scripts/"
+    cp "$REPO/scripts/host_os_status.py" "$REPO/scripts/docker_runtime.py" "$REPO/scripts/update_host_io.py" \
+        "$CHECKOUT/scripts/"
 }
 
 bioaf() {
