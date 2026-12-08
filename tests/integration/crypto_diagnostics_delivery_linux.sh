@@ -30,7 +30,8 @@ docker exec "$host" sh -ec '
     docker compose version >/dev/null'
 
 echo "=== Running the delivery harness as an unprivileged operator at $COMMIT"
-docker exec -u operator -e DOCKER_HOST=tcp://127.0.0.1:2375 -e HOME=/home/operator "$host" bash -ec '
+docker exec -u operator -e DOCKER_HOST=tcp://127.0.0.1:2375 -e HOME=/home/operator -e TMPDIR=/home/operator/tmp "$host" bash -ec '
+    mkdir -p "$TMPDIR"  # under home, like a real install: the release sets POSIX ACLs on its shared directories
     git config --global --add safe.directory /src
     git config --global advice.detachedHead false
     git clone -q /src "$HOME/bioAF"
