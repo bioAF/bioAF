@@ -64,6 +64,7 @@
   },
   "observations": [
     {
+      "certificate_error": null,
       "cipher": "TLS_AES_256_GCM_SHA384",
       "client": {
         "mode": "host",
@@ -95,6 +96,7 @@
       "unverified_group": null
     },
     {
+      "certificate_error": null,
       "cipher": "TLS_AES_256_GCM_SHA384",
       "client": {
         "api": "1.52",

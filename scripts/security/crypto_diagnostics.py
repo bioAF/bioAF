@@ -28,6 +28,7 @@ import signal
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 
 # TLS key-establishment groups by class. Only these are classified; anything else is reported as seen and
@@ -178,6 +179,7 @@ def observe_tls(text: str, returncode: int) -> dict:
         "trust_error": None,
         "peer_leaf_sha256": None,
         "peer_leaf_not_after": None,
+        "certificate_error": None,
         "error": None,
     }
     if verify_error is not None:
@@ -198,6 +200,8 @@ def observe_tls(text: str, returncode: int) -> dict:
         negotiated_group=group,
         peer_leaf_sha256=sha,
         peer_leaf_not_after=not_after,
+        # The negotiation stands; the missing certificate identity is reported so the run is partial.
+        certificate_error=None if sha and not_after else "leaf_unreadable",
     )
     if group is None:
         result.update(status="unknown", error="negotiation_unobservable")
@@ -335,7 +339,17 @@ def _default_timeout() -> float:
 # --- bounded tools -------------------------------------------------------------------------------------
 
 
-DOCKER_ENV = ("HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
+# The docker CLI's daemon selection and its transport security. Dropping DOCKER_TLS_VERIFY or DOCKER_CERT_PATH
+# while keeping DOCKER_HOST would silently turn a verified TLS connection into plaintext.
+DOCKER_ENV = (
+    "HOME",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_TLS",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+)
 
 
 def _tool_env(docker: bool = False) -> dict:
@@ -374,6 +388,14 @@ def _kill_group(proc) -> None:
     proc.wait()
 
 
+def _feed(stream, data: bytes) -> None:
+    try:
+        stream.write(data)
+        stream.close()
+    except (OSError, ValueError):
+        pass
+
+
 def run_tool(args: list[str], timeout: float, stdin: bytes | None = None, docker: bool = False) -> dict:
     """Run one fixed-argument tool. {state: ok|absent|failed|timeout|oversized, code, stdout, stderr}."""
     env = _tool_env(docker=docker or args[0] == "docker")
@@ -396,15 +418,13 @@ def run_tool(args: list[str], timeout: float, stdin: bytes | None = None, docker
         threading.Thread(target=_drain, args=(proc.stdout, out)),
         threading.Thread(target=_drain, args=(proc.stderr, err)),
     ]
+    if stdin is not None:
+        # Fed from its own thread so the timeout below bounds the whole exchange, even with a tool that
+        # stops reading; killing the tool ends the blocked write.
+        readers.append(threading.Thread(target=_feed, args=(proc.stdin, stdin)))
     for reader in readers:
         reader.daemon = True
         reader.start()
-    if stdin is not None:
-        try:
-            proc.stdin.write(stdin)
-            proc.stdin.close()
-        except OSError:
-            pass
     try:
         proc.wait(timeout=timeout)
     except Interrupted:
@@ -997,6 +1017,8 @@ def collect(args: argparse.Namespace) -> dict:
                 row = probe_tls_host(target, args, report["host"]["tools"]["openssl"])
             else:
                 row = probe_tls_container(target, args, container)
+            if row.get("certificate_error"):
+                errors.append("tls_certificate_unreadable")
             if row["status"] in ("inspection_error", "unknown"):
                 errors.append(f"tls_{row['error'] or row['status']}")
             report["observations"].append(row)
@@ -1012,10 +1034,20 @@ def write_report(report: dict, path: str | None) -> None:
     if path is None:
         sys.stdout.write(text)
         return
-    tmp = f"{path}.tmp-{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.replace(tmp, path)
+    # A fresh, exclusively created temporary file in the destination directory, then an atomic rename that
+    # replaces the final name itself: neither step follows a link someone planted there.
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".crypto-diagnostics-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str]) -> int:

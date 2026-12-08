@@ -121,10 +121,11 @@ field() { printf '%s' "$output" | python3 -c 'import json,sys; v=json.load(sys.s
     [[ "$output" != *SENTINEL* ]]
 }
 
-@test "a malformed leaf certificate leaves the certificate identity unknown without failing the observation" {
+@test "a malformed leaf certificate keeps the negotiation and records the certificate as unreadable" {
     awk '/BEGIN CERTIFICATE/{print; print "AAAA"; skip=1; next} /END CERTIFICATE/{skip=0} !skip' "$SAMPLES/hybrid.out" > "$BATS_TEST_TMPDIR/badcert.out"
     observe "$BATS_TEST_TMPDIR/badcert.out" 0
     [ "$(field status)" = hybrid_observed ]
     [ "$(field peer_leaf_sha256)" = None ]
     [ "$(field peer_leaf_not_after)" = None ]
+    [ "$(field certificate_error)" = leaf_unreadable ]
 }

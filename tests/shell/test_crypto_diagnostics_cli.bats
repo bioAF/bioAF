@@ -331,3 +331,69 @@ install_checkout() {
     [ "$status" -eq 2 ]
     [ ! -s "$CALL_LOG" ]
 }
+
+@test "the docker CLI keeps the caller's TLS transport settings for its daemon" {
+    stub docker 'declare -x >> "'"$TEST_DIR"'/docker-env"; case "$*" in
+        "info --format {{json .}}") echo "{\"ServerVersion\":\"29.1.2\",\"Driver\":\"overlay2\",\"DriverStatus\":[],\"DockerRootDir\":\"/var/lib/docker\"}" ;;
+        "version --format {{.Server.APIVersion}}") echo 1.52 ;;
+        "ps "*) : ;;
+    esac'
+    EXTRA_ENV="DOCKER_HOST=tcp://daemon.test:2376 DOCKER_TLS_VERIFY=1 DOCKER_CERT_PATH=/etc/docker-client DOCKER_TLS=1" diag
+    [ "$status" -eq 0 ]
+    grep -q 'DOCKER_TLS_VERIFY="1"' "$TEST_DIR/docker-env"
+    grep -q 'DOCKER_CERT_PATH="/etc/docker-client"' "$TEST_DIR/docker-env"
+    grep -q 'DOCKER_TLS="1"' "$TEST_DIR/docker-env"
+}
+
+# module: load the collector in-process for checks below the command line.
+module_run() {
+    run python3 -I - "$REPO/scripts/security/crypto_diagnostics.py" "$@"
+}
+
+@test "a command that stops reading its input still times out within its bound" {
+    module_run <<'PY'
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("cd", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+start = time.monotonic()
+result = m.run_tool(["sleep", "30"], 1, stdin=b"x" * (4 * 1024 * 1024))
+elapsed = time.monotonic() - start
+print(result["state"], round(elapsed))
+assert result["state"] == "timeout", result
+assert elapsed < 10, elapsed
+PY
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "writing the report never follows a link planted at its temporary or final name" {
+    module_run "$TEST_DIR" <<'PY'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("cd", sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+work = sys.argv[2]
+victim = os.path.join(work, "victim")
+open(victim, "w").write("SENTINEL")
+target = os.path.join(work, "report.json")
+for name in (f"{target}.tmp-{os.getpid()}", f"{target}.tmp", f"{target}~"):
+    os.symlink(victim, name)
+m.write_report({"schema": 1}, target)
+assert open(victim).read() == "SENTINEL", "a planted temporary link was followed"
+os.remove(target)
+os.symlink(victim, target)
+m.write_report({"schema": 1}, target)
+assert open(victim).read() == "SENTINEL", "the final name's link was followed"
+assert not os.path.islink(target) and '"schema": 1' in open(target).read()
+PY
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "a negotiation whose certificate cannot be read keeps its result but the run is partial" {
+    awk '/BEGIN CERTIFICATE/{print; print "AAAA"; skip=1; next} /END CERTIFICATE/{skip=0} !skip' \
+        "$REPO/tests/shell/fixtures/crypto/s_client/hybrid.out" > "$TEST_DIR/badcert.out"
+    stub openssl 'case "$1" in version) echo "OpenSSL 3.5.9 29 Sep 2026" ;; list) echo MLKEM768 ;; s_client) cat "'"$TEST_DIR"'/badcert.out" ;; esac'
+    diag --tls-target probe.test:443 --client host
+    [ "$status" -eq 1 ]
+    [ "$(field completeness)" = partial ]
+    [[ "$(field errors)" == *tls_certificate_unreadable* ]]
+    [ "$(field observations.0.status)" = hybrid_observed ]
+    [ "$(field observations.0.certificate_error)" = leaf_unreadable ]
+    [ "$(field observations.0.peer_leaf_sha256)" = None ]
+}
