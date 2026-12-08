@@ -6,7 +6,7 @@ steps update these rows rather than starting another inventory. How to collect e
 [crypto-diagnostics.md](crypto-diagnostics.md).
 
 Source baseline: `main` at release `v2026.12.15`. Measured facts are local fixture or harness evidence unless a
-row says otherwise; no live Installation has been measured yet.
+row says `live`.
 
 ## How to read a row
 
@@ -19,6 +19,19 @@ row says otherwise; no live Installation has been measured yet.
 - **Evidence**: `source` (read from code), `capability` (a library supports something), `fixture` (a real
   handshake against a local test peer), `live` (observed on a designated Installation), or `unmeasured`.
 - **Finding IDs** (`F-..`) refer to privately tracked follow-ups; this page states only the protection limit.
+
+## Live baseline: one GCP Installation (December 8, 2026)
+
+One GCP Installation on Ubuntu 26.04.1 (Docker 29.10.1, containerd image store), running this release's images:
+
+- Both public listeners (application `:443`, notebook `:8443`) negotiated `X25519MLKEM768` over TLS 1.3 with a
+  verified Let's Encrypt certificate (RSA-PSS signature), from an external client and from the pinned probe
+  client, and on the server's loopback route from the host's own OpenSSL 3.5.5 and the probe client.
+- Serving processes load OpenSSL 3.5.9 (nginx, frontend) and 3.5.10 (backend, notebook gateway). The host's
+  OpenSSH 10.2p1 client offers `mlkem768x25519-sha256`.
+
+This covers TLS-01 and TLS-02 on that one Installation only. Ubuntu 22.04 and 24.04 hosts, AWS, and every other
+path remain unmeasured live.
 
 ## Measured so far (fixtures and harnesses)
 
@@ -36,8 +49,8 @@ row says otherwise; no live Installation has been measured yet.
 
 | ID | Path (initiator to peer) | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| TLS-01 | Browser to nginx `:443` (application, API) | All application data, session JWTs | `docker/nginx.conf` | TLS 1.2/1.3, groups library default; server certificate below (SIG-01) | Public internet to the VM | fixture (hybrid with a capable client) | Step 01 live baseline; step 02 verified hybrid ingress |
-| TLS-02 | Browser to nginx `:8443` (notebook gateway origin) | Notebook sessions, cookies | `docker/nginx.conf` | Same as TLS-01 | Public internet to the VM | fixture | As TLS-01 |
+| TLS-01 | Browser to nginx `:443` (application, API) | All application data, session JWTs | `docker/nginx.conf` | TLS 1.2/1.3, groups library default; server certificate below (SIG-01) | Public internet to the VM | live (one GCP Installation): hybrid | Step 02: make hybrid explicit and prove compatibility on every supported host |
+| TLS-02 | Browser to nginx `:8443` (notebook gateway origin) | Notebook sessions, cookies | `docker/nginx.conf` | Same as TLS-01 | Public internet to the VM | live (one GCP Installation): hybrid | As TLS-01 |
 | TLS-03 | Browser or ACME CA to nginx `:80` | Health check, ACME HTTP-01, redirect | `docker/nginx.conf` | Plaintext by design; everything else redirects to HTTPS | Public internet | source | Keep; documented limitation |
 | TLS-04 | nginx to backend `:8000`, frontend `:3000`, notebook gateway `:8001` | All proxied traffic | `docker/docker-compose.yml` | Plaintext HTTP on the Compose network; shared edge token header | Inside the VM | source | Record as internal plaintext hop; ingress protection is not end-to-end |
 | TLS-05 | Backend, gateway and backend-init to PostgreSQL `db:5432` | Entire database | `backend/app/database.py`, Compose | No TLS configured; password authentication | Inside the VM (port not published) | source | Internal plaintext hop; no change planned in this tranche |
@@ -137,6 +150,5 @@ acceptance; this ledger records the design and will take live evidence when step
 
 ## Not yet measured live
 
-Every row is unmeasured on a real Installation until the designated baseline runs. The first baseline covers one
-GCP Installation on Ubuntu 26.04; it will not represent Ubuntu 22.04 or 24.04 hosts or AWS, which stay
-unmeasured until a target is designated.
+Every row other than TLS-01 and TLS-02 on the one baselined GCP Installation is unmeasured live. Ubuntu 22.04
+and 24.04 hosts and AWS Installations stay unmeasured until a target is designated.
