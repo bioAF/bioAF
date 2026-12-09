@@ -2074,6 +2074,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_git_client_image.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_git_pod_integration.py": {
    "category": "no_database",
    "evidence": [],

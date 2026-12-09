@@ -101,7 +101,7 @@ def notebook_pod_name(session_id) -> str:
 
 
 from app.adapters.notebooks.readiness import INTERACTIVE_SESSION_TYPES  # noqa: E402
-from app.platform.git_trust import github_known_hosts  # noqa: E402
+from app.platform.git_trust import GIT_CLIENT_IMAGE, github_known_hosts  # noqa: E402
 
 
 def _config_text(value) -> str:
@@ -962,7 +962,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             containers.append(
                 {
                     "name": "git-autocommit",
-                    "image": "alpine/git",
+                    "image": GIT_CLIENT_IMAGE,
                     "command": ["/bin/sh", "-c", autocommit_script],
                     "volumeMounts": [{"name": "home", "mountPath": home_dir}],
                 }
