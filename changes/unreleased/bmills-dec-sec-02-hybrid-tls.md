@@ -10,3 +10,6 @@
 - **Setup right after a new cloud VM starts no longer reports Docker missing.** If the VM's first-boot
   script is still installing Docker, `./bioaf setup` waits for it (up to 15 minutes) instead of failing
   with "docker compose ... NOT FOUND".
+- **Notebooks open on a new installation without a restart.** On a fresh install the notebook gateway
+  started before the compute stack existed and refused every session launched afterwards ("This session
+  cannot be opened here") until bioAF was restarted. It now reads the cluster when it first needs it.
