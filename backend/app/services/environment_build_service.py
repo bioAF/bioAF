@@ -82,7 +82,9 @@ source "googlecompute" "work_node" {
   zone         = var.zone
   machine_type = "e2-standard-4"
 
-  source_image_family = "ubuntu-2204-lts"
+  # Ubuntu 26.04 (OpenSSH 10.x, hybrid ML-KEM key exchange by default), the same family the installer resolves
+  # for application hosts (installer/host_os_policy.sh). Older images and running nodes are unchanged.
+  source_image_family = "ubuntu-2604-lts-amd64"
   source_image_project_id = ["ubuntu-os-cloud"]
 
   image_name        = var.image_name
@@ -122,9 +124,10 @@ build {
   # Install gcsfuse
   provisioner "shell" {
     inline = [
+      # apt-key is gone from Ubuntu 26.04: the repository is trusted only through its own keyring.
       "export GCSFUSE_REPO=gcsfuse-$(lsb_release -c -s)",
-      "echo \\"deb https://packages.cloud.google.com/apt $GCSFUSE_REPO main\\" | sudo tee /etc/apt/sources.list.d/gcsfuse.list",
-      "curl https://packages.cloud.google.com/apt/doc/apt-key.gpg | sudo apt-key add -",
+      "sudo curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg -o /usr/share/keyrings/cloud.google.asc",
+      "echo \\"deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt $GCSFUSE_REPO main\\" | sudo tee /etc/apt/sources.list.d/gcsfuse.list",
       "sudo apt-get update && sudo apt-get install -y gcsfuse",
     ]
   }
@@ -218,7 +221,9 @@ source "amazon-ebs" "work_node" {
 
   source_ami_filter {
     filters = {
-      name                = "ubuntu/images/hvm-ssd/ubuntu-jammy-22.04-amd64-server-*"
+      # Canonical's Ubuntu 26.04 AMIs (OpenSSH 10.x, hybrid ML-KEM key exchange by default); the installer
+      # resolves the same release for application hosts (installer/host_os_policy.sh).
+      name                = "ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-*"
       root-device-type    = "ebs"
       virtualization-type = "hvm"
     }

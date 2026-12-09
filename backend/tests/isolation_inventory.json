@@ -6428,6 +6428,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_work_node_image_os.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_login_key.py": {
    "category": "real_commit",
    "evidence": [
