@@ -110,3 +110,11 @@ with_failing_docker() {
     [ "$status" -eq 3 ]
     [ "$output" = done ]
 }
+
+@test "a deadline stops the command's children too, so a captured output is never held open" {
+    local start=$SECONDS
+    # The child sleep inherits stdout; if it survived, run would wait for it to close the pipe.
+    run crypto_deadline 2 sh -c 'sleep 30 & sleep 30; wait'
+    [ "$status" -eq 124 ]
+    [ $((SECONDS - start)) -le 6 ]
+}
