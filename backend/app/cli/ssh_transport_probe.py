@@ -1,0 +1,291 @@
+"""Observe the backend's own SSH key exchange: ``python -m app.cli.ssh_transport_probe`` (dec-sec step 03).
+
+Run inside the backend image, where the AsyncSSH and ``cryptography`` that reach Work Nodes are loaded:
+
+- ``capability``: what the loaded library can negotiate (ML-KEM required, SNTRUP optional and reported apart).
+- ``connect --target HOST:PORT --sync-key FILE --host-key FILE [--rekey]``: one connection made exactly as the
+  backend reaches a Work Node (``bioaf-sync``, the given host key and no other, no agent, config or password),
+  running a fixed command. ``--rekey`` uploads a bounded amount of zeros, discarded by the node, with a small rekey limit, so at least one
+  rekey happens. Reports every key exchange the library ran.
+- ``work-node --organization-id N --session-id M``: the product's own liveness report for that Work Node session
+  (its provider lookup, recorded host key and sync credential), with the key exchange observed.
+
+Output is one JSON document with algorithm names, the server's SSH version string, the pinned host key's SHA256
+fingerprint, and sanitized outcomes. Keys, addresses beyond the given target, and command output never appear.
+Exit status: 0 observed; 1 the connection or capability check failed; 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import re
+import sys
+from typing import NoReturn
+
+import asyncssh
+
+from app.adapters.work_nodes import node_ssh
+from app.platform import ssh_transport
+
+SCHEMA = "bioaf-ssh-transport/1"
+REKEY_BYTES = 65536
+REKEY_STREAM_BYTES = 262144
+NOOP_COMMAND = "true"
+# AsyncSSH counts the bytes a side sends toward its rekey limit, so the probe uploads (and the node discards).
+REKEY_COMMAND = "cat > /dev/null"
+DEFAULT_TIMEOUT = 20.0
+
+_TARGET = re.compile(r"^(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})|\[[0-9A-Fa-f:]{2,45}\]):(?P<port>[0-9]{1,5})$")
+
+
+def _error_kind(exc: BaseException) -> str:
+    """The sanitized failure for an exception raised by node_ssh or AsyncSSH."""
+    chain = [exc]
+    while chain[-1].__cause__ is not None and len(chain) < 5:
+        chain.append(chain[-1].__cause__)
+    for item in chain:
+        if isinstance(item, asyncssh.HostKeyNotVerifiable):
+            return "host_key_rejected"
+        if isinstance(item, asyncssh.PermissionDenied):
+            return "authentication_failed"
+        if isinstance(item, asyncssh.KeyExchangeFailed):
+            return "key_exchange_failed"
+        if isinstance(item, (asyncio.TimeoutError, TimeoutError)):
+            return "timeout"
+        if isinstance(item, asyncssh.ConnectionLost):
+            return "connection_lost"
+        if isinstance(item, (asyncssh.ProtocolError, asyncssh.ProtocolNotSupported)):
+            return "protocol_error"
+        if isinstance(item, ConnectionError):
+            return "connection_lost"
+        if isinstance(item, OSError):
+            return "unreachable"
+    return "ssh_error"
+
+
+def _fingerprint(host_public_key: str | None) -> str | None:
+    try:
+        return asyncssh.import_public_key(host_public_key or "").get_fingerprint("sha256")
+    except (asyncssh.KeyImportError, ValueError):
+        return None
+
+
+def _observation(port: int, host_public_key: str | None) -> dict:
+    return {
+        "user": node_ssh.SYNC_USER,
+        "port": port,
+        "status": "failed",
+        "exchanges": [],
+        "trust": "unverified",
+        "authenticated": False,
+        "cipher": None,
+        "mac": None,
+        "server_version": None,
+        "host_key_sha256": _fingerprint(host_public_key),
+        "rekeyed": False,
+        "error": None,
+    }
+
+
+_VERSION = re.compile(r"^SSH-2\.0-[\x21-\x7e]{1,64}")
+
+
+async def observe_connection(
+    address: str,
+    *,
+    port: int,
+    sync_private_key: str | None,
+    host_public_key: str | None,
+    rekey: bool,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """One verified connection as the backend makes it, with its key exchanges observed."""
+    obs = _observation(port, host_public_key)
+    if not sync_private_key or not host_public_key or obs["host_key_sha256"] is None:
+        obs["error"] = "credential_unavailable"
+        return obs
+    observer = ssh_transport.KexObserver()
+
+    async def exchange() -> None:
+        async with node_ssh._verified_connection(
+            address,
+            sync_private_key=sync_private_key,
+            host_public_key=host_public_key,
+            port=port,
+            connect_timeout=timeout,
+            rekey_bytes=REKEY_BYTES if rekey else None,
+        ) as conn:
+            obs["trust"] = "verified"
+            obs["authenticated"] = True
+            obs["cipher"] = conn.get_extra_info("send_cipher")
+            obs["mac"] = conn.get_extra_info("send_mac")
+            version = conn.get_extra_info("server_version") or ""
+            match = _VERSION.match(version)
+            obs["server_version"] = match.group(0) if match else None
+            if rekey:
+                result = await conn.run(REKEY_COMMAND, input=b"\0" * REKEY_STREAM_BYTES, encoding=None, check=False)
+            else:
+                result = await conn.run(NOOP_COMMAND, encoding=None, check=False)
+            if result.exit_status != 0:
+                raise node_ssh.NodeSyncError("probe command failed")
+
+    with observer.active():
+        try:
+            await asyncio.wait_for(exchange(), timeout=timeout)
+        except Exception as exc:
+            kind = _error_kind(exc)
+            obs["error"] = "command_failed" if str(exc) == "probe command failed" else kind
+            if kind == "host_key_rejected":
+                obs["trust"] = "failed"
+    if obs["error"] is None:
+        obs["exchanges"] = observer.exchanges
+        obs["status"] = ssh_transport.summarize(obs["exchanges"])
+        obs["rekeyed"] = len(obs["exchanges"]) > 1
+    else:
+        # Only an authenticated connection to the pinned server is an observation.
+        obs["authenticated"] = False
+    return obs
+
+
+async def observe_work_node(organization_id: int, session_id: int, timeout: float = DEFAULT_TIMEOUT) -> dict:
+    """The product's liveness report for one of the organization's Work Node sessions, observed."""
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from app.adapters.registry import _create_work_node_adapter
+    from app.config import settings
+    from app.models.notebook_session import ComputeSession
+    from app.platform.cloud_provider import backend_for, load_resolved_backends
+
+    obs = {"session_id": session_id, "status": "failed", "exchanges": [], "report": None, "error": None}
+    engine = create_async_engine(settings.database_url)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            node = (
+                await session.execute(
+                    select(ComputeSession).where(
+                        ComputeSession.id == session_id,
+                        ComputeSession.organization_id == organization_id,
+                        ComputeSession.session_type == "ssh",
+                    )
+                )
+            ).scalar_one_or_none()
+            if node is None or not node.gce_instance_name:
+                obs["error"] = "session_not_found"
+                return obs
+            await load_resolved_backends(session)
+            adapter = _create_work_node_adapter(backend_for("work_node"), session_factory=factory)
+            await adapter.load_config(force=True)
+        observer = ssh_transport.KexObserver()
+        with observer.active():
+            result = await asyncio.wait_for(
+                adapter.report_vm(
+                    node.gce_instance_name,
+                    node.gce_zone or "",
+                    gcp_project_id=node.gce_project_id or "",
+                    session_id=node.id,
+                    sync_private_key=node.sync_private_key,
+                    host_public_key=node.host_public_key,
+                    provider_instance_id=node.provider_instance_id,
+                    launch_attempt_id=node.launch_attempt_id,
+                    sync_route=node.sync_route,
+                    timeout=timeout,
+                ),
+                timeout=timeout + 5,
+            )
+        obs["report"] = result.outcome
+        obs["host_key_sha256"] = _fingerprint(node.host_public_key)
+        if result.outcome == node_ssh.REPORT_REPORTED:
+            obs["exchanges"] = observer.exchanges
+            obs["status"] = ssh_transport.summarize(obs["exchanges"])
+        else:
+            obs["error"] = result.outcome
+    except asyncio.TimeoutError:
+        obs["error"] = "timeout"
+    except Exception as exc:
+        obs["error"] = type(exc).__name__
+    finally:
+        await engine.dispose()
+    return obs
+
+
+class _Usage(Exception):
+    pass
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:  # never echo the offending argument
+        raise _Usage("invalid arguments")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _Parser(prog="python -m app.cli.ssh_transport_probe", add_help=False)
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    sub.add_parser("capability", add_help=False)
+    connect = sub.add_parser("connect", add_help=False)
+    connect.add_argument("--target", required=True)
+    connect.add_argument("--sync-key", required=True)
+    connect.add_argument("--host-key", required=True)
+    connect.add_argument("--rekey", action="store_true")
+    connect.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    node = sub.add_parser("work-node", add_help=False)
+    node.add_argument("--organization-id", type=int, required=True)
+    node.add_argument("--session-id", type=int, required=True)
+    node.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    return parser
+
+
+def _read(path: str, limit: int = 65536) -> str:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read(limit + 1)
+    except (OSError, UnicodeDecodeError):
+        raise _Usage("key files must be readable text files") from None
+    if len(text) > limit:
+        raise _Usage("key files must be readable text files")
+    return text
+
+
+def _emit(document: dict) -> None:
+    print(json.dumps({"schema": SCHEMA, **document}, indent=2, sort_keys=True))
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = _parser().parse_args(argv)
+        if args.command == "capability":
+            cap = ssh_transport.capability()
+            _emit({"capability": cap})
+            return 0 if cap["status"] == "hybrid_capable" else 1
+        if not 1 <= args.timeout <= 120:
+            raise _Usage("--timeout must be between 1 and 120 seconds")
+        if args.command == "connect":
+            match = _TARGET.match(args.target)
+            if not match or not 0 < int(match.group("port")) < 65536:
+                raise _Usage("--target must be HOST:PORT")
+            host = match.group("host").strip("[]")
+            sync_key, host_key = _read(args.sync_key), _read(args.host_key)
+            obs = asyncio.run(
+                observe_connection(
+                    host,
+                    port=int(match.group("port")),
+                    sync_private_key=sync_key,
+                    host_public_key=host_key.strip(),
+                    rekey=args.rekey,
+                    timeout=args.timeout,
+                )
+            )
+        else:
+            obs = asyncio.run(observe_work_node(args.organization_id, args.session_id, args.timeout))
+    except _Usage as exc:
+        print(f"ssh_transport_probe: {exc}", file=sys.stderr)
+        return 2
+    _emit({"capability": ssh_transport.capability(), "observation": obs})
+    return 0 if obs["error"] is None else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

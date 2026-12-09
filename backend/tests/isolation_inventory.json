@@ -5570,6 +5570,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_ssh_transport_probe.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_stack_api.py": {
    "category": "real_commit",
    "evidence": [

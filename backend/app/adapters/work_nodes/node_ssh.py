@@ -125,13 +125,24 @@ def _client_credentials(sync_private_key: str | None, host_public_key: str | Non
 
 
 @asynccontextmanager
-async def _verified_connection(address: str, *, sync_private_key, host_public_key, port: int, connect_timeout: float):
+async def _verified_connection(
+    address: str,
+    *,
+    sync_private_key,
+    host_public_key,
+    port: int,
+    connect_timeout: float,
+    rekey_bytes: int | None = None,
+):
     """A connection as ``bioaf-sync`` to the server holding the recorded host key, and no other.
 
-    Shared by Stop's save and the liveness report. Refusals and transport failures are mapped to
-    NodeTrustError / NodeSyncError, including those raised while the caller uses the connection.
+    Shared by Stop's save, the liveness report and the transport probe (``app.cli.ssh_transport_probe``), which
+    alone sets ``rekey_bytes`` to force a rekey. Key exchange is AsyncSSH's default order (ML-KEM first when the
+    loaded library supports it). Refusals and transport failures are mapped to NodeTrustError / NodeSyncError,
+    including those raised while the caller uses the connection.
     """
     client_key, trusted_host = _client_credentials(sync_private_key, host_public_key)
+    options = {"rekey_bytes": rekey_bytes} if rekey_bytes else {}
     try:
         async with asyncssh.connect(
             address,
@@ -144,6 +155,7 @@ async def _verified_connection(address: str, *, sync_private_key, host_public_ke
             password=None,
             kbdint_auth=False,
             connect_timeout=connect_timeout,
+            **options,
         ) as conn:
             yield conn
     except asyncssh.HostKeyNotVerifiable as exc:
