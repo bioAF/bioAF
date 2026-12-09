@@ -141,7 +141,7 @@ first_boot_state() {
         [ $? -eq 124 ] && { echo unknown; return; }
         [ "$answer" = activating ] && { echo running; return; }
     fi
-    echo done
+    echo "done"
 }
 
 # wait_for_first_boot: sleep and check until first-boot provisioning finishes, for at most
@@ -158,7 +158,7 @@ wait_for_first_boot() {
         [ "$left" -lt 1 ] && left=1
         [ "$left" -lt "$probe" ] && probe="$left"
         state="$(first_boot_state "$probe")"
-        [ "$state" = done ] && break
+        [ "$state" = "done" ] && break
         if [ "$announced" = false ]; then
             echo "Waiting for this server's first-boot setup to finish installing Docker (up to $limit seconds)..."
             announced=true
