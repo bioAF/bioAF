@@ -95,31 +95,74 @@ read_env_value() {
 # ---------------------------------------------------------------------------
 # Prerequisite checks
 # ---------------------------------------------------------------------------
-# first_boot_running: true while a new cloud VM's first-boot script is still provisioning it. That script
-# installs Docker and its Compose plugin (cloud-init user-data from install-aws.sh, the startup script from
-# install-gcp.sh), and the worksheet tells the operator to run setup as soon as the VM is up.
-first_boot_running() {
+# _bounded_output <seconds> <command...>: the command's output, or nothing (status 124) if it has not finished
+# within the limit; then it and anything it started are stopped. timeout(1) is not assumed.
+_bounded_output() {
+    local limit="$1" out pid ticks=0 monitor=+m status
+    shift
+    out="$(mktemp)" || return 1
+    case $- in *m*) monitor=-m ;; esac
+    set -m
+    "$@" >"$out" 2>/dev/null &
+    pid=$!
+    set "$monitor"
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$ticks" -ge $((limit * 10)) ]; then
+            # The group when job control gave it one (not inside every subshell), and the process itself.
+            kill -KILL -- "-$pid" 2>/dev/null
+            kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            rm -f "$out"
+            return 124
+        fi
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    wait "$pid"
+    status=$?
+    cat "$out"
+    rm -f "$out"
+    return "$status"
+}
+
+# first_boot_state <probe seconds>: "running" while a new cloud VM's first-boot script is still provisioning it,
+# "unknown" if a probe did not answer in time, else "done". That script installs Docker and its Compose plugin
+# (cloud-init user-data from install-aws.sh, the startup script from install-gcp.sh), and the worksheet tells the
+# operator to run setup as soon as the VM is up.
+first_boot_state() {
+    local limit="$1" answer
     if command -v cloud-init >/dev/null 2>&1; then
-        case "$(cloud-init status 2>/dev/null)" in
-            *"status: running"*) return 0 ;;
-        esac
+        answer="$(_bounded_output "$limit" cloud-init status)"
+        [ $? -eq 124 ] && { echo unknown; return; }
+        case "$answer" in *"status: running"*) echo running; return ;; esac
     fi
-    if command -v systemctl >/dev/null 2>&1 \
-        && [ "$(systemctl is-active google-startup-scripts.service 2>/dev/null)" = activating ]; then
-        return 0
+    if command -v systemctl >/dev/null 2>&1; then
+        answer="$(_bounded_output "$limit" systemctl is-active google-startup-scripts.service)"
+        [ $? -eq 124 ] && { echo unknown; return; }
+        [ "$answer" = activating ] && { echo running; return; }
     fi
-    return 1
+    echo done
 }
 
 # wait_for_first_boot: sleep and check until first-boot provisioning finishes, for at most
-# BIOAF_FIRST_BOOT_WAIT_SECONDS (default 900). A host with no provisioning in progress is not delayed. If it
-# is still running at the deadline, say so; the prerequisite check then reports what is missing.
+# BIOAF_FIRST_BOOT_WAIT_SECONDS (default 900) in all, probes included: each probe is bounded by
+# BIOAF_FIRST_BOOT_PROBE_SECONDS (default 10) and by the time left. A host with no provisioning in progress is
+# not delayed. If it is still running (or unanswered) at the deadline, say so; the prerequisite check then
+# reports what is missing.
 wait_for_first_boot() {
     local limit="${BIOAF_FIRST_BOOT_WAIT_SECONDS:-900}" poll="${BIOAF_FIRST_BOOT_POLL_SECONDS:-5}"
-    first_boot_running || return 0
-    echo "Waiting for this server's first-boot setup to finish installing Docker (up to $limit seconds)..."
-    local deadline=$((SECONDS + limit))
-    while first_boot_running; do
+    local probe="${BIOAF_FIRST_BOOT_PROBE_SECONDS:-10}" deadline left state announced=false
+    deadline=$((SECONDS + limit))
+    while :; do
+        left=$((deadline - SECONDS))
+        [ "$left" -lt 1 ] && left=1
+        [ "$left" -lt "$probe" ] && probe="$left"
+        state="$(first_boot_state "$probe")"
+        [ "$state" = done ] && break
+        if [ "$announced" = false ]; then
+            echo "Waiting for this server's first-boot setup to finish installing Docker (up to $limit seconds)..."
+            announced=true
+        fi
         if [ "$SECONDS" -ge "$deadline" ]; then
             yellow "This server's first-boot setup is still running after $limit seconds."
             echo "If a prerequisite is reported missing below, wait a few minutes and run setup again."
@@ -128,8 +171,10 @@ wait_for_first_boot() {
         fi
         sleep "$poll"
     done
-    green "First-boot setup finished."
-    echo ""
+    if [ "$announced" = true ]; then
+        green "First-boot setup finished."
+        echo ""
+    fi
 }
 
 check_prereqs() {

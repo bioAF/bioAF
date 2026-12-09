@@ -656,3 +656,16 @@ checks() { wc -l < "$TEST_DIR/checks" 2>/dev/null | tr -d ' ' || echo 0; }
     [ "$status" -eq 0 ]
     [[ "$output" != *"Waiting for this server's first-boot setup"* ]]
 }
+
+@test "a first-boot status probe that never answers cannot stretch the wait past its limit" {
+    first_boot_stubs cloud-init 0
+    printf '#!/bin/sh\nexec sleep 60\n' > "$TEST_DIR/stubs/cloud-init"
+    host_python_path "$TEST_DIR/py" real >/dev/null  # build the test PATH first: only the install run is timed
+    local start=$SECONDS
+    BIOAF_FIRST_BOOT_WAIT_SECONDS=3 BIOAF_FIRST_BOOT_PROBE_SECONDS=1 BIOAF_FIRST_BOOT_POLL_SECONDS=0 \
+        with_python real bash "$BIOAF_ROOT/install.sh" check-prereqs
+    [ $((SECONDS - start)) -le 8 ]
+    [[ "$output" == *"still running after 3 seconds"* ]]
+    [[ "$output" == *"docker compose . NOT FOUND"* ]]
+    [ "$status" -ne 0 ]
+}
