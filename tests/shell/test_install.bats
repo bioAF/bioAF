@@ -642,6 +642,7 @@ checks() { wc -l < "$TEST_DIR/checks" 2>/dev/null | tr -d ' ' || echo 0; }
 
 @test "first boot that outlasts the wait is reported, and the missing tool still fails the check" {
     first_boot_stubs cloud-init 100000
+    host_python_path "$TEST_DIR/py" real >/dev/null  # build the test PATH first: only the install run is timed
     local start=$SECONDS
     BIOAF_FIRST_BOOT_WAIT_SECONDS=2 BIOAF_FIRST_BOOT_POLL_SECONDS=1 with_python real bash "$BIOAF_ROOT/install.sh" check-prereqs
     [ "$status" -ne 0 ]
