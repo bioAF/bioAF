@@ -91,7 +91,8 @@ source "googlecompute" "work_node" {
   image_description = "bioAF work node environment"
   image_family      = "bioaf-worknode"
   image_labels = {
-    bioaf-managed = "true"
+    bioaf-managed  = "true"
+    bioaf-base-os  = "ubuntu-2604"
   }
 
   # The build VM is transient (Packer creates it, runs the provisioner,
@@ -274,6 +275,7 @@ source "amazon-ebs" "work_node" {
   tags = {
     bioaf-managed = "true"
     Description   = "bioAF work node environment"
+    "bioaf:base-os" = "ubuntu-26.04"
   }
 }
 

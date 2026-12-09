@@ -62,3 +62,14 @@ def test_gcsfuse_repository_is_trusted_only_through_its_own_keyring():
     assert f"https://packages.cloud.google.com/apt/doc/apt-key.gpg -o {keyring}" in text
     assert f"deb [signed-by={keyring}] https://packages.cloud.google.com/apt $GCSFUSE_REPO main" in text
     assert "/etc/apt/trusted.gpg" not in text
+
+
+def test_each_new_image_records_its_base_os():
+    """The base release travels on the image itself, so an operator can tell a 26.04 Work Node image from an
+    older one that existing Environment Versions keep using."""
+    gce = re.search(r"image_labels = \{(.*?)\}", ebs.PACKER_VM_TEMPLATE, re.S).group(1)
+    assert 'bioaf-base-os  = "ubuntu-2604"' in gce
+    # GCE label values: lowercase letters, digits, hyphens and underscores only.
+    assert re.fullmatch(r"[a-z0-9_-]{1,63}", "ubuntu-2604")
+    aws = re.search(r"\n  tags\s*=\s*\{(.*?)\}", ebs.PACKER_VM_TEMPLATE_AWS, re.S).group(1)
+    assert '"bioaf:base-os" = "ubuntu-26.04"' in aws
