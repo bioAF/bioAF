@@ -221,6 +221,32 @@ EOF
     echo "$tag"
 }
 
+# crypto_build_backend <repo>: the backend serving image (docker/Dockerfile.backend, default target) built from the
+# checkout for linux/amd64, as a release builds it. Layers may come from Docker's build cache (same locked inputs);
+# the tag and labels are this run's, so the run's end removes it. Prints the image reference.
+crypto_build_backend() {
+    local repo="$1" labels=() tag="bioaf-crypto-backend:$CRYPTO_RUN_ID"
+    mapfile -t labels < <(crypto_labels)
+    docker build -q --platform linux/amd64 "${labels[@]}" --target serving -f "$repo/docker/Dockerfile.backend" \
+        -t "$tag" "$repo/backend" >/dev/null || return 1
+    echo "$tag"
+}
+
+# crypto_build_ubuntu_node <ubuntu-22.04|ubuntu-26.04>: a fresh image (never cached) from the pinned Ubuntu base with
+# the distribution's openssh-server and git, as the Work Node Packer templates install them. A stand-in for the
+# Work Node image's SSH server, not the cloud image itself. Prints the image reference.
+crypto_build_ubuntu_node() {
+    local base="$1" labels=() tag="bioaf-crypto-node-$1:$CRYPTO_RUN_ID"
+    mapfile -t labels < <(crypto_labels)
+    docker build -q --no-cache --platform linux/amd64 "${labels[@]}" -t "$tag" - >/dev/null <<EOF || return 1
+FROM $(crypto_image "$base")
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server git \
+    && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd
+EOF
+    echo "$tag"
+}
+
 crypto_fixture_end() {
     local status=0
     [ -n "${CRYPTO_RUN_ID:-}" ] || return 0
