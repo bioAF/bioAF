@@ -131,7 +131,11 @@ exchange is reported only when the host key verified and the user key authentica
 exchange before it checks the host key, so a refused connection still shows an algorithm, and that is never
 counted. A changed or unknown host key is `trust: failed`; a refused user key is `authentication_failed`.
 The host's OpenSSH client decides what is offered (Ubuntu 22.04 and 24.04 offer the hybrid
-`sntrup761x25519-sha512@openssh.com`; 26.04 also offers `mlkem768x25519-sha256`).
+`sntrup761x25519-sha512@openssh.com`; 26.04 also offers `mlkem768x25519-sha256`). Offering is not preferring:
+Ubuntu 22.04's OpenSSH 8.9 lists curve25519 first and negotiates classical even with a server that offers SNTRUP.
+
+The collector observes OpenSSH clients only. For the backend's own SSH to Work Nodes (AsyncSSH), use
+`python -m app.cli.ssh_transport_probe` in the backend container; see [SSH key exchange](ssh-key-exchange.md).
 
 ## The container probe
 
