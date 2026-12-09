@@ -149,19 +149,40 @@ async def observe_connection(
     return obs
 
 
-async def observe_work_node(organization_id: int, session_id: int, timeout: float = DEFAULT_TIMEOUT) -> dict:
-    """The product's liveness report for one of the organization's Work Node sessions, observed."""
+async def _provider_adapter(factory):
+    from app.adapters.registry import _create_work_node_adapter
+    from app.platform.cloud_provider import backend_for, load_resolved_backends
+
+    async with factory() as session:
+        await load_resolved_backends(session)
+    adapter = _create_work_node_adapter(backend_for("work_node"), session_factory=factory)
+    await adapter.load_config(force=True)
+    return adapter
+
+
+async def observe_work_node(
+    organization_id: int,
+    session_id: int,
+    timeout: float = DEFAULT_TIMEOUT,
+    *,
+    factory=None,
+    adapter=None,
+) -> dict:
+    """The product's liveness report for one of the organization's Work Node sessions, observed.
+
+    ``factory`` and ``adapter`` default to the Installation's database and configured Work Node provider.
+    """
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-    from app.adapters.registry import _create_work_node_adapter
     from app.config import settings
     from app.models.notebook_session import ComputeSession
-    from app.platform.cloud_provider import backend_for, load_resolved_backends
 
-    obs = {"session_id": session_id, "status": "failed", "exchanges": [], "report": None, "error": None}
-    engine = create_async_engine(settings.database_url)
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    obs: dict = {"session_id": session_id, "status": "failed", "exchanges": [], "report": None, "error": None}
+    engine = None
+    if factory is None:
+        engine = create_async_engine(settings.database_url)
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
         async with factory() as session:
             node = (
@@ -173,12 +194,11 @@ async def observe_work_node(organization_id: int, session_id: int, timeout: floa
                     )
                 )
             ).scalar_one_or_none()
-            if node is None or not node.gce_instance_name:
-                obs["error"] = "session_not_found"
-                return obs
-            await load_resolved_backends(session)
-            adapter = _create_work_node_adapter(backend_for("work_node"), session_factory=factory)
-            await adapter.load_config(force=True)
+        if node is None or not node.gce_instance_name:
+            obs["error"] = "session_not_found"
+            return obs
+        if adapter is None:
+            adapter = await _provider_adapter(factory)
         observer = ssh_transport.KexObserver()
         with observer.active():
             result = await asyncio.wait_for(
@@ -208,7 +228,8 @@ async def observe_work_node(organization_id: int, session_id: int, timeout: floa
     except Exception as exc:
         obs["error"] = type(exc).__name__
     finally:
-        await engine.dispose()
+        if engine is not None:
+            await engine.dispose()
     return obs
 
 
