@@ -44,6 +44,17 @@ field() { printf '%s' "$output" | python3 -c 'import json,sys; v=json.load(sys.s
     [ "$(field trust)" = verified ]
 }
 
+@test "a verified TLS 1.2 ECDHE handshake is classical, with its verify result read from the session block" {
+    # TLS 1.2 output has no top-level "Verify return code" line: OpenSSL prints it only inside SSL-Session.
+    sample classical_tls12
+    [ "$status" -eq 0 ]
+    [ "$(field status)" = classical_observed ]
+    [ "$(field protocol)" = TLSv1.2 ]
+    [ "$(field negotiated_group)" = X25519 ]
+    [ "$(field cipher)" = ECDHE-ECDSA-AES256-GCM-SHA384 ]
+    [ "$(field trust)" = verified ]
+}
+
 @test "the leaf certificate's DER SHA-256 and UTC expiry come from the same handshake" {
     # Values printed by `openssl x509 -fingerprint -sha256 -enddate` for the fixture leaf.
     sample hybrid
