@@ -13,3 +13,6 @@
 - **Notebooks open on a new installation without a restart.** On a fresh install the notebook gateway
   started before the compute stack existed and refused every session launched afterwards ("This session
   cannot be opened here") until bioAF was restarted. It now reads the cluster when it first needs it.
+- **Notebooks keep opening after `./bioaf restart`.** `stop`, `start` and `restart` now include the notebook
+  gateway. Before, a restart left it running while the database restarted underneath it, and opening a
+  notebook failed until its stale connections were replaced. `./bioaf status` lists it too.
