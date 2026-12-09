@@ -359,7 +359,8 @@
       "version": "git 2.56.1, OpenSSH 10.6p2, Alpine 3.25.0",
       "kind": "helper",
       "consumers": [
-        "backend/app/platform/git_trust.py"
+        "backend/app/platform/git_trust.py",
+        "tests/shell/fixtures/crypto/images/alpine-git.ref"
       ],
       "support_horizon": "Moves with Alpine and git releases; refresh with the image-input review cadence",
       "status": "pinned",

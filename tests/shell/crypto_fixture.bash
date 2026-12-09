@@ -213,10 +213,24 @@ crypto_build_sshd() {
     mapfile -t labels < <(crypto_labels)
     docker build -q --no-cache --platform linux/amd64 "${labels[@]}" -t "$tag" - >/dev/null <<EOF || return 1
 FROM $(crypto_image tls-probe-client)
-RUN apt-get update -qq \
+RUN apt-get -o Acquire::Retries=5 update -qq \
     && apt-get install -y -qq --no-install-recommends openssh-server=$CRYPTO_OPENSSH_VERSION openssh-client=$CRYPTO_OPENSSH_VERSION \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m probe && usermod -p '*' probe && mkdir -p /run/sshd
+EOF
+    echo "$tag"
+}
+
+# crypto_build_git_server: a fresh image (never cached) from the SSH fixture image with Debian's git and an account
+# "git", for Git over SSH. Prints the image reference.
+crypto_build_git_server() {
+    local base labels=() tag="bioaf-crypto-git:$CRYPTO_RUN_ID"
+    base="$(crypto_build_sshd)" || return 1
+    mapfile -t labels < <(crypto_labels)
+    docker build -q --no-cache --platform linux/amd64 "${labels[@]}" -t "$tag" - >/dev/null <<EOF || return 1
+FROM $base
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git && rm -rf /var/lib/apt/lists/* \
+    && useradd -m git && usermod -p '*' git
 EOF
     echo "$tag"
 }
@@ -240,8 +254,8 @@ crypto_build_ubuntu_node() {
     mapfile -t labels < <(crypto_labels)
     docker build -q --no-cache --platform linux/amd64 "${labels[@]}" -t "$tag" - >/dev/null <<EOF || return 1
 FROM $(crypto_image "$base")
-RUN apt-get update -qq \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssh-server git \
+RUN apt-get -o Acquire::Retries=5 update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends openssh-server git \
     && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd
 EOF
     echo "$tag"
