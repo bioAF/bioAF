@@ -33,6 +33,9 @@ def _clients(adapter):
     adapter._get_k8s_core_client = MagicMock(return_value=core)
     adapter._get_k8s_rbac_client = MagicMock(return_value=rbac)
     adapter._get_k8s_apps_client = MagicMock(return_value=apps)
+    version = MagicMock()
+    version.get_code.return_value = MagicMock(git_version="v1.36.2-eks-0000000")
+    adapter._get_k8s_version_client = MagicMock(return_value=version)
     return core, rbac, apps
 
 

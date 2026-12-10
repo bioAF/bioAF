@@ -39,7 +39,7 @@ from app.adapters.kubernetes.cluster_location import (
     gke_cluster_path,
     resolve_gke_cluster_location,
 )
-from app.adapters.kubernetes.connection import GkeConnection
+from app.adapters.kubernetes.connection import GkeConnection, k8s_call
 from app.adapters.kubernetes.service_account import ensure_service_account_annotations
 from app.adapters.models import (
     ConnectionDescription,
@@ -675,6 +675,8 @@ class KubernetesComputeProvider(ComputeProvider):
         # _force=True drops any stale client so it rebuilds against the new cfg.
         await self._gke.load_cluster_config(force=True)
 
+        if image is None:
+            image = await self._autoscaler_image_for_cluster()
         sa_annotations = self._pod_identity.pod_identity_annotations(role_arn)
         m = build_cluster_autoscaler_manifests(
             role_arn=role_arn,
@@ -706,21 +708,26 @@ class KubernetesComputeProvider(ComputeProvider):
                 else:
                     raise
 
-        _apply(
+        await asyncio.to_thread(
+            _apply,
             lambda: core_v1.create_namespaced_service_account(namespace=ns, body=m["service_account"]),
             "service account",
             replace=lambda: core_v1.patch_namespaced_service_account(
                 name="cluster-autoscaler", namespace=ns, body=m["service_account"]
             ),
         )
-        _apply(lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]), "cluster role")
-        _apply(lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]), "cluster role binding")
-        _apply(lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]), "role")
-        _apply(
+        await asyncio.to_thread(_apply, lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]), "cluster role")
+        await asyncio.to_thread(
+            _apply, lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]), "cluster role binding"
+        )
+        await asyncio.to_thread(_apply, lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]), "role")
+        await asyncio.to_thread(
+            _apply,
             lambda: rbac_v1.create_namespaced_role_binding(namespace=ns, body=m["role_binding"]),
             "role binding",
         )
-        _apply(
+        await asyncio.to_thread(
+            _apply,
             lambda: apps_v1.create_namespaced_deployment(namespace=ns, body=m["deployment"]),
             "deployment",
             replace=lambda: apps_v1.patch_namespaced_deployment(
@@ -728,6 +735,35 @@ class KubernetesComputeProvider(ComputeProvider):
             ),
         )
         logger.info("Cluster autoscaler ensured for cluster %s", cluster_name)
+
+    async def _autoscaler_image_for_cluster(self) -> str:
+        """The CA image pinned for the running cluster's minor.
+
+        Raises AutoscalerVersionUnknown, before anything in the cluster is changed, when the version cannot be read
+        or has no pin: a mismatched autoscaler is unsupported, so an existing deployment is kept as it is.
+        """
+        from app.adapters.compute.cluster_autoscaler import AutoscalerVersionUnknown, autoscaler_image_for
+
+        try:
+            info = await asyncio.to_thread(lambda: self._get_k8s_version_client().get_code(_request_timeout=(10, 30)))
+        except Exception as exc:
+            raise AutoscalerVersionUnknown(
+                f"Could not read the cluster's Kubernetes version ({type(exc).__name__}), so the Cluster Autoscaler "
+                "was left unchanged. Retry when the cluster is reachable, or set cluster_autoscaler_image to the "
+                "release matching the cluster's version."
+            ) from None
+        git_version = getattr(info, "git_version", None)
+        image = autoscaler_image_for(git_version)
+        if image is None:
+            raise AutoscalerVersionUnknown(
+                f"No Cluster Autoscaler release is pinned for Kubernetes {git_version}, so it was left unchanged. "
+                "Set cluster_autoscaler_image to the release matching the cluster's version."
+            )
+        return image
+
+    def _get_k8s_version_client(self):
+        """Get a Kubernetes VersionApi client. Tests mock this method."""
+        return client.VersionApi(api_client=self._gke.get_api_client())
 
     _autoscaler_ready = False
 
@@ -782,7 +818,7 @@ class KubernetesComputeProvider(ComputeProvider):
 
         # Check if namespace already exists
         try:
-            core_v1.read_namespace(name=namespace)
+            await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
             if gcp_sa_email:
                 self._patch_sa_annotation(core_v1, namespace, gcp_sa_email)
@@ -793,13 +829,14 @@ class KubernetesComputeProvider(ComputeProvider):
                 raise
 
         # Create namespace
-        core_v1.create_namespace(
+        await k8s_call(
+            core_v1.create_namespace,
             body=client.V1Namespace(
                 metadata=client.V1ObjectMeta(
                     name=namespace,
                     labels={"bioaf.io/managed": "true"},
                 )
-            )
+            ),
         )
         logger.info("Created namespace %s", namespace)
 
@@ -808,7 +845,8 @@ class KubernetesComputeProvider(ComputeProvider):
         sa_annotations = self._pod_identity.pod_identity_annotations(gcp_sa_email)
 
         # Create service account
-        core_v1.create_namespaced_service_account(
+        await k8s_call(
+            core_v1.create_namespaced_service_account,
             namespace=namespace,
             body=client.V1ServiceAccount(
                 metadata=client.V1ObjectMeta(
@@ -821,7 +859,8 @@ class KubernetesComputeProvider(ComputeProvider):
         logger.info("Created service account bioaf-pipeline-runner in %s", namespace)
 
         # Create role binding
-        rbac_v1.create_namespaced_role_binding(
+        await k8s_call(
+            rbac_v1.create_namespaced_role_binding,
             namespace=namespace,
             body=client.V1RoleBinding(
                 metadata=client.V1ObjectMeta(
@@ -1580,7 +1619,7 @@ class KubernetesComputeProvider(ComputeProvider):
         # SA key fresh from platform_config so a key saved or rotated through
         # the Settings UI takes effect without a backend restart.
         credential_source, sa_key = await self._read_gcp_credentials()
-        has_gcs_secret = self._ensure_gcs_secret(namespace, credential_source, sa_key)
+        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, credential_source, sa_key)
 
         # job_name embeds an epoch-second suffix so the K8s Job name and the
         # derived GCS paths (-with-report, -with-trace, persisted log) are
@@ -1598,7 +1637,7 @@ class KubernetesComputeProvider(ComputeProvider):
         # Custom pipeline: SSH key secret for its init steps (e.g., git clone).
         # Created before the Job; a Job the API then rejects leaves it behind.
         if isinstance(spec, CustomCommandJobSpec) and spec.ssh_private_key:
-            self._ensure_ssh_key_secret(namespace, spec.run_id, spec.ssh_private_key)
+            await k8s_call(self._ensure_ssh_key_secret, namespace, spec.run_id, spec.ssh_private_key)
 
         # The stage container runs the storage backend's CLI image (CopyStager seam);
         # GCS -> google/cloud-sdk:slim.
@@ -1615,7 +1654,7 @@ class KubernetesComputeProvider(ComputeProvider):
         )
 
         batch_client = self._get_k8s_batch_client()
-        batch_client.create_namespaced_job(namespace=namespace, body=job_manifest)
+        await k8s_call(batch_client.create_namespaced_job, namespace=namespace, body=job_manifest)
 
         cost_estimate = self._cost_estimate_dict(spec)
 
@@ -1687,7 +1726,8 @@ class KubernetesComputeProvider(ComputeProvider):
         await self._ensure_cluster_config_fresh()
         batch_client = self._get_k8s_batch_client()
         namespace = "bioaf-pipelines"
-        batch_client.delete_namespaced_job(
+        await k8s_call(
+            batch_client.delete_namespaced_job,
             name=job_id,
             namespace=namespace,
             propagation_policy="Background",
@@ -1705,10 +1745,11 @@ class KubernetesComputeProvider(ComputeProvider):
         core_client = self._get_k8s_core_client()
         namespace = "bioaf-pipelines"
 
-        job = batch_client.read_namespaced_job(name=job_id, namespace=namespace)
+        job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
 
         # Get pod info
-        pod_list = core_client.list_namespaced_pod(
+        pod_list = await k8s_call(
+            core_client.list_namespaced_pod,
             namespace=namespace,
             label_selector=f"job-name={job_id}",
         )
@@ -1759,7 +1800,8 @@ class KubernetesComputeProvider(ComputeProvider):
         batch_client = self._get_k8s_batch_client()
         namespace = "bioaf-pipelines"
 
-        job_list = batch_client.list_namespaced_job(
+        job_list = await k8s_call(
+            batch_client.list_namespaced_job,
             namespace=namespace,
             label_selector="bioaf.io/pool=pipelines",
         )
@@ -1787,7 +1829,8 @@ class KubernetesComputeProvider(ComputeProvider):
         core_client = self._get_k8s_core_client()
         namespace = "bioaf-pipelines"
 
-        pod_list = core_client.list_namespaced_pod(
+        pod_list = await k8s_call(
+            core_client.list_namespaced_pod,
             namespace=namespace,
             label_selector=f"job-name={job_id}",
         )
@@ -1797,7 +1840,8 @@ class KubernetesComputeProvider(ComputeProvider):
             pod = pod_list.items[0]
             pod_name = pod.metadata.name
             try:
-                logs = core_client.read_namespaced_pod_log(
+                logs = await k8s_call(
+                    core_client.read_namespaced_pod_log,
                     name=pod_name,
                     namespace=namespace,
                     container="pipeline",
@@ -1838,7 +1882,8 @@ class KubernetesComputeProvider(ComputeProvider):
         core_client = self._get_k8s_core_client()
         namespace = "bioaf-pipelines"
 
-        pod_list = core_client.list_namespaced_pod(
+        pod_list = await k8s_call(
+            core_client.list_namespaced_pod,
             namespace=namespace,
             label_selector=f"job-name={job_id}",
         )
@@ -1848,7 +1893,8 @@ class KubernetesComputeProvider(ComputeProvider):
         pod_name = pod_list.items[0].metadata.name
         try:
             logs = _pod_log_to_text(
-                core_client.read_namespaced_pod_log(
+                await k8s_call(
+                    core_client.read_namespaced_pod_log,
                     name=pod_name,
                     namespace=namespace,
                     container="pipeline",
