@@ -438,7 +438,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         from app.adapters.registry import get_storage_adapter
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         sync_cmd = get_storage_adapter().sync_out_command(local_dir, gcs_prefix)
         logger.info("Syncing session data to GCS from pod %s", pod_name)
         stream(
@@ -493,19 +493,19 @@ class KubernetesNotebookProvider(NotebookProvider):
         # was configured.
         if self._namespace_ready:
             if gcp_sa_email:
-                core_v1 = self._get_k8s_core_client()
-                self._patch_sa_annotation(core_v1, namespace, gcp_sa_email)
+                core_v1 = await k8s_call(self._get_k8s_core_client)
+                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
             return
 
-        core_v1 = self._get_k8s_core_client()
-        rbac_v1 = self._get_k8s_rbac_client()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
 
         try:
             await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
             # Patch the SA annotation in case it was created before WI was configured
             if gcp_sa_email:
-                self._patch_sa_annotation(core_v1, namespace, gcp_sa_email)
+                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
             self._namespace_ready = True
             return
         except ApiException as e:
@@ -1092,7 +1092,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         else:
             container_port = 8787
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
         if secret_name:
             await k8s_call(
@@ -1250,7 +1250,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             # The notebook gateway loads adapters at start, before compute exists on a new installation; read
             # the cluster now if none is recorded yet (a database read only while the endpoint is missing).
             await self._gke.load_cluster_config()
-            core = self._get_k8s_core_client()
+            core = await k8s_call(self._get_k8s_core_client)
             pod = await asyncio.to_thread(
                 core.read_namespaced_pod,
                 workload.pod_name,
@@ -1280,7 +1280,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         if self.is_local:
             return {}
-        core = self._get_k8s_core_client()
+        core = await k8s_call(self._get_k8s_core_client)
 
         def read() -> dict[int, list[str]]:
             found: dict[int, list[str]] = {}
@@ -1331,7 +1331,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         """Delete the session's pod and Service, each verified and independently; see lifecycle."""
         from app.adapters.notebooks.lifecycle import release_workload
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         return await asyncio.to_thread(release_workload, core_client, workload)
 
     async def _update_session_in_db(
@@ -1377,7 +1377,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         from app.adapters.notebooks.lifecycle import pod_ownership
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         pod_name_for_exec = pod_name if ran else ""
         if workload is not None:
             pod_name, namespace = workload.pod_name, workload.namespace
@@ -1684,7 +1684,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         URL so callers read access_url off the normalized SessionStatus rather
         than reaching into the K8s client themselves.
         """
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         if session_type in INTERACTIVE_SESSION_TYPES:
             return await asyncio.to_thread(
                 self._interactive_status, core_client, session_id, pod_name, namespace, session_type, workload
@@ -1736,7 +1736,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         # builds K8s service URLs itself. Headless runs have no Service, so skip it.
         if status in ("running", "starting") and not is_headless:
             container_port = 8888 if session_type == "jupyter" else 8787
-            url = self._resolve_service_url(f"bioaf-notebook-svc-{session_id}", namespace, container_port)
+            url = await k8s_call(
+                self._resolve_service_url, f"bioaf-notebook-svc-{session_id}", namespace, container_port
+            )
             if url:
                 result["access_url"] = url
 
@@ -1910,7 +1912,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
     async def _k8s_list_sessions(self, filters: dict | None = None) -> list[dict]:
         """List notebook pods in the namespace."""
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         namespace = DEFAULT_NOTEBOOK_NAMESPACE
 
         label_selector = "bioaf.io/pool=interactive"

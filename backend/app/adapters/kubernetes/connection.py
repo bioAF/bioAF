@@ -265,7 +265,7 @@ class GkeConnection:
             # Reload config in case it was stale at startup.
             await self.load_cluster_config(force=True)
             try:
-                self._api_client = self.build_out_of_cluster_client()
+                self._api_client = await asyncio.to_thread(self.build_out_of_cluster_client)
                 logger.info(
                     "K8s client built for endpoint %s",
                     self._cluster_auth.cluster_endpoint(self._cluster_config or {}),
@@ -281,7 +281,7 @@ class GkeConnection:
         # Re-read platform_config every call so a cluster teardown + redeploy
         # (which rewrites endpoint and ca_cert) invalidates the cached client.
         await self.load_cluster_config(force=True)
-        return self.client_for_loaded_config()
+        return await asyncio.to_thread(self.client_for_loaded_config)
 
     def client_for_loaded_config(self) -> client.ApiClient:
         """The cached client, rebuilt when the loaded config names another cluster or the token aged.

@@ -214,22 +214,45 @@ async def test_listing_notebook_sessions_does_not_block_scheduled_work(hanging, 
     assert len(hanging.accepted) == 1
 
 
-def test_no_adapter_calls_the_kubernetes_sdk_directly_from_async_code():
-    """Guard: inside an ``async def`` in the adapters, every Kubernetes API call goes through ``k8s_call`` (or
-    another thread), so no call can hold the event loop. Reads source only."""
+_SDK_VERBS = r"^(list|read|create|patch|delete|replace|connect)_\w*namespace|^get_code$|^(create|patch)_cluster_role"
+# Building or refreshing a client can mint a token over the network.
+_CLIENT_SINKS = {"get_api_client", "build_out_of_cluster_client", "client_for_loaded_config", "bearer_token"}
+
+
+def test_no_adapter_blocks_the_event_loop_on_kubernetes_directly_or_through_a_helper():
+    """Guard: inside an ``async def`` in the adapters, nothing that reaches the Kubernetes SDK (an API call, a client
+    getter, or a sync helper that makes either, transitively) is called directly; it goes through ``k8s_call``.
+    Reads source only. Review 5 found the indirect path (``_patch_sa_annotation``) the direct-call guard missed."""
     import ast
     import re
     from pathlib import Path
 
     import app as app_package
 
-    verbs = re.compile(
-        r"^(list|read|create|patch|delete|replace|connect)_\w*namespace|^get_code$|^(create|patch)_cluster_role"
-    )
+    verbs = re.compile(_SDK_VERBS)
     root = Path(app_package.__file__).resolve().parent / "adapters"
+    trees = {path: ast.parse(path.read_text()) for path in sorted(root.rglob("*.py"))}
+
+    def called(node):
+        return node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+
+    sync_calls: dict[str, set] = {}
+    for tree in trees.values():
+        for fn in ast.walk(tree):
+            if isinstance(fn, ast.FunctionDef):
+                names = {called(c) for c in ast.walk(fn) if isinstance(c, ast.Call)} - {None}
+                sync_calls.setdefault(fn.name, set()).update(names)
+    blocking = set(_CLIENT_SINKS)
+    grew = True
+    while grew:
+        grew = False
+        for name, calls in sync_calls.items():
+            if name not in blocking and (calls & blocking or any(verbs.search(c) for c in calls)):
+                blocking.add(name)
+                grew = True
+
     direct = []
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text())
+    for path, tree in trees.items():
         for fn in ast.walk(tree):
             if not isinstance(fn, ast.AsyncFunctionDef):
                 continue
@@ -240,8 +263,73 @@ def test_no_adapter_calls_the_kubernetes_sdk_directly_from_async_code():
                 for m in ast.walk(n)
             }
             for node in ast.walk(fn):
-                if id(node) in nested or not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                if id(node) in nested or not isinstance(node, ast.Call):
                     continue
-                if verbs.search(node.func.attr):
-                    direct.append(f"{path.relative_to(root.parent.parent)}:{node.lineno} {node.func.attr}")
+                name = called(node)
+                if name and (name in blocking or verbs.search(name)):
+                    direct.append(f"{path.relative_to(root.parent.parent)}:{node.lineno} {name}")
+    assert "_patch_sa_annotation" in blocking and "_get_k8s_core_client" in blocking  # the guard sees indirect paths
     assert direct == [], "run these through k8s_call: " + ", ".join(direct)
+
+
+class _NamespaceExists:
+    """A CoreV1Api whose namespace read succeeds; everything else goes to the real (hanging) cluster."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def read_namespace(self, **kwargs):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("module", "provider_name", "ensure"),
+    [
+        ("app.adapters.notebooks.kubernetes", "KubernetesNotebookProvider", "ensure_notebook_namespace"),
+        ("app.adapters.compute.kubernetes", "KubernetesComputeProvider", "ensure_pipeline_namespace"),
+        ("app.adapters.cellxgene.kubernetes", "KubernetesCellxgeneProvider", "ensure_cellxgene_namespace"),
+    ],
+)
+async def test_namespace_setup_patching_the_service_account_does_not_block_scheduled_work(
+    hanging, mode_adapter_factory, module, provider_name, ensure
+):
+    """Review 5: the service-account annotation helper made blocking calls from namespace setup (heartbeat slipped
+    0.41 s at a 0.4 s timeout). The namespace exists, so setup goes straight to the annotation patch."""
+    import asyncio
+    import importlib
+
+    from kubernetes import client as k8s
+
+    from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider
+    from app.settings_contract import ComputeMode
+
+    cls = getattr(importlib.import_module(module), provider_name)
+    # The cellxgene provider takes no compute mode.
+    provider = (
+        cls() if ensure == "ensure_cellxgene_namespace" else mode_adapter_factory(cls, mode=ComputeMode.KUBERNETES)
+    )
+    provider._pod_identity_provider = EksIrsaPodIdentityProvider()
+    core = _NamespaceExists(k8s.CoreV1Api(api_client=_client(hanging.url)))
+    provider._get_k8s_core_client = lambda: core
+    provider._get_k8s_rbac_client = lambda: object()
+
+    gaps = []
+
+    async def heartbeat():
+        last = time.monotonic()
+        for _ in range(10):
+            await asyncio.sleep(0.05)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    beat = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0.06)
+    await getattr(provider, ensure)("bioaf-test", gcp_sa_email="arn:aws:iam::1:role/runner")
+    await beat
+    assert hanging.accepted, "the annotation read reached the cluster"
+    assert max(gaps) < 0.2, gaps

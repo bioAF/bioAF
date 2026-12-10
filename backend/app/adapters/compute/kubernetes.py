@@ -686,9 +686,9 @@ class KubernetesComputeProvider(ComputeProvider):
             image=image,
         )
 
-        core_v1 = self._get_k8s_core_client()
-        rbac_v1 = self._get_k8s_rbac_client()
-        apps_v1 = self._get_k8s_apps_client()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
+        apps_v1 = await k8s_call(self._get_k8s_apps_client)
         ns = "kube-system"
 
         def _apply(create, kind: str, replace=None) -> None:
@@ -813,15 +813,15 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         from kubernetes.client.rest import ApiException
 
-        core_v1 = self._get_k8s_core_client()
-        rbac_v1 = self._get_k8s_rbac_client()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
 
         # Check if namespace already exists
         try:
             await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
             if gcp_sa_email:
-                self._patch_sa_annotation(core_v1, namespace, gcp_sa_email)
+                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
             self._namespace_ready = True
             return
         except ApiException as e:
@@ -1653,7 +1653,7 @@ class KubernetesComputeProvider(ComputeProvider):
             ),
         )
 
-        batch_client = self._get_k8s_batch_client()
+        batch_client = await k8s_call(self._get_k8s_batch_client)
         await k8s_call(batch_client.create_namespaced_job, namespace=namespace, body=job_manifest)
 
         cost_estimate = self._cost_estimate_dict(spec)
@@ -1724,7 +1724,7 @@ class KubernetesComputeProvider(ComputeProvider):
     async def _k8s_cancel_job(self, job_id: str) -> dict:
         """Delete a Kubernetes Job with background propagation."""
         await self._ensure_cluster_config_fresh()
-        batch_client = self._get_k8s_batch_client()
+        batch_client = await k8s_call(self._get_k8s_batch_client)
         namespace = "bioaf-pipelines"
         await k8s_call(
             batch_client.delete_namespaced_job,
@@ -1741,8 +1741,8 @@ class KubernetesComputeProvider(ComputeProvider):
     async def _k8s_get_job_status(self, job_id: str) -> dict:
         """Query the K8s API for Job status and translate to normalized model."""
         await self._ensure_cluster_config_fresh()
-        batch_client = self._get_k8s_batch_client()
-        core_client = self._get_k8s_core_client()
+        batch_client = await k8s_call(self._get_k8s_batch_client)
+        core_client = await k8s_call(self._get_k8s_core_client)
         namespace = "bioaf-pipelines"
 
         job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
@@ -1797,7 +1797,7 @@ class KubernetesComputeProvider(ComputeProvider):
     async def _k8s_list_jobs(self, filters: dict | None = None) -> list[dict]:
         """List K8s Jobs in the pipeline namespace."""
         await self._ensure_cluster_config_fresh()
-        batch_client = self._get_k8s_batch_client()
+        batch_client = await k8s_call(self._get_k8s_batch_client)
         namespace = "bioaf-pipelines"
 
         job_list = await k8s_call(
@@ -1826,7 +1826,7 @@ class KubernetesComputeProvider(ComputeProvider):
         at pipeline exit), then pod termination status as a last resort.
         """
         await self._ensure_cluster_config_fresh()
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         namespace = "bioaf-pipelines"
 
         pod_list = await k8s_call(
@@ -1879,7 +1879,7 @@ class KubernetesComputeProvider(ComputeProvider):
         if not raw_bucket:
             return False
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         namespace = "bioaf-pipelines"
 
         pod_list = await k8s_call(
