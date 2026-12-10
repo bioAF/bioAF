@@ -72,7 +72,9 @@ case "$*" in
     *"iam get-role-policy"*) exit 254 ;;
     *"iam list-instance-profiles-for-role --role-name bioaf-acme-1-node"*) echo bioaf-work-node-1 ;;
     *"iam list-instance-profiles-for-role"*) ;;
-    *"iam list-roles"*) printf 'bioaf-app\tbioaf-acme-1-node\tbioaf-codebuild-image-build\tbioaf-ops-made\n' ;;
+    *"iam list-roles"*) printf 'bioaf-app\tbioaf-acme-1-node\tbioaf-codebuild-image-build\tbioaf-ops-made'
+        [ "${FAKE_LEGACY_WORK_NODE:-0}" = 1 ] && printf '\tbioaf-work-node-legacy1'
+        printf '\n' ;;
     *"iam list-role-tags --role-name bioaf-ops-made"*) echo 0 ;;
     *"iam list-role-tags"*) echo 1 ;;
     *"resourcegroupstaggingapi tag-resources"*) if [ "${FAKE_TAG_FAIL:-0}" = 1 ]; then
@@ -198,6 +200,26 @@ app_policies=(bioaf-app-access-core bioaf-app-access-control bioaf-app-access-ro
     [ -z "$(calls 'iam put-role')" ]
     [ -z "$(calls 'iam create-policy')" ]
     [ -z "$(calls 'iam attach-role-policy')" ]
+}
+
+@test "reconcile names an older installation's root-path Work Node role so the app can still pass it to EC2" {
+    answers y
+    FAKE_EXISTING=1 FAKE_LEGACY_WORK_NODE=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"bioaf-work-node-legacy1"* ]]
+    control="$(grep -l '"PassToEc2"' "$DOCS"/* | head -1)"
+    [ -n "$control" ]
+    grep -q '"arn:aws:iam::123456789012:role/bioaf-work-node-legacy1"' "$control"
+    grep -q '"iam:PassedToService":"ec2.amazonaws.com"' "$control"
+    ! grep -q '"arn:aws:iam::123456789012:role/bioaf-work-node-\*"' "$control"
+}
+
+@test "a fresh install names no root-path Work Node role" {
+    answers y
+    run bash "$REPO/install-aws.sh" </dev/null
+    control="$(grep -l '"PassToEc2"' "$DOCS"/* 2>/dev/null | head -1)"
+    [ -n "$control" ]
+    ! grep -q 'role/bioaf-work-node-legacy' "$control"
 }
 
 @test "reconcile skips resources deleted since the tagging index listed them, and still completes" {

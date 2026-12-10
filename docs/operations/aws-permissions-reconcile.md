@@ -28,7 +28,8 @@ permissions.
   names this installation. One exception: AWS does not supply the role's tags when EC2 launches a Work Node with
   an instance profile, so Work Node roles pass to EC2 by name and path instead: only `bioaf-work-node-*` roles
   under the `/bioaf/` path (created by the app, under its boundary), and only to EC2. A Work Node role that an older
-  release created at the root path keeps that path and cannot be passed to EC2. AWS reads that tag for passing a role as `iam:ResourceTag/...`, not
+  release created at the root path keeps that path; reconciliation lists it for your review and names its exact
+  ARN in the policy (never a root-path wildcard), so it too passes only to EC2. AWS reads that tag for passing a role as `iam:ResourceTag/...`, not
   `aws:ResourceTag/...`; policies written before this release used the second key, so no role could
   be passed until they are reconciled. Every role also carries
   `bioaf-app-created-role-boundary`, which lists only the actions those policies need and repeats

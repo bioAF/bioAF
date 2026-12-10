@@ -39,8 +39,18 @@ aws_iam_boundary_name() { printf 'bioaf-app-created-role-boundary'; }
 aws_iam_boundary_arn() { aws_iam_policy_arn "$1" "$(aws_iam_boundary_name)"; }
 
 aws_iam_policy_document() {
-    local name="$1" a="$2" r="$3" vpc="${4:-}" dvpc="${5:-}" id ec2 owned tagged retag share logdel
+    local name="$1" a="$2" r="$3" vpc="${4:-}" dvpc="${5:-}" legacy="${6:-}" id ec2 owned tagged retag share logdel
+    local work_node_roles role
     id="$(aws_iam_installation_id "$a" "$r")"
+    # Work Node roles the app may pass to EC2: every role it creates under /bioaf/, plus the exact ARN of each
+    # root-path Work Node role an older release created (LEGACY: names from the operator-reviewed reconcile list).
+    # AWS does not supply role tags to this check, so ownership is the ARN itself; only well-formed names count.
+    work_node_roles="\"arn:aws:iam::${a}:role/bioaf/bioaf-work-node-*\""
+    for role in $legacy; do
+        case "$role" in
+            bioaf-work-node-*) [[ "$role" =~ ^bioaf-work-node-[A-Za-z0-9-]+$ ]] && work_node_roles="${work_node_roles},\"arn:aws:iam::${a}:role/${role}\"" ;;
+        esac
+    done
     ec2="arn:aws:ec2:${r}:${a}"
     owned="\"StringEquals\":{\"aws:ResourceTag/bioaf:installation\":\"${id}\"}"
     tagged="\"StringEquals\":{\"aws:RequestTag/bioaf:installation\":\"${id}\"}"
@@ -143,7 +153,7 @@ JSON
 {"Version":"2012-10-17","Statement":[
 {"Sid":"Eks","Effect":"Allow","Action":"eks:*","Resource":["arn:aws:eks:${r}:${a}:cluster/bioaf-*","arn:aws:eks:${r}:${a}:nodegroup/bioaf-*","arn:aws:eks:${r}:${a}:addon/bioaf-*","arn:aws:eks:${r}:${a}:access-entry/bioaf-*"]},
 {"Sid":"NodeGroupTags","Effect":"Allow","Action":["autoscaling:CreateOrUpdateTags","autoscaling:DeleteTags"],"Resource":"*","Condition":{"StringLike":{"aws:ResourceTag/eks:cluster-name":"bioaf-*"}}},
-{"Sid":"PassToEc2","Effect":"Allow","Action":"iam:PassRole","Resource":"${iam}:role/bioaf/bioaf-work-node-*","Condition":{"StringEquals":{"iam:PassedToService":"ec2.amazonaws.com"}}},
+{"Sid":"PassToEc2","Effect":"Allow","Action":"iam:PassRole","Resource":[${work_node_roles}],"Condition":{"StringEquals":{"iam:PassedToService":"ec2.amazonaws.com"}}},
 {"Sid":"ProfilesNew","Effect":"Allow","Action":["iam:CreateInstanceProfile","iam:DeleteInstanceProfile","iam:AddRoleToInstanceProfile","iam:RemoveRoleFromInstanceProfile","iam:TagInstanceProfile","iam:UntagInstanceProfile"],"Resource":"${iam}:instance-profile/bioaf/*"},
 {"Sid":"ProfilesOwned","Effect":"Allow","Action":["iam:DeleteInstanceProfile","iam:AddRoleToInstanceProfile","iam:RemoveRoleFromInstanceProfile","iam:TagInstanceProfile","iam:UntagInstanceProfile"],"Resource":"${iam}:instance-profile/bioaf-*","Condition":{${owned}}},
 {"Sid":"ClusterIdentity","Effect":"Allow","Action":["iam:CreateOpenIDConnectProvider","iam:DeleteOpenIDConnectProvider","iam:TagOpenIDConnectProvider","iam:UntagOpenIDConnectProvider","iam:UpdateOpenIDConnectProviderThumbprint","iam:AddClientIDToOpenIDConnectProvider"],"Resource":"${iam}:oidc-provider/oidc.eks.${r}.amazonaws.com/*"},
@@ -210,13 +220,40 @@ aws_iam_ensure_policy() {
     fi
 }
 
-# aws_iam_ensure_policies ACCOUNT REGION APP_VPC DEFAULT_VPC
-#     Create or update every installer-owned policy (the boundary first).
+# aws_iam_legacy_work_node_roles ACCOUNT REGION [ROLES_FILE]
+#     Root-path Work Node roles an older release created for this installation, space-separated: from
+#     ROLES_FILE (the reconcile list the operator reviewed) when given, else the root-path bioaf-work-node-*
+#     roles already tagged as this installation's (reconcile tags them). The tag only selects roles here, with the
+#     operator's credentials; the policy names each role's exact ARN.
+aws_iam_legacy_work_node_roles() {
+    local a="$1" r="$2" roles="${3:-}" id name out=""
+    if [ -n "$roles" ]; then
+        while IFS= read -r name; do
+            case "$name" in bioaf-work-node-*) out="${out:+$out }${name}" ;; esac
+        done < "$roles"
+        printf '%s' "$out"
+        return 0
+    fi
+    id="$(aws_iam_installation_id "$a" "$r")"
+    for name in $(aws iam list-roles --path-prefix / --query "Roles[?Path=='/' && starts_with(RoleName, 'bioaf-work-node-')].RoleName" --output text 2>/dev/null); do
+        case "$name" in bioaf-work-node-*) ;; *) continue ;; esac
+        if aws iam list-role-tags --role-name "$name" \
+            --query "Tags[?Key=='bioaf:installation' && Value=='${id}'] | length(@)" --output text 2>/dev/null | grep -qx '1'; then
+            out="${out:+$out }${name}"
+        fi
+    done
+    printf '%s' "$out"
+}
+
+# aws_iam_ensure_policies ACCOUNT REGION APP_VPC DEFAULT_VPC [ROLES_FILE]
+#     Create or update every installer-owned policy (the boundary first). ROLES_FILE is reconcile's reviewed list of
+#     the installation's older root-path roles (see aws_iam_legacy_work_node_roles).
 aws_iam_ensure_policies() {
-    local a="$1" r="$2" vpc="$3" dvpc="$4" name doc
+    local a="$1" r="$2" vpc="$3" dvpc="$4" roles="${5:-}" name doc legacy
+    legacy="$(aws_iam_legacy_work_node_roles "$a" "$r" "$roles")"
     for name in $AWS_IAM_POLICIES; do
         doc="$(mktemp -t bioaf-policy-XXXXXX)"
-        aws_iam_policy_document "$name" "$a" "$r" "$vpc" "$dvpc" > "$doc" || { rm -f "$doc"; return 1; }
+        aws_iam_policy_document "$name" "$a" "$r" "$vpc" "$dvpc" "$legacy" > "$doc" || { rm -f "$doc"; return 1; }
         aws_iam_ensure_policy "$a" "$name" "$doc" || { rm -f "$doc"; return 1; }
         rm -f "$doc"
     done

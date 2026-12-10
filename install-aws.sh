@@ -325,7 +325,7 @@ CALLER_ARN="$(aws sts get-caller-identity --query Arn --output text)"
 # reconciliation (security plan 04B). Loaded once credentials work, like the later helpers.
 bioaf_load_helper installer/aws_iam.sh required aws_iam_installation_id aws_iam_policy_document \
     aws_iam_ensure_policies aws_iam_put_app_policy aws_iam_owned_roles aws_iam_owned_profiles \
-    aws_iam_owned_ec2 aws_iam_tag_resources aws_iam_claim || exit 1
+    aws_iam_owned_ec2 aws_iam_tag_resources aws_iam_claim aws_iam_legacy_work_node_roles || exit 1
 step "Authenticated as ${CALLER_ARN}" -- true
 note "Account: ${ACCOUNT_ID}"
 
@@ -422,7 +422,7 @@ if [ "$RECONCILE_PERMISSIONS" = yes ]; then
         exit 0
     fi
     step "Create or update bioAF's managed policies and the role boundary" -- \
-        aws_iam_ensure_policies "$ACCOUNT_ID" "$REGION" "$APP_VPC" "$VPC_ID"
+        aws_iam_ensure_policies "$ACCOUNT_ID" "$REGION" "$APP_VPC" "$VPC_ID" "$RECONCILE_ROLES"
     step "Bound and tag bioAF's roles, tag its profiles, EC2 resources and the app VM" -- \
         aws_iam_claim "$ACCOUNT_ID" "$REGION" "$RECONCILE_ROLES" "$RECONCILE_PROFILES" "$RECONCILE_EC2" "$APP_VM"
     step "Attach the narrowed ${APP_ROLE_NAME} policies and remove the starter policy" -- \

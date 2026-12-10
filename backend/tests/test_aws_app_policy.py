@@ -628,6 +628,49 @@ def test_a_work_node_role_passes_to_ec2_by_its_enforced_namespace(app):
     assert not allowed(app, Request("iam:PassRole", _new("bioaf-acme-1-cluster"), to_ec2))
 
 
+def _app_with_legacy(*legacy: str) -> list[dict]:
+    names = " ".join(legacy)
+    return [
+        _render("aws_iam_policy_document", name, A, R, VPC, DVPC, names)
+        if name == "bioaf-app-access-control"
+        else _doc(name)
+        for name in APP_POLICIES
+    ]
+
+
+def test_a_legacy_root_path_work_node_role_named_at_reconcile_passes_to_ec2_only():
+    """Review 5: Terraform keeps an older installation's root-path Work Node role, so its exact ARN (from the
+    operator-reviewed reconcile list) is named in the policy. No wildcard at the root path, no tag condition."""
+    app = _app_with_legacy("bioaf-work-node-ab12cd")
+    legacy = f"arn:aws:iam::{A}:role/bioaf-work-node-ab12cd"
+    to_ec2 = {"iam:PassedToService": "ec2.amazonaws.com"}
+    assert allowed(app, Request("iam:PassRole", legacy, to_ec2))
+    assert not allowed(app, Request("iam:PassRole", legacy, {}))
+    assert not allowed(app, Request("iam:PassRole", legacy, {"iam:PassedToService": "eks.amazonaws.com"}))
+    # Another root-path role with the same prefix is not passable just by its name.
+    assert not allowed(app, Request("iam:PassRole", f"arn:aws:iam::{A}:role/bioaf-work-node-other", to_ec2))
+    # New roles under /bioaf/ still pass.
+    assert allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), to_ec2))
+
+
+def test_only_well_formed_work_node_role_names_become_legacy_arns():
+    doc = _render(
+        "aws_iam_policy_document",
+        "bioaf-app-access-control",
+        A,
+        R,
+        VPC,
+        DVPC,
+        "bioaf-work-node-* bioaf-app bioaf-work-node-ok1 bioaf-work-node-x/../y",
+    )
+    statement = next(s for s in doc["Statement"] if s["Sid"] == "PassToEc2")
+    resources = statement["Resource"] if isinstance(statement["Resource"], list) else [statement["Resource"]]
+    assert sorted(resources) == sorted(
+        [f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-*", f"arn:aws:iam::{A}:role/bioaf-work-node-ok1"]
+    )
+    assert statement["Condition"] == {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}
+
+
 def test_a_protected_role_cannot_be_passed_by_its_iam_tag(app):
     ctx = {"iam:PassedToService": "eks.amazonaws.com", "iam:ResourceTag/bioaf:protected": "true", **PASS_OWNED}
     assert decide(app, Request("iam:PassRole", _new("bioaf-acme-1-cluster"), ctx)) == "explicit_deny"
