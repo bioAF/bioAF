@@ -4,25 +4,58 @@
 exchange to secp256r1; ``hybrid`` keeps OpenSSL's default (X25519MLKEM768 first). Objects live in memory.
 """
 
-import http.server, ssl, sys, hashlib
-mode, port = sys.argv[1], int(sys.argv[2])
-blobs = {}
-class H(http.server.BaseHTTPRequestHandler):
+import hashlib
+import http.server
+import ssl
+import sys
+
+MODE, PORT = sys.argv[1], int(sys.argv[2])
+BLOBS: dict[str, bytes] = {}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    def cors(self):
+
+    def _cors(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "PUT, GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "content-type, x-goog-resumable")
         self.send_header("Access-Control-Expose-Headers", "etag")
-    def do_OPTIONS(self):
-        self.send_response(204); self.cors(); self.send_header("Content-Length","0"); self.end_headers()
-    def do_PUT(self):
-        n = int(self.headers.get("Content-Length", 0)); data = self.rfile.read(n); blobs[self.path.split("?")[0]] = data
-        self.send_response(200); self.cors(); self.send_header("ETag", '"%s"' % hashlib.md5(data).hexdigest()); self.send_header("Content-Length","0"); self.end_headers()
-    def do_GET(self):
-        data = blobs.get(self.path.split("?")[0], b"")
-        self.send_response(200 if data else 404); self.cors(); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
-    def log_message(self, *a): pass
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain("/w/leaf.pem", "/w/leaf.key")
-if mode == "classical": ctx.set_ecdh_curve("prime256v1")
-srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), H); srv.socket = ctx.wrap_socket(srv.socket, server_side=True); srv.serve_forever()
+
+    def _key(self) -> str:
+        return self.path.split("?", 1)[0]
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_PUT(self) -> None:
+        data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        BLOBS[self._key()] = data
+        self.send_response(200)
+        self._cors()
+        self.send_header("ETag", f'"{hashlib.md5(data).hexdigest()}"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        data = BLOBS.get(self._key(), b"")
+        self.send_response(200 if data else 404)
+        self._cors()
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain("/w/leaf.pem", "/w/leaf.key")
+if MODE == "classical":
+    context.set_ecdh_curve("prime256v1")
+server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
