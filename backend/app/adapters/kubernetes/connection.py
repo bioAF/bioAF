@@ -142,6 +142,27 @@ def _isolated_exec_target(connect):
     return getattr(type(api)(api_client=own), connect.__name__), own
 
 
+def service_get(api_client: client.ApiClient, namespace: str, name: str, timeout: float = 10.0):
+    """One raw ``GET`` of a Service through the API server, with the client's bearer token and CA.
+
+    The SDK returns a stale ``status.loadBalancer.ingress``, so callers read the Service document directly. The API
+    server is always verified before the token is sent: with no cluster CA file the default trust store applies,
+    never an unverified connection. Raises on any transport failure, and ``RuntimeError`` without a token.
+    """
+    import httpx
+
+    config = api_client.configuration
+    auth = api_client_auth_header(api_client)
+    if not auth:
+        raise RuntimeError("K8s ApiClient has no Authorization header")
+    return httpx.get(
+        f"{config.host}/api/v1/namespaces/{namespace}/services/{name}",
+        headers={"Authorization": auth},
+        verify=config.ssl_ca_cert or True,
+        timeout=timeout,
+    )
+
+
 def api_client_for(endpoint: str, ca_cert: bytes, auth_header_name: str, authorization: str | None) -> client.ApiClient:
     """The backend's Kubernetes API client for one API server: its CA, one bounded attempt per request, and the
     bearer credential as a default header. Shared by the cluster connection and the transport probe

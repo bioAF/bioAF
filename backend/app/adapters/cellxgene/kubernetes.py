@@ -15,7 +15,7 @@ from kubernetes.client.rest import ApiException
 
 from app.adapters.base import CellxgeneProvider
 from app.adapters.capabilities import ProviderCapabilities
-from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call
+from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call, service_get
 from app.adapters.kubernetes.service_account import ensure_service_account_annotations
 from app.adapters.models import CellxgeneInstance, ServiceState
 from app import runtime
@@ -519,8 +519,6 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
     async def _poll_deployment_ready(self, publication_id: int, name: str, namespace: str) -> None:
         """Background: poll for deployment readiness and LB IP, then update the DB."""
         try:
-            import httpx
-
             apps_v1 = await k8s_call(self._get_k8s_apps_client)
 
             # Wait for deployment readiness (up to 5 minutes)
@@ -549,24 +547,15 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
 
             # Wait for LoadBalancer external IP (up to 3 minutes)
             api_client = await k8s_call(self._get_api_client)
-            k8s_config = api_client.configuration
-            svc_url = f"{k8s_config.host}/api/v1/namespaces/{namespace}/services/{name}"
-            auth = api_client_auth_header(api_client)
-            if not auth:
+            if not api_client_auth_header(api_client):
                 raise RuntimeError(
                     "K8s ApiClient has no Authorization header; _build_out_of_cluster_client did not set one."
                 )
-            headers = {"Authorization": auth}
 
             access_url = None
             for _ in range(36):
                 try:
-                    resp = httpx.get(
-                        svc_url,
-                        headers=headers,
-                        verify=k8s_config.ssl_ca_cert or False,
-                        timeout=10,
-                    )
+                    resp = await asyncio.to_thread(service_get, api_client, namespace, name)
                     if resp.status_code == 200:
                         ingress_list = resp.json().get("status", {}).get("loadBalancer", {}).get("ingress") or []
                         if ingress_list:

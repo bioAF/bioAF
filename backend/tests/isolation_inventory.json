@@ -2778,6 +2778,13 @@
    "evidence": [],
    "route": "none"
   },
+  "test_k8s_service_read_trust.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_k8s_session_credentials.py": {
    "category": "no_database",
    "evidence": [],
