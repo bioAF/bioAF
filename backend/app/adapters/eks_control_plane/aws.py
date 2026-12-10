@@ -30,7 +30,31 @@ def cluster_with_node_groups(name: str, region: str | None) -> dict:
     for page in eks.get_paginator("list_nodegroups").paginate(clusterName=name):
         for group in page.get("nodegroups") or []:
             groups.append(eks.describe_nodegroup(clusterName=name, nodegroupName=group)["nodegroup"])
+    desired = _asg_desired_capacity(
+        [asg["name"] for g in groups for asg in (g.get("resources") or {}).get("autoScalingGroups") or []], region
+    )
+    for g in groups:
+        names = [asg["name"] for asg in (g.get("resources") or {}).get("autoScalingGroups") or []]
+        values = [desired.get(n) for n in names]
+        # The Cluster Autoscaler moves the Auto Scaling group, not the node group's own desiredSize; None if unread.
+        g["asgDesiredCapacity"] = sum(values) if names and None not in values else None  # type: ignore[arg-type]
     return {"cluster": cluster, "nodegroups": groups}
+
+
+def _asg_desired_capacity(names: list[str], region: str | None) -> dict[str, int]:
+    """Desired capacity by Auto Scaling group name; empty when they could not be read."""
+    if not names:
+        return {}
+    try:
+        out: dict[str, int] = {}
+        autoscaling = _client("autoscaling", region)
+        for start in range(0, len(names), 50):
+            response = autoscaling.describe_auto_scaling_groups(AutoScalingGroupNames=names[start : start + 50])
+            for group in response.get("AutoScalingGroups") or []:
+                out[group["AutoScalingGroupName"]] = group["DesiredCapacity"]
+        return out
+    except Exception:
+        return {}
 
 
 def log_group_exists(name: str, region: str | None) -> bool:

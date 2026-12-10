@@ -43,9 +43,40 @@ def _fake_eks(cluster_status="ACTIVE"):
         },
     }
     fake.describe_nodegroup.side_effect = lambda clusterName, nodegroupName: {
-        "nodegroup": {"nodegroupName": nodegroupName, **groups[nodegroupName]}
+        "nodegroup": {
+            "nodegroupName": nodegroupName,
+            "resources": {"autoScalingGroups": [{"name": f"eks-{nodegroupName}-asg"}]},
+            **groups[nodegroupName],
+        }
     }
     return fake
+
+
+def _fake_autoscaling(desired: dict, fail: bool = False):
+    """The Auto Scaling groups behind the node groups; the Cluster Autoscaler sets their desired capacity."""
+    fake = MagicMock()
+
+    def describe(AutoScalingGroupNames):
+        if fail:
+            raise RuntimeError("throttled")
+        return {
+            "AutoScalingGroups": [
+                {"AutoScalingGroupName": n, "DesiredCapacity": desired[n]}
+                for n in AutoScalingGroupNames
+                if n in desired
+            ]
+        }
+
+    fake.describe_auto_scaling_groups.side_effect = describe
+    return fake
+
+
+def _clients(eks_fake, asg_fake):
+    return lambda service, region: {"eks": eks_fake, "autoscaling": asg_fake}[service]
+
+
+# The node groups' own desiredSize is what Terraform set; the autoscaler moves the ASGs.
+ASG_DESIRED = {"eks-bioaf-system-asg": 1, "eks-bioaf-interactive-asg": 1, "eks-bioaf-pipelines-asg": 2}
 
 
 def _node(ready: bool):
@@ -85,7 +116,7 @@ def provider(mode_adapter_factory, monkeypatch):
 @pytest.mark.asyncio
 async def test_the_stack_view_reads_the_eks_cluster_and_its_node_groups(provider, monkeypatch):
     fake = _fake_eks()
-    monkeypatch.setattr(eks, "_client", lambda service, region: fake)
+    monkeypatch.setattr(eks, "_client", _clients(fake, _fake_autoscaling(ASG_DESIRED)))
     detail = await provider.get_cluster_detail()
     assert detail.name == "bioaf-bioaf-fc2f5f" and detail.status == "RUNNING"
     pools = {p.name: p for p in detail.node_pools}
@@ -97,13 +128,16 @@ async def test_the_stack_view_reads_the_eks_cluster_and_its_node_groups(provider
     assert pools["bioaf-pipelines"].spot is True and pools["bioaf-pipelines"].status == "ERROR"
     assert pools["bioaf-system"].status == "RUNNING" and pools["bioaf-system"].spot is False
     assert pools["bioaf-interactive"].current_nodes == 0
+    # Live AWS (2026-12-10): the autoscaler wanted an interactive node (ASG desired 1) while the node group's own
+    # desiredSize stayed 0. Desired comes from the Auto Scaling group.
+    assert pools["bioaf-interactive"].desired_nodes == 1
     assert detail.node_count == 2
     fake.describe_cluster.assert_called_with(name="bioaf-bioaf-fc2f5f")
 
 
 @pytest.mark.asyncio
 async def test_the_compute_dashboard_status_reads_eks(provider, monkeypatch):
-    monkeypatch.setattr(eks, "_client", lambda service, region: _fake_eks())
+    monkeypatch.setattr(eks, "_client", _clients(_fake_eks(), _fake_autoscaling(ASG_DESIRED)))
     status = await provider.get_cluster_status()
     assert status.controller_status == "running" and status.health == "healthy"
     assert status.total_nodes == 2 and status.active_nodes == 2 and len(status.node_pools) == 3
@@ -111,7 +145,7 @@ async def test_the_compute_dashboard_status_reads_eks(provider, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_cluster_that_is_updating_is_reported_as_such(provider, monkeypatch):
-    monkeypatch.setattr(eks, "_client", lambda service, region: _fake_eks("UPDATING"))
+    monkeypatch.setattr(eks, "_client", _clients(_fake_eks("UPDATING"), _fake_autoscaling(ASG_DESIRED)))
     detail = await provider.get_cluster_detail()
     assert detail.status == "RECONCILING"
     status = await provider.get_cluster_status()
@@ -120,7 +154,7 @@ async def test_a_cluster_that_is_updating_is_reported_as_such(provider, monkeypa
 
 @pytest.mark.asyncio
 async def test_a_pool_whose_nodes_cannot_be_read_is_unknown_not_its_desired_size(provider, monkeypatch):
-    monkeypatch.setattr(eks, "_client", lambda service, region: _fake_eks())
+    monkeypatch.setattr(eks, "_client", _clients(_fake_eks(), _fake_autoscaling(ASG_DESIRED)))
     provider._get_k8s_core_client = lambda: _core({"bioaf-system": [True]}, fail={"bioaf-pipelines"})
     detail = await provider.get_cluster_detail()
     pools = {p.name: p for p in detail.node_pools}
@@ -135,7 +169,7 @@ async def test_a_pool_whose_nodes_cannot_be_read_is_unknown_not_its_desired_size
 async def test_the_stack_view_carries_unknown_and_desired_through(provider, monkeypatch, session):
     from app.services import stack_deployment
 
-    monkeypatch.setattr(eks, "_client", lambda service, region: _fake_eks())
+    monkeypatch.setattr(eks, "_client", _clients(_fake_eks(), _fake_autoscaling(ASG_DESIRED)))
     provider._get_k8s_core_client = lambda: _core({}, fail={"bioaf-pipelines", "bioaf-interactive", "bioaf-system"})
     monkeypatch.setattr("app.adapters.registry.get_compute_adapter", lambda: provider)
     for key, value in (("compute_deployed", "true"), ("compute_stack", "kubernetes")):
@@ -147,3 +181,11 @@ async def test_the_stack_view_carries_unknown_and_desired_through(provider, monk
     assert status.cluster.pipeline_pool.current_nodes is None
     assert status.cluster.pipeline_pool.desired_nodes == 2
     assert status.cluster.node_count is None
+
+
+@pytest.mark.asyncio
+async def test_desired_size_is_unknown_when_the_auto_scaling_groups_cannot_be_read(provider, monkeypatch):
+    monkeypatch.setattr(eks, "_client", _clients(_fake_eks(), _fake_autoscaling(ASG_DESIRED, fail=True)))
+    detail = await provider.get_cluster_detail()
+    assert all(p.desired_nodes is None for p in detail.node_pools)
+    assert {p.name: p.current_nodes for p in detail.node_pools}["bioaf-system"] == 1

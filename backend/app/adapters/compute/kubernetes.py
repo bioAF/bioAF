@@ -2172,7 +2172,8 @@ class KubernetesComputeProvider(ComputeProvider):
                     max_nodes=scaling.get("maxSize"),
                     # desiredSize is what the group should maintain, not what runs: count the Ready nodes.
                     current_nodes=await self._ready_nodes(f"eks.amazonaws.com/nodegroup={group_name}"),
-                    desired_nodes=scaling.get("desiredSize"),
+                    # What the autoscaler wants now (its Auto Scaling group), not the node group's initial size.
+                    desired_nodes=group.get("asgDesiredCapacity"),
                     spot=group.get("capacityType") == "SPOT",
                     status=self._EKS_NODEGROUP_STATUS_MAP.get(group.get("status", ""), "UNKNOWN"),
                 )
