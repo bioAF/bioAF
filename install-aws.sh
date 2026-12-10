@@ -399,9 +399,13 @@ if [ "$RECONCILE_PERMISSIONS" = yes ]; then
     RECONCILE_ROLES="$(mktemp -t bioaf-roles-XXXXXX)"
     RECONCILE_PROFILES="$(mktemp -t bioaf-profiles-XXXXXX)"
     RECONCILE_EC2="$(mktemp -t bioaf-ec2-XXXXXX)"
-    aws_iam_owned_roles "$APP_ROLE_NAME" > "$RECONCILE_ROLES"
-    aws_iam_owned_profiles "$RECONCILE_ROLES" > "$RECONCILE_PROFILES"
-    aws_iam_owned_ec2 "$REGION" > "$RECONCILE_EC2"
+    if ! aws_iam_owned_roles "$APP_ROLE_NAME" > "$RECONCILE_ROLES" \
+        || ! aws_iam_owned_profiles "$RECONCILE_ROLES" > "$RECONCILE_PROFILES" \
+        || ! aws_iam_owned_ec2 "$REGION" > "$RECONCILE_EC2"; then
+        red "  Could not list bioAF's roles and resources in this account, so nothing was changed. Retry when AWS answers."
+        rm -f "$RECONCILE_ROLES" "$RECONCILE_PROFILES" "$RECONCILE_EC2"
+        exit 1
+    fi
     echo ""
     echo "  Installation:   ${INSTALLATION_ID}"
     echo "  App role:       ${APP_ROLE_NAME} (policy replaced; never bounded or tagged)"

@@ -226,7 +226,7 @@ aws_iam_ensure_policy() {
 #     roles already tagged as this installation's (reconcile tags them). The tag only selects roles here, with the
 #     operator's credentials; the policy names each role's exact ARN.
 aws_iam_legacy_work_node_roles() {
-    local a="$1" r="$2" roles="${3:-}" id name out=""
+    local a="$1" r="$2" roles="${3:-}" id name names count out=""
     if [ -n "$roles" ]; then
         while IFS= read -r name; do
             case "$name" in bioaf-work-node-*) out="${out:+$out }${name}" ;; esac
@@ -235,12 +235,13 @@ aws_iam_legacy_work_node_roles() {
         return 0
     fi
     id="$(aws_iam_installation_id "$a" "$r")"
-    for name in $(aws iam list-roles --path-prefix / --query "Roles[?Path=='/' && starts_with(RoleName, 'bioaf-work-node-')].RoleName" --output text 2>/dev/null); do
+    # A failed lookup fails the caller: a policy rendered from a partial list would drop a legacy role's launch grant.
+    names="$(aws iam list-roles --path-prefix / --query "Roles[?Path=='/' && starts_with(RoleName, 'bioaf-work-node-')].RoleName" --output text)" || return 1
+    for name in $names; do
         case "$name" in bioaf-work-node-*) ;; *) continue ;; esac
-        if aws iam list-role-tags --role-name "$name" \
-            --query "Tags[?Key=='bioaf:installation' && Value=='${id}'] | length(@)" --output text 2>/dev/null | grep -qx '1'; then
-            out="${out:+$out }${name}"
-        fi
+        count="$(aws iam list-role-tags --role-name "$name" \
+            --query "Tags[?Key=='bioaf:installation' && Value=='${id}'] | length(@)" --output text)" || return 1
+        [ "$count" = 1 ] && out="${out:+$out }${name}"
     done
     printf '%s' "$out"
 }
@@ -250,7 +251,7 @@ aws_iam_legacy_work_node_roles() {
 #     the installation's older root-path roles (see aws_iam_legacy_work_node_roles).
 aws_iam_ensure_policies() {
     local a="$1" r="$2" vpc="$3" dvpc="$4" roles="${5:-}" name doc legacy
-    legacy="$(aws_iam_legacy_work_node_roles "$a" "$r" "$roles")"
+    legacy="$(aws_iam_legacy_work_node_roles "$a" "$r" "$roles")" || return 1
     for name in $AWS_IAM_POLICIES; do
         doc="$(mktemp -t bioaf-policy-XXXXXX)"
         aws_iam_policy_document "$name" "$a" "$r" "$vpc" "$dvpc" "$legacy" > "$doc" || { rm -f "$doc"; return 1; }
@@ -278,39 +279,43 @@ aws_iam_put_app_policy() {
 # aws_iam_owned_roles ROLE
 #     The roles the app created before the /bioaf/ path (bioaf-* at path / tagged managed_by=bioaf),
 #     one per line, excluding ROLE.
+#     Fails, printing nothing usable, if any lookup fails: a partial list would leave roles out of the policies.
 aws_iam_owned_roles() {
-    local app_role="$1" name
-    for name in $(aws iam list-roles --path-prefix / --query "Roles[?Path=='/' && starts_with(RoleName, 'bioaf-')].RoleName" --output text); do
+    local app_role="$1" names name count
+    names="$(aws iam list-roles --path-prefix / --query "Roles[?Path=='/' && starts_with(RoleName, 'bioaf-')].RoleName" --output text)" || return 1
+    for name in $names; do
         [ "$name" = "$app_role" ] && continue
-        if aws iam list-role-tags --role-name "$name" \
-            --query "Tags[?Key=='managed_by' && Value=='bioaf'] | length(@)" --output text | grep -qx '1'; then
-            printf '%s\n' "$name"
-        fi
+        [ "$name" = None ] && continue
+        count="$(aws iam list-role-tags --role-name "$name" \
+            --query "Tags[?Key=='managed_by' && Value=='bioaf'] | length(@)" --output text)" || return 1
+        [ "$count" = 1 ] && printf '%s\n' "$name"
     done
+    return 0
 }
 
 # aws_iam_owned_profiles ROLE
 #     Instance profiles at path / that hold one of the owned roles, one per line.
 aws_iam_owned_profiles() {
-    local roles="$1" name
+    local roles="$1" name found all=""
     while IFS= read -r name; do
         [ -n "$name" ] || continue
-        aws iam list-instance-profiles-for-role --role-name "$name" \
-            --query "InstanceProfiles[?Path=='/'].InstanceProfileName" --output text | tr '\t' '\n'
-    done < "$roles" | sed '/^$/d; /^None$/d' | sort -u
+        found="$(aws iam list-instance-profiles-for-role --role-name "$name" \
+            --query "InstanceProfiles[?Path=='/'].InstanceProfileName" --output text)" || return 1
+        all="${all}${found}"$'\n'
+    done < "$roles"
+    printf '%s' "$all" | tr '\t' '\n' | sed '/^$/d; /^None$/d' | sort -u
 }
 
 # aws_iam_owned_ec2 REGION
 #     EC2 resource ARNs bioAF created in REGION (managed_by=bioaf or bioaf-managed=true), one per line,
 #     including work-node AMIs and snapshots, so an existing AMI's rebuild cleanup keeps working.
 aws_iam_owned_ec2() {
-    local r="$1"
-    {
-        aws resourcegroupstaggingapi get-resources --region "$r" --resource-type-filters ec2 \
-            --tag-filters Key=managed_by,Values=bioaf --query 'ResourceTagMappingList[].ResourceARN' --output text
-        aws resourcegroupstaggingapi get-resources --region "$r" --resource-type-filters ec2 \
-            --tag-filters Key=bioaf-managed,Values=true --query 'ResourceTagMappingList[].ResourceARN' --output text
-    } | tr '\t' '\n' | sed '/^$/d; /^None$/d' | sort -u
+    local r="$1" managed tagged
+    managed="$(aws resourcegroupstaggingapi get-resources --region "$r" --resource-type-filters ec2 \
+        --tag-filters Key=managed_by,Values=bioaf --query 'ResourceTagMappingList[].ResourceARN' --output text)" || return 1
+    tagged="$(aws resourcegroupstaggingapi get-resources --region "$r" --resource-type-filters ec2 \
+        --tag-filters Key=bioaf-managed,Values=true --query 'ResourceTagMappingList[].ResourceARN' --output text)" || return 1
+    printf '%s\n%s\n' "$managed" "$tagged" | tr '\t' '\n' | sed '/^$/d; /^None$/d' | sort -u
 }
 
 # aws_iam_tag_resources REGION ID ARN...

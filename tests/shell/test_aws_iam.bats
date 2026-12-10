@@ -72,11 +72,13 @@ case "$*" in
     *"iam get-role-policy"*) exit 254 ;;
     *"iam list-instance-profiles-for-role --role-name bioaf-acme-1-node"*) echo bioaf-work-node-1 ;;
     *"iam list-instance-profiles-for-role"*) ;;
-    *"iam list-roles"*) printf 'bioaf-app\tbioaf-acme-1-node\tbioaf-codebuild-image-build\tbioaf-ops-made'
+    *"iam list-roles"*) [ "${FAKE_LIST_ROLES_FAIL:-0}" = 1 ] && { echo "AccessDenied" >&2; exit 254; }
+        printf 'bioaf-app\tbioaf-acme-1-node\tbioaf-codebuild-image-build\tbioaf-ops-made'
         [ "${FAKE_LEGACY_WORK_NODE:-0}" = 1 ] && printf '\tbioaf-work-node-legacy1'
         printf '\n' ;;
     *"iam list-role-tags --role-name bioaf-ops-made"*) echo 0 ;;
-    *"iam list-role-tags"*) echo 1 ;;
+    *"iam list-role-tags"*) [ "${FAKE_ROLE_TAGS_FAIL:-0}" = 1 ] && { echo "Throttling" >&2; exit 254; }
+        echo 1 ;;
     *"resourcegroupstaggingapi tag-resources"*) if [ "${FAKE_TAG_FAIL:-0}" = 1 ]; then
         printf '{\n    "arn:aws:ec2:us-west-1:123456789012:subnet/subnet-c": {\n        "StatusCode": 403,\n        "ErrorCode": "AccessDeniedException",\n        "ErrorMessage": "not authorized"\n    }'
         [ "${FAKE_TAG_GONE:-0}" = 1 ] && printf ',\n    "arn:aws:ec2:us-west-1:123456789012:volume/vol-gone": {\n        "StatusCode": 400,\n        "ErrorCode": "InvalidVolume.NotFound",\n        "ErrorMessage": "The volume '"'"'vol-gone'"'"' does not exist."\n    }'
@@ -220,6 +222,33 @@ app_policies=(bioaf-app-access-core bioaf-app-access-control bioaf-app-access-ro
     control="$(grep -l '"PassToEc2"' "$DOCS"/* 2>/dev/null | head -1)"
     [ -n "$control" ]
     ! grep -q 'role/bioaf-work-node-legacy' "$control"
+}
+
+@test "reconcile stops before changing any policy when listing roles fails" {
+    answers y
+    FAKE_EXISTING=1 FAKE_LIST_ROLES_FAIL=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -ne 0 ]
+    [ -z "$(calls 'iam create-policy')" ]
+    [ -z "$(calls 'iam attach-role-policy')" ]
+    [ -z "$(calls 'iam tag-role')" ]
+}
+
+@test "reconcile stops before changing any policy when reading a role's tags fails" {
+    answers y
+    FAKE_EXISTING=1 FAKE_ROLE_TAGS_FAIL=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -ne 0 ]
+    [ -z "$(calls 'iam create-policy')" ]
+    [ -z "$(calls 'iam attach-role-policy')" ]
+}
+
+@test "a policy update without a reviewed list keeps the old policies when legacy role discovery fails" {
+    source "$REPO/installer/aws_iam.sh"
+    FAKE_LIST_ROLES_FAIL=1 run aws_iam_ensure_policies 123456789012 us-west-1 vpc-app vpc-default
+    [ "$status" -ne 0 ]
+    [ -z "$(calls 'iam create-policy')" ]
+    FAKE_ROLE_TAGS_FAIL=1 FAKE_LEGACY_WORK_NODE=1 run aws_iam_ensure_policies 123456789012 us-west-1 vpc-app vpc-default
+    [ "$status" -ne 0 ]
+    [ -z "$(calls 'iam create-policy')" ]
 }
 
 @test "reconcile skips resources deleted since the tagging index listed them, and still completes" {
