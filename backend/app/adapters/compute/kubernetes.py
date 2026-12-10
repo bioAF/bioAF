@@ -342,7 +342,8 @@ class KubernetesComputeProvider(ComputeProvider):
                 machine_type=pool.config.machine_type,
                 min_nodes=pool.autoscaling.min_node_count,
                 max_nodes=pool.autoscaling.max_node_count,
-                current_nodes=pool.initial_node_count,
+                # The pool's Ready nodes; initial_node_count is only the pool's seed size.
+                current_nodes=await self._ready_nodes(f"{self._NODE_POOL_LABEL}={pool.name}"),
                 spot=pool.config.spot,
                 status=self._GKE_STATUS_MAP.get(pool.status, "UNKNOWN"),
             )

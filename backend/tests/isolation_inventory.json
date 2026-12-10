@@ -2147,6 +2147,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_gke_pool_observed_nodes.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_gke_tag_invariant.py": {
    "category": "no_database",
    "evidence": [],
