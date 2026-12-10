@@ -1,0 +1,1004 @@
+[
+ {
+  "method": "Network.requestWillBeSent",
+  "params": {
+   "requestId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "documentURL": "http://127.0.0.1:18080/page.html",
+   "request": {
+    "url": "http://127.0.0.1:18080/page.html",
+    "method": "GET",
+    "headers": {
+     "Upgrade-Insecure-Requests": "1",
+     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+     "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+     "sec-ch-ua-mobile": "?0",
+     "sec-ch-ua-platform": "\"macOS\""
+    },
+    "mixedContentType": "none",
+    "initialPriority": "VeryHigh",
+    "referrerPolicy": "strict-origin-when-cross-origin",
+    "isSameSite": true
+   },
+   "timestamp": 3345580.23268,
+   "wallTime": 1796928845.682478,
+   "initiator": {
+    "type": "other"
+   },
+   "redirectHasExtraInfo": false,
+   "type": "Document",
+   "frameId": "163E271F8B93D839F1324C733F4D859F",
+   "hasUserGesture": false
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.responseReceived",
+  "params": {
+   "requestId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "timestamp": 3345580.242909,
+   "type": "Document",
+   "response": {
+    "url": "http://127.0.0.1:18080/page.html",
+    "status": 200,
+    "statusText": "OK",
+    "headers": {
+     "Content-Length": "558",
+     "Content-type": "text/html",
+     "Date": "Thu, 10 Dec 2026 18:54:05 GMT",
+     "Last-Modified": "Thu, 10 Dec 2026 18:53:37 GMT",
+     "Server": "SimpleHTTP/0.6 Python/3.12.11"
+    },
+    "mimeType": "text/html",
+    "charset": "",
+    "connectionReused": true,
+    "connectionId": 245,
+    "remoteIPAddress": "127.0.0.1",
+    "remotePort": 18080,
+    "fromDiskCache": false,
+    "fromServiceWorker": false,
+    "fromPrefetchCache": false,
+    "encodedDataLength": 187,
+    "timing": {
+     "requestTime": 3345580.235135,
+     "proxyStart": -1,
+     "proxyEnd": -1,
+     "dnsStart": -1,
+     "dnsEnd": -1,
+     "connectStart": -1,
+     "connectEnd": -1,
+     "sslStart": -1,
+     "sslEnd": -1,
+     "workerStart": -1,
+     "workerReady": -1,
+     "workerFetchStart": -1,
+     "workerRespondWithSettled": -1,
+     "sendStart": 0.135,
+     "sendEnd": 0.161,
+     "pushStart": 0,
+     "pushEnd": 0,
+     "receiveHeadersStart": 5.556,
+     "receiveHeadersEnd": 5.587
+    },
+    "responseTime": 1796928845690.485,
+    "protocol": "http/1.0",
+    "alternateProtocolUsage": "unspecifiedReason",
+    "securityState": "secure"
+   },
+   "hasExtraInfo": true,
+   "frameId": "163E271F8B93D839F1324C733F4D859F"
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.loadingFinished",
+  "params": {
+   "requestId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "timestamp": 3345580.242003,
+   "encodedDataLength": 745,
+   "encodedBodyLength": 558
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.requestWillBeSent",
+  "params": {
+   "requestId": "50194.2",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "documentURL": "http://127.0.0.1:18080/page.html",
+   "request": {
+    "url": "http://127.0.0.1:18080/favicon.ico",
+    "method": "GET",
+    "headers": {
+     "sec-ch-ua-platform": "\"macOS\"",
+     "Referer": "http://127.0.0.1:18080/page.html",
+     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+     "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+     "sec-ch-ua-mobile": "?0"
+    },
+    "mixedContentType": "none",
+    "initialPriority": "High",
+    "referrerPolicy": "strict-origin-when-cross-origin",
+    "isSameSite": true
+   },
+   "timestamp": 3345580.25836,
+   "wallTime": 1796928845.708332,
+   "initiator": {
+    "type": "other"
+   },
+   "redirectHasExtraInfo": false,
+   "type": "Other",
+   "frameId": "163E271F8B93D839F1324C733F4D859F",
+   "hasUserGesture": false
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.responseReceived",
+  "params": {
+   "requestId": "50194.2",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "timestamp": 3345580.260735,
+   "type": "Other",
+   "response": {
+    "url": "http://127.0.0.1:18080/favicon.ico",
+    "status": 404,
+    "statusText": "File not found",
+    "headers": {
+     "Content-Length": "335",
+     "Date": "Thu, 10 Dec 2026 18:54:05 GMT",
+     "Content-Type": "text/html;charset=utf-8",
+     "Server": "SimpleHTTP/0.6 Python/3.12.11",
+     "Connection": "close"
+    },
+    "mimeType": "text/html",
+    "charset": "utf-8",
+    "connectionReused": true,
+    "connectionId": 254,
+    "remoteIPAddress": "127.0.0.1",
+    "remotePort": 18080,
+    "fromDiskCache": false,
+    "fromServiceWorker": false,
+    "fromPrefetchCache": false,
+    "encodedDataLength": 186,
+    "timing": {
+     "requestTime": 3345580.260171,
+     "proxyStart": -1,
+     "proxyEnd": -1,
+     "dnsStart": -1,
+     "dnsEnd": -1,
+     "connectStart": -1,
+     "connectEnd": -1,
+     "sslStart": -1,
+     "sslEnd": -1,
+     "workerStart": -1,
+     "workerReady": -1,
+     "workerFetchStart": -1,
+     "workerRespondWithSettled": -1,
+     "sendStart": 0.097,
+     "sendEnd": 0.127,
+     "pushStart": 0,
+     "pushEnd": 0,
+     "receiveHeadersStart": 0.414,
+     "receiveHeadersEnd": 0.436
+    },
+    "responseTime": 1796928845710.379,
+    "protocol": "http/1.0",
+    "alternateProtocolUsage": "unspecifiedReason",
+    "securityState": "secure"
+   },
+   "hasExtraInfo": true,
+   "frameId": "163E271F8B93D839F1324C733F4D859F"
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.loadingFinished",
+  "params": {
+   "requestId": "50194.2",
+   "timestamp": 3345580.260691,
+   "encodedDataLength": 521,
+   "encodedBodyLength": 335
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.requestWillBeSent",
+  "params": {
+   "requestId": "CDED3914987B00917D9B5D4F89AF8C71",
+   "loaderId": "",
+   "documentURL": "https://localhost:18443/bucket/obj?X-Goog-Signature=SECRETSIG",
+   "request": {
+    "url": "https://localhost:18443/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "method": "OPTIONS",
+    "headers": {
+     "Accept": "*/*",
+     "Access-Control-Request-Headers": "content-type",
+     "Access-Control-Request-Method": "PUT",
+     "Origin": "http://127.0.0.1:18080",
+     "Sec-Fetch-Mode": "cors",
+     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36"
+    },
+    "initialPriority": "High",
+    "referrerPolicy": "strict-origin-when-cross-origin"
+   },
+   "timestamp": 3345581.748364,
+   "wallTime": 1796928847.198179,
+   "initiator": {
+    "type": "preflight",
+    "url": "https://localhost:18443/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "requestId": "50194.3"
+   },
+   "redirectHasExtraInfo": false,
+   "type": "Other",
+   "hasUserGesture": false
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.requestWillBeSent",
+  "params": {
+   "requestId": "50194.3",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "documentURL": "http://127.0.0.1:18080/page.html",
+   "request": {
+    "url": "https://localhost:18443/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "method": "PUT",
+    "headers": {
+     "sec-ch-ua-platform": "\"macOS\"",
+     "Referer": "http://127.0.0.1:18080/",
+     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+     "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+     "content-type": "application/octet-stream",
+     "sec-ch-ua-mobile": "?0"
+    },
+    "postData": "bioaf-bytes-https://localhost:18443",
+    "hasPostData": true,
+    "postDataEntries": [
+     {
+      "bytes": "YmlvYWYtYnl0ZXMtaHR0cHM6Ly9sb2NhbGhvc3Q6MTg0NDM="
+     }
+    ],
+    "mixedContentType": "none",
+    "initialPriority": "High",
+    "referrerPolicy": "strict-origin-when-cross-origin",
+    "isSameSite": false
+   },
+   "timestamp": 3345581.747715,
+   "wallTime": 1796928847.197569,
+   "initiator": {
+    "type": "script",
+    "stack": {
+     "callFrames": [
+      {
+       "functionName": "run",
+       "scriptId": "3",
+       "url": "http://127.0.0.1:18080/page.html",
+       "lineNumber": 2,
+       "columnNumber": 17
+      }
+     ]
+    }
+   },
+   "redirectHasExtraInfo": false,
+   "type": "Fetch",
+   "frameId": "163E271F8B93D839F1324C733F4D859F",
+   "hasUserGesture": false
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.responseReceived",
+  "params": {
+   "requestId": "CDED3914987B00917D9B5D4F89AF8C71",
+   "loaderId": "",
+   "timestamp": 3345581.801371,
+   "type": "Preflight",
+   "response": {
+    "url": "https://localhost:18443/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "status": 204,
+    "statusText": "No Content",
+    "headers": {
+     "Access-Control-Allow-Headers": "content-type, x-goog-resumable",
+     "Access-Control-Allow-Methods": "PUT, GET, OPTIONS",
+     "Access-Control-Allow-Origin": "*",
+     "Access-Control-Expose-Headers": "etag",
+     "Content-Length": "0",
+     "Date": "Thu, 10 Dec 2026 18:54:07 GMT",
+     "Server": "BaseHTTP/0.6 Python/3.12.16"
+    },
+    "mimeType": "",
+    "charset": "",
+    "connectionReused": false,
+    "connectionId": 294,
+    "remoteIPAddress": "127.0.0.1",
+    "remotePort": 18443,
+    "fromDiskCache": false,
+    "fromServiceWorker": false,
+    "fromPrefetchCache": false,
+    "encodedDataLength": 300,
+    "timing": {
+     "requestTime": 3345581.748332,
+     "proxyStart": -1,
+     "proxyEnd": -1,
+     "dnsStart": 0.405,
+     "dnsEnd": 0.408,
+     "connectStart": 0.408,
+     "connectEnd": 10.041,
+     "sslStart": 0.628,
+     "sslEnd": 10.035,
+     "workerStart": -1,
+     "workerReady": -1,
+     "workerFetchStart": -1,
+     "workerRespondWithSettled": -1,
+     "sendStart": 10.106,
+     "sendEnd": 10.135,
+     "pushStart": 0,
+     "pushEnd": 0,
+     "receiveHeadersStart": 52.477,
+     "receiveHeadersEnd": 52.512
+    },
+    "responseTime": 1796928847250.615,
+    "protocol": "http/1.1",
+    "alternateProtocolUsage": "unspecifiedReason",
+    "securityState": "secure",
+    "securityDetails": {
+     "protocol": "TLS 1.3",
+     "keyExchange": "",
+     "keyExchangeGroup": "X25519MLKEM768",
+     "cipher": "AES_256_GCM",
+     "certificateId": 0,
+     "subjectName": "localhost",
+     "sanList": [
+      "localhost",
+      "127.0.0.1"
+     ],
+     "issuer": "bioAF test CA",
+     "validFrom": 1796928503,
+     "validTo": 1796932403,
+     "signedCertificateTimestampList": [],
+     "certificateTransparencyCompliance": "unknown",
+     "serverSignatureAlgorithm": 1027,
+     "encryptedClientHello": false
+    }
+   },
+   "hasExtraInfo": true
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.loadingFinished",
+  "params": {
+   "requestId": "CDED3914987B00917D9B5D4F89AF8C71",
+   "timestamp": 3345581.801058,
+   "encodedDataLength": 0,
+   "encodedBodyLength": 0
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.responseReceived",
+  "params": {
+   "requestId": "50194.3",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "timestamp": 3345581.803527,
+   "type": "Fetch",
+   "response": {
+    "url": "https://localhost:18443/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "status": 200,
+    "statusText": "OK",
+    "headers": {
+     "Access-Control-Expose-Headers": "etag",
+     "ETag": "\"7cba984dc2b24e2aae05a051972f485a\"",
+     "Access-Control-Allow-Methods": "PUT, GET, OPTIONS",
+     "Access-Control-Allow-Origin": "*",
+     "Content-Length": "0",
+     "Date": "Thu, 10 Dec 2026 18:54:07 GMT",
+     "Server": "BaseHTTP/0.6 Python/3.12.16",
+     "Access-Control-Allow-Headers": "content-type, x-goog-resumable"
+    },
+    "mimeType": "",
+    "charset": "",
+    "connectionReused": true,
+    "connectionId": 294,
+    "remoteIPAddress": "127.0.0.1",
+    "remotePort": 18443,
+    "fromDiskCache": false,
+    "fromServiceWorker": false,
+    "fromPrefetchCache": false,
+    "encodedDataLength": 334,
+    "timing": {
+     "requestTime": 3345581.801112,
+     "proxyStart": -1,
+     "proxyEnd": -1,
+     "dnsStart": -1,
+     "dnsEnd": -1,
+     "connectStart": -1,
+     "connectEnd": -1,
+     "sslStart": -1,
+     "sslEnd": -1,
+     "workerStart": -1,
+     "workerReady": -1,
+     "workerFetchStart": -1,
+     "workerRespondWithSettled": -1,
+     "sendStart": 0.124,
+     "sendEnd": 0.157,
+     "pushStart": 0,
+     "pushEnd": 0,
+     "receiveHeadersStart": 2.195,
+     "receiveHeadersEnd": 2.208
+    },
+    "responseTime": 1796928847253.113,
+    "protocol": "http/1.1",
+    "alternateProtocolUsage": "unspecifiedReason",
+    "securityState": "secure",
+    "securityDetails": {
+     "protocol": "TLS 1.3",
+     "keyExchange": "",
+     "keyExchangeGroup": "X25519MLKEM768",
+     "cipher": "AES_256_GCM",
+     "certificateId": 0,
+     "subjectName": "localhost",
+     "sanList": [
+      "localhost",
+      "127.0.0.1"
+     ],
+     "issuer": "bioAF test CA",
+     "validFrom": 1796928503,
+     "validTo": 1796932403,
+     "signedCertificateTimestampList": [],
+     "certificateTransparencyCompliance": "unknown",
+     "serverSignatureAlgorithm": 1027,
+     "encryptedClientHello": false
+    }
+   },
+   "hasExtraInfo": true,
+   "frameId": "163E271F8B93D839F1324C733F4D859F"
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.requestWillBeSent",
+  "params": {
+   "requestId": "50194.4",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "documentURL": "http://127.0.0.1:18080/page.html",
+   "request": {
+    "url": "https://localhost:18443/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "method": "GET",
+    "headers": {
+     "sec-ch-ua-platform": "\"macOS\"",
+     "Referer": "http://127.0.0.1:18080/",
+     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+     "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+     "sec-ch-ua-mobile": "?0"
+    },
+    "mixedContentType": "none",
+    "initialPriority": "High",
+    "referrerPolicy": "strict-origin-when-cross-origin",
+    "isSameSite": false
+   },
+   "timestamp": 3345581.803735,
+   "wallTime": 1796928847.253559,
+   "initiator": {
+    "type": "script",
+    "stack": {
+     "callFrames": [
+      {
+       "functionName": "run",
+       "scriptId": "3",
+       "url": "http://127.0.0.1:18080/page.html",
+       "lineNumber": 3,
+       "columnNumber": 39
+      }
+     ]
+    }
+   },
+   "redirectHasExtraInfo": false,
+   "type": "Fetch",
+   "frameId": "163E271F8B93D839F1324C733F4D859F",
+   "hasUserGesture": false
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.loadingFinished",
+  "params": {
+   "requestId": "50194.3",
+   "timestamp": 3345581.803385,
+   "encodedDataLength": 334,
+   "encodedBodyLength": 0
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.responseReceived",
+  "params": {
+   "requestId": "50194.4",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "timestamp": 3345581.805758,
+   "type": "Fetch",
+   "response": {
+    "url": "https://localhost:18443/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "status": 200,
+    "statusText": "OK",
+    "headers": {
+     "Access-Control-Allow-Headers": "content-type, x-goog-resumable",
+     "Access-Control-Allow-Origin": "*",
+     "Access-Control-Expose-Headers": "etag",
+     "Content-Length": "35",
+     "Date": "Thu, 10 Dec 2026 18:54:07 GMT",
+     "Server": "BaseHTTP/0.6 Python/3.12.16",
+     "Access-Control-Allow-Methods": "PUT, GET, OPTIONS"
+    },
+    "mimeType": "",
+    "charset": "",
+    "connectionReused": true,
+    "connectionId": 294,
+    "remoteIPAddress": "127.0.0.1",
+    "remotePort": 18443,
+    "fromDiskCache": false,
+    "fromServiceWorker": false,
+    "fromPrefetchCache": false,
+    "encodedDataLength": 293,
+    "timing": {
+     "requestTime": 3345581.803879,
+     "proxyStart": -1,
+     "proxyEnd": -1,
+     "dnsStart": -1,
+     "dnsEnd": -1,
+     "connectStart": -1,
+     "connectEnd": -1,
+     "sslStart": -1,
+     "sslEnd": -1,
+     "workerStart": -1,
+     "workerReady": -1,
+     "workerFetchStart": -1,
+     "workerRespondWithSettled": -1,
+     "sendStart": 0.073,
+     "sendEnd": 0.088,
+     "pushStart": 0,
+     "pushEnd": 0,
+     "receiveHeadersStart": 1.697,
+     "receiveHeadersEnd": 1.75
+    },
+    "responseTime": 1796928847255.383,
+    "protocol": "http/1.1",
+    "alternateProtocolUsage": "unspecifiedReason",
+    "securityState": "secure",
+    "securityDetails": {
+     "protocol": "TLS 1.3",
+     "keyExchange": "",
+     "keyExchangeGroup": "X25519MLKEM768",
+     "cipher": "AES_256_GCM",
+     "certificateId": 0,
+     "subjectName": "localhost",
+     "sanList": [
+      "localhost",
+      "127.0.0.1"
+     ],
+     "issuer": "bioAF test CA",
+     "validFrom": 1796928503,
+     "validTo": 1796932403,
+     "signedCertificateTimestampList": [],
+     "certificateTransparencyCompliance": "unknown",
+     "serverSignatureAlgorithm": 1027,
+     "encryptedClientHello": false
+    }
+   },
+   "hasExtraInfo": true,
+   "frameId": "163E271F8B93D839F1324C733F4D859F"
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.loadingFinished",
+  "params": {
+   "requestId": "50194.4",
+   "timestamp": 3345581.848166,
+   "encodedDataLength": 328,
+   "encodedBodyLength": 35
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.requestWillBeSent",
+  "params": {
+   "requestId": "50194.5",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "documentURL": "http://127.0.0.1:18080/page.html",
+   "request": {
+    "url": "https://localhost:18444/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "method": "PUT",
+    "headers": {
+     "sec-ch-ua-platform": "\"macOS\"",
+     "Referer": "http://127.0.0.1:18080/",
+     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+     "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+     "content-type": "application/octet-stream",
+     "sec-ch-ua-mobile": "?0"
+    },
+    "postData": "bioaf-bytes-https://localhost:18444",
+    "hasPostData": true,
+    "postDataEntries": [
+     {
+      "bytes": "YmlvYWYtYnl0ZXMtaHR0cHM6Ly9sb2NhbGhvc3Q6MTg0NDQ="
+     }
+    ],
+    "mixedContentType": "none",
+    "initialPriority": "High",
+    "referrerPolicy": "strict-origin-when-cross-origin",
+    "isSameSite": false
+   },
+   "timestamp": 3345581.848656,
+   "wallTime": 1796928847.298485,
+   "initiator": {
+    "type": "script",
+    "stack": {
+     "callFrames": [
+      {
+       "functionName": "run",
+       "scriptId": "3",
+       "url": "http://127.0.0.1:18080/page.html",
+       "lineNumber": 2,
+       "columnNumber": 17
+      }
+     ]
+    }
+   },
+   "redirectHasExtraInfo": false,
+   "type": "Fetch",
+   "frameId": "163E271F8B93D839F1324C733F4D859F",
+   "hasUserGesture": false
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.requestWillBeSent",
+  "params": {
+   "requestId": "9245324CAEFDD275F836D12C2895D8AB",
+   "loaderId": "",
+   "documentURL": "https://localhost:18444/bucket/obj?X-Goog-Signature=SECRETSIG",
+   "request": {
+    "url": "https://localhost:18444/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "method": "OPTIONS",
+    "headers": {
+     "Accept": "*/*",
+     "Access-Control-Request-Headers": "content-type",
+     "Access-Control-Request-Method": "PUT",
+     "Origin": "http://127.0.0.1:18080",
+     "Sec-Fetch-Mode": "cors",
+     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36"
+    },
+    "initialPriority": "High",
+    "referrerPolicy": "strict-origin-when-cross-origin"
+   },
+   "timestamp": 3345581.848888,
+   "wallTime": 1796928847.298702,
+   "initiator": {
+    "type": "preflight",
+    "url": "https://localhost:18444/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "requestId": "50194.5"
+   },
+   "redirectHasExtraInfo": false,
+   "type": "Other",
+   "hasUserGesture": false
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.responseReceived",
+  "params": {
+   "requestId": "9245324CAEFDD275F836D12C2895D8AB",
+   "loaderId": "",
+   "timestamp": 3345581.901363,
+   "type": "Preflight",
+   "response": {
+    "url": "https://localhost:18444/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "status": 204,
+    "statusText": "No Content",
+    "headers": {
+     "Access-Control-Allow-Headers": "content-type, x-goog-resumable",
+     "Access-Control-Allow-Methods": "PUT, GET, OPTIONS",
+     "Access-Control-Allow-Origin": "*",
+     "Access-Control-Expose-Headers": "etag",
+     "Content-Length": "0",
+     "Date": "Thu, 10 Dec 2026 18:54:07 GMT",
+     "Server": "BaseHTTP/0.6 Python/3.12.16"
+    },
+    "mimeType": "",
+    "charset": "",
+    "connectionReused": false,
+    "connectionId": 314,
+    "remoteIPAddress": "127.0.0.1",
+    "remotePort": 18444,
+    "fromDiskCache": false,
+    "fromServiceWorker": false,
+    "fromPrefetchCache": false,
+    "encodedDataLength": 300,
+    "timing": {
+     "requestTime": 3345581.848861,
+     "proxyStart": -1,
+     "proxyEnd": -1,
+     "dnsStart": 0.069,
+     "dnsEnd": 0.072,
+     "connectStart": 0.072,
+     "connectEnd": 8.85,
+     "sslStart": 0.286,
+     "sslEnd": 8.843,
+     "workerStart": -1,
+     "workerReady": -1,
+     "workerFetchStart": -1,
+     "workerRespondWithSettled": -1,
+     "sendStart": 8.912,
+     "sendEnd": 8.936,
+     "pushStart": 0,
+     "pushEnd": 0,
+     "receiveHeadersStart": 52.021,
+     "receiveHeadersEnd": 52.078
+    },
+    "responseTime": 1796928847350.689,
+    "protocol": "http/1.1",
+    "alternateProtocolUsage": "unspecifiedReason",
+    "securityState": "secure",
+    "securityDetails": {
+     "protocol": "TLS 1.3",
+     "keyExchange": "",
+     "keyExchangeGroup": "P-256",
+     "cipher": "AES_256_GCM",
+     "certificateId": 0,
+     "subjectName": "localhost",
+     "sanList": [
+      "localhost",
+      "127.0.0.1"
+     ],
+     "issuer": "bioAF test CA",
+     "validFrom": 1796928503,
+     "validTo": 1796932403,
+     "signedCertificateTimestampList": [],
+     "certificateTransparencyCompliance": "unknown",
+     "serverSignatureAlgorithm": 1027,
+     "encryptedClientHello": false
+    }
+   },
+   "hasExtraInfo": true
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.loadingFinished",
+  "params": {
+   "requestId": "9245324CAEFDD275F836D12C2895D8AB",
+   "timestamp": 3345581.901244,
+   "encodedDataLength": 0,
+   "encodedBodyLength": 0
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.responseReceived",
+  "params": {
+   "requestId": "50194.5",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "timestamp": 3345581.904384,
+   "type": "Fetch",
+   "response": {
+    "url": "https://localhost:18444/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "status": 200,
+    "statusText": "OK",
+    "headers": {
+     "Access-Control-Expose-Headers": "etag",
+     "ETag": "\"968e96601f0aaa45f5bda1efc8ff2ead\"",
+     "Access-Control-Allow-Methods": "PUT, GET, OPTIONS",
+     "Access-Control-Allow-Origin": "*",
+     "Content-Length": "0",
+     "Date": "Thu, 10 Dec 2026 18:54:07 GMT",
+     "Server": "BaseHTTP/0.6 Python/3.12.16",
+     "Access-Control-Allow-Headers": "content-type, x-goog-resumable"
+    },
+    "mimeType": "",
+    "charset": "",
+    "connectionReused": true,
+    "connectionId": 314,
+    "remoteIPAddress": "127.0.0.1",
+    "remotePort": 18444,
+    "fromDiskCache": false,
+    "fromServiceWorker": false,
+    "fromPrefetchCache": false,
+    "encodedDataLength": 334,
+    "timing": {
+     "requestTime": 3345581.901304,
+     "proxyStart": -1,
+     "proxyEnd": -1,
+     "dnsStart": -1,
+     "dnsEnd": -1,
+     "connectStart": -1,
+     "connectEnd": -1,
+     "sslStart": -1,
+     "sslEnd": -1,
+     "workerStart": -1,
+     "workerReady": -1,
+     "workerFetchStart": -1,
+     "workerRespondWithSettled": -1,
+     "sendStart": 0.155,
+     "sendEnd": 0.202,
+     "pushStart": 0,
+     "pushEnd": 0,
+     "receiveHeadersStart": 2.803,
+     "receiveHeadersEnd": 2.828
+    },
+    "responseTime": 1796928847353.915,
+    "protocol": "http/1.1",
+    "alternateProtocolUsage": "unspecifiedReason",
+    "securityState": "secure",
+    "securityDetails": {
+     "protocol": "TLS 1.3",
+     "keyExchange": "",
+     "keyExchangeGroup": "P-256",
+     "cipher": "AES_256_GCM",
+     "certificateId": 0,
+     "subjectName": "localhost",
+     "sanList": [
+      "localhost",
+      "127.0.0.1"
+     ],
+     "issuer": "bioAF test CA",
+     "validFrom": 1796928503,
+     "validTo": 1796932403,
+     "signedCertificateTimestampList": [],
+     "certificateTransparencyCompliance": "unknown",
+     "serverSignatureAlgorithm": 1027,
+     "encryptedClientHello": false
+    }
+   },
+   "hasExtraInfo": true,
+   "frameId": "163E271F8B93D839F1324C733F4D859F"
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.requestWillBeSent",
+  "params": {
+   "requestId": "50194.6",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "documentURL": "http://127.0.0.1:18080/page.html",
+   "request": {
+    "url": "https://localhost:18444/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "method": "GET",
+    "headers": {
+     "sec-ch-ua-platform": "\"macOS\"",
+     "Referer": "http://127.0.0.1:18080/",
+     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+     "sec-ch-ua": "\"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"158\"",
+     "sec-ch-ua-mobile": "?0"
+    },
+    "mixedContentType": "none",
+    "initialPriority": "High",
+    "referrerPolicy": "strict-origin-when-cross-origin",
+    "isSameSite": false
+   },
+   "timestamp": 3345581.90457,
+   "wallTime": 1796928847.354395,
+   "initiator": {
+    "type": "script",
+    "stack": {
+     "callFrames": [
+      {
+       "functionName": "run",
+       "scriptId": "3",
+       "url": "http://127.0.0.1:18080/page.html",
+       "lineNumber": 3,
+       "columnNumber": 39
+      }
+     ]
+    }
+   },
+   "redirectHasExtraInfo": false,
+   "type": "Fetch",
+   "frameId": "163E271F8B93D839F1324C733F4D859F",
+   "hasUserGesture": false
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.loadingFinished",
+  "params": {
+   "requestId": "50194.5",
+   "timestamp": 3345581.904243,
+   "encodedDataLength": 334,
+   "encodedBodyLength": 0
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.responseReceived",
+  "params": {
+   "requestId": "50194.6",
+   "loaderId": "E51588413A38B841D3BEFF8F3B2C9B73",
+   "timestamp": 3345581.906813,
+   "type": "Fetch",
+   "response": {
+    "url": "https://localhost:18444/bucket/obj?X-Goog-Signature=SECRETSIG",
+    "status": 200,
+    "statusText": "OK",
+    "headers": {
+     "Access-Control-Allow-Headers": "content-type, x-goog-resumable",
+     "Access-Control-Allow-Origin": "*",
+     "Access-Control-Expose-Headers": "etag",
+     "Content-Length": "35",
+     "Date": "Thu, 10 Dec 2026 18:54:07 GMT",
+     "Server": "BaseHTTP/0.6 Python/3.12.16",
+     "Access-Control-Allow-Methods": "PUT, GET, OPTIONS"
+    },
+    "mimeType": "",
+    "charset": "",
+    "connectionReused": true,
+    "connectionId": 314,
+    "remoteIPAddress": "127.0.0.1",
+    "remotePort": 18444,
+    "fromDiskCache": false,
+    "fromServiceWorker": false,
+    "fromPrefetchCache": false,
+    "encodedDataLength": 293,
+    "timing": {
+     "requestTime": 3345581.904839,
+     "proxyStart": -1,
+     "proxyEnd": -1,
+     "dnsStart": -1,
+     "dnsEnd": -1,
+     "connectStart": -1,
+     "connectEnd": -1,
+     "sslStart": -1,
+     "sslEnd": -1,
+     "workerStart": -1,
+     "workerReady": -1,
+     "workerFetchStart": -1,
+     "workerRespondWithSettled": -1,
+     "sendStart": 0.109,
+     "sendEnd": 0.135,
+     "pushStart": 0,
+     "pushEnd": 0,
+     "receiveHeadersStart": 1.755,
+     "receiveHeadersEnd": 1.791
+    },
+    "responseTime": 1796928847356.402,
+    "protocol": "http/1.1",
+    "alternateProtocolUsage": "unspecifiedReason",
+    "securityState": "secure",
+    "securityDetails": {
+     "protocol": "TLS 1.3",
+     "keyExchange": "",
+     "keyExchangeGroup": "P-256",
+     "cipher": "AES_256_GCM",
+     "certificateId": 0,
+     "subjectName": "localhost",
+     "sanList": [
+      "localhost",
+      "127.0.0.1"
+     ],
+     "issuer": "bioAF test CA",
+     "validFrom": 1796928503,
+     "validTo": 1796932403,
+     "signedCertificateTimestampList": [],
+     "certificateTransparencyCompliance": "unknown",
+     "serverSignatureAlgorithm": 1027,
+     "encryptedClientHello": false
+    }
+   },
+   "hasExtraInfo": true,
+   "frameId": "163E271F8B93D839F1324C733F4D859F"
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ },
+ {
+  "method": "Network.loadingFinished",
+  "params": {
+   "requestId": "50194.6",
+   "timestamp": 3345581.950749,
+   "encodedDataLength": 328,
+   "encodedBodyLength": 35
+  },
+  "sessionId": "39757BF25DAA7C8D84AB13643AFE46BA"
+ }
+]

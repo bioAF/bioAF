@@ -1,0 +1,21 @@
+<!doctype html>
+<html><body><script>
+// PUT a fresh object straight to the store, GET it back, and compare SHA-256 digests (dec-sec step 04b fixture).
+async function digest(bytes) {
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+window.transfer = async (base) => {
+  // getRandomValues fills at most 64 KiB per call.
+  const body = new Uint8Array(256 * 1024);
+  for (let i = 0; i < body.length; i += 65536) crypto.getRandomValues(body.subarray(i, i + 65536));
+  const url = base + "/bucket/object-" + Date.now() + "?X-Goog-Signature=SECRETSIG";
+  try {
+    const put = await fetch(url, { method: "PUT", body, headers: { "content-type": "application/octet-stream" } });
+    const got = new Uint8Array(await (await fetch(url)).arrayBuffer());
+    const same = (await digest(body)) === (await digest(got));
+    return `${put.status}:${same ? "same" : "different"}`;
+  } catch (e) {
+    return "failed";
+  }
+};
+</script></body></html>
