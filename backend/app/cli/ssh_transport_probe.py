@@ -375,20 +375,33 @@ def main(argv: list[str] | None = None) -> int:
             def make():
                 return observe_work_node(organization_id, session_id, timeout)
 
-        obs, stuck = _run_bounded(make, args.timeout + _EXIT_GRACE)
-        if obs is None:
-            obs = {"status": "failed", "exchanges": [], "error": "timeout"}
     except _Usage as exc:
         print(f"ssh_transport_probe: {exc}", file=sys.stderr)
         return 2
-    status = 0 if obs["error"] is None else 1
-    _emit({"capability": ssh_transport.capability(), "observation": obs})
+    try:
+        obs, stuck = _run_bounded(make, args.timeout + _EXIT_GRACE)
+        if obs is None:
+            obs = {"status": "failed", "exchanges": [], "error": "timeout"}
+        status = 0 if obs["error"] is None else 1
+        _emit({"capability": ssh_transport.capability(), "observation": obs})
+    except KeyboardInterrupt:
+        # Ctrl+C while observing: a provider SDK thread may still be running and cannot be cancelled, and normal
+        # interpreter exit would wait for it. End now.
+        print("ssh_transport_probe: interrupted", file=sys.stderr)
+        _hard_exit(130)
     if stuck:
         # A provider SDK thread outlived the deadline: end now rather than wait for it.
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(status)
+        _hard_exit(status)
     return status
+
+
+def _hard_exit(status: int) -> NoReturn:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os._exit(status)
 
 
 if __name__ == "__main__":

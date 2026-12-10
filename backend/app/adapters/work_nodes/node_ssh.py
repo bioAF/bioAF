@@ -226,6 +226,8 @@ def sanitize_server_version(value) -> str | None:
     if not isinstance(value, str) or len(value) > _SERVER_VERSION_MAX or not _SERVER_VERSION.match(value):
         return None
     return value
+
+
 _ALGORITHM = re.compile(r"^[a-z0-9][a-z0-9@.+-]{0,63}$")
 
 

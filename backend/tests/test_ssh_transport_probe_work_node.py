@@ -324,3 +324,48 @@ def test_the_command_exits_on_time_when_gce_credentials_block():
     assert done.returncode == 1, done.stderr
     assert '"error": "timeout"' in done.stdout
     assert elapsed < 6, elapsed
+
+
+def test_ctrl_c_ends_the_command_promptly_even_when_an_sdk_thread_is_stuck():
+    """Interrupting the wait must not leave Python waiting on an uncancellable SDK worker thread at exit."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    script = (
+        "import asyncio, sys, time\n"
+        "import app.cli.ssh_transport_probe as p\n"
+        "async def observe(organization_id, session_id, timeout, **kw):\n"
+        "    print('started', file=sys.stderr, flush=True)\n"
+        "    await asyncio.to_thread(time.sleep, 60)\n"
+        "p.observe_work_node = observe\n"
+        "sys.exit(p.main(['work-node', '--organization-id', '1', '--session-id', '1', '--timeout', '30']))\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "BIOAF_COMPUTE_MODE": "kubernetes"},
+    )
+    try:
+        assert proc.stderr.readline().strip() == "started"
+        time.sleep(0.2)  # let the SDK thread start sleeping
+        interrupted = time.monotonic()
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("the probe did not exit within 5 seconds of Ctrl+C") from None
+        elapsed = time.monotonic() - interrupted
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 130, proc.stderr.read()
+    assert "interrupted" in proc.stderr.read()
+    assert elapsed < 5, elapsed
