@@ -79,6 +79,12 @@ updates:
       timezone: America/Los_Angeles
     open-pull-requests-limit: 5
     ignore:
+      # Python minor releases change the interpreter ABI. Backend 3.12 and cellxgene 3.11 stay on their tested lines.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # The selected frontend foundation is Node 24 LTS (docker/DEPENDENCIES.md).
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
       - dependency-name: postgres
         update-types: ["version-update:semver-major"]
 
@@ -91,5 +97,9 @@ updates:
       timezone: America/Los_Angeles
     open-pull-requests-limit: 5
     ignore:
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
       - dependency-name: postgres
         update-types: ["version-update:semver-major"]
