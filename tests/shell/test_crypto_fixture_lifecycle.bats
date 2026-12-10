@@ -100,3 +100,21 @@ with_failing_docker() {
     run docker volume inspect "${mine}_pgdata"
     [ "$status" -ne 0 ]
 }
+
+@test "a command that outlives its deadline is stopped with status 124; a prompt one keeps its own status" {
+    local start=$SECONDS
+    run crypto_deadline 2 sleep 60
+    [ "$status" -eq 124 ]
+    [ $((SECONDS - start)) -le 5 ]
+    run crypto_deadline 5 sh -c 'echo done; exit 3'
+    [ "$status" -eq 3 ]
+    [ "$output" = done ]
+}
+
+@test "a deadline stops the command's children too, so a captured output is never held open" {
+    local start=$SECONDS
+    # The child sleep inherits stdout; if it survived, run would wait for it to close the pipe.
+    run crypto_deadline 2 sh -c 'sleep 30 & sleep 30; wait'
+    [ "$status" -eq 124 ]
+    [ $((SECONDS - start)) -le 6 ]
+}

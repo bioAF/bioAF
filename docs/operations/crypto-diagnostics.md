@@ -89,6 +89,27 @@ python3 scripts/security/crypto_diagnostics.py --tls-target 127.0.0.1:443 --veri
 The report keeps every route and client separate. A loopback observation does not prove the externally routed
 path, and a host-tool result never overrides a container result for the same target.
 
+The collector reports what the client's default offer negotiated. To check that a listener *prefers* the hybrid
+group, offer the classical group first from an OpenSSL 3.5 client; it then sends only an `X25519` key share:
+
+```bash
+host=bioaf.example.org port=443
+out="$(timeout 20 openssl s_client -connect "$host:$port" -groups X25519:X25519MLKEM768 -verify_return_error \
+    -verify_hostname "$host" -msg </dev/null 2>&1)"; status=$?
+echo "openssl exit status: $status"
+printf '%s\n' "$out" | grep -E "ServerHello|^Verification|Negotiated TLS1.3 group|Peer Temp Key"
+```
+
+The result counts only if the exit status is `0` and the output includes `Verification: OK`. Status `124` means the
+handshake did not finish within 20 seconds; any other non-zero status, or a `Verification error` line, means the
+connection failed or the certificate did not verify, so nothing about the key exchange can be concluded. Never
+retry with verification disabled.
+
+For a verified connection, two ServerHello lines (the first is the server's retry request) followed by
+`Negotiated TLS1.3 group: X25519MLKEM768` mean the server asked for and got the hybrid share. One ServerHello and
+`Peer Temp Key: X25519` means it accepted the classical share. Repeat with `port=8443`. The output is kept in a
+shell variable, not a file, because it includes session details.
+
 ### Trust
 
 Verification is never disabled. A wrong name, untrusted issuer or expired certificate is reported as

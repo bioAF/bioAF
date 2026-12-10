@@ -156,6 +156,37 @@ crypto_run() {
     docker run "${labels[@]}" --platform linux/amd64 --pull=never "$@"
 }
 
+# crypto_deadline <seconds> <command...>: run the command, stopping it and every process it started if it
+# outlives the deadline (status 124, like timeout(1), which macOS lacks). The command runs in its own process
+# group (job control on just for its start) and the whole group is signalled, so no child is left holding a
+# captured output open. A retry count alone never bounds a call that blocks, such as a handshake with a
+# listener that accepts and never answers. A stopped crypto_run client leaves a labeled container that
+# crypto_fixture_end removes and verifies.
+crypto_deadline() {
+    local limit="$1" pid ticks=0 monitor=+m
+    shift
+    case $- in *m*) monitor=-m ;; esac
+    set -m
+    "$@" &
+    pid=$!
+    set "$monitor"
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$ticks" -ge $((limit * 10)) ]; then
+            # The group when job control gave it one (not inside every subshell), and the process itself.
+            kill -TERM -- "-$pid" 2>/dev/null
+            kill -TERM "$pid" 2>/dev/null
+            sleep 1
+            kill -KILL -- "-$pid" 2>/dev/null
+            kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            return 124
+        fi
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    wait "$pid"
+}
+
 # crypto_remove_images <filter> <what>: remove images built for a run and verify none remains.
 crypto_remove_images() {
     local filter="$1" what="$2" ids id

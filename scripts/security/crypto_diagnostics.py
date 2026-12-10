@@ -163,11 +163,9 @@ def observe_tls(text: str, returncode: int) -> dict:
     signature = _safe(_line_value(text, "Peer signature type:"))
     group = _group(text)
     verify_error = _safe(_line_value(text, "Verification error:"), _TEXT)
-    verified = (
-        returncode == 0
-        and _line_value(text, "Verification:") == "OK"
-        and (_line_value(text, "Verify return code:") or "").startswith("0 ")
-    )
+    # TLS 1.3 output repeats the verify result at the top level; TLS 1.2 output has it only in the SSL-Session block.
+    verify_code = _line_value(text, "Verify return code:") or _line_value(text, "    Verify return code:")
+    verified = returncode == 0 and _line_value(text, "Verification:") == "OK" and (verify_code or "").startswith("0 ")
     result = {
         "status": "inspection_error",
         "protocol": None,
