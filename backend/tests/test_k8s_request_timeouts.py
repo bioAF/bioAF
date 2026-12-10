@@ -214,7 +214,9 @@ async def test_listing_notebook_sessions_does_not_block_scheduled_work(hanging, 
     assert len(hanging.accepted) == 1
 
 
-_SDK_VERBS = r"^(list|read|create|patch|delete|replace|connect)_\w*namespace|^get_code$|^(create|patch)_cluster_role"
+_SDK_VERBS = (
+    r"^(list|read|create|patch|delete|replace|connect)_\w*namespace|^get_code$|^(create|patch)_cluster_role|^stream$"
+)
 # Building or refreshing a client can mint a token over the network.
 _CLIENT_SINKS = {"get_api_client", "build_out_of_cluster_client", "client_for_loaded_config", "bearer_token"}
 
@@ -333,3 +335,62 @@ async def test_namespace_setup_patching_the_service_account_does_not_block_sched
     await beat
     assert hanging.accepted, "the annotation read reached the cluster"
     assert max(gaps) < 0.2, gaps
+
+
+@pytest.mark.asyncio
+async def test_syncing_session_storage_to_a_silent_cluster_neither_blocks_nor_waits_for_the_peer(
+    hanging, mode_adapter_factory, monkeypatch
+):
+    """Review 6: the exec stream (a websocket, outside the HTTP timeout) ran on the event loop and ended only when
+    the peer closed. Now it runs off the loop with a connection deadline and an execution deadline."""
+    import asyncio
+
+    from kubernetes import client as k8s
+
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+    from app.settings_contract import ComputeMode
+
+    monkeypatch.setattr(connection, "K8S_EXEC_CONNECT_TIMEOUT_SECONDS", 0.25)
+    provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
+    api_client = _client(hanging.url)
+    provider._get_k8s_core_client = lambda: k8s.CoreV1Api(api_client=api_client)
+    storage = MagicMock()
+    storage.sync_out_command.return_value = ["true"]
+
+    gaps = []
+
+    async def heartbeat():
+        last = time.monotonic()
+        for _ in range(10):
+            await asyncio.sleep(0.05)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    beat = asyncio.create_task(heartbeat())
+    await asyncio.sleep(0.06)
+    started = time.monotonic()
+    with patch("app.adapters.registry.get_storage_adapter", return_value=storage), pytest.raises(Exception):
+        await provider.sync_session_storage("7", pod_name="nb-7", gcs_prefix="gs://b/p")
+    elapsed = time.monotonic() - started
+    await beat
+    assert hanging.accepted, "the exec reached the cluster"
+    assert max(gaps) < 0.2, gaps
+    assert elapsed < 2.0, elapsed  # the connection deadline, not the peer, ended it
+
+
+@pytest.mark.asyncio
+async def test_an_exec_always_has_an_execution_deadline():
+    """``k8s_exec`` cannot be called without one, and passes it to the stream as its run deadline."""
+    import inspect
+
+    assert inspect.signature(connection.k8s_exec).parameters["timeout"].default is inspect.Parameter.empty
+    seen = {}
+
+    def fake_stream(fn, *args, **kwargs):
+        seen.update(kwargs)
+        return "ok"
+
+    with patch("kubernetes.stream.stream", fake_stream):
+        assert await connection.k8s_exec(object(), timeout=42, name="p", command=["true"]) == "ok"
+    assert seen["_request_timeout"] == 42

@@ -77,6 +77,43 @@ async def k8s_call(fn, /, *args, **kwargs):
     return await asyncio.to_thread(fn, *args, **kwargs)
 
 
+# A pod exec (kubernetes.stream) is a websocket, outside bound_requests. The Kubernetes client connects it with no
+# socket timeout (websocket-client takes one only as a per-connection option, which the client never passes), so
+# a silent peer holds the connect and handshake until it closes; the run is bounded only by ``_request_timeout``.
+# ``k8s_exec`` gives every exec a connection deadline (below) and an execution deadline, and runs it off the loop.
+K8S_EXEC_CONNECT_TIMEOUT_SECONDS = 10
+
+
+def _bound_exec_connections() -> None:
+    """Give the Kubernetes client's exec websockets a socket timeout (connect, handshake and every read)."""
+    from kubernetes.stream import ws_client
+
+    if getattr(ws_client.WebSocket, "_bioaf_bounded", False):
+        return
+
+    class BoundedWebSocket(ws_client.WebSocket):  # type: ignore[name-defined,misc]
+        _bioaf_bounded = True
+
+        def connect(self, url, **options):
+            options.setdefault("timeout", K8S_EXEC_CONNECT_TIMEOUT_SECONDS)
+            return super().connect(url, **options)
+
+    ws_client.WebSocket = BoundedWebSocket  # type: ignore[misc]
+
+
+async def k8s_exec(connect, /, *, timeout: float, **kwargs):
+    """Run a pod exec (``stream(connect, ...)``) off the event loop with a connection and an execution deadline.
+
+    ``timeout`` is required: the exec's output is collected for at most that many seconds (the command itself may
+    keep running in the pod). Connecting, the handshake and each socket read are bounded by
+    K8S_EXEC_CONNECT_TIMEOUT_SECONDS.
+    """
+    from kubernetes.stream import stream
+
+    _bound_exec_connections()
+    return await asyncio.to_thread(stream, connect, _request_timeout=timeout, **kwargs)
+
+
 class GkeConnection:
     """Managed-Kubernetes connection + auth shared by the K8s BAL providers.
 

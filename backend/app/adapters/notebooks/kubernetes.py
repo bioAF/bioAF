@@ -26,7 +26,7 @@ from app.platform.shell_args import ShellExpr, safe_relative_path, shell_word
 from app.platform.notebook_jupyter_auth import JUPYTER_CONFIG_DIR, JUPYTER_CONFIG_KEY, JUPYTER_GATEWAY_CONFIG
 from app.adapters.base import NotebookProvider
 from app.adapters.capabilities import ProviderCapabilities
-from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call
+from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call, k8s_exec
 from app.adapters.kubernetes.service_account import ensure_service_account_annotations
 from app.adapters.session_status import update_compute_session
 from app.exceptions import ConnectionTargetInvalidError, ValidationError
@@ -434,14 +434,12 @@ class KubernetesNotebookProvider(NotebookProvider):
         """Exec a gsutil rsync inside the running pod to persist its home dir to GCS."""
         if self.is_local:
             return
-        from kubernetes.stream import stream
-
         from app.adapters.registry import get_storage_adapter
 
         core_client = await k8s_call(self._get_k8s_core_client)
         sync_cmd = get_storage_adapter().sync_out_command(local_dir, gcs_prefix)
         logger.info("Syncing session data to GCS from pod %s", pod_name)
-        stream(
+        await k8s_exec(
             core_client.connect_get_namespaced_pod_exec,
             name=pod_name,
             namespace=namespace,
@@ -450,6 +448,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             stdin=False,
             stdout=True,
             tty=False,
+            timeout=60,
         )
         logger.info("GCS sync complete for pod %s", pod_name)
 
@@ -1373,8 +1372,6 @@ class KubernetesNotebookProvider(NotebookProvider):
         work to save, and exec into a pod that never started only fails. An interactive session
         whose owner is given is released through the verified path and reports the outcome.
         """
-        from kubernetes.stream import stream
-
         from app.adapters.notebooks.lifecycle import pod_ownership
 
         core_client = await k8s_call(self._get_k8s_core_client)
@@ -1421,7 +1418,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     '  echo "GIT_HASH=$HASH"; '
                     "fi",
                 ]
-                result = stream(
+                result = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
@@ -1431,6 +1428,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     stdin=False,
                     stdout=True,
                     tty=False,
+                    timeout=60,
                 )
                 if result:
                     for line in str(result).split("\n"):
@@ -1473,7 +1471,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 auth = home_storage.cli_auth_command(key)
                 auth_prefix = f"if [ -f {shell_word(key)} ]; then {auth}; fi; " if auth else ""
                 home_shell = auth_prefix + (sync_cmd[-1] if sync_cmd[:2] == ["/bin/sh", "-c"] else shlex.join(sync_cmd))
-                output = stream(
+                output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
@@ -1483,6 +1481,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     stdin=False,
                     stdout=True,
                     tty=False,
+                    timeout=60,
                 )
                 require_clean_exit(output, "home directory sync")
                 logger.info("GCS sync-out complete for pod %s", pod_name)
@@ -1528,7 +1527,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 # its inner command inside the empty-dir guard + auth prefix.
                 sync_inner = storage_adapter.sync_out_command("/outputs", gcs_output_prefix)[-1]
                 outputs_shell = f'{_auth_prefix}if [ -d /outputs ] && [ "$(ls -A /outputs)" ]; then {sync_inner}; fi'
-                output = stream(
+                output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
@@ -1538,7 +1537,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     stdin=False,
                     stdout=True,
                     tty=False,
-                    _request_timeout=1800,
+                    timeout=1800,
                 )
                 require_clean_exit(output, "outputs sync")
                 logger.info("Outputs sync complete for pod %s", pod_name)
@@ -1558,7 +1557,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     "-type f "
                     f"-exec sh -c {shell_word(f'for f do {copy_each}; done')} sh {{}} +"
                 )
-                stream(
+                await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
@@ -1568,7 +1567,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     stdin=False,
                     stdout=True,
                     tty=False,
-                    _request_timeout=300,
+                    timeout=300,
                 )
                 logger.info("Script capture complete for pod %s", pod_name)
             except Exception as e:
@@ -1583,7 +1582,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     from app.adapters.notebooks.gcs_sync import parse_gsutil_ls_output
 
                     list_shell = f"{_auth_prefix}gsutil ls -l -r {shell_word(list_prefix)}** 2>/dev/null || true"
-                    raw_output = stream(
+                    raw_output = await k8s_exec(
                         core_client.connect_get_namespaced_pod_exec,
                         name=pod_name,
                         namespace=namespace,
@@ -1593,7 +1592,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                         stdin=False,
                         stdout=True,
                         tty=False,
-                        _request_timeout=60,
+                        timeout=60,
                     )
                     if raw_output:
                         output_files = parse_gsutil_ls_output(str(raw_output))
