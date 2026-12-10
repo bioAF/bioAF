@@ -2,6 +2,7 @@
 
 ``python storage_standin.py hybrid|classical PORT`` with /w/leaf.pem and /w/leaf.key. ``classical`` limits key
 exchange to secp256r1; ``hybrid`` keeps OpenSSL's default (X25519MLKEM768 first). Objects live in memory.
+``/redirect/OTHER_PORT/rest`` answers 307 to ``https://localhost:OTHER_PORT/rest`` (query kept), for redirect fixtures.
 """
 
 import hashlib
@@ -31,8 +32,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def _redirected(self) -> bool:
+        if not self.path.startswith("/redirect/"):
+            return False
+        port, _, rest = self.path[len("/redirect/") :].partition("/")
+        self.send_response(307)
+        self._cors()
+        self.send_header("Location", f"https://localhost:{int(port)}/{rest}")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def do_PUT(self) -> None:
         data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self._redirected():
+            return
         BLOBS[self._key()] = data
         self.send_response(200)
         self._cors()
@@ -41,6 +55,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        if self._redirected():
+            return
         data = BLOBS.get(self._key(), b"")
         self.send_response(200 if data else 404)
         self._cors()

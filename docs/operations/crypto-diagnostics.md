@@ -268,8 +268,15 @@ Each request is listed with its method, type (`Preflight` for CORS checks), HTTP
 `h2`, `h3`), Chrome's connection id (requests on one reused connection share it), and the TLS protocol, key-exchange
 group and cipher Chrome reports for it, or Chrome's error. `X25519MLKEM768` is `hybrid_observed`; `X25519` or `P-256`
 is `classical_observed`; a response without a group is `unknown`, and a failed request is `not_established`. Paths,
-signed query strings, headers and certificate details are never kept. `--storage-host` takes an exact host (optionally
-`:port`) or `*.suffix` for subdomains only.
+signed query strings, headers, bodies and certificate details are never kept: each event is reduced to those fields
+as it arrives. `--storage-host` takes an exact host (optionally `:port`) or `*.suffix` for subdomains only.
+
+Each redirect hop is its own request with its own response: a bucket that answers `307` is listed with that `307`
+and the TLS facts of that hop, and a hop to a host you did not name is not reported (and never lends its group to the
+named host). Status `incomplete` (error `incomplete_request_limit`, `incomplete_devtools_message_too_large` or
+`incomplete_devtools_volume_limit`) means a limit cut the window short: the requests listed are real, but others may
+be missing, so the run is not a result. Close other tabs or watch a shorter window. The report is written to a fresh
+file that replaces `--output` (never through a link at that path), readable only by you.
 
 What this covers: Chrome on your machine, to that provider endpoint, through your network (a proxy that terminates
 TLS would be the connection Chrome reports; the proxy's own connection to the provider is not observed). Safari and

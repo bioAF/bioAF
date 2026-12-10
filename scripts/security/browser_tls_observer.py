@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import importlib.util
 import json
 import os
 import re
@@ -39,7 +40,10 @@ HYBRID_GROUPS = frozenset({"X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKE
 CLASSICAL_GROUPS = frozenset({"X25519", "P-256", "P-384", "P-521", "X448"})
 MAX_SECONDS = 600
 MAX_REQUESTS = 5000
-MAX_MESSAGE = 16 * 1024 * 1024
+# One DevTools message, and everything read in one observation. Events are reduced as they arrive, so memory is
+# bounded by one message; the total bounds the work. Reaching either makes the observation incomplete.
+MAX_MESSAGE = 4 * 1024 * 1024
+MAX_TOTAL_BYTES = 512 * 1024 * 1024
 _NAME = re.compile(r"^[A-Za-z0-9 ._/()+-]{1,64}$")
 _NET_ERROR = re.compile(r"^net::ERR_[A-Z0-9_]{1,64}$")
 _HOST_PATTERN = re.compile(r"^(\*\.)?[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})(?::[0-9]{1,5})?$")
@@ -98,67 +102,101 @@ def _classify(group: str | None, error: str | None) -> str:
     return "unknown"
 
 
-def summarize(events, patterns) -> list[dict]:
-    """One allowlisted record per request to a designated host, in the order Chrome sent them."""
-    match = host_matcher(patterns)
-    order: list[str] = []
-    rows: dict[str, dict] = {}
-    for event in events:
+def _apply_response(row: dict, response, kind=None) -> None:
+    """Copy only the allowlisted facts of one hop's response (its status, protocol and TLS details) into ``row``."""
+    response = response if isinstance(response, dict) else {}
+    security = response.get("securityDetails") or {}
+    security = security if isinstance(security, dict) else {}
+    status = response.get("status")
+    row["http_status"] = status if isinstance(status, int) else None
+    protocol = response.get("protocol")
+    row["http_protocol"] = protocol if protocol in _PROTOCOLS else None
+    connection = response.get("connectionId")
+    row["connection_id"] = connection if isinstance(connection, int) else None
+    row["tls_protocol"] = _clean(security.get("protocol"))
+    row["key_exchange_group"] = _clean(security.get("keyExchangeGroup")) or None
+    row["cipher"] = _clean(security.get("cipher"))
+    # Chrome labels a CORS preflight only on its response.
+    if kind in _TYPES:
+        row["type"] = kind
+
+
+class Summary:
+    """Reduces DevTools Network events as they arrive to one allowlisted record per request hop to a designated host.
+
+    Nothing else from an event is held: no URL, path, query, header or body. Chrome reuses a request id across
+    redirects, sending the previous hop's response as ``redirectResponse`` on the next ``requestWillBeSent``, so each
+    hop is its own record, takes only its own response, and a hop to an undesignated host stops the attribution.
+    ``incomplete`` names a limit that cut the observation short.
+    """
+
+    def __init__(self, patterns):
+        self._match = host_matcher(patterns)
+        self._rows: list[dict] = []
+        self._active: dict[str, int] = {}  # session/request id -> the designated hop that request is on now
+        self.incomplete: str | None = None
+
+    def feed(self, event) -> None:
         if not isinstance(event, dict):
-            continue
+            return
         method, params = event.get("method"), event.get("params")
         if not isinstance(params, dict):
-            continue
+            return
         key = f"{event.get('sessionId', '')}/{params.get('requestId', '')}"
         if method == "Network.requestWillBeSent":
-            request = params.get("request") or {}
+            hop = self._active.pop(key, None)
+            if hop is not None and "redirectResponse" in params:
+                _apply_response(self._rows[hop], params.get("redirectResponse"))
+            request = params.get("request")
+            request = request if isinstance(request, dict) else {}
             host = _host_port(str(request.get("url", "")))
-            if host is None or not match(host) or len(order) >= MAX_REQUESTS:
-                continue
-            if key in rows:  # a redirect reuses the request id; the new hop is its own request
-                key = f"{key}#{len(order)}"
+            if host is None or not self._match(host):
+                return
+            if len(self._rows) >= MAX_REQUESTS:
+                self.incomplete = self.incomplete or "request_limit"
+                return
             verb = request.get("method")
             kind = params.get("type")
-            rows[key] = {
-                "host": host,
-                "method": verb if verb in _METHODS else None,
-                "type": kind if kind in _TYPES else None,
-                "http_status": None,
-                "http_protocol": None,
-                "connection_id": None,
-                "tls_protocol": None,
-                "key_exchange_group": None,
-                "cipher": None,
-                "error": None,
-                "status": "unknown",
-            }
-            order.append(key)
-        elif key in rows and method == "Network.responseReceived":
-            response = params.get("response") or {}
-            security = response.get("securityDetails") or {}
-            row = rows[key]
-            status = response.get("status")
-            row["http_status"] = status if isinstance(status, int) else None
-            protocol = response.get("protocol")
-            row["http_protocol"] = protocol if protocol in _PROTOCOLS else None
-            connection = response.get("connectionId")
-            row["connection_id"] = connection if isinstance(connection, int) else None
-            row["tls_protocol"] = _clean(security.get("protocol"))
-            row["key_exchange_group"] = _clean(security.get("keyExchangeGroup")) or None
-            row["cipher"] = _clean(security.get("cipher"))
-            # Chrome labels a CORS preflight only on its response.
-            if params.get("type") in _TYPES:
-                row["type"] = params.get("type")
-        elif key in rows and method == "Network.loadingFailed":
-            rows[key]["error"] = _clean(params.get("errorText"), _NET_ERROR) or "net::ERR_UNKNOWN"
-    out = []
-    for key in order:
-        row = rows[key]
-        if row["error"]:
-            row["key_exchange_group"] = None
-        row["status"] = _classify(row["key_exchange_group"], row["error"])
-        out.append(row)
-    return out
+            self._rows.append(
+                {
+                    "host": host,
+                    "method": verb if verb in _METHODS else None,
+                    "type": kind if kind in _TYPES else None,
+                    "http_status": None,
+                    "http_protocol": None,
+                    "connection_id": None,
+                    "tls_protocol": None,
+                    "key_exchange_group": None,
+                    "cipher": None,
+                    "error": None,
+                    "status": "unknown",
+                }
+            )
+            self._active[key] = len(self._rows) - 1
+        elif method == "Network.responseReceived" and key in self._active:
+            _apply_response(self._rows[self._active[key]], params.get("response"), params.get("type"))
+        elif method == "Network.loadingFailed" and key in self._active:
+            row = self._rows[self._active.pop(key)]
+            row["error"] = _clean(params.get("errorText"), _NET_ERROR) or "net::ERR_UNKNOWN"
+
+    def requests(self) -> list[dict]:
+        """The records in the order Chrome sent the requests, each classified."""
+        out = []
+        for row in self._rows:
+            row = dict(row)
+            if row["error"]:
+                row["key_exchange_group"] = None
+            row["status"] = _classify(row["key_exchange_group"], row["error"])
+            out.append(row)
+        return out
+
+
+def summarize(events, patterns) -> list[dict]:
+    """One allowlisted record per request hop to a designated host, in the order Chrome sent them."""
+    summary = Summary(patterns)
+    for event in events:
+        summary.feed(event)
+    return summary.requests()
 
 
 # --- a minimal DevTools WebSocket client (loopback only) -------------------------------------------------
@@ -168,12 +206,20 @@ class DevToolsError(Exception):
     """The browser could not be observed; the argument is the sanitized category."""
 
 
+class DevToolsVolumeLimit(DevToolsError):
+    """More than MAX_TOTAL_BYTES came from DevTools: what was reduced so far stands, but the window is incomplete."""
+
+    def __init__(self) -> None:
+        super().__init__("devtools_volume_limit")
+
+
 class _Socket:
     def __init__(self, url: str, timeout: float):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme != "ws" or parts.hostname not in ("127.0.0.1", "localhost", "::1"):
             raise DevToolsError("devtools_not_loopback")
         self.sock = socket.create_connection((parts.hostname, parts.port or 80), timeout=timeout)
+        self.received = 0
         key = base64.b64encode(secrets.token_bytes(16)).decode()
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         self.sock.sendall(
@@ -197,6 +243,9 @@ class _Socket:
             chunk = self.sock.recv(65536)
             if not chunk:
                 raise DevToolsError("devtools_closed")
+            self.received += len(chunk)
+            if self.received > MAX_TOTAL_BYTES:
+                raise DevToolsVolumeLimit()
             self.buffer += chunk
         data, self.buffer = self.buffer[:n], self.buffer[n:]
         return data
@@ -215,9 +264,17 @@ class _Socket:
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         self.sock.sendall(header + mask + masked)
 
+    def _skip(self, n: int) -> None:
+        while n:
+            step = min(n, 65536)
+            self._read(step)
+            n -= step
+
     def receive(self) -> dict | None:
-        """The next JSON message, or None on a control frame."""
+        """The next JSON message, None on a control frame, or ``{"_oversized": True}`` for a message over
+        MAX_MESSAGE, which is read past without being kept."""
         message = b""
+        oversized = False
         while True:
             first, second = self._read(2)
             opcode, length = first & 0x0F, second & 0x7F
@@ -225,16 +282,19 @@ class _Socket:
                 length = struct.unpack("!H", self._read(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._read(8))[0]
-            if length > MAX_MESSAGE or len(message) + length > MAX_MESSAGE:
-                raise DevToolsError("devtools_message_too_large")
-            data = self._read(length)
             if opcode == 0x8:
                 raise DevToolsError("devtools_closed")
             if opcode in (0x9, 0xA):
+                self._skip(length)
                 return None
-            message += data
+            if oversized or len(message) + length > MAX_MESSAGE:
+                oversized = True
+                message = b""
+                self._skip(length)
+            else:
+                message += self._read(length)
             if first & 0x80:
-                return json.loads(message.decode("utf-8", "replace"))
+                return {"_oversized": True} if oversized else json.loads(message.decode("utf-8", "replace"))
 
     def close(self) -> None:
         try:
@@ -253,7 +313,7 @@ def observe(devtools: str, patterns, seconds: int, timeout: float = 10.0, on_rea
         row["error"] = "devtools_unreachable"
         return row
     row["browser"] = _clean(str(version.get("Browser", "")), re.compile(r"^[A-Za-z0-9 ./_-]{1,64}$"))
-    events: list[dict] = []
+    summary = Summary(patterns)
     conn = None
     try:
         conn = _Socket(str(version.get("webSocketDebuggerUrl", "")), timeout)
@@ -289,7 +349,9 @@ def observe(devtools: str, patterns, seconds: int, timeout: float = 10.0, on_rea
                 message = conn.receive()
             except (TimeoutError, socket.timeout):
                 message = None
-            if message:
+            if message and message.get("_oversized"):
+                summary.incomplete = summary.incomplete or "devtools_message_too_large"
+            elif message:
                 reply = message.get("id")
                 startup.discard(reply)
                 pending.discard(reply)
@@ -312,7 +374,8 @@ def observe(devtools: str, patterns, seconds: int, timeout: float = 10.0, on_rea
                         continue
                     watched[target] = session
                     sessions.add(session)
-                    pending.add(send("Network.enable", {}, session))
+                    # No request bodies in the events: they are never kept, so do not have Chrome send them.
+                    pending.add(send("Network.enable", {"maxPostDataSize": 0}, session))
                     send("Runtime.runIfWaitingForDebugger", {}, session)
                 elif (
                     method
@@ -323,16 +386,14 @@ def observe(devtools: str, patterns, seconds: int, timeout: float = 10.0, on_rea
                     )
                     and message.get("sessionId") in sessions
                 ):
-                    events.append(message)
-                    if len(events) > MAX_REQUESTS * 4:
-                        break
+                    summary.feed(message)
             if ready_at is None and not startup and not pending and not attaching:
                 ready_at = time.monotonic()
                 deadline = ready_at + seconds
                 if on_ready is not None:
                     on_ready()
-        row["requests"] = summarize(events, patterns)
-        row["status"] = "observed" if row["requests"] else "none_seen"
+    except DevToolsVolumeLimit:
+        summary.incomplete = summary.incomplete or "devtools_volume_limit"
     except DevToolsError as exc:
         row["error"] = str(exc)
     except (OSError, ValueError):
@@ -340,8 +401,25 @@ def observe(devtools: str, patterns, seconds: int, timeout: float = 10.0, on_rea
     finally:
         if conn is not None:
             conn.close()
-        events.clear()
+    if row["error"] is None:
+        row["requests"] = summary.requests()
+        if summary.incomplete:
+            # What was reduced is kept, but the window may be missing requests, so it is never a result.
+            row["status"] = "incomplete"
+            row["error"] = f"incomplete_{summary.incomplete}"
+        else:
+            row["status"] = "observed" if row["requests"] else "none_seen"
     return row
+
+
+def _collector():
+    """The diagnostics collector beside this file, for its report writer: a fresh, exclusively created temporary
+    file in the destination directory renamed over the final name, so a link planted there is never followed."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crypto_diagnostics.py")
+    spec = importlib.util.spec_from_file_location("bioaf_crypto_diagnostics", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class _Parser(argparse.ArgumentParser):
@@ -391,13 +469,7 @@ def main(argv: list[str]) -> int:
         "storage_hosts": args.storage_host,
         **row,
     }
-    text = json.dumps(report, indent=2, sort_keys=True) + "\n"
-    if args.output:
-        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-    else:
-        sys.stdout.write(text)
+    _collector().write_report(report, args.output)
     unknown = any(r["status"] in ("unknown", "not_established") for r in row["requests"])
     return 0 if row["status"] == "observed" and not unknown else 1
 

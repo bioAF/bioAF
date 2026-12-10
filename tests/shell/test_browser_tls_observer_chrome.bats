@@ -139,6 +139,17 @@ field() { printf '%s' "$output" | python3 -c 'import json,sys; print(json.load(s
     [ "$status" -eq 1 ]
 }
 
+@test "a designated store that redirects to another store is reported with its own response, never the other's" {
+    # The classical store answers 307 to the hybrid one, which is not designated: the classical store's hops must
+    # carry its own P-256 response, never the hybrid store's ML-KEM response that Chrome reports under the same id.
+    observed_transfer "$TRUSTING_PORT" "$CLASSICAL_PORT/redirect/$HYBRID_PORT" "localhost:$CLASSICAL_PORT"
+    [ "$TRANSFER" = 200:same ]
+    [ "$status" -eq 0 ]
+    [[ " $(column http_status) " == *" 307 "* ]]
+    [ "$(column key_exchange_group | tr ' ' '\n' | sort -u | tr -d '\n')" = P-256 ]
+    [[ "$output" != *MLKEM* ]]
+}
+
 @test "the report carries no path, signed query or payload" {
     observed_transfer "$TRUSTING_PORT" "$HYBRID_PORT"
     [[ "$output" != *SECRETSIG* ]]
