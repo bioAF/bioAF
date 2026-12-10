@@ -39,8 +39,18 @@ aws_iam_boundary_name() { printf 'bioaf-app-created-role-boundary'; }
 aws_iam_boundary_arn() { aws_iam_policy_arn "$1" "$(aws_iam_boundary_name)"; }
 
 aws_iam_policy_document() {
-    local name="$1" a="$2" r="$3" vpc="${4:-}" dvpc="${5:-}" id ec2 owned tagged retag share logdel
+    local name="$1" a="$2" r="$3" vpc="${4:-}" dvpc="${5:-}" legacy="${6:-}" id ec2 owned tagged retag share logdel
+    local work_node_roles role
     id="$(aws_iam_installation_id "$a" "$r")"
+    # Work Node roles the app may pass to EC2: every role it creates under /bioaf/, plus the exact ARN of each
+    # root-path Work Node role an older release created (LEGACY: names from the operator-reviewed reconcile list).
+    # AWS does not supply role tags to this check, so ownership is the ARN itself; only well-formed names count.
+    work_node_roles="\"arn:aws:iam::${a}:role/bioaf/bioaf-work-node-*\""
+    for role in $legacy; do
+        case "$role" in
+            bioaf-work-node-*) [[ "$role" =~ ^bioaf-work-node-[A-Za-z0-9-]+$ ]] && work_node_roles="${work_node_roles},\"arn:aws:iam::${a}:role/${role}\"" ;;
+        esac
+    done
     ec2="arn:aws:ec2:${r}:${a}"
     owned="\"StringEquals\":{\"aws:ResourceTag/bioaf:installation\":\"${id}\"}"
     tagged="\"StringEquals\":{\"aws:RequestTag/bioaf:installation\":\"${id}\"}"
@@ -101,7 +111,7 @@ JSON
 {"Sid":"PackerDescribe","Effect":"Allow","Action":["ec2:DescribeImageAttribute","ec2:DescribeImages","ec2:DescribeInstances","ec2:DescribeInstanceStatus","ec2:DescribeRegions","ec2:DescribeSecurityGroups","ec2:DescribeSnapshots","ec2:DescribeSubnets","ec2:DescribeTags","ec2:DescribeVolumes","ec2:DescribeVpcs","ec2:DescribeAvailabilityZones","ec2:DescribeKeyPairs"],"Resource":"*"},
 {"Sid":"PackerLaunchOwned","Effect":"Allow","Action":"ec2:RunInstances","Resource":["${ec2}:instance/*","${ec2}:volume/*"],"Condition":{${tagged}}},
 {"Sid":"PackerLaunchNetwork","Effect":"Allow","Action":"ec2:RunInstances","Resource":["${ec2}:subnet/*","${ec2}:security-group/*"],"Condition":{"StringEquals":{"ec2:Vpc":"${ec2}:vpc/${dvpc}"}}},
-{"Sid":"PackerLaunchSourceImage","Effect":"Allow","Action":"ec2:RunInstances","Resource":"arn:aws:ec2:${r}::image/*","Condition":{"StringEquals":{"ec2:Owner":"099720109477"}}},
+{"Sid":"PackerLaunchSourceImage","Effect":"Allow","Action":"ec2:RunInstances","Resource":"arn:aws:ec2:${r}::image/*","Condition":{"StringEquals":{"ec2:Owner":["099720109477","amazon"]}}},
 {"Sid":"PackerLaunchKeyAndInterface","Effect":"Allow","Action":"ec2:RunInstances","Resource":["${ec2}:key-pair/packer_*","${ec2}:network-interface/*"]},
 {"Sid":"PackerTemporaryKeyPair","Effect":"Allow","Action":["ec2:CreateKeyPair","ec2:DeleteKeyPair"],"Resource":"${ec2}:key-pair/packer_*"},
 {"Sid":"PackerTagKeyPairAtCreate","Effect":"Allow","Action":"ec2:CreateTags","Resource":"${ec2}:key-pair/packer_*","Condition":{"StringEquals":{"ec2:CreateAction":"CreateKeyPair"}}},
@@ -143,7 +153,7 @@ JSON
 {"Version":"2012-10-17","Statement":[
 {"Sid":"Eks","Effect":"Allow","Action":"eks:*","Resource":["arn:aws:eks:${r}:${a}:cluster/bioaf-*","arn:aws:eks:${r}:${a}:nodegroup/bioaf-*","arn:aws:eks:${r}:${a}:addon/bioaf-*","arn:aws:eks:${r}:${a}:access-entry/bioaf-*"]},
 {"Sid":"NodeGroupTags","Effect":"Allow","Action":["autoscaling:CreateOrUpdateTags","autoscaling:DeleteTags"],"Resource":"*","Condition":{"StringLike":{"aws:ResourceTag/eks:cluster-name":"bioaf-*"}}},
-{"Sid":"PassToEc2","Effect":"Allow","Action":"iam:PassRole","Resource":["${iam}:role/bioaf/bioaf-work-node-*","${iam}:role/bioaf-work-node-*"],"Condition":{"StringEquals":{"iam:ResourceTag/bioaf:installation":"${id}","iam:PassedToService":"ec2.amazonaws.com"}}},
+{"Sid":"PassToEc2","Effect":"Allow","Action":"iam:PassRole","Resource":[${work_node_roles}],"Condition":{"StringEquals":{"iam:PassedToService":"ec2.amazonaws.com"}}},
 {"Sid":"ProfilesNew","Effect":"Allow","Action":["iam:CreateInstanceProfile","iam:DeleteInstanceProfile","iam:AddRoleToInstanceProfile","iam:RemoveRoleFromInstanceProfile","iam:TagInstanceProfile","iam:UntagInstanceProfile"],"Resource":"${iam}:instance-profile/bioaf/*"},
 {"Sid":"ProfilesOwned","Effect":"Allow","Action":["iam:DeleteInstanceProfile","iam:AddRoleToInstanceProfile","iam:RemoveRoleFromInstanceProfile","iam:TagInstanceProfile","iam:UntagInstanceProfile"],"Resource":"${iam}:instance-profile/bioaf-*","Condition":{${owned}}},
 {"Sid":"ClusterIdentity","Effect":"Allow","Action":["iam:CreateOpenIDConnectProvider","iam:DeleteOpenIDConnectProvider","iam:TagOpenIDConnectProvider","iam:UntagOpenIDConnectProvider","iam:UpdateOpenIDConnectProviderThumbprint","iam:AddClientIDToOpenIDConnectProvider"],"Resource":"${iam}:oidc-provider/oidc.eks.${r}.amazonaws.com/*"},
@@ -210,13 +220,41 @@ aws_iam_ensure_policy() {
     fi
 }
 
-# aws_iam_ensure_policies ACCOUNT REGION APP_VPC DEFAULT_VPC
-#     Create or update every installer-owned policy (the boundary first).
+# aws_iam_legacy_work_node_roles ACCOUNT REGION [ROLES_FILE]
+#     Root-path Work Node roles an older release created for this installation, space-separated: from
+#     ROLES_FILE (the reconcile list the operator reviewed) when given, else the root-path bioaf-work-node-*
+#     roles already tagged as this installation's (reconcile tags them). The tag only selects roles here, with the
+#     operator's credentials; the policy names each role's exact ARN.
+aws_iam_legacy_work_node_roles() {
+    local a="$1" r="$2" roles="${3:-}" id name names count out=""
+    if [ -n "$roles" ]; then
+        while IFS= read -r name; do
+            case "$name" in bioaf-work-node-*) out="${out:+$out }${name}" ;; esac
+        done < "$roles"
+        printf '%s' "$out"
+        return 0
+    fi
+    id="$(aws_iam_installation_id "$a" "$r")"
+    # A failed lookup fails the caller: a policy rendered from a partial list would drop a legacy role's launch grant.
+    names="$(aws iam list-roles --path-prefix / --query "Roles[?Path=='/' && starts_with(RoleName, 'bioaf-work-node-')].RoleName" --output text)" || return 1
+    for name in $names; do
+        case "$name" in bioaf-work-node-*) ;; *) continue ;; esac
+        count="$(aws iam list-role-tags --role-name "$name" \
+            --query "Tags[?Key=='bioaf:installation' && Value=='${id}'] | length(@)" --output text)" || return 1
+        [ "$count" = 1 ] && out="${out:+$out }${name}"
+    done
+    printf '%s' "$out"
+}
+
+# aws_iam_ensure_policies ACCOUNT REGION APP_VPC DEFAULT_VPC [ROLES_FILE]
+#     Create or update every installer-owned policy (the boundary first). ROLES_FILE is reconcile's reviewed list of
+#     the installation's older root-path roles (see aws_iam_legacy_work_node_roles).
 aws_iam_ensure_policies() {
-    local a="$1" r="$2" vpc="$3" dvpc="$4" name doc
+    local a="$1" r="$2" vpc="$3" dvpc="$4" roles="${5:-}" name doc legacy
+    legacy="$(aws_iam_legacy_work_node_roles "$a" "$r" "$roles")" || return 1
     for name in $AWS_IAM_POLICIES; do
         doc="$(mktemp -t bioaf-policy-XXXXXX)"
-        aws_iam_policy_document "$name" "$a" "$r" "$vpc" "$dvpc" > "$doc" || { rm -f "$doc"; return 1; }
+        aws_iam_policy_document "$name" "$a" "$r" "$vpc" "$dvpc" "$legacy" > "$doc" || { rm -f "$doc"; return 1; }
         aws_iam_ensure_policy "$a" "$name" "$doc" || { rm -f "$doc"; return 1; }
         rm -f "$doc"
     done
@@ -241,53 +279,70 @@ aws_iam_put_app_policy() {
 # aws_iam_owned_roles ROLE
 #     The roles the app created before the /bioaf/ path (bioaf-* at path / tagged managed_by=bioaf),
 #     one per line, excluding ROLE.
+#     Fails, printing nothing usable, if any lookup fails: a partial list would leave roles out of the policies.
 aws_iam_owned_roles() {
-    local app_role="$1" name
-    for name in $(aws iam list-roles --path-prefix / --query "Roles[?Path=='/' && starts_with(RoleName, 'bioaf-')].RoleName" --output text); do
+    local app_role="$1" names name count
+    names="$(aws iam list-roles --path-prefix / --query "Roles[?Path=='/' && starts_with(RoleName, 'bioaf-')].RoleName" --output text)" || return 1
+    for name in $names; do
         [ "$name" = "$app_role" ] && continue
-        if aws iam list-role-tags --role-name "$name" \
-            --query "Tags[?Key=='managed_by' && Value=='bioaf'] | length(@)" --output text | grep -qx '1'; then
-            printf '%s\n' "$name"
-        fi
+        [ "$name" = None ] && continue
+        count="$(aws iam list-role-tags --role-name "$name" \
+            --query "Tags[?Key=='managed_by' && Value=='bioaf'] | length(@)" --output text)" || return 1
+        [ "$count" = 1 ] && printf '%s\n' "$name"
     done
+    return 0
 }
 
 # aws_iam_owned_profiles ROLE
 #     Instance profiles at path / that hold one of the owned roles, one per line.
 aws_iam_owned_profiles() {
-    local roles="$1" name
+    local roles="$1" name found all=""
     while IFS= read -r name; do
         [ -n "$name" ] || continue
-        aws iam list-instance-profiles-for-role --role-name "$name" \
-            --query "InstanceProfiles[?Path=='/'].InstanceProfileName" --output text | tr '\t' '\n'
-    done < "$roles" | sed '/^$/d; /^None$/d' | sort -u
+        found="$(aws iam list-instance-profiles-for-role --role-name "$name" \
+            --query "InstanceProfiles[?Path=='/'].InstanceProfileName" --output text)" || return 1
+        all="${all}${found}"$'\n'
+    done < "$roles"
+    printf '%s' "$all" | tr '\t' '\n' | sed '/^$/d; /^None$/d' | sort -u
 }
 
 # aws_iam_owned_ec2 REGION
 #     EC2 resource ARNs bioAF created in REGION (managed_by=bioaf or bioaf-managed=true), one per line,
 #     including work-node AMIs and snapshots, so an existing AMI's rebuild cleanup keeps working.
 aws_iam_owned_ec2() {
-    local r="$1"
-    {
-        aws resourcegroupstaggingapi get-resources --region "$r" --resource-type-filters ec2 \
-            --tag-filters Key=managed_by,Values=bioaf --query 'ResourceTagMappingList[].ResourceARN' --output text
-        aws resourcegroupstaggingapi get-resources --region "$r" --resource-type-filters ec2 \
-            --tag-filters Key=bioaf-managed,Values=true --query 'ResourceTagMappingList[].ResourceARN' --output text
-    } | tr '\t' '\n' | sed '/^$/d; /^None$/d' | sort -u
+    local r="$1" managed tagged
+    managed="$(aws resourcegroupstaggingapi get-resources --region "$r" --resource-type-filters ec2 \
+        --tag-filters Key=managed_by,Values=bioaf --query 'ResourceTagMappingList[].ResourceARN' --output text)" || return 1
+    tagged="$(aws resourcegroupstaggingapi get-resources --region "$r" --resource-type-filters ec2 \
+        --tag-filters Key=bioaf-managed,Values=true --query 'ResourceTagMappingList[].ResourceARN' --output text)" || return 1
+    printf '%s\n%s\n' "$managed" "$tagged" | tr '\t' '\n' | sed '/^$/d; /^None$/d' | sort -u
 }
 
 # aws_iam_tag_resources REGION ID ARN...
 #     Tag up to 20 ARNs with the ownership tag. TagResources reports per-resource failures in
 #     FailedResourcesMap with a successful exit, so any entry there is a failure: it is printed and
-#     the call fails, and the caller stops before the old app permissions are removed.
+#     the call fails, and the caller stops before the old app permissions are removed. The one
+#     exception is a resource that no longer exists (an error code ending in .NotFound): the tagging
+#     index keeps listing short-lived resources (Packer builders, node volumes) after they are
+#     deleted, and a deleted resource needs no tag. Those are reported and skipped.
 aws_iam_tag_resources() {
-    local r="$1" id="$2" failed
+    local r="$1" id="$2" failed gone real
     shift 2
     failed="$(aws resourcegroupstaggingapi tag-resources --region "$r" --resource-arn-list "$@" \
         --tags "bioaf:installation=${id}" --query 'FailedResourcesMap' --output json)" || return 1
     case "$(printf '%s' "$failed" | tr -d ' \t\r\n')" in
         "" | "{}" | "null") return 0 ;;
     esac
+    # One "ARN<TAB>ErrorCode" line per failed resource (the CLI prints one key or field per line).
+    gone="$(printf '%s\n' "$failed" | awk '
+        /^    "[^"]+": \{/ { arn = $0; sub(/^    "/, "", arn); sub(/": \{.*/, "", arn) }
+        /"ErrorCode": / { code = $0; sub(/.*"ErrorCode": "/, "", code); sub(/".*/, "", code); print arn "\t" code }')"
+    real="$(printf '%s\n' "$gone" | awk -F '\t' 'NF && $2 !~ /\.NotFound$/')"
+    if [ -z "$real" ] && [ -n "$gone" ]; then
+        echo "  These resources no longer exist, so they need no tag:" >&2
+        printf '%s\n' "$gone" | awk -F '\t' '{ print "    " $1 " (" $2 ")" }' >&2
+        return 0
+    fi
     echo "  These resources were not tagged, so nothing else was changed:" >&2
     printf '%s\n' "$failed" | sed 's/^/    /' >&2
     return 1

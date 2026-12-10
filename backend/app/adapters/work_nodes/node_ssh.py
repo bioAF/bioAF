@@ -19,6 +19,8 @@ different server key refuses before any remote command runs.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -125,13 +127,24 @@ def _client_credentials(sync_private_key: str | None, host_public_key: str | Non
 
 
 @asynccontextmanager
-async def _verified_connection(address: str, *, sync_private_key, host_public_key, port: int, connect_timeout: float):
+async def _verified_connection(
+    address: str,
+    *,
+    sync_private_key,
+    host_public_key,
+    port: int,
+    connect_timeout: float,
+    rekey_bytes: int | None = None,
+):
     """A connection as ``bioaf-sync`` to the server holding the recorded host key, and no other.
 
-    Shared by Stop's save and the liveness report. Refusals and transport failures are mapped to
-    NodeTrustError / NodeSyncError, including those raised while the caller uses the connection.
+    Shared by Stop's save, the liveness report and the transport probe (``app.cli.ssh_transport_probe``), which
+    alone sets ``rekey_bytes`` to force a rekey. Key exchange is AsyncSSH's default order (ML-KEM first when the
+    loaded library supports it). Refusals and transport failures are mapped to NodeTrustError / NodeSyncError,
+    including those raised while the caller uses the connection.
     """
     client_key, trusted_host = _client_credentials(sync_private_key, host_public_key)
+    options = {"rekey_bytes": rekey_bytes} if rekey_bytes else {}
     try:
         async with asyncssh.connect(
             address,
@@ -144,6 +157,7 @@ async def _verified_connection(address: str, *, sync_private_key, host_public_ke
             password=None,
             kbdint_auth=False,
             connect_timeout=connect_timeout,
+            **options,
         ) as conn:
             yield conn
     except asyncssh.HostKeyNotVerifiable as exc:
@@ -201,10 +215,54 @@ class NodeReportMalformed(NodeSyncError):
     """The node answered, but not with a well-formed report. Nothing it said is used."""
 
 
+# RFC 4253 4.2: "SSH-2.0-softwareversion SP comments", at most 255 characters with CRLF. Printable ASCII and spaces
+# only; the software version itself is non-empty.
+_SERVER_VERSION = re.compile(r"^SSH-2\.0-[\x21-\x7e]+(?: [\x20-\x7e]*)?$")
+_SERVER_VERSION_MAX = 253
+
+
+def sanitize_server_version(value) -> str | None:
+    """The server's identification string if it is a bounded, printable SSH-2.0 banner; otherwise None."""
+    if not isinstance(value, str) or len(value) > _SERVER_VERSION_MAX or not _SERVER_VERSION.match(value):
+        return None
+    return value
+
+
+_ALGORITHM = re.compile(r"^[a-z0-9][a-z0-9@.+-]{0,63}$")
+
+
+@dataclass(frozen=True)
+class NodeTransport:
+    """Sanitized evidence of the verified connection a report used: no key, address or output."""
+
+    server_version: str | None
+    cipher: str | None
+    mac: str | None
+
+    @classmethod
+    def from_extra(cls, get) -> "NodeTransport":
+        """From an AsyncSSH connection's ``get_extra_info``; anything outside the expected shape is dropped."""
+
+        def pick(name: str, pattern: re.Pattern) -> str | None:
+            value = get(name)
+            return value if isinstance(value, str) and pattern.match(value) else None
+
+        return cls(
+            server_version=sanitize_server_version(get("server_version")),
+            cipher=pick("send_cipher", _ALGORITHM),
+            mac=pick("send_mac", _ALGORITHM),
+        )
+
+    def as_dict(self) -> dict:
+        return {"server_version": self.server_version, "cipher": self.cipher, "mac": self.mac}
+
+
 @dataclass(frozen=True)
 class NodeReport:
     # The SSH login policy outcome the node recorded at boot, or None when it recorded no known value.
     ssh_policy_status: str | None
+    # The verified connection's sanitized transport evidence, when the report was read over one.
+    transport: NodeTransport | None = None
 
 
 def report_command(status_path: str = SSH_POLICY_STATUS_PATH) -> str:
@@ -250,6 +308,8 @@ async def read_node_report(
     At most REPORT_MAX_BYTES + 1 bytes of output are read; a longer reply is malformed.
     """
 
+    transport: list[NodeTransport] = []
+
     async def exchange() -> bytes:
         async with _verified_connection(
             address,
@@ -258,6 +318,7 @@ async def read_node_report(
             port=port,
             connect_timeout=timeout,
         ) as conn:
+            transport.append(NodeTransport.from_extra(conn.get_extra_info))
             async with conn.create_process(report_command(), encoding=None) as process:
                 received = b""
                 while len(received) <= REPORT_MAX_BYTES:
@@ -273,7 +334,8 @@ async def read_node_report(
         raise NodeSyncError("TimeoutError") from exc
     if len(received) > REPORT_MAX_BYTES:
         raise NodeReportMalformed("report exceeds its size bound")
-    return parse_node_report(received.decode("utf-8", "replace"))
+    report = parse_node_report(received.decode("utf-8", "replace"))
+    return dataclasses.replace(report, transport=transport[0] if transport else None)
 
 
 def report_error_outcome(exc: NodeSyncError) -> str:

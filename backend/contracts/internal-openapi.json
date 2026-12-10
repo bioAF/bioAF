@@ -3435,8 +3435,15 @@
             "$ref": "#/components/schemas/NodePoolStatus"
           },
           "node_count": {
-            "title": "Node Count",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Count"
           },
           "pipeline_pool": {
             "$ref": "#/components/schemas/NodePoolStatus"
@@ -12632,8 +12639,26 @@
       "NodePoolStatus": {
         "properties": {
           "current_nodes": {
-            "title": "Current Nodes",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Nodes"
+          },
+          "desired_nodes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Desired Nodes"
           },
           "machine_type": {
             "title": "Machine Type",

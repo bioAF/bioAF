@@ -48,6 +48,20 @@ path remain unmeasured live.
   when the server is limited to it, on authenticated connections with a pinned host key (fixture).
 - The backend base image (Python 3.12, OpenSSL 3.5.9) and the frontend (Node, OpenSSL 3.5.9) link libraries that
   support ML-KEM. Python 3.12 cannot report a negotiated group, so backend connections stay unmeasured.
+- SSH from the built backend image (step 03; `tests/shell/test_ssh_backend_transport.bats`): AsyncSSH 2.24.2 with
+  cryptography 50.0.2 is ML-KEM capable through pyca (no SNTRUP). Against OpenSSH 10.0 it negotiates
+  `mlkem768x25519-sha256`, including after a rekey; a curve25519-only server is classical; an SNTRUP-only server is
+  refused. An Ubuntu 26.04 stand-in that ran the product's Work Node startup script negotiates ML-KEM and keeps the
+  applied login policy, liveness report and Stop-time save; a 22.04 stand-in negotiates `curve25519-sha256` and keeps
+  the same behavior.
+- Git over SSH (`tests/shell/test_git_ssh_clients.bats`): the pinned `alpine/git` client (OpenSSH 10.6p2) and a 26.04
+  Work Node negotiate ML-KEM with an OpenSSH 10.0 Git server; a 22.04 Work Node negotiates `curve25519-sha256` even
+  though the server offers SNTRUP (OpenSSH 8.9 prefers curve25519). Strict host verification refuses a wrong key.
+- Administrator SSH (`tests/shell/test_ssh_admin_host.bats`): an Ubuntu 26.04 host with the installer's policy
+  negotiates ML-KEM with OpenSSH 10.0+ clients using OpenSSH's own defaults (macOS OpenSSH 10.2p1 with `-F /dev/null`,
+  Ubuntu 26.04), SNTRUP with Ubuntu 24.04, and `curve25519-sha256` with Ubuntu 22.04 clients. Measured live (GCP and
+  AWS Installations): a Mac with its default configuration negotiates `ecdh-sha2-nistp256`, because macOS
+  `/etc/ssh/crypto.conf` puts it first; [SSH key exchange](ssh-key-exchange.md) gives the client setting.
 
 ## Ingress and internal hops
 
@@ -102,12 +116,12 @@ path remain unmeasured live.
 
 | ID | Path | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| SSH-01 | Administrator OpenSSH to the VM | Full host access | `installer/ssh_access.sh` | KEX library default (client and Ubuntu sshd); Ed25519 administrator key; public key only | Laptop to VM | capability (host OpenSSH versions above) | Step 03 |
+| SSH-01 | Administrator OpenSSH to the VM | Full host access | `installer/ssh_access.sh` | KEX library default (client and Ubuntu sshd, not configured by bioAF); Ed25519 administrator key; public key only | Laptop to VM | fixture (26.04 host): ML-KEM from OpenSSH 10.0+ clients, SNTRUP from 9.0-9.9 clients such as 24.04, classical from 22.04 clients; live unmeasured | Workstation clients older than OpenSSH 9.0 stay classical (operator upgrade); live observation on a designated Installation pending |
 | SSH-02 | Recovery probe through IAP (GCP) or EC2 Instance Connect (AWS) | Host access | `installer/ssh_access.sh` | Throwaway Ed25519 key; host keys checked | Laptop to VM via provider | source | Step 03 |
 | SSH-03 | Installer bootstrap SSH (GCP `gcloud` RSA-4096 key; AWS provider-generated key pair) | Host access | `install-gcp.sh`, `install-aws.sh` | KEX library default; AWS first contact is trust-on-first-use (F-06) | Laptop to VM | source | Step 03 |
-| SSH-04 | Backend (AsyncSSH) to Work Node `bioaf-sync` | Stop-time save, liveness | `backend/app/adapters/work_nodes/node_ssh.py` | KEX AsyncSSH default; per-launch Ed25519 client and host keys, host key pinned | VM to Work Node | source | Step 03 (application SSH observation) |
+| SSH-04 | Backend (AsyncSSH) to Work Node `bioaf-sync` | Stop-time save, liveness | `backend/app/adapters/work_nodes/node_ssh.py` | KEX AsyncSSH default (pyca ML-KEM first); per-launch Ed25519 client and host keys, host key pinned | VM to Work Node | fixture: ML-KEM to 26.04 images, classical to 22.04 images; live unmeasured | New Work Node images use Ubuntu 26.04 (step 03); existing 22.04 images stay classical until the environment is rebuilt; live observation with `app.cli.ssh_transport_probe work-node` pending |
 | SSH-05 | User to Work Node and RStudio, and Git from them, with the user's bioAF key | User sessions, repositories | `session_credential_service.py`, `work_nodes/`, `notebooks/` | RSA-4096 user key (private key stored encrypted, SYM-01, and placed on nodes and pods); Work Node sshd policy publickey plus password | User / node to Git host | source | Step 03; key-type migration is follow-on |
-| SSH-06 | Git over SSH from Work Nodes, RStudio and custom pipelines | Source code | `backend/app/platform/git_trust.py` | Strict host-key checking against shipped and operator-approved keys; Work Node clones from a custom host without an approved key skip host verification (F-05) | Node / pod to Git host | source | Step 03; F-05 tracked separately |
+| SSH-06 | Git over SSH from Work Nodes, RStudio and custom pipelines | Source code | `backend/app/platform/git_trust.py` | Strict host-key checking against shipped and operator-approved keys; pipeline and autocommit client is the pinned `alpine/git` (OpenSSH 10.6p2); Work Node clones from a custom host without an approved key skip host verification (F-05) | Node / pod to Git host | fixture: ML-KEM from `alpine/git` and 26.04 Work Nodes, classical from 22.04 Work Nodes; notebook image (scipy-notebook 2026-11-30, OpenSSH 10.2p1): an RStudio session user's clone negotiates ML-KEM with strict checking (fixture); the RStudio startup clone and autocommit sidecar do not authenticate and RStudio does not start (pre-existing, issue #250); live unmeasured | Git server capability is the server owner's; F-05 tracked separately |
 
 ## Browser maintenance and recovery (released as groundwork; not deployed)
 

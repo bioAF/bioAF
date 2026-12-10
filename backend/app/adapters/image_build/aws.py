@@ -182,6 +182,7 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         image_name: str,
         build_vars: dict[str, str],
         timeout: str,
+        build_sa: str | None = None,
     ) -> str:
         region = config["region"]
         project = config["codebuild_project"]

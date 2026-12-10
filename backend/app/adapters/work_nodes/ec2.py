@@ -800,7 +800,11 @@ class Ec2VmInstance(VmInstance):
         except NodeSyncError as exc:
             logger.info("Work node report for %s failed: %s", instance_name, type(exc).__name__)
             return NodeReportResult(outcome=report_error_outcome(exc))
-        return NodeReportResult(outcome=REPORT_REPORTED, ssh_policy_status=report.ssh_policy_status)
+        return NodeReportResult(
+            outcome=REPORT_REPORTED,
+            ssh_policy_status=report.ssh_policy_status,
+            transport=report.transport.as_dict() if report.transport else None,
+        )
 
     async def _describe_instance(self, ec2, instance_id: str):
         """The instance dict, None when AWS confirms it does not exist, or _UNKNOWN."""

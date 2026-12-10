@@ -10816,7 +10816,7 @@ export interface components {
             cluster_name: string;
             interactive_pool: components["schemas"]["NodePoolStatus"];
             /** Node Count */
-            node_count: number;
+            node_count: number | null;
             pipeline_pool: components["schemas"]["NodePoolStatus"];
             /** Status */
             status: string;
@@ -13815,7 +13815,9 @@ export interface components {
         /** NodePoolStatus */
         NodePoolStatus: {
             /** Current Nodes */
-            current_nodes: number;
+            current_nodes: number | null;
+            /** Desired Nodes */
+            desired_nodes?: number | null;
             /** Machine Type */
             machine_type: string;
             /** Max Nodes */
