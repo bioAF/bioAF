@@ -271,3 +271,56 @@ def test_the_command_exits_on_time_even_when_an_sdk_thread_is_stuck():
     assert done.returncode == 1, done.stderr
     assert '"error": "timeout"' in done.stdout
     assert elapsed < 8, elapsed
+
+
+def _run_cli_with(observe_source: str, timeout: str = "1"):
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    script = (
+        "import asyncio, sys, time\n"
+        "import app.cli.ssh_transport_probe as p\n"
+        f"{observe_source}\n"
+        "p.observe_work_node = observe\n"
+        f"sys.exit(p.main(['work-node', '--organization-id', '1', '--session-id', '1', '--timeout', '{timeout}']))\n"
+    )
+    started = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**__import__("os").environ, "BIOAF_COMPUTE_MODE": "kubernetes"},
+    )
+    return done, time.monotonic() - started
+
+
+def test_the_command_exits_on_time_when_setup_blocks_the_event_loop():
+    done, elapsed = _run_cli_with(
+        "async def observe(organization_id, session_id, timeout, **kw):\n    time.sleep(30)\n"
+    )
+    assert done.returncode == 1, done.stderr
+    assert '"error": "timeout"' in done.stdout
+    assert elapsed < 6, elapsed
+
+
+def test_the_command_exits_on_time_when_gce_credentials_block():
+    """The real GCE report path, with a credential load that blocks (a slow metadata or key read)."""
+    done, elapsed = _run_cli_with(
+        "from unittest.mock import patch\n"
+        "from app.adapters.work_nodes.gce import GCEWorkNodeProvider\n"
+        "from app.settings_contract import ComputeMode\n"
+        "async def observe(organization_id, session_id, timeout, **kw):\n"
+        "    provider = GCEWorkNodeProvider(mode=ComputeMode.KUBERNETES)\n"
+        "    provider._gcp_config = {'gcp_project_id': 'proj'}\n"
+        "    with patch.object(provider, '_get_gcp_credentials', side_effect=lambda: time.sleep(30)):\n"
+        "        await provider.report_vm('bioaf-worknode-1', 'us-central1-b', session_id=1,\n"
+        "            sync_private_key='k', host_public_key='h', timeout=timeout)\n"
+        "    return {'error': None}\n"
+    )
+    assert done.returncode == 1, done.stderr
+    assert '"error": "timeout"' in done.stdout
+    assert elapsed < 6, elapsed

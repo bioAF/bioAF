@@ -107,3 +107,65 @@ async def test_a_report_without_transport_evidence_still_reports():
     )
     assert result.outcome == "reported"
     assert result.transport is None
+
+
+@pytest.mark.parametrize(
+    "banner, kept",
+    [
+        ("SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8", "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8"),
+        ("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13", "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.13"),
+        ("SSH-2.0-AsyncSSH_2.24.2", "SSH-2.0-AsyncSSH_2.24.2"),
+        ("SSH-2.0-x\x1b[31m", None),
+        ("SSH-2.0-" + "a" * 300, None),
+        ("SSH-1.99-old", None),
+        ("SSH-2.0- ", None),
+        (None, None),
+    ],
+)
+def test_server_versions_keep_ordinary_banners_and_drop_unsafe_ones(banner, kept):
+    from app.adapters.work_nodes.node_ssh import sanitize_server_version
+
+    assert sanitize_server_version(banner) == kept
+
+
+@pytest.mark.asyncio
+async def test_connect_and_work_node_report_the_same_full_banner():
+    """An Ubuntu-style banner (with a space) survives on both observation paths."""
+    from app.cli import ssh_transport_probe as probe
+
+    identity = generate_node_identity()
+
+    async def handle(process):
+        if process.command == report_command():
+            process.stdout.write("bioaf-node-report 1\nssh_policy=applied\n")
+        process.exit(0)
+
+    server = await asyncssh.listen(
+        "127.0.0.1",
+        0,
+        server_host_keys=[asyncssh.import_private_key(identity.host_private_key)],
+        server_factory=lambda: _Server(asyncssh.import_public_key(identity.sync_public_key)),
+        process_factory=handle,
+        server_version="OpenSSH_10.2p1 Ubuntu-2ubuntu3.8",
+    )
+    port = server.sockets[0].getsockname()[1]
+    try:
+        report = await read_node_report(
+            "127.0.0.1",
+            sync_private_key=identity.sync_private_key,
+            host_public_key=identity.host_public_key,
+            port=port,
+            timeout=10,
+        )
+        obs = await probe.observe_connection(
+            "127.0.0.1",
+            port=port,
+            sync_private_key=identity.sync_private_key,
+            host_public_key=identity.host_public_key,
+            rekey=False,
+            timeout=10,
+        )
+    finally:
+        server.close()
+    assert report.transport.server_version == "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8"
+    assert obs["server_version"] == "SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8"

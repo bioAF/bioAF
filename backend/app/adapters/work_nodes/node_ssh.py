@@ -215,7 +215,17 @@ class NodeReportMalformed(NodeSyncError):
     """The node answered, but not with a well-formed report. Nothing it said is used."""
 
 
-_SERVER_VERSION = re.compile(r"^SSH-2\.0-[\x21-\x7e]{1,64}$")
+# RFC 4253 4.2: "SSH-2.0-softwareversion SP comments", at most 255 characters with CRLF. Printable ASCII and spaces
+# only; the software version itself is non-empty.
+_SERVER_VERSION = re.compile(r"^SSH-2\.0-[\x21-\x7e]+(?: [\x20-\x7e]*)?$")
+_SERVER_VERSION_MAX = 253
+
+
+def sanitize_server_version(value) -> str | None:
+    """The server's identification string if it is a bounded, printable SSH-2.0 banner; otherwise None."""
+    if not isinstance(value, str) or len(value) > _SERVER_VERSION_MAX or not _SERVER_VERSION.match(value):
+        return None
+    return value
 _ALGORITHM = re.compile(r"^[a-z0-9][a-z0-9@.+-]{0,63}$")
 
 
@@ -236,7 +246,7 @@ class NodeTransport:
             return value if isinstance(value, str) and pattern.match(value) else None
 
         return cls(
-            server_version=pick("server_version", _SERVER_VERSION),
+            server_version=sanitize_server_version(get("server_version")),
             cipher=pick("send_cipher", _ALGORITHM),
             mac=pick("send_mac", _ALGORITHM),
         )

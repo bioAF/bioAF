@@ -92,9 +92,6 @@ def _observation(port: int, host_public_key: str | None) -> dict:
     }
 
 
-_VERSION = re.compile(r"^SSH-2\.0-[\x21-\x7e]{1,64}")
-
-
 async def observe_connection(
     address: str,
     *,
@@ -124,9 +121,7 @@ async def observe_connection(
             obs["authenticated"] = True
             obs["cipher"] = conn.get_extra_info("send_cipher")
             obs["mac"] = conn.get_extra_info("send_mac")
-            version = conn.get_extra_info("server_version") or ""
-            match = _VERSION.match(version)
-            obs["server_version"] = match.group(0) if match else None
+            obs["server_version"] = node_ssh.sanitize_server_version(conn.get_extra_info("server_version"))
             if rekey:
                 result = await conn.run(REKEY_COMMAND, input=b"\0" * REKEY_STREAM_BYTES, encoding=None, check=False)
             else:
@@ -277,29 +272,33 @@ _EXIT_GRACE = 2.0
 
 
 def _run_bounded(make, deadline: float):
-    """Run ``make()`` on a fresh loop for at most ``deadline`` seconds: (result or None, stuck threads left).
+    """Run ``make()`` for at most ``deadline`` seconds: (result or None, whether work was left running).
 
-    Provider SDK calls run in worker threads that cannot be cancelled. They use a private executor that is
-    abandoned, not joined, when the deadline passes; the caller then ends the process without waiting for them.
+    The observation runs on its own daemon thread with its own event loop and a private executor, and this thread
+    only waits for it. So the deadline holds even when provider setup blocks that event loop (a synchronous
+    credential or client call) or a provider SDK call is stuck in a worker thread, neither of which can be
+    cancelled. Work left running is abandoned; the caller ends the process without waiting for it.
     """
-    loop = asyncio.new_event_loop()
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ssh-probe")
-    loop.set_default_executor(executor)
-    result = None
-    try:
-        result = loop.run_until_complete(asyncio.wait_for(make(), deadline))
-    except asyncio.TimeoutError:
-        result = None
-    finally:
-        pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
-        for task in pending:
-            task.cancel()
-        if pending:
-            loop.run_until_complete(asyncio.wait(pending, timeout=1))
-        executor.shutdown(wait=False, cancel_futures=True)
-        loop.close()
-    stuck = any(t.is_alive() and t.name.startswith("ssh-probe") for t in threading.enumerate())
-    return result, stuck
+    outcome: list = []
+
+    def run() -> None:
+        loop = asyncio.new_event_loop()
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ssh-probe")
+        loop.set_default_executor(executor)
+        try:
+            outcome.append(loop.run_until_complete(asyncio.wait_for(make(), deadline)))
+        except BaseException:
+            pass
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    worker = threading.Thread(target=run, name="ssh-probe-main", daemon=True)
+    worker.start()
+    worker.join(deadline)
+    if worker.is_alive() or not outcome:
+        return None, True
+    stuck = any(t.is_alive() and t.name.startswith("ssh-probe") for t in threading.enumerate() if t is not worker)
+    return outcome[0], stuck
 
 
 class _Usage(Exception):
