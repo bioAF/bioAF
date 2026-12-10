@@ -1,0 +1,158 @@
+# Cryptography inventory and coverage ledger
+
+Every connection, key and cryptographic mechanism bioAF uses, with who owns it, what protects it today, what
+evidence exists, and what happens next. This is the single ledger the post-quantum transport work extends; later
+steps update these rows rather than starting another inventory. How to collect evidence:
+[crypto-diagnostics.md](crypto-diagnostics.md).
+
+Source baseline: `main` at release `v2026.12.15`. Measured facts are local fixture or harness evidence unless a
+row says `live`.
+
+## How to read a row
+
+- **Mechanism**: key establishment / authentication / bulk protection. "Library default" means bioAF configures
+  nothing, so the client or server library decides.
+- **Exposure**: whether a large quantum computer would matter. Classical key exchange (ECDHE, RSA key transport)
+  is exposed to record-now-decrypt-later. Classical signatures (RSA, ECDSA, Ed25519) are exposed only to future
+  forgery, which matters for long-lived trust anchors. Symmetric encryption, MACs and password hashes are not
+  broken by known quantum attacks at these sizes and are kept.
+- **Evidence**: `source` (read from code), `capability` (a library supports something), `fixture` (a real
+  handshake against a local test peer), `live` (observed on a designated Installation), or `unmeasured`.
+- **Finding IDs** (`F-..`) refer to privately tracked follow-ups; this page states only the protection limit.
+
+## Live baseline: one GCP Installation (December 8, 2026)
+
+One GCP Installation on Ubuntu 26.04.1 (Docker 29.10.1, containerd image store), running this release's images:
+
+- Both public listeners (application `:443`, notebook `:8443`) negotiated `X25519MLKEM768` over TLS 1.3 with a
+  verified Let's Encrypt certificate (RSA-PSS signature), from an external client and from the pinned probe
+  client, and on the server's loopback route from the host's own OpenSSL 3.5.5 and the probe client.
+- Serving processes load OpenSSL 3.5.9 (nginx, frontend) and 3.5.10 (backend, notebook gateway). The host's
+  OpenSSH 10.2p1 client offers `mlkem768x25519-sha256`.
+
+This covers TLS-01 and TLS-02 on that one Installation only. Ubuntu 22.04 and 24.04 hosts, AWS, and every other
+path remain unmeasured live.
+
+## Measured so far (fixtures and harnesses)
+
+- The pinned nginx (`nginx:1.31.10-alpine`, OpenSSL 3.5.9) with bioAF's production TLS settings negotiates
+  `X25519MLKEM768` with a client that offers it, and `X25519` with one that does not.
+- Both listeners, run as `docker/docker-compose.yml` runs them (the production template rendered by the image),
+  prefer the hybrid group with no explicit group setting: a client that lists `X25519` first and sends only an
+  `X25519` key share is asked to retry with `X25519MLKEM768` and negotiates it. Classical TLS 1.3 clients and
+  TLS 1.2 clients (ECDHE) keep access and are reported as classical (`tests/shell/test_tls_ingress_acceptance.bats`).
+- Host clients: Ubuntu 22.04 (OpenSSL 3.0.2) and 24.04 (OpenSSL 3.0.13) offer no ML-KEM and negotiate `X25519`;
+  Ubuntu 26.04 (OpenSSL 3.5.5) negotiates `X25519MLKEM768`. OpenSSH clients: 22.04 and 24.04 offer the hybrid
+  `sntrup761x25519-sha512@openssh.com`; 26.04 also offers `mlkem768x25519-sha256`.
+- SSH: Debian OpenSSH 10.0p1 client and server negotiate `mlkem768x25519-sha256` by default and `curve25519-sha256`
+  when the server is limited to it, on authenticated connections with a pinned host key (fixture).
+- The backend base image (Python 3.12, OpenSSL 3.5.9) and the frontend (Node, OpenSSL 3.5.9) link libraries that
+  support ML-KEM. Python 3.12 cannot report a negotiated group, so backend connections stay unmeasured.
+
+## Ingress and internal hops
+
+| ID | Path (initiator to peer) | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TLS-01 | Browser to nginx `:443` (application, API) | All application data, session JWTs | `docker/nginx.conf` | TLS 1.2/1.3, groups library default; server certificate below (SIG-01) | Public internet to the VM | live (one GCP Installation): hybrid; fixture: hybrid preferred, classical retained | Step 02: library defaults already prefer hybrid, so no explicit group setting; prove workflows, renewal and upgrade on GCP and AWS Installations |
+| TLS-02 | Browser to nginx `:8443` (notebook gateway origin) | Notebook sessions, cookies | `docker/nginx.conf` | Same as TLS-01 | Public internet to the VM | live (one GCP Installation): hybrid | As TLS-01 |
+| TLS-03 | Browser or ACME CA to nginx `:80` | Health check, ACME HTTP-01, redirect | `docker/nginx.conf` | Plaintext by design; everything else redirects to HTTPS | Public internet | source | Keep; documented limitation |
+| TLS-04 | nginx to backend `:8000`, frontend `:3000`, notebook gateway `:8001` | All proxied traffic | `docker/docker-compose.yml` | Plaintext HTTP on the Compose network; shared edge token header | Inside the VM | source | Record as internal plaintext hop; ingress protection is not end-to-end |
+| TLS-05 | Backend, gateway and backend-init to PostgreSQL `db:5432` | Entire database | `backend/app/database.py`, Compose | No TLS configured; password authentication | Inside the VM (port not published) | source | Internal plaintext hop; no change planned in this tranche |
+| TLS-06 | certbot (pinned container) to Let's Encrypt ACME | Certificate issuance | `installer/tls.sh` | HTTPS, certbot library defaults; certificate key type is certbot's default | Public internet | unmeasured | Record actual key type from the live leaf (SIG-01) |
+| TLS-07 | Notebook gateway to Kubernetes API `pods/<pod>:<port>/proxy`, then API server to pod | Notebook traffic, Jupyter token header | `backend/app/notebook_gateway/transport.py` | HTTPS/WSS to the API server with the cluster CA (Python OpenSSL 3.5.9, library default groups); API server to pod is plain HTTP by Kubernetes semantics | VM to managed control plane; control plane to pod network | source | Step 04 (cluster transport) |
+
+## Storage, cloud and workload clients
+
+| ID | Path | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TLS-08 | Browser direct to GCS / S3 with signed URLs | Research data uploads and downloads | `backend/app/adapters/storage/` | Browser TLS to the provider; URL signed by SIG-02 / SYM-04 | Public internet to provider | unmeasured | Step 04: browser-to-object-store observation; provider limits |
+| TLS-09 | Backend to GCS (google-cloud-storage, requests) and S3 (boto3) | Research data, metadata | `backend/app/adapters/storage/` | TLS via Python OpenSSL 3.5.9, library default groups; OAuth bearer or SigV4 | VM to provider | capability | Step 04 |
+| TLS-10 | Backend to GKE / EKS API (kubernetes client) | Workload control, bearer token | `backend/app/adapters/kubernetes/`, `cluster_auth/` | TLS with the cluster CA; OAuth access token (GKE) or presigned STS token (EKS) | VM to managed control plane | capability | Step 04 |
+| TLS-11 | Backend to cloud control-plane APIs (Compute, IAM, Secret Manager, Pub/Sub over gRPC with bundled BoringSSL; Cloud Build, ECR, CodeBuild, EC2 over REST) | Infrastructure control, secrets | `backend/app/adapters/` | TLS library defaults; gRPC uses its own TLS library | VM to provider | source | Step 04: per-client runtime identity |
+| TLS-12 | Terraform and Packer (Go) to cloud APIs and state buckets | Infrastructure state | `backend/app/services/terraform_executor.py` | Go crypto/tls defaults | VM to provider | source | Step 04 |
+| TLS-13 | Workload storage clients: pipeline stage containers (`google/cloud-sdk`, `amazon/aws-cli`), Nextflow with Fusion, notebook gcsfuse mounts, Work Node `gsutil` / `aws s3` | Research data | `backend/app/adapters/storage/`, `compute/`, `work_nodes/` | TLS library defaults of each image | Cluster or Work Node to provider | unmeasured | Step 04; custom workload images need explicit support limits |
+| TLS-14 | Metadata servers (GCE metadata, EC2 IMDSv2) | Instance credentials, identity tokens | Provider | Plain HTTP on the link-local address by provider design | Inside the instance | source | Not applicable to transport migration |
+
+## Outbound integrations
+
+| ID | Path | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TLS-15 | Backend to webhook subscribers | Event payloads | `backend/app/services/webhook_transport.py` | HTTPS only, verified, DNS-pinned; body signed with SYM-03 | VM to subscriber | source | Step 04; subscriber capability is external |
+| TLS-16 | Backend to SMTP server | Notification and reset mail, SMTP credentials | `backend/app/services/email_service.py` and two other send sites | STARTTLS or implicit TLS **without certificate verification** (F-01); credentials sent after | VM to mail server | source | Fix tracked separately (F-01); then step 04 |
+| TLS-17 | Backend to LLM providers (Anthropic, OpenAI, Google) | Prompts, scientific text, API keys | `backend/app/services/llm_provider_clients/` | HTTPS via httpx, verified; API key in header (Google: query parameter) | VM to provider | source | Step 04; provider capability is external |
+| TLS-18 | Backend to literature sources (OpenAlex, PubMed, Semantic Scholar, Europe PMC, bioRxiv, ENA, GEO) | Queries, API keys | `backend/app/services/literature/` | HTTPS via httpx, verified | VM to provider | source | Step 04 |
+| TLS-19 | Backend to user URLs (reference data import, lab document fetch) | Downloaded datasets, optional user Authorization header | `backend/app/services/public_fetch.py`, `lab_document_upload_service.py` | HTTPS verified when https (plain http is permitted by import policy); DNS-pinned, public addresses only | VM to arbitrary peer | source | Uncontrolled peers: explicit support limit |
+| TLS-20 | Backend to GitHub (release check, GitOps with a personal access token, nf-core catalog) | Release metadata, repository writes | `upgrade_service.py`, `gitops_service.py`, `nf_core_registry_service.py` | HTTPS via httpx, verified; PAT bearer for GitOps | VM to GitHub | source | Step 04 |
+| TLS-21 | Backend to PostHog installation metrics | Anonymous install metrics | `backend/app/services/install_metrics/` | HTTPS via httpx, verified | VM to PostHog | source | Step 04 |
+| TLS-22 | Backend to Slack (OAuth, messages) | Channel messages, bot token | `slack_oauth_service.py`, `notification_channels/slack_adapter.py` | HTTPS via httpx, verified; OAuth state signed with SYM-02; no inbound Slack requests are accepted | VM to Slack | source | Step 04 |
+| TLS-23 | Python and R SDKs to the bioAF API | Research data, API keys | `sdk/python`, `sdk/r` | Client TLS defaults (requests, httr2/curl) to TLS-01 | User machine to VM | unmeasured | Step 05 support statement |
+| TLS-24 | Backend networking self-check to its own name | A nonce only | `backend/app/api/networking.py` | HTTPS with verification off by design (reachability check, no credentials) | VM to itself | source | Keep; documented limitation |
+| TLS-25 | Backend to Meilisearch `http://meilisearch:7700` | Search index | `backend/app/services/search_service.py` | Plain HTTP, no key; no Meilisearch service is defined in Compose | Would be internal | source | Disabled path: no action unless enabled |
+
+## Host, update and software supply
+
+| ID | Path | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| UPD-01 | Host `git fetch` / `checkout` of release tags from GitHub | bioAF source | `bioaf` | HTTPS (git, curl defaults); tags are signed in CI but not verified on the host (F-08) | VM to GitHub | source | Follow-on: release signing segment |
+| UPD-02 | Docker pulls of bioAF images from ghcr.io by release tag; existence check only (F-08); third-party images digest-pinned | Application images | `bioaf`, `docker/docker-compose.yml` | Docker (Go) TLS defaults; digest pins for upstream images | VM to registries | source | Follow-on: image signature verification |
+| UPD-03 | apt from Ubuntu and Docker repositories | Host packages | Installers, host maintenance | apt signatures; Docker key fetched over HTTPS without a fingerprint pin (F-09) | VM to mirrors | source | Follow-on |
+| UPD-04 | Build inputs: HashiCorp releases (GPG, RSA-4096 key, pinned SHA-256), PGDG apt (pinned key fingerprint), hash-pinned Python and R packages; Miniforge and the Nextflow image are not pinned (F-10) | Build tooling | `docker/Dockerfile.backend`, `docker/image-inputs.json`, `environment_build_service.py` | Signatures and SHA-256 pins | Build to vendors | source | Follow-on |
+
+## SSH
+
+| ID | Path | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| SSH-01 | Administrator OpenSSH to the VM | Full host access | `installer/ssh_access.sh` | KEX library default (client and Ubuntu sshd); Ed25519 administrator key; public key only | Laptop to VM | capability (host OpenSSH versions above) | Step 03 |
+| SSH-02 | Recovery probe through IAP (GCP) or EC2 Instance Connect (AWS) | Host access | `installer/ssh_access.sh` | Throwaway Ed25519 key; host keys checked | Laptop to VM via provider | source | Step 03 |
+| SSH-03 | Installer bootstrap SSH (GCP `gcloud` RSA-4096 key; AWS provider-generated key pair) | Host access | `install-gcp.sh`, `install-aws.sh` | KEX library default; AWS first contact is trust-on-first-use (F-06) | Laptop to VM | source | Step 03 |
+| SSH-04 | Backend (AsyncSSH) to Work Node `bioaf-sync` | Stop-time save, liveness | `backend/app/adapters/work_nodes/node_ssh.py` | KEX AsyncSSH default; per-launch Ed25519 client and host keys, host key pinned | VM to Work Node | source | Step 03 (application SSH observation) |
+| SSH-05 | User to Work Node and RStudio, and Git from them, with the user's bioAF key | User sessions, repositories | `session_credential_service.py`, `work_nodes/`, `notebooks/` | RSA-4096 user key (private key stored encrypted, SYM-01, and placed on nodes and pods); Work Node sshd policy publickey plus password | User / node to Git host | source | Step 03; key-type migration is follow-on |
+| SSH-06 | Git over SSH from Work Nodes, RStudio and custom pipelines | Source code | `backend/app/platform/git_trust.py` | Strict host-key checking against shipped and operator-approved keys; Work Node clones from a custom host without an approved key skip host verification (F-05) | Node / pod to Git host | source | Step 03; F-05 tracked separately |
+
+## Browser maintenance and recovery (released as groundwork; not deployed)
+
+These paths are in source only. The portal, coordinator and enrollment services are not published, so deployed
+identities, runtimes and negotiation are unknown. They depend on step 00's remaining publication and
+acceptance; this ledger records the design and will take live evidence when step 00 delivers it.
+
+| ID | Path | Data | Owner | Mechanism (designed) | Trust boundary | Evidence | Next action |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| MNT-01 | Host maintenance agent to portal (Cloud Run / API Gateway) | Maintenance commands and status | `scripts/host_maintenance_agent.py`, `maintenance/` | HTTPS from host Python (host OpenSSL); every request signed with the agent's Ed25519 key | VM to provider front end | source | After step 00 publication: live observation |
+| MNT-02 | Portal to agent commands | Fixed maintenance steps | `maintenance/bioaf_maintenance/portal.py` | Ed25519 signatures, portal key pinned by the agent on first enrollment | Provider to VM | source | Follow-on signatures |
+| MNT-03 | Instance identity at agent registration | Enrollment binding | `maintenance/bioaf_maintenance/identity.py` | GCE identity token (RS256, Google keys) or EC2 instance identity signature (RSA, AWS regional certificate) | Provider | source | Step 00 packaging; follow-on signatures |
+| MNT-04 | Recovery bundle upload to GCS / S3 | Encrypted host secrets | Agent, portal | HTTPS; V4 signed URL (signBlob) or SigV4 presigned URL | VM to provider | source | After step 00 publication |
+| MNT-05 | Recovery bundle encryption | `docker/.env` keyring, TLS and SSH host keys | `installer/host_maintenance_steps.sh` | AES-256-CTR with HMAC-SHA256; both keys wrapped with RSA-OAEP-SHA256 to an RSA-3072 key (record-now-decrypt-later exposure through the RSA wrap) | Stored in the recovery bucket | source | Follow-on: post-quantum key wrapping |
+| MNT-06 | Recovery key | Bundle keys | Cloud KMS / AWS KMS | RSA-3072 OAEP-SHA256 in KMS (GCP software protection) | Customer cloud account | source | Follow-on |
+| MNT-07 | Administrator sign-in to the portal | Maintenance authority | `maintenance/bioaf_maintenance/hosting.py`, CloudFormation template | GCP: IAP (assertion ES256) plus admin list; AWS: Cognito with TOTP, JWT authorizer | Browser to provider | source | After step 00 publication |
+| MNT-08 | Enrollment (GCP OAuth enrollment service; AWS CloudFormation) | Delegated administrator consent | `maintenance/bioaf_maintenance/enrollment/`, CloudFormation template | OAuth 2.0 with PKCE, HMAC-SHA256 state and cookie; AWS console | Browser to provider | source | After step 00 publication |
+| MNT-09 | Coordinator and scheduled cleanup calls | Maintenance orchestration | `maintenance/deploy/` | Google-signed OIDC tokens; AWS IAM (SigV4) | Inside the provider | source | Provider-managed |
+| MNT-10 | Portal state and signing-key storage | Operation state, portal signing key | `maintenance/` | Provider default encryption (no customer-managed key) | Customer cloud account | source | Follow-on |
+
+## Public-key authentication and signatures
+
+| ID | Use | Owner | Mechanism today | Evidence | Next action |
+| --- | --- | --- | --- | --- | --- |
+| SIG-01 | Server certificate on TLS-01/02: Let's Encrypt IP or DNS certificate (certbot default key type), an organization's uploaded certificate (any key type), or the installer's self-signed RSA-2048 fallback | `installer/tls.sh`, `install.sh` | Classical (RSA or ECDSA); forgery exposure only | fixture leaf identity; live unmeasured | Record live leaf; follow-on certificate migration |
+| SIG-02 | GCS V4 signed URLs | `backend/app/adapters/storage/gcs.py` | RSA-SHA256 by a service account key or IAM signBlob | source | Follow-on (provider) |
+| SIG-03 | Service account key JSON (when configured) | `backend/app/adapters/credentials/` | RS256 JWT assertion; key stored encrypted (SYM-01) | source | Follow-on (provider) |
+| SIG-04 | GKE / EKS cluster certificates; EKS OIDC provider thumbprint | Terraform | Provider certificates; the thumbprint is a SHA-1 certificate fingerprint used as an identifier, not a signature | source | Provider-managed |
+
+## Symmetric protection and hashing (kept)
+
+| ID | Use | Owner | Mechanism | Note |
+| --- | --- | --- | --- | --- |
+| SYM-01 | Encrypted database columns (SSH private keys, provider and integration secrets, upload session handles) | `backend/app/platform/encryption_service.py` | Fernet (AES-128-CBC with HMAC-SHA256), MultiFernet key rotation | Kept; an AES-256-GCM migration is separate follow-on work |
+| SYM-02 | Session, invite, content, setup and notebook-cookie tokens; Slack OAuth state | `backend/app/services/auth_service.py`, `notebook_access_grant.py` | JWT HS256 with one installation secret | Kept |
+| SYM-03 | Webhook payload signatures | `backend/app/services/webhook_service.py` | HMAC-SHA256 with a per-subscription secret | Kept |
+| SYM-04 | AWS SigV4 (S3, presigned URLs, EKS tokens) | Provider SDKs | HMAC-SHA256 chain | Kept |
+| SYM-05 | Bucket encryption at rest | Terraform | S3 SSE-S3 (AES-256); GCS Google-managed | Kept |
+| SYM-06 | Backups (`pg_dump` to the backup bucket) | `backend/app/services/backup_service.py` | No client-side encryption; encrypted columns stay Fernet ciphertext; SHA-256 integrity marker | Bucket encryption only |
+| SYM-07 | Notebook access tickets; edge token | `notebook_access_grant.py`, nginx | Random 256-bit tickets stored as SHA-256, single use; shared random edge token | Kept |
+| HASH-01 | Passwords, API keys, setup codes | `auth_service.py`, `api_key_service.py` | bcrypt, 12 rounds | Kept |
+| HASH-02 | Password reset codes and links | `auth_service.py` | Six-digit code stored as SHA-256; reset link token stored as issued (F-07) | Tracked separately |
+| HASH-03 | Integrity pins (image digests, downloads, backups, evidence) | Various | SHA-256 | Kept |
+
+## Not yet measured live
+
+Every row other than TLS-01 and TLS-02 on the one baselined GCP Installation is unmeasured live. Ubuntu 22.04
+and 24.04 hosts and AWS Installations stay unmeasured until a target is designated.

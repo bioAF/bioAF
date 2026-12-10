@@ -25,7 +25,7 @@
 #   5. Creates a security group (tcp:80, tcp:443, tcp:8443 from anywhere; tcp:22 from you)
 #   6. Creates the bioaf-app IAM role + instance profile, its installation-scoped policy and the
 #      boundary for roles the app creates (installer/aws_iam.sh)
-#   7. Launches an Ubuntu 22.04 EC2 VM (IMDSv2-only) with the profile attached
+#   7. Launches an Ubuntu 26.04 LTS EC2 VM (IMDSv2-only) with the profile attached
 #   8. Writes a prefill (~/.bioaf/prefill.yaml) stamped cloud_provider: aws
 #   9. Offers to finish setup on the VM (automatic) or prints a worksheet
 #
@@ -256,16 +256,6 @@ BOOT_DISK_GB="30"
 KEY_NAME="bioaf"                   # EC2 key pair name
 SECURITY_GROUP_NAME="bioaf-allow-web"
 APP_ROLE_NAME="bioaf-app"          # IAM role + instance profile (analog of the app SA)
-# Canonical's public SSM parameters for the latest Ubuntu 22.04 amd64 AMI, in
-# preference order. ebs-gp2 is the variant Canonical publishes in every region;
-# ebs-gp3 is NOT (it 404s in e.g. us-west-1), so we resolve the first that exists.
-# The boot volume type is set independently at launch (gp3 below), so the AMI's
-# own backing type does not matter.
-UBUNTU_SSM_PARAMS=(
-    "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id"
-    "/aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
-)
-
 SUGGESTED_REGIONS=("us-east-1" "us-east-2" "us-west-2" "eu-west-1" "ap-southeast-1")
 
 KEY_FILE_DIR="${HOME}/.ssh"
@@ -611,20 +601,19 @@ step "Wait 10s for the instance profile to propagate" -- sleep 10
 # 7. EC2 VM
 # ---------------------------------------------------------------------------
 section "Step 7 / 8  -  EC2 VM"
-AMI_ID=""
-for _ami_param in "${UBUNTU_SSM_PARAMS[@]}"; do
-    AMI_ID="$(aws ssm get-parameters --names "$_ami_param" \
-        --query 'Parameters[0].Value' --output text 2>/dev/null || true)"
-    if [ -n "$AMI_ID" ] && [ "$AMI_ID" != "None" ]; then
-        break
-    fi
-    AMI_ID=""
-done
-if [ -z "$AMI_ID" ]; then
-    red "  Could not resolve the Ubuntu 22.04 AMI in ${REGION} from SSM."
+# The image comes from the supported host policy (dec-sec step 00) and is resolved to one Canonical
+# amd64 AMI before launch; there is no fallback to another release or variant.
+bioaf_load_helper installer/host_os_policy.sh required host_os_label host_os_next_target || exit 1
+bioaf_load_helper installer/host_images.sh required aws_resolve_ubuntu_ami || exit 1
+HOST_OS_LABEL="$(host_os_label "$BIOAF_HOST_OS_TARGET")"
+if ! AMI_RESOLVED="$(aws_resolve_ubuntu_ami "$REGION")"; then
+    red "  ${AMI_RESOLVED}"
     exit 1
 fi
-note "Ubuntu 22.04 AMI: ${AMI_ID}"
+AMI_ID="$(printf '%s\n' "$AMI_RESOLVED" | cut -f1)"
+AMI_NAME="$(printf '%s\n' "$AMI_RESOLVED" | cut -f2)"
+AMI_CREATED="$(printf '%s\n' "$AMI_RESOLVED" | cut -f3)"
+note "${HOST_OS_LABEL} AMI: ${AMI_ID} (${AMI_NAME}, ${AMI_CREATED})"
 
 # Skip if a bioAF VM is already running/pending in this region.
 EXISTING_VM="$(aws ec2 describe-instances \
@@ -636,7 +625,7 @@ echo "  Configuration:"
 echo "    Name:          ${VM_NAME}"
 echo "    Instance type: ${INSTANCE_TYPE} (~\$30/month on-demand)"
 echo "    Disk:          ${BOOT_DISK_GB} GiB gp3"
-echo "    OS:            Ubuntu 22.04 LTS"
+echo "    OS:            ${HOST_OS_LABEL} (${AMI_ID})"
 echo "    Region:        ${REGION}"
 echo "    Profile:       ${APP_ROLE_NAME} (instance profile)"
 echo "    SSH from:      ${SSH_CIDR}"
@@ -644,6 +633,7 @@ echo ""
 
 if [ "$EXISTING_VM" != "None" ] && [ -n "$EXISTING_VM" ]; then
     warn "VM '${VM_NAME}' already exists (${EXISTING_VM}) - skipping launch."
+    note "  Its operating system is not changed by this installer. Check it in bioAF under Settings > Host Maintenance."
     INSTANCE_ID="$EXISTING_VM"
     # The app changes its own VM's security groups only when the VM carries the ownership tag.
     maybe_step "Tag ${EXISTING_VM} with this installation" -- \

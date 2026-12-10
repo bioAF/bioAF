@@ -76,6 +76,9 @@ DECLARED_ROUTES = {
     # Every signed-in user sees whether infrastructure maintenance is running (busy signal only);
     # the operation itself is returned only to infrastructure deploy or configure (mockups M4, M5).
     ("GET", "/api/v1/infrastructure/operations/active"),
+    # Every signed-in user sees the host maintenance notice while maintenance holds new work (dec-sec step 00;
+    # owner approval pending): the fixed message only, never the operation.
+    ("GET", "/api/host-maintenance/notice"),
 }
 
 # No dependency can gate these: their URLs go in <img> tags and carry a token with

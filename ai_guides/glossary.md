@@ -173,6 +173,13 @@ listing fields with name + type (`string`, `number`, `date`) + required
 flag. An [Experiment](#experiment) created from a template inherits its
 default [Naming Profile](#naming-profile) and can override it per-row.
 
+### Host Maintenance
+
+Any operation that changes the application server's operating-system packages or restarts it under bioAF's
+control: an in-place Ubuntu LTS upgrade or pending runtime maintenance, each a
+[Maintenance Operation](#maintenance-operation). Routine automatic security updates are governed by
+[Update Ownership](#update-ownership) and are not maintenance operations.
+
 ### Installation
 
 One persisted, deployed bioAF control plane: its database and host state, kept across
@@ -268,6 +275,25 @@ artifact storage. Raw FASTQ data and file blobs are not included in this artifac
 Other LLM workflows, including the assistant and Literature review, use their own
 request context and tool results; this artifact is not a universal boundary on
 what every LLM request can transmit.
+
+### Maintenance Enrollment
+
+The one-time setup, approved by a cloud administrator, that creates an [Installation](#installation)'s
+[Maintenance Portal](#maintenance-portal), coordinator, maintenance identity and recovery storage outside the
+application server. Until it completes, [Host Maintenance](#host-maintenance) is unavailable; application updates
+are not affected.
+
+### Maintenance Operation
+
+One administrator-started [Host Maintenance](#host-maintenance) run with a durable ID, phase and outcome: an OS
+upgrade, pending maintenance, or a restore. Before anything changes it either proceeds or gives bioAF back
+unchanged; after a change it finishes, or stops for attention with Resume or Restore offered.
+
+### Maintenance Portal
+
+The bioAF web interface hosted outside the application server for [Maintenance Operation](#maintenance-operation)s
+and Restore. It works when the server, its database or bioAF's own sign-in is down, and signs in only registered
+recovery administrators.
 
 ### Naming Profile
 
@@ -377,6 +403,12 @@ Distinct from [Sample Batch](#sample-batch) and
 [Sequencing Batch](#sequencing-batch), which are cohorts ACROSS samples; a read
 group is a decomposition of one sample.
 
+### Recovery Point
+
+The verified, protected set of snapshots of every application-server disk plus the encrypted recovery bundle of
+the server's keys and settings, taken for one stage of a [Maintenance Operation](#maintenance-operation) before
+any package changes. Restore puts one back on the same server. Not an application release rollback.
+
 ### Reference Dataset
 
 A curated, versioned biological reference (genome, annotation, index, atlas, markers)
@@ -473,6 +505,12 @@ A status applied to auto-created entities ([Project](#project), [Experiment](#ex
 [Naming Profile](#naming-profile) parses a code that does not map to an existing entity.
 The entity is created with a visual badge and minimum metadata, and is later "claimed"
 (metadata completed, ownership assigned) by an authorized user.
+
+### Update Ownership
+
+Who manages the application server's automatic security-update configuration: bioAF (its own settings files,
+no automatic reboot, container runtime held for [Host Maintenance](#host-maintenance)) or the organization
+(bioAF writes nothing and only reports).
 
 ### User
 
