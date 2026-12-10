@@ -98,6 +98,39 @@ async def test_ensure_is_idempotent_on_conflict(adapter):
 
 
 @pytest.mark.asyncio
+async def test_an_existing_clusters_autoscaler_rbac_is_brought_up_to_date(adapter):
+    """Review 8: a cluster whose RBAC predates newer autoscaler releases kept its old rules on conflict, so the
+    autoscaler could not list the APIs it now watches and never scaled. Existing roles and bindings are updated."""
+    from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
+
+    core, rbac, apps = _clients(adapter)
+    conflict = ApiException(status=409, reason="Conflict")
+    for m in (
+        core.create_namespaced_service_account,
+        rbac.create_cluster_role,
+        rbac.create_cluster_role_binding,
+        rbac.create_namespaced_role,
+        rbac.create_namespaced_role_binding,
+        apps.create_namespaced_deployment,
+    ):
+        m.side_effect = conflict
+
+    await _ensure(adapter)
+
+    expected = build_cluster_autoscaler_manifests(
+        role_arn=ROLE_ARN, cluster_name="bioaf-bioaf-8ec3ba", region="us-west-1"
+    )
+    rbac.patch_cluster_role.assert_called_once()
+    assert rbac.patch_cluster_role.call_args.kwargs["name"] == "cluster-autoscaler"
+    assert rbac.patch_cluster_role.call_args.kwargs["body"]["rules"] == expected["cluster_role"]["rules"]
+    rbac.patch_namespaced_role.assert_called_once()
+    assert rbac.patch_namespaced_role.call_args.kwargs["namespace"] == "kube-system"
+    assert rbac.patch_namespaced_role.call_args.kwargs["body"]["rules"] == expected["role"]["rules"]
+    rbac.patch_cluster_role_binding.assert_called_once()
+    rbac.patch_namespaced_role_binding.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_ensure_propagates_non_conflict_errors(adapter):
     core, _, _ = _clients(adapter)
     core.create_namespaced_service_account.side_effect = ApiException(status=403, reason="Forbidden")

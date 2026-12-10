@@ -697,9 +697,8 @@ class KubernetesComputeProvider(ComputeProvider):
                 logger.info("Created cluster-autoscaler %s", kind)
             except ApiException as e:
                 if e.status == 409:
-                    # Already present (redeploy / repair). Update the mutable
-                    # objects (SA annotation, Deployment image/args/role) so the
-                    # refresh actually takes; leave the static RBAC as-is.
+                    # Already present (redeploy / repair). Update every object (SA annotation, the RBAC
+                    # rules a newer release needs, Deployment image/args) so the refresh takes.
                     if replace is not None:
                         replace()
                         logger.info("Updated cluster-autoscaler %s", kind)
@@ -716,15 +715,33 @@ class KubernetesComputeProvider(ComputeProvider):
                 name="cluster-autoscaler", namespace=ns, body=m["service_account"]
             ),
         )
-        await asyncio.to_thread(_apply, lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]), "cluster role")
         await asyncio.to_thread(
-            _apply, lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]), "cluster role binding"
+            _apply,
+            lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]),
+            "cluster role",
+            replace=lambda: rbac_v1.patch_cluster_role(name="cluster-autoscaler", body=m["cluster_role"]),
         )
-        await asyncio.to_thread(_apply, lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]), "role")
+        await asyncio.to_thread(
+            _apply,
+            lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]),
+            "cluster role binding",
+            replace=lambda: rbac_v1.patch_cluster_role_binding(
+                name="cluster-autoscaler", body=m["cluster_role_binding"]
+            ),
+        )
+        await asyncio.to_thread(
+            _apply,
+            lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]),
+            "role",
+            replace=lambda: rbac_v1.patch_namespaced_role(name="cluster-autoscaler", namespace=ns, body=m["role"]),
+        )
         await asyncio.to_thread(
             _apply,
             lambda: rbac_v1.create_namespaced_role_binding(namespace=ns, body=m["role_binding"]),
             "role binding",
+            replace=lambda: rbac_v1.patch_namespaced_role_binding(
+                name="cluster-autoscaler", namespace=ns, body=m["role_binding"]
+            ),
         )
         await asyncio.to_thread(
             _apply,

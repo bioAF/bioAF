@@ -99,3 +99,77 @@ def test_rbac_bindings_target_the_kube_system_sa():
     rb = m["role_binding"]
     assert rb["roleRef"]["kind"] == "Role"
     assert rb["metadata"]["namespace"] == "kube-system"
+
+
+# The grants in the upstream AWS release manifest (cloudprovider/aws/examples/cluster-autoscaler-autodiscover.yaml)
+# at cluster-autoscaler-1.36.2 and 1.37.0, read 2026-12-10. Releases 1.32.7-1.35.3 grant a subset (no resource.k8s.io;
+# 1.32 also no volumeattachments), so these rules serve every pinned image.
+_RELEASE_CLUSTER_ROLE = [
+    ("", "events", "create"),
+    ("", "events", "patch"),
+    ("", "endpoints", "create"),
+    ("", "endpoints", "patch"),
+    ("", "pods/eviction", "create"),
+    ("", "pods/status", "update"),
+    ("", "nodes", "watch"),
+    ("", "nodes", "list"),
+    ("", "nodes", "get"),
+    ("", "nodes", "update"),
+    *[
+        ("", r, v)
+        for r in (
+            "namespaces",
+            "pods",
+            "services",
+            "replicationcontrollers",
+            "persistentvolumeclaims",
+            "persistentvolumes",
+        )
+        for v in ("watch", "list", "get")
+    ],
+    *[("extensions", r, v) for r in ("replicasets", "daemonsets") for v in ("watch", "list", "get")],
+    ("policy", "poddisruptionbudgets", "watch"),
+    ("policy", "poddisruptionbudgets", "list"),
+    *[("apps", r, v) for r in ("statefulsets", "replicasets", "daemonsets") for v in ("watch", "list", "get")],
+    *[
+        ("resource.k8s.io", r, v)
+        for r in ("deviceclasses", "resourceslices", "resourceclaims")
+        for v in ("watch", "list", "get")
+    ],
+    *[
+        ("storage.k8s.io", r, v)
+        for r in ("storageclasses", "csinodes", "csidrivers", "csistoragecapacities", "volumeattachments")
+        for v in ("watch", "list", "get")
+    ],
+    *[(g, "jobs", v) for g in ("batch", "extensions") for v in ("get", "list", "watch", "patch")],
+    ("coordination.k8s.io", "leases", "create"),
+]
+_RELEASE_ROLE_NAMED = {"cluster-autoscaler-status", "cluster-autoscaler-priority-expander"}
+
+
+def _grants(rules):
+    return {
+        (group, resource, verb)
+        for rule in rules
+        if not rule.get("resourceNames")
+        for group in rule["apiGroups"]
+        for resource in rule["resources"]
+        for verb in rule["verbs"]
+    }
+
+
+def test_the_cluster_role_grants_everything_the_pinned_releases_watch():
+    """Review 8 (live AWS 1.36): without resource.k8s.io and volumeattachments the v1.36 autoscaler's informers
+    never synced and Pending notebook pods never got a node."""
+    missing = set(_RELEASE_CLUSTER_ROLE) - _grants(_manifests()["cluster_role"]["rules"])
+    assert not missing, sorted(missing)
+
+
+def test_the_role_names_every_configmap_the_release_manages():
+    named = {
+        name
+        for rule in _manifests()["role"]["rules"]
+        for name in rule.get("resourceNames", [])
+        if "configmaps" in rule["resources"]
+    }
+    assert _RELEASE_ROLE_NAMED <= named

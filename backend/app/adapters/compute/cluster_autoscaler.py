@@ -55,7 +55,8 @@ _LABELS = {"app": "cluster-autoscaler", "bioaf.io/managed": "true"}
 
 
 def _cluster_role_rules() -> list[dict]:
-    """The canonical Cluster Autoscaler ClusterRole rules (upstream parity)."""
+    """The Cluster Autoscaler ClusterRole rules: the upstream AWS release manifest's, as of 1.36.2/1.37.0 (a superset of
+    what releases 1.32-1.35 grant, so one rule set serves every pinned image)."""
     return [
         {"apiGroups": [""], "resources": ["events", "endpoints"], "verbs": ["create", "patch"]},
         {"apiGroups": [""], "resources": ["pods/eviction"], "verbs": ["create"]},
@@ -87,8 +88,13 @@ def _cluster_role_rules() -> list[dict]:
             "verbs": ["watch", "list", "get"],
         },
         {
+            "apiGroups": ["resource.k8s.io"],
+            "resources": ["deviceclasses", "resourceslices", "resourceclaims"],
+            "verbs": ["watch", "list", "get"],
+        },
+        {
             "apiGroups": ["storage.k8s.io"],
-            "resources": ["storageclasses", "csinodes", "csidrivers", "csistoragecapacities"],
+            "resources": ["storageclasses", "csinodes", "csidrivers", "csistoragecapacities", "volumeattachments"],
             "verbs": ["watch", "list", "get"],
         },
         {"apiGroups": ["batch", "extensions"], "resources": ["jobs"], "verbs": ["get", "list", "watch", "patch"]},
@@ -109,7 +115,7 @@ def _role_rules() -> list[dict]:
         {
             "apiGroups": [""],
             "resources": ["configmaps"],
-            "resourceNames": ["cluster-autoscaler-status"],
+            "resourceNames": ["cluster-autoscaler-status", "cluster-autoscaler-priority-expander"],
             "verbs": ["delete", "get", "update", "watch"],
         },
     ]
