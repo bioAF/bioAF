@@ -10389,27 +10389,42 @@ export interface components {
              * @default
              */
             column_mappings: string;
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_import_csv_api_lab_knowledge_glossary_import_post */
         Body_import_csv_api_lab_knowledge_glossary_import_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_preview_samples_csv_api_experiments__experiment_id__samples_upload_preview_post */
         Body_preview_samples_csv_api_experiments__experiment_id__samples_upload_preview_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_simple_upload_api_files_upload_simple_post */
         Body_simple_upload_api_files_upload_simple_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_upload_document_api_documents_upload_post */
         Body_upload_document_api_documents_upload_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_upload_paper_pdf_endpoint_api_literature_papers_upload_post */
@@ -10420,7 +10435,10 @@ export interface components {
             authors_json?: string | null;
             /** Doi */
             doi?: string | null;
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
             /** Journal */
             journal?: string | null;
@@ -10429,12 +10447,18 @@ export interface components {
         };
         /** Body_upload_pdf_to_paper_endpoint_api_literature_papers__paper_id__upload_pdf_post */
         Body_upload_pdf_to_paper_endpoint_api_literature_papers__paper_id__upload_pdf_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** Body_upload_samples_csv_api_experiments__experiment_id__samples_upload_post */
         Body_upload_samples_csv_api_experiments__experiment_id__samples_upload_post: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /** BucketMetricsResponse */
