@@ -16,6 +16,7 @@ jest.mock("@/hooks/useInfrastructureActions", () => ({
   }),
 }));
 
+import { NOT_SET } from "@/lib/placeholders";
 import { ClusterStatusCard } from "./ClusterStatusCard";
 import type { NodePoolInfo, StackStatus } from "./infrastructureTypes";
 
@@ -48,5 +49,5 @@ test("unknown current nodes show the null marker; observed counts show as number
     <ClusterStatusCard stackStatus={status(null, 0)} clusterConfig={null} configRead={configRead} cloudProvider="aws" onApplied={jest.fn()} />,
   );
   const currents = screen.getAllByText(/^Current:/).map((el) => el.textContent);
-  expect(currents).toEqual(["Current: —", "Current: 0"]);
+  expect(currents).toEqual([`Current: ${NOT_SET}`, "Current: 0"]);
 });
