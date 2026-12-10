@@ -17,7 +17,7 @@ signatures in every case; that is separate follow-on work.
 | Backend to an existing Work Node built before this release | Same | Ubuntu 22.04 OpenSSH 8.9 | `curve25519-sha256` (classical) |
 | Git clone from a new Work Node | Ubuntu 26.04 OpenSSH 10.2 | Your Git server | ML-KEM when the server offers it |
 | Git clone from an existing (22.04) Work Node | OpenSSH 8.9 | Your Git server | `curve25519-sha256`, even if the server offers SNTRUP |
-| Git from Jupyter and RStudio sessions | Notebook image (Ubuntu 26.04, OpenSSH 10.2) | Your Git server | ML-KEM when the server offers it |
+| Git from an RStudio session terminal | Notebook image (Ubuntu 26.04, OpenSSH 10.2) | Your Git server | ML-KEM when the server offers it |
 | Custom-pipeline clone and notebook autocommit | Pinned `alpine/git` (OpenSSH 10.6) | Your Git server | ML-KEM when the server offers it |
 | Administrator to an Ubuntu 26.04 host | Your workstation's OpenSSH | OpenSSH 10.2 | ML-KEM from OpenSSH 10.0+, SNTRUP from 9.0-9.9, classical from older clients |
 
