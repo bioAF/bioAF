@@ -15,13 +15,13 @@
     "@dagrejs/dagre": "^3.1.4",
     "html2canvas": "^1.4.1",
     "jspdf": "^4.2.1",
-    "next": "^16.4.6",
+    "next": "^16.5.0",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-is": "^19.3.1",
     "react-markdown": "^9.1.0",
-    "recharts": "^3.11.2",
+    "recharts": "^3.11.3",
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
