@@ -131,7 +131,7 @@ class KexObserver:
 
     @contextmanager
     def active(self):
-        pkg = logging.getLogger("asyncssh")
+        pkg = asyncssh.logging.logger.logger  # the library's own "asyncssh" stdlib logger
         level, propagate = pkg.level, pkg.propagate
         debug_level = asyncssh.logging.SSHLogger._debug_level
         pkg.addHandler(self._collector)

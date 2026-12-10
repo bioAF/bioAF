@@ -605,21 +605,27 @@ def test_passrole_ownership_is_read_from_the_roles_iam_tag(app, role, service):
     assert not allowed(app, Request("iam:PassRole", _new(role), with_global_tag_only))
 
 
-def test_a_work_node_role_passes_through_an_instance_profile_launch(app):
-    """RunInstances with an instance profile checks PassRole without iam:ResourceTag or iam:PassedToService.
+def test_a_work_node_role_passes_to_ec2_by_its_enforced_namespace(app):
+    """Work Node roles pass to EC2 by role ARN namespace and destination service, never by the role's tags.
 
-    Measured on AWS (us-west-1, 2026-12-10, sts decode-authorization-message of the denied Work Node launch): the
-    context held only aws:* keys plus iam:Path and iam:RoleName, so a StringEquals on either IAM key never matched and
-    every Work Node launch was denied. Where AWS does supply the keys, they must still name this installation and EC2.
+    Measured on AWS (us-west-1, 2026-12-10): the instance-profile launch's PassRole check carried no
+    iam:ResourceTag, so a tag condition denied every Work Node launch. A tag check that is merely optional would
+    fail open, so ownership comes from the /bioaf/ path, which only roles the app creates (under its boundary) use.
     """
-    role = _new("bioaf-work-node-1")
-    measured = {"iam:Path": "/bioaf/", "iam:RoleName": "bioaf-work-node-1"}
-    assert allowed(app, Request("iam:PassRole", role, measured))
-    assert allowed(app, Request("iam:PassRole", role, {**measured, "iam:PassedToService": "ec2.amazonaws.com", **PASS_OWNED}))
+    to_ec2 = {"iam:Path": "/bioaf/", "iam:RoleName": "bioaf-work-node-1", "iam:PassedToService": "ec2.amazonaws.com"}
+    assert allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), to_ec2))
+    # The role's tags play no part.
     other = {"iam:ResourceTag/bioaf:installation": "111111111111-us-west-1"}
-    assert not allowed(app, Request("iam:PassRole", role, {**measured, **other}))
-    assert not allowed(app, Request("iam:PassRole", role, {**measured, "iam:PassedToService": "eks.amazonaws.com"}))
-    assert not allowed(app, Request("iam:PassRole", _new("bioaf-acme-1-cluster"), measured))
+    assert allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), {**to_ec2, **other}))
+    # The destination is enforced: absent or another service is refused.
+    no_service = {k: v for k, v in to_ec2.items() if k != "iam:PassedToService"}
+    assert not allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), no_service))
+    eks = {**to_ec2, "iam:PassedToService": "eks.amazonaws.com"}
+    assert not allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), eks))
+    # Legacy roles outside the /bioaf/ path, and other bioAF roles, are not passed to EC2.
+    legacy = f"arn:aws:iam::{A}:role/bioaf-work-node-1"
+    assert not allowed(app, Request("iam:PassRole", legacy, {**to_ec2, **PASS_OWNED}))
+    assert not allowed(app, Request("iam:PassRole", _new("bioaf-acme-1-cluster"), to_ec2))
 
 
 def test_a_protected_role_cannot_be_passed_by_its_iam_tag(app):

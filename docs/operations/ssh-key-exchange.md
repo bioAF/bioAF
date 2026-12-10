@@ -30,7 +30,7 @@ administrator path. macOS ships `/etc/ssh/crypto.conf`, which puts `ecdh-sha2-ni
 default configuration negotiates that classical exchange with a bioAF host even though its OpenSSH supports ML-KEM.
 To prefer the hybrid exchange for bioAF hosts, add to `~/.ssh/config` (your own settings are read before the system's):
 
-```
+```text
 Host <your bioAF host>
     KexAlgorithms ^mlkem768x25519-sha256
 ```
