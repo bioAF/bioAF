@@ -202,6 +202,8 @@ TIMINGS = {
     "nf-core-registry-refresh": (60, 86400),
     # The notebook gateway port, opened where HTTPS is (plan 03.5A, owner-approved 2026-11-26).
     "notebook-gateway-port": (60, 21600),
+    # Host maintenance admission mirror and readiness (dec-sec step 00; owner approval pending).
+    "host-maintenance-watch": (5, 5),
 }
 
 # Each job's existing error message (the logger.error lines its loop had in app/main.py).
@@ -240,6 +242,8 @@ MESSAGES = {
     "foundation-bucket-guard": "Foundation bucket public-access prevention pass error: %s",
     "nf-core-registry-refresh": "nf-core registry refresh loop error: %s",
     "notebook-gateway-port": "Notebook gateway port reconciliation error: %s",
+    # dec-sec step 00 (owner approval pending).
+    "host-maintenance-watch": "Host maintenance watch error: %s",
 }
 
 
@@ -250,8 +254,9 @@ def test_every_job_keeps_its_timing_and_its_error_message():
     # 31 since the SLURM job-status-sync poll was retired (plan 03C, owner-approved 2026-11-24); 32 with
     # the notebook gateway port reconciliation (plan 03.5A, owner-approved 2026-11-26); 33 with the
     # foundation bucket public-access guard moved off the startup path (plan 04A, owner-approved 2026-11-28);
-    # 34 with Lab Document digests on their own schedule (owner-approved 2026-12-02).
-    assert len(jobs.PERIODIC_JOBS) == 34
+    # 34 with Lab Document digests on their own schedule (owner-approved 2026-12-02); 35 with the host
+    # maintenance watch (dec-sec step 00; owner approval pending).
+    assert len(jobs.PERIODIC_JOBS) == 35
 
 
 async def test_the_plot_archive_backfill_runs_once_per_job_lifetime(monkeypatch, session):

@@ -1,0 +1,68 @@
+CONNECTED(00000003)
+---
+Certificate chain
+ 0 s:CN=probe.test
+   i:CN=bioaf test CA
+   a:PKEY: EC, (prime256v1); sigalg: ecdsa-with-SHA256
+   v:NotBefore: Dec  8 19:39:54 2026 GMT; NotAfter: Dec  9 19:39:54 2026 GMT
+---
+Server certificate
+-----BEGIN CERTIFICATE-----
+MIIBiDCCAS6gAwIBAgIUcZnYRy9RVoMwCv3hc2LCMUqVVscwCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNYmlvYWYgdGVzdCBDQTAeFw0yNjEyMDgxOTM5NTRaFw0yNjEy
+MDkxOTM5NTRaMBUxEzARBgNVBAMMCnByb2JlLnRlc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAARIfNBIe+3cwhowsPBi/8QK1RaS+59uNRD1SdD/RiXZhXv0zcSC
+lcHak4oDYNleRVOqbvmBy3zhsK1/FkRCiyBpo1kwVzAVBgNVHREEDjAMggpwcm9i
+ZS50ZXN0MB0GA1UdDgQWBBRQuYgTNj6PkEW9XIRBBmIBD6jiDTAfBgNVHSMEGDAW
+gBQK84BewgsiN/7YKOu8k42/ZW0nZjAKBggqhkjOPQQDAgNIADBFAiEA34jZNrbB
+qcHpTc7b311mbcm4ZNRdHKgHn0ftwRaL+E4CIANtfUHFVehAw/Sqyk9BmKlVb71x
+eXJdogrgLClRoFrs
+-----END CERTIFICATE-----
+subject=CN=probe.test
+issuer=CN=bioaf test CA
+---
+No client certificate CA names sent
+Peer signing digest: SHA256
+Peer signature type: ecdsa_secp256r1_sha256
+Peer Temp Key: X25519, 253 bits
+---
+SSL handshake has read 872 bytes and written 303 bytes
+Verification: OK
+Verified peername: probe.test
+---
+New, TLSv1.2, Cipher is ECDHE-ECDSA-AES256-GCM-SHA384
+Protocol: TLSv1.2
+Server public key is 256 bit
+Secure Renegotiation IS supported
+Compression: NONE
+Expansion: NONE
+No ALPN negotiated
+SSL-Session:
+    Protocol  : TLSv1.2
+    Cipher    : ECDHE-ECDSA-AES256-GCM-SHA384
+    Session-ID: REDACTED
+    Session-ID-ctx: 
+    Master-Key: REDACTED
+    PSK identity: None
+    PSK identity hint: None
+    SRP username: None
+    TLS session ticket lifetime hint: 300 (seconds)
+    TLS session ticket:
+    0000 - REDACTED
+    0010 - REDACTED
+    0020 - REDACTED
+    0030 - REDACTED
+    0040 - REDACTED
+    0050 - REDACTED
+    0060 - REDACTED
+    0070 - REDACTED
+    0080 - REDACTED
+    0090 - REDACTED
+    00a0 - REDACTED
+    00b0 - REDACTED
+
+    Start Time: 1796758797
+    Timeout   : 7200 (sec)
+    Verify return code: 0 (ok)
+    Extended master secret: yes
+---

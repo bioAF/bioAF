@@ -1242,6 +1242,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         if self.is_local:
             raise refused
         try:
+            # The notebook gateway loads adapters at start, before compute exists on a new installation; read
+            # the cluster now if none is recorded yet (a database read only while the endpoint is missing).
+            await self._gke.load_cluster_config()
             core = self._get_k8s_core_client()
             pod = await asyncio.to_thread(
                 core.read_namespaced_pod,

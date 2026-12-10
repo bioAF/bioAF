@@ -4,9 +4,10 @@
 #
 # The host's python3 (not the backend container's) runs ./bioaf's JSON parsing, deployment locks and
 # records, the update agent's trigger and status I/O (scripts/update_host_io.py) and version lookups.
-# The minimum is the oldest python3 the supported Linux hosts ship: the installers launch Ubuntu 22.04
-# (Python 3.10). Code that runs on the host must keep to 3.10 syntax and standard library; tomllib (3.11)
-# is used only where a shell fallback exists.
+# The minimum is the oldest python3 the supported Linux hosts ship: the installers launch Ubuntu 26.04,
+# but existing hosts still run Ubuntu 22.04 (Python 3.10) until they are upgraded in place. Code that
+# runs on the host must keep to 3.10 syntax and standard library; tomllib (3.11) is used only where a
+# shell fallback exists.
 
 BIOAF_HOST_PYTHON_MIN="3.10"
 

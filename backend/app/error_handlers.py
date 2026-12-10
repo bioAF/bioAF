@@ -42,6 +42,13 @@ async def owner_paused_handler(request: Request, exc: OwnerPaused) -> JSONRespon
     )
 
 
+async def maintenance_admission_handler(request: Request, exc: Exception) -> JSONResponse:
+    """New work refused while host maintenance prepares or runs: nothing was written or started."""
+    from app.services.host_maintenance_admission import REFUSAL
+
+    return JSONResponse(status_code=503, content={"detail": REFUSAL}, headers={"Retry-After": "300"})
+
+
 def register_error_handlers(app: FastAPI) -> None:
     """Register the shared domain-error handler on ``app``.
 
@@ -51,3 +58,6 @@ def register_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(DomainError, domain_error_handler)
     app.add_exception_handler(OwnerClosed, owner_closed_handler)
     app.add_exception_handler(OwnerPaused, owner_paused_handler)
+    from app.services.host_maintenance_admission import MaintenanceAdmissionClosed
+
+    app.add_exception_handler(MaintenanceAdmissionClosed, maintenance_admission_handler)
