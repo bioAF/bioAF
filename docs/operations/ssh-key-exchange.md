@@ -19,11 +19,23 @@ signatures in every case; that is separate follow-on work.
 | Git clone from an existing (22.04) Work Node | OpenSSH 8.9 | Your Git server | `curve25519-sha256`, even if the server offers SNTRUP |
 | Git from an RStudio session terminal | Notebook image (Ubuntu 26.04, OpenSSH 10.2) | Your Git server | ML-KEM when the server offers it |
 | Custom-pipeline clone and notebook autocommit | Pinned `alpine/git` (OpenSSH 10.6) | Your Git server | ML-KEM when the server offers it |
-| Administrator to an Ubuntu 26.04 host | Your workstation's OpenSSH | OpenSSH 10.2 | ML-KEM from OpenSSH 10.0+, SNTRUP from 9.0-9.9, classical from older clients |
+| Administrator to an Ubuntu 26.04 host | Your workstation's OpenSSH | OpenSSH 10.2 | With OpenSSH's own defaults: ML-KEM from 10.0+, SNTRUP from 9.0-9.9, classical from older clients. Your client's configuration can change this (macOS: see below) |
 
 The backend's AsyncSSH has no SNTRUP (that would need liboqs, which bioAF does not install). A server that offers
 only SNTRUP is refused rather than weakened; no bioAF-managed server is configured that way. bioAF sets no SSH key
 exchange anywhere: all of these are library and distribution defaults.
+
+The SSH client chooses among the algorithms both sides offer, so the workstation's configuration decides the
+administrator path. macOS ships `/etc/ssh/crypto.conf`, which puts `ecdh-sha2-nistp256` first: a Mac with its
+default configuration negotiates that classical exchange with a bioAF host even though its OpenSSH supports ML-KEM.
+To prefer the hybrid exchange for bioAF hosts, add to `~/.ssh/config` (your own settings are read before the system's):
+
+```
+Host <your bioAF host>
+    KexAlgorithms ^mlkem768x25519-sha256
+```
+
+Then `ssh -G <your bioAF host> | grep kexalgorithms` lists `mlkem768x25519-sha256` first.
 
 GitHub's SSH servers decide what Git clones to GitHub negotiate. A custom Git server negotiates whatever it supports;
 bioAF does not certify custom servers, custom Work Node images or operator workstations.
@@ -69,7 +81,9 @@ provider call is stuck. The probe makes one
 connection and changes nothing on the node; it observes AsyncSSH's own debug record for that one process only.
 
 For the administrator path, run the [cryptography diagnostics](crypto-diagnostics.md) `--ssh-target` option from
-your workstation, or `ssh -v <host> true 2>&1 | grep 'kex: algorithm'` after a successful login.
+your workstation, or `ssh -v <host> true 2>&1 | grep 'kex: algorithm'` after a successful login. The diagnostics
+command runs `ssh -F /dev/null`, so it reports what OpenSSH's own defaults negotiate, not your configuration; the
+`ssh -v` check shows what your configured client negotiates.
 
 ## Recovery
 

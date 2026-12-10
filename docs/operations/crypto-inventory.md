@@ -58,8 +58,10 @@ path remain unmeasured live.
   Work Node negotiate ML-KEM with an OpenSSH 10.0 Git server; a 22.04 Work Node negotiates `curve25519-sha256` even
   though the server offers SNTRUP (OpenSSH 8.9 prefers curve25519). Strict host verification refuses a wrong key.
 - Administrator SSH (`tests/shell/test_ssh_admin_host.bats`): an Ubuntu 26.04 host with the installer's policy
-  negotiates ML-KEM with OpenSSH 10.0+ clients (macOS OpenSSH 10.2p1, Ubuntu 26.04), SNTRUP with Ubuntu 24.04, and
-  `curve25519-sha256` with Ubuntu 22.04 clients.
+  negotiates ML-KEM with OpenSSH 10.0+ clients using OpenSSH's own defaults (macOS OpenSSH 10.2p1 with `-F /dev/null`,
+  Ubuntu 26.04), SNTRUP with Ubuntu 24.04, and `curve25519-sha256` with Ubuntu 22.04 clients. Measured live (GCP and
+  AWS Installations): a Mac with its default configuration negotiates `ecdh-sha2-nistp256`, because macOS
+  `/etc/ssh/crypto.conf` puts it first; [SSH key exchange](ssh-key-exchange.md) gives the client setting.
 
 ## Ingress and internal hops
 

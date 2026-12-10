@@ -57,7 +57,7 @@ teardown_file() {
     [[ "$output" == *BIOAF_ADMIN_POLICY=applied* ]] || { echo "$output"; return 1; }
 }
 
-@test "this workstation's OpenSSH reaches the host with the key exchange its version prefers and the pinned host key" {
+@test "this workstation's OpenSSH, with its built-in defaults (ssh -F /dev/null), reaches the host with the key exchange its version prefers and the pinned host key" {
     local work="$CRYPTO_WORK/client"
     mkdir -p "$work" && cp "$CRYPTO_ADMIN_KEYS/admin_ed25519" "$work/id" && chmod 600 "$work/id"
     run crypto_deadline 60 python3 -I "$REPO/scripts/security/crypto_diagnostics.py" --ssh-target "127.0.0.1:$CRYPTO_HOST_PORT" \
