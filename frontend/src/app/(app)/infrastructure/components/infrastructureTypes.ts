@@ -32,7 +32,10 @@ export interface NodePoolInfo {
   machine_type: string;
   min_nodes: number;
   max_nodes: number;
-  current_nodes: number;
+  /** Nodes observed running; null when they could not be read. */
+  current_nodes: number | null;
+  /** The provider's target size, where it reports one (EKS); never shown as the running count. */
+  desired_nodes?: number | null;
   spot: boolean;
   status: string;
 }
@@ -40,7 +43,7 @@ export interface NodePoolInfo {
 export interface ClusterInfo {
   cluster_name: string;
   status: string;
-  node_count: number;
+  node_count: number | null;
   pipeline_pool: NodePoolInfo;
   interactive_pool: NodePoolInfo;
 }

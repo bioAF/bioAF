@@ -36,8 +36,18 @@ def test_peering_routes_and_sync_group_exist_only_when_the_app_vpc_is_known():
 
 def test_routes_are_added_both_ways_without_replacing_existing_routes():
     main = _main()
-    assert 'resource "aws_route" "compute_to_app"' in main
-    assert "destination_cidr_block    = data.aws_vpc.app[0].cidr_block" in main
+    # The compute route table owns its routes inline (authoritative), so the return route to the application VPC
+    # is one of them: a separate aws_route on that table was deleted by the table's next apply (live AWS,
+    # 2026-12-10: the retry deploy's DeleteRoute cut the backend off from the private EKS endpoint).
+    table = re.search(r'resource "aws_route_table" "public" \{(.*?)\n\}', main, re.S).group(1)
+    peer = re.search(r'dynamic "route" \{(.*?)\n  \}', table, re.S).group(1)
+    assert "for_each = local.backend_sync_private ? [1] : []" in peer
+    assert "cidr_block                = data.aws_vpc.app[0].cidr_block" in peer
+    assert "vpc_peering_connection_id = aws_vpc_peering_connection.app[0].id" in peer
+    assert not re.search(r'resource "aws_route" "\w+" \{[^}]*route_table_id\s*=\s*aws_route_table\.public\.id', main)
+    # Existing installations: Terraform forgets the old separate route without deleting it; the inline set adopts it.
+    removed = re.search(r"removed \{(.*?)\n\}", main, re.S).group(1)
+    assert "from = aws_route.compute_to_app" in removed and "destroy = false" in removed
     assert 'resource "aws_route" "app_to_compute"' in main
     assert "destination_cidr_block    = aws_vpc.this.cidr_block" in main
     # Only explicit peer routes: the default internet routes are left alone.

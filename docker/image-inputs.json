@@ -345,11 +345,26 @@
       "binary_sha256": "cfd38917750908c5ad3cca31c411fd532592fbb38cff2fbf1a135c9d9ba4c96c",
       "kind": "build-step",
       "consumers": [
-        "backend/app/services/environment_build_service.py"
+        "backend/app/adapters/image_build/gcp.py"
       ],
       "support_horizon": "Moves with the packer download; its /bin/packer is the signed release binary (hash checked at review)",
       "status": "interim",
       "status_reason": "Carries the packer download's GO-2026-5932 residual (see that entry)."
+    },
+    {
+      "name": "alpine-git",
+      "reference": "alpine/git:v2.56.1@sha256:e4b3f90659bd0bb4f68a3ebbefe976ec5d7b65e9299ec7f11448ecb876b719ec",
+      "amd64_digest": "sha256:ce087d67decd00fb9a8c9207b963500de6bd89f590104ea4eb58e0cd1fff07dc",
+      "source_owner": "alpine/git (Docker Hub, community-maintained)",
+      "version": "git 2.56.1, OpenSSH 10.6p2, Alpine 3.25.0",
+      "kind": "helper",
+      "consumers": [
+        "backend/app/platform/git_trust.py",
+        "tests/shell/fixtures/crypto/images/alpine-git.ref"
+      ],
+      "support_horizon": "Moves with Alpine and git releases; refresh with the image-input review cadence",
+      "status": "pinned",
+      "role": "Git over SSH for notebook git-autocommit sidecars and custom-pipeline clone init containers (strict known_hosts); its OpenSSH prefers mlkem768x25519-sha256."
     }
   ],
   "downloads": [
@@ -396,7 +411,7 @@
       "evidence": "docker/executable-evidence/packer-plugin-googlecompute.json",
       "verification": "Required at exactly this version; packer init installs it and the Cloud Build checks the installed binary's recorded hash before packer build",
       "consumers": [
-        "backend/app/services/environment_build_service.py"
+        "backend/app/adapters/image_build/gcp.py"
       ],
       "support_horizon": "Refreshed with Packer by review",
       "status": "interim",
@@ -473,7 +488,7 @@
     {
       "name": "pipeline-helper-images",
       "consumer": "backend/app/services/custom_pipeline_service.py, backend/app/adapters/job_specs.py, backend/app/adapters/notebooks/kubernetes.py",
-      "detail": "alpine:3.19 and alpine/git helper images for custom pipelines and notebook git clones are outside plan 05's owners and stay as they are."
+      "detail": "alpine:3.19 helper images for custom pipelines and job specs are outside plan 05's owners and stay as they are. The alpine/git client is pinned (alpine-git, dec-sec step 03)."
     }
   ]
 }

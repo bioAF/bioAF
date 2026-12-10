@@ -26,7 +26,7 @@ from app.platform.shell_args import ShellExpr, safe_relative_path, shell_word
 from app.platform.notebook_jupyter_auth import JUPYTER_CONFIG_DIR, JUPYTER_CONFIG_KEY, JUPYTER_GATEWAY_CONFIG
 from app.adapters.base import NotebookProvider
 from app.adapters.capabilities import ProviderCapabilities
-from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header
+from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call, k8s_exec
 from app.adapters.kubernetes.service_account import ensure_service_account_annotations
 from app.adapters.session_status import update_compute_session
 from app.exceptions import ConnectionTargetInvalidError, ValidationError
@@ -101,7 +101,7 @@ def notebook_pod_name(session_id) -> str:
 
 
 from app.adapters.notebooks.readiness import INTERACTIVE_SESSION_TYPES  # noqa: E402
-from app.platform.git_trust import github_known_hosts  # noqa: E402
+from app.platform.git_trust import GIT_CLIENT_IMAGE, github_known_hosts  # noqa: E402
 
 
 def _config_text(value) -> str:
@@ -434,14 +434,12 @@ class KubernetesNotebookProvider(NotebookProvider):
         """Exec a gsutil rsync inside the running pod to persist its home dir to GCS."""
         if self.is_local:
             return
-        from kubernetes.stream import stream
-
         from app.adapters.registry import get_storage_adapter
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         sync_cmd = get_storage_adapter().sync_out_command(local_dir, gcs_prefix)
         logger.info("Syncing session data to GCS from pod %s", pod_name)
-        stream(
+        await k8s_exec(
             core_client.connect_get_namespaced_pod_exec,
             name=pod_name,
             namespace=namespace,
@@ -450,6 +448,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             stdin=False,
             stdout=True,
             tty=False,
+            timeout=60,
         )
         logger.info("GCS sync complete for pod %s", pod_name)
 
@@ -493,32 +492,33 @@ class KubernetesNotebookProvider(NotebookProvider):
         # was configured.
         if self._namespace_ready:
             if gcp_sa_email:
-                core_v1 = self._get_k8s_core_client()
-                self._patch_sa_annotation(core_v1, namespace, gcp_sa_email)
+                core_v1 = await k8s_call(self._get_k8s_core_client)
+                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
             return
 
-        core_v1 = self._get_k8s_core_client()
-        rbac_v1 = self._get_k8s_rbac_client()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
 
         try:
-            core_v1.read_namespace(name=namespace)
+            await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
             # Patch the SA annotation in case it was created before WI was configured
             if gcp_sa_email:
-                self._patch_sa_annotation(core_v1, namespace, gcp_sa_email)
+                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
             self._namespace_ready = True
             return
         except ApiException as e:
             if e.status != 404:
                 raise
 
-        core_v1.create_namespace(
+        await k8s_call(
+            core_v1.create_namespace,
             body=client.V1Namespace(
                 metadata=client.V1ObjectMeta(
                     name=namespace,
                     labels={"bioaf.io/managed": "true"},
                 )
-            )
+            ),
         )
         logger.info("Created namespace %s", namespace)
 
@@ -526,7 +526,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         # Identity today); empty when no SA email is configured.
         sa_annotations = self._pod_identity.pod_identity_annotations(gcp_sa_email)
 
-        core_v1.create_namespaced_service_account(
+        await k8s_call(
+            core_v1.create_namespaced_service_account,
             namespace=namespace,
             body=client.V1ServiceAccount(
                 metadata=client.V1ObjectMeta(
@@ -538,7 +539,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         )
         logger.info("Created service account bioaf-notebook-runner in %s", namespace)
 
-        rbac_v1.create_namespaced_role_binding(
+        await k8s_call(
+            rbac_v1.create_namespaced_role_binding,
             namespace=namespace,
             body=client.V1RoleBinding(
                 metadata=client.V1ObjectMeta(
@@ -962,7 +964,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             containers.append(
                 {
                     "name": "git-autocommit",
-                    "image": "alpine/git",
+                    "image": GIT_CLIENT_IMAGE,
                     "command": ["/bin/sh", "-c", autocommit_script],
                     "volumeMounts": [{"name": "home", "mountPath": home_dir}],
                 }
@@ -1069,7 +1071,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         await self.ensure_notebook_namespace(namespace, gcp_sa_email=session_spec.get("notebook_runner_sa_email", ""))
 
         # Ensure GCS credentials secret exists for bucket access
-        has_gcs_secret = self._ensure_gcs_secret(namespace)
+        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace)
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
         gcs_home_prefix = pod_manifest.pop("_gcs_home_prefix")
@@ -1089,10 +1091,11 @@ class KubernetesNotebookProvider(NotebookProvider):
         else:
             container_port = 8787
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
         if secret_name:
-            core_client.create_namespaced_secret(
+            await k8s_call(
+                core_client.create_namespaced_secret,
                 namespace=namespace,
                 body={
                     "apiVersion": "v1",
@@ -1106,11 +1109,11 @@ class KubernetesNotebookProvider(NotebookProvider):
                 },
             )
         try:
-            created_pod = core_client.create_namespaced_pod(namespace=namespace, body=pod_manifest)
+            created_pod = await k8s_call(core_client.create_namespaced_pod, namespace=namespace, body=pod_manifest)
         except Exception:
             if secret_name:
                 try:
-                    core_client.delete_namespaced_secret(name=secret_name, namespace=namespace)
+                    await k8s_call(core_client.delete_namespaced_secret, name=secret_name, namespace=namespace)
                 except Exception:
                     logger.warning("Could not remove access secret for session %s after a failed launch", session_id)
             raise
@@ -1119,7 +1122,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         if secret_name and isinstance(pod_uid, str):
             # Owned by the Pod: Kubernetes deletes the Secret with it.
             try:
-                core_client.patch_namespaced_secret(
+                await k8s_call(
+                    core_client.patch_namespaced_secret,
                     name=secret_name,
                     namespace=namespace,
                     body={
@@ -1157,7 +1161,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 },
             }
             try:
-                core_client.create_namespaced_service(namespace=namespace, body=service_manifest)
+                await k8s_call(core_client.create_namespaced_service, namespace=namespace, body=service_manifest)
             except Exception:
                 # The pod was accepted; release it rather than leave it holding a node.
                 logger.exception("Creating service %s failed; releasing pod %s", service_name, pod_name)
@@ -1245,7 +1249,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             # The notebook gateway loads adapters at start, before compute exists on a new installation; read
             # the cluster now if none is recorded yet (a database read only while the endpoint is missing).
             await self._gke.load_cluster_config()
-            core = self._get_k8s_core_client()
+            core = await k8s_call(self._get_k8s_core_client)
             pod = await asyncio.to_thread(
                 core.read_namespaced_pod,
                 workload.pod_name,
@@ -1275,7 +1279,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         if self.is_local:
             return {}
-        core = self._get_k8s_core_client()
+        core = await k8s_call(self._get_k8s_core_client)
 
         def read() -> dict[int, list[str]]:
             found: dict[int, list[str]] = {}
@@ -1326,7 +1330,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         """Delete the session's pod and Service, each verified and independently; see lifecycle."""
         from app.adapters.notebooks.lifecycle import release_workload
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         return await asyncio.to_thread(release_workload, core_client, workload)
 
     async def _update_session_in_db(
@@ -1368,11 +1372,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         work to save, and exec into a pod that never started only fails. An interactive session
         whose owner is given is released through the verified path and reports the outcome.
         """
-        from kubernetes.stream import stream
-
         from app.adapters.notebooks.lifecycle import pod_ownership
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         pod_name_for_exec = pod_name if ran else ""
         if workload is not None:
             pod_name, namespace = workload.pod_name, workload.namespace
@@ -1416,7 +1418,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     '  echo "GIT_HASH=$HASH"; '
                     "fi",
                 ]
-                result = stream(
+                result = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
@@ -1426,6 +1428,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     stdin=False,
                     stdout=True,
                     tty=False,
+                    timeout=60,
                 )
                 if result:
                     for line in str(result).split("\n"):
@@ -1468,7 +1471,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 auth = home_storage.cli_auth_command(key)
                 auth_prefix = f"if [ -f {shell_word(key)} ]; then {auth}; fi; " if auth else ""
                 home_shell = auth_prefix + (sync_cmd[-1] if sync_cmd[:2] == ["/bin/sh", "-c"] else shlex.join(sync_cmd))
-                output = stream(
+                output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
@@ -1478,6 +1481,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     stdin=False,
                     stdout=True,
                     tty=False,
+                    timeout=60,
                 )
                 require_clean_exit(output, "home directory sync")
                 logger.info("GCS sync-out complete for pod %s", pod_name)
@@ -1523,7 +1527,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 # its inner command inside the empty-dir guard + auth prefix.
                 sync_inner = storage_adapter.sync_out_command("/outputs", gcs_output_prefix)[-1]
                 outputs_shell = f'{_auth_prefix}if [ -d /outputs ] && [ "$(ls -A /outputs)" ]; then {sync_inner}; fi'
-                output = stream(
+                output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
@@ -1533,7 +1537,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     stdin=False,
                     stdout=True,
                     tty=False,
-                    _request_timeout=1800,
+                    timeout=1800,
                 )
                 require_clean_exit(output, "outputs sync")
                 logger.info("Outputs sync complete for pod %s", pod_name)
@@ -1553,7 +1557,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     "-type f "
                     f"-exec sh -c {shell_word(f'for f do {copy_each}; done')} sh {{}} +"
                 )
-                stream(
+                await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
@@ -1563,7 +1567,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     stdin=False,
                     stdout=True,
                     tty=False,
-                    _request_timeout=300,
+                    timeout=300,
                 )
                 logger.info("Script capture complete for pod %s", pod_name)
             except Exception as e:
@@ -1578,7 +1582,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     from app.adapters.notebooks.gcs_sync import parse_gsutil_ls_output
 
                     list_shell = f"{_auth_prefix}gsutil ls -l -r {shell_word(list_prefix)}** 2>/dev/null || true"
-                    raw_output = stream(
+                    raw_output = await k8s_exec(
                         core_client.connect_get_namespaced_pod_exec,
                         name=pod_name,
                         namespace=namespace,
@@ -1588,7 +1592,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                         stdin=False,
                         stdout=True,
                         tty=False,
-                        _request_timeout=60,
+                        timeout=60,
                     )
                     if raw_output:
                         output_files = parse_gsutil_ls_output(str(raw_output))
@@ -1629,7 +1633,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         # Delete pod (headless runs and callers that do not name the owner)
         try:
-            core_client.delete_namespaced_pod(name=pod_name, namespace=namespace)
+            await k8s_call(core_client.delete_namespaced_pod, name=pod_name, namespace=namespace)
             logger.info("Deleted pod %s", pod_name)
         except Exception as e:
             logger.warning("Failed to delete pod %s: %s", pod_name, e)
@@ -1641,7 +1645,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         if session_type != "headless":
             service_name = f"bioaf-notebook-svc-{session_id}"
             try:
-                core_client.delete_namespaced_service(name=service_name, namespace=namespace)
+                await k8s_call(core_client.delete_namespaced_service, name=service_name, namespace=namespace)
                 logger.info("Deleted notebook service")
             except Exception:
                 logger.exception("Failed to delete notebook service")
@@ -1679,14 +1683,14 @@ class KubernetesNotebookProvider(NotebookProvider):
         URL so callers read access_url off the normalized SessionStatus rather
         than reaching into the K8s client themselves.
         """
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         if session_type in INTERACTIVE_SESSION_TYPES:
             return await asyncio.to_thread(
                 self._interactive_status, core_client, session_id, pod_name, namespace, session_type, workload
             )
 
         try:
-            pod = core_client.read_namespaced_pod(name=pod_name, namespace=namespace)
+            pod = await k8s_call(core_client.read_namespaced_pod, name=pod_name, namespace=namespace)
         except Exception:
             return {
                 "session_id": session_id,
@@ -1731,7 +1735,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         # builds K8s service URLs itself. Headless runs have no Service, so skip it.
         if status in ("running", "starting") and not is_headless:
             container_port = 8888 if session_type == "jupyter" else 8787
-            url = self._resolve_service_url(f"bioaf-notebook-svc-{session_id}", namespace, container_port)
+            url = await k8s_call(
+                self._resolve_service_url, f"bioaf-notebook-svc-{session_id}", namespace, container_port
+            )
             if url:
                 result["access_url"] = url
 
@@ -1905,14 +1911,15 @@ class KubernetesNotebookProvider(NotebookProvider):
 
     async def _k8s_list_sessions(self, filters: dict | None = None) -> list[dict]:
         """List notebook pods in the namespace."""
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         namespace = DEFAULT_NOTEBOOK_NAMESPACE
 
         label_selector = "bioaf.io/pool=interactive"
         if filters and "session_type" in filters:
             label_selector += f",bioaf.io/type={filters['session_type']}"
 
-        pod_list = core_client.list_namespaced_pod(
+        pod_list = await k8s_call(
+            core_client.list_namespaced_pod,
             namespace=namespace,
             label_selector=label_selector,
         )

@@ -16,23 +16,47 @@ applier without exempting a service module.
 
 from __future__ import annotations
 
+import re
+
 # kube-system is where cluster-critical addons live; the CA must run there to
 # carry the system-cluster-critical priority class and survive node pressure.
 NAMESPACE = "kube-system"
 SERVICE_ACCOUNT = "cluster-autoscaler"
 
-# Pin the CA image to the cluster's Kubernetes minor (EKS default 1.31 -> CA
-# v1.31.x). The CA project ships one release train per k8s minor; mismatches are
-# unsupported. Override via the cluster_autoscaler_image platform_config key if
-# the EKS version is bumped (keep this in lockstep with the module's
-# kubernetes_version default in terraform/aws/modules/compute/variables.tf).
-DEFAULT_IMAGE = "registry.k8s.io/autoscaling/cluster-autoscaler:v1.31.1"
+# The CA project ships one release train per Kubernetes minor; a mismatched minor is unsupported. The image is chosen
+# from the running cluster's reported version (an existing cluster keeps its version when the default moves, see
+# terraform/aws/modules/compute: ignore_changes on the cluster version). DEFAULT_IMAGE matches the module's
+# kubernetes_version default and is used when the cluster's version cannot be read or has no pin here. Override with
+# the cluster_autoscaler_image platform_config key.
+AUTOSCALER_IMAGES: dict[int, str] = {
+    32: "registry.k8s.io/autoscaling/cluster-autoscaler:v1.32.7",
+    33: "registry.k8s.io/autoscaling/cluster-autoscaler:v1.33.6",
+    34: "registry.k8s.io/autoscaling/cluster-autoscaler:v1.34.6",
+    35: "registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.3",
+    36: "registry.k8s.io/autoscaling/cluster-autoscaler:v1.36.2",
+    37: "registry.k8s.io/autoscaling/cluster-autoscaler:v1.37.0",
+}
+DEFAULT_IMAGE = AUTOSCALER_IMAGES[36]
+
+_GIT_VERSION = re.compile(r"^v1\.(\d+)\.")
+
+
+class AutoscalerVersionUnknown(RuntimeError):
+    """The cluster's Kubernetes version could not be matched to a pinned Cluster Autoscaler release."""
+
+
+def autoscaler_image_for(git_version: str | None) -> str | None:
+    """The pinned CA image for a cluster's reported ``gitVersion`` (e.g. ``v1.36.2-eks-1a2b``), or None."""
+    match = _GIT_VERSION.match(git_version or "")
+    return AUTOSCALER_IMAGES.get(int(match.group(1))) if match else None
+
 
 _LABELS = {"app": "cluster-autoscaler", "bioaf.io/managed": "true"}
 
 
 def _cluster_role_rules() -> list[dict]:
-    """The canonical Cluster Autoscaler ClusterRole rules (upstream parity)."""
+    """The Cluster Autoscaler ClusterRole rules: the upstream AWS release manifest's, as of 1.36.2/1.37.0 (a superset of
+    what releases 1.32-1.35 grant, so one rule set serves every pinned image)."""
     return [
         {"apiGroups": [""], "resources": ["events", "endpoints"], "verbs": ["create", "patch"]},
         {"apiGroups": [""], "resources": ["pods/eviction"], "verbs": ["create"]},
@@ -64,8 +88,13 @@ def _cluster_role_rules() -> list[dict]:
             "verbs": ["watch", "list", "get"],
         },
         {
+            "apiGroups": ["resource.k8s.io"],
+            "resources": ["deviceclasses", "resourceslices", "resourceclaims"],
+            "verbs": ["watch", "list", "get"],
+        },
+        {
             "apiGroups": ["storage.k8s.io"],
-            "resources": ["storageclasses", "csinodes", "csidrivers", "csistoragecapacities"],
+            "resources": ["storageclasses", "csinodes", "csidrivers", "csistoragecapacities", "volumeattachments"],
             "verbs": ["watch", "list", "get"],
         },
         {"apiGroups": ["batch", "extensions"], "resources": ["jobs"], "verbs": ["get", "list", "watch", "patch"]},
@@ -86,7 +115,7 @@ def _role_rules() -> list[dict]:
         {
             "apiGroups": [""],
             "resources": ["configmaps"],
-            "resourceNames": ["cluster-autoscaler-status"],
+            "resourceNames": ["cluster-autoscaler-status", "cluster-autoscaler-priority-expander"],
             "verbs": ["delete", "get", "update", "watch"],
         },
     ]

@@ -213,12 +213,68 @@ crypto_build_sshd() {
     mapfile -t labels < <(crypto_labels)
     docker build -q --no-cache --platform linux/amd64 "${labels[@]}" -t "$tag" - >/dev/null <<EOF || return 1
 FROM $(crypto_image tls-probe-client)
-RUN apt-get update -qq \
+RUN apt-get -o Acquire::Retries=5 update -qq \
     && apt-get install -y -qq --no-install-recommends openssh-server=$CRYPTO_OPENSSH_VERSION openssh-client=$CRYPTO_OPENSSH_VERSION \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m probe && usermod -p '*' probe && mkdir -p /run/sshd
 EOF
     echo "$tag"
+}
+
+# crypto_build_git_server: a fresh image (never cached) from the SSH fixture image with Debian's git and an account
+# "git", for Git over SSH. Prints the image reference.
+crypto_build_git_server() {
+    local base labels=() tag="bioaf-crypto-git:$CRYPTO_RUN_ID"
+    base="$(crypto_build_sshd)" || return 1
+    mapfile -t labels < <(crypto_labels)
+    docker build -q --no-cache --platform linux/amd64 "${labels[@]}" -t "$tag" - >/dev/null <<EOF || return 1
+FROM $base
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git && rm -rf /var/lib/apt/lists/* \
+    && useradd -m git && usermod -p '*' git
+EOF
+    echo "$tag"
+}
+
+# crypto_build_backend <repo>: the backend serving image (docker/Dockerfile.backend, default target) built from the
+# checkout for linux/amd64, as a release builds it. Layers may come from Docker's build cache (same locked inputs);
+# the tag and labels are this run's, so the run's end removes it. Prints the image reference.
+crypto_build_backend() {
+    local repo="$1" labels=() tag="bioaf-crypto-backend:$CRYPTO_RUN_ID"
+    mapfile -t labels < <(crypto_labels)
+    docker build -q --platform linux/amd64 "${labels[@]}" --target serving -f "$repo/docker/Dockerfile.backend" \
+        -t "$tag" "$repo/backend" >/dev/null || return 1
+    echo "$tag"
+}
+
+# crypto_build_ubuntu_node <ubuntu-22.04|ubuntu-26.04>: a fresh image (never cached) from the pinned Ubuntu base with
+# the distribution's openssh-server and git, as the Work Node Packer templates install them. A stand-in for the
+# Work Node image's SSH server, not the cloud image itself. Prints the image reference.
+crypto_build_ubuntu_node() {
+    local base="$1" labels=() tag="bioaf-crypto-node-$1:$CRYPTO_RUN_ID"
+    mapfile -t labels < <(crypto_labels)
+    docker build -q --no-cache --platform linux/amd64 "${labels[@]}" -t "$tag" - >/dev/null <<EOF || return 1
+FROM $(crypto_image "$base")
+RUN apt-get -o Acquire::Retries=5 update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends openssh-server git \
+    && rm -rf /var/lib/apt/lists/* && mkdir -p /run/sshd
+EOF
+    echo "$tag"
+}
+
+# crypto_remove_image_ref <reference>: remove one image a run pulled and prove it is gone. Absence counts only when
+# Docker says the image does not exist; any other inspection failure leaves the cleanup unverified and fails.
+crypto_remove_image_ref() {
+    local ref="$1" err
+    docker image rm "$ref" >/dev/null 2>&1 || true
+    if err="$(docker image inspect --format '{{.Id}}' "$ref" 2>&1 >/dev/null)"; then
+        echo "Image $ref was not removed." >&2
+        return 1
+    fi
+    case "$err" in
+        *"No such image"* | *"no such image"*) return 0 ;;
+    esac
+    echo "Cleanup of image $ref is unverified: Docker could not inspect it." >&2
+    return 1
 }
 
 crypto_fixture_end() {

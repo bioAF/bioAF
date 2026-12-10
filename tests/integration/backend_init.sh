@@ -150,7 +150,7 @@ new_key=$(python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom
 as_root "old=\$(sed -n 's/^BIOAF_ENCRYPTION_KEYS=//p' /h/docker/.env | tail -1); printf 'BIOAF_ENCRYPTION_KEYS=%s,%s\n' '$new_key' \"\$old\" >> /h/docker/.env"
 rc=0; init prepare >/dev/null || rc=$?
 check "prepare exits 0 (got $rc)" [ "$rc" = 0 ]
-check "the projection now starts with the new primary" as_root "cut -d, -f1 /k/encryption-keys | grep -qx '$new_key'"
+check "the projection now starts with the new primary" as_root "cut -d, -f1 /k/encryption-keys | grep -qxF -- '$new_key'"
 
 say "a keyed install whose entry went missing fails and keeps its projection"
 before=$(as_root 'sha256sum /k/encryption-keys')

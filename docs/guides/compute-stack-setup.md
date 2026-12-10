@@ -17,6 +17,11 @@ AWS parity is incomplete, especially for cellxgene and several platform-service 
 specific workflow before relying on it.
 The GCP Terraform module creates node pools; it is not an Autopilot-only deployment.
 
+On AWS, a new EKS cluster is created at Kubernetes 1.36. An existing cluster keeps its version when bioAF is
+updated: EKS upgrades one minor version at a time, so upgrade the control plane and node groups from the AWS
+console or CLI before AWS ends support for your version. bioAF installs the Cluster Autoscaler release that matches
+the cluster's running version (1.32 to 1.37).
+
 ## Provision Infrastructure
 
 1. Complete first-run setup and configure cloud access in **Settings > Integrations**.
