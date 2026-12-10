@@ -205,6 +205,32 @@ REST then exec, so the backend observation's connections appear in that order. T
 connections while a notebook loads; each is listed. Observing during other activity can add connections; use a
 quiet moment and say so in `--operation-ref`.
 
+## Go tools: Terraform, providers and Packer
+
+Terraform, its providers, Packer and Packer's plugins use Go's own TLS, not OpenSSL. What a Go program offers by
+default depends on the Go release it was built with and the default GODEBUG settings it carries, both recorded in the
+executable:
+
+```bash
+python3 scripts/security/go_buildinfo.py /path/to/terraform /path/to/terraform-provider-google_v5.45.2_x5
+```
+
+`default_key_exchange` is `hybrid_default` (Go 1.24 or later, X25519MLKEM768 offered), `pre_standard_default` (Go
+1.23, the Kyber draft), `classical_default` or `unknown`. That is capability, not measurement: a program can choose
+its own groups and a `GODEBUG` environment variable can change the default. To measure, observe the backend
+container while bioAF runs Terraform (for example during an infrastructure update), naming a host only one binary
+reaches (Terraform core reaches the state bucket; a provider reaches its API, such as `compute.googleapis.com:443` or
+`ec2.us-east-1.amazonaws.com:443`):
+
+```bash
+python3 scripts/security/crypto_diagnostics.py --observe-container "$($dc ps -q backend)" \
+    --observe-peer compute.googleapis.com:443 --observe-seconds 120 --operation-ref terraform-plan --output ~/tf.json
+```
+
+The cloud providers bioAF pins today (hashicorp/google 5.45.2, hashicorp/aws 5.100.0) offer only classical groups.
+Packer and its plugins run in Cloud Build or CodeBuild, where this collector cannot observe them; their build info
+shows Go 1.26 (hybrid by default).
+
 ## Browser transfers to Cloud Storage and S3
 
 Uploads and downloads of files go from the browser straight to the bucket with signed links; they never pass through
