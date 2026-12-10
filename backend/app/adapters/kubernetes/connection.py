@@ -14,6 +14,7 @@ import asyncio
 import base64
 import tempfile
 import time
+from typing import Any
 
 from kubernetes import client, config
 from app.logging_config import get_app_logger
@@ -111,7 +112,34 @@ async def k8s_exec(connect, /, *, timeout: float, **kwargs):
     from kubernetes.stream import stream
 
     _bound_exec_connections()
-    return await asyncio.to_thread(stream, connect, _request_timeout=timeout, **kwargs)
+
+    def _run_pod_exec():
+        # ``stream`` swaps its API client's ``request`` for the websocket call while it runs, so an exec on the
+        # shared client would turn concurrent ordinary requests into websockets (and overlapping execs could leave
+        # it swapped). Each exec runs on its own client: same configuration (host, CA verification) and headers
+        # (authorization), closed afterwards.
+        exec_connect, own = _isolated_exec_target(connect)
+        try:
+            return stream(exec_connect, _request_timeout=timeout, **kwargs)
+        finally:
+            if own is not None:
+                own.close()
+
+    return await asyncio.to_thread(_run_pod_exec)
+
+
+def _isolated_exec_target(connect):
+    """(the same API method bound to a private client, that client), or (connect, None) for a non-SDK callable."""
+    api: Any = getattr(connect, "__self__", None)
+    shared = getattr(api, "api_client", None)
+    if api is None or not isinstance(shared, client.ApiClient):
+        return connect, None
+    own = client.ApiClient(configuration=shared.configuration)
+    for name, value in shared.default_headers.items():
+        own.set_default_header(name, value)
+    own.cookie = shared.cookie
+    bound_requests(own)
+    return getattr(type(api)(api_client=own), connect.__name__), own
 
 
 class GkeConnection:

@@ -394,3 +394,73 @@ async def test_an_exec_always_has_an_execution_deadline():
     with patch("kubernetes.stream.stream", fake_stream):
         assert await connection.k8s_exec(object(), timeout=42, name="p", command=["true"]) == "ok"
     assert seen["_request_timeout"] == 42
+
+
+@pytest.mark.asyncio
+async def test_concurrent_execs_never_touch_the_shared_client():
+    """Review 7: ``stream`` swaps its API client's ``request`` for the websocket call while it runs. On the shared
+    client, an ordinary request made during an exec went out as a websocket, and two overlapping execs left it
+    swapped for good. Each exec now gets its own client (same configuration, CA and auth header)."""
+    import asyncio
+    import functools
+    import threading
+
+    from kubernetes import client as k8s
+    from kubernetes.stream import stream as real_stream
+
+    shared = k8s.CoreV1Api(api_client=_client())
+    entered = []
+    release = threading.Event()
+
+    def fake_websocket_call(configuration, method, url, **kwargs):
+        entered.append((configuration, kwargs.get("headers") or {}))
+        release.wait(5)
+        from kubernetes.stream.ws_client import WSResponse
+
+        return WSResponse("ok")
+
+    # The SDK's own swap logic (_websocket_request), with the websocket I/O replaced.
+    fake_stream = functools.partial(real_stream.func, fake_websocket_call, None)
+
+    def run_exec():
+        return connection.k8s_exec(
+            shared.connect_get_namespaced_pod_exec,
+            timeout=5,
+            name="nb-1",
+            namespace="bioaf-notebooks",
+            command=["true"],
+            stderr=True,
+            stdin=False,
+            stdout=True,
+            tty=False,
+        )
+
+    with patch("kubernetes.stream.stream", fake_stream):
+        first, second = asyncio.create_task(run_exec()), asyncio.create_task(run_exec())
+        for _ in range(100):
+            if len(entered) == 2:
+                break
+            await asyncio.sleep(0.02)
+        assert len(entered) == 2
+        # Both execs are mid-flight: the shared client still makes ordinary HTTP requests.
+        assert "request" not in vars(shared.api_client)
+        http = []
+
+        def http_request(method, url, **kw):
+            http.append(url)
+            response = MagicMock(status=200, data=b'{"kind": "PodList", "apiVersion": "v1", "items": []}', reason="OK")
+            response.getheaders.return_value = {}
+            return response
+
+        with patch.object(shared.api_client.rest_client.pool_manager, "request", side_effect=http_request):
+            pods = await connection.k8s_call(shared.list_namespaced_pod, namespace="bioaf-notebooks")
+        assert pods.items == [] and len(http) == 1 and "/pods" in http[0]
+        assert len(entered) == 2  # the list was not sent as a websocket
+        release.set()
+        await asyncio.gather(first, second)
+
+    assert "request" not in vars(shared.api_client)
+    for configuration, headers in entered:
+        assert configuration is shared.api_client.configuration  # same host and CA verification
+        auth = next(v for k, v in headers.items() if k.lower() == "authorization")
+        assert auth == "Bearer tok"
