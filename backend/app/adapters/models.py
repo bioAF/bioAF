@@ -657,6 +657,8 @@ class NodeReportResult(BaseModel):
 
     outcome: str
     ssh_policy_status: str | None = None
+    # Sanitized evidence of the verified connection (server SSH version, cipher, MAC); only for "reported".
+    transport: dict | None = None
 
 
 # --- Cellxgene ---------------------------------------------------------------

@@ -58,11 +58,14 @@ docker compose exec backend python -m app.cli.ssh_transport_probe capability
 docker compose exec backend python -m app.cli.ssh_transport_probe work-node --organization-id 1 --session-id 42
 ```
 
-The output is JSON with algorithm names, the server's SSH version, the pinned host key's SHA256 fingerprint and a
-status: `hybrid_observed`, `classical_observed`, `kex_unobserved` (the library did not report an algorithm, which is
+Both `connect` and `work-node` report the same evidence: the account, whether the pinned host key verified
+(`trust`) and the login succeeded (`authenticated`), the server's SSH version string, the negotiated cipher and MAC,
+every key exchange observed, the pinned host key's SHA256 fingerprint and a status: `hybrid_observed`, `classical_observed`, `kex_unobserved` (the library did not report an algorithm, which is
 never counted as hybrid), or `failed` with an `error` (`host_key_rejected`, `authentication_failed`,
 `key_exchange_failed`, `timeout`, `protocol_error`, `untrusted`, `unreachable`, `session_not_found`). No key, address
-or command output is printed. Exit status: 0 observed, 1 failed, 2 invalid arguments. The probe makes one
+or command output is printed. Exit status: 0 observed, 1 failed, 2 invalid arguments. `--timeout SECONDS` (1-120, default 20) bounds the whole
+command, including the session lookup and provider calls; it ends within that time plus two seconds even if a
+provider call is stuck. The probe makes one
 connection and changes nothing on the node; it observes AsyncSSH's own debug record for that one process only.
 
 For the administrator path, run the [cryptography diagnostics](crypto-diagnostics.md) `--ssh-target` option from

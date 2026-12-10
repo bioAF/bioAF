@@ -81,6 +81,26 @@ class _Adapter:
         return NodeReportResult(outcome=REPORT_REPORTED, ssh_policy_status="applied")
 
 
+class _TransportAdapter(_Adapter):
+    """As _Adapter, passing the report's transport evidence through as the providers do."""
+
+    async def report_vm(self, instance_name, zone, **kwargs):
+        self.calls.append((instance_name, kwargs["session_id"]))
+        try:
+            report = await read_node_report(
+                "127.0.0.1",
+                sync_private_key=kwargs["sync_private_key"],
+                host_public_key=kwargs["host_public_key"],
+                port=self.port,
+                timeout=kwargs["timeout"],
+            )
+        except Exception as exc:
+            return NodeReportResult(outcome=report_error_outcome(exc))
+        return NodeReportResult(
+            outcome=REPORT_REPORTED, ssh_policy_status="applied", transport=report.transport.as_dict()
+        )
+
+
 @pytest_asyncio.fixture
 async def node_with_identity(session, comp_bio_user):
     identity = generate_node_identity()
@@ -169,3 +189,85 @@ async def test_a_failed_report_is_not_an_observation(node_with_identity):
     assert obs["error"] == "untrusted"
     assert obs["exchanges"] == []
     assert obs["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_work_node_output_carries_the_same_evidence_as_connect(node_with_identity):
+    node, identity = node_with_identity
+    server, port = await _report_server(identity)
+    adapter = _TransportAdapter(port)
+    try:
+        obs = await probe.observe_work_node(
+            node.organization_id, node.id, timeout=10, factory=_factory(), adapter=adapter
+        )
+    finally:
+        server.close()
+    assert obs["trust"] == "verified"
+    assert obs["authenticated"] is True
+    assert obs["server_version"].startswith("SSH-2.0-AsyncSSH")
+    assert obs["cipher"]
+    assert obs["user"] == "bioaf-sync"
+    assert "mac" in obs
+    assert obs["host_key_sha256"].startswith("SHA256:")
+    assert "PRIVATE KEY" not in str(obs)
+
+
+@pytest.mark.asyncio
+async def test_an_untrusted_work_node_is_reported_as_failed_trust(node_with_identity):
+    node, _ = node_with_identity
+    server, port = await _report_server(generate_node_identity())
+    try:
+        obs = await probe.observe_work_node(
+            node.organization_id, node.id, timeout=10, factory=_factory(), adapter=_TransportAdapter(port)
+        )
+    finally:
+        server.close()
+    assert obs["trust"] == "failed"
+    assert obs["authenticated"] is False
+    assert obs["server_version"] is None and obs["cipher"] is None
+
+
+@pytest.mark.asyncio
+async def test_provider_and_configuration_loading_are_inside_the_deadline(node_with_identity, monkeypatch):
+    import asyncio
+    import time
+
+    node, _ = node_with_identity
+
+    async def slow_provider(factory):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(probe, "_provider_adapter", slow_provider)
+    started = time.monotonic()
+    obs = await probe.observe_work_node(node.organization_id, node.id, timeout=1, factory=_factory())
+    assert obs["error"] == "timeout"
+    assert time.monotonic() - started < 3
+
+
+def test_the_command_exits_on_time_even_when_an_sdk_thread_is_stuck():
+    """A provider SDK call running in a worker thread cannot be cancelled; the command still ends on time."""
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    script = (
+        "import asyncio, json, sys, time\n"
+        "import app.cli.ssh_transport_probe as p\n"
+        "async def stuck(organization_id, session_id, timeout, **kw):\n"
+        "    await asyncio.to_thread(time.sleep, 60)\n"
+        "p.observe_work_node = stuck\n"
+        "sys.exit(p.main(['work-node', '--organization-id', '1', '--session-id', '1', '--timeout', '1']))\n"
+    )
+    started = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    elapsed = time.monotonic() - started
+    assert done.returncode == 1, done.stderr
+    assert '"error": "timeout"' in done.stdout
+    assert elapsed < 8, elapsed

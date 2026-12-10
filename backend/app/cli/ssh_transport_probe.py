@@ -19,9 +19,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import json
+import os
 import re
 import sys
+import threading
 from typing import NoReturn
 
 import asyncssh
@@ -170,67 +173,133 @@ async def observe_work_node(
 ) -> dict:
     """The product's liveness report for one of the organization's Work Node sessions, observed.
 
+    Everything (the session lookup, provider configuration and the report) happens within ``timeout`` seconds.
     ``factory`` and ``adapter`` default to the Installation's database and configured Work Node provider.
     """
-    from sqlalchemy import select
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
     from app.config import settings
-    from app.models.notebook_session import ComputeSession
 
-    obs: dict = {"session_id": session_id, "status": "failed", "exchanges": [], "report": None, "error": None}
+    obs: dict = {
+        "session_id": session_id,
+        "user": node_ssh.SYNC_USER,
+        "status": "failed",
+        "exchanges": [],
+        "report": None,
+        "trust": "unverified",
+        "authenticated": False,
+        "cipher": None,
+        "mac": None,
+        "server_version": None,
+        "host_key_sha256": None,
+        "error": None,
+    }
     engine = None
     if factory is None:
         engine = create_async_engine(settings.database_url)
         factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     try:
-        async with factory() as session:
-            node = (
-                await session.execute(
-                    select(ComputeSession).where(
-                        ComputeSession.id == session_id,
-                        ComputeSession.organization_id == organization_id,
-                        ComputeSession.session_type == "ssh",
-                    )
-                )
-            ).scalar_one_or_none()
-        if node is None or not node.gce_instance_name:
-            obs["error"] = "session_not_found"
-            return obs
-        if adapter is None:
-            adapter = await _provider_adapter(factory)
-        observer = ssh_transport.KexObserver()
-        with observer.active():
-            result = await asyncio.wait_for(
-                adapter.report_vm(
-                    node.gce_instance_name,
-                    node.gce_zone or "",
-                    gcp_project_id=node.gce_project_id or "",
-                    session_id=node.id,
-                    sync_private_key=node.sync_private_key,
-                    host_public_key=node.host_public_key,
-                    provider_instance_id=node.provider_instance_id,
-                    launch_attempt_id=node.launch_attempt_id,
-                    sync_route=node.sync_route,
-                    timeout=timeout,
-                ),
-                timeout=timeout + 5,
-            )
-        obs["report"] = result.outcome
-        obs["host_key_sha256"] = _fingerprint(node.host_public_key)
-        if result.outcome == node_ssh.REPORT_REPORTED:
-            obs["exchanges"] = observer.exchanges
-            obs["status"] = ssh_transport.summarize(obs["exchanges"])
-        else:
-            obs["error"] = result.outcome
+        await asyncio.wait_for(
+            _report_with_observation(obs, organization_id, session_id, factory, adapter, deadline), timeout
+        )
     except asyncio.TimeoutError:
         obs["error"] = "timeout"
     except Exception as exc:
         obs["error"] = type(exc).__name__
     finally:
         if engine is not None:
-            await engine.dispose()
+            try:
+                await asyncio.wait_for(engine.dispose(), 2)
+            except Exception:
+                pass
+    if obs["error"] is not None:
+        obs["status"] = "failed"
+        obs["exchanges"] = []
     return obs
+
+
+async def _report_with_observation(obs: dict, organization_id: int, session_id: int, factory, adapter, deadline):
+    from sqlalchemy import select
+
+    from app.models.notebook_session import ComputeSession
+
+    async with factory() as session:
+        node = (
+            await session.execute(
+                select(ComputeSession).where(
+                    ComputeSession.id == session_id,
+                    ComputeSession.organization_id == organization_id,
+                    ComputeSession.session_type == "ssh",
+                )
+            )
+        ).scalar_one_or_none()
+    if node is None or not node.gce_instance_name:
+        obs["error"] = "session_not_found"
+        return
+    obs["host_key_sha256"] = _fingerprint(node.host_public_key)
+    if adapter is None:
+        adapter = await _provider_adapter(factory)
+    remaining = max(1.0, deadline - asyncio.get_running_loop().time())
+    observer = ssh_transport.KexObserver()
+    with observer.active():
+        result = await adapter.report_vm(
+            node.gce_instance_name,
+            node.gce_zone or "",
+            gcp_project_id=node.gce_project_id or "",
+            session_id=node.id,
+            sync_private_key=node.sync_private_key,
+            host_public_key=node.host_public_key,
+            provider_instance_id=node.provider_instance_id,
+            launch_attempt_id=node.launch_attempt_id,
+            sync_route=node.sync_route,
+            timeout=remaining,
+        )
+    obs["report"] = result.outcome
+    if result.outcome == node_ssh.REPORT_REPORTED:
+        transport = result.transport or {}
+        obs["trust"] = "verified"
+        obs["authenticated"] = True
+        obs["server_version"] = transport.get("server_version")
+        obs["cipher"] = transport.get("cipher")
+        obs["mac"] = transport.get("mac")
+        obs["exchanges"] = observer.exchanges
+        obs["status"] = ssh_transport.summarize(obs["exchanges"])
+    else:
+        if result.outcome == node_ssh.REPORT_UNTRUSTED:
+            obs["trust"] = "failed"
+        obs["error"] = result.outcome
+
+
+# Grace after an observation's own deadline for its cleanup, before the command gives up on it.
+_EXIT_GRACE = 2.0
+
+
+def _run_bounded(make, deadline: float):
+    """Run ``make()`` on a fresh loop for at most ``deadline`` seconds: (result or None, stuck threads left).
+
+    Provider SDK calls run in worker threads that cannot be cancelled. They use a private executor that is
+    abandoned, not joined, when the deadline passes; the caller then ends the process without waiting for them.
+    """
+    loop = asyncio.new_event_loop()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ssh-probe")
+    loop.set_default_executor(executor)
+    result = None
+    try:
+        result = loop.run_until_complete(asyncio.wait_for(make(), deadline))
+    except asyncio.TimeoutError:
+        result = None
+    finally:
+        pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.wait(pending, timeout=1))
+        executor.shutdown(wait=False, cancel_futures=True)
+        loop.close()
+    stuck = any(t.is_alive() and t.name.startswith("ssh-probe") for t in threading.enumerate())
+    return result, stuck
 
 
 class _Usage(Exception):
@@ -289,23 +358,38 @@ def main(argv: list[str] | None = None) -> int:
                 raise _Usage("--target must be HOST:PORT")
             host = match.group("host").strip("[]")
             sync_key, host_key = _read(args.sync_key), _read(args.host_key)
-            obs = asyncio.run(
-                observe_connection(
+            port, timeout, rekey = int(match.group("port")), args.timeout, args.rekey
+
+            def make():
+                return observe_connection(
                     host,
-                    port=int(match.group("port")),
+                    port=port,
                     sync_private_key=sync_key,
                     host_public_key=host_key.strip(),
-                    rekey=args.rekey,
-                    timeout=args.timeout,
+                    rekey=rekey,
+                    timeout=timeout,
                 )
-            )
+
         else:
-            obs = asyncio.run(observe_work_node(args.organization_id, args.session_id, args.timeout))
+            organization_id, session_id, timeout = args.organization_id, args.session_id, args.timeout
+
+            def make():
+                return observe_work_node(organization_id, session_id, timeout)
+
+        obs, stuck = _run_bounded(make, args.timeout + _EXIT_GRACE)
+        if obs is None:
+            obs = {"status": "failed", "exchanges": [], "error": "timeout"}
     except _Usage as exc:
         print(f"ssh_transport_probe: {exc}", file=sys.stderr)
         return 2
+    status = 0 if obs["error"] is None else 1
     _emit({"capability": ssh_transport.capability(), "observation": obs})
-    return 0 if obs["error"] is None else 1
+    if stuck:
+        # A provider SDK thread outlived the deadline: end now rather than wait for it.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(status)
+    return status
 
 
 if __name__ == "__main__":

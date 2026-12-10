@@ -6466,6 +6466,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_work_node_report_transport.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_reports_service.py": {
    "category": "real_commit",
    "evidence": [
