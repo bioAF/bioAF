@@ -26,7 +26,7 @@ from app.platform.shell_args import ShellExpr, safe_relative_path, shell_word
 from app.platform.notebook_jupyter_auth import JUPYTER_CONFIG_DIR, JUPYTER_CONFIG_KEY, JUPYTER_GATEWAY_CONFIG
 from app.adapters.base import NotebookProvider
 from app.adapters.capabilities import ProviderCapabilities
-from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header
+from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call
 from app.adapters.kubernetes.service_account import ensure_service_account_annotations
 from app.adapters.session_status import update_compute_session
 from app.exceptions import ConnectionTargetInvalidError, ValidationError
@@ -501,7 +501,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         rbac_v1 = self._get_k8s_rbac_client()
 
         try:
-            core_v1.read_namespace(name=namespace)
+            await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
             # Patch the SA annotation in case it was created before WI was configured
             if gcp_sa_email:
@@ -512,13 +512,14 @@ class KubernetesNotebookProvider(NotebookProvider):
             if e.status != 404:
                 raise
 
-        core_v1.create_namespace(
+        await k8s_call(
+            core_v1.create_namespace,
             body=client.V1Namespace(
                 metadata=client.V1ObjectMeta(
                     name=namespace,
                     labels={"bioaf.io/managed": "true"},
                 )
-            )
+            ),
         )
         logger.info("Created namespace %s", namespace)
 
@@ -526,7 +527,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         # Identity today); empty when no SA email is configured.
         sa_annotations = self._pod_identity.pod_identity_annotations(gcp_sa_email)
 
-        core_v1.create_namespaced_service_account(
+        await k8s_call(
+            core_v1.create_namespaced_service_account,
             namespace=namespace,
             body=client.V1ServiceAccount(
                 metadata=client.V1ObjectMeta(
@@ -538,7 +540,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         )
         logger.info("Created service account bioaf-notebook-runner in %s", namespace)
 
-        rbac_v1.create_namespaced_role_binding(
+        await k8s_call(
+            rbac_v1.create_namespaced_role_binding,
             namespace=namespace,
             body=client.V1RoleBinding(
                 metadata=client.V1ObjectMeta(
@@ -1069,7 +1072,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         await self.ensure_notebook_namespace(namespace, gcp_sa_email=session_spec.get("notebook_runner_sa_email", ""))
 
         # Ensure GCS credentials secret exists for bucket access
-        has_gcs_secret = self._ensure_gcs_secret(namespace)
+        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace)
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
         gcs_home_prefix = pod_manifest.pop("_gcs_home_prefix")
@@ -1092,7 +1095,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         core_client = self._get_k8s_core_client()
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
         if secret_name:
-            core_client.create_namespaced_secret(
+            await k8s_call(
+                core_client.create_namespaced_secret,
                 namespace=namespace,
                 body={
                     "apiVersion": "v1",
@@ -1106,11 +1110,11 @@ class KubernetesNotebookProvider(NotebookProvider):
                 },
             )
         try:
-            created_pod = core_client.create_namespaced_pod(namespace=namespace, body=pod_manifest)
+            created_pod = await k8s_call(core_client.create_namespaced_pod, namespace=namespace, body=pod_manifest)
         except Exception:
             if secret_name:
                 try:
-                    core_client.delete_namespaced_secret(name=secret_name, namespace=namespace)
+                    await k8s_call(core_client.delete_namespaced_secret, name=secret_name, namespace=namespace)
                 except Exception:
                     logger.warning("Could not remove access secret for session %s after a failed launch", session_id)
             raise
@@ -1119,7 +1123,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         if secret_name and isinstance(pod_uid, str):
             # Owned by the Pod: Kubernetes deletes the Secret with it.
             try:
-                core_client.patch_namespaced_secret(
+                await k8s_call(
+                    core_client.patch_namespaced_secret,
                     name=secret_name,
                     namespace=namespace,
                     body={
@@ -1157,7 +1162,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 },
             }
             try:
-                core_client.create_namespaced_service(namespace=namespace, body=service_manifest)
+                await k8s_call(core_client.create_namespaced_service, namespace=namespace, body=service_manifest)
             except Exception:
                 # The pod was accepted; release it rather than leave it holding a node.
                 logger.exception("Creating service %s failed; releasing pod %s", service_name, pod_name)
@@ -1629,7 +1634,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         # Delete pod (headless runs and callers that do not name the owner)
         try:
-            core_client.delete_namespaced_pod(name=pod_name, namespace=namespace)
+            await k8s_call(core_client.delete_namespaced_pod, name=pod_name, namespace=namespace)
             logger.info("Deleted pod %s", pod_name)
         except Exception as e:
             logger.warning("Failed to delete pod %s: %s", pod_name, e)
@@ -1641,7 +1646,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         if session_type != "headless":
             service_name = f"bioaf-notebook-svc-{session_id}"
             try:
-                core_client.delete_namespaced_service(name=service_name, namespace=namespace)
+                await k8s_call(core_client.delete_namespaced_service, name=service_name, namespace=namespace)
                 logger.info("Deleted notebook service")
             except Exception:
                 logger.exception("Failed to delete notebook service")
@@ -1686,7 +1691,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             )
 
         try:
-            pod = core_client.read_namespaced_pod(name=pod_name, namespace=namespace)
+            pod = await k8s_call(core_client.read_namespaced_pod, name=pod_name, namespace=namespace)
         except Exception:
             return {
                 "session_id": session_id,
@@ -1912,7 +1917,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         if filters and "session_type" in filters:
             label_selector += f",bioaf.io/type={filters['session_type']}"
 
-        pod_list = core_client.list_namespaced_pod(
+        pod_list = await k8s_call(
+            core_client.list_namespaced_pod,
             namespace=namespace,
             label_selector=label_selector,
         )

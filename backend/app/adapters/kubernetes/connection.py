@@ -10,6 +10,7 @@ refresh) are passed in at construction so each provider keeps its exact
 current behavior while sharing one implementation.
 """
 
+import asyncio
 import base64
 import tempfile
 import time
@@ -29,6 +30,51 @@ KUBECTL_SETUP_GUIDE = """First-time setup for terminal access:
 3. Ask an administrator for the cluster name and location, then add the cluster to your kubectl
    configuration with your cloud provider's command.
 4. Check access with kubectl get pods in the workload's namespace."""
+
+
+# Every Kubernetes API call is bounded, and makes one attempt. The kubernetes client sends no timeout at all when a
+# call passes no ``_request_timeout``, silently drops a float one, and lets urllib3 retry three more times, so an
+# unreachable cluster could hold a caller for minutes. Calls that need longer pass their own ``_request_timeout``.
+# From async code, run calls through ``k8s_call`` so the event loop is never blocked while one waits.
+K8S_CONNECT_TIMEOUT_SECONDS = 10
+K8S_READ_TIMEOUT_SECONDS = 60
+
+
+def bound_requests(api_client: client.ApiClient) -> client.ApiClient:
+    """Make every request through ``api_client`` a single attempt with a timeout (default, or the caller's)."""
+    rest = api_client.rest_client
+    if getattr(rest, "_bioaf_bounded", False):
+        return api_client
+    original = rest.request
+    pool = rest.pool_manager
+    pool_request = pool.request
+
+    def single_attempt(*args, **kwargs):
+        # The client never passes retries, so urllib3 would apply its default (3 retries) to every call.
+        kwargs.setdefault("retries", False)
+        return pool_request(*args, **kwargs)
+
+    def request(method, url, *args, _request_timeout=None, **kwargs):
+        if _request_timeout is None:
+            _request_timeout = (K8S_CONNECT_TIMEOUT_SECONDS, K8S_READ_TIMEOUT_SECONDS)
+        elif isinstance(_request_timeout, float):
+            # The client only reads an int or a (connect, read) pair; a float would mean no timeout.
+            _request_timeout = (_request_timeout, _request_timeout)
+        return original(method, url, *args, _request_timeout=_request_timeout, **kwargs)
+
+    pool.request = single_attempt
+    rest.request = request
+    rest._bioaf_bounded = True
+    return api_client
+
+
+async def k8s_call(fn, /, *args, **kwargs):
+    """Run one synchronous Kubernetes SDK call off the event loop and return its result.
+
+    The call itself is bounded by ``bound_requests`` (one attempt, connect + read timeout), so the worker thread ends
+    when the call does; meanwhile the event loop keeps serving requests and scheduled work.
+    """
+    return await asyncio.to_thread(fn, *args, **kwargs)
 
 
 class GkeConnection:
@@ -134,7 +180,7 @@ class GkeConnection:
         configuration.host = endpoint
         configuration.ssl_ca_cert = ca_file.name
 
-        api_client = client.ApiClient(configuration)
+        api_client = bound_requests(client.ApiClient(configuration))
         # The kubernetes-python client does not route Configuration.api_key into
         # request headers unless an OpenAPI security scheme references it. The
         # K8s OpenAPI spec the library ships with does not declare one for the
@@ -165,7 +211,7 @@ class GkeConnection:
 
         try:
             config.load_incluster_config()
-            self._api_client = client.ApiClient()
+            self._api_client = bound_requests(client.ApiClient())
             logger.info("Using incluster K8s config")
         except Exception:
             logger.info("Not running in cluster, using platform_config credentials")
@@ -212,7 +258,7 @@ class GkeConnection:
 
         try:
             config.load_incluster_config()
-            self._api_client = client.ApiClient()
+            self._api_client = bound_requests(client.ApiClient())
             logger.info("Using incluster K8s config")
         except Exception:
             logger.info("Not running in cluster, using platform_config credentials")
@@ -261,7 +307,7 @@ class GkeConnection:
 
         try:
             config.load_incluster_config()
-            self._api_client = client.ApiClient()
+            self._api_client = bound_requests(client.ApiClient())
             logger.info("Using incluster K8s config")
         except Exception:
             logger.info("Not running in cluster, using platform_config credentials")
