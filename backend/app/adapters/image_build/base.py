@@ -94,6 +94,7 @@ class ImageBuildProvider(ABC):
         image_name: str,
         build_vars: dict[str, str],
         timeout: str,
+        build_sa: str | None = None,
     ) -> str:
         """Submit a Packer build that produces a VM image (a GCE image / EC2 AMI).
 
@@ -101,13 +102,13 @@ class ImageBuildProvider(ABC):
         at ``context_object_uri`` (a storage URI). ``image_name`` is the
         deterministic output-image name Packer creates (the work-node launch
         provider resolves it). ``build_vars`` are the Packer input variables
-        (passed as ``PKR_VAR_*``); ``timeout`` is the cloud's timeout string.
-        Returns the backend build id (polled via :meth:`check_build_status`).
+        (passed as ``PKR_VAR_*`` or ``-var``); ``timeout`` is the cloud's timeout string; ``build_sa``
+        is the identity the build runs as, where the backend has one. Where the builder VM runs is the
+        backend's own choice. Returns the backend build id (polled via :meth:`check_build_status`).
 
         VM-image builds are distinct from container builds (:meth:`submit_build`):
         the artifact is a machine image, not a registry image. A backend that
-        cannot build VM images raises (Cloud Build keeps an inline path in the
-        service today; CodeBuild implements this for AMIs in Stage 6e).
+        cannot build VM images raises.
         """
         raise NotImplementedError("This image-build backend cannot build VM images")
 

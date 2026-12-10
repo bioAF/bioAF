@@ -27,6 +27,8 @@ See [architecture and support status](architecture.md) before choosing a deploym
 - [Ubuntu Host Maintenance and Upgrades](operations/ubuntu-host-upgrades.md): automatic security
   updates, browser-started maintenance and in-place LTS upgrades with protected recovery points, and
   Restore.
+- [SSH Key Exchange](operations/ssh-key-exchange.md): what each SSH path negotiates, Ubuntu 26.04 Work Node
+  images, and checking the backend's own SSH to a Work Node.
 
 ## Role Guides
 

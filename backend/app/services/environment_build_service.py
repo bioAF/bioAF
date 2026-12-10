@@ -25,7 +25,6 @@ from app.models.environment_version import EnvironmentVersion
 from app.services.audit_service import log_action
 from app.services.post_commit_events import defer_event
 from app.services.event_types import ENVIRONMENT_BUILD_COMPLETED
-from app.adapters.image_build.gcp import authorized_request as _authorized_request
 from app.platform.cloud_provider import get_cloud_provider
 from app.services.image_build_platform import resolve_image_credentials, resolve_image_platform
 from app.services.notebook_image_service import (
@@ -35,14 +34,8 @@ from app.services.notebook_image_service import (
 
 logger = logging.getLogger("bioaf.environment_build")
 
-# The Packer Cloud Build step and the googlecompute plugin, pinned and recorded in docker/image-inputs.json
-# (plan 05.5). The image's /bin/packer is the signed release binary; packer init installs the plugin into the
-# workspace and its recorded binary hash is checked before packer build.
-PACKER_IMAGE = "hashicorp/packer:1.16.3@sha256:c121d98042d4a720a8028cf077aeb66f22cffaa2db26bcfaf17050ae39d859c0"
-GOOGLECOMPUTE_PLUGIN_BINARY = "packer-plugin-googlecompute_v1.2.9_x5.0_linux_amd64"
-GOOGLECOMPUTE_PLUGIN_SHA256 = "7b4fe9c8ec6ba311f838b1fe22a81cba467bfe0fa7305daee584a54ccc5f4c82"
-_PACKER_PLUGIN_DIR = "/workspace/.packer-plugins"
-_PACKER_PLUGIN_ENV = [f"PACKER_PLUGIN_PATH={_PACKER_PLUGIN_DIR}"]
+# The GCE work-node template requires the googlecompute plugin release recorded in docker/image-inputs.json; the
+# GCP image-build adapter (app/adapters/image_build/gcp.py) runs the pinned Packer image and checks the plugin.
 
 # Packer template for building GCE VM images with conda environments (ADR-043).
 # Stored as a string constant; written to the build context at build time.
@@ -82,14 +75,17 @@ source "googlecompute" "work_node" {
   zone         = var.zone
   machine_type = "e2-standard-4"
 
-  source_image_family = "ubuntu-2204-lts"
+  # Ubuntu 26.04 (OpenSSH 10.x, hybrid ML-KEM key exchange by default), the same family the installer resolves
+  # for application hosts (installer/host_os_policy.sh). Older images and running nodes are unchanged.
+  source_image_family = "ubuntu-2604-lts-amd64"
   source_image_project_id = ["ubuntu-os-cloud"]
 
   image_name        = var.image_name
   image_description = "bioAF work node environment"
   image_family      = "bioaf-worknode"
   image_labels = {
-    bioaf-managed = "true"
+    bioaf-managed  = "true"
+    bioaf-base-os  = "ubuntu-2604"
   }
 
   # The build VM is transient (Packer creates it, runs the provisioner,
@@ -122,9 +118,10 @@ build {
   # Install gcsfuse
   provisioner "shell" {
     inline = [
+      # apt-key is gone from Ubuntu 26.04: the repository is trusted only through its own keyring.
       "export GCSFUSE_REPO=gcsfuse-$(lsb_release -c -s)",
-      "echo \\"deb https://packages.cloud.google.com/apt $GCSFUSE_REPO main\\" | sudo tee /etc/apt/sources.list.d/gcsfuse.list",
-      "curl https://packages.cloud.google.com/apt/doc/apt-key.gpg | sudo apt-key add -",
+      "sudo curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg -o /usr/share/keyrings/cloud.google.asc",
+      "echo \\"deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt $GCSFUSE_REPO main\\" | sudo tee /etc/apt/sources.list.d/gcsfuse.list",
       "sudo apt-get update && sudo apt-get install -y gcsfuse",
     ]
   }
@@ -218,7 +215,9 @@ source "amazon-ebs" "work_node" {
 
   source_ami_filter {
     filters = {
-      name                = "ubuntu/images/hvm-ssd/ubuntu-jammy-22.04-amd64-server-*"
+      # Canonical's Ubuntu 26.04 AMIs (OpenSSH 10.x, hybrid ML-KEM key exchange by default); the installer
+      # resolves the same release for application hosts (installer/host_os_policy.sh).
+      name                = "ubuntu/images/hvm-ssd-gp3/ubuntu-resolute-26.04-amd64-server-*"
       root-device-type    = "ebs"
       virtualization-type = "hvm"
     }
@@ -269,6 +268,7 @@ source "amazon-ebs" "work_node" {
   tags = {
     bioaf-managed = "true"
     Description   = "bioAF work node environment"
+    "bioaf:base-os" = "ubuntu-26.04"
   }
 }
 
@@ -560,11 +560,12 @@ async def _upload_vm_build_context(
     working_bucket: str,
     version: EnvironmentVersion,
     env_name: str,
+    template: str = PACKER_VM_TEMPLATE_AWS,
 ) -> str:
-    """Create a tar.gz with the AWS Packer template + environment.yml and upload it.
+    """Create a tar.gz with the Packer template (``work_node.pkr.hcl``) + environment.yml and upload it.
 
-    The CodeBuild Packer build pulls and extracts this context, then ``packer
-    build`` ships ``environment.yml`` to the builder via a ``file`` provisioner.
+    The image-build backend extracts this context and runs ``packer build`` on the template (CodeBuild ships
+    ``environment.yml`` to the builder with a ``file`` provisioner; the GCE template downloads it from storage).
     Returns the storage object path (bucket-relative).
     """
     from app.adapters.registry import get_storage_adapter
@@ -572,7 +573,7 @@ async def _upload_vm_build_context(
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for name, content in (
-            ("work_node.pkr.hcl", PACKER_VM_TEMPLATE_AWS),
+            ("work_node.pkr.hcl", template),
             ("environment.yml", version.definition_content),
         ):
             data = content.encode()
@@ -583,11 +584,11 @@ async def _upload_vm_build_context(
 
     buf.seek(0)
     safe_name = _safe_image_name(env_name)
-    object_path = f"builds/{safe_name}/v{version.version_number}/work_node_ami.tar.gz"
+    object_path = f"builds/{safe_name}/v{version.version_number}/work_node_image.tar.gz"
     adapter = get_storage_adapter()
     context_uri = adapter.build_uri(working_bucket, object_path)
     await upload_build_context(context_uri, buf)
-    logger.info("Uploaded AMI build context to %s", context_uri)
+    logger.info("Uploaded Work Node image build context to %s", context_uri)
 
     return object_path
 
@@ -741,12 +742,10 @@ class EnvironmentBuildService:
         user_id: int,
         environment_id: int,
     ) -> str:
-        """Build a work-node VM image via Packer (ADR-043).
+        """Build a work-node VM image via Packer (ADR-043), through the ImageBuild seam on both clouds.
 
-        GCP builds a GCE image via Cloud Build (unchanged, byte-identical below).
-        AWS builds an EC2 AMI via CodeBuild (cleanup item 8b); the single
-        ``cloud_provider`` branch delegates to ``_build_vm_image_aws`` so the GCP
-        path stays exactly as it was.
+        GCP builds a GCE image (Cloud Build), AWS an EC2 AMI (CodeBuild, ``_build_vm_image_aws``). Where the
+        builder runs is the image-build backend's choice, not this service's.
         """
         if await get_cloud_provider(session) == "aws":
             return await EnvironmentBuildService._build_vm_image_aws(
@@ -767,17 +766,10 @@ class EnvironmentBuildService:
         if not working_bucket or working_bucket == "null":
             raise ValidationError("Working bucket not configured")
 
-        # Pick a zone for the Packer build VM, avoiding -a which is
-        # often capacity-constrained.  The image itself is regional.
-        import random
-
-        zone_suffix = random.choice(["b", "c", "f"])
-        build_zone = f"{region}-{zone_suffix}"
-
         # Extract conda env name from the YAML
         conda_env_name = _parse_work_node_conda_name(version.definition_content)
 
-        # Upload environment.yml + Packer template to storage
+        # environment.yml in storage (the GCE template downloads it), and the template in the build context.
         from app.adapters.registry import get_storage_adapter
 
         credentials = await _get_credentials(session)
@@ -786,71 +778,31 @@ class EnvironmentBuildService:
         safe_name = env.name.lower().replace(" ", "-").replace("_", "-")
         env_yml_path = f"builds/{safe_name}/v{version.version_number}/environment.yml"
         env_yml_gcs = adapter.build_uri(working_bucket, env_yml_path)
-        # Packer template, filling the cloud-selected download command from the storage adapter
-        # (the build VM has the cloud CLI installed). Both are admitted like any background write.
-        packer_path = f"builds/{safe_name}/v{version.version_number}/work_node.pkr.hcl"
-        packer_gcs = adapter.build_uri(working_bucket, packer_path)
+        # The template's download command is filled from the storage adapter (the build VM has the cloud CLI).
         packer_template = _render_packer_vm_template(adapter, env_yml_gcs)
         from app.services.storage_write_admission import background_write
 
         async with background_write("environment definition"):
             await adapter.write_text(env_yml_gcs, version.definition_content, content_type="text/yaml")
-            await adapter.write_text(packer_gcs, packer_template, content_type="text/plain")
+        object_path = await _upload_vm_build_context(working_bucket, version, env.name, template=packer_template)
 
         # Build image name and URI
         image_name = _get_vm_image_name(env.name, version.version_number, version.build_number)
         image_uri = _get_vm_image_uri(project_id, env.name, version.version_number, version.build_number)
 
-        # Submit Cloud Build with Packer
         sa_email = await _read_config(session, "gcp_service_account_email")
         if not sa_email or sa_email == "null":
             sa_email = getattr(credentials, "service_account_email", None)
 
-        build_url = f"https://cloudbuild.googleapis.com/v1/projects/{project_id}/builds"
-        build_body: dict = {
-            "steps": [
-                # Stage the Packer template into the build workspace via the
-                # cloud-selected object-copy step (the CLI builder lives in the adapter).
-                adapter.cloud_build_copy_step(packer_gcs, "/workspace/work_node.pkr.hcl"),
-                {
-                    "name": PACKER_IMAGE,
-                    "args": ["init", "/workspace/work_node.pkr.hcl"],
-                    "env": _PACKER_PLUGIN_ENV,
-                },
-                # The plugin packer init installed is exactly the reviewed release binary.
-                {
-                    "name": PACKER_IMAGE,
-                    "entrypoint": "sh",
-                    "args": [
-                        "-c",
-                        f"echo '{GOOGLECOMPUTE_PLUGIN_SHA256}  {_PACKER_PLUGIN_DIR}/github.com/hashicorp/googlecompute/"
-                        f"{GOOGLECOMPUTE_PLUGIN_BINARY}' | sha256sum -c -",
-                    ],
-                    "env": _PACKER_PLUGIN_ENV,
-                },
-                {
-                    "name": PACKER_IMAGE,
-                    "env": _PACKER_PLUGIN_ENV,
-                    "args": [
-                        "build",
-                        f"-var=project_id={project_id}",
-                        f"-var=zone={build_zone}",
-                        f"-var=image_name={image_name}",
-                        f"-var=environment_yml_gcs={env_yml_gcs}",
-                        f"-var=conda_env_name={conda_env_name}",
-                        "/workspace/work_node.pkr.hcl",
-                    ],
-                },
-            ],
-            "options": {"machineType": "E2_HIGHCPU_8"},
-            "timeout": "3600s",
-        }
-        if sa_email and sa_email != "null":
-            build_body["serviceAccount"] = f"projects/{project_id}/serviceAccounts/{sa_email}"
-            build_body["options"]["defaultLogsBucketBehavior"] = "REGIONAL_USER_OWNED_BUCKET"
-
-        result = _authorized_request(credentials, "POST", build_url, build_body)
-        build_id = result.get("metadata", {}).get("build", {}).get("id", "")
+        build_id = get_image_build_provider().submit_vm_image_build(
+            credentials,
+            {"project_id": project_id, "region": region},
+            context_object_uri=adapter.build_uri(working_bucket, object_path),
+            image_name=image_name,
+            build_vars={"environment_yml_gcs": env_yml_gcs, "conda_env_name": conda_env_name},
+            timeout="3600s",
+            build_sa=sa_email,
+        )
 
         # Update version record
         version.status = "building"

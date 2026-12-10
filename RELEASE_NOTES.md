@@ -11,6 +11,114 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.23
+
+### Dependencies
+
+- Update the frontend container to Node 24.24.0 LTS on Alpine 3.24, with the image inventory kept in sync.
+
+## v2026.12.22
+
+### Dependencies
+
+- Bump jupyter/scipy-notebook from 2026-11-30 to 2026-12-07 in /docker (container images).
+
+## v2026.12.21
+
+### Infrastructure
+
+- **New Work Node images use Ubuntu 26.04, so the backend's SSH to them is post-quantum.** Work Node environment
+  builds on GCP and AWS now start from Ubuntu 26.04, whose OpenSSH negotiates the hybrid `mlkem768x25519-sha256`
+  key exchange with the backend (Stop-time save and liveness reports) and with Git servers that support it. Existing
+  Environment Versions and running Work Nodes are unchanged and stay classical; rebuild an environment to move it to
+  26.04. New images are labelled `bioaf-base-os` (GCP) / `bioaf:base-os` (AWS). See
+  [SSH key exchange](docs/operations/ssh-key-exchange.md).
+- **The Git client for custom-pipeline clones and notebook autocommit is now pinned.** It was pulled as
+  `alpine/git:latest`; it is now one recorded release (git 2.56.1, OpenSSH 10.6p2). Host verification is unchanged.
+- **New `python -m app.cli.ssh_transport_probe`** in the backend reports whether its SSH library can negotiate
+  post-quantum key exchange and what it negotiated with a given Work Node. No keys or command output are printed.
+
+### Fixes
+
+- **Work Node image builds work in every GCP region.** The builder VM's zone was picked from fixed suffixes, so
+  regions without a `-f` zone (such as `us-east1`) failed every build. The zone now comes from the region's real
+  zones.
+- **AWS Work Node image builds and launches work again.** The build role can now launch Canonical's Ubuntu images
+  (AWS reports their owner as `amazon`), and the app can pass Work Node roles to EC2 (AWS does not supply the role's
+  tags for that check, so the pass is scoped by role path and the EC2 service). Run
+  `install-aws.sh --reconcile-permissions` on an existing AWS installation to apply this.
+- **New AWS installations deploy their cluster again.** New EKS clusters start at Kubernetes 1.36 (1.31 is no
+  longer accepted by AWS). Existing clusters keep their version; the Cluster Autoscaler now matches each cluster's
+  running version, and is left unchanged if that version cannot be read.
+- **A second AWS compute deploy no longer cuts the application off from its cluster.** The route back to the
+  application network is now kept with the cluster's route table, so later deploys keep it.
+- **An unreachable cluster no longer freezes the application.** Kubernetes calls now run in the background with a
+  time limit and a single attempt, so the rest of bioAF keeps responding.
+- **AWS permission reconcile completes when resources were deleted recently.** Resources that no longer exist are
+  reported and skipped instead of stopping the run.
+- **macOS administrators:** a Mac's default SSH configuration negotiates the classical `ecdh-sha2-nistp256` key
+  exchange; [SSH key exchange](docs/operations/ssh-key-exchange.md) shows the one-line client setting that
+  prefers the post-quantum exchange.
+
+## v2026.12.20
+
+### Dependencies
+
+- Bump the frontend-development group across 1 directory with 7 updates (frontend).
+
+## v2026.12.19
+
+### Dependencies
+
+- Keep automated container updates on the tested Python 3.12/3.11 and Node 24 runtime lines.
+
+## v2026.12.18
+
+### Infrastructure
+
+- **Post-quantum key exchange on both web origins is now tested on every change.** The application (`:443`)
+  and notebook (`:8443`) listeners already prefer hybrid `X25519MLKEM768` key exchange with no configuration
+  change; tests now run nginx exactly as deployed and fail if either listener stops supporting or preferring
+  it. Clients without post-quantum support (classical TLS 1.3 and TLS 1.2) keep working and are reported as
+  classical. See [Cryptography diagnostics](docs/operations/crypto-diagnostics.md).
+- **The cryptography report now recognizes verified TLS 1.2 connections.** They were reported as an
+  inspection error; they are now reported as classical.
+- **Setup right after a new cloud VM starts no longer reports Docker missing.** If the VM's first-boot
+  script is still installing Docker, `./bioaf setup` waits for it (up to 15 minutes) instead of failing
+  with "docker compose ... NOT FOUND".
+- **Notebooks open on a new installation without a restart.** On a fresh install the notebook gateway
+  started before the compute stack existed and refused every session launched afterwards ("This session
+  cannot be opened here") until bioAF was restarted. It now reads the cluster when it first needs it.
+- **Notebooks keep opening after `./bioaf restart`.** `stop`, `start` and `restart` now include the notebook
+  gateway. Before, a restart left it running while the database restarted underneath it, and opening a
+  notebook failed until its stale connections were replaced. `./bioaf status` lists it too.
+
+## v2026.12.17
+
+### Fixes
+
+- **An update no longer leaves the site showing a gateway error.** nginx looked up the application containers
+  only when it started, and an update replaces those containers without restarting nginx. When a replaced
+  container came back on a different internal address, every page returned 502 until nginx was restarted by
+  hand. nginx now follows the containers by name, and an update that changes nginx's configuration restarts
+  nginx on it. Updating to this release restarts nginx once.
+
+## v2026.12.16
+
+### Infrastructure
+
+- **A read-only cryptography report for your server.** `python3 scripts/security/crypto_diagnostics.py` reports
+  the TLS and SSH libraries your server and each running bioAF service use, whether they support post-quantum
+  (hybrid ML-KEM) key exchange, and, for listeners you name, what a real verified connection actually
+  negotiated, and, for an SSH server you name, the key exchange of one authenticated connection. An optional
+  probe container (Python 3.12 Debian image with OpenSSL 3.5, pulled only with
+  `--allow-pull`) measures this from any host. It changes nothing and reads no secrets. See
+  [Cryptography diagnostics](docs/operations/crypto-diagnostics.md) and the
+  [cryptography inventory](docs/operations/crypto-inventory.md).
+- **Host maintenance no longer guesses Docker's image store.** A store bioAF cannot recognize is reported as
+  unknown in host status, and maintenance refuses to start (before stopping anything) rather than risk
+  being unable to prove the store was preserved.
+
 ## v2026.12.15
 
 ### Fixes

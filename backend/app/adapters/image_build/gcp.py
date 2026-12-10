@@ -28,6 +28,29 @@ _CLOUD_BUILD_API = "https://cloudbuild.googleapis.com/v1"
 # The Cloud Build docker builder, pinned and recorded in docker/image-inputs.json.
 DOCKER_BUILDER = "gcr.io/cloud-builders/docker@sha256:9204cf318cf3f461092572b5d92b0f9876cfcf681046352f8c086652836e3482"
 _EVIDENCE_STEP = 1
+# The Work Node (Packer) build: the pinned Packer image and the googlecompute plugin release it must install, both
+# recorded in docker/image-inputs.json.
+PACKER_IMAGE = "hashicorp/packer:1.16.3@sha256:c121d98042d4a720a8028cf077aeb66f22cffaa2db26bcfaf17050ae39d859c0"
+GOOGLECOMPUTE_PLUGIN_BINARY = "packer-plugin-googlecompute_v1.2.9_x5.0_linux_amd64"
+GOOGLECOMPUTE_PLUGIN_SHA256 = "7b4fe9c8ec6ba311f838b1fe22a81cba467bfe0fa7305daee584a54ccc5f4c82"
+PACKER_PLUGIN_DIR = "/workspace/.packer-plugins"
+PACKER_PLUGIN_ENV = [f"PACKER_PLUGIN_PATH={PACKER_PLUGIN_DIR}"]
+_WORK_NODE_TEMPLATE = "/workspace/work_node.pkr.hcl"
+
+
+def work_node_build_zone(region: str) -> str:
+    """A zone of ``region`` for the Packer builder VM; the image itself is regional.
+
+    Chosen from the region's real zones (not every region has the same suffixes: us-east1 has b, c, d), avoiding
+    -a, which is often capacity-constrained, when the region has other zones.
+    """
+    import random
+
+    from app.gcp_zones import zones_for_region
+
+    zones = zones_for_region(region)
+    preferred = [zone for zone in zones if not zone.endswith("-a")] or zones
+    return random.choice(preferred)
 
 
 def authorized_request(credentials: Any, method: str, url: str, body: dict | None = None) -> dict:
@@ -123,6 +146,61 @@ class GcpCloudBuildProvider(ImageBuildProvider):
         result = authorized_request(credentials, "POST", build_url, build_body)
         build_id = result.get("metadata", {}).get("build", {}).get("id", "")
         logger.info("Submitted Cloud Build %s for image %s", build_id, image_uri)
+        return build_id
+
+    def submit_vm_image_build(
+        self,
+        credentials: Any,
+        config: dict,
+        *,
+        context_object_uri: str,
+        image_name: str,
+        build_vars: dict[str, str],
+        timeout: str,
+        build_sa: str | None = None,
+    ) -> str:
+        """Cloud Build runs Packer (googlecompute) on the template in the context; the builder VM's zone is ours."""
+        project_id = config["project_id"]
+        bucket, obj = _parse_gs_uri(context_object_uri)
+        packer_vars = {
+            "project_id": project_id,
+            "zone": work_node_build_zone(config["region"]),
+            "image_name": image_name,
+            **build_vars,
+        }
+        build_body: dict = {
+            "source": {"storageSource": {"bucket": bucket, "object": obj}},
+            "steps": [
+                {"name": PACKER_IMAGE, "args": ["init", _WORK_NODE_TEMPLATE], "env": PACKER_PLUGIN_ENV},
+                # The plugin packer init installed is exactly the reviewed release binary.
+                {
+                    "name": PACKER_IMAGE,
+                    "entrypoint": "sh",
+                    "args": [
+                        "-c",
+                        f"echo '{GOOGLECOMPUTE_PLUGIN_SHA256}  {PACKER_PLUGIN_DIR}/github.com/hashicorp/googlecompute/"
+                        f"{GOOGLECOMPUTE_PLUGIN_BINARY}' | sha256sum -c -",
+                    ],
+                    "env": PACKER_PLUGIN_ENV,
+                },
+                {
+                    "name": PACKER_IMAGE,
+                    "env": PACKER_PLUGIN_ENV,
+                    "args": ["build", *(f"-var={k}={v}" for k, v in packer_vars.items()), _WORK_NODE_TEMPLATE],
+                },
+            ],
+            "options": {"machineType": "E2_HIGHCPU_8"},
+            "timeout": timeout,
+        }
+        if build_sa and build_sa != "null":
+            build_body["serviceAccount"] = f"projects/{project_id}/serviceAccounts/{build_sa}"
+            build_body["options"]["defaultLogsBucketBehavior"] = "REGIONAL_USER_OWNED_BUCKET"
+
+        result = authorized_request(credentials, "POST", f"{_CLOUD_BUILD_API}/projects/{project_id}/builds", build_body)
+        build_id = result.get("metadata", {}).get("build", {}).get("id", "")
+        logger.info(
+            "Submitted Cloud Build Packer build %s for image %s (zone %s)", build_id, image_name, packer_vars["zone"]
+        )
         return build_id
 
     def check_build_status(self, credentials: Any, config: dict, build_id: str) -> str:

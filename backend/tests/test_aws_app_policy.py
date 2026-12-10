@@ -490,6 +490,20 @@ def test_the_build_role_launches_only_ubuntu_into_the_default_vpc(build_role):
     assert not allowed(build_role, Request("ec2:TerminateInstances", f"{EC2}:instance/i-x"))
 
 
+def test_the_build_role_can_launch_canonicals_ubuntu_images_as_iam_sees_them(build_role):
+    """Canonical's public Ubuntu AMIs carry the owner alias "amazon", and IAM evaluates ec2:Owner as that alias.
+
+    Measured on AWS (us-west-1, 2026-12-10): 22.04, 24.04 and 26.04 AMIs owned by 099720109477 all have
+    ImageOwnerAlias=amazon; a RunInstances with only the account-id condition was denied. Packer's source filter
+    still pins the owner account; IAM bounds the launch to Amazon-aliased (or Canonical) images, never this
+    account's or anyone else's.
+    """
+    image = f"arn:aws:ec2:{R}::image/ami-07719e7f2d2d5e80e"
+    assert allowed(build_role, Request("ec2:RunInstances", image, {"ec2:Owner": "amazon", "ec2:Public": "true"}))
+    assert not allowed(build_role, Request("ec2:RunInstances", image, {"ec2:Owner": "123456789012"}))
+    assert not allowed(build_role, Request("ec2:RunInstances", image, {"ec2:Owner": "aws-marketplace"}))
+
+
 def test_the_autoscaler_scales_only_its_own_clusters_enabled_groups():
     """Review round 2, finding 6: the autoscaler role's bioaf:cluster tag names its cluster."""
     autoscaler = [_doc("bioaf-role-cluster-autoscaler")]
@@ -581,7 +595,6 @@ PASS_OWNED = {"iam:ResourceTag/bioaf:installation": ID}
         ("bioaf-acme-1-cluster", "eks.amazonaws.com"),
         ("bioaf-acme-1-node", "eks.amazonaws.com"),
         ("bioaf-acme-1-ebs-csi", "eks.amazonaws.com"),
-        ("bioaf-work-node-1", "ec2.amazonaws.com"),
     ],
 )
 def test_passrole_ownership_is_read_from_the_roles_iam_tag(app, role, service):
@@ -590,6 +603,72 @@ def test_passrole_ownership_is_read_from_the_roles_iam_tag(app, role, service):
     # The key IAM does not evaluate for PassRole grants nothing.
     with_global_tag_only = {"iam:PassedToService": service, **OWNED}
     assert not allowed(app, Request("iam:PassRole", _new(role), with_global_tag_only))
+
+
+def test_a_work_node_role_passes_to_ec2_by_its_enforced_namespace(app):
+    """Work Node roles pass to EC2 by role ARN namespace and destination service, never by the role's tags.
+
+    Measured on AWS (us-west-1, 2026-12-10): the instance-profile launch's PassRole check carried no
+    iam:ResourceTag, so a tag condition denied every Work Node launch. A tag check that is merely optional would
+    fail open, so ownership comes from the /bioaf/ path, which only roles the app creates (under its boundary) use.
+    """
+    to_ec2 = {"iam:Path": "/bioaf/", "iam:RoleName": "bioaf-work-node-1", "iam:PassedToService": "ec2.amazonaws.com"}
+    assert allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), to_ec2))
+    # The role's tags play no part.
+    other = {"iam:ResourceTag/bioaf:installation": "111111111111-us-west-1"}
+    assert allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), {**to_ec2, **other}))
+    # The destination is enforced: absent or another service is refused.
+    no_service = {k: v for k, v in to_ec2.items() if k != "iam:PassedToService"}
+    assert not allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), no_service))
+    eks = {**to_ec2, "iam:PassedToService": "eks.amazonaws.com"}
+    assert not allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), eks))
+    # Legacy roles outside the /bioaf/ path, and other bioAF roles, are not passed to EC2.
+    legacy = f"arn:aws:iam::{A}:role/bioaf-work-node-1"
+    assert not allowed(app, Request("iam:PassRole", legacy, {**to_ec2, **PASS_OWNED}))
+    assert not allowed(app, Request("iam:PassRole", _new("bioaf-acme-1-cluster"), to_ec2))
+
+
+def _app_with_legacy(*legacy: str) -> list[dict]:
+    names = " ".join(legacy)
+    return [
+        _render("aws_iam_policy_document", name, A, R, VPC, DVPC, names)
+        if name == "bioaf-app-access-control"
+        else _doc(name)
+        for name in APP_POLICIES
+    ]
+
+
+def test_a_legacy_root_path_work_node_role_named_at_reconcile_passes_to_ec2_only():
+    """Review 5: Terraform keeps an older installation's root-path Work Node role, so its exact ARN (from the
+    operator-reviewed reconcile list) is named in the policy. No wildcard at the root path, no tag condition."""
+    app = _app_with_legacy("bioaf-work-node-ab12cd")
+    legacy = f"arn:aws:iam::{A}:role/bioaf-work-node-ab12cd"
+    to_ec2 = {"iam:PassedToService": "ec2.amazonaws.com"}
+    assert allowed(app, Request("iam:PassRole", legacy, to_ec2))
+    assert not allowed(app, Request("iam:PassRole", legacy, {}))
+    assert not allowed(app, Request("iam:PassRole", legacy, {"iam:PassedToService": "eks.amazonaws.com"}))
+    # Another root-path role with the same prefix is not passable just by its name.
+    assert not allowed(app, Request("iam:PassRole", f"arn:aws:iam::{A}:role/bioaf-work-node-other", to_ec2))
+    # New roles under /bioaf/ still pass.
+    assert allowed(app, Request("iam:PassRole", _new("bioaf-work-node-1"), to_ec2))
+
+
+def test_only_well_formed_work_node_role_names_become_legacy_arns():
+    doc = _render(
+        "aws_iam_policy_document",
+        "bioaf-app-access-control",
+        A,
+        R,
+        VPC,
+        DVPC,
+        "bioaf-work-node-* bioaf-app bioaf-work-node-ok1 bioaf-work-node-x/../y",
+    )
+    statement = next(s for s in doc["Statement"] if s["Sid"] == "PassToEc2")
+    resources = statement["Resource"] if isinstance(statement["Resource"], list) else [statement["Resource"]]
+    assert sorted(resources) == sorted(
+        [f"arn:aws:iam::{A}:role/bioaf/bioaf-work-node-*", f"arn:aws:iam::{A}:role/bioaf-work-node-ok1"]
+    )
+    assert statement["Condition"] == {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}
 
 
 def test_a_protected_role_cannot_be_passed_by_its_iam_tag(app):

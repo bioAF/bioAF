@@ -581,3 +581,92 @@ KEY=yQWeSjhut-D91YUcqvDUfQ62wQHNq1G3vUstCSJpk9U=
     [ "$status" -eq 0 ]
     [ "$(stat -c %a docker/.env 2>/dev/null || stat -f %Lp docker/.env)" = 600 ]
 }
+
+# ---------------------------------------------------------------------------
+# First boot. A new cloud VM installs Docker from its first-boot script (cloud-init user-data on AWS, the
+# startup script on GCP). Setup started before that finishes must wait for it, not report Docker missing.
+# ---------------------------------------------------------------------------
+
+# first_boot_stubs <cloud-init|startup-script> <checks until done>: host stubs whose first-boot provisioning
+# reports running for that many checks, then done; docker compose works only once provisioning is done.
+first_boot_stubs() {
+    local kind="$1" busy="$2"
+    host_stubs
+    echo "$busy" > "$TEST_DIR/busy"
+    cat > "$TEST_DIR/stubs/docker" <<'STUB'
+#!/bin/sh
+echo "docker $*" >> "$TEST_DIR/calls"
+case "$1" in
+    --version) echo "Docker version 29.0.0" ;;
+    compose) [ -e "$TEST_DIR/provisioned" ] || exit 1; echo "Docker Compose version v5.0.0" ;;
+esac
+exit 0
+STUB
+    # Each check counts down; at zero, provisioning has finished.
+    cat > "$TEST_DIR/stubs/firstboot" <<'STUB'
+#!/bin/sh
+n="$(cat "$TEST_DIR/busy")"
+echo "check" >> "$TEST_DIR/checks"
+if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$TEST_DIR/busy"; echo running; exit 0; fi
+touch "$TEST_DIR/provisioned"; echo done
+STUB
+    if [ "$kind" = cloud-init ]; then
+        printf '#!/bin/sh\n[ "$1" = status ] || exit 2\nif [ "$(%s)" = running ]; then echo "status: running"; else echo "status: done"; fi\n' \
+            "$TEST_DIR/stubs/firstboot" > "$TEST_DIR/stubs/cloud-init"
+        printf '#!/bin/sh\necho inactive\nexit 3\n' > "$TEST_DIR/stubs/systemctl"
+    else
+        printf '#!/bin/sh\n[ "$1 $2" = "is-active google-startup-scripts.service" ] || { echo inactive; exit 3; }\nif [ "$(%s)" = running ]; then echo activating; exit 3; fi\necho inactive; exit 3\n' \
+            "$TEST_DIR/stubs/firstboot" > "$TEST_DIR/stubs/systemctl"
+    fi
+    chmod +x "$TEST_DIR/stubs/"*
+}
+
+checks() { wc -l < "$TEST_DIR/checks" 2>/dev/null | tr -d ' ' || echo 0; }
+
+@test "setup waits for cloud-init's first boot to finish installing Docker, then passes" {
+    first_boot_stubs cloud-init 3
+    BIOAF_FIRST_BOOT_POLL_SECONDS=0 with_python real bash "$BIOAF_ROOT/install.sh" check-prereqs
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Waiting for this server's first-boot setup"* ]]
+    [[ "$output" == *"docker compose . Docker Compose version"* ]]
+    [ "$(checks)" -ge 4 ]
+}
+
+@test "setup waits for the GCP startup script the same way" {
+    first_boot_stubs startup-script 2
+    BIOAF_FIRST_BOOT_POLL_SECONDS=0 with_python real bash "$BIOAF_ROOT/install.sh" check-prereqs
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Waiting for this server's first-boot setup"* ]]
+    [ "$(checks)" -ge 3 ]
+}
+
+@test "first boot that outlasts the wait is reported, and the missing tool still fails the check" {
+    first_boot_stubs cloud-init 100000
+    host_python_path "$TEST_DIR/py" real >/dev/null  # build the test PATH first: only the install run is timed
+    local start=$SECONDS
+    BIOAF_FIRST_BOOT_WAIT_SECONDS=2 BIOAF_FIRST_BOOT_POLL_SECONDS=1 with_python real bash "$BIOAF_ROOT/install.sh" check-prereqs
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"still running after 2 seconds"* ]]
+    [[ "$output" == *"docker compose . NOT FOUND"* ]]
+    [ $((SECONDS - start)) -le 10 ]
+}
+
+@test "a server whose first boot is finished is checked at once, without waiting" {
+    first_boot_stubs cloud-init 0
+    BIOAF_FIRST_BOOT_POLL_SECONDS=30 with_python real bash "$BIOAF_ROOT/install.sh" check-prereqs
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Waiting for this server's first-boot setup"* ]]
+}
+
+@test "a first-boot status probe that never answers cannot stretch the wait past its limit" {
+    first_boot_stubs cloud-init 0
+    printf '#!/bin/sh\nexec sleep 60\n' > "$TEST_DIR/stubs/cloud-init"
+    host_python_path "$TEST_DIR/py" real >/dev/null  # build the test PATH first: only the install run is timed
+    local start=$SECONDS
+    BIOAF_FIRST_BOOT_WAIT_SECONDS=3 BIOAF_FIRST_BOOT_PROBE_SECONDS=1 BIOAF_FIRST_BOOT_POLL_SECONDS=0 \
+        with_python real bash "$BIOAF_ROOT/install.sh" check-prereqs
+    [ $((SECONDS - start)) -le 8 ]
+    [[ "$output" == *"still running after 3 seconds"* ]]
+    [[ "$output" == *"docker compose . NOT FOUND"* ]]
+    [ "$status" -ne 0 ]
+}

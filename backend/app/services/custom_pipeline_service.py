@@ -1144,7 +1144,7 @@ class CustomPipelineService:
     @staticmethod
     def _build_git_clone_init(repo: GitHubRepo, *, known_hosts: str | None = None) -> InitStep:
         """Clone over SSH verifying the server against shipped/approved keys (plan 03C), never a scan."""
-        from app.platform.git_trust import STRICT_OPTIONS, github_known_hosts
+        from app.platform.git_trust import GIT_CLIENT_IMAGE, STRICT_OPTIONS, github_known_hosts
 
         ssh_url = repo.git_ssh_url
         target = f"/code/{repo.display_name}"
@@ -1159,7 +1159,7 @@ class CustomPipelineService:
         )
         return InitStep(
             name="clone-repo",
-            image="alpine/git:latest",
+            image=GIT_CLIENT_IMAGE,
             command=("/bin/sh", "-c", clone_script),
             mounts=(VolumeMount("code", "/code"), VolumeMount("ssh-key", "/secrets/ssh", read_only=True)),
         )

@@ -266,16 +266,9 @@ _hm_write_root_file() {
 }
 
 _hm_runtime() {
-    # Prints: engine store data_root (from docker info).
-    docker info --format '{{json .}}' 2>/dev/null | python3 -I -c '
-import json, sys
-try:
-    info = json.load(sys.stdin)
-except ValueError:
-    sys.exit(1)
-pairs = info.get("DriverStatus") or []
-store = "containerd" if any(isinstance(p, list) and len(p) == 2 and p[0] == "driver-type" and "containerd" in str(p[1]) for p in pairs) else "classic"
-print(info.get("ServerVersion") or "", store, info.get("DockerRootDir") or "")'
+    # Prints: engine store data_root (from docker info), the store from the one strict shared classifier
+    # (scripts/docker_runtime.py): containerd, classic or unknown. Fails if Docker gave no readable answer.
+    docker info --format '{{json .}}' 2>/dev/null | python3 -I "$SCRIPT_DIR/scripts/docker_runtime.py" maintenance-fields
 }
 
 _hm_package_manager_state() {
@@ -398,6 +391,17 @@ hm_step_quiesce() {
         sleep 2
         waited=$((waited + 2))
     done
+    # Validation must be able to prove Docker's image store is unchanged, so a store that cannot be read or
+    # recognized refuses here, before anything is stopped.
+    if ! runtime="$(_hm_runtime)"; then
+        echo "Docker did not answer, so maintenance did not continue."
+        return "$HM_EX_REFUSED"
+    fi
+    read -r engine store root <<< "$runtime"
+    if [ "$store" = unknown ]; then
+        echo "Docker's image store could not be recognized, so maintenance did not continue."
+        return "$HM_EX_REFUSED"
+    fi
     # Settle first: with everything but the database stopped, no save can land after the backup and the
     # evidence, so both describe exactly what the recovery point will hold. (If this step refuses from here on,
     # the refuse step starts bioAF again.)
@@ -420,12 +424,9 @@ hm_step_quiesce() {
     fi
     tag="$(grep '^BIOAF_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2-)"
     [ -z "$tag" ] || _hm_journal set "$operation" pinned_tag "$tag" >/dev/null
-    if runtime="$(_hm_runtime)"; then
-        read -r engine store root <<< "$runtime"
-        [ -z "$engine" ] || _hm_journal set "$operation" engine "$engine" >/dev/null
-        [ -z "$store" ] || _hm_journal set "$operation" image_store "$store" >/dev/null
-        [ -z "$root" ] || _hm_journal set "$operation" data_root "$root" >/dev/null
-    fi
+    [ -z "$engine" ] || _hm_journal set "$operation" engine "$engine" >/dev/null
+    _hm_journal set "$operation" image_store "$store" >/dev/null
+    [ -z "$root" ] || _hm_journal set "$operation" data_root "$root" >/dev/null
     units_json="{"
     for unit in $HM_PAUSED_UNITS; do
         units_json="${units_json}$( [ "$units_json" = "{" ] || printf ', ')\"$unit\": {\"enabled\": \"$(systemctl is-enabled "$unit" 2>/dev/null | head -n 1)\", \"active\": \"$(systemctl is-active "$unit" 2>/dev/null | head -n 1)\"}"
@@ -750,7 +751,7 @@ _hm_check_host() {
     # changed (an upgrade) or was put back (a restore): packages healthy, Docker's source for this release,
     # Docker running, and the same image store, data directory and pinned images recorded before maintenance,
     # so bioAF never starts on different data. <when> words the messages ("after the upgrade").
-    local operation="$1" when="$2" runtime engine store root tag
+    local operation="$1" when="$2" runtime engine store root tag recorded
     [ -z "$(sudo -n dpkg --audit 2>/dev/null)" ] || { _hm_fail "$operation" failed_after_mutation packages_unhealthy \
         "Some packages did not finish installing; bioAF was not started."; return; }
     _hm_docker_repo || { _hm_fail "$operation" failed_after_mutation docker_repository \
@@ -763,7 +764,15 @@ _hm_check_host() {
     runtime="$(_hm_runtime)" || { _hm_fail "$operation" failed_after_mutation docker_unavailable \
         "Docker did not answer $when; bioAF was not started."; return; }
     read -r engine store root <<< "$runtime"
-    [ "$store" = "$(_hm_get image_store)" ] || { _hm_fail "$operation" failed_after_mutation image_store_changed \
+    recorded="$(_hm_get image_store)"
+    case "$store:$recorded" in
+        unknown:* | *:unknown | *:)
+            _hm_fail "$operation" failed_after_mutation image_store_unknown \
+                "Docker's image store could not be confirmed as the one recorded before maintenance; bioAF was not started so no data is hidden."
+            return
+            ;;
+    esac
+    [ "$store" = "$recorded" ] || { _hm_fail "$operation" failed_after_mutation image_store_changed \
         "Docker's image store is not the one recorded before maintenance; bioAF was not started so no data is hidden."; return; }
     [ "$root" = "$(_hm_get data_root)" ] || { _hm_fail "$operation" failed_after_mutation data_root_changed \
         "Docker's data directory is not the one recorded before maintenance; bioAF was not started."; return; }

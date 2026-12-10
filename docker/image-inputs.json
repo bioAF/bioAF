@@ -19,6 +19,133 @@
       "status_reason": "The selected foundation is the public GHCR copy of DHI Community Python 3.12 (Debian); the backend switches when the copy workflow has published it."
     },
     {
+      "name": "tls-probe-client",
+      "reference": "docker.io/library/python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+      "amd64_digest": "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+      "source_owner": "Docker Official Images (python)",
+      "version": "Python 3.12.16, Debian 13 (trixie), OpenSSL 3.5.9 CLI with X25519MLKEM768",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/tls-probe-client.ref"
+      ],
+      "support_horizon": "Python 3.12 security support to 2028-10",
+      "status": "pinned",
+      "role": "The cryptography diagnostics' TLS probe client (docs/operations/crypto-diagnostics.md): fixtures, CI and the operator's optional container probes. Its own entry so a backend base change never changes the probe client; an update needs renewed protocol, store and platform proof.",
+      "identities": {
+        "platform": "linux/amd64",
+        "index_digest": "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+        "manifest_digest": "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+        "config_digest": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6",
+        "local_ids": [
+          {
+            "store": "classic",
+            "kind": "config",
+            "id": "sha256:d497f3e5689c500c07dd6c13dee73cd21ed4da604e09ecd99059843c09ab8cd6",
+            "routes": [
+              "pull",
+              "load-classic-archive",
+              "load-containerd-archive"
+            ]
+          },
+          {
+            "store": "containerd",
+            "kind": "index",
+            "id": "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+            "routes": [
+              "pull"
+            ]
+          },
+          {
+            "store": "containerd",
+            "kind": "manifest",
+            "id": "sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217",
+            "routes": [
+              "load-containerd-archive"
+            ]
+          },
+          {
+            "store": "containerd",
+            "kind": "docker-archive-manifest",
+            "id": "sha256:8c2e8c324641b4e5f5717816d34d1d2667f5762f459e0817ad6ead5b0cbb6a65",
+            "routes": [
+              "load-classic-archive"
+            ]
+          }
+        ],
+        "measured_with": "Docker Engine 29.10.1, classic overlay2 and containerd overlayfs stores (2026-12-08)"
+      }
+    },
+    {
+      "name": "classical-tls-client",
+      "reference": "python:3.10.22-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370",
+      "amd64_digest": "sha256:db6ee5170ebce0f4d165af242e8e77addc08bd9ffc37e8b1815752cf027aa4f8",
+      "source_owner": "Docker Official Images (python)",
+      "version": "Python 3.10.22, Debian 12 (bookworm), OpenSSL 3.0.22 (no ML-KEM)",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/classical-client.ref"
+      ],
+      "support_horizon": "Test fixture only: the host Python 3.10 minimum with a classical-only OpenSSL",
+      "status": "pinned",
+      "role": "Test-only classical-only TLS client and Python 3.10 runtime for the cryptography diagnostics tests."
+    },
+    {
+      "name": "docker-dind",
+      "reference": "docker:29.10.1-dind@sha256:ba3c464db263a529ec4d41fe7249631ec4aeaf420d5f44ae5035f9cb6cb5b25a",
+      "amd64_digest": "sha256:7cf9bd36769c77fbcdad6eb3d272dff7036ce951202b264ff24918e361d68671",
+      "source_owner": "Docker Official Images (docker)",
+      "version": "Docker Engine 29.10.1, Alpine",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/dind.ref"
+      ],
+      "support_horizon": "Test fixture only: disposable classic and containerd daemons for the diagnostics' image-store tests",
+      "status": "pinned",
+      "role": "Test-only Docker-in-Docker daemons with empty data roots, one per image store."
+    },
+    {
+      "name": "ubuntu-22.04",
+      "reference": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb",
+      "amd64_digest": "sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9",
+      "source_owner": "Docker Official Images (ubuntu), Canonical",
+      "version": "Ubuntu 22.04",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/ubuntu-22.04.ref"
+      ],
+      "support_horizon": "Ubuntu 22.04 LTS (standard support to 2027-04)",
+      "status": "pinned",
+      "role": "Test-only userspace harness for the cryptography diagnostics on a supported host release (its own python3, openssl and openssh-client from the Ubuntu archive)."
+    },
+    {
+      "name": "ubuntu-24.04",
+      "reference": "ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391",
+      "amd64_digest": "sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486",
+      "source_owner": "Docker Official Images (ubuntu), Canonical",
+      "version": "Ubuntu 24.04",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/ubuntu-24.04.ref"
+      ],
+      "support_horizon": "Ubuntu 24.04 LTS (standard support to 2029-05)",
+      "status": "pinned",
+      "role": "Test-only userspace harness for the cryptography diagnostics on a supported host release (its own python3, openssl and openssh-client from the Ubuntu archive)."
+    },
+    {
+      "name": "ubuntu-26.04",
+      "reference": "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
+      "amd64_digest": "sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c",
+      "source_owner": "Docker Official Images (ubuntu), Canonical",
+      "version": "Ubuntu 26.04",
+      "kind": "helper",
+      "consumers": [
+        "tests/shell/fixtures/crypto/images/ubuntu-26.04.ref"
+      ],
+      "support_horizon": "Ubuntu 26.04 LTS (standard support to 2031-05)",
+      "status": "pinned",
+      "role": "Test-only userspace harness for the cryptography diagnostics on a supported host release (its own python3, openssl and openssh-client from the Ubuntu archive)."
+    },
+    {
       "name": "uv",
       "reference": "ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff",
       "amd64_digest": "sha256:a12ede1e6dc90d3b3e600d0901731e71f0ab0f4d72683ea097b76c19c43cc8df",
@@ -47,10 +174,10 @@
     },
     {
       "name": "node-24-alpine",
-      "reference": "node:24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5",
-      "amd64_digest": "sha256:d8d97e479cdc64f052f81f129362168717c59783ade8dcc1abd22e1cca8dbd7c",
+      "reference": "node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0",
+      "amd64_digest": "sha256:87993125b8cd7eb49d7e75b257f0070f652111199a624f561e199f742eb21e6d",
       "source_owner": "Docker Official Images (node)",
-      "version": "Node.js 24.22.3 LTS, Alpine 3.24",
+      "version": "Node.js 24.24.0 LTS, Alpine 3.24",
       "kind": "base",
       "consumers": [
         "docker/Dockerfile.frontend"
@@ -76,10 +203,10 @@
     },
     {
       "name": "scipy-notebook",
-      "reference": "quay.io/jupyter/scipy-notebook:2026-11-30@sha256:930631cbbdacb3e7e1dea72a28f20f694e641475534ebdf4a16964b62fcd562c",
-      "amd64_digest": "sha256:0c68f9c3dad2ea5e82c0e5c397be878f4d607f3b2cd5156679d8c7d3c839e648",
+      "reference": "quay.io/jupyter/scipy-notebook:2026-12-07@sha256:f0e5673fea90aeef9e25b8740bca9966cc9e773eed171ff5c4bb27c4eb640f21",
+      "amd64_digest": "sha256:bbfc48f753e922a3052750c518aac67d8e5169bc57df70f5ebad641a350ecae9",
       "source_owner": "Jupyter Docker Stacks (quay.io, maintained)",
-      "version": "2026-11-30 release: Ubuntu 26.04 (resolute), Python 3.13.18, conda 26.10",
+      "version": "2026-12-07 release of Jupyter Docker Stacks scipy-notebook",
       "kind": "base",
       "consumers": [
         "backend/app/services/notebook_runtime.py",
@@ -138,7 +265,8 @@
       "kind": "service",
       "consumers": [
         "docker/docker-compose.yml",
-        "scripts/ci/frontend_image_smoke.sh"
+        "scripts/ci/frontend_image_smoke.sh",
+        "tests/shell/fixtures/crypto/images/tls-peer.ref"
       ],
       "support_horizon": "Mainline: replaced by each mainline release",
       "status": "pinned"
@@ -217,11 +345,26 @@
       "binary_sha256": "cfd38917750908c5ad3cca31c411fd532592fbb38cff2fbf1a135c9d9ba4c96c",
       "kind": "build-step",
       "consumers": [
-        "backend/app/services/environment_build_service.py"
+        "backend/app/adapters/image_build/gcp.py"
       ],
       "support_horizon": "Moves with the packer download; its /bin/packer is the signed release binary (hash checked at review)",
       "status": "interim",
       "status_reason": "Carries the packer download's GO-2026-5932 residual (see that entry)."
+    },
+    {
+      "name": "alpine-git",
+      "reference": "alpine/git:v2.56.1@sha256:e4b3f90659bd0bb4f68a3ebbefe976ec5d7b65e9299ec7f11448ecb876b719ec",
+      "amd64_digest": "sha256:ce087d67decd00fb9a8c9207b963500de6bd89f590104ea4eb58e0cd1fff07dc",
+      "source_owner": "alpine/git (Docker Hub, community-maintained)",
+      "version": "git 2.56.1, OpenSSH 10.6p2, Alpine 3.25.0",
+      "kind": "helper",
+      "consumers": [
+        "backend/app/platform/git_trust.py",
+        "tests/shell/fixtures/crypto/images/alpine-git.ref"
+      ],
+      "support_horizon": "Moves with Alpine and git releases; refresh with the image-input review cadence",
+      "status": "pinned",
+      "role": "Git over SSH for notebook git-autocommit sidecars and custom-pipeline clone init containers (strict known_hosts); its OpenSSH prefers mlkem768x25519-sha256."
     }
   ],
   "downloads": [
@@ -268,7 +411,7 @@
       "evidence": "docker/executable-evidence/packer-plugin-googlecompute.json",
       "verification": "Required at exactly this version; packer init installs it and the Cloud Build checks the installed binary's recorded hash before packer build",
       "consumers": [
-        "backend/app/services/environment_build_service.py"
+        "backend/app/adapters/image_build/gcp.py"
       ],
       "support_horizon": "Refreshed with Packer by review",
       "status": "interim",
@@ -345,7 +488,7 @@
     {
       "name": "pipeline-helper-images",
       "consumer": "backend/app/services/custom_pipeline_service.py, backend/app/adapters/job_specs.py, backend/app/adapters/notebooks/kubernetes.py",
-      "detail": "alpine:3.19 and alpine/git helper images for custom pipelines and notebook git clones are outside plan 05's owners and stay as they are."
+      "detail": "alpine:3.19 helper images for custom pipelines and job specs are outside plan 05's owners and stay as they are. The alpine/git client is pinned (alpine-git, dec-sec step 03)."
     }
   ]
 }

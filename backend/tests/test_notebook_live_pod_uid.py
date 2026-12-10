@@ -62,3 +62,43 @@ async def test_any_other_pod_is_refused(pod):
 async def test_an_unreadable_pod_is_refused(error):
     with pytest.raises(ConnectionUnavailableError):
         await _uid(error)
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_deployed_after_startup_is_read_before_the_pod(session):
+    """The gateway loads adapters at start, which on a new installation is before compute is deployed.
+
+    Opening a session launched later must read the now-recorded cluster instead of refusing every access
+    until the process restarts.
+    """
+    import base64
+
+    from app.adapters.cluster_auth.gcp import GkeClusterAuthProvider
+    from app.database import async_session_factory
+    from app.platform.platform_config_service import PlatformConfigService
+
+    class _Auth(GkeClusterAuthProvider):
+        def bearer_token(self, cluster_config: dict) -> str:
+            return "token"
+
+    provider = KubernetesNotebookProvider(session_factory=async_session_factory, mode=ComputeMode.KUBERNETES)
+    provider._gke._cluster_auth_provider = _Auth()
+    await provider.load_cluster_config()  # startup: nothing deployed yet
+
+    await PlatformConfigService.set(session, "gke_cluster_endpoint", "203.0.113.9")
+    await PlatformConfigService.set(session, "gke_cluster_ca_cert", base64.b64encode(b"ca").decode())
+    await session.commit()
+
+    built = []
+    core = MagicMock()
+    core.read_namespaced_pod.return_value = _pod()
+
+    def _core_v1(api_client=None):
+        built.append(api_client.configuration.host)
+        return core
+
+    with patch("app.adapters.kubernetes.connection.client.CoreV1Api", side_effect=_core_v1):
+        uid = await provider.live_pod_uid(W)
+
+    assert uid == "uid-1"
+    assert built == ["https://203.0.113.9"]

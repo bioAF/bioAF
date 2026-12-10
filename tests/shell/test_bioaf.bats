@@ -2710,6 +2710,37 @@ INIT_SERVICES=$'db\nbackend-init\nbackend\nnotebook-gateway\nfrontend\nnginx'
     ! grep -q 'up -d backend' "$tmp/log"
 }
 
+@test "stop stops the notebook gateway with the other serving services, before the database" {
+    # Left running, the gateway kept connections the database restart closed: after ./bioaf restart every
+    # notebook open failed (500, then 403) until its pool recycled them (found live, dec-sec step 02).
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null
+        DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; stop_lock() { :; }; cmd_stop"
+    [ "$status" -eq 0 ]
+    stopped="$(sed -nE 's/^stop args=\[.* stop ([a-z-]+)\].*/\1/p' "$tmp/log" | tr '\n' ' ')"
+    [ "$stopped" = "nginx frontend notebook-gateway backend db " ] || { echo "$stopped"; false; }
+}
+
+@test "status reports the notebook gateway with the other serving services" {
+    tmp="$(mktemp -d)"
+    printf '#!/bin/sh\necho running\n' > "$tmp/dc"; chmod +x "$tmp/dc"
+    run bash -c "source '$BIOAF_SCRIPT' >/dev/null; DC='$tmp/dc'; cmd_status"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"notebook-gateway: running"* ]]
+}
+
+@test "start starts the notebook gateway after the backend, so a restart renews its database connections" {
+    tmp="$(mktemp -d)"; make_fake_dc "$tmp"
+    printf 'BIOAF_IMAGE_TAG=v1.0.0\n' > "$tmp/.env"
+    run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null
+        DC='$tmp/fake-dc --env-file $tmp/.env'; SCRIPT_DIR='$tmp'; ENV_FILE='$tmp/.env'
+        wait_for_db() { :; }; ensure_cloud_logging() { :; }; ensure_update_agent() { :; }; ensure_pinned_image_tag() { :; }
+        cmd_status() { :; }; sleep() { :; }; cmd_start"
+    [ "$status" -eq 0 ]
+    started="$(sed -nE 's/^up args=\[.* up -d ([a-z-]+)\].*/\1/p' "$tmp/log" | tr '\n' ' ')"
+    [ "$started" = "db backend notebook-gateway frontend nginx " ] || { echo "$started"; false; }
+}
+
 @test "reset-db stops the gateway too and rebuilds the schema through backend-init before serving" {
     tmp="$(mktemp -d)"; make_fake_dc "$tmp"
     run env FAKE_LOG="$tmp/log" FAKE_SERVICES="$INIT_SERVICES" bash -c "source '$BIOAF_SCRIPT' >/dev/null

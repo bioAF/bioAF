@@ -39,7 +39,7 @@ from app.adapters.kubernetes.cluster_location import (
     gke_cluster_path,
     resolve_gke_cluster_location,
 )
-from app.adapters.kubernetes.connection import GkeConnection
+from app.adapters.kubernetes.connection import GkeConnection, k8s_call
 from app.adapters.kubernetes.service_account import ensure_service_account_annotations
 from app.adapters.models import (
     ConnectionDescription,
@@ -97,6 +97,13 @@ def _job_status_from_dict(d: dict) -> JobStatus:
         termination_reasons=[TerminationReason(**r) for r in d.get("termination_reasons", [])],
         provider_details={k: v for k, v in d.items() if k not in _JOB_STATUS_KEYS},
     )
+
+
+def _on_eks() -> bool:
+    """Whether this installation's managed cluster is EKS (the cloud-resolved cluster backend)."""
+    from app.platform.cloud_provider import backend_for
+
+    return backend_for("cluster_auth") == "eks"
 
 
 def _cluster_status_from_dict(d: dict) -> ClusterStatus:
@@ -322,6 +329,8 @@ class KubernetesComputeProvider(ComputeProvider):
         preserve the stack view's existing contract (distinct from the lowercased
         controller_status that get_cluster_status reports).
         """
+        if _on_eks():
+            return await self._eks_cluster_detail()
         cluster_path = await self._gke_cluster_path()
 
         gke_client = self._get_gke_client()
@@ -333,7 +342,8 @@ class KubernetesComputeProvider(ComputeProvider):
                 machine_type=pool.config.machine_type,
                 min_nodes=pool.autoscaling.min_node_count,
                 max_nodes=pool.autoscaling.max_node_count,
-                current_nodes=pool.initial_node_count,
+                # The pool's Ready nodes; initial_node_count is only the pool's seed size.
+                current_nodes=await self._ready_nodes(f"{self._NODE_POOL_LABEL}={pool.name}"),
                 spot=pool.config.spot,
                 status=self._GKE_STATUS_MAP.get(pool.status, "UNKNOWN"),
             )
@@ -675,6 +685,8 @@ class KubernetesComputeProvider(ComputeProvider):
         # _force=True drops any stale client so it rebuilds against the new cfg.
         await self._gke.load_cluster_config(force=True)
 
+        if image is None:
+            image = await self._autoscaler_image_for_cluster()
         sa_annotations = self._pod_identity.pod_identity_annotations(role_arn)
         m = build_cluster_autoscaler_manifests(
             role_arn=role_arn,
@@ -684,9 +696,9 @@ class KubernetesComputeProvider(ComputeProvider):
             image=image,
         )
 
-        core_v1 = self._get_k8s_core_client()
-        rbac_v1 = self._get_k8s_rbac_client()
-        apps_v1 = self._get_k8s_apps_client()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
+        apps_v1 = await k8s_call(self._get_k8s_apps_client)
         ns = "kube-system"
 
         def _apply(create, kind: str, replace=None) -> None:
@@ -695,9 +707,8 @@ class KubernetesComputeProvider(ComputeProvider):
                 logger.info("Created cluster-autoscaler %s", kind)
             except ApiException as e:
                 if e.status == 409:
-                    # Already present (redeploy / repair). Update the mutable
-                    # objects (SA annotation, Deployment image/args/role) so the
-                    # refresh actually takes; leave the static RBAC as-is.
+                    # Already present (redeploy / repair). Update every object (SA annotation, the RBAC
+                    # rules a newer release needs, Deployment image/args) so the refresh takes.
                     if replace is not None:
                         replace()
                         logger.info("Updated cluster-autoscaler %s", kind)
@@ -706,21 +717,44 @@ class KubernetesComputeProvider(ComputeProvider):
                 else:
                     raise
 
-        _apply(
+        await asyncio.to_thread(
+            _apply,
             lambda: core_v1.create_namespaced_service_account(namespace=ns, body=m["service_account"]),
             "service account",
             replace=lambda: core_v1.patch_namespaced_service_account(
                 name="cluster-autoscaler", namespace=ns, body=m["service_account"]
             ),
         )
-        _apply(lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]), "cluster role")
-        _apply(lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]), "cluster role binding")
-        _apply(lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]), "role")
-        _apply(
+        await asyncio.to_thread(
+            _apply,
+            lambda: rbac_v1.create_cluster_role(body=m["cluster_role"]),
+            "cluster role",
+            replace=lambda: rbac_v1.patch_cluster_role(name="cluster-autoscaler", body=m["cluster_role"]),
+        )
+        await asyncio.to_thread(
+            _apply,
+            lambda: rbac_v1.create_cluster_role_binding(body=m["cluster_role_binding"]),
+            "cluster role binding",
+            replace=lambda: rbac_v1.patch_cluster_role_binding(
+                name="cluster-autoscaler", body=m["cluster_role_binding"]
+            ),
+        )
+        await asyncio.to_thread(
+            _apply,
+            lambda: rbac_v1.create_namespaced_role(namespace=ns, body=m["role"]),
+            "role",
+            replace=lambda: rbac_v1.patch_namespaced_role(name="cluster-autoscaler", namespace=ns, body=m["role"]),
+        )
+        await asyncio.to_thread(
+            _apply,
             lambda: rbac_v1.create_namespaced_role_binding(namespace=ns, body=m["role_binding"]),
             "role binding",
+            replace=lambda: rbac_v1.patch_namespaced_role_binding(
+                name="cluster-autoscaler", namespace=ns, body=m["role_binding"]
+            ),
         )
-        _apply(
+        await asyncio.to_thread(
+            _apply,
             lambda: apps_v1.create_namespaced_deployment(namespace=ns, body=m["deployment"]),
             "deployment",
             replace=lambda: apps_v1.patch_namespaced_deployment(
@@ -728,6 +762,35 @@ class KubernetesComputeProvider(ComputeProvider):
             ),
         )
         logger.info("Cluster autoscaler ensured for cluster %s", cluster_name)
+
+    async def _autoscaler_image_for_cluster(self) -> str:
+        """The CA image pinned for the running cluster's minor.
+
+        Raises AutoscalerVersionUnknown, before anything in the cluster is changed, when the version cannot be read
+        or has no pin: a mismatched autoscaler is unsupported, so an existing deployment is kept as it is.
+        """
+        from app.adapters.compute.cluster_autoscaler import AutoscalerVersionUnknown, autoscaler_image_for
+
+        try:
+            info = await asyncio.to_thread(lambda: self._get_k8s_version_client().get_code(_request_timeout=(10, 30)))
+        except Exception as exc:
+            raise AutoscalerVersionUnknown(
+                f"Could not read the cluster's Kubernetes version ({type(exc).__name__}), so the Cluster Autoscaler "
+                "was left unchanged. Retry when the cluster is reachable, or set cluster_autoscaler_image to the "
+                "release matching the cluster's version."
+            ) from None
+        git_version = getattr(info, "git_version", None)
+        image = autoscaler_image_for(git_version)
+        if image is None:
+            raise AutoscalerVersionUnknown(
+                f"No Cluster Autoscaler release is pinned for Kubernetes {git_version}, so it was left unchanged. "
+                "Set cluster_autoscaler_image to the release matching the cluster's version."
+            )
+        return image
+
+    def _get_k8s_version_client(self):
+        """Get a Kubernetes VersionApi client. Tests mock this method."""
+        return client.VersionApi(api_client=self._gke.get_api_client())
 
     _autoscaler_ready = False
 
@@ -777,15 +840,15 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         from kubernetes.client.rest import ApiException
 
-        core_v1 = self._get_k8s_core_client()
-        rbac_v1 = self._get_k8s_rbac_client()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
 
         # Check if namespace already exists
         try:
-            core_v1.read_namespace(name=namespace)
+            await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
             if gcp_sa_email:
-                self._patch_sa_annotation(core_v1, namespace, gcp_sa_email)
+                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
             self._namespace_ready = True
             return
         except ApiException as e:
@@ -793,13 +856,14 @@ class KubernetesComputeProvider(ComputeProvider):
                 raise
 
         # Create namespace
-        core_v1.create_namespace(
+        await k8s_call(
+            core_v1.create_namespace,
             body=client.V1Namespace(
                 metadata=client.V1ObjectMeta(
                     name=namespace,
                     labels={"bioaf.io/managed": "true"},
                 )
-            )
+            ),
         )
         logger.info("Created namespace %s", namespace)
 
@@ -808,7 +872,8 @@ class KubernetesComputeProvider(ComputeProvider):
         sa_annotations = self._pod_identity.pod_identity_annotations(gcp_sa_email)
 
         # Create service account
-        core_v1.create_namespaced_service_account(
+        await k8s_call(
+            core_v1.create_namespaced_service_account,
             namespace=namespace,
             body=client.V1ServiceAccount(
                 metadata=client.V1ObjectMeta(
@@ -821,7 +886,8 @@ class KubernetesComputeProvider(ComputeProvider):
         logger.info("Created service account bioaf-pipeline-runner in %s", namespace)
 
         # Create role binding
-        rbac_v1.create_namespaced_role_binding(
+        await k8s_call(
+            rbac_v1.create_namespaced_role_binding,
             namespace=namespace,
             body=client.V1RoleBinding(
                 metadata=client.V1ObjectMeta(
@@ -1580,7 +1646,7 @@ class KubernetesComputeProvider(ComputeProvider):
         # SA key fresh from platform_config so a key saved or rotated through
         # the Settings UI takes effect without a backend restart.
         credential_source, sa_key = await self._read_gcp_credentials()
-        has_gcs_secret = self._ensure_gcs_secret(namespace, credential_source, sa_key)
+        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, credential_source, sa_key)
 
         # job_name embeds an epoch-second suffix so the K8s Job name and the
         # derived GCS paths (-with-report, -with-trace, persisted log) are
@@ -1598,7 +1664,7 @@ class KubernetesComputeProvider(ComputeProvider):
         # Custom pipeline: SSH key secret for its init steps (e.g., git clone).
         # Created before the Job; a Job the API then rejects leaves it behind.
         if isinstance(spec, CustomCommandJobSpec) and spec.ssh_private_key:
-            self._ensure_ssh_key_secret(namespace, spec.run_id, spec.ssh_private_key)
+            await k8s_call(self._ensure_ssh_key_secret, namespace, spec.run_id, spec.ssh_private_key)
 
         # The stage container runs the storage backend's CLI image (CopyStager seam);
         # GCS -> google/cloud-sdk:slim.
@@ -1614,8 +1680,8 @@ class KubernetesComputeProvider(ComputeProvider):
             ),
         )
 
-        batch_client = self._get_k8s_batch_client()
-        batch_client.create_namespaced_job(namespace=namespace, body=job_manifest)
+        batch_client = await k8s_call(self._get_k8s_batch_client)
+        await k8s_call(batch_client.create_namespaced_job, namespace=namespace, body=job_manifest)
 
         cost_estimate = self._cost_estimate_dict(spec)
 
@@ -1685,9 +1751,10 @@ class KubernetesComputeProvider(ComputeProvider):
     async def _k8s_cancel_job(self, job_id: str) -> dict:
         """Delete a Kubernetes Job with background propagation."""
         await self._ensure_cluster_config_fresh()
-        batch_client = self._get_k8s_batch_client()
+        batch_client = await k8s_call(self._get_k8s_batch_client)
         namespace = "bioaf-pipelines"
-        batch_client.delete_namespaced_job(
+        await k8s_call(
+            batch_client.delete_namespaced_job,
             name=job_id,
             namespace=namespace,
             propagation_policy="Background",
@@ -1701,14 +1768,15 @@ class KubernetesComputeProvider(ComputeProvider):
     async def _k8s_get_job_status(self, job_id: str) -> dict:
         """Query the K8s API for Job status and translate to normalized model."""
         await self._ensure_cluster_config_fresh()
-        batch_client = self._get_k8s_batch_client()
-        core_client = self._get_k8s_core_client()
+        batch_client = await k8s_call(self._get_k8s_batch_client)
+        core_client = await k8s_call(self._get_k8s_core_client)
         namespace = "bioaf-pipelines"
 
-        job = batch_client.read_namespaced_job(name=job_id, namespace=namespace)
+        job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
 
         # Get pod info
-        pod_list = core_client.list_namespaced_pod(
+        pod_list = await k8s_call(
+            core_client.list_namespaced_pod,
             namespace=namespace,
             label_selector=f"job-name={job_id}",
         )
@@ -1756,10 +1824,11 @@ class KubernetesComputeProvider(ComputeProvider):
     async def _k8s_list_jobs(self, filters: dict | None = None) -> list[dict]:
         """List K8s Jobs in the pipeline namespace."""
         await self._ensure_cluster_config_fresh()
-        batch_client = self._get_k8s_batch_client()
+        batch_client = await k8s_call(self._get_k8s_batch_client)
         namespace = "bioaf-pipelines"
 
-        job_list = batch_client.list_namespaced_job(
+        job_list = await k8s_call(
+            batch_client.list_namespaced_job,
             namespace=namespace,
             label_selector="bioaf.io/pool=pipelines",
         )
@@ -1784,10 +1853,11 @@ class KubernetesComputeProvider(ComputeProvider):
         at pipeline exit), then pod termination status as a last resort.
         """
         await self._ensure_cluster_config_fresh()
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         namespace = "bioaf-pipelines"
 
-        pod_list = core_client.list_namespaced_pod(
+        pod_list = await k8s_call(
+            core_client.list_namespaced_pod,
             namespace=namespace,
             label_selector=f"job-name={job_id}",
         )
@@ -1797,7 +1867,8 @@ class KubernetesComputeProvider(ComputeProvider):
             pod = pod_list.items[0]
             pod_name = pod.metadata.name
             try:
-                logs = core_client.read_namespaced_pod_log(
+                logs = await k8s_call(
+                    core_client.read_namespaced_pod_log,
                     name=pod_name,
                     namespace=namespace,
                     container="pipeline",
@@ -1835,10 +1906,11 @@ class KubernetesComputeProvider(ComputeProvider):
         if not raw_bucket:
             return False
 
-        core_client = self._get_k8s_core_client()
+        core_client = await k8s_call(self._get_k8s_core_client)
         namespace = "bioaf-pipelines"
 
-        pod_list = core_client.list_namespaced_pod(
+        pod_list = await k8s_call(
+            core_client.list_namespaced_pod,
             namespace=namespace,
             label_selector=f"job-name={job_id}",
         )
@@ -1848,7 +1920,8 @@ class KubernetesComputeProvider(ComputeProvider):
         pod_name = pod_list.items[0].metadata.name
         try:
             logs = _pod_log_to_text(
-                core_client.read_namespaced_pod_log(
+                await k8s_call(
+                    core_client.read_namespaced_pod_log,
                     name=pod_name,
                     namespace=namespace,
                     container="pipeline",
@@ -2054,8 +2127,95 @@ class KubernetesComputeProvider(ComputeProvider):
 
         return "\n".join(lines)
 
+    # EKS control-plane and node-group states, in the neutral (GKE-named) vocabulary the stack view uses.
+    _EKS_STATUS_MAP = {
+        "ACTIVE": "RUNNING",
+        "CREATING": "PROVISIONING",
+        "PENDING": "PROVISIONING",
+        "UPDATING": "RECONCILING",
+        "DELETING": "STOPPING",
+        "FAILED": "ERROR",
+    }
+    _EKS_NODEGROUP_STATUS_MAP = {
+        "ACTIVE": "RUNNING",
+        "CREATING": "PROVISIONING",
+        "UPDATING": "RECONCILING",
+        "DELETING": "STOPPING",
+        "CREATE_FAILED": "ERROR",
+        "DELETE_FAILED": "ERROR",
+        "DEGRADED": "ERROR",
+    }
+
+    async def _eks_cluster_detail(self) -> ClusterDetail:
+        """The EKS cluster and its managed node groups (desired size as the current count)."""
+        from app.adapters.eks_control_plane import aws as eks
+
+        await self._gke.load_cluster_config()
+        cfg = self._gke._cluster_config or {}
+        name = _resolve_cfg(cfg, "gke_cluster_name", "GKE_CLUSTER_NAME")
+        region = _resolve_cfg(cfg, "aws_region", "AWS_REGION")
+        if not name:
+            raise ClusterLocationUnknown(
+                "EKS cluster identity not configured (gke_cluster_name missing). Re-run compute deploy to populate "
+                "platform_config."
+            )
+        raw = await asyncio.to_thread(eks.cluster_with_node_groups, name, region or None)
+        pools = []
+        for group in raw["nodegroups"]:
+            scaling = group.get("scalingConfig") or {}
+            types = group.get("instanceTypes") or []
+            group_name = group.get("nodegroupName", "")
+            pools.append(
+                NodePoolStatus(
+                    name=group_name,
+                    machine_type=types[0] if types else None,
+                    min_nodes=scaling.get("minSize"),
+                    max_nodes=scaling.get("maxSize"),
+                    # desiredSize is what the group should maintain, not what runs: count the Ready nodes.
+                    current_nodes=await self._ready_nodes(f"eks.amazonaws.com/nodegroup={group_name}"),
+                    # What the autoscaler wants now (its Auto Scaling group), not the node group's initial size.
+                    desired_nodes=group.get("asgDesiredCapacity"),
+                    spot=group.get("capacityType") == "SPOT",
+                    status=self._EKS_NODEGROUP_STATUS_MAP.get(group.get("status", ""), "UNKNOWN"),
+                )
+            )
+        observed = [p.current_nodes for p in pools]
+        return ClusterDetail(
+            name=raw["cluster"].get("name", name),
+            status=self._EKS_STATUS_MAP.get(raw["cluster"].get("status", ""), "UNKNOWN"),
+            node_count=None if None in observed else sum(n or 0 for n in observed),
+            node_pools=pools,
+        )
+
+    async def _ready_nodes(self, label_selector: str) -> int | None:
+        """How many nodes matching ``label_selector`` are Ready, or None when they could not be read."""
+        try:
+            core = await k8s_call(self._get_k8s_core_client)
+            nodes = await k8s_call(core.list_node, label_selector=label_selector)
+        except Exception as exc:
+            logger.warning("Could not read nodes for %s (error_type=%s)", label_selector, type(exc).__name__)
+            return None
+        return sum(
+            1
+            for node in nodes.items or []
+            if any(c.type == "Ready" and c.status == "True" for c in (node.status.conditions or []))
+        )
+
     async def _k8s_get_cluster_status(self) -> dict:
-        """Query GKE API for real cluster status."""
+        """Query the cluster's control plane (GKE, or EKS on AWS) for real cluster status."""
+        if _on_eks():
+            detail = await self._eks_cluster_detail()
+            return {
+                "controller_status": "running" if detail.status == "RUNNING" else detail.status.lower(),
+                "node_pools": [
+                    {**p.model_dump(), "status": "running" if p.status == "RUNNING" else p.status}
+                    for p in detail.node_pools
+                ],
+                "total_nodes": detail.node_count,
+                "active_nodes": detail.node_count,
+                "queue_depth": 0,
+                "health": "healthy" if detail.status == "RUNNING" else "degraded",
+            }
         cluster_path = await self._gke_cluster_path()
 
         gke_client = self._get_gke_client()
