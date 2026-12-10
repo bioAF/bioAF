@@ -219,7 +219,6 @@ class _Socket:
         if parts.scheme != "ws" or parts.hostname not in ("127.0.0.1", "localhost", "::1"):
             raise DevToolsError("devtools_not_loopback")
         self.sock = socket.create_connection((parts.hostname, parts.port or 80), timeout=timeout)
-        self.received = 0
         key = base64.b64encode(secrets.token_bytes(16)).decode()
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         self.sock.sendall(
@@ -234,11 +233,31 @@ class _Socket:
             if not chunk or len(head) > 65536:
                 raise DevToolsError("devtools_handshake_failed")
             head += chunk
-        head, self.buffer = head.split(b"\r\n\r\n", 1)
+        head, rest = head.split(b"\r\n\r\n", 1)
         if not head.startswith(b"HTTP/1.1 101"):
             raise DevToolsError("devtools_handshake_failed")
+        self._start(self.sock, rest)
 
-    def _read(self, n: int) -> bytes:
+    @classmethod
+    def wrap(cls, sock, buffer: bytes = b"") -> _Socket:
+        """A reader over an already connected WebSocket ``sock`` (``buffer``: bytes already read past the handshake)."""
+        self = cls.__new__(cls)
+        self._start(sock, buffer)
+        return self
+
+    def _start(self, sock, buffer: bytes) -> None:
+        self.sock = sock
+        self.buffer = bytearray(buffer)
+        self.received = 0
+        # Frame state survives a timeout: a frame is consumed only once whole, a message's earlier fragments and an
+        # oversized message's remaining bytes to skip are kept here, so a retry continues exactly where it stopped.
+        self._message = bytearray()
+        self._oversized = False
+        self._skip_left = 0
+        self._skip_fin = False
+
+    def _fill(self, n: int) -> None:
+        """Have at least ``n`` bytes buffered. A timeout leaves everything read so far in the buffer."""
         while len(self.buffer) < n:
             chunk = self.sock.recv(65536)
             if not chunk:
@@ -247,8 +266,19 @@ class _Socket:
             if self.received > MAX_TOTAL_BYTES:
                 raise DevToolsVolumeLimit()
             self.buffer += chunk
-        data, self.buffer = self.buffer[:n], self.buffer[n:]
-        return data
+
+    def _header(self) -> tuple[int, int, bool, int]:
+        """(header size, opcode, final, payload length) of the frame at the head of the buffer, not consumed."""
+        self._fill(2)
+        first, second = self.buffer[0], self.buffer[1]
+        size, length = 2, second & 0x7F
+        if length == 126:
+            self._fill(4)
+            size, length = 4, struct.unpack("!H", self.buffer[2:4])[0]
+        elif length == 127:
+            self._fill(10)
+            size, length = 10, struct.unpack("!Q", self.buffer[2:10])[0]
+        return size, first & 0x0F, bool(first & 0x80), length
 
     def send(self, message: dict) -> None:
         payload = json.dumps(message).encode()
@@ -264,37 +294,46 @@ class _Socket:
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         self.sock.sendall(header + mask + masked)
 
-    def _skip(self, n: int) -> None:
-        while n:
-            step = min(n, 65536)
-            self._read(step)
-            n -= step
-
     def receive(self) -> dict | None:
         """The next JSON message, None on a control frame, or ``{"_oversized": True}`` for a message over
-        MAX_MESSAGE, which is read past without being kept."""
-        message = b""
-        oversized = False
+        MAX_MESSAGE, which is read past without being kept. A socket timeout may interrupt it at any byte; calling
+        it again resumes the same frame."""
         while True:
-            first, second = self._read(2)
-            opcode, length = first & 0x0F, second & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._read(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._read(8))[0]
+            if self._skip_left:
+                self._fill(1)
+                take = min(self._skip_left, len(self.buffer))
+                del self.buffer[:take]
+                self._skip_left -= take
+                if self._skip_left:
+                    continue
+                if self._skip_fin:
+                    self._oversized = self._skip_fin = False
+                    return {"_oversized": True}
+                continue
+            size, opcode, final, length = self._header()
             if opcode == 0x8:
                 raise DevToolsError("devtools_closed")
             if opcode in (0x9, 0xA):
-                self._skip(length)
+                if length > 125:
+                    raise DevToolsError("devtools_protocol_error")
+                self._fill(size + length)
+                del self.buffer[: size + length]
                 return None
-            if oversized or len(message) + length > MAX_MESSAGE:
-                oversized = True
-                message = b""
-                self._skip(length)
-            else:
-                message += self._read(length)
-            if first & 0x80:
-                return {"_oversized": True} if oversized else json.loads(message.decode("utf-8", "replace"))
+            if self._oversized or len(self._message) + length > MAX_MESSAGE:
+                self._oversized = True
+                self._message = bytearray()
+                del self.buffer[:size]
+                self._skip_left, self._skip_fin = length, final
+                if length == 0 and final:
+                    self._oversized = False
+                    return {"_oversized": True}
+                continue
+            self._fill(size + length)
+            self._message += self.buffer[size : size + length]
+            del self.buffer[: size + length]
+            if final:
+                message, self._message = bytes(self._message), bytearray()
+                return json.loads(message.decode("utf-8", "replace"))
 
     def close(self) -> None:
         try:

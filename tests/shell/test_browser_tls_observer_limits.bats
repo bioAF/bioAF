@@ -142,8 +142,7 @@ def frame(payload):
     head = bytes([0x81, n]) if n < 126 else bytes([0x81, 126]) + struct.pack("!H", n)
     return head + payload
 a, b = socket.socketpair()
-conn = object.__new__(mod._Socket)
-conn.sock, conn.buffer, conn.received = a, b"", 0
+conn = mod._Socket.wrap(a)
 b.sendall(frame(json.dumps({"method": "Network.requestWillBeSent", "params": {"x": "y" * 200}}).encode()))
 b.sendall(frame(json.dumps({"id": 1}).encode()))
 first = conn.receive()
@@ -160,8 +159,7 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 mod.MAX_TOTAL_BYTES = 100
 a, b = socket.socketpair()
-conn = object.__new__(mod._Socket)
-conn.sock, conn.buffer, conn.received = a, b"", 0
+conn = mod._Socket.wrap(a)
 payload = json.dumps({"id": 1, "pad": "z" * 80}).encode()
 b.sendall((bytes([0x81, len(payload)]) + payload) * 2)
 try:
@@ -187,4 +185,69 @@ except mod.DevToolsVolumeLimit:
     grep -q devtools_unreachable "$dir/report.json"
     [ "$(stat -f %Lp "$dir/report.json" 2>/dev/null || stat -c %a "$dir/report.json")" = 600 ]
     rm -rf "$dir"
+}
+
+# paused <python sending frames on b with pauses>: receive with a short timeout, retrying on timeouts the way the
+# observer's loop does, and print each message received.
+paused() {
+    run python3 -I -c '
+import importlib.util, json, socket, struct, sys, threading, time
+spec = importlib.util.spec_from_file_location("obs", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+def frame(payload, fin=True, opcode=0x1):
+    n = len(payload)
+    head = bytes([(0x80 if fin else 0) | opcode])
+    head += bytes([n]) if n < 126 else bytes([126]) + struct.pack("!H", n)
+    return head + payload
+a, b = socket.socketpair()
+conn = mod._Socket.wrap(a)
+a.settimeout(0.1)
+def pause():
+    time.sleep(0.4)
+def writer():
+    exec(sys.argv[2])
+threading.Thread(target=writer, daemon=True).start()
+got, timeouts, deadline = [], 0, time.monotonic() + 10
+while len(got) < int(sys.argv[3]) and time.monotonic() < deadline:
+    try:
+        m = conn.receive()
+    except (TimeoutError, socket.timeout):
+        timeouts += 1
+        continue
+    if m is not None:
+        got.append(m)
+print(json.dumps(got, sort_keys=True), "timeouts" if timeouts else "no-timeouts")' "$OBSERVER" "$1" "$2"
+}
+
+@test "a pause inside a frame's payload does not corrupt the stream" {
+    paused '
+data = frame(json.dumps({"id": 1, "pad": "x" * 300}).encode())
+b.sendall(data[:6]); pause(); b.sendall(data[6:])
+b.sendall(frame(json.dumps({"id": 2}).encode()))' 2
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'"id": 1'*'"id": 2'*timeouts ]]
+}
+
+@test "a pause inside a frame's extended length does not corrupt the stream" {
+    paused '
+data = frame(json.dumps({"id": 1, "pad": "x" * 300}).encode())
+b.sendall(data[:3]); pause(); b.sendall(data[3:])' 1
+    [[ "$output" == *'"id": 1'*timeouts ]]
+}
+
+@test "a pause between the fragments of one message keeps the message whole" {
+    paused '
+body = json.dumps({"id": 1, "pad": "y" * 50}).encode()
+b.sendall(frame(body[:20], fin=False)); pause(); b.sendall(frame(body[20:], fin=True, opcode=0x0))' 1
+    [[ "$output" == *'"id": 1'*timeouts ]]
+}
+
+@test "a pause while an oversized message is being skipped still skips exactly that message" {
+    paused '
+mod.MAX_MESSAGE = 64
+big = frame(json.dumps({"pad": "z" * 300}).encode())
+b.sendall(big[:100]); pause(); b.sendall(big[100:])
+b.sendall(frame(json.dumps({"id": 3}).encode()))' 2
+    [[ "$output" == *'"_oversized": true'*'"id": 3'*timeouts ]]
 }
