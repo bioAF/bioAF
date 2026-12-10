@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.24
+
+### Dependencies
+
+- Bump the backend-routine group across 1 directory with 18 updates (backend).
+
 ## v2026.12.23
 
 ### Dependencies
