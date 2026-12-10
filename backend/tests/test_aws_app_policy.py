@@ -595,7 +595,6 @@ PASS_OWNED = {"iam:ResourceTag/bioaf:installation": ID}
         ("bioaf-acme-1-cluster", "eks.amazonaws.com"),
         ("bioaf-acme-1-node", "eks.amazonaws.com"),
         ("bioaf-acme-1-ebs-csi", "eks.amazonaws.com"),
-        ("bioaf-work-node-1", "ec2.amazonaws.com"),
     ],
 )
 def test_passrole_ownership_is_read_from_the_roles_iam_tag(app, role, service):
@@ -604,6 +603,23 @@ def test_passrole_ownership_is_read_from_the_roles_iam_tag(app, role, service):
     # The key IAM does not evaluate for PassRole grants nothing.
     with_global_tag_only = {"iam:PassedToService": service, **OWNED}
     assert not allowed(app, Request("iam:PassRole", _new(role), with_global_tag_only))
+
+
+def test_a_work_node_role_passes_through_an_instance_profile_launch(app):
+    """RunInstances with an instance profile checks PassRole without iam:ResourceTag or iam:PassedToService.
+
+    Measured on AWS (us-west-1, 2026-12-10, sts decode-authorization-message of the denied Work Node launch): the
+    context held only aws:* keys plus iam:Path and iam:RoleName, so a StringEquals on either IAM key never matched and
+    every Work Node launch was denied. Where AWS does supply the keys, they must still name this installation and EC2.
+    """
+    role = _new("bioaf-work-node-1")
+    measured = {"iam:Path": "/bioaf/", "iam:RoleName": "bioaf-work-node-1"}
+    assert allowed(app, Request("iam:PassRole", role, measured))
+    assert allowed(app, Request("iam:PassRole", role, {**measured, "iam:PassedToService": "ec2.amazonaws.com", **PASS_OWNED}))
+    other = {"iam:ResourceTag/bioaf:installation": "111111111111-us-west-1"}
+    assert not allowed(app, Request("iam:PassRole", role, {**measured, **other}))
+    assert not allowed(app, Request("iam:PassRole", role, {**measured, "iam:PassedToService": "eks.amazonaws.com"}))
+    assert not allowed(app, Request("iam:PassRole", _new("bioaf-acme-1-cluster"), measured))
 
 
 def test_a_protected_role_cannot_be_passed_by_its_iam_tag(app):

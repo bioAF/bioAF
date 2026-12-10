@@ -25,7 +25,9 @@ permissions.
   `bioaf-role-cluster-autoscaler` to `*-cluster-autoscaler`, and `bioaf-role-image-build` to the
   build role. Each role can be passed only to its own service (cluster, node and EBS CSI roles to
   EKS, Work Node roles to EC2, the build role to CodeBuild), and only when the role's `bioaf:installation` tag
-  names this installation. AWS reads that tag for passing a role as `iam:ResourceTag/...`, not
+  names this installation. One exception: when EC2 launches a Work Node with an instance profile, AWS checks
+  the pass without the role's tags or the target service, so Work Node roles (`bioaf-work-node-*`) pass to EC2
+  by name; when AWS does supply those keys they must still name this installation and EC2. AWS reads that tag for passing a role as `iam:ResourceTag/...`, not
   `aws:ResourceTag/...`; policies written before this release used the second key, so no role could
   be passed until they are reconciled. Every role also carries
   `bioaf-app-created-role-boundary`, which lists only the actions those policies need and repeats
