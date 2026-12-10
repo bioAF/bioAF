@@ -102,3 +102,24 @@ print(json.dumps({"state": r["state"], "incomplete": r.get("incomplete"), "lines
         [[ " $(args_for "$which") " == *" --log-driver none "* ]]
     done
 }
+
+@test "an observation with more connections than the limit is incomplete, not observed" {
+    run python3 -I -c '
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("obs", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+rows = [l.split("\t") for l in open(sys.argv[2], encoding="utf-8").read().splitlines()]
+def copy(stream, new, offset):
+    return ["\t".join([("%.9f" % (float(r[0]) + offset)), str(new)] + r[2:]) for r in rows if r[1] == stream]
+lines = [l for i in range(257) for l in copy("0", i, i)]  # 257 connections to the designated server
+mod._stream_observation = lambda *a, **k: {"state": "ok", "lines": lines, "incomplete": None}
+def run_tool(argv, timeout, stdin=None):
+    out = {"inspect": "true\n", "image": "sha256:x\n"}.get(argv[1], "172.18.0.2\n")
+    return {"state": "ok", "stdout": out if argv[1] != "ps" else ""}
+row = mod.observe(target="client", peer_host="peer", peer_port=8443, seconds=5, base_id="sha256:" + "a" * 64,
+    base_reference="x", allow_build=False, run_tool=run_tool, env=dict(os.environ), timeout=5)
+print(row["status"], row["error"], len(row["connections"]))' \
+        "$REPO/scripts/security/tls_observer.py" "$REPO/tests/shell/fixtures/crypto/tls_observer/three_connections.tsv"
+    [ "$output" = "incomplete observation_incomplete_connection_limit 256" ]
+}

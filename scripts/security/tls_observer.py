@@ -205,9 +205,19 @@ def _connection(rows: list[dict]) -> dict | None:
 
 def parse_fields(lines, peer_port: int | None = None) -> list[dict]:
     """One fact set per TCP connection, oldest first, from tshark field rows. Malformed rows are dropped."""
+    return parse_connections(lines, peer_port)[0]
+
+
+def parse_connections(lines, peer_port: int | None = None, servers=None) -> tuple[list[dict], str | None]:
+    """(connections, why incomplete): the connections to ``peer_port`` (and, if given, to one of ``servers``),
+    oldest first, at most MAX_CONNECTIONS. More rows than MAX_ROWS (``row_limit``) or more connections than
+    MAX_CONNECTIONS (``connection_limit``) is reported, never silently dropped: a later connection may be the one
+    that was not protected."""
+    incomplete = None
     streams: dict[int, list[dict]] = {}
     for count, line in enumerate(lines):
         if count >= MAX_ROWS:
+            incomplete = "row_limit"
             break
         row = _row(line.rstrip("\r\n"))
         if row is not None:
@@ -220,9 +230,13 @@ def parse_fields(lines, peer_port: int | None = None) -> list[dict]:
             continue
         if peer_port is not None and not conn["server"].endswith(f":{peer_port}"):
             continue
+        if servers is not None and conn["server"] not in servers:
+            continue
         out.append(conn)
     out.sort(key=lambda c: c["started_at"])
-    return out[:MAX_CONNECTIONS]
+    if len(out) > MAX_CONNECTIONS:
+        incomplete = incomplete or "connection_limit"
+    return out[:MAX_CONNECTIONS], incomplete
 
 
 # --- running an observation ------------------------------------------------------------------------------
@@ -477,13 +491,13 @@ def observe(
         )
         if result["state"] != "ok":
             raise ObserverUnavailable(f"observation_{result['state']}")
-        conns = parse_fields(result["lines"], peer_port=peer_port)
         allowed = {f"[{a}]:{peer_port}" if ":" in a else f"{a}:{peer_port}" for a in addresses}
-        row["connections"] = [c for c in conns if c["server"] in allowed]
-        if result.get("incomplete"):
+        row["connections"], cut = parse_connections(result["lines"], peer_port=peer_port, servers=allowed)
+        incomplete = result.get("incomplete") or cut
+        if incomplete:
             # What was decoded is kept, but the window may be missing connections, so it is never a result.
             row["status"] = "incomplete"
-            row["error"] = f"observation_incomplete_{result['incomplete']}"
+            row["error"] = f"observation_incomplete_{incomplete}"
         else:
             row["status"] = "observed" if row["connections"] else "none_seen"
     except ObserverUnavailable as exc:

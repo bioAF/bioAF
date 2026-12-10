@@ -97,3 +97,52 @@ count() { printf '%s' "$output" | python3 -c 'import json,sys; print(len(json.lo
     connections three_connections 443
     [ "$(count)" = 0 ]
 }
+
+# many <hybrid copies> <python expression for extra rows>: parse_connections over stream 0 of three_connections
+# (hybrid) repeated as separate connections, then stream 1 (classical) last; prints "count incomplete statuses".
+many() {
+    run python3 -I -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("obs", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+rows = [l.split("\t") for l in open(sys.argv[2], encoding="utf-8").read().splitlines()]
+def copy(stream, new, offset):
+    out = []
+    for r in rows:
+        if r[1] == stream:
+            r = list(r); r[1] = str(new); r[0] = "%.9f" % (float(r[0]) + offset); out.append("\t".join(r))
+    return out
+lines = []
+n = int(sys.argv[3])
+for i in range(n):
+    lines += copy("0", i, i)
+lines += copy("1", n, n + 10)
+conns, incomplete = mod.parse_connections(lines, peer_port=8443)
+print(len(conns), incomplete, ",".join(sorted({c["status"] for c in conns})))' \
+        "$REPO/scripts/security/tls_observer.py" "$SAMPLES/three_connections.tsv" "$1"
+}
+
+@test "connections past the limit make the observation incomplete, never silently dropped" {
+    many 256
+    [ "$status" -eq 0 ]
+    [ "$output" = "256 connection_limit hybrid_observed" ]
+}
+
+@test "connections within the limit are all kept and complete" {
+    many 255
+    [ "$output" = "256 None classical_observed,hybrid_observed" ]
+}
+
+@test "rows past the row limit make the observation incomplete" {
+    run python3 -I -c '
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("obs", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.MAX_ROWS = 3
+lines = open(sys.argv[2], encoding="utf-8").read().splitlines()
+print(mod.parse_connections(lines, peer_port=8443)[1])' \
+        "$REPO/scripts/security/tls_observer.py" "$SAMPLES/three_connections.tsv"
+    [ "$output" = row_limit ]
+}

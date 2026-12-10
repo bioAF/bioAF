@@ -173,7 +173,9 @@ Each connection to the peer during the window is reported separately, oldest fir
   means no connection to that peer happened in the window. Unknown, refused and empty windows make the run partial.
 - `incomplete` for the whole observation means the window may be missing connections: the capture reached its
   packet limit (`observation_incomplete_packet_limit`), the kernel dropped packets
-  (`observation_incomplete_packets_dropped`) or the capture never reported its packet count. The connections that
+  (`observation_incomplete_packets_dropped`), the capture never reported its packet count, or there were more than
+  256 connections to the peer (`observation_incomplete_connection_limit`) or more decoded rows than the decoder
+  limit (`observation_incomplete_row_limit`). The connections that
   were decoded are still listed, but the run is partial and is never a result. Decoder output past its limit
   (`observation_oversized`) reports no connections at all. Watch a shorter window or a quieter peer and run again.
 
