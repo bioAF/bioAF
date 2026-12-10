@@ -1350,6 +1350,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_eks_cluster_status.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_eks_endpoint_api.py": {
    "category": "real_commit",
    "evidence": [

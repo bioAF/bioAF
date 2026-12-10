@@ -22,6 +22,17 @@ def describe_cluster(name: str, region: str | None) -> dict:
     return _client("eks", region).describe_cluster(name=name)["cluster"]
 
 
+def cluster_with_node_groups(name: str, region: str | None) -> dict:
+    """``{"cluster": DescribeCluster record, "nodegroups": [DescribeNodegroup record, ...]}`` for the stack view."""
+    eks = _client("eks", region)
+    cluster = eks.describe_cluster(name=name)["cluster"]
+    groups = []
+    for page in eks.get_paginator("list_nodegroups").paginate(clusterName=name):
+        for group in page.get("nodegroups") or []:
+            groups.append(eks.describe_nodegroup(clusterName=name, nodegroupName=group)["nodegroup"])
+    return {"cluster": cluster, "nodegroups": groups}
+
+
 def log_group_exists(name: str, region: str | None) -> bool:
     """Whether a CloudWatch log group with exactly this name exists."""
     response = _client("logs", region).describe_log_groups(logGroupNamePrefix=name)

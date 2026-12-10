@@ -99,6 +99,13 @@ def _job_status_from_dict(d: dict) -> JobStatus:
     )
 
 
+def _on_eks() -> bool:
+    """Whether this installation's managed cluster is EKS (the cloud-resolved cluster backend)."""
+    from app.platform.cloud_provider import backend_for
+
+    return backend_for("cluster_auth") == "eks"
+
+
 def _cluster_status_from_dict(d: dict) -> ClusterStatus:
     return ClusterStatus(
         controller_status=d.get("controller_status"),
@@ -322,6 +329,8 @@ class KubernetesComputeProvider(ComputeProvider):
         preserve the stack view's existing contract (distinct from the lowercased
         controller_status that get_cluster_status reports).
         """
+        if _on_eks():
+            return await self._eks_cluster_detail()
         cluster_path = await self._gke_cluster_path()
 
         gke_client = self._get_gke_client()
@@ -2117,8 +2126,76 @@ class KubernetesComputeProvider(ComputeProvider):
 
         return "\n".join(lines)
 
+    # EKS control-plane and node-group states, in the neutral (GKE-named) vocabulary the stack view uses.
+    _EKS_STATUS_MAP = {
+        "ACTIVE": "RUNNING",
+        "CREATING": "PROVISIONING",
+        "PENDING": "PROVISIONING",
+        "UPDATING": "RECONCILING",
+        "DELETING": "STOPPING",
+        "FAILED": "ERROR",
+    }
+    _EKS_NODEGROUP_STATUS_MAP = {
+        "ACTIVE": "RUNNING",
+        "CREATING": "PROVISIONING",
+        "UPDATING": "RECONCILING",
+        "DELETING": "STOPPING",
+        "CREATE_FAILED": "ERROR",
+        "DELETE_FAILED": "ERROR",
+        "DEGRADED": "ERROR",
+    }
+
+    async def _eks_cluster_detail(self) -> ClusterDetail:
+        """The EKS cluster and its managed node groups (desired size as the current count)."""
+        from app.adapters.eks_control_plane import aws as eks
+
+        await self._gke.load_cluster_config()
+        cfg = self._gke._cluster_config or {}
+        name = _resolve_cfg(cfg, "gke_cluster_name", "GKE_CLUSTER_NAME")
+        region = _resolve_cfg(cfg, "aws_region", "AWS_REGION")
+        if not name:
+            raise ClusterLocationUnknown(
+                "EKS cluster identity not configured (gke_cluster_name missing). Re-run compute deploy to populate "
+                "platform_config."
+            )
+        raw = await asyncio.to_thread(eks.cluster_with_node_groups, name, region or None)
+        pools = []
+        for group in raw["nodegroups"]:
+            scaling = group.get("scalingConfig") or {}
+            types = group.get("instanceTypes") or []
+            pools.append(
+                NodePoolStatus(
+                    name=group.get("nodegroupName", ""),
+                    machine_type=types[0] if types else None,
+                    min_nodes=scaling.get("minSize"),
+                    max_nodes=scaling.get("maxSize"),
+                    current_nodes=scaling.get("desiredSize"),
+                    spot=group.get("capacityType") == "SPOT",
+                    status=self._EKS_NODEGROUP_STATUS_MAP.get(group.get("status", ""), "UNKNOWN"),
+                )
+            )
+        return ClusterDetail(
+            name=raw["cluster"].get("name", name),
+            status=self._EKS_STATUS_MAP.get(raw["cluster"].get("status", ""), "UNKNOWN"),
+            node_count=sum(p.current_nodes or 0 for p in pools),
+            node_pools=pools,
+        )
+
     async def _k8s_get_cluster_status(self) -> dict:
-        """Query GKE API for real cluster status."""
+        """Query the cluster's control plane (GKE, or EKS on AWS) for real cluster status."""
+        if _on_eks():
+            detail = await self._eks_cluster_detail()
+            return {
+                "controller_status": "running" if detail.status == "RUNNING" else detail.status.lower(),
+                "node_pools": [
+                    {**p.model_dump(), "status": "running" if p.status == "RUNNING" else p.status}
+                    for p in detail.node_pools
+                ],
+                "total_nodes": detail.node_count,
+                "active_nodes": detail.node_count,
+                "queue_depth": 0,
+                "health": "healthy" if detail.status == "RUNNING" else "degraded",
+            }
         cluster_path = await self._gke_cluster_path()
 
         gke_client = self._get_gke_client()
