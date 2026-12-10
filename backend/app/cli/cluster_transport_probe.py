@@ -13,8 +13,16 @@ client negotiates:
   upstream HTTP client (httpx).
 - ``gateway-ws``: one WebSocket message through the same transport and the gateway's upstream WebSocket (websockets).
 
+Fixture mode, against a designated API server:
 ``rest|exec|gateway-http|gateway-ws|all --api-server https://HOST:PORT --ca-file PEM [--token-file FILE]
 [--namespace NS --pod NAME --session-type jupyter|rstudio] [--timeout S]``
+
+Installation mode, in the backend container, with the Installation's own cluster client (endpoint, CA and token
+from platform configuration, as the backend builds it):
+``rest|exec|all --installation [--organization-id N --session-id M] [--timeout S]``. ``exec`` runs ``true`` in
+that organization's running notebook session's pod (looked up within the organization, pod from the adapter's own
+``resolve_workload``). Gateway transports are not offered here: observe the notebook-gateway container while a
+scientist opens the session instead, which is the real request.
 
 Python 3.12's ``ssl`` cannot report the negotiated group, so this reports outcomes only: ``ok``, ``tls_failed``,
 ``unauthorized``, ``unreachable``, ``timeout`` or ``protocol_error``. No token, header, body or address other than the
@@ -166,9 +174,10 @@ async def _gateway_ws(api_client, namespace: str, pod: str, session_type: str) -
 async def run_transport(
     transport: str,
     *,
-    api_server: str,
-    ca_pem: bytes,
-    token: str | None,
+    api_server: str = "",
+    ca_pem: bytes = b"",
+    token: str | None = None,
+    api_client=None,
     namespace: str = "default",
     pod: str = "",
     port: int | None = None,
@@ -178,7 +187,8 @@ async def run_transport(
     """One transport, once, within ``timeout`` seconds. Never raises: the result says what happened."""
     from app.adapters.kubernetes.connection import api_client_for
 
-    parts = urlsplit(api_server)
+    owned = api_client is None
+    parts = urlsplit(api_server if owned else api_client.configuration.host)
     if session_type is None:
         session_type = next((k for k, v in SESSION_PORTS.items() if v == port), "jupyter")
     result = {
@@ -190,9 +200,9 @@ async def run_transport(
     }
     started = time.monotonic()
     authorization = f"Bearer {token}" if token is not None else None
-    api_client = None
     try:
-        api_client = api_client_for(api_server, ca_pem, "authorization", authorization)
+        if owned:
+            api_client = api_client_for(api_server, ca_pem, "authorization", authorization)
         if transport == "rest":
             work = _rest(api_client, timeout)
         elif transport == "exec":
@@ -208,7 +218,7 @@ async def run_transport(
             raise
         result["outcome"] = classify(exc)
     finally:
-        if api_client is not None:
+        if owned and api_client is not None:
             # Release the pooled connection and the CA temp file now: one probe, one connection.
             api_client.rest_client.pool_manager.clear()
             api_client.close()
@@ -216,6 +226,91 @@ async def run_transport(
                 os.unlink(api_client.configuration.ssl_ca_cert)
     result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
     return result
+
+
+INSTALLATION_TRANSPORTS = ("rest", "exec")
+
+
+async def _session_pod(factory, adapter, organization_id: int, session_id: int):
+    """(namespace, pod) of the organization's running notebook session, or the outcome that stops the probe."""
+    from sqlalchemy import select
+
+    from app.models.notebook_session import ComputeSession
+    from app.services.notebook_access_grant import OPENABLE_STATES, OPENABLE_TYPES
+
+    async with factory() as session:
+        nb = (
+            await session.execute(
+                select(ComputeSession).where(
+                    ComputeSession.id == session_id, ComputeSession.organization_id == organization_id
+                )
+            )
+        ).scalar_one_or_none()
+    if nb is None:
+        return None, "session_not_found"
+    if nb.session_type not in OPENABLE_TYPES or nb.status not in OPENABLE_STATES:
+        return None, "session_not_running"
+    workload, _why = adapter.resolve_workload(nb)
+    if workload is None:
+        return None, "session_not_running"
+    return (workload.namespace, workload.pod_name), None
+
+
+async def run_installation(
+    transports,
+    *,
+    organization_id: int | None = None,
+    session_id: int | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    factory=None,
+    adapter=None,
+) -> list[dict]:
+    """REST and/or exec with the Installation's own cluster client (as the backend builds it from platform
+    configuration). Exec targets the organization's running notebook session. Never raises."""
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    from app.config import settings
+
+    engine = None
+    if factory is None:
+        engine = create_async_engine(settings.database_url)
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    results: list[dict] = []
+    try:
+        if adapter is None:
+            from app.adapters.registry import get_notebook_adapter, initialize_adapters
+
+            async with factory() as session:
+                await asyncio.wait_for(initialize_adapters(session, session_factory=factory), timeout)
+            adapter = get_notebook_adapter()
+        api_client = await asyncio.wait_for(adapter._get_api_client_async(), timeout)
+        for transport in transports:
+            pod = None
+            if transport == "exec":
+                pod, stopped = await asyncio.wait_for(
+                    _session_pod(factory, adapter, organization_id, session_id), timeout
+                )
+                if pod is None:
+                    results.append({"transport": transport, "outcome": stopped, "library": ssl.OPENSSL_VERSION})
+                    continue
+            results.append(
+                await run_transport(
+                    transport,
+                    api_client=api_client,
+                    namespace=pod[0] if pod else "default",
+                    pod=pod[1] if pod else "",
+                    timeout=timeout,
+                )
+            )
+    except BaseException as exc:  # noqa: BLE001
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        results.append({"transport": "installation", "outcome": classify(exc), "library": ssl.OPENSSL_VERSION})
+    finally:
+        if engine is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(engine.dispose(), 2)
+    return results
 
 
 class _Parser(argparse.ArgumentParser):
@@ -226,8 +321,11 @@ class _Parser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="cluster_transport_probe", add_help=True)
     parser.add_argument("transport", choices=TRANSPORTS + ("all",))
-    parser.add_argument("--api-server", required=True)
-    parser.add_argument("--ca-file", required=True)
+    parser.add_argument("--installation", action="store_true")
+    parser.add_argument("--organization-id", type=int)
+    parser.add_argument("--session-id", type=int)
+    parser.add_argument("--api-server")
+    parser.add_argument("--ca-file")
     parser.add_argument("--token-file")
     parser.add_argument("--namespace", default="default")
     parser.add_argument("--pod", default="")
@@ -245,6 +343,19 @@ def _read(path: str, limit: int = 1024 * 1024) -> bytes:
 
 
 def _valid(args) -> bool:
+    if not 0.5 <= args.timeout <= 120:
+        return False
+    if args.installation:
+        if args.api_server or args.ca_file or args.token_file:
+            return False
+        wanted = INSTALLATION_TRANSPORTS if args.transport == "all" else (args.transport,)
+        if any(t not in INSTALLATION_TRANSPORTS for t in wanted):
+            return False
+        if "exec" in wanted and (args.organization_id is None or args.session_id is None):
+            return False
+        return True
+    if args.organization_id is not None or args.session_id is not None or not (args.api_server and args.ca_file):
+        return False
     parts = urlsplit(args.api_server)
     if parts.scheme != "https" or parts.username or parts.password or parts.path not in ("", "/") or parts.query:
         return False
@@ -253,7 +364,7 @@ def _valid(args) -> bool:
         return False
     if args.transport != "rest" and not (_NAME.match(args.namespace) and _NAME.match(args.pod)):
         return False
-    return 0.5 <= args.timeout <= 120
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -267,6 +378,15 @@ def main(argv: list[str] | None = None) -> int:
     if not _valid(args):
         print("cluster_transport_probe: invalid arguments; see --help", file=sys.stderr)
         return 2
+    if args.installation:
+        wanted = INSTALLATION_TRANSPORTS if args.transport == "all" else (args.transport,)
+        results = asyncio.run(
+            run_installation(
+                wanted, organization_id=args.organization_id, session_id=args.session_id, timeout=args.timeout
+            )
+        )
+        print(json.dumps({"schema": SCHEMA, "results": results}, sort_keys=True))
+        return 0 if all(r["outcome"] == "ok" for r in results) else 1
     try:
         ca_pem = _read(args.ca_file)
         token = _read(args.token_file, 64 * 1024).decode().strip() if args.token_file else None

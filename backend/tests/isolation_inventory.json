@@ -790,6 +790,15 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_cluster_transport_probe_installation.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_code_service.py": {
    "category": "real_commit",
    "evidence": [
