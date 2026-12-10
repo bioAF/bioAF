@@ -992,7 +992,7 @@ cmd_start() {
     # A backend frozen by an update that was killed mid-gate resumes (this start holds the lock, so no update runs).
     $DC unpause backend >/dev/null 2>&1 || true
 
-    for svc in db backend frontend nginx; do
+    for svc in db backend notebook-gateway frontend nginx; do
         echo "Starting $svc..."
         $DC up -d "$svc"
 
@@ -1069,7 +1069,7 @@ cmd_stop() {
     stop_lock || exit 1
     bold "=== Stopping Services ==="
 
-    for svc in nginx frontend backend db; do
+    for svc in nginx frontend notebook-gateway backend db; do
         echo "Stopping $svc..."
         $DC stop "$svc"
     done
@@ -1092,7 +1092,7 @@ cmd_status() {
     bold "=== Service Status ==="
     echo ""
 
-    for svc in db backend frontend nginx; do
+    for svc in db backend notebook-gateway frontend nginx; do
         local state
         state=$($DC ps --format "{{.State}}" "$svc" 2>/dev/null || echo "not created")
         case "$state" in

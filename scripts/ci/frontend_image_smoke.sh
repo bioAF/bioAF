@@ -22,7 +22,7 @@ cleanup() {
 trap cleanup EXIT
 
 docker network create "$run" >/dev/null
-# nginx resolves every upstream at start; the frontend container answers to all their names. No backend or
+# nginx resolves the upstream names through Docker's DNS; the frontend container answers to all of them. No backend or
 # notebook gateway route is checked.
 docker run -d --name "$run-frontend" --network "$run" --network-alias frontend --network-alias backend \
   --network-alias notebook-gateway \

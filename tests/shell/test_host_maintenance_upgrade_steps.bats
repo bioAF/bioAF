@@ -925,3 +925,84 @@ SRC
     [ "$status" -eq 0 ]
     grep -q 'download.docker.com/linux/ubuntu noble stable' "$ROOT/etc/apt/sources.list.d/docker.list"
 }
+
+# -- image store that cannot be established (dec-sec step 01: one strict shared classifier) -----------------
+
+@test "quiesce refuses an unrecognized Docker image store before stopping anything" {
+    # Unknown is not classic: validation could not prove the store was preserved, so nothing may change.
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    : > "$CALL_LOG"
+    step quiesce op-1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"image store"* ]]
+    run grep -E 'compose .* stop|systemctl stop' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    [ ! -e "$CHECKOUT/backups/bioaf_pre_maintenance_op-1_24.04.sql.gz" ]
+    [ "$(jfield image_store)" = None ]
+}
+
+@test "quiesce refuses when Docker does not answer, before stopping anything" {
+    printf 'not json\n' > "$FAKE_STATE/docker-info"
+    : > "$CALL_LOG"
+    step quiesce op-1
+    [ "$status" -eq 3 ]
+    [[ "$output" == *"Docker"* ]]
+    run grep -E 'compose .* stop|systemctl stop' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "validation does not start bioAF when the image store after the change is unrecognized" {
+    quiesced
+    os_release 24.04 noble
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = image_store_unknown ]
+    [ "$(jfield image_store)" = containerd ]
+    run grep -q '^start ' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "validation does not treat two unknown image stores as preserved" {
+    quiesced
+    os_release 24.04 noble
+    journal set op-1 image_store unknown
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = image_store_unknown ]
+    run grep -q '^start ' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "validation does not start bioAF when no image store was recorded before the change" {
+    # A journal from before quiesce refused an unreadable Docker has no store to compare against.
+    quiesced
+    os_release 24.04 noble
+    python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.pop("image_store", None); json.dump(d, open(p, "w"))' \
+        "$CHECKOUT/host-state/os-upgrade.json"
+    step validate op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = image_store_unknown ]
+}
+
+@test "a store recorded as classic by an older release still validates against a recognized classic store" {
+    printf '%s\n' '{"ServerVersion":"27.5.1","Driver":"overlay2","DriverStatus":[["Backing Filesystem","extfs"]],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    quiesced
+    [ "$(jfield image_store)" = classic ]
+    os_release 24.04 noble
+    step validate op-1
+    [ "$status" -eq 0 ]
+    grep -qx 'start op=op-1' "$CALL_LOG"
+    [ "$(jfield phase)" = stage_complete ]
+}
+
+@test "restore completion does not start bioAF on an unrecognized image store" {
+    first_hop_done
+    step quiesce op-1
+    : > "$CALL_LOG"
+    printf '%s\n' '{"ServerVersion":"29.1.2","Driver":"overlayfs","DriverStatus":[],"DockerRootDir":"/var/lib/docker"}' > "$FAKE_STATE/docker-info"
+    step restored op-1
+    [ "$status" -eq 3 ]
+    [ "$(jfield reason)" = image_store_unknown ]
+}
