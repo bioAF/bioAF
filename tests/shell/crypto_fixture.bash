@@ -261,6 +261,22 @@ EOF
     echo "$tag"
 }
 
+# crypto_remove_image_ref <reference>: remove one image a run pulled and prove it is gone. Absence counts only when
+# Docker says the image does not exist; any other inspection failure leaves the cleanup unverified and fails.
+crypto_remove_image_ref() {
+    local ref="$1" err
+    docker image rm "$ref" >/dev/null 2>&1 || true
+    if err="$(docker image inspect --format '{{.Id}}' "$ref" 2>&1 >/dev/null)"; then
+        echo "Image $ref was not removed." >&2
+        return 1
+    fi
+    case "$err" in
+        *"No such image"* | *"no such image"*) return 0 ;;
+    esac
+    echo "Cleanup of image $ref is unverified: Docker could not inspect it." >&2
+    return 1
+}
+
 crypto_fixture_end() {
     local status=0
     [ -n "${CRYPTO_RUN_ID:-}" ] || return 0

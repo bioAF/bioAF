@@ -32,12 +32,9 @@ finish() {
         echo "CLEANUP FAILED for run $CRYPTO_RUN_ID" >&2
         status=1
     fi
-    if [ "$PULLED_NOTEBOOK" = yes ]; then
-        docker image rm "$NOTEBOOK_IMAGE" >/dev/null 2>&1 || true
-        if docker image inspect "$NOTEBOOK_IMAGE" >/dev/null 2>&1; then
-            echo "CLEANUP FAILED: $NOTEBOOK_IMAGE was not removed" >&2
-            status=1
-        fi
+    if [ "$PULLED_NOTEBOOK" = yes ] && ! crypto_remove_image_ref "$NOTEBOOK_IMAGE"; then
+        echo "CLEANUP FAILED: the pulled notebook image" >&2
+        status=1
     fi
     exit "$status"
 }
