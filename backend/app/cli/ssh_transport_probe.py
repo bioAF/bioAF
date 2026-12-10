@@ -19,17 +19,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import concurrent.futures
 import json
-import os
 import re
 import sys
-import threading
 from typing import NoReturn
 
 import asyncssh
 
 from app.adapters.work_nodes import node_ssh
+from app.cli.bounded import EXIT_GRACE, hard_exit, run_bounded
 from app.platform import ssh_transport
 
 SCHEMA = "bioaf-ssh-transport/1"
@@ -267,40 +265,6 @@ async def _report_with_observation(obs: dict, organization_id: int, session_id: 
         obs["error"] = result.outcome
 
 
-# Grace after an observation's own deadline for its cleanup, before the command gives up on it.
-_EXIT_GRACE = 2.0
-
-
-def _run_bounded(make, deadline: float):
-    """Run ``make()`` for at most ``deadline`` seconds: (result or None, whether work was left running).
-
-    The observation runs on its own daemon thread with its own event loop and a private executor, and this thread
-    only waits for it. So the deadline holds even when provider setup blocks that event loop (a synchronous
-    credential or client call) or a provider SDK call is stuck in a worker thread, neither of which can be
-    cancelled. Work left running is abandoned; the caller ends the process without waiting for it.
-    """
-    outcome: list = []
-
-    def run() -> None:
-        loop = asyncio.new_event_loop()
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ssh-probe")
-        loop.set_default_executor(executor)
-        try:
-            outcome.append(loop.run_until_complete(asyncio.wait_for(make(), deadline)))
-        except BaseException:
-            pass
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
-
-    worker = threading.Thread(target=run, name="ssh-probe-main", daemon=True)
-    worker.start()
-    worker.join(deadline)
-    if worker.is_alive() or not outcome:
-        return None, True
-    stuck = any(t.is_alive() and t.name.startswith("ssh-probe") for t in threading.enumerate() if t is not worker)
-    return outcome[0], stuck
-
-
 class _Usage(Exception):
     pass
 
@@ -379,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ssh_transport_probe: {exc}", file=sys.stderr)
         return 2
     try:
-        obs, stuck = _run_bounded(make, args.timeout + _EXIT_GRACE)
+        obs, stuck = run_bounded(make, args.timeout + EXIT_GRACE, "ssh-probe")
         if obs is None:
             obs = {"status": "failed", "exchanges": [], "error": "timeout"}
         status = 0 if obs["error"] is None else 1
@@ -388,20 +352,11 @@ def main(argv: list[str] | None = None) -> int:
         # Ctrl+C while observing: a provider SDK thread may still be running and cannot be cancelled, and normal
         # interpreter exit would wait for it. End now.
         print("ssh_transport_probe: interrupted", file=sys.stderr)
-        _hard_exit(130)
+        hard_exit(130)
     if stuck:
         # A provider SDK thread outlived the deadline: end now rather than wait for it.
-        _hard_exit(status)
+        hard_exit(status)
     return status
-
-
-def _hard_exit(status: int) -> NoReturn:
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.flush()
-        except (OSError, ValueError):
-            pass
-    os._exit(status)
 
 
 if __name__ == "__main__":

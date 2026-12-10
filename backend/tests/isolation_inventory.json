@@ -790,6 +790,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_cluster_transport_probe_bounded.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cluster_transport_probe_installation.py": {
    "category": "real_commit",
    "evidence": [

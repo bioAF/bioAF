@@ -45,6 +45,8 @@ import time
 from typing import NoReturn
 from urllib.parse import urlsplit
 
+from app.cli.bounded import EXIT_GRACE, hard_exit, run_bounded
+
 SCHEMA = "bioaf-cluster-transport/1"
 TRANSPORTS = ("rest", "exec", "gateway-http", "gateway-ws")
 DEFAULT_TIMEOUT = 20.0
@@ -380,13 +382,16 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.installation:
         wanted = INSTALLATION_TRANSPORTS if args.transport == "all" else (args.transport,)
-        results = asyncio.run(
-            run_installation(
+        # Adapter setup and the API client each get one timeout; each transport its session lookup and its call.
+        bound = args.timeout * (2 + 2 * len(wanted)) + EXIT_GRACE
+
+        def make_installation():
+            return run_installation(
                 wanted, organization_id=args.organization_id, session_id=args.session_id, timeout=args.timeout
             )
-        )
-        print(json.dumps({"schema": SCHEMA, "results": results}, sort_keys=True))
-        return 0 if all(r["outcome"] == "ok" for r in results) else 1
+
+        fallback = [{"transport": t, "outcome": "timeout", "library": ssl.OPENSSL_VERSION} for t in wanted]
+        return _report([(make_installation, bound, fallback)])
     try:
         ca_pem = _read(args.ca_file)
         token = _read(args.token_file, 64 * 1024).decode().strip() if args.token_file else None
@@ -395,24 +400,59 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     transports = TRANSPORTS if args.transport == "all" else (args.transport,)
 
-    async def run_all():
-        return [
-            await run_transport(
-                t,
-                api_server=args.api_server.rstrip("/"),
-                ca_pem=ca_pem,
-                token=token,
-                namespace=args.namespace,
-                pod=args.pod,
-                session_type=args.session_type,
-                timeout=args.timeout,
-            )
-            for t in transports
-        ]
+    api_server = args.api_server.rstrip("/")
 
-    results = asyncio.run(run_all())
+    def make_transport(transport: str):
+        async def one() -> list[dict]:
+            return [
+                await run_transport(
+                    transport,
+                    api_server=api_server,
+                    ca_pem=ca_pem,
+                    token=token,
+                    namespace=args.namespace,
+                    pod=args.pod,
+                    session_type=args.session_type,
+                    timeout=args.timeout,
+                )
+            ]
+
+        return one
+
+    # Each transport is bounded on its own: one stuck SDK call times out that transport, not the ones after it.
+    return _report(
+        [(make_transport(t), args.timeout + EXIT_GRACE, [_timed_out(t, api_server, args.timeout)]) for t in transports]
+    )
+
+
+def _timed_out(transport: str, api_server: str, timeout: float) -> dict:
+    return {
+        "transport": transport,
+        "target": urlsplit(api_server).netloc,
+        "library": ssl.OPENSSL_VERSION,
+        "outcome": "timeout",
+        "elapsed_ms": int(timeout * 1000),
+    }
+
+
+def _report(jobs) -> int:
+    """Run each (make, bound, results if it times out) job within its bound, print one document, and end the process
+    without waiting for an SDK call that outlived its timeout (it cannot be cancelled; normal exit would wait)."""
+    results: list[dict] = []
+    left_running = False
+    try:
+        for make, bound, fallback in jobs:
+            done, stuck = run_bounded(make, bound, "cluster-probe")
+            results.extend(done if done is not None else fallback)
+            left_running = left_running or stuck
+    except KeyboardInterrupt:
+        print("cluster_transport_probe: interrupted", file=sys.stderr)
+        hard_exit(130)
     print(json.dumps({"schema": SCHEMA, "results": results}, sort_keys=True))
-    return 0 if all(r["outcome"] == "ok" for r in results) else 1
+    status = 0 if all(r["outcome"] == "ok" for r in results) else 1
+    if left_running:
+        hard_exit(status)
+    return status
 
 
 if __name__ == "__main__":
