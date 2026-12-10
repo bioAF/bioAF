@@ -205,6 +205,45 @@ REST then exec, so the backend observation's connections appear in that order. T
 connections while a notebook loads; each is listed. Observing during other activity can add connections; use a
 quiet moment and say so in `--operation-ref`.
 
+## Browser transfers to Cloud Storage and S3
+
+Uploads and downloads of files go from the browser straight to the bucket with signed links; they never pass through
+nginx, so the listener measurements above say nothing about them. `scripts/security/browser_tls_observer.py` watches
+a Chrome you start with remote debugging and reports, for each request to the storage host you name, what Chrome
+negotiated for that very request.
+
+1. Start a separate Chrome profile with DevTools on loopback only (it can control that browser, so do not use your
+   everyday profile, and close it when done):
+
+   ```bash
+   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222 \
+       --remote-debugging-address=127.0.0.1 --user-data-dir="$(mktemp -d)"
+   ```
+
+2. Sign in to bioAF in that window and open the page you will upload from.
+3. Start the observer with the bucket's host, then upload and download a file when it says
+   `perform the transfer now`:
+
+   ```bash
+   # GCP: signed links and resumable uploads use storage.googleapis.com.
+   python3 scripts/security/browser_tls_observer.py --storage-host storage.googleapis.com --seconds 180 \
+       --operation-ref upload-download --output ~/browser-storage.json
+   # AWS: virtual-hosted bucket names, for example my-bucket.s3.us-east-1.amazonaws.com.
+   python3 scripts/security/browser_tls_observer.py --storage-host my-bucket.s3.us-east-1.amazonaws.com ...
+   ```
+
+Each request is listed with its method, type (`Preflight` for CORS checks), HTTP status and protocol (`http/1.1`,
+`h2`, `h3`), Chrome's connection id (requests on one reused connection share it), and the TLS protocol, key-exchange
+group and cipher Chrome reports for it, or Chrome's error. `X25519MLKEM768` is `hybrid_observed`; `X25519` or `P-256`
+is `classical_observed`; a response without a group is `unknown`, and a failed request is `not_established`. Paths,
+signed query strings, headers and certificate details are never kept. `--storage-host` takes an exact host (optionally
+`:port`) or `*.suffix` for subdomains only.
+
+What this covers: Chrome on your machine, to that provider endpoint, through your network (a proxy that terminates
+TLS would be the connection Chrome reports; the proxy's own connection to the provider is not observed). Safari and
+Firefox do not expose the group this way; their transfers are checked for correctness only and their group is
+unknown. HTTP/3 is reported as `h3`, not disabled.
+
 ## The container probe
 
 The probe image is found only by the local image identities the reviewed `docker/image-inputs.json` approves
