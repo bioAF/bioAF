@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.19
+
+### Dependencies
+
+- Keep automated container updates on the tested Python 3.12/3.11 and Node 24 runtime lines.
+
 ## v2026.12.18
 
 ### Infrastructure
