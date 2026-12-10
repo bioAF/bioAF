@@ -308,6 +308,8 @@ _ROOT = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
 COLLECTOR_FILES = (
     ("scripts/security/crypto_diagnostics.py", os.path.abspath(__file__)),
     ("scripts/docker_runtime.py", os.path.join(os.path.dirname(_SCRIPT_DIR), "docker_runtime.py")),
+    # Needed only for --observe-container; a bundle without it still runs every other inspection.
+    ("scripts/security/tls_observer.py", os.path.join(_SCRIPT_DIR, "tls_observer.py")),
 )
 
 
@@ -362,6 +364,8 @@ def _check_ca_file(path: str) -> str:
 
 
 _SSH_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_CONTAINER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_OPERATION_REF = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def _check_known_hosts(path: str) -> str:
@@ -397,6 +401,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--ssh-user", metavar="NAME")
     parser.add_argument("--ssh-identity", metavar="FILE")
     parser.add_argument("--ssh-known-hosts", metavar="FILE")
+    parser.add_argument("--observe-container", metavar="NAME")
+    parser.add_argument("--observe-peer", metavar="HOST:PORT")
+    parser.add_argument("--observe-seconds", type=int, metavar="SECONDS")
+    parser.add_argument("--operation-ref", metavar="REF")
+    parser.add_argument("--allow-build", action="store_true")
     args = parser.parse_args(argv)
     if len(args.tls_target) > MAX_TARGETS:
         raise UsageError(f"at most {MAX_TARGETS} targets")
@@ -404,7 +413,25 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     if bool(args.targets) != bool(args.client):
         raise UsageError("--tls-target and --client are used together")
     args.client = sorted(set(args.client), key=CLIENTS.index)
-    if args.allow_pull and "container" not in args.client:
+    if (args.observe_container is None) != (args.observe_peer is None):
+        raise UsageError("--observe-container and --observe-peer are used together")
+    args.observe = None
+    if args.observe_container is not None:
+        if not _CONTAINER_NAME.match(args.observe_container):
+            raise UsageError("--observe-container must be a container name or ID")
+        seconds = 30 if args.observe_seconds is None else args.observe_seconds
+        if not 1 <= seconds <= 120:
+            raise UsageError("--observe-seconds must be 1-120")
+        if args.operation_ref is not None and not _OPERATION_REF.match(args.operation_ref):
+            raise UsageError("--operation-ref must be 1-64 letters, digits, '.', '_' or '-'")
+        args.observe = {
+            "container": args.observe_container,
+            "peer": parse_target(args.observe_peer),
+            "seconds": seconds,
+        }
+    elif args.observe_seconds is not None or args.operation_ref is not None or args.allow_build:
+        raise UsageError("--observe-seconds, --operation-ref and --allow-build need --observe-container")
+    if args.allow_pull and "container" not in args.client and args.observe is None:
         raise UsageError("--allow-pull needs --client container and a target")
     if args.verify_name is not None:
         _valid_host(args.verify_name)
@@ -1124,6 +1151,59 @@ def probe_ssh(args: argparse.Namespace, ssh_tool: dict) -> dict:
     return row
 
 
+def _tls_observer_module():
+    path = COLLECTOR_FILES[2][1]
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bioaf_tls_observer", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _announce_observation(args: argparse.Namespace) -> None:
+    peer = args.observe["peer"]
+    print(
+        f"crypto_diagnostics: observing {args.observe['container']} -> {peer['host']}:{peer['port']} for "
+        f"{args.observe['seconds']} seconds; perform the operation now",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def observe_connections(args: argparse.Namespace, context: dict) -> dict:
+    """One passive observation of a running container's own TLS connections to the designated peer."""
+    peer = args.observe["peer"]
+    module = _tls_observer_module()
+    if module is None or context.get("error") or not context.get("image_id"):
+        error = "observer_module_missing" if module is None else (context.get("error") or "probe_image_missing")
+        return {
+            "kind": "tls_observation",
+            "target_container": args.observe["container"],
+            "peer": f"{peer['host']}:{peer['port']}",
+            "operation_ref": args.operation_ref,
+            "connections": [],
+            "status": "inspection_error",
+            "error": error,
+            "cleanup_failed": False,
+        }
+    row = module.observe(
+        target=args.observe["container"],
+        peer_host=peer["host"],
+        peer_port=int(peer["port"]),
+        seconds=args.observe["seconds"],
+        base_id=context["image_id"],
+        base_reference=context["client"]["image_reference"],
+        allow_build=args.allow_build,
+        run_tool=run_tool,
+        env=_tool_env(docker=True),
+        timeout=args.timeout,
+        on_ready=lambda: _announce_observation(args),
+    )
+    row["operation_ref"] = args.operation_ref
+    return row
+
+
 def _collector_identity() -> dict:
     files = []
     for rel, path in COLLECTOR_FILES:
@@ -1172,6 +1252,17 @@ def collect(args: argparse.Namespace) -> dict:
         row = probe_ssh(args, report["host"]["tools"]["ssh"])
         if row["status"] in ("inspection_error", "unknown"):
             errors.append(f"ssh_{row['error'] or row['status']}")
+        report["observations"].append(row)
+    if args.observe is not None:
+        if container is None:
+            container = prepare_container_client(args, report["docker"])
+        row = observe_connections(args, container)
+        if row["status"] != "observed":
+            errors.append(row["error"] or f"observation_{row['status']}")
+        if any(c["status"] in ("unknown", "not_established") for c in row["connections"]):
+            errors.append("observation_connection_unknown")
+        if row.pop("cleanup_failed"):
+            errors.append("observer_cleanup_failed")
         report["observations"].append(row)
     if container and container["cleanup_failed"]:
         errors.append("probe_cleanup_failed")
