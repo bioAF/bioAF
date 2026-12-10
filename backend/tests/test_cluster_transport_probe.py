@@ -13,7 +13,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import socket
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import uvicorn
@@ -25,6 +29,8 @@ from starlette.websockets import WebSocket
 
 from app.cli import cluster_transport_probe as probe
 from tests.support import tls_certs
+
+BACKEND = Path(__file__).resolve().parents[1]
 
 TOKEN = "probe-token-value"
 NS, POD, PORT = "bioaf-notebooks", "bioaf-notebook-7", 8888
@@ -215,15 +221,19 @@ async def test_the_report_carries_no_token_or_response_body(transport, certs):
     assert "ide ok" not in text and "v1.35.0" not in text
 
 
-def test_the_command_line_reads_the_token_and_ca_from_files_and_prints_one_document(certs, tmp_path, capsys):
+def test_the_command_line_reads_the_token_and_ca_from_files_and_prints_one_document(certs, tmp_path):
+    # A child process: the command may end its process with os._exit, which must never end the test run.
     token_file = tmp_path / "token"
     token_file.write_text(TOKEN)
 
     async def scenario():
         async with _api_server(certs) as port:
             return await asyncio.to_thread(
-                probe.main,
+                subprocess.run,
                 [
+                    sys.executable,
+                    "-m",
+                    "app.cli.cluster_transport_probe",
                     "rest",
                     "--api-server",
                     f"https://localhost:{port}",
@@ -232,15 +242,19 @@ def test_the_command_line_reads_the_token_and_ca_from_files_and_prints_one_docum
                     "--token-file",
                     str(token_file),
                 ],
+                cwd=BACKEND,
+                env={**os.environ, "PYTHONPATH": str(BACKEND)},
+                capture_output=True,
+                text=True,
+                timeout=60,
             )
 
-    status = asyncio.run(scenario())
-    out = capsys.readouterr().out
-    document = json.loads(out)
-    assert status == 0
+    proc = asyncio.run(scenario())
+    document = json.loads(proc.stdout)
+    assert proc.returncode == 0, proc.stderr
     assert document["schema"] == probe.SCHEMA
     assert document["results"][0]["outcome"] == "ok"
-    assert TOKEN not in out
+    assert TOKEN not in proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize(

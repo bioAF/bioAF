@@ -730,6 +730,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cli_bounded.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cloud_logging.py": {
    "category": "no_database",
    "evidence": [],

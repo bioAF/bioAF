@@ -18,6 +18,27 @@ from typing import NoReturn
 EXIT_GRACE = 2.0
 
 
+class _TrackingExecutor(concurrent.futures.ThreadPoolExecutor):
+    """A thread pool that remembers every call it was given, so unfinished work is known by its calls, not guessed
+    from which pool threads are still alive (an idle thread may still be finishing a normal shutdown)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.calls: list[concurrent.futures.Future] = []
+        self._calls_lock = threading.Lock()
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = super().submit(fn, *args, **kwargs)
+        with self._calls_lock:
+            self.calls.append(future)
+        return future
+
+    def unfinished(self) -> bool:
+        """Whether a call is still running. Calls never started were cancelled at shutdown and are done."""
+        with self._calls_lock:
+            return any(not call.done() for call in self.calls)
+
+
 def run_bounded(make, deadline: float, thread_prefix: str):
     """Run ``make()`` for at most ``deadline`` seconds: (result or None, whether work was left running).
 
@@ -27,10 +48,10 @@ def run_bounded(make, deadline: float, thread_prefix: str):
     abandoned; the caller ends the process without waiting for it.
     """
     outcome: list = []
+    executor = _TrackingExecutor(max_workers=8, thread_name_prefix=thread_prefix)
 
     def run() -> None:
         loop = asyncio.new_event_loop()
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix=thread_prefix)
         loop.set_default_executor(executor)
         try:
             outcome.append(loop.run_until_complete(asyncio.wait_for(make(), deadline)))
@@ -42,10 +63,9 @@ def run_bounded(make, deadline: float, thread_prefix: str):
     worker = threading.Thread(target=run, name=f"{thread_prefix}-main", daemon=True)
     worker.start()
     worker.join(deadline)
-    if worker.is_alive() or not outcome:
+    if worker.is_alive():
         return None, True
-    stuck = any(t.is_alive() and t.name.startswith(thread_prefix) for t in threading.enumerate() if t is not worker)
-    return outcome[0], stuck
+    return (outcome[0] if outcome else None), executor.unfinished()
 
 
 def hard_exit(status: int) -> NoReturn:
