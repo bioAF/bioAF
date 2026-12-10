@@ -382,6 +382,21 @@ WORKDIR /home
 """
 
 
+def _work_node_build_zone(region: str) -> str:
+    """A zone of ``region`` for the Packer build VM; the image itself is regional.
+
+    Chosen from the region's real zones (not every region has the same suffixes: us-east1 has b, c, d), avoiding
+    -a, which is often capacity-constrained, when the region has other zones.
+    """
+    import random
+
+    from app.gcp_zones import zones_for_region
+
+    zones = zones_for_region(region)
+    preferred = [zone for zone in zones if not zone.endswith("-a")] or zones
+    return random.choice(preferred)
+
+
 def _parse_work_node_conda_name(content: str) -> str:
     """Parse a work-node conda definition and return its env name.
 
@@ -774,12 +789,7 @@ class EnvironmentBuildService:
         if not working_bucket or working_bucket == "null":
             raise ValidationError("Working bucket not configured")
 
-        # Pick a zone for the Packer build VM, avoiding -a which is
-        # often capacity-constrained.  The image itself is regional.
-        import random
-
-        zone_suffix = random.choice(["b", "c", "f"])
-        build_zone = f"{region}-{zone_suffix}"
+        build_zone = _work_node_build_zone(region)
 
         # Extract conda env name from the YAML
         conda_env_name = _parse_work_node_conda_name(version.definition_content)

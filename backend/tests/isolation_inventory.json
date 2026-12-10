@@ -6418,6 +6418,11 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_work_node_build_zone.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_ec2.py": {
    "category": "no_database",
    "evidence": [],
