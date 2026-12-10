@@ -1350,6 +1350,14 @@
    "evidence": [],
    "route": "none"
   },
+  "test_eks_cluster_status.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_eks_endpoint_api.py": {
    "category": "real_commit",
    "evidence": [
@@ -1369,6 +1377,11 @@
    "route": "rollback_candidate"
   },
   "test_eks_endpoint_policy.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_eks_version_and_autoscaler.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -2074,6 +2087,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_git_client_image.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_git_pod_integration.py": {
    "category": "no_database",
    "evidence": [],
@@ -2125,6 +2143,11 @@
    "route": "rollback_candidate"
   },
   "test_gke_connection.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_gke_pool_observed_nodes.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -2726,6 +2749,13 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_k8s_request_timeouts.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_k8s_run_report.py": {
    "category": "no_database",
@@ -5570,6 +5600,20 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_ssh_transport_probe.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_ssh_transport_probe_work_node.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_stack_api.py": {
    "category": "real_commit",
    "evidence": [
@@ -6399,6 +6443,11 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_work_node_build_zone.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_ec2.py": {
    "category": "no_database",
    "evidence": [],
@@ -6413,6 +6462,11 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_work_node_image_os.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_work_node_login_key.py": {
    "category": "real_commit",
@@ -6438,6 +6492,11 @@
    "route": "none"
   },
   "test_work_node_report_adapters.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_work_node_report_transport.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"

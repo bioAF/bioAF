@@ -144,7 +144,10 @@ class NodePoolStatus(BaseModel):
     machine_type: str | None = None
     min_nodes: int | None = None
     max_nodes: int | None = None
+    # Nodes observed running in the pool; None when they could not be read (never a target size).
     current_nodes: int | None = None
+    # The capacity the provider is asked to maintain, where it reports one (EKS desiredSize); None otherwise.
+    desired_nodes: int | None = None
     status: str | None = None
     spot: bool | None = None
 
@@ -152,8 +155,9 @@ class NodePoolStatus(BaseModel):
 class ClusterStatus(BaseModel):
     controller_status: str | None = None
     node_pools: list[NodePoolStatus] = Field(default_factory=list)
-    total_nodes: int = 0
-    active_nodes: int = 0
+    # None when any pool's nodes could not be observed.
+    total_nodes: int | None = 0
+    active_nodes: int | None = 0
     queue_depth: int = 0
     health: str | None = None
     provider_details: dict = Field(default_factory=dict)
@@ -171,7 +175,8 @@ class ClusterDetail(BaseModel):
 
     name: str
     status: str
-    node_count: int = 0
+    # Observed nodes; None when any pool's nodes could not be read.
+    node_count: int | None = 0
     node_pools: list[NodePoolStatus] = Field(default_factory=list)
 
 
@@ -657,6 +662,8 @@ class NodeReportResult(BaseModel):
 
     outcome: str
     ssh_policy_status: str | None = None
+    # Sanitized evidence of the verified connection (server SSH version, cipher, MAC); only for "reported".
+    transport: dict | None = None
 
 
 # --- Cellxgene ---------------------------------------------------------------

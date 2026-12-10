@@ -50,6 +50,12 @@ STRICT_OPTIONS = "-o StrictHostKeyChecking=yes -o UserKnownHostsFile={path} -o G
 # A Work Node repository on a custom host with no approved material keeps its previous behavior.
 LEGACY_UNVERIFIED_OPTIONS = "-o StrictHostKeyChecking=no"
 
+# The Git client for notebook autocommit sidecars and custom-pipeline clone init containers: one digest-pinned
+# release recorded in docker/image-inputs.json (``alpine-git``). Its OpenSSH decides the key exchange with the Git
+# server; at this pin, OpenSSH 10.6p2 prefers mlkem768x25519-sha256. Work Nodes and notebook images use their own
+# image's git and OpenSSH.
+GIT_CLIENT_IMAGE = "alpine/git:v2.56.1@sha256:e4b3f90659bd0bb4f68a3ebbefe976ec5d7b65e9299ec7f11448ecb876b719ec"
+
 
 class KnownHostsError(ValueError):
     """Known-hosts material that is malformed or not exactly scoped. The message names no key."""

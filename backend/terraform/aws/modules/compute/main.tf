@@ -109,11 +109,20 @@ resource "aws_subnet" "public" {
   })
 }
 
+# Inline routes are authoritative for this table: every route on it is declared here, including the return route
+# to the application VPC. A separate aws_route on an inline-managed table is deleted by the table's next apply.
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.this.id
   route {
     cidr_block = "0.0.0.0/0"
     gateway_id = aws_internet_gateway.this.id
+  }
+  dynamic "route" {
+    for_each = local.backend_sync_private ? [1] : []
+    content {
+      cidr_block                = data.aws_vpc.app[0].cidr_block
+      vpc_peering_connection_id = aws_vpc_peering_connection.app[0].id
+    }
   }
   tags = merge(local.tags, { Name = "${local.cluster_name}-public-rt" })
 }
@@ -183,6 +192,12 @@ resource "aws_eks_cluster" "this" {
   # The log group (with its retention) must exist before export starts, or EKS creates one that
   # never expires.
   depends_on = [aws_iam_role_policy_attachment.cluster, aws_cloudwatch_log_group.control_plane]
+
+  lifecycle {
+    # A new default version applies to new clusters only. EKS upgrades one minor at a time, so moving an existing
+    # cluster to a changed default would fail the whole apply; existing clusters are upgraded by the operator.
+    ignore_changes = [version]
+  }
 }
 
 # --- Control-plane logs (plan 04C) ---------------------------------------------
@@ -784,11 +799,14 @@ resource "aws_vpc_peering_connection" "app" {
   tags = merge(local.tags, { Name = "${local.cluster_name}-app-peering" })
 }
 
-resource "aws_route" "compute_to_app" {
-  count                     = local.backend_sync_private ? 1 : 0
-  route_table_id            = aws_route_table.public.id
-  destination_cidr_block    = data.aws_vpc.app[0].cidr_block
-  vpc_peering_connection_id = aws_vpc_peering_connection.app[0].id
+# The return route now lives inline on aws_route_table.public. Installations deployed before that keep the route in
+# AWS; Terraform stops tracking the old resource without deleting it, and the table's inline set adopts the route.
+removed {
+  from = aws_route.compute_to_app
+
+  lifecycle {
+    destroy = false
+  }
 }
 
 resource "aws_route" "app_to_compute" {

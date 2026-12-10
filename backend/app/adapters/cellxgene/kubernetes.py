@@ -15,7 +15,7 @@ from kubernetes.client.rest import ApiException
 
 from app.adapters.base import CellxgeneProvider
 from app.adapters.capabilities import ProviderCapabilities
-from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header
+from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call
 from app.adapters.kubernetes.service_account import ensure_service_account_annotations
 from app.adapters.models import CellxgeneInstance, ServiceState
 from app import runtime
@@ -133,7 +133,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             logger.info("No GCP service account key (vm_default mode); cellxgene pod will use Workload Identity")
             return False
 
-        core_v1 = self._get_k8s_core_client()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
         secret_name = "gcp-sa-key"
 
         secret = client.V1Secret(
@@ -146,12 +146,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         )
 
         try:
-            core_v1.read_namespaced_secret(name=secret_name, namespace=namespace)
-            core_v1.replace_namespaced_secret(name=secret_name, namespace=namespace, body=secret)
+            await k8s_call(core_v1.read_namespaced_secret, name=secret_name, namespace=namespace)
+            await k8s_call(core_v1.replace_namespaced_secret, name=secret_name, namespace=namespace, body=secret)
             logger.info("Updated GCP SA secret in %s", namespace)
         except ApiException as e:
             if e.status == 404:
-                core_v1.create_namespaced_secret(namespace=namespace, body=secret)
+                await k8s_call(core_v1.create_namespaced_secret, namespace=namespace, body=secret)
                 logger.info("Created GCP SA secret in %s", namespace)
             else:
                 raise
@@ -175,8 +175,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
 
         name = f"cellxgene-{publication_id}"
         local_path = "/data/dataset.h5ad"
-        apps_v1 = self._get_k8s_apps_client()
-        core_v1 = self._get_k8s_core_client()
+        apps_v1 = await k8s_call(self._get_k8s_apps_client)
+        core_v1 = await k8s_call(self._get_k8s_core_client)
 
         # The data-download init container runs the storage backend's CLI image and
         # copy command (CopyStager seam): GCS -> google/cloud-sdk:slim + gcloud
@@ -292,7 +292,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 ),
             ),
         )
-        apps_v1.create_namespaced_deployment(namespace=namespace, body=deployment)
+        await k8s_call(apps_v1.create_namespaced_deployment, namespace=namespace, body=deployment)
         logger.info("Created cellxgene deployment %s in %s", name, namespace)
 
         service = client.V1Service(
@@ -310,7 +310,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 type="LoadBalancer",
             ),
         )
-        core_v1.create_namespaced_service(namespace=namespace, body=service)
+        await k8s_call(core_v1.create_namespaced_service, namespace=namespace, body=service)
         logger.info("Created cellxgene service %s in %s", name, namespace)
 
         # Poll for readiness in background
@@ -329,8 +329,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         name = f"cellxgene-{publication_id}"
         namespace = DEFAULT_CELLXGENE_NAMESPACE
 
-        apps_v1 = self._get_k8s_apps_client()
-        core_v1 = self._get_k8s_core_client()
+        apps_v1 = await k8s_call(self._get_k8s_apps_client)
+        core_v1 = await k8s_call(self._get_k8s_core_client)
 
         # Attempt both deletes, treating 404 (already gone) as success. A real
         # failure (RBAC, transient API error) must surface: previously every error
@@ -371,10 +371,10 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
 
         name = f"cellxgene-{publication_id}"
         namespace = DEFAULT_CELLXGENE_NAMESPACE
-        apps_v1 = self._get_k8s_apps_client()
+        apps_v1 = await k8s_call(self._get_k8s_apps_client)
 
         try:
-            dep = apps_v1.read_namespaced_deployment_status(name=name, namespace=namespace)
+            dep = await k8s_call(apps_v1.read_namespaced_deployment_status, name=name, namespace=namespace)
             ready = dep.status.ready_replicas or 0
             status = ServiceState.RUNNING if ready >= 1 else ServiceState.STARTING
         except Exception:
@@ -432,30 +432,33 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         """
         if self._namespace_ready:
             if gcp_sa_email:
-                self._patch_sa_annotation(self._get_k8s_core_client(), namespace, gcp_sa_email)
+                await k8s_call(
+                    self._patch_sa_annotation, await k8s_call(self._get_k8s_core_client), namespace, gcp_sa_email
+                )
             return
 
-        core_v1 = self._get_k8s_core_client()
-        rbac_v1 = self._get_k8s_rbac_client()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
 
         try:
-            core_v1.read_namespace(name=namespace)
+            await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
             if gcp_sa_email:
-                self._patch_sa_annotation(core_v1, namespace, gcp_sa_email)
+                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
             self._namespace_ready = True
             return
         except ApiException as e:
             if e.status != 404:
                 raise
 
-        core_v1.create_namespace(
+        await k8s_call(
+            core_v1.create_namespace,
             body=client.V1Namespace(
                 metadata=client.V1ObjectMeta(
                     name=namespace,
                     labels={"bioaf.io/managed": "true"},
                 )
-            )
+            ),
         )
         logger.info("Created namespace %s", namespace)
 
@@ -463,7 +466,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         # Identity today); empty when no SA email is configured.
         sa_annotations = self._pod_identity.pod_identity_annotations(gcp_sa_email)
 
-        core_v1.create_namespaced_service_account(
+        await k8s_call(
+            core_v1.create_namespaced_service_account,
             namespace=namespace,
             body=client.V1ServiceAccount(
                 metadata=client.V1ObjectMeta(
@@ -475,7 +479,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         )
         logger.info("Created service account bioaf-cellxgene-runner in %s", namespace)
 
-        rbac_v1.create_namespaced_role_binding(
+        await k8s_call(
+            rbac_v1.create_namespaced_role_binding,
             namespace=namespace,
             body=client.V1RoleBinding(
                 metadata=client.V1ObjectMeta(
@@ -516,13 +521,13 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         try:
             import httpx
 
-            apps_v1 = self._get_k8s_apps_client()
+            apps_v1 = await k8s_call(self._get_k8s_apps_client)
 
             # Wait for deployment readiness (up to 5 minutes)
             deployment_ready = False
             for _ in range(60):
                 try:
-                    dep = apps_v1.read_namespaced_deployment_status(name=name, namespace=namespace)
+                    dep = await k8s_call(apps_v1.read_namespaced_deployment_status, name=name, namespace=namespace)
                     if dep.status.ready_replicas and dep.status.ready_replicas >= 1:
                         deployment_ready = True
                         break
@@ -543,7 +548,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             logger.info("Cellxgene deployment %s is ready, waiting for LB IP", name)
 
             # Wait for LoadBalancer external IP (up to 3 minutes)
-            api_client = self._get_api_client()
+            api_client = await k8s_call(self._get_api_client)
             k8s_config = api_client.configuration
             svc_url = f"{k8s_config.host}/api/v1/namespaces/{namespace}/services/{name}"
             auth = api_client_auth_header(api_client)

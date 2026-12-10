@@ -28,8 +28,8 @@ variable "app_role_arn" {
 
 variable "kubernetes_version" {
   type        = string
-  default     = "1.31"
-  description = "EKS control-plane Kubernetes version."
+  default     = "1.36"
+  description = "EKS control-plane Kubernetes version for a new cluster. An existing cluster keeps its version (EKS upgrades one minor at a time; upgrade it with the AWS console or CLI). Keep in step with AUTOSCALER_IMAGES/DEFAULT_IMAGE in app/adapters/compute/cluster_autoscaler.py."
 }
 
 variable "vpc_cidr" {

@@ -39,6 +39,9 @@ def _single(operator: str, expected: list, actual) -> bool:
     if operator == "Null":
         want_absent = str(expected[0]).lower() == "true"
         return (actual is None) == want_absent
+    if operator.endswith("IfExists"):
+        # IAM: a key absent from the request context satisfies an ...IfExists condition.
+        return actual is None or _single(operator[: -len("IfExists")], expected, actual)
     negated = operator.startswith("StringNot") or operator.startswith("ArnNot")
     if actual is None:
         return negated
