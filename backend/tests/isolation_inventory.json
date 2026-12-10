@@ -1373,6 +1373,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_eks_version_and_autoscaler.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_emitted_name_matching.py": {
    "category": "single_connection",
    "evidence": [
@@ -2731,6 +2736,13 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_k8s_request_timeouts.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_k8s_run_report.py": {
    "category": "no_database",

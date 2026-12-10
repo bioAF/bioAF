@@ -345,7 +345,7 @@
       "binary_sha256": "cfd38917750908c5ad3cca31c411fd532592fbb38cff2fbf1a135c9d9ba4c96c",
       "kind": "build-step",
       "consumers": [
-        "backend/app/services/environment_build_service.py"
+        "backend/app/adapters/image_build/gcp.py"
       ],
       "support_horizon": "Moves with the packer download; its /bin/packer is the signed release binary (hash checked at review)",
       "status": "interim",
@@ -411,7 +411,7 @@
       "evidence": "docker/executable-evidence/packer-plugin-googlecompute.json",
       "verification": "Required at exactly this version; packer init installs it and the Cloud Build checks the installed binary's recorded hash before packer build",
       "consumers": [
-        "backend/app/services/environment_build_service.py"
+        "backend/app/adapters/image_build/gcp.py"
       ],
       "support_horizon": "Refreshed with Packer by review",
       "status": "interim",

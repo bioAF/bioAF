@@ -346,16 +346,6 @@ async def test_build_version_work_node_on_aws_requires_conda(session, admin_user
         )
 
 
-def test_cloud_build_provider_cannot_build_vm_images():
-    """The Cloud Build (GCP) provider has no VM-image build; it keeps the inline path."""
-    from app.adapters.image_build.gcp import GcpCloudBuildProvider
-
-    with pytest.raises(NotImplementedError):
-        GcpCloudBuildProvider().submit_vm_image_build(
-            None, {"project_id": "p"}, context_object_uri="gs://b/o", image_name="img", build_vars={}, timeout="1s"
-        )
-
-
 def test_aws_packer_template_is_amazon_ebs_with_force_deregister():
     """The AWS work-node Packer template builds an amazon-ebs AMI and is rebuild-safe."""
     from app.services.environment_build_service import PACKER_VM_TEMPLATE_AWS
