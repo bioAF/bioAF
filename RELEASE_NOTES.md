@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.20
+
+### Dependencies
+
+- Bump the frontend-development group across 1 directory with 7 updates (frontend).
+
 ## v2026.12.19
 
 ### Dependencies
