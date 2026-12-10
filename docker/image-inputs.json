@@ -203,10 +203,10 @@
     },
     {
       "name": "scipy-notebook",
-      "reference": "quay.io/jupyter/scipy-notebook:2026-11-30@sha256:930631cbbdacb3e7e1dea72a28f20f694e641475534ebdf4a16964b62fcd562c",
-      "amd64_digest": "sha256:0c68f9c3dad2ea5e82c0e5c397be878f4d607f3b2cd5156679d8c7d3c839e648",
+      "reference": "quay.io/jupyter/scipy-notebook:2026-12-07@sha256:f0e5673fea90aeef9e25b8740bca9966cc9e773eed171ff5c4bb27c4eb640f21",
+      "amd64_digest": "sha256:bbfc48f753e922a3052750c518aac67d8e5169bc57df70f5ebad641a350ecae9",
       "source_owner": "Jupyter Docker Stacks (quay.io, maintained)",
-      "version": "2026-11-30 release: Ubuntu 26.04 (resolute), Python 3.13.18, conda 26.10",
+      "version": "2026-12-07 release of Jupyter Docker Stacks scipy-notebook",
       "kind": "base",
       "consumers": [
         "backend/app/services/notebook_runtime.py",
