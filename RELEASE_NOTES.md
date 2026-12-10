@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.25
+
+### Dependencies
+
+- Bump the frontend-runtime group across 1 directory with 2 updates (frontend).
+
 ## v2026.12.24
 
 ### Dependencies
