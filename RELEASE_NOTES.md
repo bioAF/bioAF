@@ -11,6 +11,12 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.23
+
+### Dependencies
+
+- Update the frontend container to Node 24.24.0 LTS on Alpine 3.24, with the image inventory kept in sync.
+
 ## v2026.12.22
 
 ### Dependencies
