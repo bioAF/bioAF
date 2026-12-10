@@ -490,6 +490,20 @@ def test_the_build_role_launches_only_ubuntu_into_the_default_vpc(build_role):
     assert not allowed(build_role, Request("ec2:TerminateInstances", f"{EC2}:instance/i-x"))
 
 
+def test_the_build_role_can_launch_canonicals_ubuntu_images_as_iam_sees_them(build_role):
+    """Canonical's public Ubuntu AMIs carry the owner alias "amazon", and IAM evaluates ec2:Owner as that alias.
+
+    Measured on AWS (us-west-1, 2026-12-10): 22.04, 24.04 and 26.04 AMIs owned by 099720109477 all have
+    ImageOwnerAlias=amazon; a RunInstances with only the account-id condition was denied. Packer's source filter
+    still pins the owner account; IAM bounds the launch to Amazon-aliased (or Canonical) images, never this
+    account's or anyone else's.
+    """
+    image = f"arn:aws:ec2:{R}::image/ami-07719e7f2d2d5e80e"
+    assert allowed(build_role, Request("ec2:RunInstances", image, {"ec2:Owner": "amazon", "ec2:Public": "true"}))
+    assert not allowed(build_role, Request("ec2:RunInstances", image, {"ec2:Owner": "123456789012"}))
+    assert not allowed(build_role, Request("ec2:RunInstances", image, {"ec2:Owner": "aws-marketplace"}))
+
+
 def test_the_autoscaler_scales_only_its_own_clusters_enabled_groups():
     """Review round 2, finding 6: the autoscaler role's bioaf:cluster tag names its cluster."""
     autoscaler = [_doc("bioaf-role-cluster-autoscaler")]

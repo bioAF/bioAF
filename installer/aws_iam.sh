@@ -101,7 +101,7 @@ JSON
 {"Sid":"PackerDescribe","Effect":"Allow","Action":["ec2:DescribeImageAttribute","ec2:DescribeImages","ec2:DescribeInstances","ec2:DescribeInstanceStatus","ec2:DescribeRegions","ec2:DescribeSecurityGroups","ec2:DescribeSnapshots","ec2:DescribeSubnets","ec2:DescribeTags","ec2:DescribeVolumes","ec2:DescribeVpcs","ec2:DescribeAvailabilityZones","ec2:DescribeKeyPairs"],"Resource":"*"},
 {"Sid":"PackerLaunchOwned","Effect":"Allow","Action":"ec2:RunInstances","Resource":["${ec2}:instance/*","${ec2}:volume/*"],"Condition":{${tagged}}},
 {"Sid":"PackerLaunchNetwork","Effect":"Allow","Action":"ec2:RunInstances","Resource":["${ec2}:subnet/*","${ec2}:security-group/*"],"Condition":{"StringEquals":{"ec2:Vpc":"${ec2}:vpc/${dvpc}"}}},
-{"Sid":"PackerLaunchSourceImage","Effect":"Allow","Action":"ec2:RunInstances","Resource":"arn:aws:ec2:${r}::image/*","Condition":{"StringEquals":{"ec2:Owner":"099720109477"}}},
+{"Sid":"PackerLaunchSourceImage","Effect":"Allow","Action":"ec2:RunInstances","Resource":"arn:aws:ec2:${r}::image/*","Condition":{"StringEquals":{"ec2:Owner":["099720109477","amazon"]}}},
 {"Sid":"PackerLaunchKeyAndInterface","Effect":"Allow","Action":"ec2:RunInstances","Resource":["${ec2}:key-pair/packer_*","${ec2}:network-interface/*"]},
 {"Sid":"PackerTemporaryKeyPair","Effect":"Allow","Action":["ec2:CreateKeyPair","ec2:DeleteKeyPair"],"Resource":"${ec2}:key-pair/packer_*"},
 {"Sid":"PackerTagKeyPairAtCreate","Effect":"Allow","Action":"ec2:CreateTags","Resource":"${ec2}:key-pair/packer_*","Condition":{"StringEquals":{"ec2:CreateAction":"CreateKeyPair"}}},
