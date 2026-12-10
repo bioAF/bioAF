@@ -236,6 +236,11 @@ MAX_PACKETS = 20000
 MAX_DECODER_BYTES = 4 * 1024 * 1024
 BUILD_TIMEOUT = 900
 READY_TIMEOUT = 30
+# Packets stream over the capture container's stdout. Docker's logging driver would otherwise keep a copy of
+# that stream (and could forward it to an installation's log destination), so no observer container logs.
+NO_LOGS = ("--log-driver", "none")
+_PACKET_COUNT = re.compile(rb"^Packets captured: (\d+)\s*$")
+_RECEIVED_DROPPED = re.compile(rb"^Packets received/dropped on interface .*: (\d+)/(\d+)")
 _CONTAINER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _PINNED = re.compile(r"^[a-z0-9.-]+(?::[0-9]+)?(?:/[a-z0-9._-]+)*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
@@ -270,7 +275,7 @@ def capture_args(name: str, target: str, image: str, addresses: list[str], port:
     hosts = " or ".join(f"host {a}" for a in addresses)
     bpf = f"tcp port {port} and ({hosts})"
     return [
-        "docker", "run", "--rm", "-i", "--name", name, "--label", OBSERVER_LABEL, "--pull=never",
+        "docker", "run", "--rm", "-i", "--name", name, "--label", OBSERVER_LABEL, "--pull=never", *NO_LOGS,
         "--platform", PLATFORM, "--network", f"container:{target}", "--cap-drop", "ALL", "--cap-add", "NET_RAW",
         "--security-opt", "no-new-privileges", "--read-only", "--memory", "128m", "--pids-limit", "16",
         image, "dumpcap", "-q", "-p", "-i", "any", "-f", bpf, "-a", f"duration:{seconds}", "-c", str(MAX_PACKETS),
@@ -284,7 +289,7 @@ def decoder_args(name: str, image: str) -> list[str]:
     for field in FIELDS:
         fields += ["-e", field]
     return [
-        "docker", "run", "--rm", "-i", "--name", name, "--label", OBSERVER_LABEL, "--pull=never",
+        "docker", "run", "--rm", "-i", "--name", name, "--label", OBSERVER_LABEL, "--pull=never", *NO_LOGS,
         "--platform", PLATFORM, "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--read-only", "--user", "65532:65532", "--memory", "512m", "--pids-limit", "16",
         image, "tshark", "-n", "-r", "-", "-Y", "tls", "-T", "fields", "-E", "separator=/t", "-E", "occurrence=a",
@@ -302,7 +307,7 @@ _RESOLVE = (
 def resolve_args(target: str, image: str, host: str, port: int) -> list[str]:
     """Resolve the peer the way the target does (its namespace and resolver), with no privileges."""
     return [
-        "docker", "run", "--rm", "--label", OBSERVER_LABEL, "--pull=never", "--platform", PLATFORM,
+        "docker", "run", "--rm", "--label", OBSERVER_LABEL, "--pull=never", *NO_LOGS, "--platform", PLATFORM,
         "--network", f"container:{target}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--read-only", "--user", "65532:65532", "--memory", "64m", image, "python3", "-I", "-c", _RESOLVE, host,
         str(port),
@@ -319,36 +324,51 @@ def _addresses(text: str) -> list[str]:
     return out
 
 
-def _drain(stream, sink: list, limit: int) -> None:
+def _drain(stream, sink: list, limit: int, state: dict) -> None:
+    """Keep at most ``limit`` bytes; anything past it sets ``state["overflow"]`` (never a silent truncation)."""
     size = 0
     try:
         for chunk in iter(lambda: stream.read(65536), b""):
+            if size + len(chunk) > limit:
+                state["overflow"] = True
+                sink.append(chunk[: max(0, limit - size)])
+                size = limit
+                continue
             size += len(chunk)
-            if size <= limit:
-                sink.append(chunk)
+            sink.append(chunk)
     except (OSError, ValueError):
-        pass
+        state["read_error"] = True
 
 
 def _stream_observation(cap: list[str], dec: list[str], names: list[str], env: dict, seconds: int, on_ready) -> dict:
-    """Run capture | decode. {state: ok|not_ready|timeout|failed|oversized, lines}."""
+    """Run capture | decode. {state: ok|not_ready|timeout|failed|oversized|incomplete, lines, incomplete}.
+    ``incomplete`` names why a decoded run may be missing connections: packet_limit, packets_dropped or
+    packet_count_unreported. Decoder output past its limit, or not fully read, is never returned as lines."""
     capture = subprocess.Popen(cap, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, start_new_session=True)
     decoder = subprocess.Popen(
         dec, stdin=capture.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, start_new_session=True
     )
     capture.stdout.close()  # the decoder owns the pipe now
     out: list = []
-    reader = threading.Thread(target=_drain, args=(decoder.stdout, out, MAX_DECODER_BYTES + 1), daemon=True)
+    drained: dict = {}
+    reader = threading.Thread(target=_drain, args=(decoder.stdout, out, MAX_DECODER_BYTES, drained), daemon=True)
     reader.start()
     ready = threading.Event()
+    counts: dict = {}
 
     def watch_ready() -> None:
         for raw in iter(capture.stderr.readline, b""):
+            raw = raw.strip(b"\r\n ")  # dumpcap rewrites its count line in place: "\rPackets captured: N"
             if raw.startswith(b"Capturing on"):
                 ready.set()
+            elif match := _PACKET_COUNT.match(raw):
+                counts["captured"] = int(match.group(1))
+            elif match := _RECEIVED_DROPPED.match(raw):
+                counts["dropped"] = int(match.group(2))
         ready.set()
 
-    threading.Thread(target=watch_ready, daemon=True).start()
+    watcher = threading.Thread(target=watch_ready, daemon=True)
+    watcher.start()
     try:
         if not ready.wait(READY_TIMEOUT) or capture.poll() is not None:
             return {"state": "not_ready", "lines": []}
@@ -361,6 +381,7 @@ def _stream_observation(cap: list[str], dec: list[str], names: list[str], env: d
             except subprocess.TimeoutExpired:
                 return {"state": "timeout", "lines": []}
         reader.join(timeout=5)
+        watcher.join(timeout=5)
     finally:
         for proc in (capture, decoder):
             if proc.poll() is None:
@@ -368,12 +389,20 @@ def _stream_observation(cap: list[str], dec: list[str], names: list[str], env: d
                 proc.wait()
         for name in names:
             subprocess.run(["docker", "rm", "-f", name], env=env, capture_output=True, timeout=30, check=False)
-    data = b"".join(out)
-    if len(data) > MAX_DECODER_BYTES:
-        return {"state": "oversized", "lines": []}
+    if drained.get("overflow"):
+        return {"state": "oversized", "lines": [], "incomplete": "decoder_output_limit"}
+    if reader.is_alive() or drained.get("read_error"):
+        return {"state": "incomplete", "lines": [], "incomplete": "decoder_output_unread"}
     if capture.returncode != 0 or decoder.returncode != 0:
         return {"state": "failed", "lines": []}
-    return {"state": "ok", "lines": data.decode("utf-8", "replace").splitlines()}
+    incomplete = None
+    if watcher.is_alive() or "captured" not in counts:
+        incomplete = "packet_count_unreported"
+    elif counts["captured"] >= MAX_PACKETS:
+        incomplete = "packet_limit"
+    elif counts.get("dropped", 0) > 0:
+        incomplete = "packets_dropped"
+    return {"state": "ok", "lines": b"".join(out).decode("utf-8", "replace").splitlines(), "incomplete": incomplete}
 
 
 def observe(
@@ -451,7 +480,12 @@ def observe(
         conns = parse_fields(result["lines"], peer_port=peer_port)
         allowed = {f"[{a}]:{peer_port}" if ":" in a else f"{a}:{peer_port}" for a in addresses}
         row["connections"] = [c for c in conns if c["server"] in allowed]
-        row["status"] = "observed" if row["connections"] else "none_seen"
+        if result.get("incomplete"):
+            # What was decoded is kept, but the window may be missing connections, so it is never a result.
+            row["status"] = "incomplete"
+            row["error"] = f"observation_incomplete_{result['incomplete']}"
+        else:
+            row["status"] = "observed" if row["connections"] else "none_seen"
     except ObserverUnavailable as exc:
         row["error"] = str(exc)
     finally:

@@ -156,7 +156,8 @@ How it works: the observer image is the approved probe image plus Debian's `tsha
 container joins the target's network namespace with only the `NET_RAW` capability (non-promiscuous capture,
 read-only filesystem, no new privileges) and streams packets for the peer's port to a second container that has no
 network, no capabilities and no root, which decodes the TLS handshakes. Nothing is written to disk: no packet
-capture, key log, header or payload is kept. The target container is not changed, restarted or given any
+capture, key log, header or payload is kept. Every observer container runs with Docker logging disabled
+(`--log-driver none`), so the packet stream never reaches Docker's log store or the installation's log destination. The target container is not changed, restarted or given any
 privilege. Both observer containers are removed when the run ends, fails, times out or is interrupted.
 
 When the collector prints `perform the operation now`, do the operation (open the notebook, run the probe below).
@@ -170,6 +171,11 @@ Each connection to the peer during the window is reported separately, oldest fir
 - `status`: `hybrid_observed`, `classical_observed`, `not_established` (refused) or `unknown` (TLS 1.2, a
   pre-standard Kyber group, nothing seen, or no sign the client went on). `none_seen` for the whole observation
   means no connection to that peer happened in the window. Unknown, refused and empty windows make the run partial.
+- `incomplete` for the whole observation means the window may be missing connections: the capture reached its
+  packet limit (`observation_incomplete_packet_limit`), the kernel dropped packets
+  (`observation_incomplete_packets_dropped`) or the capture never reported its packet count. The connections that
+  were decoded are still listed, but the run is partial and is never a result. Decoder output past its limit
+  (`observation_oversized`) reports no connections at all. Watch a shorter window or a quieter peer and run again.
 
 A group alone never proves the certificate verified. Pair each observation with the operation's own result (the
 probe's `outcome`, or the notebook opening).

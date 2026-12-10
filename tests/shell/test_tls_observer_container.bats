@@ -83,6 +83,8 @@ observe_during() {
         fi
         sleep 1
     done
+    # The logging driver of every observer container running now (the capture streams packets over stdout).
+    OBS_LOG_DRIVERS="$(docker ps -q --filter label=bioaf.diagnostics=observer | xargs docker inspect --format '{{.HostConfig.LogConfig.Type}}' | sort -u | tr '\n' ' ')"
     CLIENT_OUT="$(docker exec "$CRYPTO_OBS_CLIENT" python3 /w/client.py "$@")"
     status=0
     wait "$pid" || status=$?
@@ -141,4 +143,10 @@ print(json.dumps(v) if isinstance(v,(dict,list)) else v)" "$1"; }
     [[ "$output" != *"BEGIN"* ]]
     [ -z "$(docker ps -aq --filter label=bioaf.diagnostics=observer)" ]
     [ -z "$(find "$CRYPTO_OBS_WORK" -name '*.pcap*' -print)" ]
+}
+
+@test "no observer container hands packets to a Docker logging driver" {
+    observe_during hybrid.test:8443 hybrid.test trusted 1
+    [ "$(obs status)" = observed ]
+    [ "$OBS_LOG_DRIVERS" = "none " ]
 }
