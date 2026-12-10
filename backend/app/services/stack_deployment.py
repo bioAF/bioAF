@@ -60,7 +60,10 @@ class NodePoolStatus(BaseModel):
     machine_type: str
     min_nodes: int
     max_nodes: int
-    current_nodes: int
+    # Observed nodes; None when unknown.
+    current_nodes: int | None
+    # The provider's target size where it reports one (EKS); None otherwise.
+    desired_nodes: int | None = None
     spot: bool
     status: str
 
@@ -68,7 +71,7 @@ class NodePoolStatus(BaseModel):
 class ClusterInfo(BaseModel):
     cluster_name: str
     status: str
-    node_count: int
+    node_count: int | None
     pipeline_pool: NodePoolStatus
     interactive_pool: NodePoolStatus
 
@@ -184,6 +187,7 @@ async def get_cluster_status(session: AsyncSession) -> StackStatus:
                 min_nodes=pool.min_nodes,
                 max_nodes=pool.max_nodes,
                 current_nodes=pool.current_nodes,
+                desired_nodes=pool.desired_nodes,
                 spot=pool.spot,
                 status=pool.status,
             )

@@ -194,7 +194,7 @@ export function ClusterStatusCard({
               <p>Name: {stackStatus.cluster.pipeline_pool.name}</p>
               <p>Machine Type: {stackStatus.cluster.pipeline_pool.machine_type}</p>
               <p>Max Nodes: {stackStatus.cluster.pipeline_pool.max_nodes}</p>
-              <p>Current: {stackStatus.cluster.pipeline_pool.current_nodes}</p>
+              <p>Current: {stackStatus.cluster.pipeline_pool.current_nodes ?? "\u2014"}</p>
               <p>Spot: {stackStatus.cluster.pipeline_pool.spot ? "Yes" : "No"}</p>
             </div>
           </div>
@@ -219,7 +219,7 @@ export function ClusterStatusCard({
                 );
               })()}
               <p>Max Nodes: {stackStatus.cluster.interactive_pool.max_nodes}</p>
-              <p>Current: {stackStatus.cluster.interactive_pool.current_nodes}</p>
+              <p>Current: {stackStatus.cluster.interactive_pool.current_nodes ?? "\u2014"}</p>
             </div>
           </div>
         </div>

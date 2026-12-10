@@ -2163,22 +2163,40 @@ class KubernetesComputeProvider(ComputeProvider):
         for group in raw["nodegroups"]:
             scaling = group.get("scalingConfig") or {}
             types = group.get("instanceTypes") or []
+            group_name = group.get("nodegroupName", "")
             pools.append(
                 NodePoolStatus(
-                    name=group.get("nodegroupName", ""),
+                    name=group_name,
                     machine_type=types[0] if types else None,
                     min_nodes=scaling.get("minSize"),
                     max_nodes=scaling.get("maxSize"),
-                    current_nodes=scaling.get("desiredSize"),
+                    # desiredSize is what the group should maintain, not what runs: count the Ready nodes.
+                    current_nodes=await self._ready_nodes(f"eks.amazonaws.com/nodegroup={group_name}"),
+                    desired_nodes=scaling.get("desiredSize"),
                     spot=group.get("capacityType") == "SPOT",
                     status=self._EKS_NODEGROUP_STATUS_MAP.get(group.get("status", ""), "UNKNOWN"),
                 )
             )
+        observed = [p.current_nodes for p in pools]
         return ClusterDetail(
             name=raw["cluster"].get("name", name),
             status=self._EKS_STATUS_MAP.get(raw["cluster"].get("status", ""), "UNKNOWN"),
-            node_count=sum(p.current_nodes or 0 for p in pools),
+            node_count=None if None in observed else sum(n or 0 for n in observed),
             node_pools=pools,
+        )
+
+    async def _ready_nodes(self, label_selector: str) -> int | None:
+        """How many nodes matching ``label_selector`` are Ready, or None when they could not be read."""
+        try:
+            core = await k8s_call(self._get_k8s_core_client)
+            nodes = await k8s_call(core.list_node, label_selector=label_selector)
+        except Exception as exc:
+            logger.warning("Could not read nodes for %s (error_type=%s)", label_selector, type(exc).__name__)
+            return None
+        return sum(
+            1
+            for node in nodes.items or []
+            if any(c.type == "Ready" and c.status == "True" for c in (node.status.conditions or []))
         )
 
     async def _k8s_get_cluster_status(self) -> dict:
