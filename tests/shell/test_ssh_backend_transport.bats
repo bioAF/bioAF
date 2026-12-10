@@ -64,6 +64,7 @@ for name, text in files.items():
     ids+=("$(crypto_run -d --network "$net" --network-alias node22.test -v "$keys:/k:ro" "$node22" \
         bash -c 'bash /k/startup-ec2.sh >/dev/null 2>&1; exec /usr/sbin/sshd -D -e')")
     export CRYPTO_NET="$net" CRYPTO_SSH_KEYS="$keys" CRYPTO_BACKEND="$backend" CRYPTO_SSH_IMAGE="$sshd"
+    export CRYPTO_NODE26_ID="${ids[3]}" CRYPTO_NODE22_ID="${ids[4]}"
     # Readiness from inside each container (a listening sshd's pid file): network probes without authentication
     # would trip OpenSSH's per-source penalties for the tests that follow.
     local tries=0 id
@@ -204,8 +205,16 @@ while True:
     docker rm -f "$id" >/dev/null
 }
 
-# node_ops <host>: the product's liveness report and Stop-time save, from the backend image, to a node.
+# node_ops <host> <container>: the product's liveness report and Stop-time save, from the backend image, to a node.
+# The scientist's output (1 MiB of random bytes in /outputs) is saved by the product's save command to /saved, which
+# stands in for the bucket; the saved bytes must match. A second save to a destination bioaf-sync cannot write must
+# fail (the backend then keeps the node) and leave the output in place.
 node_ops() {
+    local host="$1" node="$2" sum saved
+    docker exec "$node" bash -c 'set -e
+        head -c 1048576 /dev/urandom > /outputs/result.bin && chown scientist /outputs/result.bin
+        install -d -o bioaf-sync /saved && install -d -o root -m 755 /readonly' || return 1
+    sum="$(docker exec "$node" sha256sum /outputs/result.bin | cut -d' ' -f1)"
     run crypto_deadline 90 crypto_run --rm --network "$CRYPTO_NET" -v "$CRYPTO_SSH_KEYS:/k:ro" \
         --entrypoint python "$CRYPTO_BACKEND" -c '
 import asyncio, sys
@@ -213,10 +222,16 @@ from app.adapters.work_nodes.node_ssh import read_node_report, run_sync_command,
 sync, host = open("/k/sync").read(), open("/k/host.pub").read().strip()
 async def main():
     report = await read_node_report(sys.argv[1], sync_private_key=sync, host_public_key=host, timeout=20)
-    status = await run_sync_command(sys.argv[1], sync_private_key=sync, host_public_key=host,
-                                    command=sync_outputs_command("true"), timeout=30)
-    print(f"policy={report.ssh_policy_status} save={status}")
-asyncio.run(main())' "$1"
+    saved = await run_sync_command(sys.argv[1], sync_private_key=sync, host_public_key=host,
+                                   command=sync_outputs_command("cp -R /outputs/. /saved/"), timeout=30)
+    refused = await run_sync_command(sys.argv[1], sync_private_key=sync, host_public_key=host,
+                                     command=sync_outputs_command("cp -R /outputs/. /readonly/"), timeout=30)
+    print(f"policy={report.ssh_policy_status} save={saved} refused_save={refused}")
+asyncio.run(main())' "$host"
+    [ "$status" -eq 0 ] || return 1
+    saved="$(docker exec "$node" sha256sum /saved/result.bin | cut -d' ' -f1)"
+    [ "$saved" = "$sum" ] || { echo "saved bytes differ: $saved != $sum"; return 1; }
+    docker exec "$node" test -s /outputs/result.bin || { echo "output removed"; return 1; }
 }
 
 @test "a new Work Node on Ubuntu 26.04 negotiates ML-KEM with the backend and keeps its policy, report and save" {
@@ -225,9 +240,8 @@ asyncio.run(main())' "$1"
     [ "$(field observation.status)" = hybrid_observed ]
     [ "$(field observation.exchanges)" = '["mlkem768x25519-sha256"]' ]
     [[ "$(field observation.server_version)" == SSH-2.0-OpenSSH_10.* ]]
-    node_ops node26.test
-    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-    [ "$output" = "policy=applied save=0" ]
+    node_ops node26.test "$CRYPTO_NODE26_ID" || { echo "$output"; return 1; }
+    [ "$output" = "policy=applied save=0 refused_save=1" ] || { echo "$output"; return 1; }
 }
 
 @test "an old Ubuntu 22.04 Work Node stays classical and keeps verified report and save" {
@@ -236,7 +250,6 @@ asyncio.run(main())' "$1"
     [ "$(field observation.status)" = classical_observed ]
     [ "$(field observation.exchanges)" = '["curve25519-sha256"]' ]
     [[ "$(field observation.server_version)" == SSH-2.0-OpenSSH_8.9* ]]
-    node_ops node22.test
-    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-    [ "$output" = "policy=applied save=0" ]
+    node_ops node22.test "$CRYPTO_NODE22_ID" || { echo "$output"; return 1; }
+    [ "$output" = "policy=applied save=0 refused_save=1" ] || { echo "$output"; return 1; }
 }
