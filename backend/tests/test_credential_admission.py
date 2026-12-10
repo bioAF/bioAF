@@ -51,15 +51,15 @@ def _fresh() -> str:
 
 
 def _alternative_encoding(key: str) -> str:
-    """The same 32 bytes, spelled with the standard alphabet where the urlsafe one has - or _."""
-    alt = key.replace("-", "+").replace("_", "/")
-    if alt == key:
-        # No -/_ to swap: vary the final character's two unused bits, which every decoder ignores.
-        raw = base64.urlsafe_b64decode(key)
-        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-        last = alphabet.index(key[42])
-        alt = key[:42] + alphabet[last ^ 1] + key[43:]
-        assert base64.urlsafe_b64decode(alt) == raw
+    """The same 32 bytes with different unused base64 padding bits.
+
+    cryptography 51 rejects standard-alphabet aliases, but 51.0.1 retains support
+    for these URL-safe aliases, as did earlier releases.
+    """
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    last = alphabet.index(key[42])
+    alt = key[:42] + alphabet[last ^ 1] + key[43:]
+    assert base64.urlsafe_b64decode(alt) == base64.urlsafe_b64decode(key)
     return alt
 
 
