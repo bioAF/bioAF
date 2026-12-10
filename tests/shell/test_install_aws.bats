@@ -64,7 +64,8 @@ case "$*" in
     *"iam get-role"*) exit 254 ;;
     *"iam get-instance-profile"*--query*) echo bioaf-app ;;
     *"iam get-instance-profile"*) exit 254 ;;
-    *"ssm get-parameters"*) echo ami-1 ;;
+    *"ssm get-parameters"*) printf '%s\n' "${FAKE_SSM-ami-0abc12345def67890}" ;;
+    *"ec2 describe-images"*) printf '%s\n' "${FAKE_IMAGE-099720109477	x86_64	ubuntu/images/hvm-ssd-gp3/ubuntu-26.04-amd64-server-20261201	2026-12-01T00:00:00.000Z}" ;;
     *describe-instances*) echo None ;;
 esac
 exit 0
@@ -242,4 +243,35 @@ PY
     [[ "$output" == *"not 12 digits"* ]]
     ! grep -qE 'create-key-pair|authorize-security-group-ingress' "$CALL_LOG"
     [ ! -e "$HOME/.bioaf/prefill.yaml" ]
+}
+
+@test "the VM image is the resolved Canonical Ubuntu 26.04 amd64 AMI, never a 22.04 or gp2 variant" {
+    install --region us-east-2 --ssh-cidr 198.51.100.9/32
+    [ "$status" -eq 0 ]
+    grep -q -- "--names /aws/service/canonical/ubuntu/server/26.04/stable/current/amd64/hvm/ebs-gp3/ami-id" "$CALL_LOG"
+    grep -q "ec2 describe-images --region us-east-2 --image-ids ami-0abc12345def67890" "$CALL_LOG"
+    run grep -q '22.04\|ebs-gp2' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+}
+
+@test "the configuration summary names Ubuntu 26.04 LTS and the resolved image" {
+    install --region us-east-2 --ssh-cidr 198.51.100.9/32
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Ubuntu 26.04 LTS"* ]]
+    [[ "$output" == *"ami-0abc12345def67890"* ]]
+    [[ "$output" != *"22.04"* ]]
+}
+
+@test "an unresolvable or non-Canonical image stops before any VM is launched" {
+    FAKE_SSM=None install --region us-west-1 --ssh-cidr 198.51.100.9/32
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"us-west-1"* ]]
+    run grep -q 'run-instances' "$CALL_LOG"
+    [ "$status" -ne 0 ]
+    : > "$CALL_LOG"
+    FAKE_IMAGE=$'111122223333\tx86_64\tname\t2026' install --region us-east-1 --ssh-cidr 198.51.100.9/32
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Canonical"* ]]
+    run grep -q 'run-instances' "$CALL_LOG"
+    [ "$status" -ne 0 ]
 }

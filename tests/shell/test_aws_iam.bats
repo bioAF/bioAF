@@ -80,7 +80,8 @@ case "$*" in
         else echo '{}'; fi ;;
     *"resourcegroupstaggingapi get-resources"*managed_by*) printf 'arn:aws:ec2:us-west-1:123456789012:vpc/vpc-c\tarn:aws:ec2:us-west-1:123456789012:subnet/subnet-c\n' ;;
     *"resourcegroupstaggingapi get-resources"*bioaf-managed*) printf 'arn:aws:ec2:us-west-1::image/ami-w\n' ;;
-    *"ssm get-parameters"*) echo ami-1 ;;
+    *"ssm get-parameters"*) echo ami-0abc12345def67890 ;;
+    *"ec2 describe-images"*) printf '099720109477\tx86_64\tubuntu-26.04-amd64-server\t2026-12-01\n' ;;
     *"describe-instances"*"--instance-ids"*VpcId*) echo vpc-app ;;
     *describe-instances*) if [ "${FAKE_EXISTING:-0}" = 1 ]; then echo i-app; else echo None; fi ;;
     *"run-instances"*) echo i-new ;;

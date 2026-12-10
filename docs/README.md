@@ -24,6 +24,9 @@ See [architecture and support status](architecture.md) before choosing a deploym
 - [Terraform Version Upgrades](operations/terraform-version-upgrades.md): the automatic raw-state
   backups taken before a new Terraform binary uses a module's state, blocked operations, and rollback
   and restoration rules.
+- [Ubuntu Host Maintenance and Upgrades](operations/ubuntu-host-upgrades.md): automatic security
+  updates, browser-started maintenance and in-place LTS upgrades with protected recovery points, and
+  Restore.
 
 ## Role Guides
 

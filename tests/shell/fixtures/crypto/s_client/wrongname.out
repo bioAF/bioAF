@@ -1,0 +1,25 @@
+CONNECTED(00000009)
+---
+Certificate chain
+ 0 s:CN=probe.test
+   i:CN=fixture-ca
+   a:PKEY: EC, (prime256v1); sigalg: ecdsa-with-SHA256
+   v:NotBefore: Dec  8 04:15:45 2026 GMT; NotAfter: Dec  9 04:15:45 2026 GMT
+---
+no peer certificate available
+---
+No client certificate CA names sent
+Negotiated TLS1.3 group: X25519MLKEM768
+---
+SSL handshake has read 1688 bytes and written 1501 bytes
+Verification error: hostname mismatch
+---
+New, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384
+Protocol: TLSv1.3
+This TLS version forbids renegotiation.
+Compression: NONE
+Expansion: NONE
+No ALPN negotiated
+Early data was not sent
+Verify return code: 62 (hostname mismatch)
+---

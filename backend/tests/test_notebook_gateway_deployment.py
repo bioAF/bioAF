@@ -52,7 +52,7 @@ def test_the_gateway_has_its_own_tls_server_that_proxies_only_to_the_gateway(ngi
         "proxy_set_header Host $http_host;",
     ):
         assert line in server
-    assert re.search(r"upstream notebook_gateway\s*\{\s*server notebook-gateway:8001;", nginx_conf)
+    assert re.search(r"upstream notebook_gateway\s*\{[^}]*server notebook-gateway:8001 resolve;", nginx_conf)
 
 
 def test_the_application_pages_may_post_the_open_form_to_the_gateway(nginx_conf):
@@ -167,3 +167,28 @@ def test_the_backend_reads_the_host_certificate_report_read_only(compose):
     # Created by the host user before Compose would create it as root, at every place uploads are.
     assert bioaf.count('mkdir -m 755 "$SCRIPT_DIR/tls-report"') == bioaf.count('mkdir -m 700 "$SCRIPT_DIR/tls-upload"')
     assert "/tls-report/" in (ROOT / ".gitignore").read_text()
+
+
+def test_nginx_is_recreated_whenever_its_config_changes():
+    """nginx renders docker/nginx.conf only when its container starts, and `docker compose up -d` (as ./bioaf
+    update runs it) recreates a container only when its service definition changes, never for a changed
+    bind-mounted file. The definition carries the config's hash, so a release that changes the config also
+    changes the definition and every update to it starts nginx on the new config."""
+    import hashlib
+
+    compose = yaml.safe_load((ROOT / "docker" / "docker-compose.yml").read_text())
+    digest = hashlib.sha256((ROOT / "docker" / "nginx.conf").read_bytes()).hexdigest()
+    assert compose["services"]["nginx"]["labels"]["bioaf.nginx-config-sha256"] == digest
+
+
+def test_nginx_follows_recreated_application_containers_by_name():
+    conf = (ROOT / "docker" / "nginx.conf").read_text()
+    assert re.search(r"^resolver 127\.0\.0\.11 valid=\d+s ipv6=off;", conf, re.M)
+    for name, server in (
+        ("frontend", "frontend:3000"),
+        ("backend", "backend:8000"),
+        ("notebook_gateway", "notebook-gateway:8001"),
+    ):
+        block = _block(conf, conf.index(f"upstream {name} "))
+        assert re.search(r"\bzone \S+ \d+k;", block)
+        assert f"server {server} resolve;" in block

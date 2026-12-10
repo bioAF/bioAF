@@ -1,0 +1,16 @@
+[project]
+name = "bioaf-maintenance"
+version = "0.1.0"
+description = "bioAF host maintenance portal and coordinator (dec-sec step 00), deployed outside the application VM"
+requires-python = ">=3.12"
+dependencies = [
+    # Verified at deployment against backend/DEPENDENCIES.md rules; pinned versions live in the deploy lock.
+    "cryptography",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120

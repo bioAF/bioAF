@@ -11,6 +11,86 @@
 > changelog section. Sections below v0.15.1 remain in their original SemVer
 > format.
 
+## v2026.12.18
+
+### Infrastructure
+
+- **Post-quantum key exchange on both web origins is now tested on every change.** The application (`:443`)
+  and notebook (`:8443`) listeners already prefer hybrid `X25519MLKEM768` key exchange with no configuration
+  change; tests now run nginx exactly as deployed and fail if either listener stops supporting or preferring
+  it. Clients without post-quantum support (classical TLS 1.3 and TLS 1.2) keep working and are reported as
+  classical. See [Cryptography diagnostics](docs/operations/crypto-diagnostics.md).
+- **The cryptography report now recognizes verified TLS 1.2 connections.** They were reported as an
+  inspection error; they are now reported as classical.
+- **Setup right after a new cloud VM starts no longer reports Docker missing.** If the VM's first-boot
+  script is still installing Docker, `./bioaf setup` waits for it (up to 15 minutes) instead of failing
+  with "docker compose ... NOT FOUND".
+- **Notebooks open on a new installation without a restart.** On a fresh install the notebook gateway
+  started before the compute stack existed and refused every session launched afterwards ("This session
+  cannot be opened here") until bioAF was restarted. It now reads the cluster when it first needs it.
+- **Notebooks keep opening after `./bioaf restart`.** `stop`, `start` and `restart` now include the notebook
+  gateway. Before, a restart left it running while the database restarted underneath it, and opening a
+  notebook failed until its stale connections were replaced. `./bioaf status` lists it too.
+
+## v2026.12.17
+
+### Fixes
+
+- **An update no longer leaves the site showing a gateway error.** nginx looked up the application containers
+  only when it started, and an update replaces those containers without restarting nginx. When a replaced
+  container came back on a different internal address, every page returned 502 until nginx was restarted by
+  hand. nginx now follows the containers by name, and an update that changes nginx's configuration restarts
+  nginx on it. Updating to this release restarts nginx once.
+
+## v2026.12.16
+
+### Infrastructure
+
+- **A read-only cryptography report for your server.** `python3 scripts/security/crypto_diagnostics.py` reports
+  the TLS and SSH libraries your server and each running bioAF service use, whether they support post-quantum
+  (hybrid ML-KEM) key exchange, and, for listeners you name, what a real verified connection actually
+  negotiated, and, for an SSH server you name, the key exchange of one authenticated connection. An optional
+  probe container (Python 3.12 Debian image with OpenSSL 3.5, pulled only with
+  `--allow-pull`) measures this from any host. It changes nothing and reads no secrets. See
+  [Cryptography diagnostics](docs/operations/crypto-diagnostics.md) and the
+  [cryptography inventory](docs/operations/crypto-inventory.md).
+- **Host maintenance no longer guesses Docker's image store.** A store bioAF cannot recognize is reported as
+  unknown in host status, and maintenance refuses to start (before stopping anything) rather than risk
+  being unable to prove the store was preserved.
+
+## v2026.12.15
+
+### Fixes
+
+- **Host maintenance reads each entry of a deb822 `.sources` file on its own.** An organization's enabled
+  Docker entry is now respected even when the same file also has a disabled entry, so maintenance no longer
+  re-adds Docker's public repository beside it. Disabled entries and comments naming Docker still do not count.
+
+## v2026.12.14
+
+### Infrastructure
+
+- **New installations run Ubuntu 26.04 LTS.** `install-gcp.sh` and `install-aws.sh` resolve one exact
+  Canonical Ubuntu 26.04 amd64 image before creating the server, check its architecture (and, on AWS, that
+  Canonical published it), and stop with a plain message if it cannot be found instead of falling back to an
+  older release. Rerunning an installer against an existing server never changes its operating system.
+- **bioAF now manages automatic security updates on its server, unless your organization does.** Ubuntu
+  installs security updates daily; bioAF turns off automatic reboots and holds back Docker and containerd
+  updates (installing them restarts every bioAF container) for planned maintenance. A server that already has
+  its own update settings keeps them, and bioAF reports that someone needs to choose who manages updates.
+  Setup, every update, and `./bioaf start` (without ever waiting on package downloads) keep the settings
+  current.
+- **bioAF reports its server's operating system health.** The release, Canonical's end of support, upgrade
+  availability, security updates waiting, needed restarts and the Docker image store are published for
+  bioAF and refreshed every six hours. Anything bioAF cannot check is reported as unknown, never as healthy.
+- **Groundwork for browser-run server maintenance.** A new host maintenance agent, independent of Docker,
+  runs fixed, signed maintenance steps; bioAF can hold back new work and check what is still running before
+  maintenance; and the maintenance portal, coordinator and recovery-point code for GCP and AWS is included.
+  Setting it up from the browser is not available in this release yet: the screens are awaiting review and the
+  portal artifacts are not yet published. See [Ubuntu host maintenance and upgrades](../../docs/operations/ubuntu-host-upgrades.md).
+- While a server maintenance operation is recorded on the server, `./bioaf start`, `restart`, `setup`,
+  `update` and `build` wait for it to finish; `stop` and `status` still work.
+
 ## v2026.12.13
 
 ### Infrastructure

@@ -369,6 +369,10 @@ def require_admission(kind: str) -> None:
     job writes anything or reaches an external system. An admitted operation stays visible to a
     pause until its request (or task) ends.
     """
+    # Host maintenance (dec-sec step 00) closes admission durably, for every owner.
+    from app.services import host_maintenance_admission
+
+    host_maintenance_admission.check(kind)
     owner = _current.get()
     if owner is not None:
         owner.enter_operation(kind)
@@ -436,6 +440,9 @@ def admission(role: str) -> Iterator[Ticket]:
     the block ends without starting the job (a rollback, a failure), the reservation is released
     and nothing runs. Without a bound owner the job starts as a plain task.
     """
+    from app.services import host_maintenance_admission
+
+    host_maintenance_admission.check(role)
     owner = _current.get()
     if owner is not None:
         owner.reserve(role)

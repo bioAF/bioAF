@@ -443,6 +443,17 @@ async def infrastructure_operations(ctx: StartupContext) -> None:
         logger.info("Reconciled infrastructure operations after restart: %s", counts)
 
 
+async def host_maintenance_admission(ctx: StartupContext) -> None:
+    """Keep host maintenance admission closed across a restart (dec-sec step 00)."""
+    from app import database
+    from app.services import host_maintenance_admission as admission
+
+    async with database.async_session_factory() as session:
+        await admission.refresh(session)
+    if admission.closed_operation():
+        logger.info("Host maintenance admission is closed after restart: new work stays refused")
+
+
 async def interrupted_uploads(ctx: StartupContext) -> None:
     """Settle proxied uploads a restart cut off (storage lifecycle 11F)."""
     from app.database import async_session_factory
@@ -547,6 +558,8 @@ NORMAL_STEPS = [
         "optional",
         "Could not reconcile infrastructure operations after restart: %s",
     ),
+    # Fatal: serving with admission open while host maintenance holds it could admit work the outage harms.
+    Step("host_maintenance_admission", host_maintenance_admission, "fatal"),
     Step("interrupted_uploads", interrupted_uploads, "optional", "Could not reconcile interrupted uploads: %s"),
     Step(
         "infrastructure_notice",
