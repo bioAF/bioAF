@@ -23,7 +23,6 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
-import websockets
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, RedirectResponse, Response, StreamingResponse
@@ -32,7 +31,13 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from app import runtime
 from app.notebook_gateway.access import PodConfirmations, current_access
-from app.notebook_gateway.transport import NotebookTransport, Upstream, ide_path
+from app.notebook_gateway.transport import (
+    NotebookTransport,
+    Upstream,
+    connect_upstream_websocket,
+    ide_path,
+    upstream_http_client,
+)
 from app.services import notebook_access_grant as grants
 from app.platform.notebook_jupyter_auth import GATEWAY_TOKEN_HEADER
 
@@ -44,7 +49,6 @@ MAX_WEBSOCKETS_PER_SESSION = 32
 RECHECK_SECONDS = 60.0
 MAX_REWRITTEN_BODY = 10 * 1024 * 1024
 MAX_TICKET_BODY = 4096
-CONNECT_TIMEOUT = 30.0
 
 _FORWARD_REQUEST_HEADERS = {
     "accept",
@@ -245,7 +249,7 @@ class Gateway:
             headers["cookie"] = cookie
         headers.update(self._ide_headers(access))
         headers.update(upstream.headers)
-        client = httpx.AsyncClient(verify=upstream.verify, timeout=httpx.Timeout(CONNECT_TIMEOUT, read=None))
+        client = upstream_http_client(upstream)
         try:
             upstream_request = client.build_request(
                 request.method,
@@ -322,19 +326,10 @@ class Gateway:
         if cookie:
             headers["Cookie"] = cookie
         offered = [p.strip() for p in ws.headers.get("sec-websocket-protocol", "").split(",") if p.strip()]
-        ssl_context = upstream.verify if url.startswith("wss://") and not isinstance(upstream.verify, bool) else None
         self._open_ws[sid] += 1
         try:
             try:
-                remote = await websockets.connect(
-                    url,
-                    additional_headers=headers,
-                    subprotocols=offered or None,
-                    ssl=ssl_context,
-                    open_timeout=CONNECT_TIMEOUT,
-                    max_size=64 * 1024 * 1024,
-                    compression=None,
-                )
+                remote = await connect_upstream_websocket(upstream, url, headers, offered)
             except Exception as exc:
                 logger.warning("Notebook session %s: upstream WebSocket failed (%s)", sid, type(exc).__name__)
                 await ws.close(code=1011)

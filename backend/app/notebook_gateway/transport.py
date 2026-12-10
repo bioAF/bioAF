@@ -12,10 +12,16 @@ import ssl
 from dataclasses import dataclass, field
 from typing import Protocol
 
+import httpx
+import websockets
+
 from app.adapters.kubernetes.connection import api_client_auth_header
 from app.services.notebook_access_grant import AccessGrant
 
 IDE_PORTS = {"jupyter": 8888, "rstudio": 8787}
+# Connect/TLS deadline for every upstream connection (HTTP and WebSocket). Reads stay open: IDE responses stream.
+CONNECT_TIMEOUT = 30.0
+MAX_WS_MESSAGE = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -81,3 +87,22 @@ class KubernetesPodProxyTransport:
             verify=context,
             rewrite_prefix=prefix,
         )
+
+
+def upstream_http_client(upstream: Upstream) -> httpx.AsyncClient:
+    """The HTTP client for one gateway request to the IDE: the upstream's own trust, a connect deadline."""
+    return httpx.AsyncClient(verify=upstream.verify, timeout=httpx.Timeout(CONNECT_TIMEOUT, read=None))
+
+
+async def connect_upstream_websocket(upstream: Upstream, url: str, headers: dict, subprotocols: list | None):
+    """The WebSocket to the IDE for one gateway connection, with the upstream's own trust for ``wss://``."""
+    ssl_context = upstream.verify if url.startswith("wss://") and not isinstance(upstream.verify, bool) else None
+    return await websockets.connect(
+        url,
+        additional_headers=headers,
+        subprotocols=subprotocols or None,
+        ssl=ssl_context,
+        open_timeout=CONNECT_TIMEOUT,
+        max_size=MAX_WS_MESSAGE,
+        compression=None,
+    )

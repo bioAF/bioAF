@@ -1,0 +1,299 @@
+"""Drive the backend's and notebook gateway's own Kubernetes clients once: ``python -m app.cli.cluster_transport_probe``
+(dec-sec step 04c).
+
+Run inside the serving image, where the Python, OpenSSL and client libraries that reach the API server are loaded.
+Each transport is built through the product's own constructors, so a passive observer
+(``scripts/security/crypto_diagnostics.py --observe-container``) watching this process's connections sees what that
+client negotiates:
+
+- ``rest``: one ``GET /version`` with the backend's Kubernetes REST client (``connection.api_client_for``: urllib3,
+  one bounded attempt, cluster CA).
+- ``exec``: one pod exec running ``true`` through ``connection.k8s_exec`` (websocket-client, isolated exec client).
+- ``gateway-http``: one ``GET`` of the pod proxy root through ``KubernetesPodProxyTransport`` and the gateway's
+  upstream HTTP client (httpx).
+- ``gateway-ws``: one WebSocket message through the same transport and the gateway's upstream WebSocket (websockets).
+
+``rest|exec|gateway-http|gateway-ws|all --api-server https://HOST:PORT --ca-file PEM [--token-file FILE]
+[--namespace NS --pod NAME --session-type jupyter|rstudio] [--timeout S]``
+
+Python 3.12's ``ssl`` cannot report the negotiated group, so this reports outcomes only: ``ok``, ``tls_failed``,
+``unauthorized``, ``unreachable``, ``timeout`` or ``protocol_error``. No token, header, body or address other than the
+designated target appears. Exit status: 0 every transport ok; 1 one or more did not; 2 usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import errno
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+from typing import NoReturn
+from urllib.parse import urlsplit
+
+SCHEMA = "bioaf-cluster-transport/1"
+TRANSPORTS = ("rest", "exec", "gateway-http", "gateway-ws")
+DEFAULT_TIMEOUT = 20.0
+SESSION_PORTS = {"jupyter": 8888, "rstudio": 8787}
+_UNREACHABLE = {errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH}
+_NAME = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$")
+_HOST = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})|\[[0-9A-Fa-f:]{2,45}\])$")
+
+
+class _Provider:
+    """What ``KubernetesPodProxyTransport`` asks of the notebook adapter: its API client."""
+
+    def __init__(self, api_client):
+        self._api_client = api_client
+
+    async def _get_api_client_async(self):
+        return self._api_client
+
+
+def _chain(exc: BaseException) -> list:
+    seen, todo = [], [exc]
+    while todo and len(seen) < 16:
+        item = todo.pop(0)
+        if item is None or any(item is s for s in seen):
+            continue
+        seen.append(item)
+        nested = [item.__cause__, item.__context__, getattr(item, "reason", None), *getattr(item, "args", ())]
+        todo += [n for n in nested if isinstance(n, BaseException)]
+    return seen
+
+
+def _status_of(item: BaseException) -> int | None:
+    for attr in ("status", "status_code"):
+        value = getattr(item, attr, None)
+        if isinstance(value, int) and value:
+            return value
+    response = getattr(item, "response", None)
+    value = getattr(response, "status_code", None)
+    if isinstance(value, int):
+        return value
+    match = re.search(r"Handshake status (\d{3})", str(item))
+    return int(match.group(1)) if match else None
+
+
+def classify(exc: BaseException) -> str:
+    """The sanitized outcome for an exception from any of the four clients."""
+    import httpx
+
+    chain = _chain(exc)
+    if any(isinstance(i, ssl.SSLError) for i in chain):
+        return "tls_failed"
+    if any(_status_of(i) in (401, 403) for i in chain):
+        return "unauthorized"
+    names = {type(i).__name__ for i in chain}
+    if any(isinstance(i, (TimeoutError, socket.timeout, asyncio.TimeoutError, httpx.TimeoutException)) for i in chain):
+        return "timeout"
+    if names & {"ReadTimeoutError", "ConnectTimeoutError", "WebSocketTimeoutException"}:
+        return "timeout"
+    if any(isinstance(i, (ConnectionRefusedError, socket.gaierror)) for i in chain):
+        return "unreachable"
+    # asyncio reports every address it tried in one OSError ("Multiple exceptions: ... Connect call failed").
+    if any(isinstance(i, OSError) and (i.errno in _UNREACHABLE or "Connect call failed" in str(i)) for i in chain):
+        return "unreachable"
+    if names & {"NewConnectionError", "NameResolutionError", "ConnectError"}:
+        return "unreachable"
+    return "protocol_error"
+
+
+async def _rest(api_client, timeout: float) -> None:
+    from kubernetes import client
+
+    from app.adapters.kubernetes.connection import k8s_call
+
+    await k8s_call(client.VersionApi(api_client).get_code, _request_timeout=(timeout, timeout))
+
+
+async def _exec(api_client, namespace: str, pod: str, timeout: float) -> None:
+    from kubernetes import client
+
+    from app.adapters.kubernetes.connection import k8s_exec
+
+    await k8s_exec(
+        client.CoreV1Api(api_client).connect_get_namespaced_pod_exec,
+        name=pod,
+        namespace=namespace,
+        command=["true"],
+        stderr=True,
+        stdin=False,
+        stdout=True,
+        tty=False,
+        timeout=timeout,
+    )
+
+
+async def _upstream(api_client, namespace: str, pod: str, session_type: str):
+    from app.notebook_gateway.transport import KubernetesPodProxyTransport
+    from app.services.notebook_access_grant import AccessGrant
+
+    grant = AccessGrant(user_id=0, organization_id=0, session_id=0, pod_uid="", pod_name=pod, namespace=namespace)
+    return await KubernetesPodProxyTransport(lambda: _Provider(api_client)).upstream(grant, session_type)
+
+
+async def _gateway_http(api_client, namespace: str, pod: str, session_type: str) -> None:
+    import httpx
+
+    from app.notebook_gateway.transport import upstream_http_client
+
+    upstream = await _upstream(api_client, namespace, pod, session_type)
+    async with upstream_http_client(upstream) as http:
+        reply = await http.get(upstream.http_base + "/", headers=upstream.headers)
+    if reply.status_code >= 400:
+        raise httpx.HTTPStatusError("upstream status", request=reply.request, response=reply)
+
+
+async def _gateway_ws(api_client, namespace: str, pod: str, session_type: str) -> None:
+    from app.notebook_gateway.transport import connect_upstream_websocket
+
+    upstream = await _upstream(api_client, namespace, pod, session_type)
+    remote = await connect_upstream_websocket(upstream, upstream.ws_base + "/", dict(upstream.headers), None)
+    try:
+        await remote.send("bioaf-probe")
+        await remote.recv()
+    finally:
+        await remote.close()
+
+
+async def run_transport(
+    transport: str,
+    *,
+    api_server: str,
+    ca_pem: bytes,
+    token: str | None,
+    namespace: str = "default",
+    pod: str = "",
+    port: int | None = None,
+    session_type: str | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> dict:
+    """One transport, once, within ``timeout`` seconds. Never raises: the result says what happened."""
+    from app.adapters.kubernetes.connection import api_client_for
+
+    parts = urlsplit(api_server)
+    if session_type is None:
+        session_type = next((k for k, v in SESSION_PORTS.items() if v == port), "jupyter")
+    result = {
+        "transport": transport,
+        "target": parts.netloc,
+        "library": ssl.OPENSSL_VERSION,
+        "outcome": "protocol_error",
+        "elapsed_ms": 0,
+    }
+    started = time.monotonic()
+    authorization = f"Bearer {token}" if token is not None else None
+    api_client = None
+    try:
+        api_client = api_client_for(api_server, ca_pem, "authorization", authorization)
+        if transport == "rest":
+            work = _rest(api_client, timeout)
+        elif transport == "exec":
+            work = _exec(api_client, namespace, pod, timeout)
+        elif transport == "gateway-http":
+            work = _gateway_http(api_client, namespace, pod, session_type)
+        else:
+            work = _gateway_ws(api_client, namespace, pod, session_type)
+        await asyncio.wait_for(work, timeout)
+        result["outcome"] = "ok"
+    except BaseException as exc:  # noqa: BLE001  every failure becomes a sanitized outcome
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        result["outcome"] = classify(exc)
+    finally:
+        if api_client is not None:
+            # Release the pooled connection and the CA temp file now: one probe, one connection.
+            api_client.rest_client.pool_manager.clear()
+            api_client.close()
+            with contextlib.suppress(OSError):
+                os.unlink(api_client.configuration.ssl_ca_cert)
+    result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+    return result
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:  # never echo the offending argument
+        raise SystemExit(2)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _Parser(prog="cluster_transport_probe", add_help=True)
+    parser.add_argument("transport", choices=TRANSPORTS + ("all",))
+    parser.add_argument("--api-server", required=True)
+    parser.add_argument("--ca-file", required=True)
+    parser.add_argument("--token-file")
+    parser.add_argument("--namespace", default="default")
+    parser.add_argument("--pod", default="")
+    parser.add_argument("--session-type", choices=tuple(SESSION_PORTS), default="jupyter")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    return parser
+
+
+def _read(path: str, limit: int = 1024 * 1024) -> bytes:
+    with open(path, "rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("too large")
+    return data
+
+
+def _valid(args) -> bool:
+    parts = urlsplit(args.api_server)
+    if parts.scheme != "https" or parts.username or parts.password or parts.path not in ("", "/") or parts.query:
+        return False
+    host = parts.netloc.rsplit(":", 1)[0] if not parts.netloc.endswith("]") else parts.netloc
+    if not _HOST.match(host):
+        return False
+    if args.transport != "rest" and not (_NAME.match(args.namespace) and _NAME.match(args.pod)):
+        return False
+    return 0.5 <= args.timeout <= 120
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            print("cluster_transport_probe: invalid arguments; see --help", file=sys.stderr)
+            return 2
+        return 0
+    if not _valid(args):
+        print("cluster_transport_probe: invalid arguments; see --help", file=sys.stderr)
+        return 2
+    try:
+        ca_pem = _read(args.ca_file)
+        token = _read(args.token_file, 64 * 1024).decode().strip() if args.token_file else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        print("cluster_transport_probe: unreadable --ca-file or --token-file", file=sys.stderr)
+        return 2
+    transports = TRANSPORTS if args.transport == "all" else (args.transport,)
+
+    async def run_all():
+        return [
+            await run_transport(
+                t,
+                api_server=args.api_server.rstrip("/"),
+                ca_pem=ca_pem,
+                token=token,
+                namespace=args.namespace,
+                pod=args.pod,
+                session_type=args.session_type,
+                timeout=args.timeout,
+            )
+            for t in transports
+        ]
+
+    results = asyncio.run(run_all())
+    print(json.dumps({"schema": SCHEMA, "results": results}, sort_keys=True))
+    return 0 if all(r["outcome"] == "ok" for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

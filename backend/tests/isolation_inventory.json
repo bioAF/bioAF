@@ -783,6 +783,13 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_cluster_transport_probe.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_code_service.py": {
    "category": "real_commit",
    "evidence": [
