@@ -2,11 +2,11 @@
 
 import asyncio
 import logging
-import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 from app.config import settings
+from app.services import smtp_transport
 
 logger = logging.getLogger("bioaf.notifications.email")
 
@@ -97,14 +97,4 @@ class EmailChannel:
 
 
 def _send_smtp(msg: MIMEMultipart) -> None:
-    encryption = getattr(settings, "smtp_encryption", "starttls")
-    if encryption == "ssl":
-        with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=10) as server:
-            server.login(settings.smtp_username, settings.smtp_password)
-            server.send_message(msg)
-    else:
-        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as server:
-            if encryption == "starttls":
-                server.starttls()
-            server.login(settings.smtp_username, settings.smtp_password)
-            server.send_message(msg)
+    smtp_transport.send_with_settings(msg, settings)

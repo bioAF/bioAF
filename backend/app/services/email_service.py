@@ -1,5 +1,4 @@
 import logging
-import smtplib
 import time
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -8,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.services import smtp_transport
 from app.models.organization import Organization
 
 logger = logging.getLogger("bioaf.email")
@@ -81,17 +81,7 @@ class EmailService:
 
         for attempt in range(2):
             try:
-                encryption = getattr(settings, "smtp_encryption", "starttls")
-                if encryption == "ssl":
-                    with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=10) as server:
-                        server.login(settings.smtp_username, settings.smtp_password)
-                        server.send_message(msg)
-                else:
-                    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as server:
-                        if encryption == "starttls":
-                            server.starttls()
-                        server.login(settings.smtp_username, settings.smtp_password)
-                        server.send_message(msg)
+                smtp_transport.send_with_settings(msg, settings)
                 logger.info("Email sent to %s: %s", to, subject)
                 return True
             except Exception as e:

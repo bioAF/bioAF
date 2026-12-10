@@ -5576,6 +5576,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_smtp_tls_verification.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_snapshots.py": {
    "category": "real_commit",
    "evidence": [
