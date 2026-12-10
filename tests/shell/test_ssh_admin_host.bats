@@ -57,7 +57,7 @@ teardown_file() {
     [[ "$output" == *BIOAF_ADMIN_POLICY=applied* ]] || { echo "$output"; return 1; }
 }
 
-@test "this workstation's OpenSSH reaches the host with a hybrid key exchange and the pinned host key" {
+@test "this workstation's OpenSSH reaches the host with the key exchange its version prefers and the pinned host key" {
     local work="$CRYPTO_WORK/client"
     mkdir -p "$work" && cp "$CRYPTO_ADMIN_KEYS/admin_ed25519" "$work/id" && chmod 600 "$work/id"
     run crypto_deadline 60 python3 -I "$REPO/scripts/security/crypto_diagnostics.py" --ssh-target "127.0.0.1:$CRYPTO_HOST_PORT" \
@@ -65,11 +65,18 @@ teardown_file() {
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     printf '%s' "$output" | python3 -c 'import json, re, sys
 o = [o for o in json.load(sys.stdin)["observations"] if o["kind"] == "ssh"][0]
-assert o["status"] == "hybrid_observed" and o["trust"] == "verified" and o["authenticated"], o
+assert o["trust"] == "verified" and o["authenticated"], o
 version = re.match(r"OpenSSH_(\d+)\.(\d+)", o["client"]["version"])
-# OpenSSH 9.9 and later offer ML-KEM first; this host offers it, so those clients must negotiate it.
-if version and (int(version.group(1)), int(version.group(2))) >= (9, 9):
+assert version, o
+release = (int(version.group(1)), int(version.group(2)))
+# This host offers ML-KEM and SNTRUP. OpenSSH 10.0 made ML-KEM the default; 9.0-9.9 prefer SNTRUP (9.9 offers ML-KEM
+# without preferring it); older clients prefer curve25519.
+if release >= (10, 0):
     assert o["kex"] == "mlkem768x25519-sha256", o
+elif release >= (9, 0):
+    assert o["status"] == "hybrid_observed", o
+else:
+    assert o["status"] == "classical_observed", o
 print("workstation", o["client"]["version"], o["kex"])'
 }
 

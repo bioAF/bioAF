@@ -4,7 +4,7 @@ What each SSH connection bioAF makes or manages negotiates, how to check it, and
 images. The key exchange protects recorded traffic from future decryption; it does not change who is trusted.
 Host keys, user keys and their fingerprints are unchanged, and every path keeps its existing host verification.
 
-The post-quantum hybrid groups are `mlkem768x25519-sha256` (ML-KEM, standardized, OpenSSH 9.9 and later) and
+The post-quantum hybrid groups are `mlkem768x25519-sha256` (ML-KEM, standardized; offered from OpenSSH 9.9, the default from 10.0) and
 `sntrup761x25519-sha512` (Streamlined NTRU Prime, OpenSSH 9.0 and later). `curve25519-sha256` is classical. The
 SSH identity keys (Ed25519 host and sync keys, RSA-4096 scientist keys, Ed25519 administrator keys) are classical
 signatures in every case; that is separate follow-on work.
@@ -19,7 +19,7 @@ signatures in every case; that is separate follow-on work.
 | Git clone from an existing (22.04) Work Node | OpenSSH 8.9 | Your Git server | `curve25519-sha256`, even if the server offers SNTRUP |
 | Git from Jupyter and RStudio sessions | Notebook image (Ubuntu 26.04, OpenSSH 10.2) | Your Git server | ML-KEM when the server offers it |
 | Custom-pipeline clone and notebook autocommit | Pinned `alpine/git` (OpenSSH 10.6) | Your Git server | ML-KEM when the server offers it |
-| Administrator to an Ubuntu 26.04 host | Your workstation's OpenSSH | OpenSSH 10.2 | ML-KEM from OpenSSH 9.9+, SNTRUP from 9.0-9.8, classical from older clients |
+| Administrator to an Ubuntu 26.04 host | Your workstation's OpenSSH | OpenSSH 10.2 | ML-KEM from OpenSSH 10.0+, SNTRUP from 9.0-9.9, classical from older clients |
 
 The backend's AsyncSSH has no SNTRUP (that would need liboqs, which bioAF does not install). A server that offers
 only SNTRUP is refused rather than weakened; no bioAF-managed server is configured that way. bioAF sets no SSH key

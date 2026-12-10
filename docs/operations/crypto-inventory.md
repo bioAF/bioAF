@@ -58,7 +58,7 @@ path remain unmeasured live.
   Work Node negotiate ML-KEM with an OpenSSH 10.0 Git server; a 22.04 Work Node negotiates `curve25519-sha256` even
   though the server offers SNTRUP (OpenSSH 8.9 prefers curve25519). Strict host verification refuses a wrong key.
 - Administrator SSH (`tests/shell/test_ssh_admin_host.bats`): an Ubuntu 26.04 host with the installer's policy
-  negotiates ML-KEM with OpenSSH 9.9+ clients (macOS OpenSSH 10.2p1, Ubuntu 26.04), SNTRUP with Ubuntu 24.04, and
+  negotiates ML-KEM with OpenSSH 10.0+ clients (macOS OpenSSH 10.2p1, Ubuntu 26.04), SNTRUP with Ubuntu 24.04, and
   `curve25519-sha256` with Ubuntu 22.04 clients.
 
 ## Ingress and internal hops
@@ -114,7 +114,7 @@ path remain unmeasured live.
 
 | ID | Path | Data | Owner | Mechanism today | Trust boundary | Evidence | Next action |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| SSH-01 | Administrator OpenSSH to the VM | Full host access | `installer/ssh_access.sh` | KEX library default (client and Ubuntu sshd, not configured by bioAF); Ed25519 administrator key; public key only | Laptop to VM | fixture (26.04 host): ML-KEM from OpenSSH 9.9+ clients, SNTRUP from 24.04, classical from 22.04 clients; live unmeasured | Workstation clients older than OpenSSH 9.0 stay classical (operator upgrade); live observation on a designated Installation pending |
+| SSH-01 | Administrator OpenSSH to the VM | Full host access | `installer/ssh_access.sh` | KEX library default (client and Ubuntu sshd, not configured by bioAF); Ed25519 administrator key; public key only | Laptop to VM | fixture (26.04 host): ML-KEM from OpenSSH 10.0+ clients, SNTRUP from 9.0-9.9 clients such as 24.04, classical from 22.04 clients; live unmeasured | Workstation clients older than OpenSSH 9.0 stay classical (operator upgrade); live observation on a designated Installation pending |
 | SSH-02 | Recovery probe through IAP (GCP) or EC2 Instance Connect (AWS) | Host access | `installer/ssh_access.sh` | Throwaway Ed25519 key; host keys checked | Laptop to VM via provider | source | Step 03 |
 | SSH-03 | Installer bootstrap SSH (GCP `gcloud` RSA-4096 key; AWS provider-generated key pair) | Host access | `install-gcp.sh`, `install-aws.sh` | KEX library default; AWS first contact is trust-on-first-use (F-06) | Laptop to VM | source | Step 03 |
 | SSH-04 | Backend (AsyncSSH) to Work Node `bioaf-sync` | Stop-time save, liveness | `backend/app/adapters/work_nodes/node_ssh.py` | KEX AsyncSSH default (pyca ML-KEM first); per-launch Ed25519 client and host keys, host key pinned | VM to Work Node | fixture: ML-KEM to 26.04 images, classical to 22.04 images; live unmeasured | New Work Node images use Ubuntu 26.04 (step 03); existing 22.04 images stay classical until the environment is rebuilt; live observation with `app.cli.ssh_transport_probe work-node` pending |

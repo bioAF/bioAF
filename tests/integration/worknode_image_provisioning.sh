@@ -29,7 +29,16 @@ source "$REPO/tests/shell/crypto_fixture.bash"
 # shellcheck disable=SC2034  # read by crypto_fixture.bash
 CRYPTO_IMAGES_DIR="$REPO/tests/shell/fixtures/crypto/images"
 crypto_fixture_begin
-trap 'crypto_fixture_end || echo "CLEANUP FAILED for run $CRYPTO_RUN_ID" >&2' EXIT
+# A run whose cleanup cannot be verified fails, whatever its checks found.
+finish() {
+    local status=$?
+    if ! crypto_fixture_end; then
+        echo "CLEANUP FAILED for run $CRYPTO_RUN_ID" >&2
+        status=1
+    fi
+    exit "$status"
+}
+trap finish EXIT
 crypto_require_images ubuntu-26.04
 
 ENV_NAME="$(sed -n 's/^name:[[:space:]]*//p' "$ENV_FILE" | head -1)"
