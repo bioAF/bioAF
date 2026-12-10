@@ -47,7 +47,13 @@ path remain unmeasured live.
 - SSH: Debian OpenSSH 10.0p1 client and server negotiate `mlkem768x25519-sha256` by default and `curve25519-sha256`
   when the server is limited to it, on authenticated connections with a pinned host key (fixture).
 - The backend base image (Python 3.12, OpenSSL 3.5.9) and the frontend (Node, OpenSSL 3.5.9) link libraries that
-  support ML-KEM. Python 3.12 cannot report a negotiated group, so backend connections stay unmeasured.
+  support ML-KEM. Python 3.12 cannot report a negotiated group itself; the collector's passive observer
+  (`--observe-container`, step 04c) reads it from the connection instead.
+- Kubernetes API clients from the built backend image (step 04c; `tests/shell/test_cluster_transport_observed.bats`):
+  REST (urllib3), pod exec (websocket-client), gateway pod-proxy HTTP (httpx) and WebSocket (websockets), each
+  observed on its own connection, negotiate `X25519MLKEM768` with a hybrid-preferring API server stand-in (Python
+  OpenSSL, not Go) and `secp256r1` after a HelloRetryRequest with a classical-only one. A certificate from another
+  authority or for another name is refused by every transport.
 - SSH from the built backend image (step 03; `tests/shell/test_ssh_backend_transport.bats`): AsyncSSH 2.24.2 with
   cryptography 50.0.2 is ML-KEM capable through pyca (no SNTRUP). Against OpenSSH 10.0 it negotiates
   `mlkem768x25519-sha256`, including after a rekey; a curve25519-only server is classical; an SNTRUP-only server is
@@ -73,7 +79,7 @@ path remain unmeasured live.
 | TLS-04 | nginx to backend `:8000`, frontend `:3000`, notebook gateway `:8001` | All proxied traffic | `docker/docker-compose.yml` | Plaintext HTTP on the Compose network; shared edge token header | Inside the VM | source | Record as internal plaintext hop; ingress protection is not end-to-end |
 | TLS-05 | Backend, gateway and backend-init to PostgreSQL `db:5432` | Entire database | `backend/app/database.py`, Compose | No TLS configured; password authentication | Inside the VM (port not published) | source | Internal plaintext hop; no change planned in this tranche |
 | TLS-06 | certbot (pinned container) to Let's Encrypt ACME | Certificate issuance | `installer/tls.sh` | HTTPS, certbot library defaults; certificate key type is certbot's default | Public internet | unmeasured | Record actual key type from the live leaf (SIG-01) |
-| TLS-07 | Notebook gateway to Kubernetes API `pods/<pod>:<port>/proxy`, then API server to pod | Notebook traffic, Jupyter token header | `backend/app/notebook_gateway/transport.py` | HTTPS/WSS to the API server with the cluster CA (Python OpenSSL 3.5.9, library default groups); API server to pod is plain HTTP by Kubernetes semantics | VM to managed control plane; control plane to pod network | source | Step 04 (cluster transport) |
+| TLS-07 | Notebook gateway to Kubernetes API `pods/<pod>:<port>/proxy`, then API server to pod | Notebook traffic, Jupyter token header | `backend/app/notebook_gateway/transport.py` | HTTPS (httpx) and WSS (websockets) to the API server with the cluster CA (Python OpenSSL 3.5.10, library default groups, X25519MLKEM768 offered first); API server to pod is plain HTTP by Kubernetes semantics | VM to managed control plane; control plane to pod network | fixture: both transports negotiate X25519MLKEM768 with a hybrid-preferring stand-in and secp256r1 after a retry with a classical-only one; wrong CA or name refused; GKE/EKS live unmeasured | Step 04c: observe the gateway while a notebook opens on GKE and EKS (live pending); API-server-to-pod plaintext stays a documented limitation |
 
 ## Storage, cloud and workload clients
 
@@ -81,7 +87,7 @@ path remain unmeasured live.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | TLS-08 | Browser direct to GCS / S3 with signed URLs | Research data uploads and downloads | `backend/app/adapters/storage/` | Browser TLS to the provider; URL signed by SIG-02 / SYM-04 | Public internet to provider | unmeasured | Step 04: browser-to-object-store observation; provider limits |
 | TLS-09 | Backend to GCS (google-cloud-storage, requests) and S3 (boto3) | Research data, metadata | `backend/app/adapters/storage/` | TLS via Python OpenSSL 3.5.9, library default groups; OAuth bearer or SigV4 | VM to provider | capability | Step 04 |
-| TLS-10 | Backend to GKE / EKS API (kubernetes client) | Workload control, bearer token | `backend/app/adapters/kubernetes/`, `cluster_auth/` | TLS with the cluster CA; OAuth access token (GKE) or presigned STS token (EKS) | VM to managed control plane | capability | Step 04 |
+| TLS-10 | Backend to GKE / EKS API (kubernetes client) | Workload control, bearer token | `backend/app/adapters/kubernetes/`, `cluster_auth/` | TLS with the cluster CA (Python OpenSSL 3.5.10, X25519MLKEM768 offered first); REST via urllib3, pod exec via websocket-client; OAuth access token (GKE) or presigned STS token (EKS) | VM to managed control plane | fixture: REST and exec negotiate X25519MLKEM768 with a hybrid-preferring stand-in and secp256r1 after a retry with a classical-only one; wrong CA or name refused; GKE/EKS live unmeasured | Step 04c: probe in installation mode under observation on GKE and EKS (live pending) |
 | TLS-11 | Backend to cloud control-plane APIs (Compute, IAM, Secret Manager, Pub/Sub over gRPC with bundled BoringSSL; Cloud Build, ECR, CodeBuild, EC2 over REST) | Infrastructure control, secrets | `backend/app/adapters/` | TLS library defaults; gRPC uses its own TLS library | VM to provider | source | Step 04: per-client runtime identity |
 | TLS-12 | Terraform and Packer (Go) to cloud APIs and state buckets | Infrastructure state | `backend/app/services/terraform_executor.py` | Go crypto/tls defaults | VM to provider | source | Step 04 |
 | TLS-13 | Workload storage clients: pipeline stage containers (`google/cloud-sdk`, `amazon/aws-cli`), Nextflow with Fusion, notebook gcsfuse mounts, Work Node `gsutil` / `aws s3` | Research data | `backend/app/adapters/storage/`, `compute/`, `work_nodes/` | TLS library defaults of each image | Cluster or Work Node to provider | unmeasured | Step 04; custom workload images need explicit support limits |

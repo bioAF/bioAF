@@ -137,6 +137,74 @@ Ubuntu 22.04's OpenSSH 8.9 lists curve25519 first and negotiates classical even 
 The collector observes OpenSSH clients only. For the backend's own SSH to Work Nodes (AsyncSSH), use
 `python -m app.cli.ssh_transport_probe` in the backend container; see [SSH key exchange](ssh-key-exchange.md).
 
+## Observing a service's own TLS connections
+
+The TLS client options above measure the probe's connection, not what a bioAF service negotiates. To see what a
+running container's own clients actually negotiate with a peer (for example the backend or notebook gateway to the
+Kubernetes API server), observe that container passively while the operation happens:
+
+| Option | Meaning |
+| --- | --- |
+| `--observe-container NAME` | The running container whose connections are observed (name or ID). |
+| `--observe-peer HOST:PORT` | Only connections to this peer are reported. The name is resolved inside the container's own network namespace. |
+| `--observe-seconds N` | How long to watch, 1-120 (default 30). |
+| `--operation-ref REF` | A short label for what you did during the window (letters, digits, `.`, `_`, `-`). Recorded in the report. |
+| `--allow-build` | Allow building the observer image (fetches Debian's tshark package) if it is not already present. |
+| `--allow-pull` | Allow pulling the approved probe image the observer is built from. |
+
+How it works: the observer image is the approved probe image plus Debian's `tshark` at an exact version. One
+container joins the target's network namespace with only the `NET_RAW` capability (non-promiscuous capture,
+read-only filesystem, no new privileges) and streams packets for the peer's port to a second container that has no
+network, no capabilities and no root, which decodes the TLS handshakes. Nothing is written to disk: no packet
+capture, key log, header or payload is kept. The target container is not changed, restarted or given any
+privilege. Both observer containers are removed when the run ends, fails, times out or is interrupted.
+
+When the collector prints `perform the operation now`, do the operation (open the notebook, run the probe below).
+Each connection to the peer during the window is reported separately, oldest first:
+
+- `group`: the key-establishment group of the final ServerHello (TLS 1.3); `hello_retry`/`retry_group` when the
+  server first asked for a different share; `client_offered_key_shares`: what the client sent first.
+- `client_outcome`: `continued` (the client sent encrypted records and no alert) or `refused` (it sent an alert).
+  Some clients (Python asyncio: httpx, websockets) close without an alert when they refuse a certificate; those
+  connections are `unknown`, never established.
+- `status`: `hybrid_observed`, `classical_observed`, `not_established` (refused) or `unknown` (TLS 1.2, a
+  pre-standard Kyber group, nothing seen, or no sign the client went on). `none_seen` for the whole observation
+  means no connection to that peer happened in the window. Unknown, refused and empty windows make the run partial.
+
+A group alone never proves the certificate verified. Pair each observation with the operation's own result (the
+probe's `outcome`, or the notebook opening).
+
+### Kubernetes API connections (backend and notebook gateway)
+
+The backend's Kubernetes REST and pod-exec clients, and the gateway's pod-proxy HTTP and WebSocket clients, are four
+different TLS clients. Measure each on its own connection:
+
+```bash
+# On the server, from the checkout (~/bioAF).
+dc="docker compose -f docker/docker-compose.yml --env-file docker/.env"
+# The API server endpoint the backend uses is the probe's "target":
+$dc exec backend python -m app.cli.cluster_transport_probe rest --installation
+api=203.0.113.20:443   # the "target" printed above
+
+# Backend REST and exec: observe the backend container while the probe uses the Installation's own cluster
+# client (exec needs a running notebook session of yours: organization and session IDs from Notebooks).
+python3 scripts/security/crypto_diagnostics.py --observe-container "$($dc ps -q backend)" --observe-peer "$api" \
+    --observe-seconds 40 --operation-ref backend-rest-exec --allow-pull --allow-build --output ~/k8s-backend.json &
+# when it prints "perform the operation now":
+$dc exec backend python -m app.cli.cluster_transport_probe all --installation --organization-id 1 --session-id 42
+wait
+
+# Gateway HTTP and WebSocket: observe the notebook gateway while you open that notebook in the browser.
+python3 scripts/security/crypto_diagnostics.py --observe-container "$($dc ps -q notebook-gateway)" \
+    --observe-peer "$api" --observe-seconds 60 --operation-ref gateway-open-notebook --output ~/k8s-gateway.json
+```
+
+The probe prints one JSON document with each transport's outcome (`ok`, `tls_failed`, `unauthorized`, `unreachable`,
+`timeout`, `protocol_error`, `session_not_found`, `session_not_running`) and no token, header or body. The probe runs
+REST then exec, so the backend observation's connections appear in that order. The gateway opens several
+connections while a notebook loads; each is listed. Observing during other activity can add connections; use a
+quiet moment and say so in `--operation-ref`.
+
 ## The container probe
 
 The probe image is found only by the local image identities the reviewed `docker/image-inputs.json` approves
