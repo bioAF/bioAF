@@ -584,11 +584,11 @@ async def _upload_vm_build_context(
 
     buf.seek(0)
     safe_name = _safe_image_name(env_name)
-    object_path = f"builds/{safe_name}/v{version.version_number}/work_node_ami.tar.gz"
+    object_path = f"builds/{safe_name}/v{version.version_number}/work_node_image.tar.gz"
     adapter = get_storage_adapter()
     context_uri = adapter.build_uri(working_bucket, object_path)
     await upload_build_context(context_uri, buf)
-    logger.info("Uploaded AMI build context to %s", context_uri)
+    logger.info("Uploaded Work Node image build context to %s", context_uri)
 
     return object_path
 
