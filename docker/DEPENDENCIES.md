@@ -75,6 +75,16 @@ recorded pin. Dependabot also proposes Dockerfile and Compose updates; such a pu
 the upstream release notes and changelog, run the image builds and smoke checks, and record the evidence in the pull
 request.
 
+### Diagnostics observer image
+
+The cryptography diagnostics' passive TLS observer (`scripts/security/tls_observer.py`,
+[crypto-diagnostics.md](../docs/operations/crypto-diagnostics.md)) is not a service image and is never published. It
+is built on the operator's host, only with `--allow-build`, `FROM` the `tls-probe-client` reference recorded here (by
+digest) plus Debian's `tshark` and `wireshark-common` at exactly `TSHARK_VERSION` in that module (signed Debian
+archive). A Debian point release that withdraws that version makes the build fail rather than take another one:
+update `TSHARK_VERSION`, rerun `tests/shell/test_tls_observer_container.bats` and
+`tests/shell/test_cluster_transport_observed.bats`, and record the new version in the pull request.
+
 ### Distribution packages in service images
 
 A pinned base digest freezes its Debian or Alpine packages at the base's build date. The backend application stage
