@@ -174,10 +174,10 @@
     },
     {
       "name": "node-24-alpine",
-      "reference": "node:24.22.3-alpine3.24@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5",
-      "amd64_digest": "sha256:d8d97e479cdc64f052f81f129362168717c59783ade8dcc1abd22e1cca8dbd7c",
+      "reference": "node:24.24.0-alpine3.24@sha256:0a86784c21bbebb1d901d01fcfb06659da580c0d7e81a712d93e4fa2fb3a89f0",
+      "amd64_digest": "sha256:87993125b8cd7eb49d7e75b257f0070f652111199a624f561e199f742eb21e6d",
       "source_owner": "Docker Official Images (node)",
-      "version": "Node.js 24.22.3 LTS, Alpine 3.24",
+      "version": "Node.js 24.24.0 LTS, Alpine 3.24",
       "kind": "base",
       "consumers": [
         "docker/Dockerfile.frontend"
