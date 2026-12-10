@@ -279,15 +279,28 @@ aws_iam_owned_ec2() {
 # aws_iam_tag_resources REGION ID ARN...
 #     Tag up to 20 ARNs with the ownership tag. TagResources reports per-resource failures in
 #     FailedResourcesMap with a successful exit, so any entry there is a failure: it is printed and
-#     the call fails, and the caller stops before the old app permissions are removed.
+#     the call fails, and the caller stops before the old app permissions are removed. The one
+#     exception is a resource that no longer exists (an error code ending in .NotFound): the tagging
+#     index keeps listing short-lived resources (Packer builders, node volumes) after they are
+#     deleted, and a deleted resource needs no tag. Those are reported and skipped.
 aws_iam_tag_resources() {
-    local r="$1" id="$2" failed
+    local r="$1" id="$2" failed gone real
     shift 2
     failed="$(aws resourcegroupstaggingapi tag-resources --region "$r" --resource-arn-list "$@" \
         --tags "bioaf:installation=${id}" --query 'FailedResourcesMap' --output json)" || return 1
     case "$(printf '%s' "$failed" | tr -d ' \t\r\n')" in
         "" | "{}" | "null") return 0 ;;
     esac
+    # One "ARN<TAB>ErrorCode" line per failed resource (the CLI prints one key or field per line).
+    gone="$(printf '%s\n' "$failed" | awk '
+        /^    "[^"]+": \{/ { arn = $0; sub(/^    "/, "", arn); sub(/": \{.*/, "", arn) }
+        /"ErrorCode": / { code = $0; sub(/.*"ErrorCode": "/, "", code); sub(/".*/, "", code); print arn "\t" code }')"
+    real="$(printf '%s\n' "$gone" | awk -F '\t' 'NF && $2 !~ /\.NotFound$/')"
+    if [ -z "$real" ] && [ -n "$gone" ]; then
+        echo "  These resources no longer exist, so they need no tag:" >&2
+        printf '%s\n' "$gone" | awk -F '\t' '{ print "    " $1 " (" $2 ")" }' >&2
+        return 0
+    fi
     echo "  These resources were not tagged, so nothing else was changed:" >&2
     printf '%s\n' "$failed" | sed 's/^/    /' >&2
     return 1

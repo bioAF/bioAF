@@ -76,7 +76,12 @@ case "$*" in
     *"iam list-role-tags --role-name bioaf-ops-made"*) echo 0 ;;
     *"iam list-role-tags"*) echo 1 ;;
     *"resourcegroupstaggingapi tag-resources"*) if [ "${FAKE_TAG_FAIL:-0}" = 1 ]; then
-        printf '{\n    "arn:aws:ec2:us-west-1:123456789012:subnet/subnet-c": {"StatusCode": 403, "ErrorCode": "AccessDeniedException", "ErrorMessage": "not authorized"}\n}\n'
+        printf '{\n    "arn:aws:ec2:us-west-1:123456789012:subnet/subnet-c": {\n        "StatusCode": 403,\n        "ErrorCode": "AccessDeniedException",\n        "ErrorMessage": "not authorized"\n    }'
+        [ "${FAKE_TAG_GONE:-0}" = 1 ] && printf ',\n    "arn:aws:ec2:us-west-1:123456789012:volume/vol-gone": {\n        "StatusCode": 400,\n        "ErrorCode": "InvalidVolume.NotFound",\n        "ErrorMessage": "The volume '"'"'vol-gone'"'"' does not exist."\n    }'
+        printf '\n}\n'
+        elif [ "${FAKE_TAG_GONE:-0}" = 1 ]; then
+        # The shape AWS returned (us-west-1, 2026-12-10) for resources the tagging index still listed after deletion.
+        printf '{\n    "arn:aws:ec2:us-west-1:123456789012:network-interface/eni-gone": {\n        "StatusCode": 400,\n        "ErrorCode": "InvalidNetworkInterfaceID.NotFound",\n        "ErrorMessage": "The networkInterface ID '"'"'eni-gone'"'"' does not exist"\n    },\n    "arn:aws:ec2:us-west-1:123456789012:volume/vol-gone": {\n        "StatusCode": 400,\n        "ErrorCode": "InvalidVolume.NotFound",\n        "ErrorMessage": "The volume '"'"'vol-gone'"'"' does not exist."\n    }\n}\n'
         else echo '{}'; fi ;;
     *"resourcegroupstaggingapi get-resources"*managed_by*) printf 'arn:aws:ec2:us-west-1:123456789012:vpc/vpc-c\tarn:aws:ec2:us-west-1:123456789012:subnet/subnet-c\n' ;;
     *"resourcegroupstaggingapi get-resources"*bioaf-managed*) printf 'arn:aws:ec2:us-west-1::image/ami-w\n' ;;
@@ -193,6 +198,24 @@ app_policies=(bioaf-app-access-core bioaf-app-access-control bioaf-app-access-ro
     [ -z "$(calls 'iam put-role')" ]
     [ -z "$(calls 'iam create-policy')" ]
     [ -z "$(calls 'iam attach-role-policy')" ]
+}
+
+@test "reconcile skips resources deleted since the tagging index listed them, and still completes" {
+    answers y
+    FAKE_EXISTING=1 FAKE_TAG_GONE=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    log="$(cat "$HOME/.bioaf/install-aws.log")"
+    [[ "$log" == *"no longer exist"* && "$log" == *"eni-gone (InvalidNetworkInterfaceID.NotFound)"* ]] || { echo "$log"; return 1; }
+    [[ "$log" == *"vol-gone (InvalidVolume.NotFound)"* ]]
+    [ -n "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
+}
+
+@test "a real tagging failure still stops reconcile even when other listed resources are gone" {
+    answers y
+    FAKE_EXISTING=1 FAKE_TAG_FAIL=1 FAKE_TAG_GONE=1 run bash "$REPO/install-aws.sh" --reconcile-permissions </dev/null
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"AccessDeniedException"* ]]
+    [ -z "$(calls 'iam attach-role-policy --role-name bioaf-app')" ]
 }
 
 @test "reconcile stops before replacing the app policy when any resource failed to tag" {
