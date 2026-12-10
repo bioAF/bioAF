@@ -7,7 +7,10 @@
 # pod runs it (root, the image's own environment) in the pinned notebook base image (notebook_runtime
 # NOTEBOOK_BASE_IMAGE, the scipy-notebook pin in docker/image-inputs.json) against a Debian OpenSSH 10.0p1 Git
 # server, with the final `exec rserver` replaced by `true` (RStudio is added by bioAF's image build, not the base).
-# Then the session user clones interactively, as a scientist would in the RStudio terminal.
+# The script's final step is replaced by a marker, so the run shows whether RStudio would have started. Then the
+# session user clones interactively, as a scientist would in the RStudio terminal. Finally the git-autocommit
+# sidecar's own script runs in its pinned image on the same home volume, as root as in the pod, with `sleep` and
+# `date +%s` shims so its 15-minute save interval passes at once; the Git server shows whether a push arrived.
 #
 # Reported: whether the startup clone used the user's key and the pinned server key, and the key exchange the Git
 # server logged for each connection. The base image is large (about 1.5 GB) and is removed afterwards unless it was
@@ -87,10 +90,17 @@ assert main.get("securityContext", {}).get("runAsUser") == 0, main.get("security
 script = main["command"][2]
 head, sep, _ = script.rpartition("exec /usr/lib/rstudio-server/bin/rserver")
 assert sep, "startup script shape changed"
-open("/k/startup.sh", "w").write(head + "true\n")
+open("/k/startup.sh", "w").write(head + "echo REACHED_RSERVER_START\n")
+sidecar = next(c for c in manifest["spec"]["containers"] if c["name"] == "git-autocommit")
+open("/k/autocommit.sh", "w").write(sidecar["command"][2] + "\n")
+open("/k/autocommit.image", "w").write(sidecar["image"] + "\n")
 '
 
 net="$(crypto_network nbgit)"
+# The session home, shared by the notebook container and its sidecar as the pod's home volume is.
+mapfile -t volume_labels < <(crypto_labels)
+home="nbhome-$CRYPTO_RUN_ID"
+docker volume create "${volume_labels[@]}" "$home" >/dev/null
 git_server="$(crypto_run -d --network "$net" --network-alias gitserver.test -v "$keys:/k:ro" "$server" sh -c '
     install -m 600 /k/host /etc/ssh/fixture_host
     mkdir -p /srv && git init -q --bare /srv/repo.git && git init -q /tmp/w && cd /tmp/w &&
@@ -109,14 +119,32 @@ printf '\n=== notebook image %s\n' "$NOTEBOOK_IMAGE"
 before_kex="$(kex_lines | wc -l | tr -d ' ')"
 before_auth="$(accepted)"
 # shellcheck disable=SC2016  # runs inside the container
-crypto_deadline 300 crypto_run --rm --user 0 --network "$net" -v "$keys:/k:ro" --entrypoint /bin/bash "$NOTEBOOK_IMAGE" -c '
+crypto_deadline 300 crypto_run --rm --user 0 --network "$net" -v "$keys:/k:ro" -v "$home:/home/jovyan" \
+    --entrypoint /bin/bash "$NOTEBOOK_IMAGE" -c '
     ssh -V 2>&1
-    sh -c "$(cat /k/startup.sh)" > /tmp/startup.log 2>&1 || true
+    sh -c "$(cat /k/startup.sh)" > /tmp/startup.log 2>&1
+    echo "startup_exit=$?"
+    grep -q REACHED_RSERVER_START /tmp/startup.log && echo "rserver_start=reached" || echo "rserver_start=not_reached"
     if [ -f /home/jovyan/notebooks/README ]; then echo "startup_clone=cloned"; else echo "startup_clone=not_cloned"; fi
     # The session user, as in the RStudio terminal.
     su - scientist -c "git clone -q ssh://git@gitserver.test:2222/srv/repo.git /tmp/interactive && cat /tmp/interactive/README" \
         > /tmp/interactive.log 2>&1 && echo "interactive_clone=cloned" || { echo "interactive_clone=failed"; tail -5 /tmp/interactive.log; }
+    # A notebook edit for the sidecar to save, if the startup left a repository.
+    if [ -d /home/jovyan/notebooks/.git ]; then echo edit > /home/jovyan/notebooks/analysis.txt; echo "notebooks_repo=present"; else echo "notebooks_repo=absent"; fi
 '
+printf '\n=== autocommit sidecar %s\n' "$(cat "$keys/autocommit.image")"
+mkdir -p "$keys/shim"
+printf '#!/bin/sh\nexit 0\n' > "$keys/shim/sleep"
+printf '#!/bin/sh\nif [ "$1" = "+%%s" ]; then n=$(cat /tmp/clock 2>/dev/null || echo 0); echo $((n)); echo $((n + 1000)) > /tmp/clock; else exec /bin/date "$@"; fi\n' > "$keys/shim/date"
+chmod 0755 "$keys/shim/sleep" "$keys/shim/date"
+crypto_deadline 60 crypto_run --rm --user 0 --network "$net" -v "$keys:/k:ro" -v "$home:/home/jovyan" \
+    -e PATH=/k/shim:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --entrypoint /bin/sh \
+    "$(cat "$keys/autocommit.image")" -c 'timeout 20 sh /k/autocommit.sh > /tmp/sidecar.log 2>&1; tail -5 /tmp/sidecar.log' || true
+if docker exec "$git_server" git --git-dir=/srv/repo.git rev-parse -q --verify refs/heads/session/42 >/dev/null 2>&1; then
+    echo "autocommit_push=arrived"
+else
+    echo "autocommit_push=none"
+fi
 echo "server_accepted_logins=$(( $(accepted) - before_auth ))"
 echo "server_kex=$(kex_lines | tail -n +"$((before_kex + 1))" | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
 echo "=== done (run $CRYPTO_RUN_ID)"
