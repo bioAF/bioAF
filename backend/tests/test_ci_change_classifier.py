@@ -272,7 +272,8 @@ def test_the_command_measures_from_the_merge_base(repo):
     done, outputs, _ = _run(repo, moved_base, head)
     assert done.returncode == 0, done.stderr
     assert outputs["mode"] == "docs", "main's own later code change must not count against the pull request"
-    assert set(json.loads(outputs["allowed_skips"])) == APPLICATION_JOBS | {"workflow-lint"}
+    # dec-sec step 05: documentation needs no transport fixtures either.
+    assert set(json.loads(outputs["allowed_skips"])) == APPLICATION_JOBS | {"workflow-lint", "crypto-fixtures"}
 
 
 @pytest.mark.parametrize(
@@ -349,3 +350,169 @@ def test_a_cheaper_mode_reports_that_tests_were_not_required(classifier):
     assert text.startswith("<!-- bioaf-coverage-report -->")
     assert "not required" in text and "docs" in text
     assert "| docs-lint | success |" in text and "| backend-test | skipped |" in text
+
+
+# ── transport fixture selection (dec-sec step 05) ──
+#
+# A second, independent decision: whether the expensive transport fixture shards (crypto-fixtures) must run. Any path
+# that can change what those fixtures exercise selects them, as does anything unmapped; only documentation, CI
+# configuration and explicitly unrelated application paths leave them out.
+
+TRANSPORT = [
+    "docker/nginx.conf",
+    "docker/docker-compose.yml",
+    "docker/Dockerfile.backend",
+    "docker/Dockerfile.frontend",
+    "docker/image-inputs.json",
+    "docker/executable-evidence/terraform.json",
+    "installer/tls.sh",
+    "installer/ssh_access.sh",
+    "install.sh",
+    "install-gcp.sh",
+    "install-aws.sh",
+    "bioaf",
+    "scripts/update-agent.sh",
+    "scripts/update_host_io.py",
+    "scripts/host_maintenance_agent.py",
+    "maintenance/bioaf_maintenance/portal.py",
+    "backend/pyproject.toml",
+    "backend/uv.lock",
+    "frontend/package.json",
+    "frontend/package-lock.json",
+    "scripts/security/crypto_diagnostics.py",
+    "scripts/security/tls_observer.py",
+    "scripts/docker_runtime.py",
+    "tests/shell/crypto_fixture.bash",
+    "tests/shell/test_tls_ingress_acceptance.bats",
+    "tests/shell/fixtures/crypto/images/tls-probe-client.ref",
+    "tests/shell/suites.json",
+    "tests/integration/first_update_from_release.sh",
+    "tests/integration/fixtures/crypto-acceptance/scenarios.json",
+    "backend/app/adapters/storage/gcs.py",
+    "backend/app/adapters/kubernetes/client.py",
+    "backend/app/adapters/work_nodes/node_ssh.py",
+    "backend/app/notebook_gateway/transport.py",
+    "backend/app/platform/ssh_transport.py",
+    "backend/app/platform/git_trust.py",
+    "backend/app/cli/ssh_transport_probe.py",
+    "backend/app/services/smtp_transport.py",
+    "backend/app/services/webhook_transport.py",
+    "backend/app/services/public_fetch.py",
+    "backend/app/services/upgrade_service.py",
+    "backend/app/services/terraform_executor.py",
+    "backend/app/services/llm_provider_clients/anthropic.py",
+    "backend/app/services/literature/openalex.py",
+    "backend/app/services/notification_channels/slack_adapter.py",
+    "backend/terraform/modules/gke/main.tf",
+    "backend/tests/test_smtp_transport.py",
+    "scripts/ci/classify_changes.py",
+    "scripts/ci/shell_suites.py",
+    "scripts/ci/bats_status.py",
+    "scripts/ci/transport_release_status.py",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    # Unmapped: anything this list does not name, including new top-level files and unknown directories.
+    "unknown-new-top-level-file",
+    "backend/app/new_module.py",
+    "newdir/x.py",
+]
+UNRELATED = [
+    "frontend/src/app/projects/page.tsx",
+    "frontend/src/components/Button.tsx",
+    "frontend/tests/components/Button.test.tsx",
+    "frontend/public/logo.png",
+    "backend/app/api/projects.py",
+    "backend/app/models/project.py",
+    "backend/app/schemas/project.py",
+    "backend/app/services/project_service.py",
+    "backend/app/services/qc/multiqc.py",
+    "backend/alembic/versions/200_x.py",
+    "backend/tests/test_project_service.py",
+    "sdk/python/bioaf/client.py",
+    "sdk/r/R/client.R",
+]
+
+
+@pytest.mark.parametrize("path", TRANSPORT)
+def test_transport_relevant_and_unmapped_paths_select_the_fixtures(classifier, path):
+    assert classifier.classify_transport([path], []).required is True
+
+
+@pytest.mark.parametrize("path", UNRELATED + DOCS + CI_CONFIG)
+def test_unrelated_documentation_and_ci_configuration_paths_leave_the_fixtures_out(classifier, path):
+    assert classifier.classify_transport([path], []).required is False
+
+
+def test_one_transport_path_selects_the_whole_pull_request(classifier):
+    result = classifier.classify_transport(["frontend/src/a.tsx", "docker/nginx.conf", "README.md"], [])
+    assert result.required is True
+    assert any("docker/nginx.conf" in r for r in result.reasons)
+    assert not any("frontend/src/a.tsx" in r for r in result.reasons)
+
+
+def test_the_ci_full_label_selects_the_fixtures(classifier):
+    result = classifier.classify_transport(["frontend/src/a.tsx"], ["ci:full"])
+    assert result.required is True and any("ci:full" in r for r in result.reasons)
+
+
+def test_an_empty_diff_selects_the_fixtures(classifier):
+    assert classifier.classify_transport([], []).required is True
+
+
+def test_the_fixtures_may_be_skipped_only_when_not_required(classifier):
+    for mode in ("full", "ci-config", "docs"):
+        assert "crypto-fixtures" not in classifier.allowed_skips(mode, transport_required=True)
+        assert "crypto-fixtures" in classifier.allowed_skips(mode, transport_required=False)
+        assert set(classifier.allowed_skips(mode)) == set(classifier.allowed_skips(mode, transport_required=True))
+
+
+def test_the_command_reports_the_transport_selection(repo):
+    base = _git(repo, "rev-parse", "HEAD")
+    head = _commit(repo, {"docker/nginx.conf": "events {}\n"}, "nginx")
+    done, outputs, summary = _run(repo, base, head)
+    assert done.returncode == 0, done.stderr
+    assert outputs["transport_required"] == "true"
+    assert "crypto-fixtures" not in json.loads(outputs["allowed_skips"])
+    assert "docker/nginx.conf" in summary and "transport" in summary.lower()
+
+
+def test_the_command_skips_the_fixtures_for_an_unrelated_full_change(repo):
+    base = _git(repo, "rev-parse", "HEAD")
+    head = _commit(repo, {"frontend/src/app/page.tsx": "export {}\n"}, "ui")
+    done, outputs, _ = _run(repo, base, head)
+    assert done.returncode == 0, done.stderr
+    assert outputs["mode"] == "full"
+    assert outputs["transport_required"] == "false"
+    assert json.loads(outputs["allowed_skips"]) == ["crypto-fixtures"]
+
+
+def test_the_command_skips_the_fixtures_for_documentation(repo):
+    base = _git(repo, "rev-parse", "HEAD")
+    head = _commit(repo, {"docs/new.md": "n\n"}, "docs")
+    _, outputs, _ = _run(repo, base, head)
+    assert outputs["transport_required"] == "false"
+    assert "crypto-fixtures" in json.loads(outputs["allowed_skips"])
+
+
+def test_a_rename_out_of_a_transport_path_selects_the_fixtures(repo):
+    _commit(repo, {"backend/app/platform/git_trust.py": "x = 1\n"}, "add")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "backend/app/services").mkdir(parents=True)
+    _git(repo, "mv", "backend/app/platform/git_trust.py", "backend/app/services/project_service.py")
+    head = _commit(repo, {}, "move")
+    _, outputs, _ = _run(repo, base, head)
+    assert outputs["transport_required"] == "true"
+
+
+def test_the_label_selects_the_fixtures_through_the_event(repo):
+    base = _git(repo, "rev-parse", "HEAD")
+    head = _commit(repo, {"README.md": "g\n"}, "docs")
+    _, outputs, _ = _run(repo, base, head, labels=["ci:full"])
+    assert outputs["transport_required"] == "true"
+
+
+@pytest.mark.parametrize("bad", ["0" * 40, "not-a-ref"])
+def test_a_failed_classification_writes_no_transport_selection(repo, bad):
+    head = _git(repo, "rev-parse", "HEAD")
+    done, outputs, _ = _run(repo, bad, head)
+    assert done.returncode != 0 and "transport_required" not in outputs
