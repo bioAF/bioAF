@@ -1,0 +1,22 @@
+{
+  "about": "SHA-256 of the generated acceptance inputs and expected outputs (generate.py). A run compares returned bytes with these.",
+  "files": {
+    "transfer-1mib.bin": {
+      "bytes": 1048576,
+      "sha256": "e96b9570d7b10497711d42911220c503e95b19e6e943f0fcebae30d5064707bd"
+    },
+    "transfer-16mib.bin": {
+      "bytes": 16777216,
+      "sha256": "cec14ff8cd9e22a783bbd3dc905d459dfc8fc0b98e4bd4bae2da72ca750f5fb3"
+    },
+    "s2-output.txt": {
+      "bytes": 3,
+      "sha256": "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0"
+    },
+    "s3-output.txt": {
+      "bytes": 3,
+      "sha256": "6e2ae11dad0616f66bbb2b6e6556f580bb987fd911d7132aa6bee2bfc7cc7b52"
+    }
+  },
+  "pipeline_output": "1048576 e96b9570d7b10497711d42911220c503e95b19e6e943f0fcebae30d5064707bd\n"
+}
