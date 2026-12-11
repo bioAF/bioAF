@@ -28,6 +28,17 @@ SCRIPT = REPO / "scripts" / "security" / "transport_acceptance.py"
 SCENARIOS = REPO / "tests" / "integration" / "fixtures" / "crypto-acceptance" / "scenarios.json"
 REV = "a" * 40
 IMAGES = {"bioaf-backend": "sha256:" + "1" * 64, "bioaf-frontend": "sha256:" + "2" * 64}
+# Each target names the peer every observation role must show: host:port, or a host key fingerprint for the
+# product's own Work Node probe.
+PEERS = {
+    "application": "app.example:443",
+    "notebook": "app.example:8443",
+    "storage": "storage.example:443",
+    "cluster_api": "10.0.0.1:443",
+    "git": "github.com:22",
+    "work_node": "10.1.0.5:22",
+    "work_node_host_key": "SHA256:" + "A" * 43,
+}
 
 WORKSHEET = {
     "schema": "bioaf-transport-acceptance-worksheet/1",
@@ -44,6 +55,7 @@ WORKSHEET = {
             "kind": "disposable",
             "revision": REV,
             "images": IMAGES,
+            "peers": PEERS,
             "cases": ["S1", "S2", "S4", "S6", "S7"],
         },
         {
@@ -52,6 +64,7 @@ WORKSHEET = {
             "kind": "disposable",
             "revision": REV,
             "images": IMAGES,
+            "peers": PEERS,
             "cases": ["S1", "S6", "S7"],
         },
         {
@@ -60,6 +73,7 @@ WORKSHEET = {
             "kind": "blackbird",
             "revision": REV,
             "images": IMAGES,
+            "peers": PEERS,
             "cases": ["S1", "S2"],
         },
     ],
@@ -154,6 +168,7 @@ def test_blackbird_runs_only_its_smoke_actions(tmp_path):
         (lambda w: w["targets"][0].update(revision="main"), "revision"),
         (lambda w: w["targets"][0]["images"].update({"bioaf-backend": "v2026.12.26"}), "digest"),
         (lambda w: w.update(targets=[]), "target"),
+        (lambda w: w["targets"][0]["peers"].pop("cluster_api"), "cluster_api"),
     ],
 )
 def test_a_worksheet_outside_the_approved_scope_is_refused(tmp_path, mutate, word):
@@ -167,24 +182,26 @@ def test_a_worksheet_outside_the_approved_scope_is_refused(tmp_path, mutate, wor
 # ── evaluate ──
 
 
-# Every observation names the sanitized report row it came from; the evaluator reads that row, classifies the group
-# itself and checks that the report was taken from this installation (its frozen revision and running images) inside
-# the approved run window. A result's own words about an observation never decide it.
+# Every observation names the sanitized report row it came from. The evaluator reads that row: its protocol, source
+# kind, peer and (for captures) operation must be the ones the scenario requires, its capture must be complete, and it
+# classifies the group itself. Reports must come from this installation inside the approved run window. A result's
+# own words about an observation never decide it.
 
 REPORT_AT = "2026-12-20T11:00:00Z"
+HYBRID = {"tls": "X25519MLKEM768", "ssh": "mlkem768x25519-sha256"}
+CLASSICAL = {"tls": "X25519", "ssh": "curve25519-sha256"}
 
 
-def tls_row(name: str, group="X25519MLKEM768", status="hybrid_observed", trust="verified") -> dict:
-    return {
-        "id": f"tls:{name}.example:443:host",
-        "kind": "tls",
-        "status": status,
-        "trust": trust,
-        "negotiated_group": group if trust == "verified" else None,
-    }
+def spec_of(name: str) -> dict:
+    return next(o for c in json.loads(SCENARIOS.read_text())["cases"] for o in c["observations"] if o["name"] == name)
 
 
-def collector_report(rows: list[dict], revision=REV, images=None, generated_at=REPORT_AT) -> dict:
+def _host_port(value: str) -> tuple[str, int]:
+    host, port = value.rsplit(":", 1)
+    return host, int(port)
+
+
+def collector_report(rows: list[dict], revision=REV, images=None, generated_at=REPORT_AT, errors=()) -> dict:
     images = IMAGES if images is None else images
     return {
         "schema": 1,
@@ -193,16 +210,76 @@ def collector_report(rows: list[dict], revision=REV, images=None, generated_at=R
         "installation": {"checkout_revision": revision, "checkout_tag": None},
         "serving_containers": [{"service": k.removeprefix("bioaf-"), "image_id": v} for k, v in images.items()],
         "observations": rows,
-        "errors": [],
-        "completeness": "complete",
+        "errors": list(errors),
+        "completeness": "partial" if errors else "complete",
     }
+
+
+def evidence_for(obs: dict, target: str, case: str, collector: dict, reports: dict) -> dict:
+    """A hybrid, trusted row of the observation's first allowed source, added to the reports; returns its locator."""
+    source, protocol, peer = obs["sources"][0], obs["protocol"], PEERS[obs["peer"]]
+    group = HYBRID[protocol]
+    if source == "probe":
+        host, port = _host_port(peer)
+        row = {"id": f"{protocol}:{host}:{port}:host", "kind": protocol, "target": {"host": host, "port": port}}
+        row.update(status="hybrid_observed", trust="verified")
+        row["negotiated_group" if protocol == "tls" else "kex"] = group
+        collector["observations"].append(row)
+        return {"report": f"{target}-{case}.json", "row": len(collector["observations"]) - 1}
+    if source == "observer":
+        collector["observations"].append(
+            {
+                "kind": "tls_observation",
+                "peer": peer,
+                "operation_ref": f"{target}:{case}",
+                "status": "observed",
+                "error": None,
+                "connections": [{"group": group, "status": "hybrid_observed", "client_outcome": "continued"}],
+            }
+        )
+        return {"report": f"{target}-{case}.json", "row": len(collector["observations"]) - 1, "connection": 0}
+    if source == "browser":
+        name = f"{target}-{case}-{obs['name']}-browser.json"
+        reports[name] = {
+            "schema": "bioaf-browser-tls/1",
+            "generated_at": REPORT_AT,
+            "operation_ref": f"{target}:{case}",
+            "status": "observed",
+            "error": None,
+            "requests": [{"host": peer, "status": "hybrid_observed", "key_exchange_group": group, "http_status": 200}],
+        }
+        return {"report": name, "request": 0}
+    name = f"{target}-{case}-{obs['name']}-ssh.json"
+    reports[name] = {
+        "schema": "bioaf-ssh-transport/1",
+        "generated_at": REPORT_AT,
+        "observation": {
+            "status": "hybrid_observed",
+            "exchanges": [group, group],
+            "rekeyed": True,
+            "trust": "verified",
+            "host_key_sha256": peer,
+            "error": None,
+        },
+    }
+    return {"report": name}
 
 
 def passing_result(case_id: str, target="gcp-1", **overrides) -> dict:
     scenarios = json.loads(SCENARIOS.read_text())
     case = next(c for c in scenarios["cases"] if c["id"] == case_id)
-    report_name = f"{target}-{case_id}.json"
-    rows = [tls_row(o["name"]) for o in case["observations"]]
+    collector = collector_report([])
+    reports = {f"{target}-{case_id}.json": collector}
+    observations = {}
+    for o in case["observations"]:
+        evidence = evidence_for(o, target, case_id, collector, reports)
+        group = HYBRID[o["protocol"]]
+        observations[o["name"]] = {
+            "status": "hybrid_observed",
+            "trust": "verified",
+            "group": group,
+            "evidence": evidence,
+        }
     result = {
         "schema": "bioaf-transport-acceptance-result/1",
         "target": target,
@@ -211,34 +288,47 @@ def passing_result(case_id: str, target="gcp-1", **overrides) -> dict:
         "images": IMAGES,
         "recorded_at": "2026-12-20T12:00:00Z",
         "assertions": {a: {"outcome": "passed"} for a in case["assertions"]},
-        "observations": {
-            o["name"]: {
-                "status": "hybrid_observed",
-                "trust": "verified",
-                "group": "X25519MLKEM768",
-                "evidence": {"report": report_name, "row": i},
-            }
-            for i, o in enumerate(case["observations"])
-        },
-        "_reports": {report_name: collector_report(rows)},
+        "observations": observations,
+        "reports": [f"{target}-{case_id}.json"],
+        "_reports": reports,
     }
     result.update(overrides)
     return result
 
 
-def report_of(result: dict) -> dict:
-    return next(iter(result["_reports"].values()))
+def collector_of(result: dict) -> dict:
+    return result["_reports"][f"{result['target']}-{result['case']}.json"]
 
 
-def observe(result: dict, name: str, claim: dict | None = None, **row) -> None:
-    """Change what the report row says for one observation, and (unless claim is given) the result's claim with it."""
-    index = result["observations"][name]["evidence"]["row"]
-    report_of(result)["observations"][index].update(row)
-    honest = {
-        "status": row.get("status", "hybrid_observed"),
-        "trust": row.get("trust", "verified"),
-        "group": row.get("negotiated_group", "X25519MLKEM768"),
-    }
+def row_of(result: dict, name: str) -> dict:
+    """The mutable record behind one observation: a probe row, a capture's connection, a browser request or the
+    ssh probe's observation."""
+    ev = result["observations"][name]["evidence"]
+    report = result["_reports"][ev["report"]]
+    if "request" in ev:
+        return report["requests"][ev["request"]]
+    if report["schema"] == "bioaf-ssh-transport/1":
+        return report["observation"]
+    row = report["observations"][ev["row"]]
+    return row["connections"][ev["connection"]] if "connection" in ev else row
+
+
+def observe(result: dict, name: str, claim: dict | None = None, *, status="hybrid_observed", group=None, trust=None):
+    """Change what the evidence shows for one observation, and (unless claim is given) the result's claim with it."""
+    ev = result["observations"][name]["evidence"]
+    row = row_of(result, name)
+    if "group" in row or "connection" in ev:
+        row.update(group=group, status=status)
+        if trust == "failed":
+            row["client_outcome"] = "refused"
+    elif "key_exchange_group" in row:
+        row.update(key_exchange_group=group, status=status)
+    elif "exchanges" in row:
+        row.update(exchanges=[group] if group else [], status=status)
+    else:
+        row["negotiated_group" if row["kind"] == "tls" else "kex"] = group
+        row.update(status=status, trust=trust or "verified")
+    honest = {"status": status, "trust": trust or "verified", "group": group}
     result["observations"][name].update(claim if claim is not None else honest)
 
 
@@ -265,6 +355,23 @@ def one_target(cases: list[str], index=0) -> dict:
     return {**WORKSHEET, "targets": [{**WORKSHEET["targets"][index], "cases": cases}]}
 
 
+def outcome(tmp_path, r: dict, cases=None) -> dict:
+    _, result = evaluate(tmp_path, [r], one_target(cases or [r["case"]]))
+    return entry(result, "gcp-1", r["case"])
+
+
+def test_the_scenario_names_protocol_sources_and_peer_for_every_observation():
+    for case in json.loads(SCENARIOS.read_text())["cases"]:
+        for o in case["observations"]:
+            assert o["protocol"] in ("tls", "ssh") and o["sources"] and o["peer"] in PEERS, o
+
+
+@pytest.mark.parametrize("case", ["S1", "S2", "S5", "S6"])  # S3, S4 and S7 wait on named dependencies
+def test_every_runnable_gcp_case_passes_with_its_own_evidence(tmp_path, case):
+    done, result = evaluate(tmp_path, [passing_result(case)], one_target([case]))
+    assert entry(result, "gcp-1", case)["outcome"] == "passed", done.stdout + done.stderr
+
+
 def test_every_approved_case_passing_with_clean_cleanup_passes(tmp_path):
     done, result = evaluate(tmp_path, [passing_result("S1"), passing_result("S2")], one_target(["S1", "S2"]))
     assert done.returncode == 0, done.stdout + done.stderr
@@ -281,26 +388,23 @@ def test_a_case_without_results_is_pending_never_passed(tmp_path):
 def test_a_failed_assertion_fails_the_case(tmp_path):
     r = passing_result("S1")
     r["assertions"]["download_digest"] = {"outcome": "failed", "detail": "sha256 mismatch"}
-    done, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert done.returncode == 1 and entry(result, "gcp-1", "S1")["outcome"] == "failed"
+    assert outcome(tmp_path, r)["outcome"] == "failed"
 
 
 def test_a_missing_assertion_or_observation_is_incomplete(tmp_path):
     r = passing_result("S1")
     del r["assertions"]["grant_and_cors"]
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert entry(result, "gcp-1", "S1")["outcome"] == "incomplete"
+    assert outcome(tmp_path, r)["outcome"] == "incomplete"
     r = passing_result("S1")
     del r["observations"]["browser_to_application_443"]
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert entry(result, "gcp-1", "S1")["outcome"] == "incomplete"
+    (tmp_path / "b").mkdir()
+    assert outcome(tmp_path / "b", r)["outcome"] == "incomplete"
 
 
 def test_an_infrastructure_failure_stays_infrastructure(tmp_path):
     r = passing_result("S1")
     r["assertions"]["upload_16mib_digest"] = {"outcome": "infrastructure", "detail": "runner lost network"}
-    done, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert done.returncode == 1 and entry(result, "gcp-1", "S1")["outcome"] == "infrastructure"
+    assert outcome(tmp_path, r)["outcome"] == "infrastructure"
 
 
 @pytest.mark.parametrize(
@@ -315,33 +419,29 @@ def test_evidence_from_another_revision_or_image_is_stale(tmp_path, override):
 
 def test_a_classical_result_on_a_controlled_path_fails(tmp_path):
     r = passing_result("S1")
-    observe(r, "browser_to_application_443", status="classical_observed", negotiated_group="X25519")
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    e = entry(result, "gcp-1", "S1")
+    observe(r, "browser_to_application_443", status="classical_observed", group="X25519")
+    e = outcome(tmp_path, r)
     assert e["outcome"] == "failed" and "browser_to_application_443" in json.dumps(e)
 
 
 def test_a_classical_result_on_a_provider_path_is_provider_limited_not_passed_silently(tmp_path):
     r = passing_result("S1")
-    observe(r, "browser_to_storage_request_bound", status="classical_observed", negotiated_group="X25519")
-    done, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    e = entry(result, "gcp-1", "S1")
+    observe(r, "browser_to_storage_request_bound", status="classical_observed", group="X25519")
+    e = outcome(tmp_path, r)
     assert e["outcome"] == "passed"
     assert e["provider_limited"] == ["browser_to_storage_request_bound"]
 
 
 def test_a_trust_failure_fails_even_with_hybrid_negotiation(tmp_path):
     r = passing_result("S1")
-    observe(r, "browser_to_application_443", trust="failed", status="inspection_error", negotiated_group=None)
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert entry(result, "gcp-1", "S1")["outcome"] == "failed"
+    observe(r, "browser_to_application_443", status="inspection_error", group=None, trust="failed")
+    assert outcome(tmp_path, r)["outcome"] == "failed"
 
 
 def test_an_unknown_observation_status_is_incomplete(tmp_path):
     r = passing_result("S1")
-    observe(r, "browser_to_application_443", status="unknown", negotiated_group=None)
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert entry(result, "gcp-1", "S1")["outcome"] == "incomplete"
+    observe(r, "browser_to_application_443", status="unknown", group=None)
+    assert outcome(tmp_path, r)["outcome"] == "incomplete"
 
 
 def test_a_deferred_case_stays_deferred_even_with_a_claimed_pass(tmp_path):
@@ -375,19 +475,18 @@ SECRETS = [
 def test_evidence_with_secret_material_is_refused(tmp_path, secret):
     r = passing_result("S1")
     r["assertions"]["download_digest"]["detail"] = secret
-    done, result = evaluate(tmp_path, [r], one_target(["S1"]))
+    done, _ = evaluate(tmp_path, [r], one_target(["S1"]))
     assert done.returncode == 2
     assert "r0.json" in done.stdout + done.stderr
     assert secret not in done.stdout + done.stderr
 
 
-@pytest.mark.parametrize("secret", SECRETS[:1])
-def test_every_report_is_scanned_even_one_no_result_names(tmp_path, secret):
+def test_every_report_is_scanned_even_one_no_result_names(tmp_path):
     r = passing_result("S1")
-    r["_reports"]["stray.json"] = {"schema": 1, "note": secret}
+    r["_reports"]["stray.json"] = {"schema": 1, "note": SECRETS[0]}
     done, _ = evaluate(tmp_path, [r], one_target(["S1"]))
     assert done.returncode == 2 and "stray.json" in done.stdout + done.stderr
-    assert secret not in done.stdout + done.stderr
+    assert SECRETS[0] not in done.stdout + done.stderr
 
 
 def test_results_for_an_unapproved_target_are_refused(tmp_path):
@@ -398,39 +497,33 @@ def test_results_for_an_unapproved_target_are_refused(tmp_path):
 # ── assertions a dependency holds back never become a pass ──
 
 
-def aws_s7_all_recorded_passed() -> dict:
-    return passing_result("S7", target="aws-1")
-
-
 def test_a_pending_assertion_keeps_its_case_from_passing(tmp_path):
-    worksheet = {**WORKSHEET, "targets": [{**WORKSHEET["targets"][0], "cases": ["S7"]}]}
-    done, result = evaluate(tmp_path, [passing_result("S7")], worksheet)
+    done, result = evaluate(tmp_path, [passing_result("S7")], one_target(["S7"]))
     e = entry(result, "gcp-1", "S7")
     assert e["outcome"] == "pending" and "public_delivery" in json.dumps(e)
     assert done.returncode == 1
 
 
 def test_a_deferred_assertion_keeps_its_case_deferred(tmp_path):
-    worksheet = one_target(["S7"], index=1)
-    done, result = evaluate(tmp_path, [aws_s7_all_recorded_passed()], worksheet, cleanup={"aws-1": "passed"})
+    r = passing_result("S7", target="aws-1")
+    done, result = evaluate(tmp_path, [r], one_target(["S7"], index=1), cleanup={"aws-1": "passed"})
     e = entry(result, "aws-1", "S7")
     assert e["outcome"] == "deferred" and "failed_teardown_recovery" in json.dumps(e)
     assert done.returncode == 1
 
 
 def test_a_recorded_failure_on_a_held_back_assertion_still_fails_the_case(tmp_path):
-    r = aws_s7_all_recorded_passed()
+    r = passing_result("S7", target="aws-1")
     r["assertions"]["public_delivery"] = {"outcome": "failed", "detail": "published update refused"}
     _, result = evaluate(tmp_path, [r], one_target(["S7"], index=1), cleanup={"aws-1": "passed"})
     assert entry(result, "aws-1", "S7")["outcome"] == "failed"
 
 
 def test_blackbird_out_of_scope_assertions_do_not_hold_its_smoke_back(tmp_path):
-    worksheet = one_target(["S1"], index=2)
     r = passing_result("S1", target="blackbird")
     for name in json.loads(SCENARIOS.read_text())["blackbird_excluded_assertions"]:
         r["assertions"].pop(name, None)
-    done, result = evaluate(tmp_path, [r], worksheet, cleanup={"blackbird": "passed"})
+    done, result = evaluate(tmp_path, [r], one_target(["S1"], index=2), cleanup={"blackbird": "passed"})
     assert entry(result, "blackbird", "S1")["outcome"] == "passed", done.stdout + done.stderr
 
 
@@ -439,29 +532,17 @@ def test_blackbird_out_of_scope_assertions_do_not_hold_its_smoke_back(tmp_path):
 
 def test_a_hybrid_claim_over_a_classical_report_fails(tmp_path):
     r = passing_result("S1")
-    observe(
-        r,
-        "browser_to_application_443",
-        claim={"status": "hybrid_observed", "trust": "verified", "group": "X25519MLKEM768"},
-        status="classical_observed",
-        negotiated_group="X25519",
-    )
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    e = entry(result, "gcp-1", "S1")
+    claim = {"status": "hybrid_observed", "trust": "verified", "group": "X25519MLKEM768"}
+    observe(r, "browser_to_application_443", claim=claim, status="classical_observed", group="X25519")
+    e = outcome(tmp_path, r)
     assert e["outcome"] == "failed" and "X25519" in json.dumps(e)
 
 
 def test_a_report_row_that_labels_a_classical_group_hybrid_fails(tmp_path):
     r = passing_result("S1")
-    observe(
-        r,
-        "browser_to_application_443",
-        claim={"status": "hybrid_observed", "trust": "verified", "group": "X25519"},
-        status="hybrid_observed",
-        negotiated_group="X25519",
-    )
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert entry(result, "gcp-1", "S1")["outcome"] == "failed"
+    claim = {"status": "hybrid_observed", "trust": "verified", "group": "X25519"}
+    observe(r, "browser_to_application_443", claim=claim, status="hybrid_observed", group="X25519")
+    assert outcome(tmp_path, r)["outcome"] == "failed"
 
 
 @pytest.mark.parametrize(
@@ -476,19 +557,14 @@ def test_a_report_row_that_labels_a_classical_group_hybrid_fails(tmp_path):
 )
 def test_a_report_from_another_installation_or_time_is_stale(tmp_path, change):
     r = passing_result("S1")
-    report = report_of(r)
-    rows = report["observations"]
-    r["_reports"] = {next(iter(r["_reports"])): collector_report(rows, **change)}
-    done, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert entry(result, "gcp-1", "S1")["outcome"] == "stale"
-    assert done.returncode == 1
+    r["_reports"]["gcp-1-S1.json"] = collector_report(collector_of(r)["observations"], **change)
+    assert outcome(tmp_path, r)["outcome"] == "stale"
 
 
 def test_a_report_without_its_installation_binding_is_stale(tmp_path):
     r = passing_result("S1")
-    report_of(r)["installation"] = None
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert entry(result, "gcp-1", "S1")["outcome"] == "stale"
+    collector_of(r)["installation"] = None
+    assert outcome(tmp_path, r)["outcome"] == "stale"
 
 
 @pytest.mark.parametrize(
@@ -502,8 +578,7 @@ def test_an_observation_without_readable_evidence_is_incomplete(tmp_path, eviden
         del r["observations"]["browser_to_application_443"]["evidence"]
     else:
         r["observations"]["browser_to_application_443"]["evidence"] = evidence
-    _, result = evaluate(tmp_path, [r], one_target(["S1"]))
-    assert entry(result, "gcp-1", "S1")["outcome"] == "incomplete"
+    assert outcome(tmp_path, r)["outcome"] == "incomplete"
 
 
 @pytest.mark.parametrize("name", ["../worksheet.json", "/etc/hosts", "sub/x.json"])
@@ -514,73 +589,114 @@ def test_evidence_outside_the_reports_directory_is_refused(tmp_path, name):
     assert done.returncode == 2
 
 
-def test_browser_passive_observer_and_ssh_probe_rows_are_read_too(tmp_path):
-    r = passing_result("S5")
-    names = list(r["observations"])
-    r["_reports"]["browser.json"] = {
-        "schema": "bioaf-browser-tls/1",
-        "generated_at": REPORT_AT,
-        "requests": [{"status": "hybrid_observed", "key_exchange_group": "X25519MLKEM768", "http_status": 200}],
-    }
-    r["_reports"]["ssh.json"] = {
-        "schema": "bioaf-ssh-transport/1",
-        "generated_at": REPORT_AT,
-        "observation": {
-            "status": "hybrid_observed",
-            "exchanges": ["mlkem768x25519-sha256", "mlkem768x25519-sha256"],
-            "trust": "verified",
-            "error": None,
-        },
-    }
-    report = report_of(r)
-    report["observations"].append(
-        {
-            "kind": "tls_observation",
-            "status": "observed",
-            "connections": [
-                {"group": "X25519MLKEM768", "status": "hybrid_observed", "client_outcome": "continued"},
-            ],
-        }
-    )
-    hybrid = {"status": "hybrid_observed", "trust": "verified"}
-    r["observations"][names[0]] = {
-        **hybrid,
-        "group": "X25519MLKEM768",
-        "evidence": {"report": "browser.json", "request": 0},
-    }
-    r["observations"][names[1]] = {
-        **hybrid,
-        "group": "mlkem768x25519-sha256",
-        "evidence": {"report": "ssh.json"},
-    }
-    r["observations"][names[2]] = {
-        **hybrid,
-        "group": "X25519MLKEM768",
-        "evidence": {"report": "gcp-1-S5.json", "row": len(report["observations"]) - 1, "connection": 0},
-    }
-    done, result = evaluate(tmp_path, [r], one_target(["S5"]))
-    # S5 on GCP is runnable; every observation is read from its own report kind.
-    assert entry(result, "gcp-1", "S5")["outcome"] == "passed", done.stdout + done.stderr
-
-
 def test_an_ssh_probe_with_one_classical_rekey_is_classical(tmp_path):
     r = passing_result("S5")
-    name = next(iter(r["observations"]))
-    r["_reports"]["ssh.json"] = {
-        "schema": "bioaf-ssh-transport/1",
-        "generated_at": REPORT_AT,
-        "observation": {
+    row_of(r, "backend_to_node_rekey")["exchanges"] = ["mlkem768x25519-sha256", "curve25519-sha256"]
+    assert outcome(tmp_path, r)["outcome"] == "failed"
+
+
+# ── the evidence must be of the required connection ──
+
+
+def test_one_https_row_cannot_stand_for_ssh_rekey_and_git_observations(tmp_path):
+    r = passing_result("S5")
+    https = {"report": "gcp-1-S5.json", "row": len(collector_of(r)["observations"])}
+    collector_of(r)["observations"].append(
+        {
+            "kind": "tls",
+            "target": {"host": "app.example", "port": 443},
             "status": "hybrid_observed",
-            "exchanges": ["mlkem768x25519-sha256", "curve25519-sha256"],
             "trust": "verified",
-            "error": None,
-        },
+            "negotiated_group": "X25519MLKEM768",
+        }
+    )
+    for name in r["observations"]:
+        r["observations"][name] = {
+            "status": "hybrid_observed",
+            "trust": "verified",
+            "group": "X25519MLKEM768",
+            "evidence": https,
+        }
+    e = outcome(tmp_path, r)
+    assert e["outcome"] == "failed"
+    for name in ("backend_to_node_ssh_kex", "backend_to_node_rekey", "git_ssh_kex"):
+        assert name in json.dumps(e)
+
+
+def test_a_row_of_the_right_protocol_to_another_peer_fails(tmp_path):
+    r = passing_result("S3")
+    row_of(r, "git_ssh_kex")["target"] = {"host": "attacker.example", "port": 22}
+    e = outcome(tmp_path, r)
+    assert e["outcome"] == "failed" and "attacker.example" in json.dumps(e)
+
+
+def test_a_row_from_a_source_the_observation_does_not_allow_fails(tmp_path):
+    r = passing_result("S2")
+    # gateway_to_cluster_api must be the gateway's own captured connection, not a probe from the collector host.
+    collector_of(r)["observations"].append(
+        {
+            "kind": "tls",
+            "target": {"host": "10.0.0.1", "port": 443},
+            "status": "hybrid_observed",
+            "trust": "verified",
+            "negotiated_group": "X25519MLKEM768",
+        }
+    )
+    r["observations"]["gateway_to_cluster_api"]["evidence"] = {
+        "report": "gcp-1-S2.json",
+        "row": len(collector_of(r)["observations"]) - 1,
     }
-    r["observations"][name] = {
-        "status": "hybrid_observed",
-        "trust": "verified",
-        "group": "mlkem768x25519-sha256",
-        "evidence": {"report": "ssh.json"},
-    }
-    _, result = evaluate(tmp_path, [r], one_target(["S5"]))
-    assert entry(result, "gcp-1", "S5")["outcome"] == "failed"
+    assert outcome(tmp_path, r)["outcome"] == "failed"
+
+
+def test_a_capture_of_another_operation_fails(tmp_path):
+    r = passing_result("S6")
+    ev = r["observations"]["backend_to_cluster_service_reads"]["evidence"]
+    collector_of(r)["observations"][ev["row"]]["operation_ref"] = "gcp-1:S2"
+    assert outcome(tmp_path, r)["outcome"] == "failed"
+
+
+def test_one_row_cannot_be_evidence_for_two_observations(tmp_path):
+    r = passing_result("S2")
+    # kernel_websocket and browser_to_notebook_8443 share a peer; one request cannot prove both.
+    r["observations"]["browser_to_notebook_8443"] = dict(r["observations"]["kernel_websocket"])
+    assert outcome(tmp_path, r)["outcome"] == "failed"
+
+
+def test_a_rekey_observation_needs_an_observed_rekey(tmp_path):
+    r = passing_result("S5")
+    row = row_of(r, "backend_to_node_rekey")
+    row.update(exchanges=["mlkem768x25519-sha256"], rekeyed=False)
+    e = outcome(tmp_path, r)
+    assert e["outcome"] == "incomplete" and "rekey" in json.dumps(e)
+
+
+# ── an incomplete capture never passes ──
+
+
+def test_a_partial_collector_report_does_not_pass(tmp_path):
+    r = passing_result("S6")
+    collector_of(r).update(errors=["observation_incomplete_packet_limit"], completeness="partial")
+    e = outcome(tmp_path, r)
+    assert e["outcome"] == "incomplete" and "observation_incomplete_packet_limit" in json.dumps(e)
+
+
+@pytest.mark.parametrize("status", ["incomplete", "none_seen", "inspection_error"])
+def test_an_incomplete_capture_row_does_not_pass(tmp_path, status):
+    r = passing_result("S6")
+    ev = r["observations"]["backend_to_cluster_service_reads"]["evidence"]
+    collector_of(r)["observations"][ev["row"]].update(status=status, error="packet_limit")
+    assert outcome(tmp_path, r)["outcome"] == "incomplete"
+
+
+def test_an_incomplete_browser_capture_does_not_pass(tmp_path):
+    r = passing_result("S1")
+    ev = r["observations"]["browser_to_storage_request_bound"]["evidence"]
+    r["_reports"][ev["report"]].update(status="incomplete", error="request_limit")
+    assert outcome(tmp_path, r)["outcome"] == "incomplete"
+
+
+def test_an_ssh_probe_that_reported_an_error_does_not_pass(tmp_path):
+    r = passing_result("S5")
+    row_of(r, "backend_to_node_ssh_kex")["error"] = "timeout"
+    assert outcome(tmp_path, r)["outcome"] in ("incomplete", "failed")

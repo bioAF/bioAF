@@ -47,11 +47,22 @@
       "observations": [
         {
           "name": "browser_to_storage_request_bound",
-          "controlled": false
+          "controlled": false,
+          "protocol": "tls",
+          "sources": [
+            "browser"
+          ],
+          "peer": "storage"
         },
         {
           "name": "browser_to_application_443",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "probe",
+            "browser"
+          ],
+          "peer": "application"
         }
       ],
       "fixtures": [
@@ -80,15 +91,31 @@
       "observations": [
         {
           "name": "browser_to_notebook_8443",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "probe",
+            "browser"
+          ],
+          "peer": "notebook"
         },
         {
           "name": "gateway_to_cluster_api",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "observer"
+          ],
+          "peer": "cluster_api"
         },
         {
           "name": "kernel_websocket",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "browser"
+          ],
+          "peer": "notebook"
         }
       ],
       "fixtures": [
@@ -116,15 +143,31 @@
       "observations": [
         {
           "name": "browser_to_notebook_8443",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "probe",
+            "browser"
+          ],
+          "peer": "notebook"
         },
         {
           "name": "gateway_to_cluster_api",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "observer"
+          ],
+          "peer": "cluster_api"
         },
         {
           "name": "git_ssh_kex",
-          "controlled": true
+          "controlled": true,
+          "protocol": "ssh",
+          "sources": [
+            "probe"
+          ],
+          "peer": "git"
         }
       ],
       "fixtures": [
@@ -163,15 +206,30 @@
       "observations": [
         {
           "name": "stage_in_client",
-          "controlled": false
+          "controlled": false,
+          "protocol": "tls",
+          "sources": [
+            "observer"
+          ],
+          "peer": "storage"
         },
         {
           "name": "task_client",
-          "controlled": false
+          "controlled": false,
+          "protocol": "tls",
+          "sources": [
+            "observer"
+          ],
+          "peer": "storage"
         },
         {
           "name": "save_client",
-          "controlled": false
+          "controlled": false,
+          "protocol": "tls",
+          "sources": [
+            "observer"
+          ],
+          "peer": "storage"
         }
       ],
       "fixtures": [
@@ -213,19 +271,40 @@
       "observations": [
         {
           "name": "backend_to_node_ssh_kex",
-          "controlled": true
+          "controlled": true,
+          "protocol": "ssh",
+          "sources": [
+            "ssh_probe"
+          ],
+          "peer": "work_node_host_key"
         },
         {
           "name": "backend_to_node_rekey",
-          "controlled": true
+          "controlled": true,
+          "protocol": "ssh",
+          "sources": [
+            "ssh_probe"
+          ],
+          "peer": "work_node_host_key",
+          "rekey": true
         },
         {
           "name": "user_to_node_ssh_kex",
-          "controlled": true
+          "controlled": true,
+          "protocol": "ssh",
+          "sources": [
+            "probe"
+          ],
+          "peer": "work_node"
         },
         {
           "name": "git_ssh_kex",
-          "controlled": true
+          "controlled": true,
+          "protocol": "ssh",
+          "sources": [
+            "probe"
+          ],
+          "peer": "git"
         }
       ],
       "fixtures": [
@@ -263,7 +342,12 @@
       "observations": [
         {
           "name": "backend_to_cluster_service_reads",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "observer"
+          ],
+          "peer": "cluster_api"
         }
       ],
       "fixtures": [
@@ -310,11 +394,23 @@
       "observations": [
         {
           "name": "browser_to_application_443",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "probe",
+            "browser"
+          ],
+          "peer": "application"
         },
         {
           "name": "browser_to_notebook_8443",
-          "controlled": true
+          "controlled": true,
+          "protocol": "tls",
+          "sources": [
+            "probe",
+            "browser"
+          ],
+          "peer": "notebook"
         }
       ],
       "fixtures": [],

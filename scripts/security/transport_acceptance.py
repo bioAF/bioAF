@@ -13,7 +13,10 @@ contract are ``out_of_scope``. A worksheet outside the approved scope is refused
 ``evaluate`` reads a results directory: one ``bioaf-transport-acceptance-result/1`` file per target and case, one
 ``bioaf-transport-acceptance-cleanup/1`` file per target, and the sanitized reports in its ``reports/`` folder. Each
 observation names its report row; the evaluator reads that row itself (group or key exchange and trust), classifies it
-with the collector's own lists and fails a result whose claim differs or a row that labels a group inconsistently.
+with the collector's own lists and fails a result whose claim differs or a row that labels a group inconsistently. The
+row must be the required connection (the observation's protocol, an allowed source kind, the target's peer for its
+role and, for a capture, the ``<target>:<case>`` operation reference) and serve one observation only; a partial
+report, an unfinished capture or a probe error makes it incomplete, and a rekey observation needs a seen rekey.
 Every report must fall between the approval and the result, and one collector report taken on the installation must
 show the frozen revision and running images. Each approved case gets one outcome, in this precedence: deferred,
 pending (no result), stale (other revision, images or report time), failed (an assertion failed, a controlled path was
@@ -124,6 +127,12 @@ def validate_worksheet(ws: dict, scenarios: dict) -> None:
         for case in t.get("cases") or []:
             if case not in known:
                 problems.append(f"target {name}: unknown case {case}")
+        peers = t.get("peers") or {}
+        by_id = {c["id"]: c for c in scenarios["cases"]}
+        roles = sorted({o["peer"] for c in t.get("cases") or [] if c in by_id for o in by_id[c]["observations"]})
+        missing = [r for r in roles if not str(peers.get(r) or "").strip()]
+        if missing:
+            problems.append(f"target {name}: peers must name {', '.join(missing)}")
         if t.get("kind") == "blackbird":
             outside = [c for c in t.get("cases") or [] if c not in scenarios["blackbird_cases"]]
             if outside:
@@ -243,51 +252,104 @@ def _index(items, value):
 
 
 def derive(evidence, reports: dict) -> tuple[dict | None, str]:
-    """(facts, problem): what the referenced report row itself shows: trust, group and the status the evaluator
-    classifies from that group. The row's own status label is kept as ``labelled`` to check its consistency."""
+    """(facts, problem): what the referenced report row itself shows. Facts: protocol (``kind``), source kind, peer,
+    the capture's operation reference, trust, group, the status the evaluator classifies from that group, the row's
+    own status label (``labelled``, checked for consistency), whether a rekey was seen, and ``gaps``: why the
+    enclosing capture or report is incomplete."""
     if not isinstance(evidence, dict) or not evidence.get("report"):
         return None, "names no report row"
     name = evidence["report"]
     data = reports.get(name)
     if not isinstance(data, dict):
         return None, f"report {name} was not recorded"
-    schema = data.get("schema")
+    schema, gaps, operation, rekeyed = data.get("schema"), [], None, False
     if schema == 1:
+        if data.get("completeness") != "complete" or data.get("errors"):
+            gaps.append(
+                f"report {name} is {data.get('completeness') or 'unmarked'}: {', '.join(data.get('errors') or [])}"
+            )
         row = _index(data.get("observations"), evidence.get("row"))
         if row is None:
             return None, f"report {name} has no observation row {evidence.get('row')!r}"
+        target = row.get("target") if isinstance(row.get("target"), dict) else {}
+        peer = f"{target.get('host')}:{target.get('port')}"
         if row.get("kind") == "tls":
-            kind, group, trust, labelled = "tls", row.get("negotiated_group"), row.get("trust"), row.get("status")
+            source, kind, group, trust, labelled = (
+                "probe",
+                "tls",
+                row.get("negotiated_group"),
+                row.get("trust"),
+                row.get("status"),
+            )
         elif row.get("kind") == "ssh":
-            kind, group, trust, labelled = "ssh", row.get("kex"), row.get("trust"), row.get("status")
+            source, kind, group, trust, labelled = "probe", "ssh", row.get("kex"), row.get("trust"), row.get("status")
         elif row.get("kind") == "tls_observation":
             conn = _index(row.get("connections"), evidence.get("connection"))
             if conn is None:
                 return None, f"report {name} row {evidence.get('row')} has no connection {evidence.get('connection')!r}"
-            kind, group, labelled = "tls", conn.get("group"), conn.get("status")
+            source, kind, group, labelled = "observer", "tls", conn.get("group"), conn.get("status")
+            peer, operation = row.get("peer"), row.get("operation_ref")
             trust = {"continued": "verified", "refused": "failed"}.get(conn.get("client_outcome"), "unknown")
+            if row.get("status") != "observed" or row.get("error"):
+                gaps.append(
+                    f"capture in report {name} row {evidence.get('row')} is {row.get('status')} ({row.get('error')})"
+                )
         else:
             return None, f"report {name} row {evidence.get('row')} is not a TLS or SSH observation"
     elif schema == "bioaf-browser-tls/1":
         req = _index(data.get("requests"), evidence.get("request"))
         if req is None:
             return None, f"report {name} has no request {evidence.get('request')!r}"
-        kind, labelled = "tls", req.get("status")
+        source, kind, labelled, peer, operation = (
+            "browser",
+            "tls",
+            req.get("status"),
+            req.get("host"),
+            data.get("operation_ref"),
+        )
         group = None if req.get("from_cache") else req.get("key_exchange_group")
         trust = "verified" if req.get("http_status") is not None and not req.get("from_cache") else "unknown"
+        if data.get("status") != "observed" or data.get("error"):
+            gaps.append(f"browser capture {name} is {data.get('status')} ({data.get('error')})")
     elif schema == "bioaf-ssh-transport/1":
         obs = data.get("observation")
         exchanges = (obs or {}).get("exchanges") if isinstance(obs, dict) else None
         if not isinstance(exchanges, list) or not exchanges:
             return None, f"report {name} has no observed key exchange"
         # Every exchange on the connection, rekeys included, must be hybrid: the first non-hybrid one decides.
-        kind, labelled, trust = "ssh", obs.get("status"), obs.get("trust")
+        source, kind, labelled, trust, peer = (
+            "ssh_probe",
+            "ssh",
+            obs.get("status"),
+            obs.get("trust"),
+            obs.get("host_key_sha256"),
+        )
         group = next((e for e in exchanges if e not in SSH_HYBRID), exchanges[0])
+        rekeyed = len(exchanges) > 1
+        if obs.get("error"):
+            gaps.append(f"ssh probe {name} reported {obs.get('error')}")
     else:
         return None, f"report {name} has an unknown schema {schema!r}"
     trust = trust if trust in ("verified", "failed") else "unknown"
     status = classify(group, kind) if trust == "verified" else "unverified"
-    return {"report": name, "kind": kind, "group": group, "trust": trust, "status": status, "labelled": labelled}, ""
+    facts = {"report": name, "kind": kind, "source": source, "peer": peer, "operation": operation, "group": group}
+    facts.update(trust=trust, status=status, labelled=labelled, rekeyed=rekeyed, gaps=gaps)
+    return facts, ""
+
+
+def binding(obs: dict, facts: dict, target: dict, case_id: str) -> list[str]:
+    """Why this row is not evidence of the required connection: protocol, source kind, peer and operation."""
+    problems = []
+    if facts["kind"] != obs["protocol"]:
+        problems.append(f"needs {obs['protocol'].upper()} but report {facts['report']} shows {facts['kind'].upper()}")
+    if facts["source"] not in obs["sources"]:
+        problems.append(f"needs a {' or '.join(obs['sources'])} row, not a {facts['source']} row")
+    expected = (target.get("peers") or {}).get(obs["peer"])
+    if facts["peer"] != expected:
+        problems.append(f"needs peer {obs['peer']} ({expected}) but the row shows {facts['peer']}")
+    if facts["source"] in ("observer", "browser") and facts["operation"] != f"{target['name']}:{case_id}":
+        problems.append(f"the capture is of operation {facts['operation']!r}, not {target['name']}:{case_id}")
+    return problems
 
 
 def _when(value):
@@ -356,6 +418,7 @@ def evaluate_case(planned: dict, case: dict, target: dict, result: dict | None, 
             infra.append(f"assertion {name}: infrastructure failure")
         elif outcome == "incomplete":
             incomplete.append(f"assertion {name} incomplete")
+    used: dict = {}
     for obs in case["observations"]:
         claim = (result.get("observations") or {}).get(obs["name"])
         if not isinstance(claim, dict):
@@ -364,6 +427,20 @@ def evaluate_case(planned: dict, case: dict, target: dict, result: dict | None, 
         facts, why = derive(claim.get("evidence"), reports)
         if facts is None:
             incomplete.append(f"observation {obs['name']}: evidence {why}")
+            continue
+        locator = json.dumps(claim.get("evidence"), sort_keys=True)
+        wrong = binding(obs, facts, target, planned["case"])
+        if locator in used:
+            wrong.append(f"the same row is already evidence for {used[locator]}")
+        used.setdefault(locator, obs["name"])
+        if wrong:
+            failed.append(f"observation {obs['name']}: " + "; ".join(wrong))
+            continue
+        if facts["gaps"]:
+            incomplete.append(f"observation {obs['name']}: " + "; ".join(facts["gaps"]))
+            continue
+        if obs.get("rekey") and not facts["rekeyed"]:
+            incomplete.append(f"observation {obs['name']}: no rekey was observed on the connection")
             continue
         seen = f"{facts['group'] or 'no group'}, trust {facts['trust']}"
         if facts["status"] in ("hybrid_observed", "classical_observed") and facts["labelled"] != facts["status"]:
