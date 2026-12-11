@@ -245,7 +245,7 @@ def evidence_for(obs: dict, target: str, case: str, collector: dict, reports: di
                 "kind": "tls_observation",
                 "target_container": CLIENTS[obs["client"]],
                 "peer": peer,
-                "operation_ref": f"{target}:{case}",
+                "operation_ref": f"{target}.{case}",
                 "status": "observed",
                 "error": None,
                 "connections": [{"group": group, "status": "hybrid_observed", "client_outcome": "continued"}],
@@ -257,7 +257,7 @@ def evidence_for(obs: dict, target: str, case: str, collector: dict, reports: di
         reports[name] = {
             "schema": "bioaf-browser-tls/1",
             "generated_at": REPORT_AT,
-            "operation_ref": f"{target}:{case}",
+            "operation_ref": f"{target}.{case}",
             "status": "observed",
             "error": None,
             "requests": [
@@ -674,7 +674,7 @@ def test_a_row_from_a_source_the_observation_does_not_allow_fails(tmp_path):
 def test_a_capture_of_another_operation_fails(tmp_path):
     r = passing_result("S6")
     ev = r["observations"]["backend_to_cluster_service_reads"]["evidence"]
-    collector_of(r)["observations"][ev["row"]]["operation_ref"] = "gcp-1:S2"
+    collector_of(r)["observations"][ev["row"]]["operation_ref"] = "gcp-1.S2"
     assert outcome(tmp_path, r)["outcome"] == "failed"
 
 
@@ -773,3 +773,24 @@ def test_a_browser_request_of_the_wrong_type_fails_a_typed_observation(tmp_path)
     done = run("evaluate", "--scenarios", str(custom), "--worksheet", str(ws), "--results", str(rdir), "--json")
     e = entry(json.loads(done.stdout), "gcp-1", "S2")
     assert e["outcome"] == "failed" and "Document" in json.dumps(e)
+
+
+def test_the_required_operation_reference_is_one_the_capture_tools_accept():
+    # Both capture tools refuse anything outside [A-Za-z0-9._-]{1,64}; a reference they refuse could never be recorded.
+    import re
+
+    accepted = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+    for tool in ("browser_tls_observer.py", "crypto_diagnostics.py"):
+        text = (REPO / "scripts" / "security" / tool).read_text()
+        assert r'"^[A-Za-z0-9._-]{1,64}$"' in text, tool
+    for t in WORKSHEET["targets"]:
+        for case in t["cases"]:
+            assert accepted.match(f"{t['name']}.{case}")
+
+
+@pytest.mark.parametrize("name", ["gcp:1", "gcp 1", "a" * 61])
+def test_a_target_name_that_cannot_form_an_operation_reference_is_refused(tmp_path, name):
+    worksheet = copy.deepcopy(WORKSHEET)
+    worksheet["targets"][0]["name"] = name
+    done, _ = plan(tmp_path, worksheet)
+    assert done.returncode == 2 and "name" in done.stdout + done.stderr

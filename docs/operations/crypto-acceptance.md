@@ -165,7 +165,7 @@ came from:
 `peers` names, for every observation role the target's cases use (each observation's `peer` in `scenarios.json`), the
 peer its evidence must show: `host:port`, or for the Work Node probe its host key fingerprint. `clients` names the container each passive capture must be of, for every
 observation `client` role its cases use (for example `notebook_gateway` and `backend`). Run every passive or browser
-capture with `--operation-ref <target>:<case>`.
+capture with `--operation-ref <target>.<case>` (target names are letters, digits, `_` or `-`).
 
 Evidence locators: a collector report (`crypto_diagnostics.py`) row by its index in `observations` (`row`), plus
 `connection` for a passive observer row; a browser observer report by `request` index; an `ssh_transport_probe` report

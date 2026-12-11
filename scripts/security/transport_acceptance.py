@@ -15,7 +15,7 @@ contract are ``out_of_scope``. A worksheet outside the approved scope is refused
 observation names its report row; the evaluator reads that row itself (group or key exchange and trust), classifies it
 with the collector's own lists and fails a result whose claim differs or a row that labels a group inconsistently. The
 row must be the required connection (the observation's protocol, an allowed source kind, the target's peer for its
-role, for a capture the ``<target>:<case>`` operation reference and the client role's container, for a browser row an
+role, for a capture the ``<target>.<case>`` operation reference and the client role's container, for a browser row an
 allowed request type) and serve one observation only; an observation marked ``pending`` keeps its case pending; a partial
 report, an unfinished capture or a probe error makes it incomplete, and a rekey observation needs a seen rekey.
 Every report must fall between the approval and the result, and one collector report taken on the installation must
@@ -63,6 +63,8 @@ SECRETS = re.compile(
 
 
 REPORTS_DIR = "reports"
+# Target names form the capture tools' operation reference <target>.<case>, which they accept as [A-Za-z0-9._-]{1,64}.
+TARGET_NAME = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
 REPORT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$")
 
 
@@ -116,6 +118,11 @@ def validate_worksheet(ws: dict, scenarios: dict) -> None:
         problems.append(f"target {name} is named twice")
     for t in targets:
         name = t.get("name") or "?"
+        if not TARGET_NAME.match(str(t.get("name") or "")):
+            problems.append(
+                f"target {name}: name must be 1-60 letters, digits, '_' or '-' (it forms the capture operation "
+                "reference <target>.<case>)"
+            )
         if t.get("provider") not in PROVIDERS:
             problems.append(f"target {name}: provider {t.get('provider')} is not one of {', '.join(PROVIDERS)}")
         if t.get("kind") not in KINDS:
@@ -369,8 +376,8 @@ def binding(obs: dict, facts: dict, target: dict, case_id: str) -> list[str]:
             problems.append(f"needs a capture of the {obs['client']} ({container}), not of {facts['client']}")
     if facts["source"] == "browser" and obs.get("request_types") and facts["request_type"] not in obs["request_types"]:
         problems.append(f"needs a {' or '.join(obs['request_types'])} request, not {facts['request_type']}")
-    if facts["source"] in ("observer", "browser") and facts["operation"] != f"{target['name']}:{case_id}":
-        problems.append(f"the capture is of operation {facts['operation']!r}, not {target['name']}:{case_id}")
+    if facts["source"] in ("observer", "browser") and facts["operation"] != f"{target['name']}.{case_id}":
+        problems.append(f"the capture is of operation {facts['operation']!r}, not {target['name']}.{case_id}")
     return problems
 
 
