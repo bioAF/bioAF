@@ -9,7 +9,11 @@
 # creates the operator `op` (UID 1000, docker group), clones this repository's committed HEAD inside the container (a
 # clone, not a bind mount, so files have real owners) and copies the staged candidate in. The work directory is on the
 # container's overlay filesystem because its /tmp is a tmpfs without ACL support, which the released backend-init
-# needs. Writes the proof's evidence to <evidence file> and removes the container on every exit.
+# needs. The container is created and removed through the verified fixture lifecycle (tests/shell/crypto_fixture.bash):
+# labeled with this run, stale leftovers of ended runs removed first, and everything labeled with the run removed and
+# verified gone on every exit. The proof's evidence and install log (<evidence file>.install.log) are copied out
+# whatever happened, then the evidence ends with one "cleanup:" line. A failed or unverified cleanup fails the run even
+# when the proof passed.
 set -euo pipefail
 
 TAG="${1:?usage: candidate_update_in_dind.sh <source tag> <staged dir> <evidence file>}"
@@ -17,12 +21,41 @@ STAGED="$(cd "${2:?staged candidate directory required}" && pwd)"
 EVIDENCE="${3:?evidence file required}"
 REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 DIND="$(tr -d '[:space:]' < "$REPO/tests/shell/fixtures/crypto/images/dind.ref")"
-NAME="bioaf-s7-$$"
 
-cleanup() { docker rm -f -v "$NAME" >/dev/null 2>&1 || true; }
-trap cleanup EXIT
+# shellcheck source-path=SCRIPTDIR source=../shell/crypto_fixture.bash
+source "$REPO/tests/shell/crypto_fixture.bash"
+CRYPTO_OWNER="dec-sec-05-s7" # read by crypto_fixture.bash
+export CRYPTO_OWNER
+crypto_fixture_begin
+NAME="bioaf-s7-$CRYPTO_RUN_ID"
+labels=()
+while IFS= read -r line; do labels+=("$line"); done < <(crypto_labels)
 
-docker run -d --privileged --name "$NAME" --label bioaf.test.owner=dec-sec-05 \
+copy_out() {
+    docker exec "$NAME" cat /home/op/evidence.txt > "$EVIDENCE" 2>/dev/null ||
+        echo "proof evidence: not produced" > "$EVIDENCE"
+    local log
+    log="$(docker exec "$NAME" find /home/op/work -maxdepth 2 -name install.log 2>/dev/null | head -1)" || log=""
+    [ -z "$log" ] || docker exec "$NAME" cat "$log" > "$EVIDENCE.install.log" 2>/dev/null || true
+}
+
+finish() {
+    local status=$?
+    trap - EXIT
+    copy_out
+    if crypto_fixture_end; then
+        echo "cleanup: passed (run $CRYPTO_RUN_ID: container, networks and volumes removed and verified gone)" >> "$EVIDENCE"
+    else
+        echo "cleanup: FAILED (run $CRYPTO_RUN_ID: see the error above; remove resources labeled" \
+            "bioaf.test.run=$CRYPTO_RUN_ID)" >> "$EVIDENCE"
+        echo "S7 dind cleanup failed for run $CRYPTO_RUN_ID; the evidence records it." >&2
+        [ "$status" -ne 0 ] || status=3
+    fi
+    exit "$status"
+}
+trap finish EXIT
+
+docker run -d --privileged --name "$NAME" "${labels[@]}" \
     -v "$REPO:/src:ro" -v "$STAGED:/candidate:ro" "$DIND" >/dev/null
 for _ in $(seq 1 30); do
     docker exec "$NAME" docker info >/dev/null 2>&1 && break
@@ -39,4 +72,3 @@ docker exec "$NAME" su op -c '
     git config --global user.name "S7 proof" && git config --global user.email "s7-proof@example.com"
     mkdir -p ~/work && git clone -q /src ~/repo && cp -r /candidate ~/candidate
     cd ~/repo && TMPDIR=~/work tests/integration/candidate_update_from_release.sh "'"$TAG"'" ~/candidate ~/evidence.txt'
-docker exec "$NAME" cat /home/op/evidence.txt > "$EVIDENCE"
