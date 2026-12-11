@@ -363,18 +363,22 @@ jobs:
             || status=1
           exit $status
 
-      # success only when preparation and the fixtures both succeeded; anything else is that step's outcome.
+      # success only when preparation and the fixtures both succeeded; anything else is that step's outcome. The file
+      # names this run, attempt and the backend digest tested, so an artifact from another attempt reads as stale.
       - name: Write the shard result
         if: always()
         env:
           PREPARE: ${{ steps.prepare.outcome }}
           FIXTURES: ${{ steps.fixtures.outcome }}
+          BACKEND_DIGEST: ${{ needs.publish-images.outputs.backend_digest }}
         run: |
           mkdir -p verify-result
           result="$FIXTURES"
           [ "$PREPARE" = success ] || result="$PREPARE"
           case "$result" in success | failure | cancelled) ;; *) result=failure ;; esac
-          echo "$result" | tee verify-result/result
+          RESULT="$result" python3 -I -c 'import json, os; print(json.dumps({"result": os.environ["RESULT"],
+              "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "backend_digest": os.environ["BACKEND_DIGEST"]}))' | tee verify-result/result.json
 
       - name: Upload the shard result
         if: always()
@@ -431,13 +435,14 @@ jobs:
         run: |
           mkdir -p shard-results
           shards="$(python3 scripts/ci/transport_release_status.py shard-results --dir shard-results \
-            --aggregate "$VERIFY_RESULT")"
+            --aggregate "$VERIFY_RESULT" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --backend-digest "$BACKEND")"
           digests="$(python3 -I -c 'import json, os; print(json.dumps({
               "bioaf-backend": os.environ["BACKEND"], "bioaf-backend-init": os.environ["BACKEND_INIT"],
               "bioaf-frontend": os.environ["FRONTEND"], "bioaf-cellxgene": os.environ["CELLXGENE"]}))')"
           python3 scripts/ci/transport_release_status.py record --repo "$GITHUB_REPOSITORY" --tag "$TAG" \
             --commit "$(git rev-list -n 1 "$TAG" 2>/dev/null || git rev-parse HEAD)" \
-            --publish-result "$PUBLISH_RESULT" --shard-results "$shards" --digests "$digests" \
+            --publish-result "$PUBLISH_RESULT" --verify-result "$VERIFY_RESULT" --shard-results "$shards" --digests "$digests" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
             --summary "$GITHUB_STEP_SUMMARY"

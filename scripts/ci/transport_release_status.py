@@ -5,9 +5,10 @@ The release body carries one managed block (between ``<!-- bioaf-transport-verif
 
 - ``pending`` (subcommand ``pending``): written into the release notes before the release is created, so the marker
   stays truthful if publication, verification or reporting never finishes.
-- ``passed``: publication and every verification shard succeeded for the exact, complete digest manifest.
-- ``unverified``: anything else, with the reasons (publication failed/cancelled/skipped, a shard failed, was cancelled,
-  skipped or is missing, a digest is missing).
+- ``passed``: publication, the verification job and every verification shard succeeded for the exact, complete
+  digest manifest, each shard's result file bound to this run, attempt and backend digest.
+- ``unverified``: anything else, with the reasons (publication failed/cancelled/skipped, the verification job did not
+  succeed, a shard failed, was cancelled, skipped, missing, unreadable or stale, a digest is missing).
 
 ``record`` reads the release, refuses to let an older run or attempt overwrite a newer result, and invalidates an
 earlier pass for other digests by writing ``pending`` first. An unverified result opens or updates one issue per tag
@@ -18,7 +19,7 @@ published images: not live acceptance and not complete post-quantum coverage. St
 
     python3 scripts/ci/transport_release_status.py pending --notes /tmp/release_body.md --tag "$TAG" --commit "$SHA"
     python3 scripts/ci/transport_release_status.py record --repo "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$SHA" \\
-        --publish-result success --shard-results '{"verify-1": "success"}' --digests '{"bioaf-backend": "sha256:..."}' \\
+        --publish-result success --verify-result success --shard-results '{"verify-1": "success"}' --digests '{"bioaf-backend": "sha256:..."}' \\
         --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --run-url "$RUN_URL" --summary "$GITHUB_STEP_SUMMARY"
 
 Needs GITHUB_TOKEN (contents: write, issues: write) and GITHUB_API_URL (set by Actions).
@@ -102,10 +103,12 @@ def existing_meta(body: str) -> dict:
         return {}
 
 
-def evaluate(publish: str, shards: dict, digests: dict) -> tuple[str, list[str]]:
+def evaluate(publish: str, verify: str, shards: dict, digests: dict) -> tuple[str, list[str]]:
     reasons = []
     if publish != "success":
         reasons.append(f"publication {publish or 'missing'}")
+    if verify != "success":
+        reasons.append(f"verification job {verify or 'missing'}")
     for shard in SHARDS:
         result = shards.get(shard) or "missing"
         if result != "success":
@@ -190,7 +193,7 @@ def record(args: argparse.Namespace, out: list[str]) -> int:
     except ValueError:
         out.append("FAILED: shard results, digests or run identity could not be read; nothing was written.")
         return 2
-    status, reasons = evaluate(args.publish_result, shards, digests)
+    status, reasons = evaluate(args.publish_result, args.verify_result, shards, digests)
     gh = GitHub(
         os.environ.get("GITHUB_API_URL", "https://api.github.com"), os.environ.get("GITHUB_TOKEN", ""), args.repo
     )
@@ -262,17 +265,35 @@ def record(args: argparse.Namespace, out: list[str]) -> int:
 RESULTS = frozenset({"success", "failure", "cancelled", "skipped"})
 
 
-def shard_results(directory: str, aggregate: str) -> dict:
-    """Each shard's result from its own result file; a shard without one takes the job's result, never success."""
+def shard_results(directory: str, aggregate: str, run_id: str, run_attempt: str, backend_digest: str) -> dict:
+    """Each shard's result from its own result file, bound to this run, attempt and the backend digest it tested.
+
+    A file from another run, attempt or digest is ``stale``; an unparseable one is ``unreadable``. A shard without a
+    file takes the job's result, never success. When the verification job itself did not succeed, no shard is success
+    whatever its file says: a failed evidence upload or a stale artifact cannot turn a failed job into a pass.
+    """
+    expected = {"run_id": str(run_id), "run_attempt": str(run_attempt), "backend_digest": backend_digest}
+    fallback = aggregate if aggregate in RESULTS - {"success"} else "missing"
     results = {}
     for shard in SHARDS:
-        path = os.path.join(directory, f"transport-verification-result-{shard}", "result")
+        path = os.path.join(directory, f"transport-verification-result-{shard}", "result.json")
         try:
             with open(path, encoding="utf-8") as f:
-                value = f.read().strip()
-            results[shard] = value if value in RESULTS else "unreadable"
+                data = json.load(f)
         except OSError:
-            results[shard] = aggregate if aggregate in RESULTS - {"success"} else "missing"
+            results[shard] = fallback
+            continue
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or data.get("result") not in RESULTS:
+            value = "unreadable"
+        elif {k: str(data.get(k)) for k in expected} != expected:
+            value = "stale"
+        else:
+            value = data["result"]
+        if value == "success" and aggregate != "success":
+            value = fallback
+        results[shard] = value
     return results
 
 
@@ -286,12 +307,16 @@ def main(argv: list[str] | None = None) -> int:
     shards = sub.add_parser("shard-results")
     shards.add_argument("--dir", required=True)
     shards.add_argument("--aggregate", default="")
+    shards.add_argument("--run-id", required=True)
+    shards.add_argument("--run-attempt", required=True)
+    shards.add_argument("--backend-digest", required=True)
     rec = sub.add_parser("record")
     for name in (
         "repo",
         "tag",
         "commit",
         "publish-result",
+        "verify-result",
         "shard-results",
         "digests",
         "run-id",
@@ -303,7 +328,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "shard-results":
-        print(json.dumps(shard_results(args.dir, args.aggregate), sort_keys=True))
+        found = shard_results(args.dir, args.aggregate, args.run_id, args.run_attempt, args.backend_digest)
+        print(json.dumps(found, sort_keys=True))
         return 0
 
     if args.command == "pending":

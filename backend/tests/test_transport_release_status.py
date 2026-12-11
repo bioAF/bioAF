@@ -107,7 +107,9 @@ def gh():
     server.shutdown()
 
 
-def record(gh, tmp_path, *, publish="success", shards=None, digests=None, run_id="100", attempt="1", extra=()):
+def record(
+    gh, tmp_path, *, publish="success", verify="success", shards=None, digests=None, run_id="100", attempt="1", extra=()
+):
     shards = shards if shards is not None else {"verify-1": "success", "verify-2": "success"}
     digests = DIGESTS if digests is None else digests
     summary = tmp_path / "summary.md"
@@ -124,6 +126,8 @@ def record(gh, tmp_path, *, publish="success", shards=None, digests=None, run_id
             "f" * 40,
             "--publish-result",
             publish,
+            "--verify-result",
+            verify,
             "--shard-results",
             json.dumps(shards),
             "--digests",
@@ -319,6 +323,8 @@ def test_no_release_changes_nothing(gh, tmp_path):
             "",
             "--publish-result",
             "skipped",
+            "--verify-result",
+            "skipped",
             "--shard-results",
             "{}",
             "--digests",
@@ -347,14 +353,36 @@ def test_a_run_url_with_a_query_is_refused(gh, tmp_path):
 # ── per-shard results from the shards' own result files ──
 
 
+RUN = {"run_id": "100", "run_attempt": "2", "backend_digest": "sha256:" + "b" * 64}
+
+
+def bound(result: str, **change) -> str:
+    """A shard result file as the verify job writes it: bound to its run, attempt and the backend digest it tested."""
+    return json.dumps({"result": result, **RUN, **change})
+
+
 def shard_results(tmp_path, files: dict[str, str], aggregate: str) -> dict:
     d = tmp_path / "results"
-    for shard, result in files.items():
+    for shard, text in files.items():
         (d / f"transport-verification-result-{shard}").mkdir(parents=True)
-        (d / f"transport-verification-result-{shard}" / "result").write_text(result + "\n")
+        (d / f"transport-verification-result-{shard}" / "result.json").write_text(text + "\n")
     d.mkdir(exist_ok=True)
     done = subprocess.run(
-        [sys.executable, str(SCRIPT), "shard-results", "--dir", str(d), "--aggregate", aggregate],
+        [
+            sys.executable,
+            str(SCRIPT),
+            "shard-results",
+            "--dir",
+            str(d),
+            "--aggregate",
+            aggregate,
+            "--run-id",
+            RUN["run_id"],
+            "--run-attempt",
+            RUN["run_attempt"],
+            "--backend-digest",
+            RUN["backend_digest"],
+        ],
         capture_output=True,
         text=True,
     )
@@ -363,8 +391,15 @@ def shard_results(tmp_path, files: dict[str, str], aggregate: str) -> dict:
 
 
 def test_each_shard_reports_its_own_result(tmp_path):
-    got = shard_results(tmp_path, {"verify-1": "success", "verify-2": "failure"}, "failure")
-    assert got == {"verify-1": "success", "verify-2": "failure"}
+    got = shard_results(tmp_path, {"verify-1": bound("success"), "verify-2": bound("failure")}, "failure")
+    assert got["verify-2"] == "failure" and got["verify-1"] != "success"
+
+
+def test_a_failed_verification_job_is_never_success_whatever_its_files_say(tmp_path):
+    for aggregate in ("failure", "cancelled", "skipped", ""):
+        d = tmp_path / (aggregate or "empty")
+        got = shard_results(d, {"verify-1": bound("success"), "verify-2": bound("success")}, aggregate)
+        assert "success" not in got.values(), (aggregate, got)
 
 
 @pytest.mark.parametrize(
@@ -378,10 +413,29 @@ def test_each_shard_reports_its_own_result(tmp_path):
     ],
 )
 def test_a_shard_without_a_result_file_takes_the_job_result_never_success(tmp_path, aggregate, expected):
-    got = shard_results(tmp_path, {"verify-1": "success"}, aggregate)
-    assert got["verify-1"] == "success" and got["verify-2"] == expected
+    got = shard_results(tmp_path, {"verify-1": bound("success")}, aggregate)
+    assert got["verify-2"] == expected
+    assert got["verify-1"] == ("success" if aggregate == "success" else expected)
 
 
-def test_an_unrecognized_result_file_is_not_success(tmp_path):
-    got = shard_results(tmp_path, {"verify-1": "succes", "verify-2": "success"}, "success")
+@pytest.mark.parametrize(
+    "change",
+    [{"run_id": "99"}, {"run_attempt": "1"}, {"backend_digest": "sha256:" + "c" * 64}],
+    ids=["other-run", "earlier-attempt", "other-digest"],
+)
+def test_a_result_file_from_another_run_attempt_or_digest_is_stale(tmp_path, change):
+    got = shard_results(tmp_path, {"verify-1": bound("success", **change), "verify-2": bound("success")}, "success")
+    assert got == {"verify-1": "stale", "verify-2": "success"}
+
+
+@pytest.mark.parametrize("text", ["success", "{}", json.dumps({"result": "succes", **RUN}), "[1]"])
+def test_an_unrecognized_result_file_is_not_success(tmp_path, text):
+    got = shard_results(tmp_path, {"verify-1": text, "verify-2": bound("success")}, "success")
     assert got["verify-1"] == "unreadable"
+
+
+def test_record_refuses_a_pass_when_the_verification_job_did_not_succeed(gh, tmp_path):
+    done, summary = record(gh, tmp_path, verify="failure")
+    assert done.returncode == 0, done.stdout + done.stderr
+    meta = block(gh.release["body"])
+    assert "unverified" in meta and "verification job failure" in gh.release["body"]

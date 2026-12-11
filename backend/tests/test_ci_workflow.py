@@ -1370,6 +1370,25 @@ def test_the_status_is_recorded_whatever_publication_and_verification_did():
     assert [s.get("uses", "").split("@")[0] for s in soft] == ["actions/download-artifact"]
 
 
+def test_each_shard_result_is_bound_to_its_run_attempt_and_tested_digest():
+    verify = _release()["jobs"][VERIFY_JOB]
+    [write] = [s for s in verify["steps"] if "verify-result/result.json" in s.get("run", "")]
+    assert write.get("if") == "always()"
+    assert write["env"]["BACKEND_DIGEST"] == "${{ needs.publish-images.outputs.backend_digest }}"
+    for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "BACKEND_DIGEST"):
+        assert key in write["run"]
+    record = next(
+        s for s in _release()["jobs"][RECORD_JOB]["steps"] if "transport_release_status.py record" in s.get("run", "")
+    )
+    assert record["env"]["VERIFY_RESULT"] == "${{ needs.verify-published-transport.result }}"
+    for flag in (
+        '--verify-result "$VERIFY_RESULT"',
+        '--run-attempt "$GITHUB_RUN_ATTEMPT"',
+        '--backend-digest "$BACKEND"',
+    ):
+        assert flag in record["run"]
+
+
 def test_only_the_reporting_job_can_write_releases_or_issues():
     jobs = _release()["jobs"]
     writers = {n for n, j in jobs.items() if "issues" in (j.get("permissions") or {})}
