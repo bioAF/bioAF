@@ -19,7 +19,10 @@ setup() {
 echo "$*" >> "$FAKE_LOG"
 case "$1" in
     info) exit 0 ;;
-    run) echo "fake-container" >> "$FAKE_STATE"; echo "fake-container"; exit 0 ;;
+    run)
+        # FAKE_LOCK: the evidence directory and its files stop being writable once the container exists.
+        [ -z "${FAKE_LOCK:-}" ] || chmod a-w "$FAKE_LOCK" "$FAKE_LOCK"/*
+        echo "fake-container" >> "$FAKE_STATE"; echo "fake-container"; exit 0 ;;
     ps)
         # FAKE_QUERY_FAILS_LATE: Docker stops answering once the container exists (the start's query still answers).
         [ -n "${FAKE_QUERY_FAILS_LATE:-}" ] && grep -q "^run " "$FAKE_LOG" && exit 1
@@ -41,6 +44,30 @@ SH
     chmod +x "$BATS_TEST_TMPDIR/bin/docker"
     export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
     EVIDENCE="$BATS_TEST_TMPDIR/evidence.txt"
+}
+
+teardown() {
+    chmod -R u+w "$BATS_TEST_TMPDIR" 2>/dev/null || true
+}
+
+@test "an evidence destination that cannot be written is refused before any container exists" {
+    run "$WRAPPER" v2026.12.26 "$BATS_TEST_TMPDIR/staged" "$BATS_TEST_TMPDIR/missing/evidence.txt"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"evidence"* ]]
+    [ "$(grep -c "^run " "$FAKE_LOG")" -eq 0 ]
+    mkdir "$BATS_TEST_TMPDIR/locked" && chmod a-w "$BATS_TEST_TMPDIR/locked"
+    run "$WRAPPER" v2026.12.26 "$BATS_TEST_TMPDIR/staged" "$BATS_TEST_TMPDIR/locked/evidence.txt"
+    [ "$status" -ne 0 ]
+    [ "$(grep -c "^run " "$FAKE_LOG")" -eq 0 ]
+}
+
+@test "evidence that cannot be written at the end still leaves the container removed, and fails" {
+    mkdir "$BATS_TEST_TMPDIR/out"
+    FAKE_LOCK="$BATS_TEST_TMPDIR/out" run "$WRAPPER" v2026.12.26 "$BATS_TEST_TMPDIR/staged" "$BATS_TEST_TMPDIR/out/evidence.txt"
+    [ "$status" -ne 0 ]
+    grep -q "^rm -f -v" "$FAKE_LOG"
+    [ ! -s "$FAKE_STATE" ]
+    [[ "$output" == *"evidence"* ]]
 }
 
 @test "a clean run passes, labels its container with the run and records a verified cleanup" {

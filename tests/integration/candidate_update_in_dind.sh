@@ -19,6 +19,12 @@ set -euo pipefail
 TAG="${1:?usage: candidate_update_in_dind.sh <source tag> <staged dir> <evidence file>}"
 STAGED="$(cd "${2:?staged candidate directory required}" && pwd)"
 EVIDENCE="${3:?evidence file required}"
+# The evidence destination must be writable before anything is created: a failure to record must never be what keeps
+# a privileged container from being removed.
+if ! { [ -d "$(dirname "$EVIDENCE")" ] && [ -w "$(dirname "$EVIDENCE")" ] && : >> "$EVIDENCE"; } 2>/dev/null; then
+    echo "The evidence file $EVIDENCE cannot be written; nothing was started." >&2
+    exit 2
+fi
 REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 DIND="$(tr -d '[:space:]' < "$REPO/tests/shell/fixtures/crypto/images/dind.ref")"
 
@@ -32,24 +38,31 @@ labels=()
 while IFS= read -r line; do labels+=("$line"); done < <(crypto_labels)
 
 copy_out() {
-    docker exec "$NAME" cat /home/op/evidence.txt > "$EVIDENCE" 2>/dev/null ||
-        echo "proof evidence: not produced" > "$EVIDENCE"
     local log
+    { docker exec "$NAME" cat /home/op/evidence.txt > "$EVIDENCE"; } 2>/dev/null ||
+        { echo "proof evidence: not produced" > "$EVIDENCE"; } 2>/dev/null || return 1
     log="$(docker exec "$NAME" find /home/op/work -maxdepth 2 -name install.log 2>/dev/null | head -1)" || log=""
-    [ -z "$log" ] || docker exec "$NAME" cat "$log" > "$EVIDENCE.install.log" 2>/dev/null || true
+    [ -z "$log" ] || { docker exec "$NAME" cat "$log" > "$EVIDENCE.install.log"; } 2>/dev/null || true
 }
 
+# Cleanup is unconditional: nothing before crypto_fixture_end can stop it, and a failure to record is reported, not
+# allowed to skip removal.
 finish() {
-    local status=$?
+    local status=$? recorded=1 line
     trap - EXIT
-    copy_out
+    set +e
+    copy_out || recorded=0
     if crypto_fixture_end; then
-        echo "cleanup: passed (run $CRYPTO_RUN_ID: container, networks and volumes removed and verified gone)" >> "$EVIDENCE"
+        line="cleanup: passed (run $CRYPTO_RUN_ID: container, networks and volumes removed and verified gone)"
     else
-        echo "cleanup: FAILED (run $CRYPTO_RUN_ID: see the error above; remove resources labeled" \
-            "bioaf.test.run=$CRYPTO_RUN_ID)" >> "$EVIDENCE"
-        echo "S7 dind cleanup failed for run $CRYPTO_RUN_ID; the evidence records it." >&2
+        line="cleanup: FAILED (run $CRYPTO_RUN_ID: see the error above; remove resources labeled bioaf.test.run=$CRYPTO_RUN_ID)"
+        echo "S7 dind cleanup failed for run $CRYPTO_RUN_ID." >&2
         [ "$status" -ne 0 ] || status=3
+    fi
+    { echo "$line" >> "$EVIDENCE"; } 2>/dev/null || recorded=0
+    if [ "$recorded" -eq 0 ]; then
+        echo "The evidence file $EVIDENCE could not be written; $line" >&2
+        [ "$status" -ne 0 ] || status=4
     fi
     exit "$status"
 }
