@@ -797,8 +797,9 @@ def _checkouts() -> list[tuple[str, str, dict]]:
 def test_every_checkout_drops_its_credential():
     # No job pushes with, or later fetches through, the checkout's token; the release push authenticates on its own.
     checkouts = _checkouts()
-    # 20 before selective CI, plus the classifier's and the workflow-lint job's, plus the base image copy's two.
-    assert len(checkouts) == 24
+    # 20 before selective CI, plus the classifier's and the workflow-lint job's, plus the base image copy's two,
+    # plus the transport fixture shards' (dec-sec step 05).
+    assert len(checkouts) == 25
     kept = [(f, j) for f, j, s in checkouts if (s.get("with") or {}).get("persist-credentials") is not False]
     assert kept == []
     tokens = [(f, j) for f, j, s in checkouts if "token" in (s.get("with") or {})]
@@ -1074,6 +1075,8 @@ def test_the_classifier_reads_the_whole_pull_request(workflow):
     assert job["outputs"] == {
         "mode": f"${{{{ steps.{step['id']}.outputs.mode }}}}",
         "allowed_skips": f"${{{{ steps.{step['id']}.outputs.allowed_skips }}}}",
+        # dec-sec step 05: the transport fixture selection.
+        "transport_required": f"${{{{ steps.{step['id']}.outputs.transport_required }}}}",
     }
 
 
@@ -1090,7 +1093,13 @@ def test_scanning_review_and_docs_lint_run_on_every_pull_request(workflow, job):
 
 
 def test_the_jobs_are_exactly_the_classified_set(workflow):
-    assert set(workflow["jobs"]) == APPLICATION_JOBS | EVERY_PR_JOBS | {CLASSIFIER_JOB, LINT_JOB, GATE_JOB}
+    # dec-sec step 05 adds the transport fixture shards, selected separately (see test_the_transport_shards_run_...).
+    assert set(workflow["jobs"]) == APPLICATION_JOBS | EVERY_PR_JOBS | {
+        CLASSIFIER_JOB,
+        LINT_JOB,
+        GATE_JOB,
+        "crypto-fixtures",
+    }
 
 
 def test_the_workflow_lint_job_is_read_only_and_runs_for_ci_and_full_modes(workflow):
@@ -1233,3 +1242,55 @@ def test_the_secret_scanner_image_is_pinned_by_digest(workflow):
     )
     assert re.fullmatch(r"\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", step["with"]["version"])
     assert step["with"]["extra_args"] == "--only-verified"
+
+
+# ── transport fixture shards (dec-sec step 05) ──
+
+TRANSPORT_JOB = "crypto-fixtures"
+SHARDS = ["crypto-fixtures-1", "crypto-fixtures-2"]
+
+
+def _run_text(job: dict) -> str:
+    return "\n".join(s.get("run", "") for s in job["steps"])
+
+
+def test_the_classifier_exports_the_transport_selection(workflow):
+    job = workflow["jobs"][CLASSIFIER_JOB]
+    [step] = [s for s in job["steps"] if "scripts/ci/classify_changes.py" in s.get("run", "")]
+    assert job["outputs"]["transport_required"] == f"${{{{ steps.{step['id']}.outputs.transport_required }}}}"
+
+
+def test_the_transport_shards_run_only_when_selected(workflow):
+    job = workflow["jobs"][TRANSPORT_JOB]
+    assert CLASSIFIER_JOB in job["needs"]
+    assert job["if"] == "needs.changes.outputs.transport_required == 'true'"
+    assert job["strategy"]["matrix"]["shard"] == SHARDS
+    assert job["strategy"]["fail-fast"] is False
+    assert job["timeout-minutes"] == 45
+    assert job["permissions"] == {"contents": "read"}
+
+
+def test_each_shard_runs_its_manifest_group_after_a_bounded_prefetch(workflow):
+    job = workflow["jobs"][TRANSPORT_JOB]
+    runs = [s.get("run", "") for s in job["steps"]]
+    prefetch = [r for r in runs if "scripts/ci/prefetch_images.py" in r]
+    assert len(prefetch) == 1 and "--deadline 600" in prefetch[0]
+    assert "--ref-dir tests/shell/fixtures/crypto/images" in prefetch[0]
+    listing = [r for r in runs if "scripts/ci/shell_suites.py list" in r]
+    assert len(listing) == 1 and '"$SHARD"' in listing[0]
+    gate = [s for s in job["steps"] if "scripts/ci/bats_status.py" in s.get("run", "")]
+    assert len(gate) == 1 and not gate[0].get("continue-on-error")
+    upload = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert len(upload) == 1 and upload[0]["if"] == "always()"
+    assert "matrix.shard" in upload[0]["with"]["name"]
+    assert not any(s.get("continue-on-error") for s in job["steps"])
+
+
+def test_the_shell_job_runs_only_its_manifest_group(workflow):
+    text = _run_text(workflow["jobs"]["shell-tests"])
+    assert "scripts/ci/shell_suites.py list shell" in text
+    assert "tests/shell \\" not in text and " tests/shell\n" not in text
+
+
+def test_the_gate_waits_for_the_transport_shards(workflow):
+    assert TRANSPORT_JOB in workflow["jobs"][GATE_JOB]["needs"]

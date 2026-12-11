@@ -40,6 +40,7 @@ jobs:
     outputs:
       mode: ${{ steps.classify.outputs.mode }}
       allowed_skips: ${{ steps.classify.outputs.allowed_skips }}
+      transport_required: ${{ steps.classify.outputs.transport_required }}
     steps:
       # Full history: the pull request is compared with its merge base, across all of its commits.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -649,10 +650,13 @@ jobs:
             openssl version
           } | tee shell-evidence/environment.txt
 
+      # The suites tests/shell/suites.json assigns to this job; the Docker transport fixtures run in crypto-fixtures.
       - name: Run the Bats suites
         run: |
           status=0
-          bats --formatter tap --report-formatter junit --output shell-evidence tests/shell \
+          mapfile -t suites < <(python3 scripts/ci/shell_suites.py list shell)
+          [ "${#suites[@]}" -gt 0 ] || { echo "::error::No suites selected for the Shell Tests job."; exit 1; }
+          bats --formatter tap --report-formatter junit --output shell-evidence "${suites[@]}" \
             2>&1 | tee shell-evidence/bats-output.tap || status=$?
           python3 scripts/ci/bats_status.py shell-evidence/bats-output.tap --summary "$GITHUB_STEP_SUMMARY" \
             || status=1
@@ -664,6 +668,80 @@ jobs:
         with:
           name: shell-test-evidence
           path: shell-evidence/
+          if-no-files-found: warn
+
+  # The Docker transport fixtures (dec-sec step 05): real handshakes from the serving images and pinned clients against
+  # local peers, in the two shards tests/shell/suites.json defines. They run when the classifier selects them
+  # (a transport input, an unmapped path, an empty diff or ci:full); the merge gate accepts their skip only from a
+  # successful classification that left them out, and a skipped run carries no fixture evidence. The pinned images
+  # are pulled first inside a ten-minute deadline (one retry for a registry transport failure); a failed preparation
+  # fails the shard as infrastructure, never a skip.
+  crypto-fixtures:
+    name: Transport Fixtures (${{ matrix.shard }})
+    needs: changes
+    if: needs.changes.outputs.transport_required == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [crypto-fixtures-1, crypto-fixtures-2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Bats and record the environment
+        run: |
+          mkdir -p crypto-evidence
+          git clone --quiet --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core "$RUNNER_TEMP/bats-core"
+          "$RUNNER_TEMP/bats-core/install.sh" "$HOME/.local"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          {
+            bats --version
+            python --version
+            docker version --format 'docker {{.Server.Version}}'
+            docker compose version
+            google-chrome --version || echo "google-chrome: not found"
+            openssl version
+          } | tee crypto-evidence/environment.txt
+
+      - name: Prepare the pinned fixture images
+        run: |
+          start=$(date +%s)
+          python3 scripts/ci/prefetch_images.py --ref-dir tests/shell/fixtures/crypto/images \
+            --image-inputs docker/image-inputs.json --image-input cloud-sdk-slim --image-input aws-cli \
+            --deadline 600 --report crypto-evidence/prefetch.json
+          echo "prepare_seconds=$(( $(date +%s) - start ))" >> crypto-evidence/timings.env
+
+      - name: Run the shard's Bats suites
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          status=0
+          start=$(date +%s)
+          mapfile -t suites < <(python3 scripts/ci/shell_suites.py list "$SHARD")
+          [ "${#suites[@]}" -gt 0 ] || { echo "::error::No suites selected for $SHARD."; exit 1; }
+          bats --formatter tap --report-formatter junit --output crypto-evidence "${suites[@]}" \
+            2>&1 | tee crypto-evidence/bats-output.tap || status=$?
+          echo "bats_seconds=$(( $(date +%s) - start ))" >> crypto-evidence/timings.env
+          python3 scripts/ci/bats_status.py crypto-evidence/bats-output.tap --summary "$GITHUB_STEP_SUMMARY" \
+            || status=1
+          exit $status
+
+      - name: Upload transport fixture evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: transport-fixture-evidence-${{ matrix.shard }}
+          path: crypto-evidence/
           if-no-files-found: warn
 
   # One comment per pull request with backend and frontend line and branch coverage, the gates, the
@@ -722,6 +800,7 @@ jobs:
       - python-sdk
       - r-sdk
       - shell-tests
+      - crypto-fixtures
       - update-agent-systemd
       - security-scan
       - dependency-review
