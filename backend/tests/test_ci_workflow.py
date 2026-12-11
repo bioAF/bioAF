@@ -1210,6 +1210,8 @@ def test_the_build_workflow_keeps_its_own_path_filters():
         # The service image package policy runs here: a change to it, or to this workflow, must rerun it.
         "tests/integration/service_image_packages.sh",
         ".github/workflows/build.yml",
+        # dec-sec step 05: the reviewed image inputs the serving runtimes are built from.
+        "docker/image-inputs.json",
     ]
 
 
@@ -1373,3 +1375,13 @@ def test_only_the_reporting_job_can_write_releases_or_issues():
     writers = {n for n, j in jobs.items() if "issues" in (j.get("permissions") or {})}
     assert writers == {RECORD_JOB}
     assert jobs[VERIFY_JOB]["permissions"] == {"contents": "read"}
+
+
+def test_the_built_backend_image_proves_its_hybrid_ssh_capability():
+    """dec-sec step 05: the image this job just built, not a rebuild, must load an ML-KEM capable AsyncSSH."""
+    build = yaml.safe_load((REPO / ".github" / "workflows" / "build.yml").read_text())
+    steps = build["jobs"]["build-backend"]["steps"]
+    [step] = [s for s in steps if "app.cli.ssh_transport_probe capability" in s.get("run", "")]
+    assert step["env"]["IMAGE"] == "bioaf/bioaf-backend:pr-${{ github.event.pull_request.number }}"
+    assert '"$IMAGE"' in step["run"] and "--network none" in step["run"]
+    assert "docker build" not in step["run"] and not step.get("continue-on-error")

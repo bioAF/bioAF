@@ -15,6 +15,7 @@ on:
       - "scripts/executable_evidence.py"
       - "tests/integration/service_image_packages.sh"
       - ".github/workflows/build.yml"
+      - "docker/image-inputs.json"
 
 permissions:
   contents: read
@@ -147,6 +148,16 @@ jobs:
             python3 scripts/executable_evidence.py verify docker/executable-evidence/terraform.json "$RUNNER_TEMP/terraform"
             rm -f "$RUNNER_TEMP/terraform"
           done
+
+      # dec-sec step 05: the image just built (no rebuild) loads an AsyncSSH that can negotiate ML-KEM key exchange
+      # with Work Nodes; the probe exits non-zero for anything but hybrid_capable. Handshakes against real peers run
+      # in ci.yml's crypto-fixtures shards and against published digests at release.
+      - name: Built image keeps hybrid SSH key exchange
+        env:
+          IMAGE: bioaf/bioaf-backend:pr-${{ github.event.pull_request.number }}
+        run: |
+          docker run --rm --network none --entrypoint python -e BIOAF_INSTALL_METRICS_DISABLED=1 \
+            -e BIOAF_COMPUTE_MODE=local "$IMAGE" -m app.cli.ssh_transport_probe capability
 
   build-frontend:
     name: Build Frontend Image
