@@ -426,29 +426,15 @@ UNRELATED = [
     "backend/alembic/versions/200_x.py",
     "backend/tests/test_project_service.py",
 ]
-# API, service and SDK code is read: it leaves the fixtures out only when it opens no network or TLS connection of its
-# own. A path whose content cannot be read selects them.
-CONTENT_CHECKED = [
+# API, service and SDK code can open connections of its own; no pattern can prove a change does not, so it always
+# selects the fixtures.
+APPLICATION_CODE = [
     "backend/app/api/projects.py",
     "backend/app/services/project_service.py",
     "backend/app/services/qc/multiqc.py",
+    "backend/app/services/new_tls_client.py",
     "sdk/python/bioaf/models.py",
     "sdk/r/R/models.R",
-]
-NEUTRAL = "from app.models.project import Project\n\n\ndef name(p: Project) -> str:\n    return p.name\n"
-NETWORK = [
-    "import ssl\n",
-    "import httpx\n",
-    "from urllib.request import urlopen\n",
-    "    import asyncssh\n",
-    "from google.cloud import storage\n",
-    "import boto3\n",
-    "from kubernetes_asyncio import client\n",
-    "reader, writer = await asyncio.open_connection(host, 443, ssl=ctx)\n",
-    'subprocess.run(["ssh", host])\n',
-    'subprocess.run(["git", "clone", url])\n',
-    "library(httr2)\n",
-    "resp <- httr::GET(url)\n",
 ]
 
 
@@ -462,41 +448,10 @@ def test_unrelated_documentation_and_ci_configuration_paths_leave_the_fixtures_o
     assert classifier.classify_transport([path], []).required is False
 
 
-def reader(content):
-    return lambda path: content
-
-
-@pytest.mark.parametrize("path", CONTENT_CHECKED)
-def test_api_service_and_sdk_code_without_its_own_connections_leaves_the_fixtures_out(classifier, path):
-    assert classifier.classify_transport([path], [], read=reader(NEUTRAL)).required is False
-
-
-@pytest.mark.parametrize("snippet", NETWORK)
-def test_api_service_or_sdk_code_that_opens_its_own_connection_selects_the_fixtures(classifier, snippet):
-    for path in ("backend/app/services/new_tls_client.py", "backend/app/api/new_route.py", "sdk/r/R/new.R"):
-        result = classifier.classify_transport([path], [], read=reader(NEUTRAL + snippet))
-        assert result.required is True, (path, snippet)
-        assert any(path in r for r in result.reasons)
-
-
-@pytest.mark.parametrize("path", CONTENT_CHECKED)
-def test_unread_api_service_or_sdk_code_selects_the_fixtures(classifier, path):
-    assert classifier.classify_transport([path], []).required is True
-
-    def broken(_):
-        raise OSError("unreadable")
-
-    assert classifier.classify_transport([path], [], read=broken).required is True
-
-
-def test_a_deleted_service_file_opens_no_connection(classifier):
-    result = classifier.classify_transport(["backend/app/services/old_service.py"], [], read=reader(None))
-    assert result.required is False
-
-
-def test_other_files_in_those_trees_are_unmapped_and_select_the_fixtures(classifier):
-    for path in ("sdk/python/pyproject.toml", "sdk/r/DESCRIPTION", "backend/app/services/data.json"):
-        assert classifier.classify_transport([path], [], read=reader("x")).required is True, path
+@pytest.mark.parametrize("path", APPLICATION_CODE)
+def test_api_service_and_sdk_code_always_selects_the_fixtures(classifier, path):
+    result = classifier.classify_transport([path], [])
+    assert result.required is True and any(path in r for r in result.reasons)
 
 
 def test_one_transport_path_selects_the_whole_pull_request(classifier):
@@ -542,24 +497,13 @@ def test_the_command_skips_the_fixtures_for_an_unrelated_full_change(repo):
     assert json.loads(outputs["allowed_skips"]) == ["crypto-fixtures"]
 
 
-def test_the_command_reads_a_changed_service_at_the_head_commit(repo):
+def test_the_command_selects_the_fixtures_for_a_new_https_client_the_old_pattern_missed(repo):
     base = _git(repo, "rev-parse", "HEAD")
-    head = _commit(repo, {"backend/app/services/plain_service.py": "x = 1\n"}, "plain")
-    _, outputs, _ = _run(repo, base, head)
-    assert outputs["transport_required"] == "false"
-    head2 = _commit(repo, {"backend/app/services/new_tls_client.py": "import ssl\n"}, "client")
-    _, outputs, summary = _run(repo, base, head2)
+    code = "from http import client\n\n\ndef get(h):\n    return client.HTTPSConnection(h)\n"
+    head = _commit(repo, {"backend/app/services/new_client.py": code}, "client")
+    _, outputs, summary = _run(repo, base, head)
     assert outputs["transport_required"] == "true"
-    assert "backend/app/services/new_tls_client.py" in summary
-
-
-def test_the_command_counts_a_deleted_service_as_opening_nothing(repo):
-    _commit(repo, {"backend/app/services/old.py": "import httpx\n"}, "add")
-    base = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "rm", "-q", "backend/app/services/old.py")
-    head = _commit(repo, {}, "remove")
-    _, outputs, _ = _run(repo, base, head)
-    assert outputs["transport_required"] == "false"
+    assert "backend/app/services/new_client.py" in summary
 
 
 def test_the_command_skips_the_fixtures_for_documentation(repo):
