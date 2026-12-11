@@ -630,18 +630,12 @@ async def test_stale_run_recovery_leaves_another_operations_runs_alone(session):
     session.add_all([owned, legacy])
     await session.commit()
 
-    with patch.object(TerraformExecutor, "_resolve_cloud_and_config", return_value=(_NoLockCloud(), {})):
-        await TerraformExecutor._recover_stale_runs(session)
+    await TerraformExecutor._recover_stale_runs(session)
     await session.commit()
 
     statuses = dict((await session.execute(select(TerraformRun.id, TerraformRun.status))).all())
     assert statuses[owned.id] == "applying"
     assert statuses[legacy.id] == "failed"
-
-
-class _NoLockCloud:
-    def lock_object_path(self, module_name):
-        return None
 
 
 def test_now_helper_is_timezone_aware():

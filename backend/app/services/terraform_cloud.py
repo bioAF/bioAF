@@ -151,16 +151,6 @@ class TerraformCloud(ABC):
         or the module name is not one module: nothing may then be locked or unlocked.
         """
 
-    def lock_object_path(self, module_name: str | None) -> str | None:
-        """State-store object key for ``module_name``'s lock, or None when this
-        cloud has no executor-deletable lock object.
-
-        The executor deletes this object via the storage adapter after a failed or
-        abandoned run. Default None (no deletable lock); each cloud overrides for
-        its remote-state backend's lock convention.
-        """
-        return None
-
 
 class AwsTerraformCloud(TerraformCloud):
     """AWS column: AWS modules, S3 remote state, ambient instance-profile creds."""
@@ -378,13 +368,6 @@ class AwsTerraformCloud(TerraformCloud):
             from app.services import eks_endpoint
 
             await eks_endpoint.finish_destroy(session)
-
-    def lock_object_path(self, module_name: str | None) -> str | None:
-        # Deferred: Terraform's S3 backend with use_lockfile writes a <key>.tflock
-        # object whose deletion path differs from GCS; faithful S3 lock cleanup is
-        # a separate follow-up (see cleanup-items). Until then, no executor-driven
-        # lock deletion on AWS, so this returns None and lock cleanup no-ops.
-        return None
 
 
 _RESTORE = (
@@ -616,13 +599,6 @@ class GcpTerraformCloud(TerraformCloud):
 
     def not_configured_message(self) -> str:
         return "GCP credentials are not configured. Configure GCP settings before bootstrapping."
-
-    def lock_object_path(self, module_name: str | None) -> str | None:
-        # Unchanged from the executor's previous hardcoded path: the GCS backend
-        # writes the lock at "<prefix>/default.tflock" and prefix == module_name.
-        if not module_name:
-            return None
-        return f"{module_name}/default.tflock"
 
 
 def get_terraform_cloud(cloud_provider: str | None) -> TerraformCloud:

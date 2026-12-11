@@ -1305,19 +1305,10 @@ async def recover(session: AsyncSession, operation_id: int, user_id: int, *, rea
 
 
 async def _clear_stale_locks(session: AsyncSession, op: InfrastructureOperation) -> None:
-    from app.models.component import TerraformRun
-    from app.services.terraform_executor import TerraformExecutor
+    from app.services import terraform_lock
 
-    if not op.child_run_ids:
-        return
-    modules = (
-        await session.execute(select(TerraformRun.module_name).where(TerraformRun.id.in_(op.child_run_ids)))
-    ).scalars()
-    for module in {m for m in modules if m}:
-        try:
-            await TerraformExecutor._auto_cleanup_lock(session, module)
-        except Exception as exc:
-            logger.warning("Could not clear the Terraform lock for %s (error_type=%s)", module, type(exc).__name__)
+    for claim in await terraform_lock.unsettled_claims(session, operation_id=op.id):
+        await terraform_lock.settle(claim.id, exit_proof="operator")
 
 
 async def mark_seen(session: AsyncSession, operation_id: int) -> None:

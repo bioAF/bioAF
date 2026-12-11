@@ -139,12 +139,14 @@ class TerraformExecutor:
         await TerraformExecutor._join_operation(session, run)
 
         cloud, config = await TerraformExecutor._resolve_cloud_and_config(session)
+        claim_id: int | None = None
 
         try:
             work_dir = await asyncio.to_thread(TerraformExecutor._prepare_work_dir, module_name, cloud.modules_dir())
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             run.tfvars_json = tfvars
 
+            claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "plan")
             env, cleanup = await cloud.build_provider_env(config)
             try:
                 receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
@@ -158,7 +160,7 @@ class TerraformExecutor:
                     pull_state=TerraformExecutor._state_puller(work_dir, env),
                 )
                 run.tfvars_json = cloud.write_tfvars(work_dir, module_name, config)
-                plan_json = await TerraformExecutor._run_plan_capture(work_dir, env, targets)
+                plan_json = await TerraformExecutor._run_plan_capture(work_dir, env, targets, lock_held=True)
                 receipt = await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
                 recorded = cloud.review_plan(module_name, config, plan_json)
                 parsed = {
@@ -181,6 +183,9 @@ class TerraformExecutor:
             run.status = "failed"
             run.error_message = str(exc)
             run.completed_at = datetime.now(timezone.utc)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await TerraformExecutor._release_lock(claim_id, run, exited=TerraformExecutor._children_settled())
 
         await session.flush()
         await log_action(
@@ -195,19 +200,11 @@ class TerraformExecutor:
 
     @staticmethod
     def _saved_plan_apply_args() -> list[str]:
-        """Apply exactly the plan file just written and checked (its targets are already in it)."""
-        return ["terraform", "apply", "-json", "-no-color", "-input=false", "tfplan"]
+        """Apply exactly the plan file just written and checked (its targets are already in it).
 
-    @staticmethod
-    def _build_apply_args(targets: list[str] | None = None) -> list[str]:
-        """Build the `terraform apply` argv. When targets are given, append a
-        -target flag per address so only those resources (and their deps) are
-        applied; this is how the infrastructure-update flow applies additive
-        resources without touching anything marked for replace/delete."""
-        args = ["terraform", "apply", "-auto-approve", "-json", "-no-color"]
-        for target in targets or []:
-            args.append(f"-target={target}")
-        return args
+        bioAF holds the state lock for the whole command (``terraform_lock``), so Terraform does not take it.
+        """
+        return ["terraform", "apply", "-json", "-no-color", "-input=false", "-lock=false", "tfplan"]
 
     @staticmethod
     async def run_apply(
@@ -260,6 +257,7 @@ class TerraformExecutor:
         process = None
         cleanup = None
         cloud_hooks_ready = False
+        claim_id: int | None = None
 
         async def classify(entry: dict, line: str) -> TerraformProgressEvent | None:
             entry_type = entry.get("type", "")
@@ -335,6 +333,7 @@ class TerraformExecutor:
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             if not run.tfvars_json:
                 run.tfvars_json = tfvars
+            claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "apply")
             receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
             TerraformExecutor._require_planned_state(run.plan_json, receipt)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
@@ -352,13 +351,13 @@ class TerraformExecutor:
                 planned_tfvars=planned_tfvars,
                 applying_tfvars=cloud.write_tfvars(work_dir, module_name, config),
                 reviewed_plan=run.plan_json,
-                plan_now=lambda: TerraformExecutor._run_plan_capture(work_dir, env, targets),
+                plan_now=lambda: TerraformExecutor._run_plan_capture(work_dir, env, targets, lock_held=True),
             )
             cloud_hooks_ready = True
             if not apply_plan_file:
                 # The cloud made no plan file of its own: plan from the current state into one, and apply
                 # it only if every change in it is one the review showed.
-                fresh = await TerraformExecutor._run_plan_capture(work_dir, env, targets)
+                fresh = await TerraformExecutor._run_plan_capture(work_dir, env, targets, lock_held=True)
                 terraform_plan_review.require_within_review(run.plan_json, fresh, module_name)
             # The plan file was made from the state now in the bucket; prove that is the reviewed state.
             # Terraform itself then refuses the saved plan if the state changes before it takes its lock.
@@ -463,7 +462,7 @@ class TerraformExecutor:
                 if cleanup is not None:
                     await cleanup()
                 await TerraformExecutor._release_and_flush(
-                    session, run, module_name, exit_confirmed, guarded=interrupted or failure_message is not None
+                    session, run, claim_id, exit_confirmed, guarded=interrupted or failure_message is not None
                 )
             if apply_failed and not will_retry:
                 # Notify admins of a real deploy failure. Terraform runs are
@@ -766,6 +765,7 @@ class TerraformExecutor:
         failure_message: str | None = None
         process = None
         cleanup = None
+        claim_id: int | None = None
 
         async def classify(entry: dict, line: str) -> TerraformProgressEvent | None:
             entry_type = entry.get("type", "")
@@ -806,9 +806,10 @@ class TerraformExecutor:
             work_dir = await asyncio.to_thread(TerraformExecutor._prepare_work_dir, module_name, cloud.modules_dir())
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             run.tfvars_json = tfvars
+            claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "destroy")
             receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
-            await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True)
+            await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True, lock_held=True)
             await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
 
             process = await asyncio.create_subprocess_exec(
@@ -874,7 +875,7 @@ class TerraformExecutor:
                 if cleanup is not None:
                     await cleanup()
                 await TerraformExecutor._release_and_flush(
-                    session, run, module_name, exit_confirmed, guarded=interrupted or failure_message is not None
+                    session, run, claim_id, exit_confirmed, guarded=interrupted or failure_message is not None
                 )
 
         if interrupted:
@@ -969,8 +970,8 @@ class TerraformExecutor:
 
         Every exit path of every operation comes through here, so nothing can
         release a lock or delete a work directory under a live process. An
-        interrupted or unstoppable run is marked failed, which lock cleanup and
-        polling consumers rely on; a run that already finished keeps its outcome.
+        interrupted or unstoppable run is marked failed, which polling consumers
+        rely on; a run that already finished keeps its outcome.
         ``run`` is None when bootstrap stops before creating one.
         """
         exit_confirmed = process is None or await stop_process(process)
@@ -993,25 +994,77 @@ class TerraformExecutor:
     async def _release_and_flush(
         session: AsyncSession,
         run: TerraformRun,
-        module_name: str,
+        claim_id: int | None,
         exit_confirmed: bool,
         *,
         guarded: bool,
     ) -> None:
-        """Release a failed run's lock, once Terraform is gone, and flush the outcome.
+        """Release the run's state lock once every Terraform child is gone, and flush the outcome.
 
         When the operation was already interrupted or failing (``guarded``), a
-        cleanup error is logged instead of raised: it must not replace the outcome
-        the caller is about to receive. The stale-run recovery settles the row.
+        flush error is logged instead of raised: it must not replace the outcome
+        the caller is about to receive.
         """
+        await TerraformExecutor._release_lock(
+            claim_id, run, exited=exit_confirmed and TerraformExecutor._children_settled()
+        )
         try:
-            if run.status == "failed" and exit_confirmed:
-                await TerraformExecutor._auto_cleanup_lock(session, module_name)
             await session.flush()
         except Exception:
             if not guarded:
                 raise
             logger.warning("Could not record the outcome of run %s", run.id, exc_info=True)
+
+    @staticmethod
+    async def _take_lock(cloud: TerraformCloud, config: dict, module_name: str, run: TerraformRun, command: str):
+        """Take the module's remote-state lock for one command; return its claim ID.
+
+        None before bootstrap, when no state bucket exists yet (the state guard's same rule): there is no
+        remote state, so no remote lock. Raises when the lock cannot be taken; nothing has run then.
+        """
+        from app.services import terraform_lock, terraform_state_guard
+        from app.services.infrastructure_operations import current_operation_id
+
+        if not cloud.state_bucket(config) and config.get("terraform_initialized") != "true":
+            return None
+        target = cloud.lock_target(config, module_name)
+        binary = await terraform_state_guard.terraform_binary()
+        return await terraform_lock.acquire(
+            target,
+            command=command,
+            operation_id=current_operation_id(),
+            run_id=run.id,
+            terraform_version=binary.version,
+        )
+
+    @staticmethod
+    async def _release_lock(claim_id: int | None, run: TerraformRun, *, exited: bool) -> None:
+        """Release a lock this run holds, only when every Terraform child under it is proven to have exited.
+
+        An unreleased lock keeps its claim unsettled: the owning operation then needs recovery, and the
+        original outcome of the run is kept. Never raises.
+        """
+        if claim_id is None:
+            return
+        if not exited:
+            logger.error("Terraform did not exit for run %s; keeping its state lock", run.id)
+            return
+        from app.services import terraform_lock
+
+        try:
+            outcome = await terraform_lock.settle(claim_id, exit_proof="exited")
+        except Exception:
+            logger.exception("Releasing the state lock of run %s failed", run.id)
+            return
+        if not outcome.completed:
+            logger.error("The state lock of run %s was not released (%s)", run.id, outcome.value)
+
+    @staticmethod
+    def _children_settled() -> bool:
+        """No short Terraform command of the current operation is still unconfirmed."""
+        from app.services.infrastructure_operations import current_operation_id
+
+        return not any(p.returncode is None for p in _captured_children.get(current_operation_id(), set()))
 
     @staticmethod
     async def _flush_interruption(session: AsyncSession) -> None:
@@ -1266,9 +1319,12 @@ class TerraformExecutor:
 
         The remote-state backend differs per cloud (GCS bucket + prefix vs S3
         bucket + key + region + native locking), so the backend-config flags come
-        from the seam; GCP returns the same bucket/prefix flags as before.
+        from the seam; GCP returns the same bucket/prefix flags as before. Against
+        remote state bioAF holds the state lock itself, so init never takes it.
         """
         cmd = ["terraform", "init", "-no-color", "-input=false"]
+        if not local_backend:
+            cmd.append("-lock=false")
         cmd += cloud.backend_init_args(config, module_name, local_backend)
 
         result = await TerraformExecutor._run_captured(
@@ -1284,12 +1340,18 @@ class TerraformExecutor:
 
     @staticmethod
     async def _run_plan_capture(
-        work_dir: Path, env: dict, targets: list[str] | None = None, *, destroy: bool = False
+        work_dir: Path,
+        env: dict,
+        targets: list[str] | None = None,
+        *,
+        destroy: bool = False,
+        lock_held: bool = False,
     ) -> dict:
         """Run `terraform plan -out=tfplan` and `terraform show -json`, return parsed dict.
 
         ``targets`` restricts the plan to those addresses and what they depend on, which is
         exactly what a targeted apply would change. ``destroy`` plans destroying everything.
+        ``lock_held``: bioAF holds the remote state lock (``terraform_lock``), so Terraform must not take it.
         """
         plan_result = await TerraformExecutor._run_captured(
             [
@@ -1299,6 +1361,7 @@ class TerraformExecutor:
                 "-out=tfplan",
                 "-no-color",
                 "-input=false",
+                *(["-lock=false"] if lock_held else []),
                 *(f"-target={t}" for t in targets or []),
             ],
             cwd=str(work_dir),
@@ -1416,35 +1479,14 @@ class TerraformExecutor:
         return cloud, cloud.postprocess_config(config)
 
     @staticmethod
-    async def _auto_cleanup_lock(session: AsyncSession, module_name: str) -> None:
-        """Delete the remote-state lock object for a module after a failed run.
-
-        The lock object key is the cloud's concern (the seam's lock_object_path); a
-        cloud with no executor-deletable lock object (None) makes this a no-op.
-        """
-        cloud, config = await TerraformExecutor._resolve_cloud_and_config(session)
-        state_bucket = config.get("terraform_state_bucket", "")
-        lock_path = cloud.lock_object_path(module_name)
-        if state_bucket and lock_path:
-            credentials = await TerraformExecutor._load_gcs_credentials(session)
-            await TerraformExecutor._delete_gcs_lock_file(state_bucket, lock_path, credentials)
-
-    @staticmethod
-    async def _load_gcs_credentials(session: AsyncSession):
-        """Load GCS credentials from platform_config (same SA the app uses)."""
-        from app.services.gcs_storage import GcsStorageService
-
-        return await GcsStorageService.get_credentials(session)
-
-    @staticmethod
     async def _recover_stale_runs(session: AsyncSession) -> None:
-        """Recover runs whose Terraform process is no longer alive.
+        """Settle the status of runs whose Terraform process is no longer tracked here.
 
-        Uses the in-memory process registry to determine whether a run
-        has a live process. After a container restart the registry is
-        empty, so all leftover "applying" rows are immediately recoverable.
-        A safety ceiling of SAFETY_TIMEOUT_HOURS catches processes that
-        are technically alive but have been running unreasonably long.
+        A run with no live process in this container's registry (after a restart, or one that exited
+        without settling) is marked failed so it no longer blocks new runs. That absence proves nothing
+        about its Terraform process or its state lock, so no lock is touched: a lock bioAF took stays
+        with its claim until an exit is proven (``terraform_lock``). A process still running past the
+        safety ceiling is stopped first; only a confirmed stop is proof that releases its run's lock.
         """
         safety_cutoff = datetime.now(timezone.utc) - timedelta(hours=SAFETY_TIMEOUT_HOURS)
 
@@ -1454,7 +1496,7 @@ class TerraformExecutor:
         # settle: an empty registry here (a reload, another request) proves nothing about it.
         result = await session.execute(
             text("""
-            SELECT r.id, r.module_name, r.started_at FROM terraform_runs r
+            SELECT r.id, r.started_at FROM terraform_runs r
             LEFT JOIN infrastructure_operations o ON o.id = r.operation_id
             WHERE r.status IN ('planning', 'applying', 'awaiting_confirmation')
               AND (r.operation_id IS NULL
@@ -1464,62 +1506,49 @@ class TerraformExecutor:
         )
         active_rows = result.fetchall()
 
-        # (run_id, module_name, whether the lock may be released)
-        runs_to_fail: list[tuple[int, str | None, bool]] = []
-        for run_id, module_name, started_at in cast("Sequence[tuple[int, str | None, datetime]]", active_rows):
+        runs_to_fail: list[int] = []
+        stopped: list[int] = []
+        for run_id, started_at in cast("Sequence[tuple[int, datetime]]", active_rows):
             process = _active_processes.get(run_id)
 
             if process is not None and process.returncode is None:
-                # Process is alive in this container
-                if started_at < safety_cutoff:
-                    # But has exceeded the safety ceiling
-                    logger.warning(
-                        "Run %d has been running for >%d hours, marking failed",
-                        run_id,
-                        SAFETY_TIMEOUT_HOURS,
-                    )
-                    exit_confirmed = await stop_process(process)
-                    if exit_confirmed:
-                        _active_processes.pop(run_id, None)
-                    else:
-                        logger.error("Run %d did not exit; keeping its lock", run_id)
-                    runs_to_fail.append((run_id, module_name, exit_confirmed))
-                else:
-                    # Still within limits, leave it alone
+                if started_at >= safety_cutoff:
                     continue
+                logger.warning("Run %d has been running for >%d hours, stopping it", run_id, SAFETY_TIMEOUT_HOURS)
+                if await stop_process(process):
+                    _active_processes.pop(run_id, None)
+                    stopped.append(run_id)
+                else:
+                    logger.error("Run %d did not exit; keeping its lock", run_id)
+                runs_to_fail.append(run_id)
             else:
-                # No live process -- container restarted or process exited
-                # without proper cleanup
                 _active_processes.pop(run_id, None)
-                runs_to_fail.append((run_id, module_name, True))
+                runs_to_fail.append(run_id)
 
-        if runs_to_fail:
-            cloud, config = await TerraformExecutor._resolve_cloud_and_config(session)
-            state_bucket = config.get("terraform_state_bucket", "")
-            # Lock cleanup is per-cloud; the GCS credential load is GCP-specific and
-            # only needed when there is a deletable lock object (None on AWS today).
-            credentials = None
-            creds_loaded = False
-
-            for run_id, module_name, release_lock in runs_to_fail:
-                lock_path = cloud.lock_object_path(module_name) if module_name else None
-                if release_lock and state_bucket and lock_path:
-                    if not creds_loaded:
-                        credentials = await TerraformExecutor._load_gcs_credentials(session)
-                        creds_loaded = True
-                    await TerraformExecutor._delete_gcs_lock_file(state_bucket, lock_path, credentials)
-                await session.execute(
-                    text("""
-                    UPDATE terraform_runs
-                    SET status = 'failed',
-                        error_message = 'Process no longer running (recovered)',
-                        completed_at = now()
-                    WHERE id = :run_id
-                      AND status IN ('planning', 'applying', 'awaiting_confirmation')
-                    """).bindparams(run_id=run_id)
-                )
-
+        for run_id in runs_to_fail:
+            await session.execute(
+                text("""
+                UPDATE terraform_runs
+                SET status = 'failed',
+                    error_message = 'Process no longer running (recovered)',
+                    completed_at = now()
+                WHERE id = :run_id
+                  AND status IN ('planning', 'applying', 'awaiting_confirmation')
+                """).bindparams(run_id=run_id)
+            )
         await session.flush()
+        for run_id in stopped:
+            await TerraformExecutor._settle_run_locks(session, run_id, exit_proof="stopped")
+
+    @staticmethod
+    async def _settle_run_locks(session: AsyncSession, run_id: int, *, exit_proof: str | None) -> list:
+        """Settle every unsettled lock claim of one run; return the outcomes."""
+        from app.services import terraform_lock
+
+        outcomes = []
+        for claim in await terraform_lock.unsettled_claims(session, run_id=run_id):
+            outcomes.append(await terraform_lock.settle(claim.id, exit_proof=exit_proof))
+        return outcomes
 
     @staticmethod
     async def abandon_run(
@@ -1527,11 +1556,11 @@ class TerraformExecutor:
         run_id: int,
         user_id: int,
     ) -> TerraformRun:
-        """Abandon a stuck Terraform run.
+        """Abandon a stuck Terraform run that no running operation owns.
 
-        Marks the run as cancelled, deletes the GCS state lock file so
-        future operations can proceed, and logs the action.
-
+        Stops the run's Terraform process if this container still tracks it, then marks the run
+        cancelled. Its state lock is released only when that stop is confirmed and the lock is
+        provably the run's own (``terraform_lock``); otherwise the lock is kept and the run says so.
         Only runs in planning/applying/awaiting_confirmation can be abandoned.
         """
         result = await session.execute(select(TerraformRun).where(TerraformRun.id == run_id))
@@ -1553,27 +1582,29 @@ class TerraformExecutor:
                     "Cancel or recover that operation instead."
                 )
 
-        cloud, config = await TerraformExecutor._resolve_cloud_and_config(session)
-        state_bucket = config.get("terraform_state_bucket", "")
-        module_name = run.module_name or "foundation"
-        lock_path = cloud.lock_object_path(module_name)
-
         # Stop the process first if it's still running in this container: the
         # lock protects state for as long as Terraform can still write it.
         process = _active_processes.get(run_id)
         exit_confirmed = process is None or await stop_process(process)
 
-        if exit_confirmed:
-            _active_processes.pop(run_id, None)
-            if state_bucket and lock_path:
-                credentials = await TerraformExecutor._load_gcs_credentials(session)
-                await TerraformExecutor._delete_gcs_lock_file(state_bucket, lock_path, credentials)
-            run.status = "cancelled"
-            run.error_message = "Abandoned by user"
-        else:
+        if not exit_confirmed:
             logger.error("Run %d did not exit when abandoned; keeping its lock", run_id)
             run.status = "failed"
             run.error_message = "Abandoned by user, but Terraform did not exit. The state lock was kept."
+        else:
+            _active_processes.pop(run_id, None)
+            # Only a stop confirmed here proves the run's Terraform exited; no tracked process proves nothing.
+            proof = "stopped" if process is not None else None
+            outcomes = await TerraformExecutor._settle_run_locks(session, run_id, exit_proof=proof)
+            if all(outcome.completed for outcome in outcomes):
+                run.status = "cancelled"
+                run.error_message = "Abandoned by user"
+            else:
+                run.status = "failed"
+                run.error_message = (
+                    "Abandoned by user. bioAF could not prove this run's Terraform stopped, so its state lock was "
+                    "kept (docs/operations/terraform-lock-recovery.md)."
+                )
         run.completed_at = datetime.now(timezone.utc)
         await session.flush()
 
@@ -1583,32 +1614,10 @@ class TerraformExecutor:
             entity_type="terraform",
             entity_id=run.id,
             action="abandon",
-            details={"module_name": module_name, "lock_path": lock_path},
+            details={"module_name": run.module_name or "foundation", "status": run.status},
         )
 
         return run
-
-    @staticmethod
-    async def _delete_gcs_lock_file(
-        bucket_name: str,
-        lock_path: str,
-        credentials=None,
-    ) -> None:
-        """Delete a Terraform lock object from the state store via the adapter.
-
-        The adapter's delete is idempotent (a missing object is not an error)
-        and owns credential resolution. Failures are logged but not raised since
-        the run is already marked cancelled/failed.
-        """
-        from app.adapters.registry import get_storage_adapter
-
-        adapter = get_storage_adapter()
-        uri = adapter.build_uri(bucket_name, lock_path)
-        try:
-            await adapter.delete(uri)
-            logger.info("Deleted lock file %s", uri)
-        except Exception as exc:
-            logger.warning("Error deleting lock file %s: %s", uri, exc)
 
     @staticmethod
     def _state_puller(work_dir: Path, env: dict):

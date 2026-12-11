@@ -231,21 +231,6 @@ def test_write_tfvars_uses_per_module_stack_uid(tmp_path):
     assert fallback["stack_uid"] == "41aae5"
 
 
-def test_build_apply_args_plain_and_targeted():
-    assert TerraformExecutor._build_apply_args() == [
-        "terraform",
-        "apply",
-        "-auto-approve",
-        "-json",
-        "-no-color",
-    ]
-    args = TerraformExecutor._build_apply_args(["google_storage_bucket.literature", 'm.iam["literature"]'])
-    assert args[-2:] == [
-        "-target=google_storage_bucket.literature",
-        '-target=m.iam["literature"]',
-    ]
-
-
 @pytest.mark.asyncio
 async def test_run_plan_creates_run_record(session):
     """run_plan() creates a terraform_runs record with status=completed after success."""
@@ -1382,26 +1367,57 @@ async def test_sync_storage_config_skips_empty_outputs(session):
 # ---------------------------------------------------------------------------
 
 
+async def _stuck_run(session, user_id, status="awaiting_confirmation", module="compute", age="5 minutes") -> int:
+    result = await session.execute(
+        text(f"""
+        INSERT INTO terraform_runs
+            (triggered_by_user_id, action, status, module_name, started_at)
+        VALUES (:uid, 'apply', :status, :module, now() - interval '{age}')
+        RETURNING id
+        """).bindparams(uid=user_id, status=status, module=module)
+    )
+    run_id = result.fetchone()[0]
+    await session.commit()
+    return run_id
+
+
+def _lock_target(module="compute"):
+    return GcpTerraformCloud().lock_target(
+        {"gcp_project_id": "test-project", "terraform_state_bucket": "bioaf-tfstate-test"}, module
+    )
+
+
+async def _take_lock(run_id: int, module="compute") -> int:
+    """The lock a run took when it started: its durable claim and the lock object."""
+    from app.services import terraform_lock
+
+    return await terraform_lock.acquire(
+        _lock_target(module), command="apply", operation_id=None, run_id=run_id, terraform_version="1.17.2"
+    )
+
+
+async def _lock_present(terraform_state, module="compute") -> bool:
+    target = _lock_target(module)
+    return await terraform_state.store.exists(terraform_state.store.build_uri(target.bucket, target.lock_key))
+
+
+def _foreign_lock(terraform_state, module="compute") -> bytes:
+    target = _lock_target(module)
+    payload = json.dumps({"ID": "someone-elses-lock", "Operation": "OperationTypeApply", "Path": target.payload_path})
+    path = terraform_state.store._local_fs().path(terraform_state.store.build_uri(target.bucket, target.lock_key))
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(payload)
+    return payload.encode()
+
+
 @pytest.mark.asyncio
 async def test_abandon_run_marks_run_cancelled(session):
-    """abandon_run() marks a stuck run as cancelled and sets completed_at."""
+    """abandon_run() marks a stuck run with no lock as cancelled and sets completed_at."""
     user_id = await _seed_user(session)
     await _seed_gcp_config(session, configured=True, initialized=True)
+    run_id = await _stuck_run(session, user_id)
 
-    # Insert a stuck run in awaiting_confirmation
-    await session.execute(
-        text("""
-        INSERT INTO terraform_runs
-            (triggered_by_user_id, action, status, module_name)
-        VALUES (:uid, 'plan', 'awaiting_confirmation', 'compute')
-        """).bindparams(uid=user_id)
-    )
-    await session.commit()
-    run_row = (await session.execute(text("SELECT id FROM terraform_runs LIMIT 1"))).fetchone()
-    run_id = run_row[0]
-
-    with patch.object(TerraformExecutor, "_delete_gcs_lock_file", new=AsyncMock()):
-        run = await TerraformExecutor.abandon_run(session, run_id, user_id)
+    run = await TerraformExecutor.abandon_run(session, run_id, user_id)
 
     assert run.status == "cancelled"
     assert run.completed_at is not None
@@ -1409,30 +1425,33 @@ async def test_abandon_run_marks_run_cancelled(session):
 
 
 @pytest.mark.asyncio
-async def test_abandon_run_deletes_gcs_lock_file(session):
-    """abandon_run() calls _delete_gcs_lock_file with the correct path."""
+async def test_abandoning_a_run_with_no_tracked_process_keeps_its_lock(session, terraform_state):
+    """No process in this container's registry proves nothing about the run's Terraform."""
     user_id = await _seed_user(session)
     await _seed_gcp_config(session, configured=True, initialized=True)
+    run_id = await _stuck_run(session, user_id, status="applying")
+    await _take_lock(run_id)
 
-    await session.execute(
-        text("""
-        INSERT INTO terraform_runs
-            (triggered_by_user_id, action, status, module_name)
-        VALUES (:uid, 'plan', 'awaiting_confirmation', 'compute')
-        """).bindparams(uid=user_id)
-    )
-    await session.commit()
-    run_row = (await session.execute(text("SELECT id FROM terraform_runs LIMIT 1"))).fetchone()
-    run_id = run_row[0]
+    run = await TerraformExecutor.abandon_run(session, run_id, user_id)
 
-    mock_delete = AsyncMock()
-    with patch.object(TerraformExecutor, "_delete_gcs_lock_file", new=mock_delete):
-        await TerraformExecutor.abandon_run(session, run_id, user_id)
+    assert run.status == "failed"
+    assert "state lock was kept" in run.error_message
+    assert await _lock_present(terraform_state)
 
-    mock_delete.assert_called_once()
-    call_args = mock_delete.call_args
-    assert "compute" in call_args[0][1]  # lock path contains module name
-    assert "default.tflock" in call_args[0][1]
+
+@pytest.mark.asyncio
+async def test_abandoning_never_touches_a_lock_the_run_did_not_take(session, terraform_state):
+    """A run from before bioAF held its own locks has no claim: its module's lock is not presumed its own."""
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    run_id = await _stuck_run(session, user_id)
+    payload = _foreign_lock(terraform_state)
+
+    await TerraformExecutor.abandon_run(session, run_id, user_id)
+
+    target = _lock_target()
+    uri = terraform_state.store.build_uri(target.bucket, target.lock_key)
+    assert (await terraform_state.store.read_current(uri, max_bytes=4096)).data == payload
 
 
 @pytest.mark.asyncio
@@ -1466,157 +1485,159 @@ async def test_abandon_run_rejects_nonexistent_run(session):
         await TerraformExecutor.abandon_run(session, 99999, user_id)
 
 
-@pytest.mark.asyncio
-async def test_delete_gcs_lock_file_uses_storage_adapter():
-    """_delete_gcs_lock_file deletes the lock object via the BAL storage adapter."""
-    adapter = AsyncMock()
-    adapter.build_uri = MagicMock(side_effect=lambda bucket, key: f"gs://{bucket}/{key.lstrip('/')}")
-    with patch("app.adapters.registry.get_storage_adapter", return_value=adapter):
-        await TerraformExecutor._delete_gcs_lock_file("my-bucket", "compute/default.tflock")
-
-    adapter.delete.assert_awaited_once_with("gs://my-bucket/compute/default.tflock")
-
-
-@pytest.mark.asyncio
-async def test_delete_gcs_lock_file_swallows_errors():
-    """A delete failure must not raise (the run is already cancelled/failed)."""
-    adapter = AsyncMock()
-    adapter.build_uri = MagicMock(side_effect=lambda bucket, key: f"gs://{bucket}/{key.lstrip('/')}")
-    adapter.delete.side_effect = RuntimeError("boom")
-    with patch("app.adapters.registry.get_storage_adapter", return_value=adapter):
-        # Should not raise
-        await TerraformExecutor._delete_gcs_lock_file("my-bucket", "compute/default.tflock")
-
-
 # ---------------------------------------------------------------------------
-# Auto lock cleanup on failure
+# bioAF holds the state lock for each command
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_run_apply_failure_deletes_lock(session):
-    """When terraform apply fails (non-zero exit), the lock file is auto-deleted."""
+@pytest.mark.parametrize("returncode", [0, 1], ids=["succeeded", "failed"])
+async def test_an_apply_releases_its_lock_once_terraform_exited(session, terraform_state, returncode):
+    from tests.support.terraform_state import reviewed
+
     user_id = await _seed_user(session)
     await _seed_gcp_config(session, configured=True, initialized=True)
+    mock_process = _mock_async_process("", returncode=returncode, stderr="apply failed")
+    seen_lock = []
 
-    apply_output = json.dumps({"type": "diagnostic", "diagnostic": {"summary": "Error applying"}})
-    mock_process = _mock_async_process(apply_output, returncode=1, stderr="apply failed")
+    async def create(*args, **_kwargs):
+        seen_lock.append(await _lock_present(terraform_state))
+        assert "-lock=false" in args
+        return mock_process
 
-    with (
-        _patch_work_dir(),
-        patch("asyncio.create_subprocess_exec", return_value=mock_process),
-        patch.object(TerraformExecutor, "_run_init", new=AsyncMock()),
-        patch.object(TerraformExecutor, "_auto_cleanup_lock", new=AsyncMock()) as mock_cleanup,
-    ):
-        # Insert a run in applying state
-        await session.execute(
-            text("""
-            INSERT INTO terraform_runs
-                (triggered_by_user_id, action, status, module_name, resources_planned)
-            VALUES (:uid, 'apply', 'applying', 'compute', 1)
-            """).bindparams(uid=user_id)
-        )
-        await session.commit()
-        run_row = (await session.execute(text("SELECT id FROM terraform_runs ORDER BY id DESC LIMIT 1"))).fetchone()
-
-        events = []
-        async for event in TerraformExecutor.run_apply(session, run_row[0], user_id):
-            events.append(event)
-
-    mock_cleanup.assert_called_once_with(session, "compute")
-
-
-@pytest.mark.asyncio
-async def test_run_destroy_failure_deletes_lock(session):
-    """When terraform destroy fails (non-zero exit), the lock file is auto-deleted."""
-    user_id = await _seed_user(session)
-    await _seed_gcp_config(session, configured=True, initialized=True)
-
-    mock_process = _mock_async_process("", returncode=1, stderr="destroy failed")
-
-    with (
-        _patch_work_dir(),
-        patch("asyncio.create_subprocess_exec", return_value=mock_process),
-        patch.object(TerraformExecutor, "_run_init", new=AsyncMock()),
-        patch.object(TerraformExecutor, "_auto_cleanup_lock", new=AsyncMock()) as mock_cleanup,
-    ):
-        events = []
-        async for event in TerraformExecutor.run_destroy(session, user_id, "compute"):
-            events.append(event)
-
-    mock_cleanup.assert_called_once_with(session, "compute")
-
-
-@pytest.mark.asyncio
-async def test_recover_stale_runs_no_process_marks_failed(session):
-    """Runs with no live process in the registry are marked failed."""
-    user_id = await _seed_user(session)
-    await _seed_gcp_config(session, configured=True, initialized=True)
-
-    # Insert a run that has no corresponding process (simulates container restart)
-    await session.execute(
+    result = await session.execute(
         text("""
         INSERT INTO terraform_runs
-            (triggered_by_user_id, action, status, module_name, started_at)
-        VALUES (:uid, 'apply', 'applying', 'compute', now() - interval '5 minutes')
-        """).bindparams(uid=user_id)
+            (triggered_by_user_id, action, status, module_name, resources_planned, plan_json)
+        VALUES (:uid, 'plan', 'awaiting_confirmation', 'compute', 1, CAST(:plan AS jsonb))
+        RETURNING id
+        """).bindparams(uid=user_id, plan=json.dumps(reviewed({"resources": []})))
     )
+    run_id = result.fetchone()[0]
     await session.commit()
 
-    mock_delete = AsyncMock()
+    show = MagicMock(returncode=0, stdout=json.dumps({"resource_changes": []}), stderr="")
     with (
-        patch.object(TerraformExecutor, "_delete_gcs_lock_file", new=mock_delete),
-        patch.object(TerraformExecutor, "_load_gcs_credentials", new=AsyncMock(return_value=None)),
+        _patch_work_dir(),
+        patch("asyncio.create_subprocess_exec", side_effect=create),
+        terraform_cli(return_value=show),
     ):
-        await TerraformExecutor._recover_stale_runs(session)
+        [event async for event in TerraformExecutor.run_apply(session, run_id, user_id)]
 
-    mock_delete.assert_called_once()
-    call_args = mock_delete.call_args
-    assert call_args[0][0] == "bioaf-tfstate-test"
-    assert "compute/default.tflock" in call_args[0][1]
+    assert seen_lock == [True]
+    assert not await _lock_present(terraform_state)
+
+
+@pytest.mark.asyncio
+async def test_every_remote_state_command_leaves_the_lock_to_bioaf(session):
+    """init, plan and apply never take the state lock themselves: bioAF holds it for the command."""
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    commands = []
+
+    def cli(cmd, **_kwargs):
+        commands.append(cmd)
+        out = json.dumps({"resource_changes": []}) if cmd[1] == "show" else ""
+        return MagicMock(returncode=0, stdout=out, stderr="")
+
+    with _patch_work_dir(), terraform_cli(side_effect=cli):
+        await TerraformExecutor.run_plan(session, user_id, "compute")
+
+    locking = [cmd for cmd in commands if cmd[1] in ("init", "plan")]
+    assert [cmd[1] for cmd in locking] == ["init", "plan"]
+    assert all("-lock=false" in cmd for cmd in locking)
+
+
+@pytest.mark.asyncio
+async def test_a_plan_refused_by_another_writer_s_lock_leaves_that_lock(session, terraform_state):
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    payload = _foreign_lock(terraform_state)
+
+    with _patch_work_dir(), terraform_cli(side_effect=AssertionError("Terraform ran without the lock")):
+        run = await TerraformExecutor.run_plan(session, user_id, "compute")
+
+    assert run.status == "failed"
+    assert "locked by another writer" in run.error_message
+    assert "someone-elses-lock" in run.error_message
+    target = _lock_target()
+    uri = terraform_state.store.build_uri(target.bucket, target.lock_key)
+    assert (await terraform_state.store.read_current(uri, max_bytes=4096)).data == payload
+
+
+@pytest.mark.asyncio
+async def test_a_failed_plan_releases_its_lock(session, terraform_state):
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+
+    with _patch_work_dir(), terraform_cli(return_value=MagicMock(returncode=1, stdout="", stderr="boom")):
+        run = await TerraformExecutor.run_plan(session, user_id, "compute")
+
+    assert run.status == "failed"
+    assert not await _lock_present(terraform_state)
+
+
+@pytest.mark.asyncio
+async def test_a_short_command_that_did_not_exit_keeps_the_lock(session, terraform_state):
+    """A captured child whose exit is unconfirmed may still write state: its lock stays."""
+    from app.services.infrastructure_operations import ProcessNotSettled
+    from app.services.terraform_executor import _captured_children
+
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    stuck = MagicMock(returncode=None)
+
+    def cli(cmd, **_kwargs):
+        _captured_children.setdefault(None, set()).add(stuck)
+        raise ProcessNotSettled("terraform plan did not exit")
+
+    try:
+        with _patch_work_dir(), terraform_cli(side_effect=cli):
+            run = await TerraformExecutor.run_plan(session, user_id, "compute")
+    finally:
+        _captured_children.pop(None, None)
+
+    assert run.status == "failed"
+    assert await _lock_present(terraform_state)
+
+
+@pytest.mark.asyncio
+async def test_recover_stale_runs_no_process_marks_failed_and_keeps_the_lock(session, terraform_state):
+    """A run with no live process in the registry is marked failed; that absence never releases its lock."""
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    run_id = await _stuck_run(session, user_id, status="applying")
+    await _take_lock(run_id)
+
+    await TerraformExecutor._recover_stale_runs(session)
 
     row = (await session.execute(text("SELECT status FROM terraform_runs LIMIT 1"))).fetchone()
     assert row[0] == "failed"
+    assert await _lock_present(terraform_state)
 
 
 @pytest.mark.asyncio
-async def test_recover_stale_runs_skips_live_process(session):
+async def test_recover_stale_runs_skips_live_process(session, terraform_state):
     """Runs with a live process in the registry are left alone."""
     from app.services.terraform_executor import _active_processes
 
     user_id = await _seed_user(session)
     await _seed_gcp_config(session, configured=True, initialized=True)
+    run_id = await _stuck_run(session, user_id, status="applying", age="10 minutes")
+    await _take_lock(run_id)
 
-    result = await session.execute(
-        text("""
-        INSERT INTO terraform_runs
-            (triggered_by_user_id, action, status, module_name, started_at)
-        VALUES (:uid, 'apply', 'applying', 'compute', now() - interval '10 minutes')
-        RETURNING id
-        """).bindparams(uid=user_id)
-    )
-    run_id = result.fetchone()[0]
-    await session.commit()
-
-    # Register a mock process as alive
     mock_process = MagicMock()
     mock_process.returncode = None  # Still running
     _active_processes[run_id] = mock_process
 
     try:
-        mock_delete = AsyncMock()
-        with (
-            patch.object(TerraformExecutor, "_delete_gcs_lock_file", new=mock_delete),
-            patch.object(TerraformExecutor, "_load_gcs_credentials", new=AsyncMock(return_value=None)),
-        ):
-            await TerraformExecutor._recover_stale_runs(session)
-
-        mock_delete.assert_not_called()
+        await TerraformExecutor._recover_stale_runs(session)
 
         row = (
             await session.execute(text("SELECT status FROM terraform_runs WHERE id = :id").bindparams(id=run_id))
         ).fetchone()
         assert row[0] == "applying"  # Still applying, not failed
+        assert await _lock_present(terraform_state)
     finally:
         _active_processes.pop(run_id, None)
 
