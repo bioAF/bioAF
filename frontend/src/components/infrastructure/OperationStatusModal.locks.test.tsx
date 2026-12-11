@@ -118,7 +118,7 @@ test("a lock bioAF cannot attribute is released only when the administrator tick
   await user.click(screen.getByRole("button", { name: "Mark as recovered" }));
   await waitFor(() => expect(requests.some((r) => r.url.endsWith("/recover"))).toBe(true));
   const first = JSON.parse(String(requests.find((r) => r.url.endsWith("/recover"))!.body));
-  expect(first.release_locks).toEqual([]);
+  expect(first.release_locks).toBeUndefined();
 
   await user.click(screen.getByLabelText(/lock tf-held belongs to this operation/i));
   await user.click(screen.getByRole("button", { name: "Mark as recovered" }));

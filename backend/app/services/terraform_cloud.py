@@ -565,6 +565,8 @@ class GcpTerraformCloud(TerraformCloud):
             raise LockTargetUnavailable(
                 "The GCP project or Terraform state bucket is not recorded, so the state lock cannot be identified."
             )
+        from app.services.terraform_lock import state_store
+
         lock_key = f"{module}/default.tflock"
         return LockTarget(
             provider="gcp",
@@ -574,7 +576,8 @@ class GcpTerraformCloud(TerraformCloud):
             workspace=DEFAULT_WORKSPACE,
             state_key=self.state_object_key(module),
             lock_key=lock_key,
-            payload_path=f"gs://{bucket}/{lock_key}",
+            # Terraform's GCS lock records the lock object's own URL: the state store's URI for it.
+            payload_path=state_store().build_uri(bucket, lock_key),
         )
 
     def backend_init_args(self, config: dict, module_name: str | None, local_backend: bool) -> list[str]:

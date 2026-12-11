@@ -127,7 +127,7 @@ function RecoveryForm({ op, onRecovered }: { op: OperationView; onRecovered: () 
       await api.post(`/api/v1/infrastructure/operations/${op.id}/recover`, {
         reason: reason.trim(),
         confirm: true,
-        release_locks: releaseLocks,
+        ...(releaseLocks.length > 0 ? { release_locks: releaseLocks } : {}),
       });
       setReviewed(new Set());
       void locks.refresh();

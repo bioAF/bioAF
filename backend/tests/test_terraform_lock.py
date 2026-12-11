@@ -348,3 +348,26 @@ def _unwritten_claim(backend) -> TerraformLockClaim:
         runner={"container_id": "c", "container_start": "s", "pid": 1},
         status="claiming",
     )
+
+
+async def test_a_lock_read_that_times_out_is_unavailable_and_changes_nothing(backend, session, monkeypatch):
+    import asyncio
+
+    claim_id = await _acquire(backend)
+
+    async def slow(*_a, **_k):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(backend.adapter, "read_current", slow)
+    assert await terraform_lock.settle(claim_id, exit_proof="exited") is Outcome.UNAVAILABLE
+    assert (await _claim(session, claim_id)).status == "held"
+    assert backend.current() is not None
+
+
+async def test_another_account_or_project_stops_recovery_at_the_recorded_lock(backend, session):
+    claim_id = await _acquire(backend)
+    scope_key = "aws_account_id" if backend.provider == "aws" else "gcp_project_id"
+    await _config(session, {scope_key: "999999999999", "terraform_state_bucket": backend.target.bucket})
+
+    assert await terraform_lock.settle(claim_id, exit_proof="exited") is Outcome.TARGET_CHANGED
+    assert backend.current() is not None
