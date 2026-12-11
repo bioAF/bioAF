@@ -797,8 +797,9 @@ def _checkouts() -> list[tuple[str, str, dict]]:
 def test_every_checkout_drops_its_credential():
     # No job pushes with, or later fetches through, the checkout's token; the release push authenticates on its own.
     checkouts = _checkouts()
-    # 20 before selective CI, plus the classifier's and the workflow-lint job's, plus the base image copy's two.
-    assert len(checkouts) == 24
+    # 20 before selective CI, plus the classifier's and the workflow-lint job's, plus the base image copy's two,
+    # plus the transport fixture shards', the published-image verification's and the status recorder's (dec-sec 05).
+    assert len(checkouts) == 27
     kept = [(f, j) for f, j, s in checkouts if (s.get("with") or {}).get("persist-credentials") is not False]
     assert kept == []
     tokens = [(f, j) for f, j, s in checkouts if "token" in (s.get("with") or {})]
@@ -1074,6 +1075,8 @@ def test_the_classifier_reads_the_whole_pull_request(workflow):
     assert job["outputs"] == {
         "mode": f"${{{{ steps.{step['id']}.outputs.mode }}}}",
         "allowed_skips": f"${{{{ steps.{step['id']}.outputs.allowed_skips }}}}",
+        # dec-sec step 05: the transport fixture selection.
+        "transport_required": f"${{{{ steps.{step['id']}.outputs.transport_required }}}}",
     }
 
 
@@ -1090,7 +1093,13 @@ def test_scanning_review_and_docs_lint_run_on_every_pull_request(workflow, job):
 
 
 def test_the_jobs_are_exactly_the_classified_set(workflow):
-    assert set(workflow["jobs"]) == APPLICATION_JOBS | EVERY_PR_JOBS | {CLASSIFIER_JOB, LINT_JOB, GATE_JOB}
+    # dec-sec step 05 adds the transport fixture shards, selected separately (see test_the_transport_shards_run_...).
+    assert set(workflow["jobs"]) == APPLICATION_JOBS | EVERY_PR_JOBS | {
+        CLASSIFIER_JOB,
+        LINT_JOB,
+        GATE_JOB,
+        "crypto-fixtures",
+    }
 
 
 def test_the_workflow_lint_job_is_read_only_and_runs_for_ci_and_full_modes(workflow):
@@ -1201,6 +1210,8 @@ def test_the_build_workflow_keeps_its_own_path_filters():
         # The service image package policy runs here: a change to it, or to this workflow, must rerun it.
         "tests/integration/service_image_packages.sh",
         ".github/workflows/build.yml",
+        # dec-sec step 05: the reviewed image inputs the serving runtimes are built from.
+        "docker/image-inputs.json",
     ]
 
 
@@ -1233,3 +1244,183 @@ def test_the_secret_scanner_image_is_pinned_by_digest(workflow):
     )
     assert re.fullmatch(r"\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", step["with"]["version"])
     assert step["with"]["extra_args"] == "--only-verified"
+
+
+# ── transport fixture shards (dec-sec step 05) ──
+
+TRANSPORT_JOB = "crypto-fixtures"
+SHARDS = ["crypto-fixtures-1", "crypto-fixtures-2"]
+
+
+def _run_text(job: dict) -> str:
+    return "\n".join(s.get("run", "") for s in job["steps"])
+
+
+def test_the_classifier_exports_the_transport_selection(workflow):
+    job = workflow["jobs"][CLASSIFIER_JOB]
+    [step] = [s for s in job["steps"] if "scripts/ci/classify_changes.py" in s.get("run", "")]
+    assert job["outputs"]["transport_required"] == f"${{{{ steps.{step['id']}.outputs.transport_required }}}}"
+
+
+def test_the_transport_shards_run_only_when_selected(workflow):
+    job = workflow["jobs"][TRANSPORT_JOB]
+    assert CLASSIFIER_JOB in job["needs"]
+    assert job["if"] == "needs.changes.outputs.transport_required == 'true'"
+    assert job["strategy"]["matrix"]["shard"] == SHARDS
+    assert job["strategy"]["fail-fast"] is False
+    assert job["timeout-minutes"] == 45
+    assert job["permissions"] == {"contents": "read"}
+
+
+def test_each_shard_runs_its_manifest_group_after_a_bounded_prefetch(workflow):
+    job = workflow["jobs"][TRANSPORT_JOB]
+    runs = [s.get("run", "") for s in job["steps"]]
+    prefetch = [r for r in runs if "scripts/ci/prefetch_images.py" in r]
+    assert len(prefetch) == 1 and "--deadline 600" in prefetch[0]
+    assert "--ref-dir tests/shell/fixtures/crypto/images" in prefetch[0]
+    listing = [r for r in runs if "scripts/ci/shell_suites.py list" in r]
+    assert len(listing) == 1 and '"$SHARD"' in listing[0]
+    gate = [s for s in job["steps"] if "scripts/ci/bats_status.py" in s.get("run", "")]
+    assert len(gate) == 1 and not gate[0].get("continue-on-error")
+    upload = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert len(upload) == 1 and upload[0]["if"] == "always()"
+    assert "matrix.shard" in upload[0]["with"]["name"]
+    assert not any(s.get("continue-on-error") for s in job["steps"])
+
+
+def test_the_shell_job_checks_out_the_release_tags_the_candidate_delivery_suite_patches(workflow):
+    # tests/shell/test_candidate_delivery.bats archives the real v2026.12.25 and v2026.12.26 ./bioaf from git tags.
+    checkout = next(
+        s for s in workflow["jobs"]["shell-tests"]["steps"] if s.get("uses", "").startswith("actions/checkout@")
+    )
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+
+
+def test_the_shell_job_runs_only_its_manifest_group(workflow):
+    text = _run_text(workflow["jobs"]["shell-tests"])
+    assert "scripts/ci/shell_suites.py list shell" in text
+    assert "tests/shell \\" not in text and " tests/shell\n" not in text
+
+
+def test_the_gate_waits_for_the_transport_shards(workflow):
+    assert TRANSPORT_JOB in workflow["jobs"][GATE_JOB]["needs"]
+
+
+# ── published-image transport verification (dec-sec step 05) ──
+
+VERIFY_JOB = "verify-published-transport"
+RECORD_JOB = "record-transport-verification"
+
+
+def test_the_release_notes_carry_a_pending_transport_marker_before_the_release_exists():
+    steps = _release()["jobs"]["release"]["steps"]
+    names = [s.get("name") for s in steps]
+    pending = next(i for i, s in enumerate(steps) if "transport_release_status.py pending" in s.get("run", ""))
+    assert pending < names.index("Create GitHub Release")
+    assert "/tmp/release_body.md" in steps[pending]["run"]
+    assert "${{" not in steps[pending]["run"]
+
+
+def test_publication_exports_every_pushed_digest():
+    job = _release()["jobs"]["publish-images"]
+    outputs = job["outputs"]
+    for image, step in (
+        ("backend", "backend"),
+        ("backend_init", "backend_init"),
+        ("frontend", "frontend"),
+        ("cellxgene", "cellxgene"),
+    ):
+        assert outputs[f"{image}_digest"] == f"${{{{ steps.{step}.outputs.digest }}}}"
+        assert any(
+            s.get("id") == step and s.get("uses", "").startswith("docker/build-push-action@") for s in job["steps"]
+        )
+
+
+def test_every_published_release_runs_the_complete_fixture_matrix_against_its_digests():
+    job = _release()["jobs"][VERIFY_JOB]
+    assert set(job["needs"]) == {"release", "publish-images"}
+    assert job["if"] == "needs.release.outputs.new_release == 'true'"
+    assert job["permissions"] == {"contents": "read"}
+    assert job["timeout-minutes"] == 45
+    assert job["strategy"]["fail-fast"] is False
+    shards = job["strategy"]["matrix"]["include"]
+    assert {(s["shard"], s["group"]) for s in shards} == {
+        ("verify-1", "crypto-fixtures-1"),
+        ("verify-2", "crypto-fixtures-2"),
+    }
+    text = json.dumps(job)
+    assert "classify_changes" not in text and "transport_required" not in text
+    run_env = next(s for s in job["steps"] if "shell_suites.py list" in s.get("run", ""))
+    assert run_env["env"]["CRYPTO_BACKEND_IMAGE"] == (
+        "ghcr.io/bioaf/bioaf-backend@${{ needs.publish-images.outputs.backend_digest }}"
+    )
+    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["ref"] == "${{ needs.release.outputs.tag }}"
+    result = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert any("transport-verification-result-${{ matrix.shard }}" == s["with"]["name"] for s in result)
+    assert all(s.get("if") == "always()" for s in result)
+
+
+def test_the_status_is_recorded_whatever_publication_and_verification_did():
+    job = _release()["jobs"][RECORD_JOB]
+    assert set(job["needs"]) == {"release", "publish-images", VERIFY_JOB}
+    assert job["if"] == "always() && needs.release.outputs.new_release == 'true'"
+    assert job["permissions"] == {"contents": "write", "issues": "write"}
+    assert job["timeout-minutes"] == 5
+    runs = "\n".join(s.get("run", "") for s in job["steps"])
+    assert "transport_release_status.py shard-results" in runs and "transport_release_status.py record" in runs
+    assert "${{" not in runs
+    record = next(s for s in job["steps"] if "transport_release_status.py record" in s.get("run", ""))
+    assert record["env"]["PUBLISH_RESULT"] == "${{ needs.publish-images.result }}"
+    assert record["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+    # Only the result download may fail softly: a shard without a result file is never success (shard-results).
+    soft = [s for s in job["steps"] if s.get("continue-on-error")]
+    assert [s.get("uses", "").split("@")[0] for s in soft] == ["actions/download-artifact"]
+
+
+def test_each_shard_result_is_bound_to_its_run_attempt_and_tested_digest():
+    verify = _release()["jobs"][VERIFY_JOB]
+    [write] = [s for s in verify["steps"] if "verify-result/result.json" in s.get("run", "")]
+    assert write.get("if") == "always()"
+    assert write["env"]["BACKEND_DIGEST"] == "${{ needs.publish-images.outputs.backend_digest }}"
+    for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "BACKEND_DIGEST"):
+        assert key in write["run"]
+    record = next(
+        s for s in _release()["jobs"][RECORD_JOB]["steps"] if "transport_release_status.py record" in s.get("run", "")
+    )
+    assert record["env"]["VERIFY_RESULT"] == "${{ needs.verify-published-transport.result }}"
+    for flag in (
+        '--verify-result "$VERIFY_RESULT"',
+        '--run-attempt "$GITHUB_RUN_ATTEMPT"',
+        '--backend-digest "$BACKEND"',
+    ):
+        assert flag in record["run"]
+
+
+def test_only_the_reporting_job_can_write_releases_or_issues():
+    jobs = _release()["jobs"]
+    writers = {n for n, j in jobs.items() if "issues" in (j.get("permissions") or {})}
+    assert writers == {RECORD_JOB}
+    assert jobs[VERIFY_JOB]["permissions"] == {"contents": "read"}
+
+
+def test_the_built_backend_image_proves_its_hybrid_ssh_capability():
+    """dec-sec step 05: the image this job just built, not a rebuild, must load an ML-KEM capable AsyncSSH."""
+    build = yaml.safe_load((REPO / ".github" / "workflows" / "build.yml").read_text())
+    steps = build["jobs"]["build-backend"]["steps"]
+    [step] = [s for s in steps if "app.cli.ssh_transport_probe capability" in s.get("run", "")]
+    assert step["env"]["IMAGE"] == "bioaf/bioaf-backend:pr-${{ github.event.pull_request.number }}"
+    assert '"$IMAGE"' in step["run"] and "--network none" in step["run"]
+    assert "docker build" not in step["run"] and not step.get("continue-on-error")
+
+
+@pytest.mark.parametrize(
+    ("path", "job"),
+    [("ci.yml", "shell-tests"), ("ci.yml", "crypto-fixtures"), ("release.yml", "verify-published-transport")],
+)
+def test_every_suite_listing_is_preceded_by_a_manifest_check(path, job):
+    spec = yaml.safe_load((REPO / ".github" / "workflows" / path).read_text())["jobs"][job]
+    [step] = [s for s in spec["steps"] if "shell_suites.py list" in s.get("run", "")]
+    run = step["run"]
+    assert run.index("shell_suites.py check") < run.index("shell_suites.py list")

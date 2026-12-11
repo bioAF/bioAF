@@ -238,7 +238,23 @@ EOF
 # crypto_build_backend <repo>: the backend serving image (docker/Dockerfile.backend, default target) built from the
 # checkout for linux/amd64, as a release builds it. Layers may come from Docker's build cache (same locked inputs);
 # the tag and labels are this run's, so the run's end removes it. Prints the image reference.
+# With CRYPTO_BACKEND_IMAGE set (dec-sec step 05), that exact image is used instead and nothing is built: it must be an
+# immutable repository@sha256:<digest> reference, present locally or pullable. It is not this run's, so the run's end
+# leaves it alone. A tag-only or unavailable reference fails; there is no fallback to a source build.
 crypto_build_backend() {
+    if [ -n "${CRYPTO_BACKEND_IMAGE:-}" ]; then
+        if ! [[ "$CRYPTO_BACKEND_IMAGE" =~ ^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "CRYPTO_BACKEND_IMAGE must be a repository@sha256:<digest> reference: $CRYPTO_BACKEND_IMAGE" >&2
+            return 1
+        fi
+        docker image inspect "$CRYPTO_BACKEND_IMAGE" >/dev/null 2>&1 ||
+            docker pull -q --platform linux/amd64 "$CRYPTO_BACKEND_IMAGE" >/dev/null || {
+            echo "The injected backend image is not available: $CRYPTO_BACKEND_IMAGE" >&2
+            return 1
+        }
+        echo "$CRYPTO_BACKEND_IMAGE"
+        return 0
+    fi
     local repo="$1" labels=() tag="bioaf-crypto-backend:$CRYPTO_RUN_ID"
     mapfile -t labels < <(crypto_labels)
     docker build -q --platform linux/amd64 "${labels[@]}" --target serving -f "$repo/docker/Dockerfile.backend" \

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime
 import json
 import re
 import sys
@@ -303,7 +304,8 @@ def _read(path: str, limit: int = 65536) -> str:
 
 
 def _emit(document: dict) -> None:
-    print(json.dumps({"schema": SCHEMA, **document}, indent=2, sort_keys=True))
+    generated_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(json.dumps({"schema": SCHEMA, "generated_at": generated_at, **document}, indent=2, sort_keys=True))
 
 
 def main(argv: list[str] | None = None) -> int:

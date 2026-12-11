@@ -19,6 +19,16 @@ Standard library only:
         --output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
     python3 scripts/ci/classify_changes.py report --mode docs --needs "$NEEDS_JSON" --output coverage-report.md
 
+A second, independent selection (dec-sec step 05) decides whether the transport fixture shards (``crypto-fixtures``)
+must run: ``transport_required``. Any path that can change what those fixtures exercise selects them (nginx, Compose,
+Dockerfiles and image inputs, installers, the updater and maintenance delivery, dependency declarations, the
+diagnostics and observers, the fixtures themselves, cloud/cluster/SSH/notebook/Work Node adapters and the shared
+TLS/SSH/Git trust and outbound client owners, Terraform, workflows and this classifier). So does every path this file
+does not map, including all API, service and SDK code (any of it can open a connection of its own, and no pattern can
+prove it does not), an empty diff and the ``ci:full`` label. Only documentation, CI configuration and the explicitly
+unrelated application paths below (frontend source, models, schemas, migrations and non-transport tests) leave them
+out. A skipped run carries no fixture evidence.
+
 Changing these lists changes what CI runs, so this file itself always selects full validation.
 """
 
@@ -64,6 +74,115 @@ SKIPS = {
 }
 
 
+# Paths that can change what the transport fixtures exercise. Matched as prefixes (a trailing "/" names a tree) or
+# exact paths. Derived from the owners named in docs/operations/crypto-inventory.md and each fixture suite's inputs.
+TRANSPORT_PATHS = (
+    "docker/",
+    "installer/",
+    "install.sh",
+    "install-gcp.sh",
+    "install-aws.sh",
+    "bioaf",
+    "maintenance/",
+    "scripts/",
+    "tests/shell/",
+    "tests/integration/",
+    ".github/workflows/",
+    "backend/pyproject.toml",
+    "backend/uv.lock",
+    "frontend/package.json",
+    "frontend/package-lock.json",
+    "frontend/next.config.js",
+    "backend/terraform/",
+    "backend/app/adapters/",
+    "backend/app/notebook_gateway/",
+    "backend/app/platform/",
+    "backend/app/cli/",
+    "backend/app/config.py",
+    "backend/app/services/smtp_transport.py",
+    "backend/app/services/email_service.py",
+    "backend/app/services/webhook_transport.py",
+    "backend/app/services/webhook_service.py",
+    "backend/app/services/public_fetch.py",
+    "backend/app/services/outbound_destination.py",
+    "backend/app/services/http_policy.py",
+    "backend/app/services/lab_document_upload_service.py",
+    "backend/app/services/reference_imports.py",
+    "backend/app/services/upgrade_service.py",
+    "backend/app/services/gitops_service.py",
+    "backend/app/services/github_repo_service.py",
+    "backend/app/services/nf_core_registry_service.py",
+    "backend/app/services/slack_oauth_service.py",
+    "backend/app/services/notification_channels/",
+    "backend/app/services/llm_provider_clients/",
+    "backend/app/services/llm_models_fetch_service.py",
+    "backend/app/services/literature/",
+    "backend/app/services/install_metrics/",
+    "backend/app/services/terraform_executor.py",
+    "backend/app/services/terraform_cloud.py",
+    "backend/app/services/session_credential_service.py",
+    "backend/app/services/host_ssh_access.py",
+    "backend/app/services/ssh_access_policy.py",
+    "backend/app/services/cellxgene_recipe/",
+    "backend/app/services/cellxgene_service.py",
+    "backend/app/services/environment_build_service.py",
+    "backend/app/services/notebook_gateway_network.py",
+    "backend/app/services/eks_endpoint.py",
+    "backend/app/services/eks_endpoint_policy.py",
+    "backend/app/services/gcs_storage.py",
+    "backend/app/services/upload_sessions.py",
+    "scripts/ci/classify_changes.py",
+)
+# Transport owners' own tests: a changed expectation there is a transport change.
+TRANSPORT_TEST_MARKERS = ("transport", "ssh", "tls", "smtp", "webhook", "public_fetch", "git_trust", "crypto")
+# Application paths that cannot change what the transport fixtures exercise. Anything in neither list is unmapped and
+# selects the fixtures.
+UNRELATED_PATHS = (
+    "frontend/src/",
+    "frontend/tests/",
+    "frontend/public/",
+    "backend/app/models/",
+    "backend/app/schemas/",
+    "backend/alembic/",
+    "backend/tests/",
+)
+TRANSPORT_JOB = "crypto-fixtures"
+
+
+def _matches(path: str, patterns: tuple[str, ...]) -> bool:
+    return any(path.startswith(p) if p.endswith("/") else path == p for p in patterns)
+
+
+def transport_reason(path: str) -> str | None:
+    """Why one path selects the transport fixtures, or None when it does not."""
+    if classify_path(path) != "full":
+        return None
+    if _matches(path, TRANSPORT_PATHS):
+        return f"transport input: {path}"
+    if path.startswith("backend/tests/") and any(m in path.rsplit("/", 1)[-1] for m in TRANSPORT_TEST_MARKERS):
+        return f"transport test: {path}"
+    if _matches(path, UNRELATED_PATHS):
+        return None
+    return f"unmapped path (transport fixtures run to be safe): {path}"
+
+
+@dataclass
+class TransportResult:
+    required: bool
+    reasons: list[str] = field(default_factory=list)
+
+
+def classify_transport(paths: list[str], labels: list[str]) -> TransportResult:
+    if FORCE_FULL_LABEL in labels:
+        return TransportResult(True, [f"the {FORCE_FULL_LABEL} label selects the transport fixtures"])
+    if not paths:
+        return TransportResult(True, ["no changed paths were found; the transport fixtures run to be safe"])
+    reasons = [r for r in (transport_reason(p) for p in sorted(set(paths))) if r]
+    if reasons:
+        return TransportResult(True, reasons)
+    return TransportResult(False, ["no transport input changed: documentation, CI configuration or unrelated paths"])
+
+
 def classify_path(path: str) -> str:
     """The mode one repository-relative path needs. Matching is exact and case-sensitive."""
     if path in DOC_ROOT_FILES or path in DOC_FILES:
@@ -103,8 +222,11 @@ def classify(paths: list[str], labels: list[str]) -> Result:
     return Result(mode, reasons)
 
 
-def allowed_skips(mode: str) -> list[str]:
-    return list(SKIPS[mode])
+def allowed_skips(mode: str, transport_required: bool = True) -> list[str]:
+    skips = list(SKIPS[mode])
+    if not transport_required:
+        skips.append(TRANSPORT_JOB)
+    return skips
 
 
 def changed_paths(base: str, head: str) -> list[str]:
@@ -125,7 +247,7 @@ def event_labels(event_path: str) -> list[str]:
     return [str(label["name"]) for label in labels]
 
 
-def _summary(result: Result, head: str) -> str:
+def _summary(result: Result, transport: TransportResult, head: str) -> str:
     merge = os.environ.get("GITHUB_SHA", "unknown")
     lines = [
         "### CI mode",
@@ -133,9 +255,13 @@ def _summary(result: Result, head: str) -> str:
         f"- Mode: **{result.mode}**",
         f"- Pull request head: `{head}`",
         f"- Tested merge commit: `{merge}`",
-        f"- Jobs allowed to skip: {', '.join(allowed_skips(result.mode)) or 'none'}",
+        f"- Jobs allowed to skip: {', '.join(allowed_skips(result.mode, transport.required)) or 'none'}",
         "",
         *(f"- {r}" for r in result.reasons),
+        "",
+        f"### Transport fixtures: {'required' if transport.required else 'not required'}",
+        "",
+        *(f"- {r}" for r in transport.reasons),
         "",
     ]
     return "\n".join(lines)
@@ -196,14 +322,22 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     result = classify(paths, labels)
+    transport = classify_transport(paths, labels)
     print(f"mode={result.mode}")
     for reason in result.reasons:
         print(f"  {reason}")
+    print(f"transport_required={str(transport.required).lower()}")
+    for reason in transport.reasons:
+        print(f"  {reason}")
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as out:
-            out.write(_summary(result, args.head))
+            out.write(_summary(result, transport, args.head))
+    skips = allowed_skips(result.mode, transport.required)
     with open(args.output, "a", encoding="utf-8") as out:
-        out.write(f"mode={result.mode}\nallowed_skips={json.dumps(allowed_skips(result.mode))}\n")
+        out.write(
+            f"mode={result.mode}\nallowed_skips={json.dumps(skips)}\n"
+            f"transport_required={str(transport.required).lower()}\n"
+        )
     return 0
 
 

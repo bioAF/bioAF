@@ -284,6 +284,16 @@ def test_cli_capability_prints_json(capsys):
     assert out["capability"]["status"] == "hybrid_capable"
 
 
+def test_cli_output_carries_its_generation_time(capsys):
+    # Acceptance evaluation (scripts/security/transport_acceptance.py) refuses a report it cannot place in its run.
+    import datetime
+
+    probe.main(["capability"])
+    out = json.loads(capsys.readouterr().out)
+    at = datetime.datetime.fromisoformat(out["generated_at"].replace("Z", "+00:00"))
+    assert abs((datetime.datetime.now(datetime.timezone.utc) - at).total_seconds()) < 60
+
+
 def test_cli_connect_rejects_unreadable_key_files(tmp_path, capsys):
     status = probe.main(
         ["connect", "--target", "127.0.0.1:22", "--sync-key", str(tmp_path / "no"), "--host-key", str(tmp_path / "no")]

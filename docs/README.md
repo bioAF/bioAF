@@ -29,6 +29,11 @@ See [architecture and support status](architecture.md) before choosing a deploym
   Restore.
 - [SSH Key Exchange](operations/ssh-key-exchange.md): what each SSH path negotiates, Ubuntu 26.04 Work Node
   images, and checking the backend's own SSH to a Work Node.
+- [Transport Acceptance](operations/crypto-acceptance.md): what bioAF's post-quantum transport protects, the
+  checks every release runs, and the targeted S1-S7 acceptance procedure.
+- [Cryptography Inventory](operations/crypto-inventory.md): every connection and key with its coverage state,
+  owner and next action; [diagnostics](operations/crypto-diagnostics.md) and
+  [follow-on work](operations/crypto-followups.md).
 
 ## Role Guides
 

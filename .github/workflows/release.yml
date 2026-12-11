@@ -188,6 +188,16 @@ jobs:
             -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$RELEASE_PAT"; fi; }; f' \
             push --atomic origin HEAD:main "$TAG"
 
+      # The published images' transport fixture status starts pending (dec-sec step 05), so the release never
+      # shows a result that was not recorded; record-transport-verification replaces it.
+      - name: Mark transport verification pending
+        if: steps.check_entries.outputs.has_entries == 'true'
+        env:
+          TAG: ${{ steps.compute.outputs.tag }}
+        run: |
+          python3 scripts/ci/transport_release_status.py pending --notes /tmp/release_body.md \
+            --tag "$TAG" --commit "$(git rev-parse HEAD)"
+
       - name: Create GitHub Release
         if: steps.check_entries.outputs.has_entries == 'true'
         env:
@@ -206,6 +216,12 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # The pushed digests, verified by verify-published-transport and recorded on the release.
+    outputs:
+      backend_digest: ${{ steps.backend.outputs.digest }}
+      backend_init_digest: ${{ steps.backend_init.outputs.digest }}
+      frontend_digest: ${{ steps.frontend.outputs.digest }}
+      cellxgene_digest: ${{ steps.cellxgene.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -222,6 +238,7 @@ jobs:
 
       # linux/amd64 is the only acceptance architecture (docker/image-inputs.json).
       - name: Build and push backend
+        id: backend
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./backend
@@ -239,6 +256,7 @@ jobs:
       # backend-init (plan 05C): the maintenance target, from this checkout, at the API's tag, so Compose's
       # backend-init:${BIOAF_IMAGE_TAG} always matches the backend it prepares for.
       - name: Build and push backend-init
+        id: backend_init
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./backend
@@ -253,6 +271,7 @@ jobs:
           cache-from: type=gha,scope=backend
 
       - name: Build and push frontend
+        id: frontend
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./frontend
@@ -269,6 +288,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=frontend
 
       - name: Build and push cellxgene
+        id: cellxgene
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           # The recipe directory the backend uploads for customer builds (Dockerfile + hashed lock).
@@ -281,3 +301,148 @@ jobs:
             ghcr.io/bioaf/bioaf-cellxgene:latest
           cache-from: type=gha,scope=cellxgene
           cache-to: type=gha,mode=max,scope=cellxgene
+
+  # Every release that publishes images runs the complete transport fixture matrix (tests/shell/suites.json, both
+  # crypto shards, no change-path selection) against the backend image it just published, by digest
+  # (CRYPTO_BACKEND_IMAGE; nginx is the digest-pinned upstream image Compose names). A missing published image fails.
+  # Each shard writes its own result for record-transport-verification. Fixture evidence only: not live acceptance.
+  verify-published-transport:
+    name: Verify Published Transport (${{ matrix.shard }})
+    needs: [release, publish-images]
+    if: needs.release.outputs.new_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: verify-1
+            group: crypto-fixtures-1
+          - shard: verify-2
+            group: crypto-fixtures-2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.release.outputs.tag }}
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Bats
+        run: |
+          mkdir -p verify-evidence
+          git clone --quiet --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core "$RUNNER_TEMP/bats-core"
+          "$RUNNER_TEMP/bats-core/install.sh" "$HOME/.local"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare the pinned fixture images
+        id: prepare
+        run: |
+          python3 scripts/ci/prefetch_images.py --ref-dir tests/shell/fixtures/crypto/images \
+            --image-inputs docker/image-inputs.json --image-input cloud-sdk-slim --image-input aws-cli \
+            --deadline 600 --report verify-evidence/prefetch.json
+
+      - name: Run the shard against the published images
+        id: fixtures
+        env:
+          GROUP: ${{ matrix.group }}
+          CRYPTO_BACKEND_IMAGE: ghcr.io/bioaf/bioaf-backend@${{ needs.publish-images.outputs.backend_digest }}
+        run: |
+          status=0
+          echo "backend image: $CRYPTO_BACKEND_IMAGE" | tee verify-evidence/images.txt
+          python3 scripts/ci/shell_suites.py check
+          mapfile -t suites < <(python3 scripts/ci/shell_suites.py list "$GROUP")
+          [ "${#suites[@]}" -gt 0 ] || { echo "::error::No suites selected for $GROUP."; exit 1; }
+          bats --formatter tap --report-formatter junit --output verify-evidence "${suites[@]}" \
+            2>&1 | tee verify-evidence/bats-output.tap || status=$?
+          python3 scripts/ci/bats_status.py verify-evidence/bats-output.tap --summary "$GITHUB_STEP_SUMMARY" \
+            || status=1
+          exit $status
+
+      # success only when preparation and the fixtures both succeeded; anything else is that step's outcome. The file
+      # names this run, attempt and the backend digest tested, so an artifact from another attempt reads as stale.
+      - name: Write the shard result
+        if: always()
+        env:
+          PREPARE: ${{ steps.prepare.outcome }}
+          FIXTURES: ${{ steps.fixtures.outcome }}
+          BACKEND_DIGEST: ${{ needs.publish-images.outputs.backend_digest }}
+        run: |
+          mkdir -p verify-result
+          result="$FIXTURES"
+          [ "$PREPARE" = success ] || result="$PREPARE"
+          case "$result" in success | failure | cancelled) ;; *) result=failure ;; esac
+          RESULT="$result" python3 -I -c 'import json, os; print(json.dumps({"result": os.environ["RESULT"],
+              "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "backend_digest": os.environ["BACKEND_DIGEST"]}))' | tee verify-result/result.json
+
+      - name: Upload the shard result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: transport-verification-result-${{ matrix.shard }}
+          path: verify-result/
+          if-no-files-found: warn
+
+      - name: Upload the shard evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: transport-verification-evidence-${{ matrix.shard }}
+          path: verify-evidence/
+          if-no-files-found: warn
+
+  # Records pending/passed/unverified in the release body's managed block and opens, updates or closes one issue per
+  # tag (scripts/ci/transport_release_status.py). Runs whatever publication and verification did; a no-release run
+  # changes nothing. The only job here that can write releases or issues.
+  record-transport-verification:
+    name: Record Transport Verification
+    needs: [release, publish-images, verify-published-transport]
+    if: always() && needs.release.outputs.new_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.release.outputs.tag }}
+          sparse-checkout: scripts/ci/transport_release_status.py
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          pattern: transport-verification-result-*
+          path: shard-results
+
+      - name: Record the result on the release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+          PUBLISH_RESULT: ${{ needs.publish-images.result }}
+          VERIFY_RESULT: ${{ needs.verify-published-transport.result }}
+          BACKEND: ${{ needs.publish-images.outputs.backend_digest }}
+          BACKEND_INIT: ${{ needs.publish-images.outputs.backend_init_digest }}
+          FRONTEND: ${{ needs.publish-images.outputs.frontend_digest }}
+          CELLXGENE: ${{ needs.publish-images.outputs.cellxgene_digest }}
+        run: |
+          mkdir -p shard-results
+          shards="$(python3 scripts/ci/transport_release_status.py shard-results --dir shard-results \
+            --aggregate "$VERIFY_RESULT" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --backend-digest "$BACKEND")"
+          digests="$(python3 -I -c 'import json, os; print(json.dumps({
+              "bioaf-backend": os.environ["BACKEND"], "bioaf-backend-init": os.environ["BACKEND_INIT"],
+              "bioaf-frontend": os.environ["FRONTEND"], "bioaf-cellxgene": os.environ["CELLXGENE"]}))')"
+          python3 scripts/ci/transport_release_status.py record --repo "$GITHUB_REPOSITORY" --tag "$TAG" \
+            --commit "$(git rev-list -n 1 "$TAG" 2>/dev/null || git rev-parse HEAD)" \
+            --publish-result "$PUBLISH_RESULT" --verify-result "$VERIFY_RESULT" --shard-results "$shards" --digests "$digests" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
+            --summary "$GITHUB_STEP_SUMMARY"
