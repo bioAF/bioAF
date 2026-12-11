@@ -96,6 +96,32 @@ events = [
     [ "$(req 1 status)" = unknown ]
 }
 
+@test "a download Chrome aborts after its response keeps that response's group" {
+    # A signed-link download is a navigation Chrome hands to its download manager: the response (and its TLS) is
+    # received, then the request ends in loadingFailed net::ERR_ABORTED. The connection was established.
+    summarize_py '
+hosts = ["storage.googleapis.com"]
+events = [
+    sent("1", "https://storage.googleapis.com/a"),
+    received("1", 200, "X25519MLKEM768"),
+    {"method": "Network.loadingFailed", "sessionId": "S", "params": {"requestId": "1", "errorText": "net::ERR_ABORTED"}},
+]'
+    [ "$(req 0 status)" = hybrid_observed ]
+    [ "$(req 0 key_exchange_group)" = X25519MLKEM768 ]
+    [ "$(req 0 error)" = net::ERR_ABORTED ]
+}
+
+@test "a request that fails before any response is not established" {
+    summarize_py '
+hosts = ["storage.googleapis.com"]
+events = [
+    sent("1", "https://storage.googleapis.com/a"),
+    {"method": "Network.loadingFailed", "sessionId": "S", "params": {"requestId": "1", "errorText": "net::ERR_CERT_AUTHORITY_INVALID"}},
+]'
+    [ "$(req 0 status)" = not_established ]
+    [ "$(req 0 key_exchange_group)" = None ]
+}
+
 @test "events are reduced as they arrive: nothing but allowlisted fields is held" {
     run python3 -I -c '
 import importlib.util, sys

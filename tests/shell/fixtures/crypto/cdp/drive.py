@@ -1,11 +1,14 @@
 """Drive one transfer in a Chrome page over DevTools: ``python3 drive.py DEVTOOLS_HOST:PORT PAGE_URL STORE_BASE``.
 
-Opens a new tab (or, with a fifth argument ``existing``, uses the first open tab) at PAGE_URL and runs ``transfer(STORE_BASE)`` there; prints its result. Uses the observer's own
+Opens a new tab (or, with a fifth argument ``existing``, uses the first open tab; with ``held DIR``, opens and attaches to a
+new tab, writes ``DIR/attached``, and waits for ``DIR/go`` before navigating, so the tab already has a DevTools client
+when an observer starts) at PAGE_URL and runs ``transfer(STORE_BASE)`` there; prints its result. Uses the observer's own
 loopback WebSocket client.
 """
 
 import importlib.util
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -33,12 +36,17 @@ def call(method, params=None, session=None):
 
 
 existing = len(sys.argv) > 5 and sys.argv[5] == "existing"
+held = sys.argv[6] if len(sys.argv) > 6 and sys.argv[5] == "held" else None
 if existing:  # the tab Chrome started with, open before any observer attached
     pages = [t for t in call("Target.getTargets")["targetInfos"] if t["type"] == "page"]
     target = pages[0]["targetId"]
 else:
     target = call("Target.createTarget", {"url": "about:blank"})["targetId"]
 session = call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+if held:
+    open(os.path.join(held, "attached"), "w").close()
+    while not os.path.exists(os.path.join(held, "go")):
+        time.sleep(0.1)
 call("Page.enable", {}, session)
 call("Page.navigate", {"url": page}, session)
 time.sleep(1.5)

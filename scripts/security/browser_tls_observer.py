@@ -184,9 +184,12 @@ class Summary:
         out = []
         for row in self._rows:
             row = dict(row)
-            if row["error"]:
+            # A request that failed after its response arrived (a download Chrome hands to its download manager ends
+            # in net::ERR_ABORTED) was established: its response carries the group. Without a response, it was not.
+            established = row["http_status"] is not None
+            if row["error"] and not established:
                 row["key_exchange_group"] = None
-            row["status"] = _classify(row["key_exchange_group"], row["error"])
+            row["status"] = _classify(row["key_exchange_group"], None if established else row["error"])
             out.append(row)
         return out
 
@@ -413,8 +416,9 @@ def observe(devtools: str, patterns, seconds: int, timeout: float = 10.0, on_rea
                         continue
                     watched[target] = session
                     sessions.add(session)
-                    # No request bodies in the events: they are never kept, so do not have Chrome send them.
-                    pending.add(send("Network.enable", {"maxPostDataSize": 0}, session))
+                    # No request bodies in the events: they are never kept, so do not have Chrome send them. Chrome
+                    # reads 0 as "no limit" (a 1 MiB upload arrives as a 5.6 MB message), so ask for at most 1 byte.
+                    pending.add(send("Network.enable", {"maxPostDataSize": 1}, session))
                     send("Runtime.runIfWaitingForDebugger", {}, session)
                 elif (
                     method

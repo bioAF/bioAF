@@ -79,6 +79,18 @@ teardown_file() {
 observed_transfer() {
     local devtools="$1" store="$2" host="${3:-localhost:$2}" err="$CDP_WORK/observe.err" report="$CDP_WORK/report.json" pid tries=0
     : > "$err"
+    local held="" driver=""
+    if [ "${TAB:-new}" = held ]; then
+        # A tab that another DevTools client (an open DevTools panel, an automation tool) is already attached to.
+        held="$CDP_WORK/held"; rm -rf "$held"; mkdir -p "$held"
+        python3 -I "$CDP/drive.py" "127.0.0.1:$devtools" "http://127.0.0.1:$PAGE_PORT/page.html${PAGE_QUERY:-}" \
+            "https://localhost:$store" "$OBSERVER" held "$held" > "$held/out" &
+        driver=$!
+        until [ -e "$held/attached" ]; do
+            tries=$((tries + 1)); [ "$tries" -lt 60 ] || return 1; sleep 0.5
+        done
+        tries=0
+    fi
     python3 -I "$OBSERVER" --devtools "127.0.0.1:$devtools" --storage-host "$host" --seconds 8 \
         --operation-ref "cdp-$BATS_TEST_NUMBER" --output "$report" 2>"$err" &
     pid=$!
@@ -87,14 +99,20 @@ observed_transfer() {
         if [ "$tries" -ge 60 ] || ! kill -0 "$pid" 2>/dev/null; then cat "$err" >&2; return 1; fi
         sleep 0.5
     done
-    TRANSFER="$(python3 -I "$CDP/drive.py" "127.0.0.1:$devtools" "http://127.0.0.1:$PAGE_PORT/page.html" \
-        "https://localhost:$store" "$OBSERVER" "${TAB:-new}")"
+    if [ -n "$held" ]; then
+        touch "$held/go"; wait "$driver"; TRANSFER="$(cat "$held/out")"
+    else
+        TRANSFER="$(python3 -I "$CDP/drive.py" "127.0.0.1:$devtools" "http://127.0.0.1:$PAGE_PORT/page.html${PAGE_QUERY:-}" \
+            "https://localhost:$store" "$OBSERVER" "${TAB:-new}")"
+    fi
     status=0
     wait "$pid" || status=$?
     output="$(cat "$report")"
 }
 
 column() { printf '%s' "$output" | python3 -c 'import json,sys; print(" ".join(str(r.get(sys.argv[1])) for r in json.load(sys.stdin)["requests"]))' "$1"; }
+# Chrome reports a PUT before or after its CORS preflight depending on when it reads the body; compare as a set.
+methods() { column method | tr ' ' '\n' | sort | tr '\n' ' '; }
 field() { printf '%s' "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 
 @test "a direct transfer to a hybrid-preferring store negotiates X25519MLKEM768 and keeps the bytes" {
@@ -104,7 +122,7 @@ field() { printf '%s' "$output" | python3 -c 'import json,sys; print(json.load(s
     [ "$status" -eq 0 ]
     [ "$(field status)" = observed ]
     [ "$(field operation_ref)" = cdp-1 ]
-    [ "$(column method)" = "OPTIONS PUT GET" ] || { echo "methods: $(column method) groups: $(column key_exchange_group) types: $(column type) conn: $(column connection_id)"; false; }
+    [ "$(methods)" = "GET OPTIONS PUT " ] || { echo "methods: $(column method) groups: $(column key_exchange_group) types: $(column type) conn: $(column connection_id)"; false; }
     [ "$(column key_exchange_group)" = "X25519MLKEM768 X25519MLKEM768 X25519MLKEM768" ]
     [ "$(column status)" = "hybrid_observed hybrid_observed hybrid_observed" ]
     [ "$(column tls_protocol)" = "TLS 1.3 TLS 1.3 TLS 1.3" ]
@@ -128,7 +146,24 @@ field() { printf '%s' "$output" | python3 -c 'import json,sys; print(json.load(s
 @test "a tab that was already open before observation started is observed too" {
     TAB=existing observed_transfer "$TRUSTING_PORT" "$HYBRID_PORT"
     [ "$TRANSFER" = "200:same" ]
-    [ "$(column method)" = "OPTIONS PUT GET" ] || { echo "methods: $(column method) report: $output"; false; }
+    [ "$(methods)" = "GET OPTIONS PUT " ] || { echo "methods: $(column method) report: $output"; false; }
+    [ "$(column status)" = "hybrid_observed hybrid_observed hybrid_observed" ]
+}
+
+@test "a tab another DevTools client is already attached to is observed too" {
+    TAB=held observed_transfer "$TRUSTING_PORT" "$HYBRID_PORT"
+    [ "$TRANSFER" = "200:same" ] || { echo "transfer: $TRANSFER"; false; }
+    [ "$(methods)" = "GET OPTIONS PUT " ] || { echo "methods: $(column method) report: $output"; false; }
+    [ "$(column status)" = "hybrid_observed hybrid_observed hybrid_observed" ]
+}
+
+@test "an upload larger than a DevTools message is reported without its body reaching the observer" {
+    # Chrome sends a request body inside Network.requestWillBeSent unless the observer asks it not to; a 2 MiB body
+    # would arrive as a message over the 4 MiB limit and the upload would go unreported.
+    PAGE_QUERY="?size=2097152" observed_transfer "$TRUSTING_PORT" "$HYBRID_PORT"
+    [ "$TRANSFER" = "200:same" ] || { echo "transfer: $TRANSFER"; false; }
+    [ "$(field status)" = observed ] || { echo "report: $output"; false; }
+    [ "$(methods)" = "GET OPTIONS PUT " ] || { echo "methods: $(column method)"; false; }
     [ "$(column status)" = "hybrid_observed hybrid_observed hybrid_observed" ]
 }
 

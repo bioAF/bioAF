@@ -5,8 +5,8 @@ async function digest(bytes) {
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 window.transfer = async (base) => {
-  // getRandomValues fills at most 64 KiB per call.
-  const body = new Uint8Array(256 * 1024);
+  // getRandomValues fills at most 64 KiB per call. ?size=N on the page URL sets the body size (default 256 KiB).
+  const body = new Uint8Array(Number(new URLSearchParams(location.search).get("size")) || 256 * 1024);
   for (let i = 0; i < body.length; i += 65536) crypto.getRandomValues(body.subarray(i, i + 65536));
   const url = base + "/bucket/object-" + Date.now() + "?X-Goog-Signature=SECRETSIG";
   try {

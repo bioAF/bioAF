@@ -269,9 +269,12 @@ negotiated for that very request.
 Each request is listed with its method, type (`Preflight` for CORS checks), HTTP status and protocol (`http/1.1`,
 `h2`, `h3`), Chrome's connection id (requests on one reused connection share it), and the TLS protocol, key-exchange
 group and cipher Chrome reports for it, or Chrome's error. `X25519MLKEM768` is `hybrid_observed`; `X25519` or `P-256`
-is `classical_observed`; a response without a group is `unknown`, and a failed request is `not_established`. Paths,
-signed query strings, headers, bodies and certificate details are never kept: each event is reduced to those fields
-as it arrives. `--storage-host` takes an exact host (optionally `:port`) or `*.suffix` for subdomains only.
+is `classical_observed`; a response without a group is `unknown`, and a request that failed before any response is
+`not_established`. A request that failed after its response keeps that response's group and lists the error: a
+download Chrome hands to its download manager ends this way (`net::ERR_ABORTED`). Requests are listed in the order
+Chrome reports them, which can put an upload before its CORS preflight. Paths, signed query strings, headers, bodies
+and certificate details are never kept: each event is reduced to those fields as it arrives, and the observer asks
+Chrome to leave request bodies out of the events altogether. `--storage-host` takes an exact host (optionally `:port`) or `*.suffix` for subdomains only.
 
 Each redirect hop is its own request with its own response: a bucket that answers `307` is listed with that `307`
 and the TLS facts of that hop, and a hop to a host you did not name is not reported (and never lends its group to the
