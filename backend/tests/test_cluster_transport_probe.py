@@ -63,6 +63,10 @@ async def _exec(ws: WebSocket):
     if not _authorized(ws.headers):
         await ws.close(code=1008)
         return
+    # A bioAF notebook pod has two containers, so the API server refuses an exec that names none (400 Bad Request).
+    if ws.query_params.get("container") != "notebook":
+        await ws.send_denial_response(PlainTextResponse("a container name must be specified", status_code=400))
+        return
     await ws.accept(subprotocol="v4.channel.k8s.io")
     await ws.send_bytes(b"\x01")
     await ws.send_bytes(b"\x03" + json.dumps({"metadata": {}, "status": "Success"}).encode())

@@ -8,14 +8,15 @@ client negotiates:
 
 - ``rest``: one ``GET /version`` with the backend's Kubernetes REST client (``connection.api_client_for``: urllib3,
   one bounded attempt, cluster CA).
-- ``exec``: one pod exec running ``true`` through ``connection.k8s_exec`` (websocket-client, isolated exec client).
+- ``exec``: one pod exec running ``true`` in the ``notebook`` container (``--container`` to change it) through
+  ``connection.k8s_exec`` (websocket-client, isolated exec client).
 - ``gateway-http``: one ``GET`` of the pod proxy root through ``KubernetesPodProxyTransport`` and the gateway's
   upstream HTTP client (httpx).
 - ``gateway-ws``: one WebSocket message through the same transport and the gateway's upstream WebSocket (websockets).
 
 Fixture mode, against a designated API server:
 ``rest|exec|gateway-http|gateway-ws|all --api-server https://HOST:PORT --ca-file PEM [--token-file FILE]
-[--namespace NS --pod NAME --session-type jupyter|rstudio] [--timeout S]``
+[--namespace NS --pod NAME --container NAME --session-type jupyter|rstudio] [--timeout S]``
 
 Installation mode, in the backend container, with the Installation's own cluster client (endpoint, CA and token
 from platform configuration, as the backend builds it):
@@ -45,6 +46,8 @@ import time
 from typing import NoReturn
 from urllib.parse import urlsplit
 
+# A bioAF notebook pod has two containers; the API server refuses an exec that names none.
+from app.adapters.kubernetes.exec_access import NOTEBOOK_CONTAINER
 from app.cli.bounded import EXIT_GRACE, hard_exit, run_bounded
 
 SCHEMA = "bioaf-cluster-transport/1"
@@ -123,7 +126,7 @@ async def _rest(api_client, timeout: float) -> None:
     await k8s_call(client.VersionApi(api_client).get_code, _request_timeout=(timeout, timeout))
 
 
-async def _exec(api_client, namespace: str, pod: str, timeout: float) -> None:
+async def _exec(api_client, namespace: str, pod: str, container: str, timeout: float) -> None:
     from kubernetes import client
 
     from app.adapters.kubernetes.connection import k8s_exec
@@ -132,6 +135,7 @@ async def _exec(api_client, namespace: str, pod: str, timeout: float) -> None:
         client.CoreV1Api(api_client).connect_get_namespaced_pod_exec,
         name=pod,
         namespace=namespace,
+        container=container,
         command=["true"],
         stderr=True,
         stdin=False,
@@ -182,6 +186,7 @@ async def run_transport(
     api_client=None,
     namespace: str = "default",
     pod: str = "",
+    container: str = NOTEBOOK_CONTAINER,
     port: int | None = None,
     session_type: str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
@@ -208,7 +213,7 @@ async def run_transport(
         if transport == "rest":
             work = _rest(api_client, timeout)
         elif transport == "exec":
-            work = _exec(api_client, namespace, pod, timeout)
+            work = _exec(api_client, namespace, pod, container, timeout)
         elif transport == "gateway-http":
             work = _gateway_http(api_client, namespace, pod, session_type)
         else:
@@ -331,6 +336,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--token-file")
     parser.add_argument("--namespace", default="default")
     parser.add_argument("--pod", default="")
+    parser.add_argument("--container", default=NOTEBOOK_CONTAINER)
     parser.add_argument("--session-type", choices=tuple(SESSION_PORTS), default="jupyter")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     return parser
@@ -364,7 +370,9 @@ def _valid(args) -> bool:
     host = parts.netloc.rsplit(":", 1)[0] if not parts.netloc.endswith("]") else parts.netloc
     if not _HOST.match(host):
         return False
-    if args.transport != "rest" and not (_NAME.match(args.namespace) and _NAME.match(args.pod)):
+    if args.transport != "rest" and not (
+        _NAME.match(args.namespace) and _NAME.match(args.pod) and _NAME.match(args.container)
+    ):
         return False
     return True
 
@@ -412,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
                     token=token,
                     namespace=args.namespace,
                     pod=args.pod,
+                    container=args.container,
                     session_type=args.session_type,
                     timeout=args.timeout,
                 )
