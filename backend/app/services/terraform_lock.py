@@ -486,11 +486,15 @@ def _unowned(seen: LockObservation, lock_id: str) -> Outcome | None:
     return None
 
 
-async def release_observed(target: LockTarget, seen: LockObservation, *, operation_id: int | None) -> Outcome:
-    """Release exactly the observed lock object (an administrator-reviewed lock), conditioned on it."""
-    if seen.state is not LockState.VALID or seen.lock_id is None:
-        raise ValueError("Only a valid observed lock can be released")
-    return await _release(target, seen.lock_id, seen, operation_id=operation_id)
+async def release_reviewed(target: LockTarget, seen: LockObservation, *, operation_id: int | None) -> Outcome:
+    """Release exactly the observed lock object an administrator reviewed, conditioned on it.
+
+    For a lock bioAF cannot attribute to a claim (taken before this release, or not readable as a
+    Terraform lock): the administrator's review of that exact object is the ownership proof.
+    """
+    if seen.state not in (LockState.VALID, LockState.MALFORMED) or seen.condition is None:
+        raise ValueError("Only an observed lock object can be released")
+    return await _release(target, seen.lock_id or "", seen, operation_id=operation_id)
 
 
 async def _release(target: LockTarget, lock_id: str, seen: LockObservation, *, operation_id: int | None) -> Outcome:

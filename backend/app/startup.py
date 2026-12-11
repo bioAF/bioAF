@@ -432,13 +432,20 @@ async def glossary_orphans(ctx: StartupContext) -> None:
 
 async def infrastructure_operations(ctx: StartupContext) -> None:
     """Settle infrastructure operations a restart left behind, from recorded runner evidence (D1)."""
+    from app import runtime
     from app.database import async_session_factory
-    from app.services.infrastructure_operations import reconcile_on_startup, resume_cancel_watchdogs
+    from app.services.infrastructure_operations import (
+        reconcile_on_startup,
+        resume_cancel_watchdogs,
+        settle_pending_locks,
+    )
 
     async with async_session_factory() as session:
         counts = await reconcile_on_startup(session)
         await session.commit()
     await resume_cancel_watchdogs()
+    # Releasing a Terraform state lock needs the provider, so it never delays startup.
+    runtime.spawn(settle_pending_locks(), role="terraform-lock-recovery")
     if any(counts.values()):
         logger.info("Reconciled infrastructure operations after restart: %s", counts)
 
