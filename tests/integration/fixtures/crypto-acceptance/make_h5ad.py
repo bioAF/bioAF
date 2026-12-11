@@ -9,6 +9,7 @@ written file's SHA-256 and those versions in the run manifest rather than expect
 
 import argparse
 import hashlib
+from importlib.metadata import version
 
 import anndata
 import numpy as np
@@ -24,4 +25,4 @@ adata = anndata.AnnData(counts)
 adata.obs_names = [f"cell-{i:02d}" for i in range(50)]
 adata.var_names = [f"gene-{j:02d}" for j in range(20)]
 adata.write_h5ad(args.out)
-print("sha256", hashlib.sha256(open(args.out, "rb").read()).hexdigest(), "anndata", anndata.__version__)
+print("sha256", hashlib.sha256(open(args.out, "rb").read()).hexdigest(), "anndata", version("anndata"))

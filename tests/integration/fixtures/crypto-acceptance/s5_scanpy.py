@@ -10,6 +10,7 @@ copy saved at Stop with the one written on the node.
 
 import argparse
 import hashlib
+from importlib.metadata import version
 
 import anndata
 import numpy as np
@@ -28,4 +29,4 @@ sc.tl.pca(adata, n_comps=2, random_state=SEED)
 with open(args.out, "w", encoding="utf-8") as f:
     for row in adata.obsm["X_pca"]:
         f.write("\t".join(f"{v:.6f}" for v in row) + "\n")
-print("sha256", hashlib.sha256(open(args.out, "rb").read()).hexdigest(), "scanpy", sc.__version__)
+print("sha256", hashlib.sha256(open(args.out, "rb").read()).hexdigest(), "scanpy", version("scanpy"))
