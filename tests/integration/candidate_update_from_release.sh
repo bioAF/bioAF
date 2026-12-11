@@ -23,7 +23,7 @@ REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 CD="$REPO/tests/integration/candidate_delivery"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bioaf-s7.XXXXXX")"
 VERSION="$(python3 -I "$STAGED/verify.py" --dir "$STAGED" version)"
-ADMIN_EMAIL="s7-admin@example.invalid"
+ADMIN_EMAIL="s7-admin@example.com"
 ADMIN_PASSWORD="s7-$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
 
 say() { printf '\n=== %s\n' "$*"; }
