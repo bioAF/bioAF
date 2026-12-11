@@ -1,0 +1,350 @@
+{
+  "schema": "bioaf-transport-acceptance-scenarios/1",
+  "about": "The S1-S7 transport acceptance cases (dec-sec step 05). One definition for every Installation: the worksheet injects targets, identities and approved cases; scripts/security/transport_acceptance.py plans and evaluates runs. Procedures: docs/operations/crypto-acceptance.md. An observation on a path bioAF controls must be hybrid with verified trust; a classical result on a provider path is recorded as provider-limited, not passed.",
+  "outcomes": [
+    "passed",
+    "failed",
+    "pending",
+    "deferred",
+    "infrastructure",
+    "incomplete",
+    "stale",
+    "cleanup_failed"
+  ],
+  "blackbird_cases": [
+    "S1",
+    "S2",
+    "S3"
+  ],
+  "blackbird_excluded_assertions": [
+    "interruption_reconciliation",
+    "grant_expiry",
+    "trust_rejection",
+    "renewal_failure",
+    "update_interruption",
+    "invalid_configuration",
+    "validated_recovery",
+    "teardown"
+  ],
+  "cases": [
+    {
+      "id": "S1",
+      "name": "Research transfer",
+      "ledger": [
+        "TLS-01",
+        "TLS-08"
+      ],
+      "workflow": "Upload and download the 1 MiB and 16 MiB fixtures through normal browser grants (GCS resumable session, S3 multipart with at least two parts); compare bytes and SHA-256.",
+      "assertions": [
+        "upload_1mib_digest",
+        "upload_16mib_digest",
+        "multipart_two_parts",
+        "download_digest",
+        "grant_and_cors",
+        "grant_expiry",
+        "interruption_reconciliation"
+      ],
+      "observations": [
+        {
+          "name": "browser_to_storage_request_bound",
+          "controlled": false
+        },
+        {
+          "name": "browser_to_application_443",
+          "controlled": true
+        }
+      ],
+      "fixtures": [
+        "transfer-1mib.bin",
+        "transfer-16mib.bin"
+      ],
+      "dependencies": []
+    },
+    {
+      "id": "S2",
+      "name": "Jupyter",
+      "ledger": [
+        "TLS-01",
+        "TLS-02",
+        "TLS-07"
+      ],
+      "workflow": "Launch the published notebook Environment Version, run print(6*7) in Python 3, save 42 to a project output, disconnect and reconnect, reopen the saved output.",
+      "assertions": [
+        "session_launch",
+        "kernel_result_42",
+        "output_digest",
+        "reconnect",
+        "authorization_denial",
+        "origin_denial"
+      ],
+      "observations": [
+        {
+          "name": "browser_to_notebook_8443",
+          "controlled": true
+        },
+        {
+          "name": "gateway_to_cluster_api",
+          "controlled": true
+        },
+        {
+          "name": "kernel_websocket",
+          "controlled": true
+        }
+      ],
+      "fixtures": [
+        "s2-output.txt"
+      ],
+      "dependencies": []
+    },
+    {
+      "id": "S3",
+      "name": "RStudio",
+      "ledger": [
+        "TLS-02",
+        "TLS-07",
+        "SSH-06"
+      ],
+      "workflow": "Launch RStudio in the same supported environment, evaluate sum(1:6) (21), save a deterministic text output, reconnect and reopen; Git startup clone and push through the approved test repository.",
+      "assertions": [
+        "session_launch",
+        "result_21",
+        "output_digest",
+        "reconnect",
+        "git_startup_clone",
+        "git_push"
+      ],
+      "observations": [
+        {
+          "name": "browser_to_notebook_8443",
+          "controlled": true
+        },
+        {
+          "name": "gateway_to_cluster_api",
+          "controlled": true
+        },
+        {
+          "name": "git_ssh_kex",
+          "controlled": true
+        }
+      ],
+      "fixtures": [
+        "s3-output.txt"
+      ],
+      "dependencies": [
+        {
+          "name": "issue #250 (RStudio Git over SSH)",
+          "owner": "Brent Mills",
+          "clouds": [
+            "gcp",
+            "aws"
+          ],
+          "assertions": [
+            "git_startup_clone",
+            "git_push"
+          ],
+          "effect": "pending",
+          "next_action": "Fix and prove the RStudio startup clone and autocommit push (issue #250)."
+        }
+      ]
+    },
+    {
+      "id": "S4",
+      "name": "Pipeline",
+      "ledger": [
+        "TLS-09",
+        "TLS-13"
+      ],
+      "workflow": "Register the tiny two-process Nextflow Custom Pipeline, run it on a published immutable Environment Version, retrieve the saved byte count and SHA-256 through bioAF.",
+      "assertions": [
+        "pipeline_registered",
+        "run_succeeded",
+        "output_digest"
+      ],
+      "observations": [
+        {
+          "name": "stage_in_client",
+          "controlled": false
+        },
+        {
+          "name": "task_client",
+          "controlled": false
+        },
+        {
+          "name": "save_client",
+          "controlled": false
+        }
+      ],
+      "fixtures": [
+        "transfer-1mib.bin",
+        "pipeline/main.nf"
+      ],
+      "dependencies": [
+        {
+          "name": "dec-aws 05, 08 and 11 with step 04d",
+          "owner": "Brent Mills",
+          "clouds": [
+            "gcp",
+            "aws"
+          ],
+          "assertions": [],
+          "effect": "pending",
+          "next_action": "Release the workload client and recipe prerequisites, then observe a Pipeline Run's stage-in, task and save clients."
+        }
+      ]
+    },
+    {
+      "id": "S5",
+      "name": "Work Node and Git",
+      "ledger": [
+        "SSH-04",
+        "SSH-05",
+        "SSH-06",
+        "TLS-13"
+      ],
+      "workflow": "Select the immutable bioaf-scrna.yml environment, launch a Work Node, check heartbeat, run the fixed-seed scanpy workflow, clone the approved repository at its recorded commit, Stop and compare the saved output digest.",
+      "assertions": [
+        "node_launch",
+        "heartbeat",
+        "scanpy_digest",
+        "git_clone_commit",
+        "stop_save_digest",
+        "host_key_verified"
+      ],
+      "observations": [
+        {
+          "name": "backend_to_node_ssh_kex",
+          "controlled": true
+        },
+        {
+          "name": "backend_to_node_rekey",
+          "controlled": true
+        },
+        {
+          "name": "user_to_node_ssh_kex",
+          "controlled": true
+        },
+        {
+          "name": "git_ssh_kex",
+          "controlled": true
+        }
+      ],
+      "fixtures": [
+        "anndata-50x20.json"
+      ],
+      "dependencies": [
+        {
+          "name": "step 03 AWS legacy role and existing-cluster route",
+          "owner": "Brent Mills",
+          "clouds": [
+            "aws"
+          ],
+          "assertions": [
+            "legacy_role_launch",
+            "existing_cluster_route"
+          ],
+          "effect": "pending",
+          "next_action": "Approved legacy-role fixture and an existing-cluster route change preserving return traffic (step 03)."
+        }
+      ]
+    },
+    {
+      "id": "S6",
+      "name": "cellxgene lifecycle",
+      "ledger": [
+        "TLS-10"
+      ],
+      "workflow": "Upload the synthetic 50 x 20 .h5ad, publish, load it through the supported access route, unpublish and verify resource removal.",
+      "assertions": [
+        "publish",
+        "viewer_access",
+        "authorization",
+        "unpublish_removal"
+      ],
+      "observations": [
+        {
+          "name": "backend_to_cluster_service_reads",
+          "controlled": true
+        }
+      ],
+      "fixtures": [
+        "anndata-50x20.json"
+      ],
+      "dependencies": [
+        {
+          "name": "dec-aws 10 (cellxgene lifecycle and load balancer cleanup)",
+          "owner": "Brent Mills",
+          "clouds": [
+            "aws"
+          ],
+          "assertions": [],
+          "effect": "deferred",
+          "next_action": "Consume dec-aws 10's released viewer route and cleanup, then run S6 on AWS."
+        }
+      ]
+    },
+    {
+      "id": "S7",
+      "name": "Release and recovery",
+      "ledger": [
+        "TLS-01",
+        "TLS-02",
+        "UPD-01",
+        "UPD-02",
+        "SIG-01"
+      ],
+      "workflow": "Install each approved source release's unmodified published images, seed S1-S3 data, update through that release's API and update agent to the private candidate via the test-only artifact source; fresh install of the same candidate; certificate renewal success, failure and recovery.",
+      "assertions": [
+        "baseline_verified",
+        "bad_artifacts_refused",
+        "update_completed",
+        "data_preserved",
+        "first_boot_without_restart",
+        "renewal_success",
+        "renewal_failure",
+        "validated_recovery",
+        "update_interruption",
+        "invalid_configuration",
+        "failed_teardown_recovery",
+        "public_delivery"
+      ],
+      "observations": [
+        {
+          "name": "browser_to_application_443",
+          "controlled": true
+        },
+        {
+          "name": "browser_to_notebook_8443",
+          "controlled": true
+        }
+      ],
+      "fixtures": [],
+      "dependencies": [
+        {
+          "name": "dec-aws 14 (EKS orphan identity) with dec-aws 10 for cellxgene resources",
+          "owner": "Brent Mills",
+          "clouds": [
+            "aws"
+          ],
+          "assertions": [
+            "failed_teardown_recovery"
+          ],
+          "effect": "deferred",
+          "next_action": "Consume dec-aws 14's released provider-correct orphan recovery, then inject the failed teardown on AWS."
+        },
+        {
+          "name": "an authorized normal release of the candidate",
+          "owner": "Brent Mills",
+          "clouds": [
+            "gcp",
+            "aws"
+          ],
+          "assertions": [
+            "public_delivery"
+          ],
+          "effect": "pending",
+          "next_action": "After an authorized release, repeat a source-to-published-release update through unmodified discovery and download."
+        }
+      ]
+    }
+  ]
+}
