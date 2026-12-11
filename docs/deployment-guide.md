@@ -394,6 +394,10 @@ after owned work has stopped.
 
 ## Updating
 
+Each release's notes carry a **Transport fixture verification** block (pending, passed or unverified) for its
+published images; [Transport acceptance](operations/crypto-acceptance.md) explains it and how to check an
+Installation's connections after updating.
+
 From the CLI:
 
 ```bash

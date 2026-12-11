@@ -356,6 +356,15 @@ A pulled or loaded probe image stays in Docker's image cache until you remove it
   The report's `collector.files` repeats the hashes it ran from, separately from the checkout revision and the
   running deployment, so a newer collector inspecting older containers is visible as such.
 
+## Using reports in acceptance runs
+
+A targeted acceptance run ([crypto-acceptance.md](crypto-acceptance.md)) cites these reports. For each observation it
+needs, copy the status (`hybrid_observed`, `classical_observed`, `unknown`), the trust result and the negotiated group
+into that case's result file and list the sanitized report under `reports`; `transport_acceptance.py evaluate` refuses
+evidence that contains signed URL queries, tokens or private keys. Record the revision and image digests the report's
+`installation` and `serving_containers` sections show: a result from another revision or image is stale, never a pass.
+A report with `completeness: partial` or an `inspection_error` leaves the observation incomplete.
+
 ## Keeping the evidence
 
 Reports contain host names, image identities, certificate fingerprints and library versions; they contain no

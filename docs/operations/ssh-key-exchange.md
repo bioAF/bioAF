@@ -85,6 +85,15 @@ your workstation, or `ssh -v <host> true 2>&1 | grep 'kex: algorithm'` after a s
 command runs `ssh -F /dev/null`, so it reports what OpenSSH's own defaults negotiate, not your configuration; the
 `ssh -v` check shows what your configured client negotiates.
 
+## Repeatable checks
+
+Every pull request that changes an SSH input runs the backend, administrator and Git SSH fixtures
+(`test_ssh_backend_transport.bats`, `test_ssh_admin_host.bats`, `test_git_ssh_clients.bats`) in the Transport Fixtures
+job, every backend image build checks that the image just built is `hybrid_capable`, and every release runs the same
+fixtures against its published backend image. Live acceptance case S5 ([crypto-acceptance.md](crypto-acceptance.md))
+repeats the Work Node, user and Git observations above on published images, including a rekey; the ledger's
+SSH rows ([crypto-inventory.md](crypto-inventory.md#coverage-state)) record the current state.
+
 ## Recovery
 
 This change touches no key, fingerprint, login policy or firewall rule, so recovery access is unchanged. If a new
