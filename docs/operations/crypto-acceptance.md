@@ -116,6 +116,7 @@ container; keep the published or locally built digests beside it in `status.md`:
   "targets": [
     {"name": "gcp-1", "provider": "gcp", "kind": "disposable", "revision": "<40-hex commit>",
      "images": {"bioaf-backend": "sha256:<image ID>", "bioaf-frontend": "sha256:<image ID>"},
+     "clients": {"notebook_gateway": "<gateway container>", "backend": "<backend container>"},
      "peers": {"application": "<host>:443", "notebook": "<host>:8443", "storage": "<host>:443",
                "cluster_api": "<host>:<port>", "git": "<host>:22", "work_node": "<host>:22",
                "work_node_host_key": "SHA256:<host key fingerprint>"},
@@ -162,8 +163,9 @@ came from:
 ```
 
 `peers` names, for every observation role the target's cases use (each observation's `peer` in `scenarios.json`), the
-peer its evidence must show: `host:port`, or for the Work Node probe its host key fingerprint. Run every passive or
-browser capture with `--operation-ref <target>:<case>`.
+peer its evidence must show: `host:port`, or for the Work Node probe its host key fingerprint. `clients` names the container each passive capture must be of, for every
+observation `client` role its cases use (for example `notebook_gateway` and `backend`). Run every passive or browser
+capture with `--operation-ref <target>:<case>`.
 
 Evidence locators: a collector report (`crypto_diagnostics.py`) row by its index in `observations` (`row`), plus
 `connection` for a passive observer row; a browser observer report by `request` index; an `ssh_transport_probe` report
@@ -172,8 +174,10 @@ classifies the group with the collector's own lists (every exchange of an SSH co
 hybrid), and fails the observation when the result's claim differs or the report labels a group inconsistently. The row must
 be the required connection: the observation's protocol (TLS or SSH), one of its allowed sources (probe, passive
 observer, browser observer or the Work Node SSH probe), the target's peer for its role and, for a capture, this
-target and case's operation reference; one row is evidence for one observation only, and a rekey observation needs
-more than one exchange. A partial collector report, a capture that is not `observed`, or a probe that reported an
+target and case's operation reference; a passive capture must be of the observation's client container and a
+browser row of its allowed request types; one row is evidence for one observation only, and a rekey observation needs
+more than one exchange. An observation marked `pending` in `scenarios.json` (today the S2 kernel WebSocket, which no
+observer can yet record) keeps its case pending whatever was recorded for it. A partial collector report, a capture that is not `observed`, or a probe that reported an
 error makes the observation incomplete.
 Every report must be generated between the worksheet's approval and the result, and each result needs at least one
 collector report taken on that installation (`--checkout`) that shows the frozen commit and every frozen image

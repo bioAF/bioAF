@@ -253,7 +253,7 @@ incomplete while any required managed path is pending, and it is never complete 
 | ID | State | Owner | Evidence | Next action |
 | --- | --- | --- | --- | --- |
 | TLS-01 | measured | Brent Mills | live 2026-12-08/09 (GCP, AWS; local builds and published `v2026.12.17`) | S7 on published images through the updater; step-02 fresh-install proof (first boot, never-restarted gateway) |
-| TLS-02 | measured | Brent Mills | live 2026-12-08/09 (GCP, AWS) | S2/S3 observe the notebook origin in real sessions on published images |
+| TLS-02 | measured | Brent Mills | live 2026-12-08/09 (GCP, AWS) | S2/S3 observe the notebook origin in real sessions on published images; the browser's kernel WebSocket stays pending until a validated WebSocket observation route exists (the browser observer records none) |
 | TLS-03 | documented limitation | Brent Mills | source; ACME HTTP-01 used live 2026-12-08 | Keep: plaintext health, ACME and redirect only |
 | TLS-04 | documented limitation | Brent Mills | source | Keep; stated as an internal plaintext hop in the support statement |
 | TLS-05 | documented limitation | Brent Mills | source | Keep; database port not published |

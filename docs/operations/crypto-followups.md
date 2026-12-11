@@ -21,6 +21,10 @@ Separately scoped, not ordered above:
 
 - **AES-256-GCM for stored secrets** (SYM-01): optional; a versioned ciphertext envelope, readers for Fernet kept,
   safe backfill and a verified restore of historical backups. Never regenerate keys or rewrite data as a shortcut.
+- **Kernel WebSocket observation** (TLS-02, S2 `kernel_websocket`): the browser observer records no WebSocket
+  handshakes, and Chrome's DevTools WebSocket events carry no TLS details, so S2 stays pending on this observation.
+  Next action: add a validated route (for example a passive capture of the browser host's own kernel connection) and
+  remove the `pending` marker in `scenarios.json`.
 - **Mandatory hybrid transport** for defined sensitive workflows: a separate behavioral contract once peer coverage
   and recovery are proved.
 - **AWS lifecycle defects found during transport validation**, which are not cryptography work: the cellxgene load

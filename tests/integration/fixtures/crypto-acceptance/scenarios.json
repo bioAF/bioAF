@@ -106,7 +106,8 @@
           "sources": [
             "observer"
           ],
-          "peer": "cluster_api"
+          "peer": "cluster_api",
+          "client": "notebook_gateway"
         },
         {
           "name": "kernel_websocket",
@@ -115,7 +116,15 @@
           "sources": [
             "browser"
           ],
-          "peer": "notebook"
+          "peer": "notebook",
+          "request_types": [
+            "WebSocket"
+          ],
+          "pending": {
+            "owner": "Brent Mills",
+            "reason": "no validated WebSocket observation route: the browser observer records no WebSocket handshakes and Chrome's DevTools WebSocket events carry no TLS details",
+            "next_action": "Add a validated WebSocket route (for example a passive capture of the browser's own kernel connection), then remove this marker"
+          }
         }
       ],
       "fixtures": [
@@ -158,7 +167,8 @@
           "sources": [
             "observer"
           ],
-          "peer": "cluster_api"
+          "peer": "cluster_api",
+          "client": "notebook_gateway"
         },
         {
           "name": "git_ssh_kex",
@@ -211,7 +221,8 @@
           "sources": [
             "observer"
           ],
-          "peer": "storage"
+          "peer": "storage",
+          "client": "pipeline_stage_in"
         },
         {
           "name": "task_client",
@@ -220,7 +231,8 @@
           "sources": [
             "observer"
           ],
-          "peer": "storage"
+          "peer": "storage",
+          "client": "pipeline_task"
         },
         {
           "name": "save_client",
@@ -229,7 +241,8 @@
           "sources": [
             "observer"
           ],
-          "peer": "storage"
+          "peer": "storage",
+          "client": "pipeline_save"
         }
       ],
       "fixtures": [
@@ -347,7 +360,8 @@
           "sources": [
             "observer"
           ],
-          "peer": "cluster_api"
+          "peer": "cluster_api",
+          "client": "backend"
         }
       ],
       "fixtures": [

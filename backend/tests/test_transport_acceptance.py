@@ -39,6 +39,14 @@ PEERS = {
     "work_node": "10.1.0.5:22",
     "work_node_host_key": "SHA256:" + "A" * 43,
 }
+# And the container each passive capture must be of, by client role.
+CLIENTS = {
+    "notebook_gateway": "bioaf-notebook-gateway-1",
+    "backend": "bioaf-backend-1",
+    "pipeline_stage_in": "nf-stage-in",
+    "pipeline_task": "nf-task",
+    "pipeline_save": "nf-save",
+}
 
 WORKSHEET = {
     "schema": "bioaf-transport-acceptance-worksheet/1",
@@ -56,6 +64,7 @@ WORKSHEET = {
             "revision": REV,
             "images": IMAGES,
             "peers": PEERS,
+            "clients": CLIENTS,
             "cases": ["S1", "S2", "S4", "S6", "S7"],
         },
         {
@@ -65,6 +74,7 @@ WORKSHEET = {
             "revision": REV,
             "images": IMAGES,
             "peers": PEERS,
+            "clients": CLIENTS,
             "cases": ["S1", "S6", "S7"],
         },
         {
@@ -74,6 +84,7 @@ WORKSHEET = {
             "revision": REV,
             "images": IMAGES,
             "peers": PEERS,
+            "clients": CLIENTS,
             "cases": ["S1", "S2"],
         },
     ],
@@ -169,6 +180,7 @@ def test_blackbird_runs_only_its_smoke_actions(tmp_path):
         (lambda w: w["targets"][0]["images"].update({"bioaf-backend": "v2026.12.26"}), "digest"),
         (lambda w: w.update(targets=[]), "target"),
         (lambda w: w["targets"][0]["peers"].pop("cluster_api"), "cluster_api"),
+        (lambda w: w["targets"][0]["clients"].pop("notebook_gateway"), "notebook_gateway"),
     ],
 )
 def test_a_worksheet_outside_the_approved_scope_is_refused(tmp_path, mutate, word):
@@ -230,6 +242,7 @@ def evidence_for(obs: dict, target: str, case: str, collector: dict, reports: di
         collector["observations"].append(
             {
                 "kind": "tls_observation",
+                "target_container": CLIENTS[obs["client"]],
                 "peer": peer,
                 "operation_ref": f"{target}:{case}",
                 "status": "observed",
@@ -246,7 +259,15 @@ def evidence_for(obs: dict, target: str, case: str, collector: dict, reports: di
             "operation_ref": f"{target}:{case}",
             "status": "observed",
             "error": None,
-            "requests": [{"host": peer, "status": "hybrid_observed", "key_exchange_group": group, "http_status": 200}],
+            "requests": [
+                {
+                    "host": peer,
+                    "type": (obs.get("request_types") or ["Document"])[0],
+                    "status": "hybrid_observed",
+                    "key_exchange_group": group,
+                    "http_status": 200,
+                }
+            ],
         }
         return {"report": name, "request": 0}
     name = f"{target}-{case}-{obs['name']}-ssh.json"
@@ -366,14 +387,14 @@ def test_the_scenario_names_protocol_sources_and_peer_for_every_observation():
             assert o["protocol"] in ("tls", "ssh") and o["sources"] and o["peer"] in PEERS, o
 
 
-@pytest.mark.parametrize("case", ["S1", "S2", "S5", "S6"])  # S3, S4 and S7 wait on named dependencies
+@pytest.mark.parametrize("case", ["S1", "S5", "S6"])  # S2 (kernel WebSocket), S3, S4 and S7 wait on named items
 def test_every_runnable_gcp_case_passes_with_its_own_evidence(tmp_path, case):
     done, result = evaluate(tmp_path, [passing_result(case)], one_target([case]))
     assert entry(result, "gcp-1", case)["outcome"] == "passed", done.stdout + done.stderr
 
 
 def test_every_approved_case_passing_with_clean_cleanup_passes(tmp_path):
-    done, result = evaluate(tmp_path, [passing_result("S1"), passing_result("S2")], one_target(["S1", "S2"]))
+    done, result = evaluate(tmp_path, [passing_result("S1"), passing_result("S5")], one_target(["S1", "S5"]))
     assert done.returncode == 0, done.stdout + done.stderr
     assert {e["outcome"] for e in result["cases"]} == {"passed"}
     assert result["cleanup"] == {"gcp-1": "passed"}
@@ -657,9 +678,9 @@ def test_a_capture_of_another_operation_fails(tmp_path):
 
 
 def test_one_row_cannot_be_evidence_for_two_observations(tmp_path):
-    r = passing_result("S2")
-    # kernel_websocket and browser_to_notebook_8443 share a peer; one request cannot prove both.
-    r["observations"]["browser_to_notebook_8443"] = dict(r["observations"]["kernel_websocket"])
+    r = passing_result("S5")
+    # The Work Node key exchange and rekey observations share a peer and source; one probe cannot prove both.
+    r["observations"]["backend_to_node_ssh_kex"] = dict(r["observations"]["backend_to_node_rekey"])
     assert outcome(tmp_path, r)["outcome"] == "failed"
 
 
@@ -700,3 +721,54 @@ def test_an_ssh_probe_that_reported_an_error_does_not_pass(tmp_path):
     r = passing_result("S5")
     row_of(r, "backend_to_node_ssh_kex")["error"] = "timeout"
     assert outcome(tmp_path, r)["outcome"] in ("incomplete", "failed")
+
+
+# ── the capture must be of the required client, and of the required kind of request ──
+
+
+def test_a_gateway_observation_from_another_container_fails(tmp_path):
+    r = passing_result("S6")
+    ev = r["observations"]["backend_to_cluster_service_reads"]["evidence"]
+    collector_of(r)["observations"][ev["row"]]["target_container"] = CLIENTS["notebook_gateway"]
+    e = outcome(tmp_path, r)
+    assert e["outcome"] == "failed" and "notebook-gateway" in json.dumps(e)
+
+
+def test_s2_credits_the_gateway_only_with_the_gateways_own_capture(tmp_path):
+    r = passing_result("S2")
+    ev = r["observations"]["gateway_to_cluster_api"]["evidence"]
+    collector_of(r)["observations"][ev["row"]]["target_container"] = CLIENTS["backend"]
+    e = outcome(tmp_path, r)
+    assert e["outcome"] == "failed" and "gateway_to_cluster_api" in json.dumps(e)
+
+
+def test_the_kernel_websocket_stays_pending_and_holds_s2_back(tmp_path):
+    r = passing_result("S2")
+    # Even a document GET over a hybrid connection to the notebook origin is not the kernel WebSocket.
+    r["_reports"][r["observations"]["kernel_websocket"]["evidence"]["report"]]["requests"][0]["type"] = "Document"
+    e = outcome(tmp_path, r)
+    assert e["outcome"] == "pending" and "kernel_websocket" in json.dumps(e) and "WebSocket" in json.dumps(e)
+
+
+def test_a_browser_request_of_the_wrong_type_fails_a_typed_observation(tmp_path):
+    scenarios = json.loads(SCENARIOS.read_text())
+    for case in scenarios["cases"]:
+        for o in case["observations"]:
+            o.pop("pending", None)
+    custom = write(tmp_path, "scenarios.json", scenarios)
+    r = passing_result("S2")
+    r["_reports"][r["observations"]["kernel_websocket"]["evidence"]["report"]]["requests"][0]["type"] = "Document"
+    ws = write(tmp_path, "worksheet.json", one_target(["S2"]))
+    rdir = tmp_path / "results"
+    (rdir / "reports").mkdir(parents=True)
+    for name, report in r.pop("_reports").items():
+        write(rdir / "reports", name, report)
+    write(rdir, "r0.json", r)
+    write(
+        rdir,
+        "cleanup.json",
+        {"schema": "bioaf-transport-acceptance-cleanup/1", "target": "gcp-1", "outcome": "passed", "remaining": []},
+    )
+    done = run("evaluate", "--scenarios", str(custom), "--worksheet", str(ws), "--results", str(rdir), "--json")
+    e = entry(json.loads(done.stdout), "gcp-1", "S2")
+    assert e["outcome"] == "failed" and "Document" in json.dumps(e)

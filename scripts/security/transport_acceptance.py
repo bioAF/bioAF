@@ -15,7 +15,8 @@ contract are ``out_of_scope``. A worksheet outside the approved scope is refused
 observation names its report row; the evaluator reads that row itself (group or key exchange and trust), classifies it
 with the collector's own lists and fails a result whose claim differs or a row that labels a group inconsistently. The
 row must be the required connection (the observation's protocol, an allowed source kind, the target's peer for its
-role and, for a capture, the ``<target>:<case>`` operation reference) and serve one observation only; a partial
+role, for a capture the ``<target>:<case>`` operation reference and the client role's container, for a browser row an
+allowed request type) and serve one observation only; an observation marked ``pending`` keeps its case pending; a partial
 report, an unfinished capture or a probe error makes it incomplete, and a rekey observation needs a seen rekey.
 Every report must fall between the approval and the result, and one collector report taken on the installation must
 show the frozen revision and running images. Each approved case gets one outcome, in this precedence: deferred,
@@ -133,6 +134,19 @@ def validate_worksheet(ws: dict, scenarios: dict) -> None:
         missing = [r for r in roles if not str(peers.get(r) or "").strip()]
         if missing:
             problems.append(f"target {name}: peers must name {', '.join(missing)}")
+        clients = t.get("clients") or {}
+        client_roles = sorted(
+            {
+                o["client"]
+                for c in t.get("cases") or []
+                if c in by_id
+                for o in by_id[c]["observations"]
+                if o.get("client")
+            }
+        )
+        missing = [r for r in client_roles if not str(clients.get(r) or "").strip()]
+        if missing:
+            problems.append(f"target {name}: clients must name the container for {', '.join(missing)}")
         if t.get("kind") == "blackbird":
             outside = [c for c in t.get("cases") or [] if c not in scenarios["blackbird_cases"]]
             if outside:
@@ -262,7 +276,7 @@ def derive(evidence, reports: dict) -> tuple[dict | None, str]:
     data = reports.get(name)
     if not isinstance(data, dict):
         return None, f"report {name} was not recorded"
-    schema, gaps, operation, rekeyed = data.get("schema"), [], None, False
+    schema, gaps, operation, rekeyed, client, request_type = data.get("schema"), [], None, False, None, None
     if schema == 1:
         if data.get("completeness") != "complete" or data.get("errors"):
             gaps.append(
@@ -288,7 +302,7 @@ def derive(evidence, reports: dict) -> tuple[dict | None, str]:
             if conn is None:
                 return None, f"report {name} row {evidence.get('row')} has no connection {evidence.get('connection')!r}"
             source, kind, group, labelled = "observer", "tls", conn.get("group"), conn.get("status")
-            peer, operation = row.get("peer"), row.get("operation_ref")
+            peer, operation, client = row.get("peer"), row.get("operation_ref"), row.get("target_container")
             trust = {"continued": "verified", "refused": "failed"}.get(conn.get("client_outcome"), "unknown")
             if row.get("status") != "observed" or row.get("error"):
                 gaps.append(
@@ -307,6 +321,7 @@ def derive(evidence, reports: dict) -> tuple[dict | None, str]:
             req.get("host"),
             data.get("operation_ref"),
         )
+        request_type = req.get("type")
         group = None if req.get("from_cache") else req.get("key_exchange_group")
         trust = "verified" if req.get("http_status") is not None and not req.get("from_cache") else "unknown"
         if data.get("status") != "observed" or data.get("error"):
@@ -334,6 +349,7 @@ def derive(evidence, reports: dict) -> tuple[dict | None, str]:
     status = classify(group, kind) if trust == "verified" else "unverified"
     facts = {"report": name, "kind": kind, "source": source, "peer": peer, "operation": operation, "group": group}
     facts.update(trust=trust, status=status, labelled=labelled, rekeyed=rekeyed, gaps=gaps)
+    facts.update(client=client, request_type=request_type)
     return facts, ""
 
 
@@ -347,6 +363,12 @@ def binding(obs: dict, facts: dict, target: dict, case_id: str) -> list[str]:
     expected = (target.get("peers") or {}).get(obs["peer"])
     if facts["peer"] != expected:
         problems.append(f"needs peer {obs['peer']} ({expected}) but the row shows {facts['peer']}")
+    if facts["source"] == "observer" and obs.get("client"):
+        container = (target.get("clients") or {}).get(obs["client"])
+        if facts["client"] != container:
+            problems.append(f"needs a capture of the {obs['client']} ({container}), not of {facts['client']}")
+    if facts["source"] == "browser" and obs.get("request_types") and facts["request_type"] not in obs["request_types"]:
+        problems.append(f"needs a {' or '.join(obs['request_types'])} request, not {facts['request_type']}")
     if facts["source"] in ("observer", "browser") and facts["operation"] != f"{target['name']}:{case_id}":
         problems.append(f"the capture is of operation {facts['operation']!r}, not {target['name']}:{case_id}")
     return problems
@@ -420,6 +442,13 @@ def evaluate_case(planned: dict, case: dict, target: dict, result: dict | None, 
             incomplete.append(f"assertion {name} incomplete")
     used: dict = {}
     for obs in case["observations"]:
+        if obs.get("pending"):
+            # No validated route can observe it yet: whatever was recorded for it is not evidence.
+            p = obs["pending"]
+            held["pending"].append(
+                f"observation {obs['name']} pending: {p['reason']} (owner {p['owner']}): {p['next_action']}"
+            )
+            continue
         claim = (result.get("observations") or {}).get(obs["name"])
         if not isinstance(claim, dict):
             incomplete.append(f"observation {obs['name']}: missing")
