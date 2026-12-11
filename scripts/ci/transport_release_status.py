@@ -259,6 +259,23 @@ def record(args: argparse.Namespace, out: list[str]) -> int:
     return 0
 
 
+RESULTS = frozenset({"success", "failure", "cancelled", "skipped"})
+
+
+def shard_results(directory: str, aggregate: str) -> dict:
+    """Each shard's result from its own result file; a shard without one takes the job's result, never success."""
+    results = {}
+    for shard in SHARDS:
+        path = os.path.join(directory, f"transport-verification-result-{shard}", "result")
+        try:
+            with open(path, encoding="utf-8") as f:
+                value = f.read().strip()
+            results[shard] = value if value in RESULTS else "unreadable"
+        except OSError:
+            results[shard] = aggregate if aggregate in RESULTS - {"success"} else "missing"
+    return results
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -266,6 +283,9 @@ def main(argv: list[str] | None = None) -> int:
     pending.add_argument("--notes", required=True)
     pending.add_argument("--tag", required=True)
     pending.add_argument("--commit", required=True)
+    shards = sub.add_parser("shard-results")
+    shards.add_argument("--dir", required=True)
+    shards.add_argument("--aggregate", default="")
     rec = sub.add_parser("record")
     for name in (
         "repo",
@@ -281,6 +301,10 @@ def main(argv: list[str] | None = None) -> int:
         rec.add_argument(f"--{name}", required=True)
     rec.add_argument("--summary")
     args = parser.parse_args(argv)
+
+    if args.command == "shard-results":
+        print(json.dumps(shard_results(args.dir, args.aggregate), sort_keys=True))
+        return 0
 
     if args.command == "pending":
         with open(args.notes, encoding="utf-8") as f:

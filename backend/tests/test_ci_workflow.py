@@ -798,8 +798,8 @@ def test_every_checkout_drops_its_credential():
     # No job pushes with, or later fetches through, the checkout's token; the release push authenticates on its own.
     checkouts = _checkouts()
     # 20 before selective CI, plus the classifier's and the workflow-lint job's, plus the base image copy's two,
-    # plus the transport fixture shards' (dec-sec step 05).
-    assert len(checkouts) == 25
+    # plus the transport fixture shards', the published-image verification's and the status recorder's (dec-sec 05).
+    assert len(checkouts) == 27
     kept = [(f, j) for f, j, s in checkouts if (s.get("with") or {}).get("persist-credentials") is not False]
     assert kept == []
     tokens = [(f, j) for f, j, s in checkouts if "token" in (s.get("with") or {})]
@@ -1294,3 +1294,82 @@ def test_the_shell_job_runs_only_its_manifest_group(workflow):
 
 def test_the_gate_waits_for_the_transport_shards(workflow):
     assert TRANSPORT_JOB in workflow["jobs"][GATE_JOB]["needs"]
+
+
+# ── published-image transport verification (dec-sec step 05) ──
+
+VERIFY_JOB = "verify-published-transport"
+RECORD_JOB = "record-transport-verification"
+
+
+def test_the_release_notes_carry_a_pending_transport_marker_before_the_release_exists():
+    steps = _release()["jobs"]["release"]["steps"]
+    names = [s.get("name") for s in steps]
+    pending = next(i for i, s in enumerate(steps) if "transport_release_status.py pending" in s.get("run", ""))
+    assert pending < names.index("Create GitHub Release")
+    assert "/tmp/release_body.md" in steps[pending]["run"]
+    assert "${{" not in steps[pending]["run"]
+
+
+def test_publication_exports_every_pushed_digest():
+    job = _release()["jobs"]["publish-images"]
+    outputs = job["outputs"]
+    for image, step in (
+        ("backend", "backend"),
+        ("backend_init", "backend_init"),
+        ("frontend", "frontend"),
+        ("cellxgene", "cellxgene"),
+    ):
+        assert outputs[f"{image}_digest"] == f"${{{{ steps.{step}.outputs.digest }}}}"
+        assert any(
+            s.get("id") == step and s.get("uses", "").startswith("docker/build-push-action@") for s in job["steps"]
+        )
+
+
+def test_every_published_release_runs_the_complete_fixture_matrix_against_its_digests():
+    job = _release()["jobs"][VERIFY_JOB]
+    assert set(job["needs"]) == {"release", "publish-images"}
+    assert job["if"] == "needs.release.outputs.new_release == 'true'"
+    assert job["permissions"] == {"contents": "read"}
+    assert job["timeout-minutes"] == 45
+    assert job["strategy"]["fail-fast"] is False
+    shards = job["strategy"]["matrix"]["include"]
+    assert {(s["shard"], s["group"]) for s in shards} == {
+        ("verify-1", "crypto-fixtures-1"),
+        ("verify-2", "crypto-fixtures-2"),
+    }
+    text = json.dumps(job)
+    assert "classify_changes" not in text and "transport_required" not in text
+    run_env = next(s for s in job["steps"] if "shell_suites.py list" in s.get("run", ""))
+    assert run_env["env"]["CRYPTO_BACKEND_IMAGE"] == (
+        "ghcr.io/bioaf/bioaf-backend@${{ needs.publish-images.outputs.backend_digest }}"
+    )
+    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["ref"] == "${{ needs.release.outputs.tag }}"
+    result = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert any("transport-verification-result-${{ matrix.shard }}" == s["with"]["name"] for s in result)
+    assert all(s.get("if") == "always()" for s in result)
+
+
+def test_the_status_is_recorded_whatever_publication_and_verification_did():
+    job = _release()["jobs"][RECORD_JOB]
+    assert set(job["needs"]) == {"release", "publish-images", VERIFY_JOB}
+    assert job["if"] == "always() && needs.release.outputs.new_release == 'true'"
+    assert job["permissions"] == {"contents": "write", "issues": "write"}
+    assert job["timeout-minutes"] == 5
+    runs = "\n".join(s.get("run", "") for s in job["steps"])
+    assert "transport_release_status.py shard-results" in runs and "transport_release_status.py record" in runs
+    assert "${{" not in runs
+    record = next(s for s in job["steps"] if "transport_release_status.py record" in s.get("run", ""))
+    assert record["env"]["PUBLISH_RESULT"] == "${{ needs.publish-images.result }}"
+    assert record["env"]["GITHUB_TOKEN"] == "${{ github.token }}"
+    # Only the result download may fail softly: a shard without a result file is never success (shard-results).
+    soft = [s for s in job["steps"] if s.get("continue-on-error")]
+    assert [s.get("uses", "").split("@")[0] for s in soft] == ["actions/download-artifact"]
+
+
+def test_only_the_reporting_job_can_write_releases_or_issues():
+    jobs = _release()["jobs"]
+    writers = {n for n, j in jobs.items() if "issues" in (j.get("permissions") or {})}
+    assert writers == {RECORD_JOB}
+    assert jobs[VERIFY_JOB]["permissions"] == {"contents": "read"}

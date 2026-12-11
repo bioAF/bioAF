@@ -342,3 +342,46 @@ def test_a_run_url_with_a_query_is_refused(gh, tmp_path):
     done, _ = record(gh, tmp_path, extra=("--run-url", "https://github.com/o/r/actions/runs/1?token=secret"))
     assert done.returncode != 0
     assert "secret" not in gh.release["body"] and gh.calls == []
+
+
+# ── per-shard results from the shards' own result files ──
+
+
+def shard_results(tmp_path, files: dict[str, str], aggregate: str) -> dict:
+    d = tmp_path / "results"
+    for shard, result in files.items():
+        (d / f"transport-verification-result-{shard}").mkdir(parents=True)
+        (d / f"transport-verification-result-{shard}" / "result").write_text(result + "\n")
+    d.mkdir(exist_ok=True)
+    done = subprocess.run(
+        [sys.executable, str(SCRIPT), "shard-results", "--dir", str(d), "--aggregate", aggregate],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_each_shard_reports_its_own_result(tmp_path):
+    got = shard_results(tmp_path, {"verify-1": "success", "verify-2": "failure"}, "failure")
+    assert got == {"verify-1": "success", "verify-2": "failure"}
+
+
+@pytest.mark.parametrize(
+    ("aggregate", "expected"),
+    [
+        ("success", "missing"),
+        ("failure", "failure"),
+        ("cancelled", "cancelled"),
+        ("skipped", "skipped"),
+        ("", "missing"),
+    ],
+)
+def test_a_shard_without_a_result_file_takes_the_job_result_never_success(tmp_path, aggregate, expected):
+    got = shard_results(tmp_path, {"verify-1": "success"}, aggregate)
+    assert got["verify-1"] == "success" and got["verify-2"] == expected
+
+
+def test_an_unrecognized_result_file_is_not_success(tmp_path):
+    got = shard_results(tmp_path, {"verify-1": "succes", "verify-2": "success"}, "success")
+    assert got["verify-1"] == "unreadable"
