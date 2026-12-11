@@ -629,6 +629,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_candidate_delivery_verify.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_capabilities_bootstrap.py": {
    "category": "real_commit",
    "evidence": [
@@ -1033,6 +1038,16 @@
    "route": "none"
   },
   "test_credentials_provider.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_crypto_acceptance_fixtures.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_crypto_ledger_doc.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -4379,6 +4394,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_prefetch_images.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_project_counts_and_onboarding.py": {
    "category": "real_commit",
    "evidence": [
@@ -5537,6 +5557,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_shell_suites.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_shuffle_plugin.py": {
    "category": "no_database",
    "evidence": [],
@@ -6074,6 +6099,16 @@
    "route": "rollback_candidate"
   },
   "test_text_fetch.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_transport_acceptance.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_transport_release_status.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
