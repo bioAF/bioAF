@@ -18,4 +18,14 @@ window.transfer = async (base) => {
     return "failed";
   }
 };
+// GET a cacheable object (the store sends max-age=3600) and report how many times the store itself served it.
+window.cached = async (base) => {
+  try {
+    const got = await (await fetch(base + "/cacheable/object")).text();
+    const hits = await (await fetch(base + "/hits", { cache: "no-store" })).text();
+    return `${got}:${hits}`;
+  } catch (e) {
+    return "failed";
+  }
+};
 </script></body></html>

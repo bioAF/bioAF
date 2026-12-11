@@ -18,6 +18,10 @@ obs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(obs)
 
 devtools, page, store = sys.argv[1:4]
+# The page function to run: transfer (default) or cached.
+function = os.environ.get("DRIVE_FUNCTION", "transfer")
+if function not in ("transfer", "cached"):
+    raise SystemExit("unknown DRIVE_FUNCTION")
 version = json.loads(urllib.request.urlopen(f"http://{devtools}/json/version", timeout=10).read())
 conn = obs._Socket(version["webSocketDebuggerUrl"], 30)
 counter = [0]
@@ -52,7 +56,7 @@ call("Page.navigate", {"url": page}, session)
 time.sleep(1.5)
 result = call(
     "Runtime.evaluate",
-    {"expression": f"transfer({json.dumps(store)})", "awaitPromise": True, "returnByValue": True},
+    {"expression": f"{function}({json.dumps(store)})", "awaitPromise": True, "returnByValue": True},
     session,
 )
 print(result.get("result", {}).get("value"))

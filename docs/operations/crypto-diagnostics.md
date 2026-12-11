@@ -271,7 +271,9 @@ Each request is listed with its method, type (`Preflight` for CORS checks), HTTP
 group and cipher Chrome reports for it, or Chrome's error. `X25519MLKEM768` is `hybrid_observed`; `X25519` or `P-256`
 is `classical_observed`; a response without a group is `unknown`, and a request that failed before any response is
 `not_established`. A request that failed after its response keeps that response's group and lists the error: a
-download Chrome hands to its download manager ends this way (`net::ERR_ABORTED`). Requests are listed in the order
+download Chrome hands to its download manager ends this way (`net::ERR_ABORTED`). A response Chrome served from its cache or a service worker is `cached`: no connection was made for it, so it
+keeps no TLS facts, is never evidence of a negotiation, and makes the run exit non-zero (disable the cache in that
+profile, or use fresh signed links, and repeat). Requests are listed in the order
 Chrome reports them, which can put an upload before its CORS preflight. Paths, signed query strings, headers, bodies
 and certificate details are never kept: each event is reduced to those fields as it arrives, and the observer asks
 Chrome to leave request bodies out of the events altogether. `--storage-host` takes an exact host (optionally `:port`) or `*.suffix` for subdomains only.

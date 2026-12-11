@@ -17,6 +17,7 @@ HOST = socket.gethostbyname(socket.gethostname())
 
 MODE, PORT = sys.argv[1], int(sys.argv[2])
 BLOBS: dict[str, bytes] = {}
+HITS = [0]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -61,6 +62,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self._redirected():
+            return
+        if self.path == "/hits":
+            # How many times a cacheable object was actually fetched from this server.
+            body = str(HITS[0]).encode()
+            self.send_response(200)
+            self._cors()
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/cacheable/"):
+            HITS[0] += 1
+            body = b"cacheable"
+            self.send_response(200)
+            self._cors()
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         data = BLOBS.get(self._key(), b"")
         self.send_response(200 if data else 404)

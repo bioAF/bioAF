@@ -111,6 +111,19 @@ events = [
     [ "$(req 0 error)" = net::ERR_ABORTED ]
 }
 
+@test "a request Chrome reports as served from its memory cache is cached, without TLS facts" {
+    summarize_py '
+hosts = ["storage.googleapis.com"]
+events = [
+    sent("1", "https://storage.googleapis.com/a"),
+    {"method": "Network.requestServedFromCache", "sessionId": "S", "params": {"requestId": "1"}},
+    received("1", 200, "X25519MLKEM768"),
+]'
+    [ "$(req 0 status)" = cached ]
+    [ "$(req 0 key_exchange_group)" = None ]
+    [ "$(req 0 tls_protocol)" = None ]
+}
+
 @test "a request that fails before any response is not established" {
     summarize_py '
 hosts = ["storage.googleapis.com"]

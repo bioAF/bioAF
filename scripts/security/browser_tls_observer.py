@@ -102,6 +102,9 @@ def _classify(group: str | None, error: str | None) -> str:
     return "unknown"
 
 
+_CACHE_FLAGS = ("fromDiskCache", "fromMemoryCache", "fromPrefetchCache", "fromServiceWorker", "fromEarlyHints")
+
+
 def _apply_response(row: dict, response, kind=None) -> None:
     """Copy only the allowlisted facts of one hop's response (its status, protocol and TLS details) into ``row``."""
     response = response if isinstance(response, dict) else {}
@@ -116,6 +119,10 @@ def _apply_response(row: dict, response, kind=None) -> None:
     row["tls_protocol"] = _clean(security.get("protocol"))
     row["key_exchange_group"] = _clean(security.get("keyExchangeGroup")) or None
     row["cipher"] = _clean(security.get("cipher"))
+    # A response from Chrome's caches (or a service worker) repeats TLS facts of an earlier connection, if any: it is
+    # not a negotiation that happened in this window.
+    if any(response.get(flag) is True for flag in _CACHE_FLAGS):
+        row["from_cache"] = True
     # Chrome labels a CORS preflight only on its response.
     if kind in _TYPES:
         row["type"] = kind
@@ -169,12 +176,15 @@ class Summary:
                     "key_exchange_group": None,
                     "cipher": None,
                     "error": None,
+                    "from_cache": False,
                     "status": "unknown",
                 }
             )
             self._active[key] = len(self._rows) - 1
         elif method == "Network.responseReceived" and key in self._active:
             _apply_response(self._rows[self._active[key]], params.get("response"), params.get("type"))
+        elif method == "Network.requestServedFromCache" and key in self._active:
+            self._rows[self._active[key]]["from_cache"] = True
         elif method == "Network.loadingFailed" and key in self._active:
             row = self._rows[self._active.pop(key)]
             row["error"] = _clean(params.get("errorText"), _NET_ERROR) or "net::ERR_UNKNOWN"
@@ -186,6 +196,11 @@ class Summary:
             row = dict(row)
             # A request that failed after its response arrived (a download Chrome hands to its download manager ends
             # in net::ERR_ABORTED) was established: its response carries the group. Without a response, it was not.
+            if row["from_cache"]:
+                # No connection was made for it in this window: never live evidence, and no TLS facts are kept.
+                row.update(connection_id=None, tls_protocol=None, key_exchange_group=None, cipher=None, status="cached")
+                out.append(row)
+                continue
             established = row["http_status"] is not None
             if row["error"] and not established:
                 row["key_exchange_group"] = None
@@ -425,6 +440,7 @@ def observe(devtools: str, patterns, seconds: int, timeout: float = 10.0, on_rea
                     in (
                         "Network.requestWillBeSent",
                         "Network.responseReceived",
+                        "Network.requestServedFromCache",
                         "Network.loadingFailed",
                     )
                     and message.get("sessionId") in sessions
@@ -513,7 +529,7 @@ def main(argv: list[str]) -> int:
         **row,
     }
     _collector().write_report(report, args.output)
-    unknown = any(r["status"] in ("unknown", "not_established") for r in row["requests"])
+    unknown = any(r["status"] in ("unknown", "not_established", "cached") for r in row["requests"])
     return 0 if row["status"] == "observed" and not unknown else 1
 
 

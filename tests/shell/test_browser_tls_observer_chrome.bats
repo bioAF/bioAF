@@ -167,6 +167,23 @@ field() { printf '%s' "$output" | python3 -c 'import json,sys; print(json.load(s
     [ "$(column status)" = "hybrid_observed hybrid_observed hybrid_observed" ]
 }
 
+@test "a response Chrome serves from its cache is reported as cached, never as a live negotiation" {
+    # Warm the cache outside any observation, then fetch again while observing: the store is not contacted at all.
+    warm="$(DRIVE_FUNCTION=cached python3 -I "$CDP/drive.py" "127.0.0.1:$TRUSTING_PORT" \
+        "http://127.0.0.1:$PAGE_PORT/page.html" "https://localhost:$HYBRID_PORT" "$OBSERVER")"
+    [[ "$warm" == cacheable:* ]] || { echo "warm: $warm"; false; }
+    DRIVE_FUNCTION=cached observed_transfer "$TRUSTING_PORT" "$HYBRID_PORT"
+    # The store served the object once (the warm-up), not again during the observation.
+    [ "$TRANSFER" = "${warm}" ] || { echo "warm: $warm observed: $TRANSFER"; false; }
+    echo "report: $output"
+    first() { printf '%s' "$output" | python3 -c 'import json,sys; r=[x for x in json.load(sys.stdin)["requests"] if x["method"]=="GET"][0]; print(r[sys.argv[1]])' "$1"; }
+    [ "$(first status)" = cached ]
+    [ "$(first key_exchange_group)" = None ]
+    # The second GET is the live no-store hit count, so it alone carries a negotiation.
+    [ "$(column status)" = "cached hybrid_observed" ]
+    [ "$status" -eq 1 ]
+}
+
 @test "transfers to hosts that were not designated are not reported" {
     observed_transfer "$TRUSTING_PORT" "$HYBRID_PORT" "storage.googleapis.com"
     [ "$TRANSFER" = "200:same" ] || { echo "transfer: $TRANSFER"; false; }
