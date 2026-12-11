@@ -11,6 +11,7 @@
       "test_crypto_diagnostics_parse.bats",
       "test_crypto_diagnostics_report.bats",
       "test_crypto_diagnostics_ssh_parse.bats",
+      "test_crypto_fixture_images.bats",
       "test_crypto_fixture_ownership.bats",
       "test_docker_runtime.bats",
       "test_gcp_iam.bats",
