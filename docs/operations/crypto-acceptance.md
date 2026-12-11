@@ -99,7 +99,9 @@ record their digests per run.
 Write a worksheet before anything is created. It names the approval (who, when and where it is recorded), the cleanup
 owner, the budget (at most $75 per cloud, new work stopping at $60, each installation at most 24 hours from creation
 through cleanup), any owning releases that have shipped, and each target with its provider, kind (`disposable` or
-`blackbird`), frozen commit, frozen image digests and approved cases:
+`blackbird`), frozen commit, frozen image identities and approved cases. Record each image as the ID the installation
+runs (`docker inspect --format '{{.Image}}' <container>`), which is what the collector reports for each serving
+container; keep the published or locally built digests beside it in `status.md`:
 
 ```json
 {
@@ -133,22 +135,38 @@ phase and stop new work at the stop amount, or when a cost query fails.
 Run each runnable case through the product's normal pages and APIs, observing its connections with the existing tools:
 the passive observer (`crypto_diagnostics.py --observe-container`) for service and gateway connections, the browser
 observer for storage transfers, `ssh_transport_probe work-node` for Work Nodes, and the probe clients for the listeners
-(see [crypto-diagnostics.md](crypto-diagnostics.md)). Record one result file per target and case:
+(see [crypto-diagnostics.md](crypto-diagnostics.md)). Put every sanitized report in the results
+directory's `reports/` folder and record one result file per target and case. Each observation names the report row it
+came from:
 
 ```json
 {
   "schema": "bioaf-transport-acceptance-result/1",
   "target": "gcp-1", "case": "S1", "revision": "<frozen commit>",
-  "images": {"bioaf-backend": "sha256:<digest>", "bioaf-frontend": "sha256:<digest>"},
+  "images": {"bioaf-backend": "sha256:<image ID>", "bioaf-frontend": "sha256:<image ID>"},
   "recorded_at": "<UTC time>",
   "assertions": {"download_digest": {"outcome": "passed", "detail": "sha256 matches expected.json"}},
-  "observations": {"browser_to_application_443": {"status": "hybrid_observed", "trust": "verified", "group": "X25519MLKEM768"}},
-  "reports": ["<sanitized collector report path>"]
+  "observations": {
+    "browser_to_application_443": {"status": "hybrid_observed", "trust": "verified", "group": "X25519MLKEM768",
+                                   "evidence": {"report": "gcp-1-s1-collector.json", "row": 0}},
+    "browser_to_storage_request_bound": {"status": "hybrid_observed", "trust": "verified",
+                                         "group": "X25519MLKEM768",
+                                         "evidence": {"report": "gcp-1-s1-browser.json", "request": 3}}
+  },
+  "reports": ["gcp-1-s1-collector.json"]
 }
 ```
 
-Assertion outcomes are `passed`, `failed`, `infrastructure` or `incomplete`. Never put signed URL queries, tokens,
-cookies, private keys or scientific content in a result: the evaluator refuses such evidence outright.
+Evidence locators: a collector report (`crypto_diagnostics.py`) row by its index in `observations` (`row`), plus
+`connection` for a passive observer row; a browser observer report by `request` index; an `ssh_transport_probe` report
+by name alone. The evaluator reads the row itself: it takes the group or key exchange and trust from the report,
+classifies the group with the collector's own lists (every exchange of an SSH connection, rekeys included, must be
+hybrid), and fails the observation when the result's claim differs or the report labels a group inconsistently.
+Every report must be generated between the worksheet's approval and the result, and each result needs at least one
+collector report taken on that installation (`--checkout`) that shows the frozen commit and every frozen image
+running; otherwise the case is stale. Assertion outcomes are `passed`, `failed`, `infrastructure` or `incomplete`.
+Never put signed URL queries, tokens, cookies, private keys or scientific content in a result or report: the evaluator
+scans every file in `reports/` and refuses such evidence outright.
 
 ### 3. Clean up, then evaluate
 
@@ -166,7 +184,9 @@ python3 scripts/security/transport_acceptance.py evaluate --worksheet worksheet.
 
 Each case gets one outcome: `deferred`, `pending` (no result), `stale` (another commit or image), `failed` (an
 assertion failed, a path bioAF controls was classical, or trust failed even with hybrid negotiation), `infrastructure`,
-`incomplete` (an assertion or observation missing or unknown) or `passed`. A provider path observed classical is
+`incomplete` (an assertion or observation missing or unknown) or `passed`. An assertion a pending or deferred
+dependency holds back keeps its case `pending` or `deferred` even when a pass was recorded for it; a failure recorded
+for it still fails the case. A provider path observed classical is
 listed as provider-limited. Cleanup is reported separately; a failed cleanup fails the run even when every case passed.
 Update the ledger rows from the evaluated outcomes.
 

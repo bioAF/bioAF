@@ -10,13 +10,19 @@ Inputs:
 shipped) or ``pending`` (a named prerequisite), with assertion-level detail; Blackbird assertions outside its smoke
 contract are ``out_of_scope``. A worksheet outside the approved scope is refused (exit 2). Nothing is contacted.
 
-``evaluate`` reads a results directory: one ``bioaf-transport-acceptance-result/1`` file per target and case and one
-``bioaf-transport-acceptance-cleanup/1`` file per target. Each approved case gets one outcome, in this precedence:
-deferred, pending (no result), stale (other revision or images), failed (an assertion failed, a controlled path was
-classical, or trust failed), infrastructure, incomplete (a required assertion or observation is missing or unknown),
-then passed. A provider path observed classical is listed as provider-limited, not hidden. Cleanup is reported
-separately per target. Evidence that contains signed URL queries, bearer tokens or private keys is refused (exit 2)
-without echoing it. Exit 0 only when every approved case passed and every cleanup passed; otherwise 1.
+``evaluate`` reads a results directory: one ``bioaf-transport-acceptance-result/1`` file per target and case, one
+``bioaf-transport-acceptance-cleanup/1`` file per target, and the sanitized reports in its ``reports/`` folder. Each
+observation names its report row; the evaluator reads that row itself (group or key exchange and trust), classifies it
+with the collector's own lists and fails a result whose claim differs or a row that labels a group inconsistently.
+Every report must fall between the approval and the result, and one collector report taken on the installation must
+show the frozen revision and running images. Each approved case gets one outcome, in this precedence: deferred,
+pending (no result), stale (other revision, images or report time), failed (an assertion failed, a controlled path was
+classical, trust failed or a claim contradicts its report), infrastructure, incomplete (a required assertion or
+observation is missing or unknown), then deferred or pending again for an assertion a dependency holds back (a pass
+recorded for it does not count), then passed. A provider path observed classical is listed as provider-limited, not
+hidden. Cleanup is reported separately per target. Evidence that contains signed URL queries, bearer tokens or private
+keys is refused (exit 2) without echoing it. Exit 0 only when every approved case passed and every cleanup passed;
+otherwise 1.
 
     python3 scripts/security/transport_acceptance.py plan --worksheet worksheet.json
     python3 scripts/security/transport_acceptance.py evaluate --worksheet worksheet.json --results results/ --json
@@ -27,6 +33,8 @@ Standard library only. Procedure: docs/operations/crypto-acceptance.md.
 from __future__ import annotations
 
 import argparse
+import datetime
+import importlib.util
 import json
 import os
 import re
@@ -48,6 +56,25 @@ SECRETS = re.compile(
     r"X-Goog-Signature=|X-Amz-Signature=|X-Amz-Credential=|[?&]Signature=|Bearer\s+[A-Za-z0-9._-]{8,}|"
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\"access_token\"\s*:",
 )
+
+
+REPORTS_DIR = "reports"
+REPORT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$")
+
+
+def _collector():
+    spec = importlib.util.spec_from_file_location(
+        "_bioaf_crypto_diagnostics", os.path.join(_HERE, "crypto_diagnostics.py")
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# The collector's own group and key exchange names: one classification for every report kind.
+_cd = _collector()
+TLS_HYBRID, TLS_CLASSICAL = _cd.HYBRID_GROUPS, _cd.CLASSICAL_GROUPS
+SSH_HYBRID, SSH_CLASSICAL = _cd.HYBRID_SSH_KEX, _cd.CLASSICAL_SSH_KEX
 
 
 class Refused(Exception):
@@ -140,8 +167,30 @@ def _scan_secrets(path: str, text: str) -> None:
         )
 
 
-def read_results(directory: str, ws: dict) -> tuple[dict, dict]:
+def _read_reports(directory: str) -> dict:
+    """Every file under <results>/reports/, scanned for secrets; the JSON ones by name."""
+    reports = {}
+    root = os.path.join(directory, REPORTS_DIR)
+    if not os.path.isdir(root):
+        return reports
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name)
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        _scan_secrets(path, text)
+        if REPORT_NAME.match(name):
+            try:
+                reports[name] = json.loads(text)
+            except ValueError as exc:
+                raise Refused(f"report {name} is not JSON: {exc}") from exc
+    return reports
+
+
+def read_results(directory: str, ws: dict) -> tuple[dict, dict, dict]:
     results, cleanup = {}, {}
+    reports = _read_reports(directory)
     targets = {t["name"] for t in ws["targets"]}
     for name in sorted(os.listdir(directory)):
         if not name.endswith(".json"):
@@ -162,15 +211,120 @@ def read_results(directory: str, ws: dict) -> tuple[dict, dict]:
             results[(data["target"], data.get("case"))] = data
         else:
             raise Refused(f"{name} has an unknown schema {data.get('schema')}")
-        for report in data.get("reports") or []:
-            rpath = os.path.join(directory, report)
-            if os.path.isfile(rpath):
-                with open(rpath, encoding="utf-8") as f:
-                    _scan_secrets(rpath, f.read())
-    return results, cleanup
+        for ref in _report_names(data):
+            if not REPORT_NAME.match(ref):
+                raise Refused(f"{name} names evidence {ref!r} outside {REPORTS_DIR}/; name a file in that directory")
+    return results, cleanup, reports
 
 
-def evaluate_case(planned: dict, case: dict, target: dict, result: dict | None) -> dict:
+def _report_names(result: dict) -> list[str]:
+    names = [str(r) for r in result.get("reports") or []]
+    for obs in (result.get("observations") or {}).values():
+        evidence = (obs or {}).get("evidence")
+        if isinstance(evidence, dict) and "report" in evidence:
+            names.append(str(evidence["report"]))
+    return names
+
+
+def classify(group, kind: str) -> str:
+    hybrid, classical = (TLS_HYBRID, TLS_CLASSICAL) if kind == "tls" else (SSH_HYBRID, SSH_CLASSICAL)
+    if group in hybrid:
+        return "hybrid_observed"
+    if group in classical:
+        return "classical_observed"
+    return "unknown"
+
+
+def _index(items, value):
+    if isinstance(value, int) and not isinstance(value, bool) and isinstance(items, list) and 0 <= value < len(items):
+        item = items[value]
+        return item if isinstance(item, dict) else None
+    return None
+
+
+def derive(evidence, reports: dict) -> tuple[dict | None, str]:
+    """(facts, problem): what the referenced report row itself shows: trust, group and the status the evaluator
+    classifies from that group. The row's own status label is kept as ``labelled`` to check its consistency."""
+    if not isinstance(evidence, dict) or not evidence.get("report"):
+        return None, "names no report row"
+    name = evidence["report"]
+    data = reports.get(name)
+    if not isinstance(data, dict):
+        return None, f"report {name} was not recorded"
+    schema = data.get("schema")
+    if schema == 1:
+        row = _index(data.get("observations"), evidence.get("row"))
+        if row is None:
+            return None, f"report {name} has no observation row {evidence.get('row')!r}"
+        if row.get("kind") == "tls":
+            kind, group, trust, labelled = "tls", row.get("negotiated_group"), row.get("trust"), row.get("status")
+        elif row.get("kind") == "ssh":
+            kind, group, trust, labelled = "ssh", row.get("kex"), row.get("trust"), row.get("status")
+        elif row.get("kind") == "tls_observation":
+            conn = _index(row.get("connections"), evidence.get("connection"))
+            if conn is None:
+                return None, f"report {name} row {evidence.get('row')} has no connection {evidence.get('connection')!r}"
+            kind, group, labelled = "tls", conn.get("group"), conn.get("status")
+            trust = {"continued": "verified", "refused": "failed"}.get(conn.get("client_outcome"), "unknown")
+        else:
+            return None, f"report {name} row {evidence.get('row')} is not a TLS or SSH observation"
+    elif schema == "bioaf-browser-tls/1":
+        req = _index(data.get("requests"), evidence.get("request"))
+        if req is None:
+            return None, f"report {name} has no request {evidence.get('request')!r}"
+        kind, labelled = "tls", req.get("status")
+        group = None if req.get("from_cache") else req.get("key_exchange_group")
+        trust = "verified" if req.get("http_status") is not None and not req.get("from_cache") else "unknown"
+    elif schema == "bioaf-ssh-transport/1":
+        obs = data.get("observation")
+        exchanges = (obs or {}).get("exchanges") if isinstance(obs, dict) else None
+        if not isinstance(exchanges, list) or not exchanges:
+            return None, f"report {name} has no observed key exchange"
+        # Every exchange on the connection, rekeys included, must be hybrid: the first non-hybrid one decides.
+        kind, labelled, trust = "ssh", obs.get("status"), obs.get("trust")
+        group = next((e for e in exchanges if e not in SSH_HYBRID), exchanges[0])
+    else:
+        return None, f"report {name} has an unknown schema {schema!r}"
+    trust = trust if trust in ("verified", "failed") else "unknown"
+    status = classify(group, kind) if trust == "verified" else "unverified"
+    return {"report": name, "kind": kind, "group": group, "trust": trust, "status": status, "labelled": labelled}, ""
+
+
+def _when(value):
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def provenance(result: dict, target: dict, ws: dict, reports: dict) -> list[str]:
+    """Why the result's reports are not this installation's evidence from this run (empty when they are)."""
+    problems, bound = [], False
+    start, end = _when(ws.get("approved_at")), _when(result.get("recorded_at"))
+    frozen = set((target.get("images") or {}).values())
+    for name in sorted(set(_report_names(result))):
+        data = reports.get(name)
+        if not isinstance(data, dict):
+            continue
+        at = _when(data.get("generated_at"))
+        if at is None or start is None or end is None or not start <= at <= end:
+            problems.append(f"report {name} was not generated between the approval and the result")
+        if data.get("schema") != 1 or not isinstance(data.get("installation"), dict):
+            continue
+        revision = data["installation"].get("checkout_revision")
+        running = {c.get("image_id") for c in data.get("serving_containers") or [] if isinstance(c, dict)}
+        if revision != target["revision"] or not frozen <= running:
+            problems.append(f"report {name} is from another revision or other running images")
+        else:
+            bound = True
+    if not bound:
+        problems.append(
+            "no collector report taken on this installation (--checkout) shows the frozen revision and images"
+        )
+    return problems
+
+
+def evaluate_case(planned: dict, case: dict, target: dict, result: dict | None, ws: dict, reports: dict) -> dict:
     out = {"target": planned["target"], "case": planned["case"], "provider_limited": [], "problems": []}
     if planned["state"] != "runnable":
         return {**out, "outcome": planned["state"], "problems": [planned["reason"]]}
@@ -178,12 +332,22 @@ def evaluate_case(planned: dict, case: dict, target: dict, result: dict | None) 
         return {**out, "outcome": "pending", "problems": ["no result was recorded"]}
     if result.get("revision") != target["revision"] or result.get("images") != target["images"]:
         return {**out, "outcome": "stale", "problems": ["recorded for another revision or other images"]}
+    stale = provenance(result, target, ws, reports)
+    if stale:
+        return {**out, "outcome": "stale", "problems": stale}
     failed, infra, incomplete = [], [], []
+    held = {"deferred": [], "pending": []}
     for name, spec in planned["assertions"].items():
-        if spec["state"] != "runnable":
-            continue
         got = (result.get("assertions") or {}).get(name)
         outcome = (got or {}).get("outcome")
+        if spec["state"] in held:
+            # Held back by a dependency: a recorded pass is not evidence yet, a recorded failure still is.
+            if outcome == "failed":
+                failed.append(f"assertion {name} failed")
+            held[spec["state"]].append(f"assertion {name} {spec['state']}: {spec.get('reason', '')}")
+            continue
+        if spec["state"] != "runnable":
+            continue
         if outcome not in ASSERTION_OUTCOMES:
             incomplete.append(f"assertion {name} not recorded")
         elif outcome == "failed":
@@ -193,29 +357,51 @@ def evaluate_case(planned: dict, case: dict, target: dict, result: dict | None) 
         elif outcome == "incomplete":
             incomplete.append(f"assertion {name} incomplete")
     for obs in case["observations"]:
-        got = (result.get("observations") or {}).get(obs["name"]) or {}
-        status, trust = got.get("status"), got.get("trust")
-        if trust == "failed":
+        claim = (result.get("observations") or {}).get(obs["name"])
+        if not isinstance(claim, dict):
+            incomplete.append(f"observation {obs['name']}: missing")
+            continue
+        facts, why = derive(claim.get("evidence"), reports)
+        if facts is None:
+            incomplete.append(f"observation {obs['name']}: evidence {why}")
+            continue
+        seen = f"{facts['group'] or 'no group'}, trust {facts['trust']}"
+        if facts["status"] in ("hybrid_observed", "classical_observed") and facts["labelled"] != facts["status"]:
+            failed.append(f"observation {obs['name']}: report {facts['report']} labels {seen} as {facts['labelled']}")
+            continue
+        mismatch = claim.get("trust") != facts["trust"] or (
+            facts["trust"] == "verified"
+            and (claim.get("status") != facts["status"] or claim.get("group") != facts["group"])
+        )
+        if mismatch:
+            failed.append(
+                f"observation {obs['name']}: the result claims {claim.get('status')} ({claim.get('group')}) "
+                f"but report {facts['report']} shows {facts['status']} ({seen})"
+            )
+        elif facts["trust"] == "failed":
             failed.append(f"observation {obs['name']}: trust failed")
-        elif status == "classical_observed":
+        elif facts["status"] == "classical_observed":
             if obs["controlled"]:
-                failed.append(f"observation {obs['name']}: classical on a path bioAF controls ({got.get('group')})")
+                failed.append(f"observation {obs['name']}: classical on a path bioAF controls ({facts['group']})")
             else:
                 out["provider_limited"].append(obs["name"])
-        elif status != "hybrid_observed" or trust != "verified":
-            incomplete.append(f"observation {obs['name']}: {status or 'missing'}, trust {trust or 'missing'}")
+        elif facts["status"] != "hybrid_observed":
+            incomplete.append(f"observation {obs['name']}: {facts['status']} ({seen})")
     for outcome, items in (("failed", failed), ("infrastructure", infra), ("incomplete", incomplete)):
         if items:
             return {**out, "outcome": outcome, "problems": failed + infra + incomplete}
+    for outcome in ("deferred", "pending"):
+        if held[outcome]:
+            return {**out, "outcome": outcome, "problems": held["deferred"] + held["pending"]}
     return {**out, "outcome": "passed"}
 
 
 def evaluate(ws: dict, scenarios: dict, directory: str) -> dict:
-    results, cleanup = read_results(directory, ws)
+    results, cleanup, reports = read_results(directory, ws)
     by_id = {c["id"]: c for c in scenarios["cases"]}
     targets = {t["name"]: t for t in ws["targets"]}
     cases = [
-        evaluate_case(p, by_id[p["case"]], targets[p["target"]], results.get((p["target"], p["case"])))
+        evaluate_case(p, by_id[p["case"]], targets[p["target"]], results.get((p["target"], p["case"])), ws, reports)
         for p in build_plan(ws, scenarios)
     ]
     cleanups = {}
