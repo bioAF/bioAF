@@ -52,7 +52,24 @@ for repo in ("bioaf/bioaf-backend", "bioaf/bioaf-backend-init", "bioaf/bioaf-fro
         "reference": ref, "diff_ids": diff_ids, "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()}
 json.dump(manifest, open(f"{staged}/manifest.json", "w"))
 PY
+    add_bundle "$staged" >/dev/null
     echo "$staged"
+}
+
+# add_bundle <staged>: a verified Git bundle holding the candidate tag (package.sh always writes one); prints its source.
+add_bundle() {
+    local staged="$1" src="$BATS_TEST_TMPDIR/bundle-src-$RANDOM"
+    git init -q -b main "$src"
+    echo candidate > "$src/CANDIDATE"
+    git -C "$src" add CANDIDATE && git -C "$src" commit -qm candidate && git -C "$src" tag "v$VERSION"
+    git -C "$src" bundle create -q "$staged/source.bundle" "v$VERSION"
+    python3 -I -c 'import hashlib,json,sys; p=sys.argv[1]; m=json.load(open(p+"/manifest.json")); m["bundle"]={"file":"source.bundle","sha256":hashlib.sha256(open(p+"/source.bundle","rb").read()).hexdigest()}; json.dump(m,open(p+"/manifest.json","w"))' "$staged"
+    echo "$src"
+}
+
+# load_bioaf <checkout>: source that checkout's ./bioaf with the staged candidate, keeping its error output.
+load_bioaf() {
+    run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash -c 'cd "$1" && source ./bioaf >/dev/null && echo loaded' _ "$1"
 }
 
 # A fake docker: `load` records the archive it was given; `image inspect` answers from the staged manifest's record
@@ -191,22 +208,37 @@ setup() {
     local dir staged src
     dir="$(baseline v2026.12.26)"; "$CD/inject.sh" "$dir" >/dev/null
     staged="$(stage)"
-    src="$BATS_TEST_TMPDIR/src"
-    git clone -q "$dir" "$src"
-    echo candidate > "$src/CANDIDATE"
-    git -C "$src" add CANDIDATE && git -C "$src" commit -qm candidate && git -C "$src" tag "v$VERSION"
-    git -C "$src" bundle create -q "$staged/source.bundle" "v$VERSION"
-    python3 -I -c 'import hashlib,json,sys; p=sys.argv[1]; m=json.load(open(p+"/manifest.json")); m["bundle"]={"file":"source.bundle","sha256":hashlib.sha256(open(p+"/source.bundle","rb").read()).hexdigest()}; json.dump(m,open(p+"/manifest.json","w"))' "$staged"
+    src="$(add_bundle "$staged")"
     BIOAF_TEST_ARTIFACT_SOURCE="$staged" in_bioaf "$dir" \
         'git -C "$SCRIPT_DIR" fetch --tags --force && git -C "$SCRIPT_DIR" rev-parse "v'"$VERSION"'"'
     [ "$status" -eq 0 ]
     [ "$(git -C "$dir" rev-parse "v$VERSION")" = "$(git -C "$src" rev-parse "v$VERSION")" ]
-    # A tampered bundle is not used: the fetch goes to the real origin, where the tag does not exist.
-    git -C "$dir" tag -d "v$VERSION" >/dev/null
+}
+
+@test "a bundle that fails its check stops ./bioaf before any update can start" {
+    local dir staged
+    dir="$(baseline v2026.12.26)"; "$CD/inject.sh" "$dir" >/dev/null
+    staged="$(stage)"
     printf 'x' >> "$staged/source.bundle"
-    BIOAF_TEST_ARTIFACT_SOURCE="$staged" in_bioaf "$dir" 'echo "url=$(git -C "$SCRIPT_DIR" config --get-urlmatch url.insteadof https://github.com/bioAF/bioAF.git || true)"'
-    [[ "$output" == *"url="* ]]
-    [[ "$output" != *"source.bundle"* ]]
+    BIOAF_TEST_ARTIFACT_SOURCE="$staged" load_bioaf "$dir"
+    [ "$status" -ne 0 ]
+    [[ "$output" != *"loaded"* ]]
+    [[ "$output" == *"bundle"* ]]
+}
+
+@test "a candidate without a bundle record, without an origin or with Git config already in the environment stops" {
+    local dir staged
+    dir="$(baseline v2026.12.26)"; "$CD/inject.sh" "$dir" >/dev/null
+    staged="$(stage)"
+    python3 -I -c 'import json,sys; p=sys.argv[1]+"/manifest.json"; m=json.load(open(p)); del m["bundle"]; json.dump(m,open(p,"w"))' "$staged"
+    BIOAF_TEST_ARTIFACT_SOURCE="$staged" load_bioaf "$dir"
+    [ "$status" -ne 0 ] && [[ "$output" != *"loaded"* ]]
+    staged="$(stage)"
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat BIOAF_TEST_ARTIFACT_SOURCE="$staged" load_bioaf "$dir"
+    [ "$status" -ne 0 ] && [[ "$output" != *"loaded"* ]]
+    git -C "$dir" remote remove origin
+    BIOAF_TEST_ARTIFACT_SOURCE="$staged" load_bioaf "$dir"
+    [ "$status" -ne 0 ] && [[ "$output" != *"loaded"* ]]
 }
 
 @test "remove deletes the local tag and the staged directory and reports what it removed" {

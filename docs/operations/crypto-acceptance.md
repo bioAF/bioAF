@@ -66,7 +66,8 @@ needs fixing.
 The release notes carry a block headed **Transport fixture verification**:
 
 - `pending`: publication or verification has not finished, or a newer run is recording.
-- `passed`: publication and both shards succeeded. The shards exercise the published backend image (serving process
+- `passed`: publication, the verification job and both shards succeeded, each shard's result file naming this run,
+  attempt and the backend digest it tested (a result from another attempt reads as stale, never success). The shards exercise the published backend image (serving process
   and notebook gateway) and the digest-pinned nginx; all four published digests are listed so a rebuilt image is
   visible.
 - `unverified`: anything else, with the reason. An issue titled "Transport fixture verification unverified for
