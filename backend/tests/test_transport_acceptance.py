@@ -20,6 +20,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -48,7 +49,7 @@ CLIENTS = {
     "pipeline_save": "nf-save",
 }
 
-WORKSHEET = {
+WORKSHEET: dict[str, Any] = {
     "schema": "bioaf-transport-acceptance-worksheet/1",
     "approved_by": "Brent Mills",
     "approved_at": "2026-12-20T10:00:00Z",

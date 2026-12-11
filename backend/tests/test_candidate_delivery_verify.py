@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -57,7 +58,7 @@ def save_archive(
 def staged(tmp_path):
     images = tmp_path / "images"
     images.mkdir()
-    manifest = {"version": VERSION, "tag": f"v{VERSION}", "images": {}}
+    manifest: dict[str, Any] = {"version": VERSION, "tag": f"v{VERSION}", "images": {}}
     for repo in ("bioaf/bioaf-backend", "bioaf/bioaf-backend-init", "bioaf/bioaf-frontend", "bioaf/bioaf-cellxgene"):
         archive = images / (repo.split("/")[1] + ".tar")
         info = save_archive(archive, repo)

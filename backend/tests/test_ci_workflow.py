@@ -1288,6 +1288,15 @@ def test_each_shard_runs_its_manifest_group_after_a_bounded_prefetch(workflow):
     assert not any(s.get("continue-on-error") for s in job["steps"])
 
 
+def test_the_shell_job_checks_out_the_release_tags_the_candidate_delivery_suite_patches(workflow):
+    # tests/shell/test_candidate_delivery.bats archives the real v2026.12.25 and v2026.12.26 ./bioaf from git tags.
+    checkout = next(
+        s for s in workflow["jobs"]["shell-tests"]["steps"] if s.get("uses", "").startswith("actions/checkout@")
+    )
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+
+
 def test_the_shell_job_runs_only_its_manifest_group(workflow):
     text = _run_text(workflow["jobs"]["shell-tests"])
     assert "scripts/ci/shell_suites.py list shell" in text
