@@ -126,4 +126,5 @@ async def test_the_notebook_adapter_read_still_works_with_the_cluster_ca(certs, 
     finally:
         server.should_exit = True
         await task
-    assert status == 200 and doc["kind"] == "Service"
+    assert status == 200
+    assert doc is not None and doc["kind"] == "Service"
