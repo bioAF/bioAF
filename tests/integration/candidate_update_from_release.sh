@@ -65,10 +65,10 @@ ENV
 for image in bioaf-backend bioaf-backend-init bioaf-frontend; do
     note "baseline image ghcr.io/bioaf/$image:$OLD_TAG $(docker buildx imagetools inspect "ghcr.io/bioaf/$image:$OLD_TAG" --format '{{json .Manifest.Digest}}' 2>/dev/null | tr -d '"')"
 done
-(cd "$A" && ./bioaf start >/dev/null 2>&1 || true)
+(cd "$A" && ./bioaf start >> "$WORK/install.log" 2>&1 || true)
 for attempt in 1 2 3 4 5 6; do
-    (cd "$A" && ./bioaf migrate >/dev/null 2>&1) && break
-    [ "$attempt" = 6 ] && fail "could not install $OLD_TAG"
+    (cd "$A" && ./bioaf migrate >> "$WORK/install.log" 2>&1) && break
+    [ "$attempt" = 6 ] && { tail -40 "$WORK/install.log"; fail "could not install $OLD_TAG"; }
     sleep 5
 done
 dc restart backend >/dev/null 2>&1
