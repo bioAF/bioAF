@@ -23,9 +23,11 @@ A second, independent selection (dec-sec step 05) decides whether the transport 
 must run: ``transport_required``. Any path that can change what those fixtures exercise selects them (nginx, Compose,
 Dockerfiles and image inputs, installers, the updater and maintenance delivery, dependency declarations, the
 diagnostics and observers, the fixtures themselves, cloud/cluster/SSH/notebook/Work Node adapters and the shared
-TLS/SSH/Git trust and outbound client owners, Terraform, workflows and this classifier). So does every path this file
-does not map, an empty diff and the ``ci:full`` label. Only documentation, CI configuration and the explicitly
-unrelated application paths below leave them out. A skipped run carries no fixture evidence.
+TLS/SSH/Git trust and outbound client owners, Terraform, workflows and this classifier). So does API, service or SDK
+code that opens a network or TLS connection of its own (read at the head commit), every path this file does not map,
+an empty diff and the ``ci:full`` label. Only documentation, CI configuration, the explicitly unrelated application
+paths below and API, service or SDK code that opens no connection leave them out. A skipped run carries no fixture
+evidence.
 
 Changing these lists changes what CI runs, so this file itself always selects full validation.
 """
@@ -35,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -133,19 +136,30 @@ TRANSPORT_PATHS = (
 )
 # Transport owners' own tests: a changed expectation there is a transport change.
 TRANSPORT_TEST_MARKERS = ("transport", "ssh", "tls", "smtp", "webhook", "public_fetch", "git_trust", "crypto")
-# Application paths that cannot change what the transport fixtures exercise. Anything in neither list is unmapped and
+# Application paths that cannot change what the transport fixtures exercise. Anything in no list is unmapped and
 # selects the fixtures.
 UNRELATED_PATHS = (
     "frontend/src/",
     "frontend/tests/",
     "frontend/public/",
-    "backend/app/api/",
     "backend/app/models/",
     "backend/app/schemas/",
-    "backend/app/services/",
     "backend/alembic/",
     "backend/tests/",
-    "sdk/",
+)
+# API, service and SDK code: its Python and R files are read at the head commit and leave the fixtures out only when
+# they open no network or TLS connection of their own (no client library import, socket/TLS call or network command).
+# Their other files, and any file that cannot be read, select the fixtures. A deleted file opens nothing.
+CONTENT_CHECKED_PATHS = ("backend/app/api/", "backend/app/services/", "sdk/")
+CONTENT_CHECKED_SUFFIXES = (".py", ".R", ".r")
+NETWORK_USE = re.compile(
+    r"^\s*(?:import|from)\s+(?:httpx|requests|aiohttp|urllib3?|http\.client|ssl|socket|smtplib|asyncssh|paramiko|"
+    r"websockets?|grpc|boto3|botocore|aioboto3|aiobotocore|google\.cloud|google\.auth|googleapiclient|kubernetes|"
+    r"kubernetes_asyncio|git|pygit2|ftplib|imaplib|poplib)\b"
+    r"|\b(?:open_connection|start_tls|create_connection|wrap_socket|SSLContext|create_default_context)\b"
+    r"|[\"'](?:ssh|scp|sftp|curl|wget|git|openssl|gcloud|gsutil|aws|kubectl|terraform)[\"']"
+    r"|\b(?:library|require|requireNamespace)\(\s*[\"']?(?:httr2?|curl|RCurl|crul)\b|\b(?:httr2?|curl|RCurl|crul)::",
+    re.MULTILINE,
 )
 TRANSPORT_JOB = "crypto-fixtures"
 
@@ -154,8 +168,11 @@ def _matches(path: str, patterns: tuple[str, ...]) -> bool:
     return any(path.startswith(p) if p.endswith("/") else path == p for p in patterns)
 
 
-def transport_reason(path: str) -> str | None:
-    """Why one path selects the transport fixtures, or None when it does not."""
+def transport_reason(path: str, read=None) -> str | None:
+    """Why one path selects the transport fixtures, or None when it does not.
+
+    ``read(path)`` returns the file's content at the head commit, or None when the change deleted it.
+    """
     if classify_path(path) != "full":
         return None
     if _matches(path, TRANSPORT_PATHS):
@@ -164,6 +181,17 @@ def transport_reason(path: str) -> str | None:
         return f"transport test: {path}"
     if _matches(path, UNRELATED_PATHS):
         return None
+    if _matches(path, CONTENT_CHECKED_PATHS) and path.endswith(CONTENT_CHECKED_SUFFIXES):
+        if read is None:
+            return f"content not read (transport fixtures run to be safe): {path}"
+        try:
+            content = read(path)
+        except (OSError, UnicodeDecodeError, subprocess.CalledProcessError):
+            return f"content unreadable (transport fixtures run to be safe): {path}"
+        if content is None:
+            return None
+        found = NETWORK_USE.search(content)
+        return f"opens its own network connection ({found.group(0).strip()}): {path}" if found else None
     return f"unmapped path (transport fixtures run to be safe): {path}"
 
 
@@ -173,12 +201,12 @@ class TransportResult:
     reasons: list[str] = field(default_factory=list)
 
 
-def classify_transport(paths: list[str], labels: list[str]) -> TransportResult:
+def classify_transport(paths: list[str], labels: list[str], read=None) -> TransportResult:
     if FORCE_FULL_LABEL in labels:
         return TransportResult(True, [f"the {FORCE_FULL_LABEL} label selects the transport fixtures"])
     if not paths:
         return TransportResult(True, ["no changed paths were found; the transport fixtures run to be safe"])
-    reasons = [r for r in (transport_reason(p) for p in sorted(set(paths))) if r]
+    reasons = [r for r in (transport_reason(p, read) for p in sorted(set(paths))) if r]
     if reasons:
         return TransportResult(True, reasons)
     return TransportResult(False, ["no transport input changed: documentation, CI configuration or unrelated paths"])
@@ -239,6 +267,19 @@ def changed_paths(base: str, head: str) -> list[str]:
         check=True,
     )
     return [p for p in done.stdout.split("\0") if p]
+
+
+def head_reader(head: str):
+    """read(path): the file at ``head``, or None when it does not exist there (the change deleted it)."""
+
+    def read(path: str) -> str | None:
+        exists = subprocess.run(["git", "cat-file", "-e", f"{head}:{path}"], capture_output=True)
+        if exists.returncode != 0:
+            return None
+        done = subprocess.run(["git", "show", f"{head}:{path}"], capture_output=True, check=True)
+        return done.stdout.decode("utf-8")
+
+    return read
 
 
 def event_labels(event_path: str) -> list[str]:
@@ -323,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     result = classify(paths, labels)
-    transport = classify_transport(paths, labels)
+    transport = classify_transport(paths, labels, read=head_reader(args.head))
     print(f"mode={result.mode}")
     for reason in result.reasons:
         print(f"  {reason}")
