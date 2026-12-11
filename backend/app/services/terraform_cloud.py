@@ -215,7 +215,9 @@ class AwsTerraformCloud(TerraformCloud):
             )
         bucket = identifier_value(self._state_bucket(config))
         if not bucket:
-            raise LockTargetUnavailable("The Terraform state bucket is not recorded, so the state lock cannot be identified.")
+            raise LockTargetUnavailable(
+                "The Terraform state bucket is not recorded, so the state lock cannot be identified."
+            )
         state_key = self.state_object_key(module)
         return LockTarget(
             provider="aws",
