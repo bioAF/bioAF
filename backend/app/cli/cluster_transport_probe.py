@@ -119,30 +119,15 @@ def classify(exc: BaseException) -> str:
 
 
 async def _rest(api_client, timeout: float) -> None:
-    from kubernetes import client
+    from app.adapters.kubernetes.connection import probe_version
 
-    from app.adapters.kubernetes.connection import k8s_call
-
-    await k8s_call(client.VersionApi(api_client).get_code, _request_timeout=(timeout, timeout))
+    await probe_version(api_client, timeout)
 
 
 async def _exec(api_client, namespace: str, pod: str, container: str, timeout: float) -> None:
-    from kubernetes import client
+    from app.adapters.kubernetes.connection import probe_exec
 
-    from app.adapters.kubernetes.connection import k8s_exec
-
-    await k8s_exec(
-        client.CoreV1Api(api_client).connect_get_namespaced_pod_exec,
-        name=pod,
-        namespace=namespace,
-        container=container,
-        command=["true"],
-        stderr=True,
-        stdin=False,
-        stdout=True,
-        tty=False,
-        timeout=timeout,
-    )
+    await probe_exec(api_client, namespace, pod, container, timeout)
 
 
 async def _upstream(api_client, namespace: str, pod: str, session_type: str):

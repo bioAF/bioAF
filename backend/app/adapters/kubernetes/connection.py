@@ -163,6 +163,27 @@ def service_get(api_client: client.ApiClient, namespace: str, name: str, timeout
     )
 
 
+async def probe_version(api_client: client.ApiClient, timeout: float) -> None:
+    """One ``GET /version`` through the REST client, bounded by ``timeout`` (the transport probe's REST check)."""
+    await k8s_call(client.VersionApi(api_client).get_code, _request_timeout=(timeout, timeout))
+
+
+async def probe_exec(api_client: client.ApiClient, namespace: str, pod: str, container: str, timeout: float) -> None:
+    """One pod exec running ``true`` in ``container`` through the isolated exec client (the probe's exec check)."""
+    await k8s_exec(
+        client.CoreV1Api(api_client).connect_get_namespaced_pod_exec,
+        name=pod,
+        namespace=namespace,
+        container=container,
+        command=["true"],
+        stderr=True,
+        stdin=False,
+        stdout=True,
+        tty=False,
+        timeout=timeout,
+    )
+
+
 def api_client_for(endpoint: str, ca_cert: bytes, auth_header_name: str, authorization: str | None) -> client.ApiClient:
     """The backend's Kubernetes API client for one API server: its CA, one bounded attempt per request, and the
     bearer credential as a default header. Shared by the cluster connection and the transport probe
