@@ -40,6 +40,10 @@ from app.platform.run_output_layout import directory_prefix
 from app.platform.shell_args import ShellExpr, absolute_path, shell_join
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
+    CurrentObject,
+    ObjectTooLarge,
+    StorageAccessDenied,
+    StorageOutcomeUnknown,
     UploadedPart,
     UploadSessionGrant,
     UploadSessionState,
@@ -685,6 +689,19 @@ class S3StorageProvider(StorageProvider):
             )
         creds = await self._get_credentials()
         return await storage_workers.run("storage delete", self._s3_delete_if_unchanged, identity, creds)
+
+    async def read_current(self, uri: str, *, max_bytes: int) -> CurrentObject:
+        if self.is_local:
+            data, version = await asyncio.to_thread(self._local_fs().read_current, uri, max_bytes)
+            return CurrentObject(uri=uri, data=data, condition=version)
+        creds = await self._get_credentials()
+        return await asyncio.to_thread(self._s3_read_current, uri, max_bytes, creds)
+
+    async def delete_current(self, uri: str, condition: str) -> bool:
+        if self.is_local:
+            return await storage_workers.run("storage delete", self._local_fs().delete_current, uri, condition)
+        creds = await self._get_credentials()
+        return await storage_workers.run("storage delete", self._s3_delete_current, uri, condition, creds)
 
     async def inspect_object(self, uri: str) -> ObjectObservation:
         if self.is_local:
@@ -1584,6 +1601,63 @@ class S3StorageProvider(StorageProvider):
             if _is_not_found(e):
                 return False
             raise
+        return True
+
+    def _s3_read_current(self, uri: str, max_bytes: int, creds) -> CurrentObject:
+        """One unconditional GET: the body and its ETag describe the same current version."""
+        from botocore.exceptions import ClientError
+
+        bucket, key = self._parse_uri(uri)
+        try:
+            resp = self._get_s3_client(creds, bounded=True).get_object(Bucket=bucket, Key=key)
+        except ClientError as e:
+            if _is_not_found(e):
+                raise StorageObjectNotFound(uri) from e
+            code, status = self._error_code(e)
+            if code in {"AccessDenied", "403"} or status == 403:
+                raise StorageAccessDenied(uri, code or "403") from e
+            raise
+        body = resp["Body"]
+        try:
+            if (resp.get("ContentLength") or 0) > max_bytes:
+                raise ObjectTooLarge(uri)
+            data = body.read(max_bytes + 1)
+        finally:
+            body.close()
+        if len(data) > max_bytes:
+            raise ObjectTooLarge(uri)
+        return CurrentObject(uri=uri, data=data, condition=f"etag:{resp.get('ETag')}")
+
+    def _s3_delete_current(self, uri: str, condition: str, creds) -> bool:
+        """``DeleteObject`` by key, ``IfMatch`` the observed ETag: never a ``VersionId``, which on a versioned
+        bucket would make the next older version current again. S3 answers 412 both for another current
+        version and for a delete marker, so a 412 is resolved by reading the name."""
+        from botocore.exceptions import BotoCoreError, ClientError
+
+        kind, _, etag = condition.partition(":")
+        if kind != "etag" or not etag:
+            raise ObjectChanged(uri)
+        bucket, key = self._parse_uri(uri)
+        client = self._get_s3_client(creds, bounded=True)
+        try:
+            client.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
+        except ClientError as e:
+            code, status = self._error_code(e)
+            if code in {"PreconditionFailed", "412"} or status == 412:
+                try:
+                    client.head_object(Bucket=bucket, Key=key)
+                except ClientError as head_error:
+                    if _is_not_found(head_error):
+                        return False
+                    raise StorageOutcomeUnknown(uri, "precondition_unresolved") from e
+                raise ObjectChanged(uri) from e
+            if _is_not_found(e):
+                return False
+            if code in {"AccessDenied", "403"} or status == 403:
+                raise StorageAccessDenied(uri, code or "403") from e
+            raise StorageOutcomeUnknown(uri, code or str(status)) from e
+        except BotoCoreError as e:
+            raise StorageOutcomeUnknown(uri, type(e).__name__) from e
         return True
 
     def _s3_inspect_object(self, uri: str, creds) -> ObjectObservation:

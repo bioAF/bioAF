@@ -59,6 +59,10 @@ class FakeS3:
     # The AWS account owning each bucket. A call naming a different ExpectedBucketOwner is refused
     # with 403 AccessDenied, as S3 does; a bucket absent here accepts any expected owner.
     owners: dict[str, str] = field(default_factory=dict)
+    # Operations ("GetObject", "DeleteObject") refused with 403 AccessDenied.
+    denied: set[str] = field(default_factory=set)
+    # Unversioned-name deletes S3 applies whose answer is then lost (the SDK raises ReadTimeoutError).
+    lose_delete_replies: int = 0
 
     def _check_owner(self, bucket: str, expected: str | None, op: str) -> None:
         owner = self.owners.get(bucket)
@@ -188,6 +192,8 @@ class FakeS3:
         import io
 
         self.calls.append(("get_object", {"Key": Key, "VersionId": VersionId}))
+        if "GetObject" in self.denied:
+            raise _error("AccessDenied", 403, "GetObject")
         obj = self._find(Bucket, Key, VersionId)
         if obj is None:
             raise _error("NoSuchKey", 404, "GetObject")
@@ -280,6 +286,8 @@ class FakeS3:
         removes only it; a delete without a version in a versioned bucket hides the object behind
         a delete marker."""
         self.calls.append(("delete_object", {"Key": Key, "VersionId": VersionId, "IfMatch": IfMatch}))
+        if "DeleteObject" in self.denied:
+            raise _error("AccessDenied", 403, "DeleteObject")
         if self.fail_deletes:
             self.fail_deletes -= 1
             raise _error("InternalError", 500, "DeleteObject")
@@ -309,6 +317,11 @@ class FakeS3:
                 self.noncurrent = [(b, k, o) for b, k, o in self.noncurrent if not ((b, k) == (Bucket, Key) and own(o))]
             return {}
         if obj is None:
+            if IfMatch is not None:
+                # A condition needs a current object: a delete marker answers 412, a key never written 404.
+                if any((b, k) == (Bucket, Key) for b, k, _v in self.markers):
+                    raise _error("PreconditionFailed", 412, "DeleteObject")
+                raise _error("NoSuchKey", 404, "DeleteObject")
             return {}
         if IfMatch is not None and IfMatch != obj.etag:
             raise _error("PreconditionFailed", 412, "DeleteObject")
@@ -316,6 +329,11 @@ class FakeS3:
             self.noncurrent.append((Bucket, Key, obj))
             self.markers.append((Bucket, Key, f"v{next(_ids)}"))
         del self.objects[(Bucket, Key)]
+        if self.lose_delete_replies:
+            from botocore.exceptions import ReadTimeoutError
+
+            self.lose_delete_replies -= 1
+            raise ReadTimeoutError(endpoint_url=f"https://{Bucket}.s3.amazonaws.com/{Key}")
         return {}
 
     def list_object_versions(

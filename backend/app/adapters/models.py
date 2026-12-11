@@ -329,6 +329,35 @@ class ConditionalStorageUnsupported(NotImplementedError):
     """This backend cannot yet copy create-only or delete by identity; nothing was copied or deleted."""
 
 
+class ObjectTooLarge(Exception):
+    """An object is larger than the caller's bound, so none of it was returned."""
+
+    def __init__(self, uri: str) -> None:
+        self.uri = uri
+        super().__init__(f"Storage object is larger than allowed: {uri}")
+
+
+class StorageAccessDenied(Exception):
+    """The provider refused the request for lack of permission (never read as an absent object)."""
+
+    def __init__(self, uri: str, code: str | None = None) -> None:
+        self.uri = uri
+        self.code = code
+        super().__init__(f"Storage access denied: {uri}")
+
+
+class StorageOutcomeUnknown(Exception):
+    """A change request may or may not have applied (lost reply, conflict, provider error).
+
+    Inspect the object before any other change; the request's effect cannot be assumed either way.
+    """
+
+    def __init__(self, uri: str, reason: str | None = None) -> None:
+        self.uri = uri
+        self.reason = reason
+        super().__init__(f"Storage outcome unknown: {uri}")
+
+
 class DestinationExists(Exception):
     """A create-only copy found its destination already occupied; nothing was written there."""
 
@@ -380,6 +409,18 @@ class ObjectObservation(BaseModel):
 
     identity: ObjectIdentity
     metadata: dict[str, str] = Field(default_factory=dict)
+
+
+class CurrentObject(BaseModel):
+    """An object's current bytes, from one read, with the condition that names exactly that version.
+
+    ``condition`` is opaque and backend-specific (``etag:<etag>`` on S3, ``generation:<n>`` on GCS,
+    ``local:...`` on a filesystem): it is what ``delete_current`` holds the current name to.
+    """
+
+    uri: str
+    data: bytes
+    condition: str
 
 
 class ObjectDigest(BaseModel):

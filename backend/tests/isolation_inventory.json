@@ -5794,6 +5794,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_storage_current_name.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_storage_destroy.py": {
    "category": "single_connection",
    "evidence": [
