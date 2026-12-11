@@ -6,6 +6,7 @@
       "test_bioaf.bats",
       "test_browser_tls_observer_limits.bats",
       "test_browser_tls_observer_parse.bats",
+      "test_candidate_delivery.bats",
       "test_crypto_diagnostics_bundle.bats",
       "test_crypto_diagnostics_cli.bats",
       "test_crypto_diagnostics_parse.bats",
