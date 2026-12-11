@@ -654,6 +654,7 @@ jobs:
       - name: Run the Bats suites
         run: |
           status=0
+          python3 scripts/ci/shell_suites.py check
           mapfile -t suites < <(python3 scripts/ci/shell_suites.py list shell)
           [ "${#suites[@]}" -gt 0 ] || { echo "::error::No suites selected for the Shell Tests job."; exit 1; }
           bats --formatter tap --report-formatter junit --output shell-evidence "${suites[@]}" \
@@ -727,6 +728,7 @@ jobs:
         run: |
           status=0
           start=$(date +%s)
+          python3 scripts/ci/shell_suites.py check
           mapfile -t suites < <(python3 scripts/ci/shell_suites.py list "$SHARD")
           [ "${#suites[@]}" -gt 0 ] || { echo "::error::No suites selected for $SHARD."; exit 1; }
           bats --formatter tap --report-formatter junit --output crypto-evidence "${suites[@]}" \

@@ -1385,3 +1385,14 @@ def test_the_built_backend_image_proves_its_hybrid_ssh_capability():
     assert step["env"]["IMAGE"] == "bioaf/bioaf-backend:pr-${{ github.event.pull_request.number }}"
     assert '"$IMAGE"' in step["run"] and "--network none" in step["run"]
     assert "docker build" not in step["run"] and not step.get("continue-on-error")
+
+
+@pytest.mark.parametrize(
+    ("path", "job"),
+    [("ci.yml", "shell-tests"), ("ci.yml", "crypto-fixtures"), ("release.yml", "verify-published-transport")],
+)
+def test_every_suite_listing_is_preceded_by_a_manifest_check(path, job):
+    spec = yaml.safe_load((REPO / ".github" / "workflows" / path).read_text())["jobs"][job]
+    [step] = [s for s in spec["steps"] if "shell_suites.py list" in s.get("run", "")]
+    run = step["run"]
+    assert run.index("shell_suites.py check") < run.index("shell_suites.py list")

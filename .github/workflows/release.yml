@@ -354,6 +354,7 @@ jobs:
         run: |
           status=0
           echo "backend image: $CRYPTO_BACKEND_IMAGE" | tee verify-evidence/images.txt
+          python3 scripts/ci/shell_suites.py check
           mapfile -t suites < <(python3 scripts/ci/shell_suites.py list "$GROUP")
           [ "${#suites[@]}" -gt 0 ] || { echo "::error::No suites selected for $GROUP."; exit 1; }
           bats --formatter tap --report-formatter junit --output verify-evidence "${suites[@]}" \
