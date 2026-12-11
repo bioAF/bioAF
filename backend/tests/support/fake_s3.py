@@ -63,6 +63,8 @@ class FakeS3:
     denied: set[str] = field(default_factory=set)
     # Unversioned-name deletes S3 applies whose answer is then lost (the SDK raises ReadTimeoutError).
     lose_delete_replies: int = 0
+    # PutObject requests S3 applies whose answer is then lost (the SDK raises ReadTimeoutError).
+    lose_put_replies: int = 0
 
     def _check_owner(self, bucket: str, expected: str | None, op: str) -> None:
         owner = self.owners.get(bucket)
@@ -161,6 +163,11 @@ class FakeS3:
             raise _error("PreconditionFailed", 412, "PutObject")
         data = bytes(Body) if isinstance(Body, (bytes, bytearray)) else Body.read()
         obj = self.put(Bucket, Key, data, Metadata, ContentType)
+        if self.lose_put_replies:
+            from botocore.exceptions import ReadTimeoutError
+
+            self.lose_put_replies -= 1
+            raise ReadTimeoutError(endpoint_url=f"https://{Bucket}.s3.amazonaws.com/{Key}")
         resp = {"ETag": obj.etag}
         if obj.version_id:
             resp["VersionId"] = obj.version_id

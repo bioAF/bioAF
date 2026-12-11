@@ -29,6 +29,7 @@ from app.models.storage_stats import StorageStatsCache
 from app.models.storage_identity import StorageIdentity, StorageStoreCheck
 from app.models.storage_version_deletion import StorageFileReconciliation, StorageVersionDeletion
 from app.models.infrastructure_operation import InfrastructureOperation
+from app.models.terraform_lock_claim import TerraformLockClaim
 from app.models.upload_checkpoint import UploadCheckpoint
 from app.models.plot_scan_state import PlotScanState
 from app.models.infrastructure_definition import (
@@ -178,6 +179,7 @@ __all__ = [
     "StorageVersionDeletion",
     "StorageFileReconciliation",
     "InfrastructureOperation",
+    "TerraformLockClaim",
     "UploadCheckpoint",
     "PlotScanState",
     "InfrastructureDefinitionBaseline",
