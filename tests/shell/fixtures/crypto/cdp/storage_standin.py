@@ -7,8 +7,13 @@ exchange to secp256r1; ``hybrid`` keeps OpenSSL's default (X25519MLKEM768 first)
 
 import hashlib
 import http.server
+import socket
 import ssl
 import sys
+import urllib.parse
+
+# The container's own address: reachable on its Docker network and through a published port, not on every interface.
+HOST = socket.gethostbyname(socket.gethostname())
 
 MODE, PORT = sys.argv[1], int(sys.argv[2])
 BLOBS: dict[str, bytes] = {}
@@ -38,7 +43,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         port, _, rest = self.path[len("/redirect/") :].partition("/")
         self.send_response(307)
         self._cors()
-        self.send_header("Location", f"https://localhost:{int(port)}/{rest}")
+        self.send_header("Location", f"https://localhost:{int(port)}/{urllib.parse.quote(rest, safe='/')}")
         self.send_header("Content-Length", "0")
         self.end_headers()
         return True
@@ -69,9 +74,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+
+
+context.minimum_version = ssl.TLSVersion.TLSv1_2
 context.load_cert_chain("/w/leaf.pem", "/w/leaf.key")
 if MODE == "classical":
     context.set_ecdh_curve("prime256v1")
-server = http.server.ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+server = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
 server.socket = context.wrap_socket(server.socket, server_side=True)
 server.serve_forever()

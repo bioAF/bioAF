@@ -8,9 +8,13 @@ the API answers are not meant to satisfy a provider.
 
 import http.server
 import json
+import socket
 import ssl
 import sys
 import threading
+
+# The container's own address: reachable on its Docker network and through a published port, not on every interface.
+HOST = socket.gethostbyname(socket.gethostname())
 
 MODE = sys.argv[1]
 
@@ -52,10 +56,11 @@ class CloudApi(StateBackend):
 
 def serve(port: int, handler) -> None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain("/w/srv.crt", "/w/srv.key")
     if MODE == "classical":
         context.set_ecdh_curve("prime256v1")
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
+    server = http.server.ThreadingHTTPServer((HOST, port), handler)
     server.socket = context.wrap_socket(server.socket, server_side=True)
     server.serve_forever()
 

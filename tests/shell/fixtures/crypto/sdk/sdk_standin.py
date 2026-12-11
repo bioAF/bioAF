@@ -13,6 +13,9 @@ import ssl
 import sys
 import threading
 
+# The container's own address: reachable on its Docker network and through a published port, not on every interface.
+HOST = socket.gethostbyname(socket.gethostname())
+
 MODE = sys.argv[1]
 S3_LIST = (
     b'<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
@@ -22,6 +25,7 @@ S3_LIST = (
 
 def context(alpn=None) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain("/w/srv.crt", "/w/srv.key")
     if MODE == "classical":
         ctx.set_ecdh_curve("prime256v1")
@@ -57,7 +61,7 @@ def grpc_port() -> None:
     ctx = context(["h2"])
     listener = socket.socket()
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("0.0.0.0", 10443))
+    listener.bind((HOST, 10443))
     listener.listen(16)
     while True:
         conn, _ = listener.accept()
@@ -74,6 +78,6 @@ def grpc_port() -> None:
 
 
 threading.Thread(target=grpc_port, daemon=True).start()
-server = http.server.ThreadingHTTPServer(("0.0.0.0", 9443), Rest)
+server = http.server.ThreadingHTTPServer((HOST, 9443), Rest)
 server.socket = context().wrap_socket(server.socket, server_side=True)
 server.serve_forever()
