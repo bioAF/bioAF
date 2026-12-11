@@ -142,6 +142,76 @@ def _isolated_exec_target(connect):
     return getattr(type(api)(api_client=own), connect.__name__), own
 
 
+def service_get(api_client: client.ApiClient, namespace: str, name: str, timeout: float = 10.0):
+    """One raw ``GET`` of a Service through the API server, with the client's bearer token and CA.
+
+    The SDK returns a stale ``status.loadBalancer.ingress``, so callers read the Service document directly. The API
+    server is always verified before the token is sent: with no cluster CA file the default trust store applies,
+    never an unverified connection. Raises on any transport failure, and ``RuntimeError`` without a token.
+    """
+    import httpx
+
+    config = api_client.configuration
+    auth = api_client_auth_header(api_client)
+    if not auth:
+        raise RuntimeError("K8s ApiClient has no Authorization header")
+    return httpx.get(
+        f"{config.host}/api/v1/namespaces/{namespace}/services/{name}",
+        headers={"Authorization": auth},
+        verify=config.ssl_ca_cert or True,
+        timeout=timeout,
+    )
+
+
+async def probe_version(api_client: client.ApiClient, timeout: float) -> None:
+    """One ``GET /version`` through the REST client, bounded by ``timeout`` (the transport probe's REST check)."""
+    await k8s_call(client.VersionApi(api_client).get_code, _request_timeout=(timeout, timeout))
+
+
+async def probe_exec(api_client: client.ApiClient, namespace: str, pod: str, container: str, timeout: float) -> None:
+    """One pod exec running ``true`` in ``container`` through the isolated exec client (the probe's exec check)."""
+    await k8s_exec(
+        client.CoreV1Api(api_client).connect_get_namespaced_pod_exec,
+        name=pod,
+        namespace=namespace,
+        container=container,
+        command=["true"],
+        stderr=True,
+        stdin=False,
+        stdout=True,
+        tty=False,
+        timeout=timeout,
+    )
+
+
+def api_client_for(endpoint: str, ca_cert: bytes, auth_header_name: str, authorization: str | None) -> client.ApiClient:
+    """The backend's Kubernetes API client for one API server: its CA, one bounded attempt per request, and the
+    bearer credential as a default header. Shared by the cluster connection and the transport probe
+    (``app.cli.cluster_transport_probe``), so both reach the API server the same way."""
+    ca_file = tempfile.NamedTemporaryFile(delete=False, suffix=".crt")
+    ca_file.write(ca_cert)
+    ca_file.close()
+
+    configuration = client.Configuration()
+    configuration.host = endpoint
+    configuration.ssl_ca_cert = ca_file.name
+
+    api_client = bound_requests(client.ApiClient(configuration))
+    # The kubernetes-python client does not route Configuration.api_key into
+    # request headers unless an OpenAPI security scheme references it. The
+    # K8s OpenAPI spec the library ships with does not declare one for the
+    # simple bearer-token case, so api_key is a silent no-op and every
+    # request goes out anonymously, yielding 401 Unauthorized. Set the
+    # header on the client directly instead. The header KEY comes from the
+    # ClusterAuthProvider: both GKE and EKS use the lowercase ``authorization``
+    # the kubernetes websocket-exec client forwards (a capital ``Authorization``
+    # makes pod-exec go out anonymous -> 401/403). Read sites use
+    # ``api_client_auth_header`` to stay casing-agnostic.
+    if authorization is not None:
+        api_client.set_default_header(auth_header_name, authorization)
+    return api_client
+
+
 class GkeConnection:
     """Managed-Kubernetes connection + auth shared by the K8s BAL providers.
 
@@ -235,29 +305,9 @@ class GkeConnection:
             endpoint = f"https://{endpoint}"
 
         token = self._cluster_auth.bearer_token(cfg)
-
-        ca_cert_bytes = base64.b64decode(ca_cert_b64)
-        ca_file = tempfile.NamedTemporaryFile(delete=False, suffix=".crt")
-        ca_file.write(ca_cert_bytes)
-        ca_file.close()
-
-        configuration = client.Configuration()
-        configuration.host = endpoint
-        configuration.ssl_ca_cert = ca_file.name
-
-        api_client = bound_requests(client.ApiClient(configuration))
-        # The kubernetes-python client does not route Configuration.api_key into
-        # request headers unless an OpenAPI security scheme references it. The
-        # K8s OpenAPI spec the library ships with does not declare one for the
-        # simple bearer-token case, so api_key is a silent no-op and every
-        # request goes out anonymously, yielding 401 Unauthorized. Set the
-        # header on the client directly instead. The header KEY comes from the
-        # ClusterAuthProvider: both GKE and EKS use the lowercase ``authorization``
-        # the kubernetes websocket-exec client forwards (a capital ``Authorization``
-        # makes pod-exec go out anonymous -> 401/403). Read sites use
-        # ``api_client_auth_header`` to stay casing-agnostic.
-        api_client.set_default_header(self._cluster_auth.auth_header_name, f"Bearer {token}")
-
+        api_client = api_client_for(
+            endpoint, base64.b64decode(ca_cert_b64), self._cluster_auth.auth_header_name, f"Bearer {token}"
+        )
         self._client_created_at = time.monotonic()
         return api_client
 

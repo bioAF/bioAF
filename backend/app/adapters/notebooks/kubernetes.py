@@ -1862,20 +1862,13 @@ class KubernetesNotebookProvider(NotebookProvider):
         Uses raw httpx instead of the python K8s client (which returns a stale ``ingress: None``
         even when kubectl shows the IP). Never raises, so read paths stay safe.
         """
-        import httpx
+        from app.adapters.kubernetes.connection import service_get
 
         try:
             api_client = self._get_api_client()
-            config = api_client.configuration
-            auth = api_client_auth_header(api_client)
-            if not auth:
+            if not api_client_auth_header(api_client):
                 return None, None
-            resp = httpx.get(
-                f"{config.host}/api/v1/namespaces/{namespace}/services/{service_name}",
-                headers={"Authorization": auth},
-                verify=config.ssl_ca_cert or False,
-                timeout=10,
-            )
+            resp = service_get(api_client, namespace, service_name)
             return resp.status_code, (resp.json() if resp.status_code == 200 else None)
         except Exception:
             return None, None

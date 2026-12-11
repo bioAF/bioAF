@@ -436,10 +436,12 @@ async def test_smtp(
         return TestSmtpResponse(status="failed", to=body.to, detail="SMTP not configured")
 
     import smtplib
+    import ssl
     from email.mime.multipart import MIMEMultipart
     from email.mime.text import MIMEText
 
     from app.config import settings as smtp_settings
+    from app.services import smtp_transport
 
     subject = "bioAF - Test Email"
     body_html = """
@@ -457,17 +459,7 @@ async def test_smtp(
     msg.attach(MIMEText(body_html, "html"))
 
     try:
-        encryption = getattr(smtp_settings, "smtp_encryption", "starttls")
-        if encryption == "ssl":
-            with smtplib.SMTP_SSL(smtp_settings.smtp_host, smtp_settings.smtp_port, timeout=10) as server:
-                server.login(smtp_settings.smtp_username, smtp_settings.smtp_password)
-                server.send_message(msg)
-        else:
-            with smtplib.SMTP(smtp_settings.smtp_host, smtp_settings.smtp_port, timeout=10) as server:
-                if encryption == "starttls":
-                    server.starttls()
-                server.login(smtp_settings.smtp_username, smtp_settings.smtp_password)
-                server.send_message(msg)
+        smtp_transport.send_with_settings(msg, smtp_settings)
         return TestSmtpResponse(status="sent", to=body.to, detail=f"Test email sent to {body.to}")
     except smtplib.SMTPAuthenticationError as e:
         raw = e.smtp_error.decode() if isinstance(e.smtp_error, bytes) else str(e.smtp_error)
@@ -497,6 +489,21 @@ async def test_smtp(
             status="failed",
             to=body.to,
             detail=f"The email provider returned an error. (Code {e.smtp_code}: {raw})",
+        )
+    except ssl.SSLCertVerificationError:
+        return TestSmtpResponse(
+            status="failed",
+            to=body.to,
+            detail=f"The certificate presented by {smtp_settings.smtp_host} could not be verified, so bioAF did not "
+            "send your username or password. Check the host name, or ask your administrator to trust the server's "
+            "certificate authority.",
+        )
+    except smtplib.SMTPNotSupportedError:
+        return TestSmtpResponse(
+            status="failed",
+            to=body.to,
+            detail=f"The email server at {smtp_settings.smtp_host}:{smtp_settings.smtp_port} does not offer STARTTLS, "
+            "so bioAF did not send your username or password. Check the port and encryption settings.",
         )
     except smtplib.SMTPConnectError:
         return TestSmtpResponse(

@@ -816,6 +816,12 @@ lists one), bioAF compares it with the stored bytes before the file is ready:
 For email notifications and user invitations, configure SMTP in
 Settings > Integrations after logging in.
 
+With STARTTLS (port 587) or SSL/TLS (port 465), bioAF verifies the mail server's certificate and host name
+before it sends the SMTP username and password. If the server uses a private certificate authority, add that
+CA to the backend's trust store (`SSL_CERT_FILE`); bioAF never falls back to an unverified or plaintext
+connection. A STARTTLS server that does not offer STARTTLS is refused. **None (port 25)** sends the credentials
+and mail in plaintext and is only for a relay on a trusted network.
+
 ### Component Activation
 
 From **Infrastructure > Components**, enable the available notebook, pipeline and visualization components

@@ -730,6 +730,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cli_bounded.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cloud_logging.py": {
    "category": "no_database",
    "evidence": [],
@@ -782,6 +787,27 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_cluster_transport_probe.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_cluster_transport_probe_bounded.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_cluster_transport_probe_installation.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_code_service.py": {
    "category": "real_commit",
@@ -2761,6 +2787,13 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_k8s_service_read_trust.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_k8s_session_credentials.py": {
    "category": "no_database",
@@ -5545,6 +5578,16 @@
     "async_sessionmaker",
     "http requests use their own sessions",
     "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_smtp_tls_verification.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
   },

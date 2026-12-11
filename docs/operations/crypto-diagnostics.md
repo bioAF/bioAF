@@ -137,6 +137,159 @@ Ubuntu 22.04's OpenSSH 8.9 lists curve25519 first and negotiates classical even 
 The collector observes OpenSSH clients only. For the backend's own SSH to Work Nodes (AsyncSSH), use
 `python -m app.cli.ssh_transport_probe` in the backend container; see [SSH key exchange](ssh-key-exchange.md).
 
+## Observing a service's own TLS connections
+
+The TLS client options above measure the probe's connection, not what a bioAF service negotiates. To see what a
+running container's own clients actually negotiate with a peer (for example the backend or notebook gateway to the
+Kubernetes API server), observe that container passively while the operation happens:
+
+| Option | Meaning |
+| --- | --- |
+| `--observe-container NAME` | The running container whose connections are observed (name or ID). |
+| `--observe-peer HOST:PORT` | Only connections to this peer are reported. The name is resolved inside the container's own network namespace. |
+| `--observe-seconds N` | How long to watch, 1-120 (default 30). |
+| `--operation-ref REF` | A short label for what you did during the window (letters, digits, `.`, `_`, `-`). Recorded in the report. |
+| `--allow-build` | Allow building the observer image (fetches Debian's tshark package) if it is not already present. |
+| `--allow-pull` | Allow pulling the approved probe image the observer is built from. |
+
+How it works: the observer image is the approved probe image plus Debian's `tshark` at an exact version. One
+container joins the target's network namespace with only the `NET_RAW` capability (non-promiscuous capture,
+read-only filesystem, no new privileges) and streams packets for the peer's port to a second container that has no
+network, no capabilities and no root, which decodes the TLS handshakes. Nothing is written to disk: no packet
+capture, key log, header or payload is kept. Every observer container runs with Docker logging disabled
+(`--log-driver none`), so the packet stream never reaches Docker's log store or the installation's log destination. The target container is not changed, restarted or given any
+privilege. Both observer containers are removed when the run ends, fails, times out or is interrupted.
+
+When the collector prints `perform the operation now`, do the operation (open the notebook, run the probe below).
+Each connection to the peer during the window is reported separately, oldest first:
+
+- `group`: the key-establishment group of the final ServerHello (TLS 1.3); `hello_retry`/`retry_group` when the
+  server first asked for a different share; `client_offered_key_shares`: what the client sent first.
+- `client_outcome`: `continued` (the client sent encrypted records and no alert) or `refused` (it sent an alert).
+  Some clients (Python asyncio: httpx, websockets) close without an alert when they refuse a certificate; those
+  connections are `unknown`, never established.
+- `status`: `hybrid_observed`, `classical_observed`, `not_established` (refused) or `unknown` (TLS 1.2, a
+  pre-standard Kyber group, nothing seen, or no sign the client went on). `none_seen` for the whole observation
+  means no connection to that peer happened in the window. Unknown, refused and empty windows make the run partial.
+- `incomplete` for the whole observation means the window may be missing connections: the capture reached its
+  packet limit (`observation_incomplete_packet_limit`), the kernel dropped packets
+  (`observation_incomplete_packets_dropped`), the capture never reported its packet count, or there were more than
+  256 connections to the peer (`observation_incomplete_connection_limit`) or more decoded rows than the decoder
+  limit (`observation_incomplete_row_limit`). The connections that
+  were decoded are still listed, but the run is partial and is never a result. Decoder output past its limit
+  (`observation_oversized`) reports no connections at all. Watch a shorter window or a quieter peer and run again.
+
+A group alone never proves the certificate verified. Pair each observation with the operation's own result (the
+probe's `outcome`, or the notebook opening).
+
+### Kubernetes API connections (backend and notebook gateway)
+
+The backend's Kubernetes REST and pod-exec clients, and the gateway's pod-proxy HTTP and WebSocket clients, are four
+different TLS clients. Measure each on its own connection:
+
+```bash
+# On the server, from the checkout (~/bioAF).
+dc="docker compose -f docker/docker-compose.yml --env-file docker/.env"
+# The API server endpoint the backend uses is the probe's "target":
+$dc exec backend python -m app.cli.cluster_transport_probe rest --installation
+api=203.0.113.20:443   # the "target" printed above
+
+# Backend REST and exec: observe the backend container while the probe uses the Installation's own cluster
+# client (exec needs a running notebook session of yours: organization and session IDs from Notebooks).
+python3 scripts/security/crypto_diagnostics.py --observe-container "$($dc ps -q backend)" --observe-peer "$api" \
+    --observe-seconds 40 --operation-ref backend-rest-exec --allow-pull --allow-build --output ~/k8s-backend.json &
+# when it prints "perform the operation now":
+$dc exec backend python -m app.cli.cluster_transport_probe all --installation --organization-id 1 --session-id 42
+wait
+
+# Gateway HTTP and WebSocket: observe the notebook gateway while you open that notebook in the browser.
+python3 scripts/security/crypto_diagnostics.py --observe-container "$($dc ps -q notebook-gateway)" \
+    --observe-peer "$api" --observe-seconds 60 --operation-ref gateway-open-notebook --output ~/k8s-gateway.json
+```
+
+The probe prints one JSON document with each transport's outcome (`ok`, `tls_failed`, `unauthorized`, `unreachable`,
+`timeout`, `protocol_error`, `session_not_found`, `session_not_running`) and no token, header or body. The probe runs
+REST then exec, so the backend observation's connections appear in that order. The gateway opens several
+connections while a notebook loads; each is listed. Observing during other activity can add connections; use a
+quiet moment and say so in `--operation-ref`.
+
+## Go tools: Terraform, providers and Packer
+
+Terraform, its providers, Packer and Packer's plugins use Go's own TLS, not OpenSSL. What a Go program offers by
+default depends on the Go release it was built with and the default GODEBUG settings it carries, both recorded in the
+executable:
+
+```bash
+python3 scripts/security/go_buildinfo.py /path/to/terraform /path/to/terraform-provider-google_v5.45.2_x5
+```
+
+`default_key_exchange` is `hybrid_default` (Go 1.24 or later, X25519MLKEM768 offered), `pre_standard_default` (Go
+1.23, the Kyber draft), `classical_default` or `unknown`. That is capability, not measurement: a program can choose
+its own groups and a `GODEBUG` environment variable can change the default. To measure, observe the backend
+container while bioAF runs Terraform (for example during an infrastructure update), naming a host only one binary
+reaches (Terraform core reaches the state bucket; a provider reaches its API, such as `compute.googleapis.com:443` or
+`ec2.us-east-1.amazonaws.com:443`):
+
+```bash
+python3 scripts/security/crypto_diagnostics.py --observe-container "$($dc ps -q backend)" \
+    --observe-peer compute.googleapis.com:443 --observe-seconds 120 --operation-ref terraform-plan --output ~/tf.json
+```
+
+The cloud providers bioAF pins today (hashicorp/google 5.45.2, hashicorp/aws 5.100.0) offer only classical groups.
+Packer and its plugins run in Cloud Build or CodeBuild, where this collector cannot observe them; their build info
+shows Go 1.26 (hybrid by default).
+
+## Browser transfers to Cloud Storage and S3
+
+Uploads and downloads of files go from the browser straight to the bucket with signed links; they never pass through
+nginx, so the listener measurements above say nothing about them. `scripts/security/browser_tls_observer.py` watches
+a Chrome you start with remote debugging and reports, for each request to the storage host you name, what Chrome
+negotiated for that very request.
+
+1. Start a separate Chrome profile with DevTools on loopback only (it can control that browser, so do not use your
+   everyday profile, and close it when done):
+
+   ```bash
+   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222 \
+       --remote-debugging-address=127.0.0.1 --user-data-dir="$(mktemp -d)"
+   ```
+
+2. Sign in to bioAF in that window and open the page you will upload from.
+3. Start the observer with the bucket's host, then upload and download a file when it says
+   `perform the transfer now`:
+
+   ```bash
+   # GCP: signed links and resumable uploads use storage.googleapis.com.
+   python3 scripts/security/browser_tls_observer.py --storage-host storage.googleapis.com --seconds 180 \
+       --operation-ref upload-download --output ~/browser-storage.json
+   # AWS: virtual-hosted bucket names, for example my-bucket.s3.us-east-1.amazonaws.com.
+   python3 scripts/security/browser_tls_observer.py --storage-host my-bucket.s3.us-east-1.amazonaws.com ...
+   ```
+
+Each request is listed with its method, type (`Preflight` for CORS checks), HTTP status and protocol (`http/1.1`,
+`h2`, `h3`), Chrome's connection id (requests on one reused connection share it), and the TLS protocol, key-exchange
+group and cipher Chrome reports for it, or Chrome's error. `X25519MLKEM768` is `hybrid_observed`; `X25519` or `P-256`
+is `classical_observed`; a response without a group is `unknown`, and a request that failed before any response is
+`not_established`. A request that failed after its response keeps that response's group and lists the error: a
+download Chrome hands to its download manager ends this way (`net::ERR_ABORTED`). A response Chrome served from its cache or a service worker is `cached`: no connection was made for it, so it
+keeps no TLS facts, is never evidence of a negotiation, and makes the run exit non-zero (disable the cache in that
+profile, or use fresh signed links, and repeat). Requests are listed in the order
+Chrome reports them, which can put an upload before its CORS preflight. Paths, signed query strings, headers, bodies
+and certificate details are never kept: each event is reduced to those fields as it arrives, and the observer asks
+Chrome to leave request bodies out of the events altogether. `--storage-host` takes an exact host (optionally `:port`) or `*.suffix` for subdomains only.
+
+Each redirect hop is its own request with its own response: a bucket that answers `307` is listed with that `307`
+and the TLS facts of that hop, and a hop to a host you did not name is not reported (and never lends its group to the
+named host). Status `incomplete` (error `incomplete_request_limit`, `incomplete_devtools_message_too_large` or
+`incomplete_devtools_volume_limit`) means a limit cut the window short: the requests listed are real, but others may
+be missing, so the run is not a result. Close other tabs or watch a shorter window. The report is written to a fresh
+file that replaces `--output` (never through a link at that path), readable only by you.
+
+What this covers: Chrome on your machine, to that provider endpoint, through your network (a proxy that terminates
+TLS would be the connection Chrome reports; the proxy's own connection to the provider is not observed). Safari and
+Firefox do not expose the group this way; their transfers are checked for correctness only and their group is
+unknown. HTTP/3 is reported as `h3`, not disabled.
+
 ## The container probe
 
 The probe image is found only by the local image identities the reviewed `docker/image-inputs.json` approves

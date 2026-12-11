@@ -474,3 +474,35 @@ CASES
     [ "$(field observations.0.trust)" = failed ]
     [[ "$(field errors)" == *ssh_host_key_changed* ]]
 }
+
+# --- passive observation (dec-sec step 04c) ------------------------------------------------------------
+
+@test "observation options are checked before anything runs, without echoing the input" {
+    local args
+    while IFS= read -r args; do
+        : > "$CALL_LOG"
+        eval "diag $args"
+        [ "$status" -eq 2 ] || { echo "args: $args gave $status"; return 1; }
+        [ ! -s "$CALL_LOG" ] || { echo "args: $args ran: $(cat "$CALL_LOG")"; return 1; }
+        [[ "$output" != *SECRETPW* ]] || { echo "args: $args echoed the secret"; return 1; }
+    done <<'CASES'
+--observe-container backend
+--observe-peer kube.example:443
+--observe-container 'backend;SECRETPW' --observe-peer kube.example:443
+--observe-container backend --observe-peer 'kube.example:443/SECRETPW'
+--observe-container backend --observe-peer kube.example
+--observe-container backend --observe-peer kube.example:443 --observe-seconds 0
+--observe-container backend --observe-peer kube.example:443 --observe-seconds 121
+--observe-container backend --observe-peer kube.example:443 --operation-ref 'open notebook SECRETPW!'
+--operation-ref ref1
+--observe-seconds 10
+--allow-build
+CASES
+}
+
+@test "the report names the observer module among the collector files" {
+    diag
+    [ "$status" -eq 0 ]
+    [ "$(field collector.files.2.path)" = scripts/security/tls_observer.py ]
+    [ "$(field collector.files.2.sha256)" = "$(shasum -a 256 "$REPO/scripts/security/tls_observer.py" | cut -d' ' -f1)" ]
+}
