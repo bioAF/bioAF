@@ -209,7 +209,7 @@ except mod.DevToolsVolumeLimit:
     [ "$(cat "$victim")" = "keep me" ]
     [ ! -L "$dir/report.json" ]
     grep -q devtools_unreachable "$dir/report.json"
-    [ "$(stat -f %Lp "$dir/report.json" 2>/dev/null || stat -c %a "$dir/report.json")" = 600 ]
+    [ "$(stat -c %a "$dir/report.json" 2>/dev/null || stat -f %Lp "$dir/report.json")" = 600 ]
     rm -rf "$dir"
 }
 
