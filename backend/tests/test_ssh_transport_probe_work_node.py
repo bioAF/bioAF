@@ -339,7 +339,7 @@ def test_ctrl_c_ends_the_command_promptly_even_when_an_sdk_thread_is_stuck():
         "import asyncio, sys, time\n"
         "import app.cli.ssh_transport_probe as p\n"
         "async def observe(organization_id, session_id, timeout, **kw):\n"
-        "    print('started', file=sys.stderr, flush=True)\n"
+        "    print('started', flush=True)\n"
         "    await asyncio.to_thread(time.sleep, 60)\n"
         "p.observe_work_node = observe\n"
         "sys.exit(p.main(['work-node', '--organization-id', '1', '--session-id', '1', '--timeout', '30']))\n"
@@ -353,7 +353,7 @@ def test_ctrl_c_ends_the_command_promptly_even_when_an_sdk_thread_is_stuck():
         env={**os.environ, "BIOAF_COMPUTE_MODE": "kubernetes"},
     )
     try:
-        assert proc.stderr.readline().strip() == "started"
+        assert proc.stdout.readline().strip() == "started"
         time.sleep(0.2)  # let the SDK thread start sleeping
         interrupted = time.monotonic()
         proc.send_signal(signal.SIGINT)
