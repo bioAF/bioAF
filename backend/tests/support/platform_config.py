@@ -13,6 +13,8 @@ from app.models.component import PlatformConfig
 
 
 async def set_platform_config(session, **values: str | None) -> None:
+    if not values:
+        return
     statement = insert(PlatformConfig).values([{"key": key, "value": value} for key, value in values.items()])
     statement = statement.on_conflict_do_update(index_elements=["key"], set_={"value": statement.excluded.value})
     await session.execute(statement)

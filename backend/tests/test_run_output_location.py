@@ -14,9 +14,9 @@ from app.settings_contract import ComputeMode
 from app.adapters.storage.gcs import GcsStorageProvider
 from app.models.experiment import Experiment
 from app.models.pipeline_run import PipelineRun
-from app.models.component import PlatformConfig
 from app.models.project import Project
 from app.services.run_output_location_service import OutputLocationRefused, RunOutputLocationService
+from tests.support.platform_config import set_platform_config
 
 
 @pytest_asyncio.fixture
@@ -42,8 +42,7 @@ async def _run(session, admin_user, experiment, **kw):
 
 
 async def _config(session, **values):
-    for key, value in values.items():
-        session.add(PlatformConfig(key=key, value=value))
+    await set_platform_config(session, **values)
     await session.flush()
 
 

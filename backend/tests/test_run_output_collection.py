@@ -23,10 +23,10 @@ from app.adapters.storage import s3 as s3_module
 from app.adapters.storage.gcs import GcsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
 from app.exceptions import ValidationError
-from app.models.component import PlatformConfig
 from app.models.experiment import Experiment
 from app.models.file import File
 from app.models.pipeline_run import PipelineRun
+from tests.support.platform_config import set_platform_config
 
 OUTPUTS = {
     "multiqc/multiqc_report.html": b"<html>report</html>",
@@ -112,7 +112,7 @@ async def run(session, admin_user):
     exp = Experiment(organization_id=admin_user.organization_id, name="E", owner_user_id=admin_user.id)
     session.add(exp)
     await session.flush()
-    session.add(PlatformConfig(key="results_bucket_name", value="results"))
+    await set_platform_config(session, results_bucket_name="results")
     r = PipelineRun(
         organization_id=admin_user.organization_id,
         experiment_id=exp.id,

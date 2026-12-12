@@ -14,14 +14,21 @@ async def _values(session) -> dict[str, str | None]:
 
 @pytest.mark.asyncio
 async def test_a_new_key_is_inserted_and_an_existing_one_is_replaced(session):
-    session.add(PlatformConfig(key="raw_bucket_name", value="null"))
+    session.add(PlatformConfig(key="probe_existing_key", value="null"))
     await session.flush()
 
-    await set_platform_config(session, raw_bucket_name="bioaf-raw-test", probe_only_key="x")
-    await set_platform_config(session, probe_only_key="y")
+    await set_platform_config(session, probe_existing_key="bioaf-raw-test", probe_new_key="x")
+    await set_platform_config(session, probe_new_key="y")
 
     values = await _values(session)
-    assert values["raw_bucket_name"] == "bioaf-raw-test"
-    assert values["probe_only_key"] == "y"
-    rows = (await session.execute(select(PlatformConfig).where(PlatformConfig.key == "raw_bucket_name"))).all()
+    assert values["probe_existing_key"] == "bioaf-raw-test"
+    assert values["probe_new_key"] == "y"
+    rows = (await session.execute(select(PlatformConfig).where(PlatformConfig.key == "probe_existing_key"))).all()
     assert len(rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_no_values_change_nothing(session):
+    before = await _values(session)
+    await set_platform_config(session)
+    assert await _values(session) == before
