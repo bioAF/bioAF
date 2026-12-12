@@ -36,9 +36,24 @@ SENTINEL = "sentinel-7c41-ssn-123-45-6789"
 
 @pytest.fixture
 def storage(monkeypatch, harness):  # noqa: F811
+    # Admission, not the scratch floor (test_restore_preflight.py), is under test: the host's free
+    # space must not decide whether a start reaches the download.
+    monkeypatch.setattr(settings, "restore_scratch_floor_min_bytes", 0)
+    monkeypatch.setattr(settings, "restore_scratch_floor_percent", 0)
     s = FakeBackupStorage()
     monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: s)
     return s
+
+
+async def _until_started(storage, first: asyncio.Task) -> None:
+    """Wait for ``first`` to reach the download; if it returns before that, fail with what it returned.
+
+    A start refused early would otherwise leave the test waiting forever."""
+    reached = asyncio.ensure_future(storage.started.wait())
+    await asyncio.wait({first, reached}, return_when=asyncio.FIRST_COMPLETED)
+    if not reached.done():
+        reached.cancel()
+        pytest.fail(f"the first start returned before downloading: {first.result()!r}")
 
 
 def _effects(h) -> list:
@@ -57,7 +72,7 @@ async def test_two_concurrent_starts_admit_exactly_one(harness, storage):  # noq
     backup_service.asyncio.create_subprocess_exec = counting_exec
     try:
         first = asyncio.create_task(RestoreService.start(None, org_id=1, filename=FILENAME))
-        await storage.started.wait()
+        await _until_started(storage, first)
         effects_before = list(harness.calls)
         second = await RestoreService.start(None, org_id=1, filename=FILENAME)
         assert second["status"] == "error"
@@ -73,7 +88,7 @@ async def test_two_concurrent_starts_admit_exactly_one(harness, storage):  # noq
 async def test_a_busy_start_is_reported_as_a_conflict(harness, storage, client, admin_token):  # noqa: F811
     storage.release = asyncio.Event()
     first = asyncio.create_task(RestoreService.start(None, org_id=1, filename=FILENAME))
-    await storage.started.wait()
+    await _until_started(storage, first)
     response = await client.post(
         "/api/backups/restore/postgres",
         json={"filename": FILENAME},
