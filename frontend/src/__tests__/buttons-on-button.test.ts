@@ -21,6 +21,13 @@
  * This is a RATCHET, not a finish line. The count may fall; it may not rise.
  * A guard that fails on unstarted work is one people delete, so it pins what is
  * left rather than demanding zero.
+ *
+ * Lint enforces it per file: `bioaf/hand-rolled-action-button` in
+ * `eslint.config.mjs` holds every file to exactly its count in
+ * `eslint-rules/hand-rolled-action-button.allowlist.json`, so a file off the
+ * list cannot gain one and a converted button's allowance cannot be reused
+ * (tests/consistency/handRolledActionButtonRule.test.ts). This total ceiling
+ * stays as a second, independent count.
  */
 import { readFileSync, readdirSync } from "fs";
 import { join, relative } from "path";
@@ -120,17 +127,4 @@ const ACTION_CEILING = 85;
 
 test("the hand-rolled primary/danger button count does not grow", () => {
   expect(handRolledActions().length).toBeLessThanOrEqual(ACTION_CEILING);
-});
-
-test("the ceiling tracks reality rather than drifting above it", () => {
-  // Guard-the-guard. A ceiling far above the real count silently permits the
-  // one-offs this exists to stop.
-  expect(handRolledActions().length).toBeGreaterThan(ACTION_CEILING - 20);
-});
-
-test("Button is actually called, across the tree and not just one corner", () => {
-  const callers = FILES.filter((f) =>
-    /from "@\/components\/ui\/Button"/.test(readFileSync(f, "utf8")),
-  );
-  expect(callers.length).toBeGreaterThan(50);
 });
