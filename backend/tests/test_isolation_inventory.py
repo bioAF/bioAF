@@ -29,6 +29,7 @@ def repository_inventory() -> dict[str, inv.Entry]:
     Only the read-only repository checks share it; the synthetic classifier cases build their own."""
     return inv.build(TESTS_DIR)
 
+
 CONFTEST = """
 import pytest_asyncio
 
