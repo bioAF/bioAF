@@ -17,7 +17,8 @@ import secrets
 from googleapiclient import discovery as google_discovery
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.credentials import get_credentials_provider
+from app.adapters.credentials import get_google_credentials_provider
+from app.adapters.credentials.base import CredentialsProvider
 from app.platform.platform_config_service import PlatformConfigService
 from app.services.google_sheets_errors import SheetsReadError, classify_credential_construction
 
@@ -31,6 +32,11 @@ _READER_SA_KEYS = [
     "sheets_reader_sa_key",
     "sheets_reader_sa_created",
 ]
+
+
+def get_credentials_provider() -> CredentialsProvider:
+    """The Google credentials provider: Sheets is a Google integration, on any installation cloud. Tests patch this."""
+    return get_google_credentials_provider()
 
 
 class ReaderNotConfiguredError(RuntimeError):

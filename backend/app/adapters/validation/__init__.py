@@ -9,7 +9,7 @@ backend seam; the AWS validation provider lives alongside it in
 
 from __future__ import annotations
 
-from app.adapters.validation.aws import validate_aws_credentials
+from app.adapters.validation.aws import validate_aws_credentials, validate_aws_credentials_bounded
 from app.adapters.validation.gcp import (
     APP_ROLES,
     BOOTSTRAP_ROLES,
@@ -20,6 +20,7 @@ from app.adapters.validation.gcp import (
 __all__ = [
     "validate_gcp_credentials",
     "validate_aws_credentials",
+    "validate_aws_credentials_bounded",
     "APP_ROLES",
     "BOOTSTRAP_ROLES",
     "RECOMMENDED_ROLES",

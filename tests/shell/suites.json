@@ -9,6 +9,7 @@
       "test_candidate_delivery.bats",
       "test_candidate_package.bats",
       "test_candidate_update_in_dind.bats",
+      "test_cloud_identity.bats",
       "test_crypto_diagnostics_bundle.bats",
       "test_crypto_diagnostics_cli.bats",
       "test_crypto_diagnostics_parse.bats",

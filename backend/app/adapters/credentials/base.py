@@ -12,12 +12,62 @@ services need is exposed here as a backend-neutral method:
   Terraform.
 - ``is_permission_denied``: classify a cloud exception as access-denied without
   the caller importing the cloud SDK's exception type.
+- ``credential_failure_kind``: the existing narrow ``auth`` / ``timeout`` / ``transport``
+  classification callers map to their responses.
+- ``failure_category``: the richer internal category (adds ``denied``, ``unavailable``,
+  ``unsupported``) for safe diagnostics; it never changes a caller's public contract.
+
+A backend that cannot provide a shape (an AWS install has no Google bearer token,
+scopes, key JSON or impersonation) raises ``UnsupportedCredentialCapability``
+before any request is made, rather than silently ignoring the option.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from enum import StrEnum
 from typing import Any, Callable, Coroutine
+
+
+class CredentialFailureCategory(StrEnum):
+    """Why a credential or credentialed call failed, safe to log and to map onto a caller's response."""
+
+    AUTH = "auth"  # credentials missing, malformed, expired or rejected
+    DENIED = "denied"  # authenticated, but the principal lacks permission
+    TIMEOUT = "timeout"
+    TRANSPORT = "transport"  # the credential or identity service could not be reached
+    UNAVAILABLE = "unavailable"  # the credential source produced nothing; may be temporary (metadata outage)
+    UNSUPPORTED = "unsupported"  # the caller asked this backend for a capability it does not have
+
+
+_KIND_CATEGORIES = {
+    "auth": CredentialFailureCategory.AUTH,
+    "timeout": CredentialFailureCategory.TIMEOUT,
+    "transport": CredentialFailureCategory.TRANSPORT,
+}
+
+
+class UnsupportedCredentialCapability(Exception):
+    """A caller requested a credential capability the installation's backend does not provide.
+
+    A programming error in the caller's capability selection (for example a Google-only token requested on an
+    AWS installation), raised before any provider request. The message names the backend and capability only.
+    """
+
+    def __init__(self, backend: str, capability: str) -> None:
+        super().__init__(f"The {backend} credentials provider does not support {capability}.")
+        self.backend = backend
+        self.capability = capability
+
+
+class CredentialAcquisitionError(Exception):
+    """Credentials could not be acquired within budget. Carries only a safe category, never provider text."""
+
+    def __init__(self, category: CredentialFailureCategory, exception_type: str | None = None) -> None:
+        super().__init__(f"Credential acquisition failed ({category.value}).")
+        self.category = category
+        self.exception_type = exception_type
+
 
 # Sentinel for load_credentials(impersonate_target=...): "derive the target from
 # config" (the default), as distinct from an explicit None (no impersonation) or
@@ -81,3 +131,14 @@ class CredentialsProvider(ABC):
         ``"transport"`` (could not reach the token service), or ``None`` when ``exc`` is not a
         credential-library failure.
         """
+
+    def failure_category(self, exc: BaseException) -> CredentialFailureCategory | None:
+        """The internal category of ``exc``, or None when it is not a credential or permission failure."""
+        if isinstance(exc, UnsupportedCredentialCapability):
+            return CredentialFailureCategory.UNSUPPORTED
+        if isinstance(exc, CredentialAcquisitionError):
+            return exc.category
+        if self.is_permission_denied(exc):
+            return CredentialFailureCategory.DENIED
+        kind = self.credential_failure_kind(exc)
+        return _KIND_CATEGORIES.get(kind) if kind else None

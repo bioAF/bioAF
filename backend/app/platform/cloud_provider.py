@@ -25,9 +25,15 @@ GCP install (it returns exactly what the factories pick today).
 
 from __future__ import annotations
 
+import logging
+from dataclasses import dataclass
+from typing import Literal
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.platform.platform_config_service import PlatformConfigService
+
+logger = logging.getLogger("bioaf.cloud_provider")
 
 # The single authoritative platform_config key for cloud identity.
 CLOUD_PROVIDER_KEY = "cloud_provider"
@@ -149,43 +155,101 @@ async def resolve_backend(session: AsyncSession, seam: str) -> str:
     return resolve(cloud_provider, seam, override)
 
 
-# --- Resolved-backend cache (for sessionless call sites) ----------------------
+# --- Installation identity and the resolved-backend cache -------------------------
 #
 # cloud_provider is immutable for the life of the install, so each seam's backend
-# can be resolved once at startup and cached. The registry loads this cache during
-# adapter init (where a DB session exists, after cloud_provider is persisted); the
-# factory call sites that have no session in scope (the secrets provider is built
-# pre-DB; the billing / iam / messaging providers are created on-demand with only
-# credentials available) then read their backend synchronously via backend_for.
+# can be resolved once at startup and cached. The startup ``cloud_identity`` step
+# loads it right after the schema gate (and the registry reloads it during adapter
+# init), so sessionless factory call sites (secrets, billing, iam, messaging,
+# log_sink) read their backend synchronously via backend_for.
+#
+# Precedence: a stored cloud_provider row; else the optional BIOAF_CLOUD_PROVIDER
+# bootstrap setting; else the GCP compatibility default. Before the database (an
+# unloaded cache) the bootstrap value, when set, is honored so a known AWS install
+# is never silently treated as GCP.
+
+IdentitySource = Literal["persisted", "bootstrap", "default"]
+
+
+@dataclass(frozen=True)
+class InstallationIdentity:
+    """Which cloud this installation is, and where that answer came from. Holds no credential material."""
+
+    cloud: str
+    source: IdentitySource
+    # The optional bootstrap value as configured, kept for diagnostics when it differs from the stored cloud.
+    bootstrap_cloud: str | None = None
+
+
 _resolved_backends: dict[str, str] = {}
+_resolved_identity: InstallationIdentity | None = None
 
 
-async def load_resolved_backends(session: AsyncSession) -> None:
-    """Resolve and cache every seam's backend (called once at adapter init).
+def bootstrap_cloud() -> str | None:
+    """The optional BIOAF_CLOUD_PROVIDER value (already validated by settings), or None when unset."""
+    from app.config import settings
 
-    Reads ``cloud_provider`` and all per-seam overrides in one query, then applies
-    the pure policy per seam. An invalid override raises here, so a bad config
-    fails closed at startup rather than at first use.
-    """
-    global _resolved_backends
-    keys = [CLOUD_PROVIDER_KEY] + [f"{seam}_backend" for seam in SEAMS]
-    cfg = await PlatformConfigService.get_many(session, keys)
-    cloud_provider = cfg.get(CLOUD_PROVIDER_KEY) or DEFAULT_CLOUD_PROVIDER
-    _resolved_backends = {seam: resolve(cloud_provider, seam, cfg.get(f"{seam}_backend")) for seam in SEAMS}
+    value = getattr(settings, "cloud_provider", "") or ""
+    return value if value in POLICY else None
+
+
+def _identity_from(stored: str | None) -> InstallationIdentity:
+    bootstrap = bootstrap_cloud()
+    if stored:
+        _require_cloud(stored)
+        return InstallationIdentity(stored, "persisted", bootstrap)
+    if bootstrap:
+        return InstallationIdentity(bootstrap, "bootstrap", bootstrap)
+    return InstallationIdentity(DEFAULT_CLOUD_PROVIDER, "default", None)
+
+
+def installation_identity() -> InstallationIdentity:
+    """The resolved identity once loaded; before that, the bootstrap value or the GCP default."""
+    return _resolved_identity or _identity_from(None)
 
 
 def backend_for(seam: str) -> str:
     """Synchronously read a seam's resolved backend (cached at startup).
 
-    Falls back to the gcp policy default when the cache is unloaded (pre-DB
-    bootstrap, local dev, or tests that never call ``load_resolved_backends``), so
-    call sites behave exactly as before on GCP.
+    Before the cache loads (pre-DB bootstrap, local dev, or tests that never call
+    ``load_resolved_backends``) it falls back to the bootstrap cloud's policy when
+    BIOAF_CLOUD_PROVIDER is set, else the gcp policy default, so call sites behave
+    exactly as before on GCP.
     """
     _require_seam(seam)
-    return _resolved_backends.get(seam, POLICY[DEFAULT_CLOUD_PROVIDER][seam])
+    if seam in _resolved_backends:
+        return _resolved_backends[seam]
+    return POLICY[installation_identity().cloud][seam]
 
 
 def reset_resolved_backends() -> None:
-    """Clear the resolved-backend cache (registry reset / test isolation)."""
-    global _resolved_backends
+    """Clear the resolved identity and backend cache (registry reset, lifespan unwind, test isolation)."""
+    global _resolved_backends, _resolved_identity
     _resolved_backends = {}
+    _resolved_identity = None
+
+
+async def load_resolved_backends(session: AsyncSession) -> None:
+    """Resolve the identity and every seam's backend, then publish both at once.
+
+    Reads ``cloud_provider`` and all per-seam overrides in one query, then applies
+    the pure policy per seam. An invalid stored cloud or override raises here, so a
+    bad config fails closed at startup rather than at first use, and nothing is
+    published on failure: an earlier successful resolution stays as it was.
+    """
+    global _resolved_backends, _resolved_identity
+    keys = [CLOUD_PROVIDER_KEY] + [f"{seam}_backend" for seam in SEAMS]
+    cfg = await PlatformConfigService.get_many(session, keys)
+    identity = _identity_from(cfg.get(CLOUD_PROVIDER_KEY) or None)
+    backends = {seam: resolve(identity.cloud, seam, cfg.get(f"{seam}_backend")) for seam in SEAMS}
+    if identity.source == "persisted" and identity.bootstrap_cloud and identity.bootstrap_cloud != identity.cloud:
+        # Both values are non-secret cloud names. The stored value is authoritative; the operator reconciles the
+        # host setting (docker/.env) when it is stale.
+        logger.warning(
+            "BIOAF_CLOUD_PROVIDER=%s differs from the stored cloud_provider=%s; using the stored value. "
+            "Correct or remove BIOAF_CLOUD_PROVIDER in docker/.env.",
+            identity.bootstrap_cloud,
+            identity.cloud,
+        )
+    _resolved_backends = backends
+    _resolved_identity = identity
