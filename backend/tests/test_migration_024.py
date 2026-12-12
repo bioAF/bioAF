@@ -13,21 +13,7 @@ from app.services.bootstrap_roles import seed_builtin_roles
 
 @pytest.mark.asyncio
 async def test_migration_seeds_storage_platform_config_keys(session):
-    """Migration 024 inserts storage-related platform_config keys."""
-    await session.execute(
-        text("""
-        INSERT INTO platform_config (key, value) VALUES
-            ('storage_deployed', 'false'),
-            ('ingest_bucket_name', 'null'),
-            ('raw_bucket_name', 'null'),
-            ('working_bucket_name', 'null'),
-            ('results_bucket_name', 'null'),
-            ('config_backups_bucket_name', 'null')
-        ON CONFLICT (key) DO NOTHING
-        """)
-    )
-    await session.commit()
-
+    """The migrated schema holds migration 024's storage keys at their defaults; nothing inserts them here."""
     rows = (
         await session.execute(
             text(
@@ -35,19 +21,19 @@ async def test_migration_seeds_storage_platform_config_keys(session):
                 "WHERE key IN ("
                 "  'storage_deployed', 'ingest_bucket_name', 'raw_bucket_name',"
                 "  'working_bucket_name', 'results_bucket_name', 'config_backups_bucket_name'"
-                ") ORDER BY key"
+                ")"
             )
         )
     ).fetchall()
 
-    config = {r[0]: r[1] for r in rows}
-    assert len(config) == 6
-    assert config["storage_deployed"] == "false"
-    assert config["ingest_bucket_name"] == "null"
-    assert config["raw_bucket_name"] == "null"
-    assert config["working_bucket_name"] == "null"
-    assert config["results_bucket_name"] == "null"
-    assert config["config_backups_bucket_name"] == "null"
+    assert sorted(rows) == [
+        ("config_backups_bucket_name", "null"),
+        ("ingest_bucket_name", "null"),
+        ("raw_bucket_name", "null"),
+        ("results_bucket_name", "null"),
+        ("storage_deployed", "false"),
+        ("working_bucket_name", "null"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -123,7 +109,11 @@ async def test_migration_adds_experiment_id_to_files(session):
 async def test_migration_experiment_id_index_exists(session):
     """Migration 024 creates idx_files_experiment_id index."""
     result = await session.execute(
-        text("SELECT indexname FROM pg_indexes WHERE tablename = 'files' AND indexname = 'idx_files_experiment_id'")
+        text(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema()"
+            " AND tablename = 'files' AND indexname = 'idx_files_experiment_id'"
+        )
     )
     row = result.fetchone()
     assert row is not None, "Index idx_files_experiment_id should exist on files table"
+    assert "(experiment_id)" in row[0]

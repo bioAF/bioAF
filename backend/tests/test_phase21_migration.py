@@ -1,56 +1,68 @@
-"""Tests for Phase 21 migration - auto-ingest platform_config keys."""
+"""Migration 027 (Phase 21) seeds the auto-ingest platform_config keys.
+
+The test schema is built by the real migration chain, so the assertions read what production's
+upgrade left: a missing or wrong seed fails here, and nothing in the test inserts it first.
+Idempotency is proven by running the migration's own ``upgrade()`` again on the migrated schema.
+That upgrade only executes SQL, so its ``op`` is bound to the test's connection: the statements
+run are the migration's own, and the file keeps the migrated schema's rollback route.
+"""
+
+import importlib.util
+from pathlib import Path
 
 import pytest
 from sqlalchemy import text
 
+MIGRATION = Path(__file__).resolve().parent.parent / "alembic" / "versions" / "027_phase21_auto_ingest_pubsub.py"
 
-@pytest.mark.asyncio
-async def test_platform_config_pubsub_keys_exist(session):
-    """Phase 21 platform_config keys exist with correct defaults after migration SQL runs."""
-    # Simulate the migration inserting keys
-    await session.execute(
-        text("""
-        INSERT INTO platform_config (key, value) VALUES
-            ('pubsub_topic_name', 'null'),
-            ('pubsub_subscription_name', 'null'),
-            ('auto_ingest_enabled', 'false'),
-            ('ingest_cleanup_policy', 'delete_after_copy')
-        ON CONFLICT (key) DO NOTHING
-    """)
-    )
-    await session.commit()
+EXPECTED = {
+    "pubsub_topic_name": "null",
+    "pubsub_subscription_name": "null",
+    "auto_ingest_enabled": "false",
+    "ingest_cleanup_policy": "delete_after_copy",
+}
 
-    expected = {
-        "pubsub_topic_name": "null",
-        "pubsub_subscription_name": "null",
-        "auto_ingest_enabled": "false",
-        "ingest_cleanup_policy": "delete_after_copy",
-    }
+
+async def _seeded(session) -> dict[str, list[str]]:
     result = await session.execute(
-        text("SELECT key, value FROM platform_config WHERE key = ANY(:keys)").bindparams(keys=list(expected.keys()))
+        text("SELECT key, value FROM platform_config WHERE key = ANY(:keys)").bindparams(keys=list(EXPECTED))
     )
-    rows = {r[0]: r[1] for r in result.fetchall()}
-    for key, default_value in expected.items():
-        assert key in rows, f"platform_config key '{key}' is missing"
-        assert rows[key] == default_value, f"platform_config['{key}'] expected '{default_value}', got '{rows[key]}'"
+    rows: dict[str, list[str]] = {}
+    for key, value in result.fetchall():
+        rows.setdefault(key, []).append(value)
+    return rows
+
+
+class _ExecuteOnly:
+    """The one operation migration 027 uses, run on the given connection."""
+
+    def __init__(self, connection) -> None:
+        self._connection = connection
+
+    def execute(self, sql: str) -> None:
+        self._connection.execute(text(sql))
+
+
+def _rerun_upgrade(sync_session) -> None:
+    spec = importlib.util.spec_from_file_location("migration_027", MIGRATION)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.op = _ExecuteOnly(sync_session.connection())
+    module.upgrade()
 
 
 @pytest.mark.asyncio
-async def test_platform_config_pubsub_keys_idempotent(session):
-    """Running the migration SQL twice does not error (ON CONFLICT DO NOTHING)."""
-    sql = text("""
-        INSERT INTO platform_config (key, value) VALUES
-            ('pubsub_topic_name', 'null'),
-            ('pubsub_subscription_name', 'null'),
-            ('auto_ingest_enabled', 'false'),
-            ('ingest_cleanup_policy', 'delete_after_copy')
-        ON CONFLICT (key) DO NOTHING
-    """)
-    await session.execute(sql)
-    await session.commit()
-    # Run again - should not raise
-    await session.execute(sql)
-    await session.commit()
+async def test_the_migrated_schema_has_the_auto_ingest_keys_with_their_defaults(session):
+    assert await _seeded(session) == {key: [value] for key, value in EXPECTED.items()}
 
-    result = await session.execute(text("SELECT count(*) FROM platform_config WHERE key = 'auto_ingest_enabled'"))
-    assert result.scalar() == 1
+
+@pytest.mark.asyncio
+async def test_rerunning_the_migration_keeps_one_row_per_key_and_an_operator_value(session):
+    await session.execute(text("UPDATE platform_config SET value = 'true' WHERE key = 'auto_ingest_enabled'"))
+    await session.run_sync(_rerun_upgrade)
+    await session.run_sync(_rerun_upgrade)
+
+    assert await _seeded(session) == {
+        **{key: [value] for key, value in EXPECTED.items()},
+        "auto_ingest_enabled": ["true"],
+    }
