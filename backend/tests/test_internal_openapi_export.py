@@ -8,6 +8,7 @@ its own public schema and is not part of this one; production still serves neith
 the main schema over HTTP (test_openapi_exposure.py).
 """
 
+import copy
 import json
 import os
 import socket
@@ -41,6 +42,18 @@ def _export_in_subprocess(tmp_path: Path, name: str) -> bytes:
         timeout=120,
     )
     return out.read_bytes()
+
+
+@pytest.fixture(scope="module")
+def _exported() -> dict:
+    """One in-process export, shared read-only by the pure comparison and serialization cases."""
+    return export_openapi.build_schema()
+
+
+@pytest.fixture
+def exported(_exported) -> dict:
+    """A private copy of the shared export: a case may change it without touching the others."""
+    return copy.deepcopy(_exported)
 
 
 def test_the_artifact_is_the_default_output_and_is_not_served():
@@ -83,29 +96,24 @@ def _run_cli(cwd: Path, env: dict, out: Path) -> subprocess.CompletedProcess:
 _SPELLINGS = {"upper": str.upper, "lower": str.lower, "mixed": lambda k: "Bioaf_" + k[len("BIOAF_") :].title()}
 
 
-@pytest.mark.parametrize("spelling", sorted(_SPELLINGS))
-def test_inherited_bioaf_settings_cannot_break_or_change_the_export(tmp_path, spelling):
-    hostile = {_SPELLINGS[spelling](k): v for k, v in _HOSTILE.items()}
+def test_inherited_bioaf_settings_in_any_spelling_cannot_break_or_change_the_export(tmp_path):
+    # Variable names are case-sensitive in the process environment, so every spelling coexists in
+    # one run; the isolation drops each, and any one that survived would be read and fail the export.
+    hostile = {spell(k): v for spell in _SPELLINGS.values() for k, v in _HOSTILE.items()}
+    assert len(hostile) == len(_SPELLINGS) * len(_HOSTILE)
     out = tmp_path / "schema.json"
     result = _run_cli(BACKEND, {**_clean_env(), **hostile}, out)
     assert result.returncode == 0, result.stderr[-2000:]
     assert out.read_bytes() == ARTIFACT.read_bytes()
 
 
-def test_a_dotenv_in_the_working_directory_cannot_break_or_change_the_export(tmp_path):
+def test_a_dotenv_where_the_command_runs_cannot_change_the_export_and_a_relative_output_lands_there(tmp_path):
     workdir = tmp_path / "elsewhere"
     workdir.mkdir()
     (workdir / ".env").write_text("".join(f"{k}={v}\n" for k, v in _HOSTILE.items()))
-    out = tmp_path / "schema.json"
-    result = _run_cli(workdir, {**_clean_env(), "PYTHONPATH": str(BACKEND)}, out)
+    result = _run_cli(workdir, {**_clean_env(), "PYTHONPATH": str(BACKEND)}, Path("nested/schema.json"))
     assert result.returncode == 0, result.stderr[-2000:]
-    assert out.read_bytes() == ARTIFACT.read_bytes()
-
-
-def test_a_relative_output_path_is_relative_to_where_the_command_ran(tmp_path):
-    result = _run_cli(tmp_path, {**_clean_env(), "PYTHONPATH": str(BACKEND)}, Path("nested/schema.json"))
-    assert result.returncode == 0, result.stderr[-2000:]
-    assert (tmp_path / "nested" / "schema.json").read_bytes() == ARTIFACT.read_bytes()
+    assert (workdir / "nested" / "schema.json").read_bytes() == ARTIFACT.read_bytes()
 
 
 def test_the_export_does_not_start_the_app_open_a_connection_or_use_the_network(monkeypatch):
@@ -132,11 +140,11 @@ def test_the_export_does_not_start_the_app_open_a_connection_or_use_the_network(
     assert entered == []
 
 
-def test_volatile_metadata_is_normalized_and_nothing_else_is_dropped():
+def test_volatile_metadata_is_normalized_and_nothing_else_is_dropped(exported):
     from app.main import create_app
 
     raw = create_app().openapi()
-    schema = export_openapi.build_schema()
+    schema = exported
     assert schema["info"]["version"] == export_openapi.NORMALIZED_VERSION
     assert {**schema, "info": raw["info"]} == raw
 
@@ -156,9 +164,9 @@ def test_the_artifact_holds_no_synthetic_or_environment_secret():
             assert os.environ[key] not in text
 
 
-def test_check_mode_passes_on_a_match_and_fails_on_drift_without_rewriting(tmp_path, capsys):
+def test_check_mode_passes_on_a_match_and_fails_on_drift_without_rewriting(tmp_path, capsys, exported):
     current = tmp_path / "current.json"
-    current.write_text(export_openapi.render(export_openapi.build_schema()))
+    current.write_text(export_openapi.render(exported))
     assert export_openapi.main(["--check", "--output", str(current)]) == 0
 
     drifted = json.loads(current.read_text())
@@ -176,8 +184,8 @@ def test_check_mode_passes_on_a_match_and_fails_on_drift_without_rewriting(tmp_p
 
 
 @pytest.mark.parametrize("change", ["field_added", "required_dropped", "nullability_changed"])
-def test_a_schema_change_is_drift(change):
-    schema = export_openapi.build_schema()
+def test_a_schema_change_is_drift(change, exported):
+    schema = exported
     reviewer = schema["components"]["schemas"]["PipelineRunReviewResponse"]
     if change == "field_added":
         reviewer["properties"]["extra"] = {"type": "string", "title": "Extra"}
