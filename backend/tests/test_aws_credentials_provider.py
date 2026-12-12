@@ -68,6 +68,8 @@ class _Imds(http.server.BaseHTTPRequestHandler):
             return self._reply(404, b"")
         if self.path.rstrip("/").endswith("security-credentials") or self.path.endswith("-extended/"):
             return self._reply(200, ROLE.encode())
+        if st.get("error_body"):
+            return self._reply(200, json.dumps(st["error_body"]).encode())
         with st["lock"]:
             st["generation"] += 1
             generation = st["generation"]
@@ -257,6 +259,21 @@ async def test_acquisition_is_bounded_when_metadata_hangs(monkeypatch, isolated_
         # IMDSv2 only: a failed token request is not followed by an unauthenticated IMDSv1 credentials read.
         assert state["generation"] == 0
     assert caught.value.category in {CredentialFailureCategory.UNAVAILABLE, CredentialFailureCategory.TIMEOUT}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_refresh_response_never_reaches_errors_or_logs(monkeypatch, isolated_aws_env, caplog):
+    import logging
+
+    with fake_imds(monkeypatch) as state, caplog.at_level(logging.DEBUG, logger="bioaf"):
+        state["error_body"] = {"Code": "AssumeRoleUnauthorizedAccess", "Message": "SYNTH-SECRET-IMDS-CANARY"}
+        with pytest.raises(CredentialAcquisitionError) as caught:
+            await AwsCredentialsProvider().acquire({})
+    assert caught.value.category is CredentialFailureCategory.UNAVAILABLE
+    assert "SYNTH-SECRET" not in str(caught.value)
+    assert "SYNTH-SECRET" not in caplog.text
+    # Raised "from None": no chained provider exception carries the response onward either.
+    assert caught.value.__cause__ is None
 
 
 def test_fixed_budgets_are_the_plan_values():
