@@ -21,6 +21,14 @@ from tests.support import isolation_inventory as inv
 
 TESTS_DIR = Path(__file__).resolve().parent
 
+
+@pytest.fixture(scope="module")
+def repository_inventory() -> dict[str, inv.Entry]:
+    """The classifier's view of the repository's test files, built once per test process.
+
+    Only the read-only repository checks share it; the synthetic classifier cases build their own."""
+    return inv.build(TESTS_DIR)
+
 CONFTEST = """
 import pytest_asyncio
 
@@ -137,10 +145,10 @@ def test_the_plans_seed_files_are_real_commit_in_the_repository():
 # --- the committed inventory ---------------------------------------------------------
 
 
-def test_the_committed_inventory_never_routes_a_file_less_isolated_than_its_evidence():
+def test_the_committed_inventory_never_routes_a_file_less_isolated_than_its_evidence(repository_inventory):
     """A listed file that gained real-commit or schema evidence must be re-reviewed before it moves."""
     recorded = json.loads((TESTS_DIR / "isolation_inventory.json").read_text())["files"]
-    current = inv.build(TESTS_DIR)
+    current = repository_inventory
     rank = {"no_database": 0, "single_connection": 1, "real_commit": 2, "schema": 3, "unclassified": 3}
     regressions = [
         (name, entry["category"], current[name].category)
@@ -164,10 +172,10 @@ def test_every_top_level_test_file_is_in_the_committed_inventory():
     assert unlisted == [], "regenerate with `python -m tests.support.isolation_inventory --write` and review"
 
 
-def test_the_committed_inventory_matches_the_classifier():
+def test_the_committed_inventory_matches_the_classifier(repository_inventory):
     """The recorded category is the one the classifier gives today, in either direction."""
     recorded = json.loads((TESTS_DIR / "isolation_inventory.json").read_text())["files"]
-    current = inv.build(TESTS_DIR)
+    current = repository_inventory
     drift = sorted(
         (name, entry["category"], current[name].category)
         for name, entry in recorded.items()
