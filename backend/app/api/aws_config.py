@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # where boto3 lives) rather than the submodule. The BAL layering guard scans the
 # service layer for a lowercase CLI shell token, and a submodule import of the
 # AWS validation provider would trip it as a false positive.
-from app.adapters.validation import validate_aws_credentials
+from app.adapters.validation import validate_aws_credentials_bounded
 from app.api.dependencies import require_permission
 from app.database import get_session
 from app.platform.platform_config_service import PlatformConfigService
@@ -121,7 +121,8 @@ async def validate_aws_config(
     user_id = int(current_user["sub"])
     config = await _read_config(session)
 
-    result = validate_aws_credentials(
+    # Off the event loop and within the validation budget; failures are classified, never raw provider text.
+    result = await validate_aws_credentials_bounded(
         account_id=config.get("aws_account_id") or None,
         region=config.get("aws_region") or None,
     )

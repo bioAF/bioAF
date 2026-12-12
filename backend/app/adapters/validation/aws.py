@@ -13,22 +13,91 @@ We verify that the credentials resolve (STS GetCallerIdentity), that the live
 account matches the configured account, and that a region is set: enough to
 prove the app's ambient-credential S3 / Terraform path will authenticate before
 a deploy.
+
+The STS client comes from the AWS credentials provider, so validation and the
+service calls resolve the same credential authority with the same bounded
+timeouts and retries. A failure is reported with a fixed, category-specific
+message and next step, never the provider's exception text (which is neither
+safe to show nor safe to store in ``aws_validation_status``).
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
+
+from app.adapters.credentials.aws import AwsCredentialBudgets, AwsCredentialsProvider
+from app.adapters.credentials.base import CredentialFailureCategory
 from app.schemas.aws_config import AwsValidationCheck, AwsValidationResult
+
+logger = logging.getLogger("bioaf.validation.aws")
+
+# STS validation including credential acquisition (plan step 05: 20 seconds).
+_VALIDATION_SECONDS = AwsCredentialBudgets().validation_seconds
+
+_PREFIX = "Could not resolve AWS credentials"
+_FAILURE_MESSAGES = {
+    CredentialFailureCategory.UNAVAILABLE: (
+        f"{_PREFIX}: no credentials were available from the instance profile. Check that the bioaf-app instance "
+        "profile is attached to this VM and that the instance metadata service (IMDSv2) is reachable, then validate "
+        "again."
+    ),
+    CredentialFailureCategory.AUTH: (
+        f"{_PREFIX}: AWS rejected the credentials or they have expired. Check the bioaf-app instance profile, then "
+        "validate again."
+    ),
+    CredentialFailureCategory.DENIED: (
+        f"{_PREFIX}: AWS denied sts:GetCallerIdentity for this principal. Check the bioaf-app role's policies and "
+        "permission boundary."
+    ),
+    CredentialFailureCategory.TIMEOUT: (
+        f"{_PREFIX}: the request to AWS STS timed out. Check this VM's outbound network access, then validate again."
+    ),
+    CredentialFailureCategory.TRANSPORT: (
+        f"{_PREFIX}: could not reach AWS STS. Check this VM's outbound network access and DNS, then validate again."
+    ),
+}
 
 
 def _get_sts_client(region: str | None):
-    """Build an STS client from the ambient credential chain.
+    """Build an STS client from the AWS credentials provider (the bounded standard chain).
 
-    Lazily imports boto3 (mirrors the S3 storage adapter) and is the single seam
-    tests patch to inject a fake STS client.
+    The single seam tests patch to inject a fake STS client.
     """
-    import boto3
+    return AwsCredentialsProvider().client("sts", region)
 
-    return boto3.client("sts", region_name=region or None)
+
+def _failure_message(exc: BaseException) -> str:
+    category = AwsCredentialsProvider().failure_category(exc)
+    logger.warning(
+        "AWS credential validation failed: category=%s exception_type=%s",
+        category.value if category else "unexpected",
+        type(exc).__name__,
+    )
+    if category in _FAILURE_MESSAGES:
+        return _FAILURE_MESSAGES[category]
+    return f"{_PREFIX} (unexpected {type(exc).__name__}). Check the backend logs, then validate again."
+
+
+def _failed(message: str) -> AwsValidationResult:
+    return AwsValidationResult(
+        passed=False, checks=[AwsValidationCheck(name="credentials", passed=False, message=message)]
+    )
+
+
+async def validate_aws_credentials_bounded(*, account_id: str | None, region: str | None) -> AwsValidationResult:
+    """``validate_aws_credentials`` off the event loop, within the 20-second validation budget.
+
+    The worker is itself bounded (metadata, connect and read timeouts, two attempts), so a wait abandoned at the
+    budget does not leave unbounded work behind.
+    """
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(validate_aws_credentials, account_id=account_id, region=region), _VALIDATION_SECONDS
+        )
+    except TimeoutError:
+        logger.warning("AWS credential validation failed: category=timeout exception_type=budget")
+        return _failed(_FAILURE_MESSAGES[CredentialFailureCategory.TIMEOUT])
 
 
 def validate_aws_credentials(*, account_id: str | None, region: str | None) -> AwsValidationResult:
@@ -38,15 +107,8 @@ def validate_aws_credentials(*, account_id: str | None, region: str | None) -> A
     # Check 1: credentials resolve via the ambient chain (instance profile).
     try:
         identity = _get_sts_client(region).get_caller_identity()
-    except Exception as exc:  # boto3/botocore raise many types; treat all as "no creds"
-        checks.append(
-            AwsValidationCheck(
-                name="credentials",
-                passed=False,
-                message=f"Could not resolve AWS credentials: {exc}",
-            )
-        )
-        return AwsValidationResult(passed=False, checks=checks)
+    except Exception as exc:  # boto3/botocore raise many types; classified, never echoed
+        return _failed(_failure_message(exc))
 
     caller_account = identity.get("Account")
     caller_arn = identity.get("Arn", "")
