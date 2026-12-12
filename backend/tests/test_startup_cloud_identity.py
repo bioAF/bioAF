@@ -120,3 +120,20 @@ async def test_bootstrap_mirror_never_overwrites_stored_account_or_region(
         await startup.run_steps(_steps_through("cloud_logging"), ctx)
     stored = await PlatformConfigService.get_many(session, ["aws_account_id", "aws_region"])
     assert stored == {"aws_account_id": "111111111111", "aws_region": "eu-west-1"}
+
+
+async def test_bootstrap_cloud_wins_over_host_detection_and_is_reported(session, db_engine, monkeypatch, caplog):
+    """The intended cloud (BIOAF_CLOUD_PROVIDER) beats the metal detected; the mismatch is a safe diagnostic only."""
+    import logging
+
+    from app.services import bootstrap_metadata as bm
+
+    monkeypatch.setattr(bm, "_read_metadata_attribute", lambda url=None: None)
+    monkeypatch.setattr(bm, "_detect_cloud_provider", lambda: "gcp")
+    monkeypatch.setattr(settings, "cloud_provider", "aws")
+    with caplog.at_level(logging.WARNING, logger="bioaf.bootstrap_metadata"):
+        async with _lifespan(db_engine) as ctx:
+            await startup.run_steps(_steps_through("cloud_identity"), ctx)
+            assert cp.installation_identity().cloud == "aws"
+    assert await PlatformConfigService.get(session, "cloud_provider") == "aws"
+    assert "mismatch" in caplog.text
