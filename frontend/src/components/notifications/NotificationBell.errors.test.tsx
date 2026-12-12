@@ -10,8 +10,11 @@
  * The bell's button also had no accessible name at all, so a screen-reader user
  * had neither the count nor the fact that it is unknown.
  */
-import { render, screen, waitFor, fireEvent } from "@/testing/renderWithProviders";
+import { render, screen, waitFor, fireEvent, act } from "@/testing/renderWithProviders";
 import { NotificationBell } from "./NotificationBell";
+
+// A listed notification navigates on click, so its item needs a router.
+jest.mock("next/navigation", () => ({ useRouter: () => ({ push: jest.fn() }) }));
 
 jest.mock("@/lib/api", () => ({
   ...jest.requireActual("@/lib/api"),
@@ -75,5 +78,68 @@ test("the dropdown reports a failed list instead of claiming there are none", as
   await waitFor(() =>
     expect(screen.getByTestId("notifications-load-failed")).toBeInTheDocument(),
   );
+  expect(screen.queryByText(/^No notifications$/)).not.toBeInTheDocument();
+});
+
+test("a count that failed is replaced by the real count on the next read", async () => {
+  jest.useFakeTimers();
+  try {
+    let backendUp = false;
+    mockGet.mockImplementation(() =>
+      backendUp ? Promise.resolve({ count: 3 }) : Promise.reject(new Error("boom")),
+    );
+    render(<NotificationBell />);
+    await waitFor(() =>
+      expect(screen.getByTestId("notification-count-unknown")).toBeInTheDocument(),
+    );
+
+    backendUp = true;
+    await act(async () => {
+      jest.advanceTimersByTime(30000);
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /3 unread/i })).toBeInTheDocument(),
+    );
+    expect(screen.getByText("3")).toBeInTheDocument();
+    expect(screen.queryByTestId("notification-count-unknown")).not.toBeInTheDocument();
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("Retry in the dropdown after a failed list shows the real notifications", async () => {
+  let backendUp = false;
+  mockGet.mockImplementation((url: string) => {
+    if (url.includes("unread-count")) return Promise.resolve({ count: 1 });
+    return backendUp
+      ? Promise.resolve({
+          notifications: [
+            {
+              id: 1,
+              event_type: "pipeline.completed",
+              title: "Pipeline 'scrnaseq' completed",
+              message: "Run 42 finished",
+              severity: "info",
+              read: false,
+              created_at: new Date().toISOString(),
+              metadata_json: {},
+            },
+          ],
+        })
+      : Promise.reject(new Error("boom"));
+  });
+  render(<NotificationBell />);
+  await waitFor(() => expect(mockGet).toHaveBeenCalled());
+  fireEvent.click(screen.getByRole("button", { name: /notification/i }));
+  await waitFor(() =>
+    expect(screen.getByTestId("notifications-load-failed")).toBeInTheDocument(),
+  );
+
+  backendUp = true;
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+  expect(await screen.findByText("Pipeline 'scrnaseq' completed")).toBeInTheDocument();
+  expect(screen.queryByTestId("notifications-load-failed")).not.toBeInTheDocument();
   expect(screen.queryByText(/^No notifications$/)).not.toBeInTheDocument();
 });
