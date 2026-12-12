@@ -28,7 +28,15 @@ from cryptography.fernet import Fernet
 
 from tests.support import historical_runner as runner
 from tests.support import releases
-from tests.support.case_db import CaseDatabase, case_database, code_head, pg_bin_dir, plain
+from tests.support.case_db import (
+    CaseDatabase,
+    ReleaseTemplates,
+    case_database,
+    code_head,
+    pg_bin_dir,
+    plain,
+    require_createdb,
+)
 
 ENTRYPOINT_RUN = ("-m", "app.schema_upgrade", "run")
 
@@ -96,12 +104,26 @@ def _dumps(case: CaseDatabase) -> list:
     return sorted(case.backups.glob("*.dump")) if case.backups.exists() else []
 
 
+@pytest.fixture(scope="module")
+def release_templates():
+    """The previous release, built by its own migrations once per worker process (tests/support/case_db.py)."""
+    require_createdb()
+    cache = ReleaseTemplates()
+    yield cache
+    cache.close()
+
+
 @pytest.fixture
-def released(case_db):
+def released(release_templates):
+    """A database of its own at the previous release, cloned from the worker's template, then populated."""
     release = _previous_release()
-    runner.build(release["commit"], release["head"], case_db.url)
-    asyncio.run(_populate(case_db))
-    return case_db, release
+    case = CaseDatabase()
+    release_templates.create_case(case, release["commit"], release["head"])
+    try:
+        asyncio.run(_populate(case))
+        yield case, release
+    finally:
+        asyncio.run(case.drop())
 
 
 def test_an_upgrade_backs_up_verifies_migrates_and_records(released):
