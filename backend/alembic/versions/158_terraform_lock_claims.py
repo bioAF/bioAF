@@ -47,7 +47,9 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
         sa.Column("settled_at", sa.DateTime(timezone=True), nullable=True),
-        sa.CheckConstraint("status IN ('preparing', 'claiming', 'held', 'settled')", name="ck_terraform_lock_claims_status"),
+        sa.CheckConstraint(
+            "status IN ('preparing', 'claiming', 'held', 'settled')", name="ck_terraform_lock_claims_status"
+        ),
         sa.CheckConstraint("command IN ('plan', 'apply', 'destroy')", name="ck_terraform_lock_claims_command"),
     )
     op.create_index(

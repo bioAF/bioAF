@@ -199,13 +199,10 @@ async def test_a_reviewed_lock_is_released_through_recovery(client, admin_user, 
     [lock] = (await client.get(f"/api/v1/infrastructure/operations/{op_id}/locks", headers=_auth(admin_token))).json()[
         "locks"
     ]
-    body = {
-        "reason": "left by the previous release",
-        "confirm": True,
-        "release_locks": [{"module": "compute", "version": lock["observed"]["version"], "lock_id": "tf-held"}],
-    }
+    reviewed = {"module": "compute", "version": lock["observed"]["version"], "lock_id": "tf-held"}
+    body = {"reason": "left by the previous release", "confirm": True, "release_locks": [reviewed]}
 
-    stale = {**body, "release_locks": [{**body["release_locks"][0], "version": "local:0:0:0:0"}]}
+    stale = {**body, "release_locks": [{**reviewed, "version": "local:0:0:0:0"}]}
     refused = await client.post(
         f"/api/v1/infrastructure/operations/{op_id}/recover", json=stale, headers=_auth(admin_token)
     )

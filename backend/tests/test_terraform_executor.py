@@ -1435,7 +1435,7 @@ async def test_abandoning_a_run_with_no_tracked_process_keeps_its_lock(session, 
     run = await TerraformExecutor.abandon_run(session, run_id, user_id)
 
     assert run.status == "failed"
-    assert "state lock was kept" in run.error_message
+    assert "state lock was kept" in (run.error_message or "")
     assert await _lock_present(terraform_state)
 
 
@@ -1564,8 +1564,8 @@ async def test_a_plan_refused_by_another_writer_s_lock_leaves_that_lock(session,
         run = await TerraformExecutor.run_plan(session, user_id, "compute")
 
     assert run.status == "failed"
-    assert "locked by another writer" in run.error_message
-    assert "someone-elses-lock" in run.error_message
+    assert "locked by another writer" in (run.error_message or "")
+    assert "someone-elses-lock" in (run.error_message or "")
     target = _lock_target()
     uri = terraform_state.store.build_uri(target.bucket, target.lock_key)
     assert (await terraform_state.store.read_current(uri, max_bytes=4096)).data == payload

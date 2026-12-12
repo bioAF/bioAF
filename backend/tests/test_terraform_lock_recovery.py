@@ -132,7 +132,7 @@ async def test_an_unresolved_lock_holds_the_outcome_and_the_slot(session, terraf
     op = await _op(session, op_id)
     assert (op.status, op.exclusive_slot, op.error_category) == ("recovery_required", 1, ops.LOCK_PENDING)
     assert op.message.startswith("Terraform reported an error.")
-    assert op.partial_effects["original_result"] == {
+    assert (op.partial_effects or {})["original_result"] == {
         "status": "failed",
         "message": "Terraform reported an error.",
         "category": "stack_error",
@@ -161,7 +161,7 @@ async def test_an_outcome_waiting_on_builds_also_waits_on_its_lock(session, terr
 
     op = await _op(session, op_id)
     assert (op.status, op.exclusive_slot, op.error_category) == ("recovery_required", 1, ops.LOCK_PENDING)
-    assert op.partial_effects["original_result"]["status"] == "succeeded"
+    assert (op.partial_effects or {})["original_result"]["status"] == "succeeded"
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +284,7 @@ async def test_a_lock_that_cannot_be_released_keeps_the_operation_in_recovery(se
     await session.commit()
 
     assert (op.status, op.exclusive_slot, op.error_category) == ("recovery_required", 1, ops.LOCK_PENDING)
-    assert "not allowed to delete the lock" in op.message
+    assert "not allowed to delete the lock" in (op.message or "")
     assert op.recovered_at is not None
     assert await _lock_present(terraform_state)
     assert (await _claim(session, claim_id)).outcome == "release_denied"
