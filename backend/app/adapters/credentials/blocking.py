@@ -29,15 +29,13 @@ class SingleFlightBlocking:
 
     def _start(self, key: Hashable, fn: Callable[[], Any]) -> asyncio.Task[Any]:
         owner = runtime.current_owner()
-        task: asyncio.Task[Any] | None = None
         if owner is not None:
-            try:
-                task = owner.spawn(asyncio.to_thread(fn), role=self.role, cancellable=False)
-            except runtime.OwnerClosed:
-                # Shutting down: still run the caller's work, tracked here rather than refused mid-request.
-                task = None
-        if task is None:
-            task = asyncio.get_running_loop().create_task(asyncio.to_thread(fn), name=f"bioaf:{self.role}")
+            # Waited for by shutdown, never cancelled (a thread cannot be). Refused (OwnerClosed) once the owner
+            # stops admitting new work.
+            task = owner.spawn(asyncio.to_thread(fn), role=self.role, cancellable=False)
+        else:
+            # No owner bound (a CLI or test): the runtime's unowned task, kept referenced in _running until it settles.
+            task = runtime.spawn(asyncio.to_thread(fn), role=self.role)
 
         def settled(done: asyncio.Task[Any]) -> None:
             if self._running.get(key) is done:

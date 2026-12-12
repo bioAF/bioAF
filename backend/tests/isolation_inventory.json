@@ -334,6 +334,13 @@
    "evidence": [],
    "route": "none"
   },
+  "test_aws_credentials_provider.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_aws_disproven_findings.py": {
    "category": "no_database",
    "evidence": [],
@@ -363,6 +370,17 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_aws_validation_sanitized.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "create_task",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_backend_sync_route.py": {
    "category": "real_commit",
@@ -747,6 +765,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cloud_identity_settings.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cloud_logging.py": {
    "category": "no_database",
    "evidence": [],
@@ -902,6 +925,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_compose_cloud_identity.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_compose_restrictions.py": {
    "category": "no_database",
    "evidence": [],
@@ -1040,6 +1068,11 @@
    "route": "committed_reset_candidate"
   },
   "test_credential_injector.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_credential_work_ownership.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -2205,6 +2238,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_google_integration_isolation.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_google_sheets_service.py": {
    "category": "no_database",
    "evidence": [],
@@ -2592,6 +2635,11 @@
     "async_session_factory"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_installation_identity.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_integrations_admin.py": {
    "category": "real_commit",
@@ -3357,6 +3405,11 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_metadata_probe_hardening.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_metadata_reads.py": {
    "category": "single_connection",
@@ -5400,6 +5453,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_sdk_log_sanitizing.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_sdr_api.py": {
    "category": "real_commit",
    "evidence": [
@@ -5749,6 +5807,15 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_startup_cloud_identity.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_startup_gate.py": {
    "category": "real_commit",

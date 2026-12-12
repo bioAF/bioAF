@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import http.client
 import logging
 import re
 import time
@@ -85,7 +84,9 @@ def _metadata_request(
             if len(body) > _METADATA_MAX_BYTES:
                 return None
             return MetadataResponse(resp.status, {k.lower(): v for k, v in resp.headers.items()}, body)
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
+    except Exception:
+        # Any failure (unreachable, refused redirect, non-2xx, malformed HTTP, timeout) means "no answer": the
+        # probe is an optional signal and its caller applies the resolution rules.
         return None
 
 
