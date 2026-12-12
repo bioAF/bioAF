@@ -10,9 +10,11 @@ proved to be bioAF's. bioAF therefore takes the lock itself for each plan, apply
 after `terraform init`. Init comes first because, for a module with no state yet, Terraform's GCS and S3
 backends create the empty state under their own short lock, which `-lock=false` does not skip.
 
-1. It records a **lock claim** in its database first (module, state bucket and key, lock key, a
-   new lock ID, and the backend container and process). The claim is committed before anything is
-   written, so a crash at any point leaves evidence of the exact lock bioAF may own.
+1. Before `terraform init`, it records a **lock claim** in its database (module, state bucket and
+   key, lock key, a new lock ID, and the backend container and process). The claim is committed
+   before anything is written, so a crash at any point, including during init, leaves evidence of the
+   module and the exact lock bioAF may own. A lock init left behind then shows in that operation's
+   lock inspection for review.
 2. It writes the backend's own lock object, in Terraform's format, only if no lock exists:
    - Google Cloud: `gs://<state bucket>/<module>/default.tflock`, created only if absent.
    - AWS: `s3://<state bucket>/<module>/terraform.tfstate.tflock`, written with `If-None-Match: *`.
@@ -26,7 +28,9 @@ backends create the empty state under their own short lock, which `-lock=false` 
    deletes an older stored version, so on a versioned bucket no older lock becomes current again.
    After a delete whose answer was lost, it reads the lock again before deciding anything.
 
-If another writer already holds the lock, bioAF runs nothing and leaves that lock alone. The error
+If another writer already holds the lock, bioAF runs nothing and leaves that lock alone. A write
+answered "already exists" whose lock carries bioAF's own claimed ID (a retried request whose first
+attempt applied) is bioAF's lock. The error
 names the lock's ID (the one `terraform force-unlock` takes), its operation and when it was taken.
 
 Foundation bootstrap uses temporary local state and takes no remote lock.
