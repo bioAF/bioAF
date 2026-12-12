@@ -102,13 +102,16 @@ async def persist_app_sa_from_metadata(session: AsyncSession) -> bool:
 
 
 def _read_explicit_cloud_provider() -> str | None:
-    """Read the installer-stamped ``bioaf_cloud_provider`` value.
+    """Read the intended cloud: the optional ``BIOAF_CLOUD_PROVIDER`` setting, else the GCE attribute.
 
-    Today this reads the GCE metadata attribute. The EC2 explicit read (user-data
-    / instance tag via IMDSv2) is stage 7c; until then EC2 installs are identified
-    by auto-detection instead, so this returning None on EC2 is expected.
+    The setting is the host-configuration handoff the installers write before first startup (validated by
+    settings, so it is ``gcp``, ``aws`` or absent); it needs no metadata access, which is how an EC2 install is
+    identified when IMDS is unavailable. Without it, the installer-stamped ``bioaf_cloud_provider`` GCE metadata
+    attribute is read; on EC2 that returns None and auto-detection applies.
     """
-    return _read_metadata_attribute(_CLOUD_PROVIDER_ATTR_URL)
+    from app.platform.cloud_provider import bootstrap_cloud
+
+    return bootstrap_cloud() or _read_metadata_attribute(_CLOUD_PROVIDER_ATTR_URL)
 
 
 def _is_gce() -> bool:
@@ -200,3 +203,25 @@ async def persist_cloud_provider(session: AsyncSession) -> bool:
     await session.commit()
     logger.info("Persisted cloud_provider=%s (explicit=%s detected=%s).", resolved, explicit, detected)
     return True
+
+
+async def persist_bootstrap_aws_target(session: AsyncSession) -> bool:
+    """Fill absent ``aws_account_id`` / ``aws_region`` rows from the optional bootstrap settings.
+
+    Fill-only: a stored value is never overwritten, so a later configuration edit or prefill write stays
+    authoritative and a stale host setting cannot undo it. Returns True when a row was written.
+    """
+    from app.config import settings
+
+    wanted = {"aws_account_id": settings.aws_account_id, "aws_region": settings.aws_region}
+    wanted = {key: value for key, value in wanted.items() if value}
+    if not wanted:
+        return False
+    stored = await PlatformConfigService.get_many(session, list(wanted))
+    missing = {key: value for key, value in wanted.items() if not stored.get(key)}
+    for key, value in missing.items():
+        await PlatformConfigService.set(session, key, value)
+    if missing:
+        await session.commit()
+        logger.info("Filled absent AWS target settings from bootstrap configuration: %s", sorted(missing))
+    return bool(missing)
