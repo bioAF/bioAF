@@ -166,3 +166,27 @@ async def test_timed_out_validation_stays_owned_and_is_not_started_twice(monkeyp
     finally:
         await _settle(release)
     assert VALIDATE_ROLE not in owner.roles()
+
+
+async def test_concurrent_callers_get_the_session_that_was_actually_resolved():
+    """Joiners of one acquisition receive the context it resolved, never a fresh unresolved session."""
+    release = threading.Event()
+    sessions: list[_BlockingSession] = []
+
+    def new_session(region=None):
+        session = _BlockingSession(release)
+        sessions.append(session)
+        return session
+
+    provider = AwsCredentialsProvider(budgets=AwsCredentialBudgets(acquisition_seconds=5))
+    provider.session = new_session  # type: ignore[method-assign]
+    first = asyncio.create_task(provider.acquire({"aws_region": "us-east-1"}))
+    second = asyncio.create_task(provider.acquire({"aws_region": "us-east-1"}))
+    await asyncio.sleep(0.05)
+    release.set()
+    contexts = await asyncio.gather(first, second)
+    resolved = [s for s in sessions if s.started]
+    assert len(resolved) == 1
+    for context in contexts:
+        assert context.session is resolved[0]
+        assert context.source == "iam-role"

@@ -144,26 +144,32 @@ class AwsCredentialsProvider(CredentialsProvider):
 
         Raises ``CredentialAcquisitionError`` with a safe category. The budget bounds the wait; the work runs owned
         and single-flight (``acquisitions``), so a wait that gives up leaves tracked work, never a second worker.
+
+        The session is created and resolved inside that shared work, and the context returned is the one it
+        resolved: callers that join an acquisition already in flight receive the same context (the same refreshable
+        session), never an unresolved session of their own labeled with another caller's result. Treat the shared
+        session as read-only: create clients from it, do not change its configuration.
         """
         region = config.get("aws_region") or None
-        session = self.session(region)
 
-        def resolve() -> str:
+        def resolve() -> AwsCredentialContext:
+            session = self.session(region)
             credentials = session.get_credentials()
             if credentials is None:
                 raise _boto_exc.NoCredentialsError()
             # Forces the fetch (or a due refresh) so availability is proven; the snapshot is discarded.
             credentials.get_frozen_credentials()
-            return str(getattr(credentials, "method", "") or "unknown")
+            return AwsCredentialContext(
+                session=session, region=region, source=str(getattr(credentials, "method", "") or "unknown")
+            )
 
         try:
-            source = await acquisitions.run(region, resolve, timeout=self.budgets.acquisition_seconds)
+            return await acquisitions.run(region, resolve, timeout=self.budgets.acquisition_seconds)
         except TimeoutError:
             raise CredentialAcquisitionError(CredentialFailureCategory.TIMEOUT) from None
         except Exception as exc:
             category = self.failure_category(exc) or CredentialFailureCategory.UNAVAILABLE
             raise CredentialAcquisitionError(category, type(exc).__name__) from None
-        return AwsCredentialContext(session=session, region=region, source=source)
 
     # --- the seam -----------------------------------------------------------------------------
 
