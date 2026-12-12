@@ -654,6 +654,13 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_case_db_templates.py": {
+   "category": "schema",
+   "evidence": [
+    "ddl"
+   ],
+   "route": "dedicated_schema"
+  },
   "test_catalog_launch_parameters.py": {
    "category": "no_database",
    "evidence": [],
@@ -4929,6 +4936,11 @@
    "route": "none"
   },
   "test_release_lock_rehearsal.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_release_revisions.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"

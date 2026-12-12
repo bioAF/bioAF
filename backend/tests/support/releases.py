@@ -15,6 +15,8 @@ unless its difference is recorded as semantically equivalent (``EQUIVALENT_EDITS
 from __future__ import annotations
 
 import ast
+import copy
+import functools
 import json
 import re
 import subprocess
@@ -45,13 +47,36 @@ def release_tags() -> list[str]:
 
 def head_revision(ref: str) -> str:
     """The single Alembic head in ``ref``'s migrations, from revision/down_revision assignments."""
+    return _head_for_tree(_git("rev-parse", f"{ref}:{VERSIONS}").strip())
+
+
+def _blobs(shas: list[str]) -> list[str]:
+    """The contents of ``shas``, read through one ``git cat-file --batch`` process."""
+    out = subprocess.run(
+        ["git", "-C", str(REPO), "cat-file", "--batch"],
+        input="".join(f"{sha}\n" for sha in shas).encode(),
+        check=True,
+        capture_output=True,
+    ).stdout
+    contents, pos = [], 0
+    for _ in shas:
+        header_end = out.index(b"\n", pos)
+        size = int(out[pos:header_end].split()[2])
+        contents.append(out[header_end + 1 : header_end + 1 + size].decode())
+        pos = header_end + 1 + size + 1
+    return contents
+
+
+@functools.cache
+def _head_for_tree(tree: str) -> str:
+    """The head of one migration tree. Tags that share a tree share it, so each tree is read once."""
+    entries = [line.split("\t", 1) for line in _git("ls-tree", tree).splitlines()]
+    files = [(meta.split()[2], name) for meta, name in entries if name.endswith(".py")]
     revisions: dict[str, set[str]] = {}
-    for name in _git("ls-tree", "--name-only", f"{ref}:{VERSIONS}").split():
-        if not name.endswith(".py"):
-            continue
-        tree = ast.parse(_git("show", f"{ref}:{VERSIONS}/{name}"))
+    for source in _blobs([sha for sha, _ in files]):
+        tree_ast = ast.parse(source)
         values = {}
-        for node in tree.body:
+        for node in tree_ast.body:
             if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
                 if node.targets[0].id in {"revision", "down_revision"}:
                     values[node.targets[0].id] = ast.literal_eval(node.value)
@@ -60,7 +85,7 @@ def head_revision(ref: str) -> str:
     parents = set().union(*revisions.values())
     heads = sorted(set(revisions) - parents)
     if len(heads) != 1:
-        raise ValueError(f"{ref} has {len(heads)} Alembic heads: {heads}")
+        raise ValueError(f"migration tree {tree[:10]} has {len(heads)} Alembic heads: {heads}")
     return heads[0]
 
 
@@ -86,8 +111,14 @@ def current() -> list[dict]:
     """The recorded mapping plus any release tagged since it was written (so the matrix never lags).
 
     A recorded entry must still match Git: a released tag, its commit and its migration tree never
-    change. ``test_release_mapping_matches_git`` holds that.
+    change. ``test_release_mapping_matches_git`` holds that. Read from Git once per process (tags do
+    not change during a run); each caller gets its own copy.
     """
+    return copy.deepcopy(_current())
+
+
+@functools.cache
+def _current() -> list[dict]:
     recorded = load()
     known = {r["tag"] for r in recorded}
     extra = []
