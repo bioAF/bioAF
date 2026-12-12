@@ -19,7 +19,7 @@ Startup reads the stored cloud right after the database schema check and before 
 service. An AWS installation therefore stays AWS on every restart, even when instance metadata is unavailable and
 `docker/.env` has no `BIOAF_CLOUD_PROVIDER`. The backend logs one line at startup:
 
-```
+```text
 Installation cloud: aws (source=persisted)
 ```
 
@@ -50,7 +50,7 @@ error.
 If `docker/.env` says one cloud and the stored setting says another, the stored cloud is used and the backend
 logs:
 
-```
+```text
 BIOAF_CLOUD_PROVIDER=aws differs from the stored cloud_provider=gcp; using the stored value.
 ```
 
