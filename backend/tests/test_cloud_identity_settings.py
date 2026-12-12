@@ -21,7 +21,7 @@ from app.settings_contract import (
 
 
 def _settings(**values) -> Settings:
-    return Settings(_env_file=None, compute_mode="local", **values)
+    return Settings(_env_file=None, compute_mode="local", **values)  # type: ignore[call-arg]  # pydantic-settings option
 
 
 def test_unset_identity_settings_are_empty():

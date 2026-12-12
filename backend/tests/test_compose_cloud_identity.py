@@ -35,5 +35,7 @@ def test_the_three_processes_share_one_identity_environment(services):
 
 
 def test_unset_host_values_leave_settings_absent():
-    loaded = Settings(_env_file=None, compute_mode="local", cloud_provider="", aws_account_id="", aws_region="")
+    loaded = Settings(  # type: ignore[call-arg]  # _env_file is a pydantic-settings init option
+        _env_file=None, compute_mode="local", cloud_provider="", aws_account_id="", aws_region=""
+    )
     assert (loaded.cloud_provider, loaded.aws_account_id, loaded.aws_region) == ("", "", "")
