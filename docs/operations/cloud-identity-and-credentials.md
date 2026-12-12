@@ -86,6 +86,13 @@ checked against the live identity.
 - **Limits.** Each instance-metadata request has a 2-second timeout and one attempt, and getting credentials has an
   8-second limit overall. AWS credential validation has a 2-second connect timeout, a 5-second read timeout, at
   most 2 attempts, and finishes within 20 seconds.
+- **Work past a limit.** A limit stops the backend waiting, but the credential lookup itself runs to completion
+  as tracked background work. While one is still running, another request for the same region (or the same
+  account and region, for validation) waits on it rather than starting a second. At shutdown, any lookup that has
+  not finished is listed in the shutdown log.
+- **SDK logs.** Warnings from the AWS SDK (botocore, boto3, s3transfer, urllib3) are written as `bioaf.sdk` lines
+  naming the SDK logger, code location and error type only. A failed credential refresh no longer prints the
+  provider's error text or a traceback.
 - **Terraform.** The backend gives Terraform its region (`AWS_REGION`, `AWS_DEFAULT_REGION`) and nothing else.
   Terraform resolves the same instance profile itself and keeps refreshing it for as long as it runs. Terraform's
   environment is an allowlist, so stray `AWS_*` keys or profiles in the backend's environment never reach it.
