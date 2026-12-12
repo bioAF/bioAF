@@ -183,6 +183,8 @@ class InstallationIdentity:
 
 _resolved_backends: dict[str, str] = {}
 _resolved_identity: InstallationIdentity | None = None
+# The (bootstrap, stored) conflict already reported in this lifespan: startup and the registry both load.
+_reported_conflict: tuple[str, str] | None = None
 
 
 def bootstrap_cloud() -> str | None:
@@ -224,9 +226,10 @@ def backend_for(seam: str) -> str:
 
 def reset_resolved_backends() -> None:
     """Clear the resolved identity and backend cache (registry reset, lifespan unwind, test isolation)."""
-    global _resolved_backends, _resolved_identity
+    global _resolved_backends, _resolved_identity, _reported_conflict
     _resolved_backends = {}
     _resolved_identity = None
+    _reported_conflict = None
 
 
 async def load_resolved_backends(session: AsyncSession) -> None:
@@ -237,12 +240,19 @@ async def load_resolved_backends(session: AsyncSession) -> None:
     bad config fails closed at startup rather than at first use, and nothing is
     published on failure: an earlier successful resolution stays as it was.
     """
-    global _resolved_backends, _resolved_identity
+    global _resolved_backends, _resolved_identity, _reported_conflict
     keys = [CLOUD_PROVIDER_KEY] + [f"{seam}_backend" for seam in SEAMS]
     cfg = await PlatformConfigService.get_many(session, keys)
     identity = _identity_from(cfg.get(CLOUD_PROVIDER_KEY) or None)
     backends = {seam: resolve(identity.cloud, seam, cfg.get(f"{seam}_backend")) for seam in SEAMS}
-    if identity.source == "persisted" and identity.bootstrap_cloud and identity.bootstrap_cloud != identity.cloud:
+    conflict = (identity.bootstrap_cloud, identity.cloud) if identity.bootstrap_cloud else None
+    if (
+        identity.source == "persisted"
+        and conflict is not None
+        and identity.bootstrap_cloud != identity.cloud
+        and conflict != _reported_conflict
+    ):
+        _reported_conflict = conflict
         # Both values are non-secret cloud names. The stored value is authoritative; the operator reconciles the
         # host setting (docker/.env) when it is stale.
         logger.warning(

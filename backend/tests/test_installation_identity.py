@@ -104,3 +104,19 @@ async def test_reset_clears_identity_and_backends(monkeypatch):
 def test_identity_carries_no_credential_material():
     fields = set(cp.InstallationIdentity.__dataclass_fields__)
     assert fields == {"cloud", "source", "bootstrap_cloud"}
+
+
+@pytest.mark.asyncio
+async def test_a_differing_bootstrap_value_is_reported_once_per_lifespan(monkeypatch, caplog):
+    """Startup resolves identity and the registry reloads it; the operator sees the conflict once, not per load."""
+    monkeypatch.setattr(settings, "cloud_provider", "gcp")
+    _stored(monkeypatch, {"cloud_provider": "aws"})
+    with caplog.at_level(logging.WARNING, logger="bioaf.cloud_provider"):
+        await cp.load_resolved_backends(object())
+        await cp.load_resolved_backends(object())
+    assert sum("BIOAF_CLOUD_PROVIDER" in r.getMessage() for r in caplog.records) == 1
+    cp.reset_resolved_backends()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="bioaf.cloud_provider"):
+        await cp.load_resolved_backends(object())
+    assert sum("BIOAF_CLOUD_PROVIDER" in r.getMessage() for r in caplog.records) == 1
