@@ -116,6 +116,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_content_tokens.py",
         "test_costs.py",
         "test_credential_exposure.py",
+        "test_credential_work_ownership.py",
         "test_csv_preview.py",
         "test_custom_pipeline_cascade.py",
         "test_custom_pipeline_qc_config.py",
