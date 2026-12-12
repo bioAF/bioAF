@@ -41,9 +41,45 @@ def _override() -> dict:
     return matches[0]
 
 
-def _run_mypy(tmp_path: Path, module: str, extra: str) -> str:
+def _with_probes(source: str, probes: list[str]) -> tuple[str, dict[str, int]]:
+    """``source`` with each probe appended, and the line each probe's mistake is reported on.
+
+    The probes are independent definitions, so one mypy run reports every one of them; the
+    expected location keeps one probe's error from standing in for another's."""
+    text = source + "\n\n"
+    lines: dict[str, int] = {}
+    for name in probes:
+        code, _expected = PROBES[name]
+        start = text.count("\n") + 1
+        offset = next(i for i, line in enumerate(code.splitlines()) if line.strip().startswith(_REPORTED_ON[name]))
+        lines[name] = start + offset
+        text += code + "\n\n"
+    return text, lines
+
+
+# The start of the probe line mypy reports the mistake on.
+_REPORTED_ON = {
+    "assignment": "_probe_assignment",
+    "arg-type": "_probe_arg('one')",
+    "return-value": "return 'one'",
+    "union-attr": "return x.upper()",
+    "dict-item": "_probe_dict",
+    "untyped-def": "def _probe_untyped",
+    "bare-generic": "def _probe_generic",
+}
+
+
+def _reported(output: str, line: int, code: str) -> bool:
+    return any(f".py:{line}: error:" in row and row.rstrip().endswith(f"[{code}]") for row in output.splitlines())
+
+
+def _gated_source(module: str) -> str:
+    return BACKEND.joinpath(*GATED_SOURCE[module].split(".")).with_suffix(".py").read_text()
+
+
+def _run_mypy(tmp_path: Path, module: str, extra: str, *, source: str | None = None) -> str:
     """mypy's report for ``module`` (a copy of its gated source plus ``extra``), using the repo config."""
-    source = BACKEND.joinpath(*GATED_SOURCE[module].split(".")).with_suffix(".py").read_text()
+    source = _gated_source(module) if source is None else source
     relative = Path(*module.split(".")).with_suffix(".py")
     target = tmp_path / relative
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -90,16 +126,18 @@ def test_each_gated_module_passes_its_own_gate(tmp_path, module):
     assert "Success" in output, output
 
 
-@pytest.mark.parametrize("probe", sorted(PROBES))
 @pytest.mark.parametrize("module", GATED)
-def test_a_bad_value_in_a_gated_module_is_rejected(tmp_path, module, probe):
-    code, expected = PROBES[probe]
-    output = _run_mypy(tmp_path, module, code)
-    assert f"[{expected}]" in output, output
+def test_every_bad_value_in_a_gated_module_is_rejected_where_it_is(tmp_path, module):
+    probes = sorted(PROBES)
+    text, lines = _with_probes(_gated_source(module), probes)
+    output = _run_mypy(tmp_path, module, "", source=text)
+    missing = [name for name in probes if not _reported(output, lines[name], PROBES[name][1])]
+    assert missing == [], output
 
 
-@pytest.mark.parametrize("probe", ["assignment", "arg-type", "return-value", "dict-item"])
-def test_the_same_mistake_outside_the_gate_passes_the_global_config(tmp_path, probe):
-    code, expected = PROBES[probe]
-    output = _run_mypy(tmp_path, "ungated.services.file_type_utils", code)
-    assert f"[{expected}]" not in output, output
+def test_the_same_mistakes_outside_the_gate_pass_the_global_config(tmp_path):
+    probes = ["assignment", "arg-type", "return-value", "dict-item"]
+    text, lines = _with_probes(_gated_source("ungated.services.file_type_utils"), probes)
+    output = _run_mypy(tmp_path, "ungated.services.file_type_utils", "", source=text)
+    reported = [name for name in probes if f"[{PROBES[name][1]}]" in output]
+    assert reported == [], output
