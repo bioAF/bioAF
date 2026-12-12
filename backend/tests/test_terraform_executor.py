@@ -1554,7 +1554,13 @@ async def test_a_plan_refused_by_another_writer_s_lock_leaves_that_lock(session,
     await _seed_gcp_config(session, configured=True, initialized=True)
     payload = _foreign_lock(terraform_state)
 
-    with _patch_work_dir(), terraform_cli(side_effect=AssertionError("Terraform ran without the lock")):
+    def cli(cmd, **_kwargs):
+        # init runs before bioAF takes its lock; nothing after it may run without the lock.
+        if cmd[1] != "init":
+            raise AssertionError("Terraform ran without the lock")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with _patch_work_dir(), terraform_cli(side_effect=cli):
         run = await TerraformExecutor.run_plan(session, user_id, "compute")
 
     assert run.status == "failed"
@@ -1588,6 +1594,8 @@ async def test_a_short_command_that_did_not_exit_keeps_the_lock(session, terrafo
     stuck = MagicMock(returncode=None)
 
     def cli(cmd, **_kwargs):
+        if cmd[1] == "init":
+            return MagicMock(returncode=0, stdout="", stderr="")
         _captured_children.setdefault(None, set()).add(stuck)
         raise ProcessNotSettled("terraform plan did not exit")
 

@@ -6,7 +6,9 @@ administrator does when it cannot. Applies to Google Cloud (GCS state) and AWS (
 ## How bioAF holds the lock
 
 Terraform does not report the ID of a lock it takes, so a lock Terraform leaves behind cannot be
-proved to be bioAF's. bioAF therefore takes the lock itself for each plan, apply and destroy:
+proved to be bioAF's. bioAF therefore takes the lock itself for each plan, apply and destroy, right
+after `terraform init`. Init comes first because, for a module with no state yet, Terraform's GCS and S3
+backends create the empty state under their own short lock, which `-lock=false` does not skip.
 
 1. It records a **lock claim** in its database first (module, state bucket and key, lock key, a
    new lock ID, and the backend container and process). The claim is committed before anything is
@@ -15,8 +17,9 @@ proved to be bioAF's. bioAF therefore takes the lock itself for each plan, apply
    - Google Cloud: `gs://<state bucket>/<module>/default.tflock`, created only if absent.
    - AWS: `s3://<state bucket>/<module>/terraform.tfstate.tflock`, written with `If-None-Match: *`.
    The lock's `Info` field reads `bioAF operation <n> run <n> (<command>)`.
-3. It runs every Terraform command for that module with `-lock=false`, because bioAF already holds
-   the lock. An outside Terraform run, or `terraform force-unlock`, sees an ordinary lock.
+3. It runs every later Terraform command for that module with `-lock=false`, because bioAF holds
+   the lock. If the lock write does not answer in time, nothing runs; bioAF keeps the claim open until
+   the write ends, then releases any lock it took. An outside Terraform run, or `terraform force-unlock`, sees an ordinary lock.
 4. When every Terraform process has exited, it releases the lock: it reads the lock object, checks
    that it carries the claimed lock ID at the claimed location, and deletes the current object only
    on a provider condition naming exactly that object (the GCS generation; the S3 ETag). It never
@@ -40,7 +43,9 @@ A lock is released only with **both**:
 
 After a confirmed container restart, bioAF releases the lock in the background once the server is
 up. Until every lock of an operation is resolved, the operation stays **Recovery required** with
-the outcome its work reached kept, and no other infrastructure action starts.
+the outcome its work reached kept, and no other infrastructure action starts. Once the locks are
+released, that kept outcome is recorded, after any image build or storage change the operation
+started has finished; until then the operation keeps installation-wide exclusion.
 
 ## What the recovery outcomes mean
 
@@ -70,6 +75,8 @@ Needs `infrastructure:configure`. Every step is recorded in the audit log.
    Also make sure nobody is running Terraform against this installation's state from elsewhere.
 3. Enter a reason, tick the confirmation and click **Mark as recovered**. bioAF records that
    Terraform stopped, then releases every lock it claimed for the operation that is still its own.
+   If the operation was waiting only for its lock, it then records the outcome its work reached
+   (for example succeeded); otherwise it is recorded as interrupted.
 4. If a lock cannot be released yet (for example the application may not delete it), the
    operation stays **Recovery required** and shows why. Fix the cause and recover again.
 

@@ -146,11 +146,11 @@ class TerraformExecutor:
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             run.tfvars_json = tfvars
 
-            claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "plan")
             env, cleanup = await cloud.build_provider_env(config)
             try:
                 receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
                 await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
+                claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "plan")
                 config = await cloud.prepare_run(
                     session,
                     module_name,
@@ -333,10 +333,10 @@ class TerraformExecutor:
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             if not run.tfvars_json:
                 run.tfvars_json = tfvars
-            claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "apply")
             receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
             TerraformExecutor._require_planned_state(run.plan_json, receipt)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
+            claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "apply")
             config = await cloud.prepare_run(
                 session,
                 module_name,
@@ -806,9 +806,9 @@ class TerraformExecutor:
             work_dir = await asyncio.to_thread(TerraformExecutor._prepare_work_dir, module_name, cloud.modules_dir())
             tfvars = cloud.write_tfvars(work_dir, module_name, config)
             run.tfvars_json = tfvars
-            claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "destroy")
             receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
+            claim_id = await TerraformExecutor._take_lock(cloud, config, module_name, run, "destroy")
             await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True, lock_held=True)
             await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
 
@@ -1017,7 +1017,12 @@ class TerraformExecutor:
 
     @staticmethod
     async def _take_lock(cloud: TerraformCloud, config: dict, module_name: str, run: TerraformRun, command: str):
-        """Take the module's remote-state lock for one command; return its claim ID.
+        """Take the module's remote-state lock for one command, after ``terraform init``; return its claim ID.
+
+        Init comes first because Terraform's GCS and S3 backends create a missing state under their own
+        lock (1.17.2 ``StateMgr``), which ``-lock=false`` does not skip: with bioAF's lock already taken, the
+        first run of a new module would fail. Init writes no state that exists; the state guard's
+        ``_state_used`` accepts only the empty state init creates in place of no state.
 
         None before bootstrap, when no state bucket exists yet (the state guard's same rule): there is no
         remote state, so no remote lock. Raises when the lock cannot be taken; nothing has run then.
@@ -1320,7 +1325,8 @@ class TerraformExecutor:
         The remote-state backend differs per cloud (GCS bucket + prefix vs S3
         bucket + key + region + native locking), so the backend-config flags come
         from the seam; GCP returns the same bucket/prefix flags as before. Against
-        remote state bioAF holds the state lock itself, so init never takes it.
+        remote state, init runs before bioAF takes its lock and takes none itself, except the
+        backend's own lock while it creates a missing state (see ``_take_lock``).
         """
         cmd = ["terraform", "init", "-no-color", "-input=false"]
         if not local_backend:

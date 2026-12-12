@@ -1319,25 +1319,50 @@ async def settle_pending_locks() -> dict[str, int]:
 
 
 async def settle_if_locks_released(operation_id: int) -> bool:
-    """Record the held outcome of an operation that waited only on its state locks, once none is unsettled."""
+    """Resume the outcome an operation held only for its state locks, once none is unsettled.
+
+    Returns whether the held outcome was resumed. It then settles through the same barriers as any
+    outcome: while a cloud build or storage call of the operation still runs, it keeps exclusion.
+    """
     if await _locks_unsettled(operation_id):
         return False
-    settled = False
+    resumed = False
 
     def change(op: InfrastructureOperation) -> None:
-        nonlocal settled
-        original = (op.partial_effects or {}).get("original_result")
-        if op.status != "recovery_required" or op.error_category != LOCK_PENDING or not original:
-            return
-        effects = {k: v for k, v in (op.partial_effects or {}).items() if k != "original_result"}
-        _mark(op, original["status"], original.get("message") or "", original.get("category") or original["status"])
-        op.partial_effects = effects or None
-        settled = True
+        nonlocal resumed
+        resumed = _resume_held_outcome(op)
 
     await OperationHandle(operation_id)._update(change)
-    if settled:
-        logger.info("Infrastructure operation %s settled once its Terraform state locks were released", operation_id)
-    return settled
+    if resumed:
+        logger.info(
+            "Infrastructure operation %s resumed its outcome once its Terraform state locks were released", operation_id
+        )
+    return resumed
+
+
+def _resume_held_outcome(op: InfrastructureOperation) -> bool:
+    """Put the outcome an unresolved state lock held back on the operation's normal settling path.
+
+    The held outcome becomes the operation's pending result, so ``_settle_if_ready`` records it only when
+    no cloud build or storage call of the operation is still running; until then it keeps the slot.
+    """
+    original = (op.partial_effects or {}).get("original_result")
+    if op.status != "recovery_required" or op.error_category != LOCK_PENDING or not original:
+        return False
+    effects = {k: v for k, v in (op.partial_effects or {}).items() if k != "original_result"}
+    effects["pending_result"] = original
+    op.partial_effects = effects
+    op.status = "stopping" if op.cancel_requested_at is not None else "running"
+    op.message = None
+    op.error_category = None
+    calls = _storage_calls(op.id)
+    op.phase = (
+        "Waiting for storage to finish"
+        if calls
+        else ("Waiting for image builds to finish" if _unsettled_builds(op) else None)
+    )
+    _settle_if_ready(op, lock_pending=False)
+    return True
 
 
 def _hold_for_builds(op: InfrastructureOperation, *, restarted: bool) -> None:
@@ -1536,6 +1561,12 @@ async def recover(
     if settled_before:
         op.exclusive_slot = None
     elif unresolved:
+        if not (op.partial_effects or {}).get("original_result"):
+            # Once the locks are released (here or after a restart), this is the outcome to record.
+            op.partial_effects = {
+                **(op.partial_effects or {}),
+                "original_result": {"status": "interrupted", "message": RECOVERED_MESSAGE, "category": "recovered"},
+            }
         op.status = "recovery_required"
         op.error_category = LOCK_PENDING
         op.message = (
@@ -1543,7 +1574,8 @@ async def recover(
             + terraform_lock.NEXT_ACTION.get(unresolved[0], LOCK_PENDING_MESSAGE)
         )
         op.phase = None
-    else:
+    elif not _resume_held_outcome(op):
+        # Recovery of an unconfirmed process: what the work reached is unknown.
         _mark(op, "interrupted", RECOVERED_MESSAGE, "recovered")
     await log_action(
         session,

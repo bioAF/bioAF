@@ -472,3 +472,55 @@ async def test_operations_settled_before_this_release_keep_their_outcome(session
     op = await ops.recover(session, op_id, user_id, reason="gone")
     assert (op.status, op.exclusive_slot) == ("interrupted", None)
     assert (await session.execute(select(InfrastructureOperation.id))).scalars().all() == [op_id]
+
+
+# ---------------------------------------------------------------------------
+# settling a held outcome reuses the build and storage barriers
+# ---------------------------------------------------------------------------
+
+
+async def _lock_pending_with_build(session, user_id) -> tuple[int, int]:
+    """A successful operation whose image build still runs, held only by its unreleased state lock."""
+    op_id, claim_id = await _operation_with_lock(session, user_id)
+    await session.execute(
+        text("UPDATE infrastructure_operations SET external_builds = CAST(:b AS jsonb) WHERE id = :i").bindparams(
+            b=json.dumps([{"kind": "notebook", "build_id": "b9", "status": "WORKING"}]), i=op_id
+        )
+    )
+    await session.commit()
+    await ops.finish(op_id, ops.succeeded("Deployed."))
+    return op_id, claim_id
+
+
+async def test_releasing_the_lock_never_releases_exclusion_under_a_running_build(session, terraform_state):
+    user_id = await _seed_user(session)
+    await _seed_config(session)
+    op_id, claim_id = await _lock_pending_with_build(session, user_id)
+    assert (await _op(session, op_id)).error_category == ops.LOCK_PENDING
+
+    await terraform_lock.settle(claim_id, exit_proof="exited")
+    await ops.settle_if_locks_released(op_id)
+
+    op = await _op(session, op_id)
+    assert op.exclusive_slot == 1, "exclusion released while an image build still runs"
+    assert op.status != "succeeded"
+
+    await ops.settle_external_build("b9", "SUCCESS")
+    op = await _op(session, op_id)
+    assert (op.status, op.exclusive_slot, op.message) == ("succeeded", None, "Deployed.")
+
+
+async def test_recovery_keeps_the_outcome_a_command_reached_before_its_lock_was_held(session, terraform_state):
+    user_id = await _seed_user(session)
+    await _seed_config(session)
+    op_id, _claim_id = await _operation_with_lock(session, user_id)
+    await ops.finish(op_id, ops.succeeded("Deployed."))
+    assert (await _op(session, op_id)).error_category == ops.LOCK_PENDING
+
+    op = await ops.recover(session, op_id, user_id, reason="released by hand after access was fixed")
+    await session.commit()
+
+    op = await _op(session, op_id)
+    assert (op.status, op.exclusive_slot, op.message) == ("succeeded", None, "Deployed.")
+    assert op.recovered_at is not None
+    assert not await _lock_present(terraform_state)

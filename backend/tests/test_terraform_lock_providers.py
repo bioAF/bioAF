@@ -109,9 +109,39 @@ def _put_state(cloud) -> None:
         fake.put(target.bucket, target.state_key, state)
 
 
+EMPTY_STATE = json.dumps(
+    {"version": 4, "terraform_version": "1.17.2", "serial": 0, "lineage": "new", "outputs": {}, "resources": []}
+).encode()
+
+
+def _backend_init(cloud) -> MagicMock:
+    """Terraform 1.17.2 ``StateMgr`` on GCS and S3: a missing state is created under the backend's own lock,
+    taken create-only whatever ``-lock`` says, then released (internal/backend/remote-state/*/backend_state.go)."""
+    _provider, _adapter, fake, target = cloud
+    if _state(cloud) is not None:
+        return MagicMock(returncode=0, stdout="", stderr="")
+    lock = json.dumps({"ID": "init-lock", "Operation": "init", "Path": target.payload_path}).encode()
+    try:
+        if isinstance(fake, FakeS3):
+            fake.put_object(Bucket=target.bucket, Key=target.lock_key, Body=lock, IfNoneMatch="*")
+        else:
+            FakeClient(fake).bucket(target.bucket).blob(target.lock_key).upload_from_string(lock, if_generation_match=0)
+    except Exception:
+        return MagicMock(returncode=1, stdout="", stderr="Error: Error acquiring the state lock")
+    if isinstance(fake, FakeS3):
+        fake.put(target.bucket, target.state_key, EMPTY_STATE)
+        fake.delete_object(Bucket=target.bucket, Key=target.lock_key)
+    else:
+        fake.put(target.bucket, target.state_key, EMPTY_STATE)
+        FakeClient(fake).bucket(target.bucket).blob(target.lock_key).delete()
+    return MagicMock(returncode=0, stdout="", stderr="")
+
+
 def _scripted_terraform(commands: list, cloud):
     def cli(cmd, **_kwargs):
         commands.append((cmd, _held(cloud)))
+        if cmd[1] == "init":
+            return _backend_init(cloud)
         out = json.dumps({"resource_changes": []}) if cmd[1] == "show" else ""
         return MagicMock(returncode=0, stdout=out, stderr="")
 
@@ -131,7 +161,27 @@ async def test_a_plan_holds_bioaf_s_lock_around_terraform_that_never_takes_it(se
     assert run.status == "awaiting_confirmation"
     remote = [cmd for cmd, _ in commands if cmd[1] in ("init", "plan")]
     assert remote and all("-lock=false" in cmd for cmd in remote)
-    assert all(held for _, held in commands), "a Terraform command ran without bioAF's lock"
+    # init may create a missing state under the backend's own lock, so it runs before bioAF takes its lock;
+    # every command after it runs under bioAF's lock.
+    assert [held for cmd, held in commands if cmd[1] == "init"] == [False]
+    assert all(held for cmd, held in commands if cmd[1] != "init"), "a Terraform command ran without bioAF's lock"
+    assert not _held(cloud)
+
+
+async def test_the_first_plan_of_a_new_module_lets_terraform_create_its_state(session, cloud):
+    """No state yet: Terraform's init creates it under the backend's own lock, which bioAF must not hold."""
+    user_id = await _seed_user(session)
+    assert _state(cloud) is None
+    commands: list = []
+
+    with (
+        patch.object(TerraformExecutor, "_prepare_work_dir", return_value=Path("/tmp")),
+        terraform_cli(side_effect=_scripted_terraform(commands, cloud)),
+    ):
+        run = await TerraformExecutor.run_plan(session, user_id, MODULE)
+
+    assert run.status == "awaiting_confirmation", run.error_message
+    assert _state(cloud) == EMPTY_STATE
     assert not _held(cloud)
 
 

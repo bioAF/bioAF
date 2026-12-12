@@ -371,3 +371,33 @@ async def test_another_account_or_project_stops_recovery_at_the_recorded_lock(ba
 
     assert await terraform_lock.settle(claim_id, exit_proof="exited") is Outcome.TARGET_CHANGED
     assert backend.current() is not None
+
+
+async def test_a_timed_out_lock_write_stays_unresolved_until_it_ends_then_is_released(backend, session, monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(terraform_lock, "CALL_TIMEOUT_SECONDS", 0.05)
+    write = backend.adapter.write_bytes_create_only
+    proceed = asyncio.Event()
+
+    async def slow_write(uri, data, **kwargs):
+        await proceed.wait()
+        return await write(uri, data, **kwargs)
+
+    monkeypatch.setattr(backend.adapter, "write_bytes_create_only", slow_write)
+
+    with pytest.raises(LockNotTaken):
+        await _acquire(backend)
+    claim = (await session.execute(select(TerraformLockClaim))).scalar_one()
+    assert claim.status == "claiming", "the claim settled while its write could still create the lock"
+
+    proceed.set()
+    from app.adapters.storage import workers
+
+    for _ in range(200):
+        if not workers.running():
+            break
+        await asyncio.sleep(0.01)
+    claim = await _claim(session, claim.id)
+    assert (claim.status, claim.outcome) == ("settled", "released")
+    assert backend.current() is None

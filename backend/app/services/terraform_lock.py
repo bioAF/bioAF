@@ -301,6 +301,13 @@ async def _record(claim_id: int, **values) -> None:
         await session.commit()
 
 
+async def _claim_status(claim_id: int) -> str | None:
+    from app.models.terraform_lock_claim import TerraformLockClaim
+
+    async with _session_factory()() as session:
+        return await session.scalar(select(TerraformLockClaim.status).where(TerraformLockClaim.id == claim_id))
+
+
 async def _unresolved_claim(target: LockTarget):
     from app.models.terraform_lock_claim import TerraformLockClaim
 
@@ -385,7 +392,7 @@ async def acquire(
             ) from None
         claim_id = claim.id
 
-    from app.adapters.models import DestinationExists
+    from app.adapters.storage import workers
 
     store = state_store()
     uri = store.build_uri(target.bucket, target.lock_key)
@@ -394,32 +401,69 @@ async def acquire(
     payload = lock_payload(
         target, lock_id, command=command, info=info, who=who, version=terraform_version, created=_now()
     )
+    abandoned = False
+    # Orders "the acquirer stopped waiting" against "the write recorded the lock held": exactly one of
+    # them then releases a lock nothing will run under.
+    gate = asyncio.Lock()
+
+    async def write_and_record() -> Outcome | LockObservation | None:
+        """The write and the claim's record of its result, tracked as one storage change to the end.
+
+        None: the lock is held. A LockObservation: another writer held it (the claim settled). An
+        Outcome: the write failed and the claim was reconciled from what the lock key holds afterwards.
+        When the acquirer stopped waiting, nothing ran under the claim, so a lock it took is released.
+        """
+        from app.adapters.models import DestinationExists
+
+        try:
+            await store.write_bytes_create_only(uri, payload, content_type="application/json")
+        except DestinationExists:
+            blocker = await observe(target)
+            await _record(claim_id, status="settled", outcome=Outcome.NOT_ACQUIRED.value, settled_at=_now())
+            return blocker
+        except Exception as exc:  # noqa: BLE001 - the write ended without a confirmed result
+            logger.warning("Taking the Terraform lock %s failed (error_type=%s)", target.reference, type(exc).__name__)
+            return await settle(claim_id, exit_proof="not_started")
+        async with gate:
+            if not abandoned:
+                await _record(claim_id, status="held")
+                return None
+        outcome = await settle(claim_id, exit_proof="not_started")
+        if operation_id is not None and outcome.completed:
+            from app.services.infrastructure_operations import settle_if_locks_released
+
+            await settle_if_locks_released(operation_id)
+        return outcome
+
     try:
-        await asyncio.wait_for(
-            store.write_bytes_create_only(uri, payload, content_type="application/json"), CALL_TIMEOUT_SECONDS
-        )
-    except DestinationExists:
-        blocker = await observe(target)
-        await _record(claim_id, status="settled", outcome=Outcome.NOT_ACQUIRED.value, settled_at=_now())
-        raise StateLocked(_blocker_message(target, blocker)) from None
-    except (Exception, asyncio.CancelledError) as exc:
-        # The write may or may not have applied. Nothing ran under it, so the claim's own lock, if it
-        # exists, is released; anything else is left for recovery.
-        logger.warning("Taking the Terraform lock %s failed (error_type=%s)", target.reference, type(exc).__name__)
+        result = await asyncio.wait_for(workers.track("terraform lock write", write_and_record()), CALL_TIMEOUT_SECONDS)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        # Only the wait stopped: the tracked write goes on, and the claim stays unresolved until it
+        # ends and its result is recorded (and any lock it took released). Exclusion is kept meanwhile.
         import anyio
 
         with anyio.CancelScope(shield=True):
-            try:
-                outcome = await settle(claim_id, exit_proof="not_started")
-            except Exception:  # noqa: BLE001 - recovery settles the claim later
-                outcome = Outcome.UNCERTAIN
+            async with gate:
+                abandoned = True
+                if await _claim_status(claim_id) == "held":
+                    # The write finished and recorded the lock just before the wait stopped.
+                    await settle(claim_id, exit_proof="not_started")
+        logger.warning(
+            "Taking the Terraform lock %s did not finish in time; it is settled when it ends", target.reference
+        )
         if isinstance(exc, asyncio.CancelledError):
             raise
         raise LockNotTaken(
-            f"bioAF could not confirm taking the {target.module} Terraform state lock, so nothing was run."
-            + ("" if outcome.completed else " The lock needs recovery before the next run.")
+            f"bioAF could not confirm taking the {target.module} Terraform state lock in time, so nothing was run. "
+            "bioAF settles the lock when the storage request ends."
         ) from None
-    await _record(claim_id, status="held")
+    if isinstance(result, LockObservation):
+        raise StateLocked(_blocker_message(target, result))
+    if isinstance(result, Outcome):
+        raise LockNotTaken(
+            f"bioAF could not confirm taking the {target.module} Terraform state lock, so nothing was run."
+            + ("" if result.completed else " The lock needs recovery before the next run.")
+        )
     return claim_id
 
 
