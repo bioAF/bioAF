@@ -23,17 +23,20 @@ safe to show nor safe to store in ``aws_validation_status``).
 
 from __future__ import annotations
 
-import asyncio
 import logging
 
 from app.adapters.credentials.aws import AwsCredentialBudgets, AwsCredentialsProvider
 from app.adapters.credentials.base import CredentialFailureCategory
+from app.adapters.credentials.blocking import SingleFlightBlocking
 from app.schemas.aws_config import AwsValidationCheck, AwsValidationResult
 
 logger = logging.getLogger("bioaf.validation.aws")
 
 # STS validation including credential acquisition (plan step 05: 20 seconds).
 _VALIDATION_SECONDS = AwsCredentialBudgets().validation_seconds
+
+# Owned, single-flight validation work (keyed by account and region).
+validations = SingleFlightBlocking("aws-credential-validation")
 
 _PREFIX = "Could not resolve AWS credentials"
 _FAILURE_MESSAGES = {
@@ -88,12 +91,14 @@ def _failed(message: str) -> AwsValidationResult:
 async def validate_aws_credentials_bounded(*, account_id: str | None, region: str | None) -> AwsValidationResult:
     """``validate_aws_credentials`` off the event loop, within the 20-second validation budget.
 
-    The worker is itself bounded (metadata, connect and read timeouts, two attempts), so a wait abandoned at the
-    budget does not leave unbounded work behind.
+    The budget bounds the wait. The STS call (connect and read timeouts, two attempts) runs owned and single-flight
+    (``validations``): a wait that gives up leaves tracked work, and a repeated request joins it.
     """
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(validate_aws_credentials, account_id=account_id, region=region), _VALIDATION_SECONDS
+        return await validations.run(
+            (account_id, region),
+            lambda: validate_aws_credentials(account_id=account_id, region=region),
+            timeout=_VALIDATION_SECONDS,
         )
     except TimeoutError:
         logger.warning("AWS credential validation failed: category=timeout exception_type=budget")

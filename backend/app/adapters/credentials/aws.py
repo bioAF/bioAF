@@ -18,12 +18,12 @@ introduced: the standard chain is used as it is.
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable, Coroutine
 
 from botocore import exceptions as _boto_exc
 
+from app.adapters.credentials.blocking import SingleFlightBlocking
 from app.adapters.credentials.base import (
     USE_DEFAULT_IMPERSONATION,
     CredentialAcquisitionError,
@@ -59,6 +59,10 @@ _DENIED_ERROR_CODES = frozenset(
         "AuthorizationError",
     }
 )
+
+
+# One owned, single-flight runner for instance-profile acquisition (keyed by region).
+acquisitions = SingleFlightBlocking("aws-credential-acquisition")
 
 
 @dataclass(frozen=True)
@@ -138,8 +142,8 @@ class AwsCredentialsProvider(CredentialsProvider):
     async def acquire(self, config: dict[str, Any]) -> AwsCredentialContext:
         """Resolve credentials once, off the event loop, within the acquisition budget.
 
-        Raises ``CredentialAcquisitionError`` with a safe category. The worker thread is itself bounded by the
-        metadata timeout and attempt settings, so an abandoned wait does not leave unbounded work behind.
+        Raises ``CredentialAcquisitionError`` with a safe category. The budget bounds the wait; the work runs owned
+        and single-flight (``acquisitions``), so a wait that gives up leaves tracked work, never a second worker.
         """
         region = config.get("aws_region") or None
         session = self.session(region)
@@ -153,7 +157,7 @@ class AwsCredentialsProvider(CredentialsProvider):
             return str(getattr(credentials, "method", "") or "unknown")
 
         try:
-            source = await asyncio.wait_for(asyncio.to_thread(resolve), self.budgets.acquisition_seconds)
+            source = await acquisitions.run(region, resolve, timeout=self.budgets.acquisition_seconds)
         except TimeoutError:
             raise CredentialAcquisitionError(CredentialFailureCategory.TIMEOUT) from None
         except Exception as exc:
