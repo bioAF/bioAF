@@ -586,3 +586,82 @@ async def test_a_crash_during_init_leaves_the_module_recoverable(session, terraf
     await ops.recover(session, op_id, user_id, reason="init lock left by the crash", release_locks=[reviewed])
     await session.commit()
     assert not await _lock_present(terraform_state)
+
+
+async def test_a_lock_write_still_running_after_the_executor_gives_up_is_not_settled_early(
+    session, terraform_state, monkeypatch
+):
+    """take() times out, the executor's cleanup runs, and only then does the write land: it is released."""
+    import asyncio
+
+    from app.adapters.storage import workers
+
+    user_id = await _seed_user(session)
+    await _seed_config(session)
+    op_id = await _running(session, user_id)
+    monkeypatch.setattr(terraform_lock, "CALL_TIMEOUT_SECONDS", 0.05)
+    write = terraform_state.store.write_bytes_create_only
+    proceed = asyncio.Event()
+
+    async def slow_write(uri, data, **kwargs):
+        if uri.endswith(".tflock"):  # the state guard's own create-only writes are not delayed
+            await proceed.wait()
+        return await write(uri, data, **kwargs)
+
+    monkeypatch.setattr(terraform_state.store, "write_bytes_create_only", slow_write)
+
+    def cli(cmd, **_kwargs):
+        return MagicMock(
+            returncode=0, stdout=json.dumps({"resource_changes": []}) if cmd[1] == "show" else "", stderr=""
+        )
+
+    from app.models.terraform_lock_claim import TerraformLockClaim
+
+    token = ops._current.set(op_id)
+    try:
+        with (
+            patch.object(TerraformExecutor, "_prepare_work_dir", return_value=Path("/tmp")),
+            terraform_cli(side_effect=cli),
+        ):
+            run = await TerraformExecutor.run_plan(session, user_id, "compute")
+        run_status = run.status
+        await session.commit()
+        await ops.finish(op_id, ops.failed("Planning failed.", "plan_failed"))
+        session.expire_all()
+        status_while_writing = (await session.execute(select(TerraformLockClaim.status))).scalar_one()
+    finally:
+        ops._reset(token)
+        proceed.set()  # never leave the tracked write waiting (it would hold the test's shutdown)
+    assert run_status == "failed"
+    assert status_while_writing != "settled", "the claim settled while its lock write was still running"
+    for _ in range(300):
+        op = await _op(session, op_id)
+        if op.exclusive_slot is None and not workers.running():
+            break
+        await asyncio.sleep(0.01)
+    assert not await _lock_present(terraform_state)
+    assert (op.status, op.exclusive_slot) == ("failed", None)
+
+
+async def test_a_lock_settled_while_the_outcome_is_recorded_does_not_strand_the_operation(
+    session, terraform_state, monkeypatch
+):
+    """The last claim settles (and its resume runs) between finish() deciding and recording: no stale hold."""
+    user_id = await _seed_user(session)
+    await _seed_config(session)
+    op_id, claim_id = await _operation_with_lock(session, user_id)
+    update = ops.OperationHandle._update
+    raced = []
+
+    async def update_after_a_racing_settle(self, change, **kwargs):
+        if not raced:
+            raced.append(True)
+            await terraform_lock.settle(claim_id, exit_proof="exited")
+            await ops.settle_if_locks_released(op_id)
+        return await update(self, change, **kwargs)
+
+    monkeypatch.setattr(ops.OperationHandle, "_update", update_after_a_racing_settle)
+    await ops.finish(op_id, ops.succeeded("Deployed."))
+
+    op = await _op(session, op_id)
+    assert (op.status, op.exclusive_slot) == ("succeeded", None)

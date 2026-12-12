@@ -483,7 +483,14 @@ class OperationHandle:
     def __init__(self, operation_id: int):
         self.id = operation_id
 
-    async def _update(self, change: Callable[[InfrastructureOperation], None]) -> None:
+    async def _update(self, change: Callable[[InfrastructureOperation], None], *, locks: bool = False) -> None:
+        """Apply ``change`` to the operation under its row lock, in one short transaction.
+
+        ``locks``: the change is ``change(op, unsettled)`` with whether any of the operation's Terraform
+        lock claims is unsettled, read in this same transaction. A claim that settles and resumes the
+        operation (``settle_if_locks_released``) takes this row lock too, so it lands before this read or
+        after this commit, never between.
+        """
         async with _session_factory()() as session:
             op = (
                 await session.execute(
@@ -492,7 +499,13 @@ class OperationHandle:
                     .with_for_update(key_share=True)
                 )
             ).scalar_one()
-            change(op)
+            if locks:
+                from app.services import terraform_lock
+
+                unsettled = bool(await terraform_lock.unsettled_claims(session, operation_id=self.id))
+                change(op, unsettled)  # type: ignore[call-arg]
+            else:
+                change(op)
             await session.commit()
 
     async def step(
@@ -601,9 +614,8 @@ async def finish(operation_id: int, result: OperationResult) -> None:
     """
     waiting = False
     live = _live_children(operation_id)
-    lock_pending = await _locks_unsettled(operation_id)
 
-    def change(op: InfrastructureOperation) -> None:
+    def change(op: InfrastructureOperation, lock_pending: bool) -> None:
         nonlocal waiting, result
         if op.exclusive_slot is None and op.status in TERMINAL_STATUSES:
             # Already settled (a completion raced a cancellation, or a duplicate finish): keep it.
@@ -650,7 +662,7 @@ async def finish(operation_id: int, result: OperationResult) -> None:
             op.exclusive_slot = None
         op.phase = None
 
-    await OperationHandle(operation_id)._update(change)
+    await OperationHandle(operation_id)._update(change, locks=True)
     if waiting:
         logger.info("Infrastructure operation %s waits for its image builds", operation_id)
     else:
@@ -666,13 +678,6 @@ def _lock_pending_result(op: InfrastructureOperation, held: OperationResult) -> 
     }
     message = f"{held.message} {LOCK_PENDING_MESSAGE}" if held.message else LOCK_PENDING_MESSAGE
     return OperationResult("recovery_required", message, LOCK_PENDING, effects)
-
-
-async def _locks_unsettled(operation_id: int) -> bool:
-    from app.services import terraform_lock
-
-    async with _session_factory()() as session:
-        return bool(await terraform_lock.unsettled_claims(session, operation_id=operation_id))
 
 
 def _live_children(operation_id: int):
@@ -1324,15 +1329,13 @@ async def settle_if_locks_released(operation_id: int) -> bool:
     Returns whether the held outcome was resumed. It then settles through the same barriers as any
     outcome: while a cloud build or storage call of the operation still runs, it keeps exclusion.
     """
-    if await _locks_unsettled(operation_id):
-        return False
     resumed = False
 
-    def change(op: InfrastructureOperation) -> None:
+    def change(op: InfrastructureOperation, unsettled: bool) -> None:
         nonlocal resumed
-        resumed = _resume_held_outcome(op)
+        resumed = not unsettled and _resume_held_outcome(op)
 
-    await OperationHandle(operation_id)._update(change)
+    await OperationHandle(operation_id)._update(change, locks=True)
     if resumed:
         logger.info(
             "Infrastructure operation %s resumed its outcome once its Terraform state locks were released", operation_id

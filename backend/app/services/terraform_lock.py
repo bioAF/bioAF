@@ -50,6 +50,11 @@ READBACK_ATTEMPTS = 2
 # The Terraform operation each bioAF command records in the lock, as Terraform names them.
 _OPERATION_TYPE = {"plan": "OperationTypePlan", "apply": "OperationTypeApply", "destroy": "OperationTypeApply"}
 
+# Claims whose lock write is still running in this process. Only that write's own reconciliation may
+# settle them: anything else answers BUSY, because the write can still create the lock afterwards. (A
+# crash ends the write with the process, so after a restart every claim is settleable again.)
+_acquiring: set[int] = set()
+
 # What can prove that every Terraform child under a claim exited.
 EXIT_PROOFS = ("exited", "not_started", "stopped", "container_restart", "operator")
 
@@ -93,7 +98,7 @@ class Outcome(str, Enum):
     RELEASE_DENIED = "release_denied"
     UNCERTAIN = "uncertain"  # a release may have applied and the lock could not be read again
     TARGET_CHANGED = "target_changed"  # the configured backend is no longer the claim's
-    BUSY = "busy"  # another recovery of this claim is in progress
+    BUSY = "busy"  # the claim's lock write, or another recovery of it, is still running
 
     @property
     def completed(self) -> bool:
@@ -118,7 +123,7 @@ NEXT_ACTION = {
     "the lock before changing anything.",
     Outcome.TARGET_CHANGED: "The installation's Terraform state location changed since the lock was taken. Review "
     "the lock at its recorded location (docs/operations/terraform-lock-recovery.md).",
-    Outcome.BUSY: "Another recovery of this lock is running. Wait for it, then check again.",
+    Outcome.BUSY: "bioAF is still taking or releasing this lock. Wait for it, then check again.",
 }
 
 
@@ -443,23 +448,27 @@ async def take(claim_id: int, *, terraform_version: str) -> None:
                 await _record(claim_id, status="settled", outcome=Outcome.NOT_ACQUIRED.value, settled_at=_now())
                 return seen
             if seen.state is not LockState.VALID:
-                return await settle(claim_id, exit_proof="not_started")
+                return await settle(claim_id, exit_proof="not_started", acquisition=True)
         except Exception as exc:  # noqa: BLE001 - the write ended without a confirmed result
             logger.warning("Taking the Terraform lock %s failed (error_type=%s)", target.reference, type(exc).__name__)
-            return await settle(claim_id, exit_proof="not_started")
+            return await settle(claim_id, exit_proof="not_started", acquisition=True)
         await _record(claim_id, status="held")
         return None
 
     async def write_and_finish() -> Outcome | LockObservation | None:
-        result = await write()
-        async with gate:
-            state["done"] = True
-            if not state["abandoned"]:
-                return result
-        # Nobody waits for this result: nothing ran under the claim.
-        await _finish_abandoned(claim_id, operation_id)
-        return result
+        try:
+            result = await write()
+            async with gate:
+                state["done"] = True
+                if not state["abandoned"]:
+                    return result
+            # Nobody waits for this result: nothing ran under the claim.
+            await _finish_abandoned(claim_id, operation_id, acquisition=True)
+            return result
+        finally:
+            _acquiring.discard(claim_id)
 
+    _acquiring.add(claim_id)
     try:
         result = await asyncio.wait_for(workers.track("terraform lock write", write_and_finish()), CALL_TIMEOUT_SECONDS)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
@@ -471,7 +480,7 @@ async def take(claim_id: int, *, terraform_version: str) -> None:
                 finished = state["done"]
             if finished:
                 # The write ended just before the wait stopped; its result is recorded but unused.
-                await _finish_abandoned(claim_id, None)
+                await _finish_abandoned(claim_id, None, acquisition=True)
         logger.warning(
             "Taking the Terraform lock %s did not finish in time; it is settled when it ends", target.reference
         )
@@ -490,27 +499,31 @@ async def take(claim_id: int, *, terraform_version: str) -> None:
         )
 
 
-async def _finish_abandoned(claim_id: int, operation_id: int | None) -> None:
+async def _finish_abandoned(claim_id: int, operation_id: int | None, *, acquisition: bool) -> None:
     """Release a lock nothing ran under, then resume the outcome its operation held for it."""
     if await _claim_status(claim_id) != "settled":
-        await settle(claim_id, exit_proof="not_started")
+        await settle(claim_id, exit_proof="not_started", acquisition=acquisition)
     if operation_id is not None:
         from app.services.infrastructure_operations import settle_if_locks_released
 
         await settle_if_locks_released(operation_id)
 
 
-async def settle(claim_id: int, *, exit_proof: str | None) -> Outcome:
+async def settle(claim_id: int, *, exit_proof: str | None, acquisition: bool = False) -> Outcome:
     """Resolve one claim: release its lock when both proofs hold, or record why it cannot be.
 
     ``exit_proof`` names what established that every Terraform child under the claim exited (see
-    EXIT_PROOFS); None when nothing has. Competing calls are serialized on the claim row: a second one
+    EXIT_PROOFS); None when nothing has. A claim whose lock write still runs in this process answers BUSY
+    (``acquisition`` is that write's own reconciliation). Competing calls are serialized on the claim row: a second one
     returns BUSY without reading or changing anything. A settled claim returns its recorded outcome.
     """
     from app.models.terraform_lock_claim import TerraformLockClaim
 
     if exit_proof is not None and exit_proof not in EXIT_PROOFS:
         raise ValueError(f"Unknown exit proof {exit_proof!r}")
+    if claim_id in _acquiring and not acquisition:
+        # Its lock write is still running and may yet create the lock: only that write settles it.
+        return Outcome.BUSY
     async with _session_factory()() as session:
         try:
             claim = (
