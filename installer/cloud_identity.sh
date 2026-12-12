@@ -61,31 +61,33 @@ cloud_identity_from_prefill() {
 }
 
 cloud_identity_stage() {
-    local prefill="$1" env_file="$2" staged tmp name
+    # Atomic: the new file is built and checked beside docker/.env, then renamed over it. Any failure (a full disk,
+    # a failed filter, a failed rename) leaves the existing file byte-identical, so its secrets are never at risk.
+    # The rename replaces the inode, as ./bioaf's image-tag pin does; setup recreates the services after staging.
+    local prefill="$1" env_file="$2" staged tmp names name kept expected
     staged="$(cloud_identity_from_prefill "$prefill")" || return 1
     [ -n "$staged" ] || return 0
-    [ -f "$env_file" ] || { (umask 077 && : > "$env_file") || return 1; }
+    [ -d "$(dirname "$env_file")" ] || return 1
+    names="$(builtin printf '%s\n' "$staged" | cut -d= -f1 | paste -sd'|' -)" || return 1
     tmp="$(mktemp "${env_file}.identity.XXXXXX")" || return 1
-    # Every line of the file except the names being set, then the new values (a later prefill write wins, as it
-    # does for platform_config).
-    local names
-    names="$(printf '%s\n' "$staged" | cut -d= -f1 | paste -sd'|' -)"
-    if ! { grep -Ev "^(${names})=" "$env_file" || true; } > "$tmp"; then
+    if [ -f "$env_file" ]; then
+        # Every line except the names being set (a later prefill write wins, as it does for platform_config).
+        if ! awk -v names="^(${names})=" '$0 !~ names { print }' "$env_file" > "$tmp"; then
+            rm -f "$tmp"
+            return 1
+        fi
+        expected="$(awk -v names="^(${names})=" '$0 !~ names { n++ } END { print n + 0 }' "$env_file")" || expected=-1
+        kept="$(awk 'END { print NR }' "$tmp")" || kept=-2
+        if [ "$kept" != "$expected" ]; then
+            rm -f "$tmp"
+            return 1
+        fi
+    fi
+    if ! builtin printf '%s\n' "$staged" >> "$tmp" || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$env_file"; then
         rm -f "$tmp"
         return 1
     fi
-    if [ -s "$tmp" ] && [ "$(tail -c 1 "$tmp" | wc -l)" -eq 0 ]; then
-        echo "" >> "$tmp"
-    fi
-    printf '%s\n' "$staged" >> "$tmp"
-    # Keep the file's inode, owner and private mode: rewrite in place rather than moving the temp file over it.
-    if ! cat "$tmp" > "$env_file"; then
-        rm -f "$tmp"
-        return 1
-    fi
-    rm -f "$tmp"
-    chmod 600 "$env_file"
-    for name in $(printf '%s\n' "$staged" | cut -d= -f1); do
+    for name in $(builtin printf '%s\n' "$staged" | cut -d= -f1); do
         echo "Staged ${name} from the setup prefill."
     done
 }

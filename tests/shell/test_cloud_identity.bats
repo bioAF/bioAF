@@ -159,3 +159,52 @@ EOF
     [ "$status" -eq 0 ]
     [[ "$output" == *"setup continues"* ]]
 }
+
+secrets_env() {
+    printf 'POSTGRES_PASSWORD=pw-keep\nSECRET_KEY=signing-keep\nBIOAF_ENCRYPTION_KEYS=keyring-keep\nBIOAF_EDGE_TOKEN=edge-keep\n' > "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    cp "$ENV_FILE" "$TEST_DIR/env.before"
+}
+
+@test "a failure after the new file is written leaves docker/.env byte-identical" {
+    aws_prefill
+    secrets_env
+    chmod() { return 1; }
+    run cloud_identity_stage "$PREFILL" "$ENV_FILE"
+    unset -f chmod
+    [ "$status" -ne 0 ]
+    cmp "$ENV_FILE" "$TEST_DIR/env.before"
+    ! ls "$TEST_DIR" | grep -q identity
+}
+
+@test "a failed write of the new file leaves docker/.env byte-identical" {
+    aws_prefill
+    secrets_env
+    # The filter that builds the new file fails after writing a little.
+    awk() { command awk "$@" | command head -c 12; return 1; }
+    run cloud_identity_stage "$PREFILL" "$ENV_FILE"
+    unset -f awk
+    [ "$status" -ne 0 ]
+    cmp "$ENV_FILE" "$TEST_DIR/env.before"
+    ! ls "$TEST_DIR" | command grep -q identity
+}
+
+@test "a failed replacement leaves docker/.env byte-identical" {
+    aws_prefill
+    secrets_env
+    mv() { return 1; }
+    run cloud_identity_stage "$PREFILL" "$ENV_FILE"
+    unset -f mv
+    [ "$status" -ne 0 ]
+    cmp "$ENV_FILE" "$TEST_DIR/env.before"
+    ! ls "$TEST_DIR" | grep -q identity
+}
+
+@test "a successful stage keeps every secret line and the private mode" {
+    aws_prefill
+    secrets_env
+    cloud_identity_stage "$PREFILL" "$ENV_FILE" >/dev/null
+    while IFS= read -r line; do grep -qxF "$line" "$ENV_FILE"; done < "$TEST_DIR/env.before"
+    perms="$(stat -c '%a' "$ENV_FILE" 2>/dev/null || stat -f '%Lp' "$ENV_FILE")"
+    [ "$perms" = "600" ]
+}
