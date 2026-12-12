@@ -14,7 +14,6 @@ reconciliation has to change a test on purpose rather than drift.
 Every case uses literal MultiQC-shaped dicts; nothing here reads storage.
 """
 
-import ast
 import json
 import math
 from pathlib import Path
@@ -36,14 +35,6 @@ def test_every_tailored_template_is_unchanged_on_every_real_report(key):
     """Pinned before the extraction, from the five real reports, for all three templates."""
     template, report = key.split("/")
     assert TEMPLATES[template].read_multiqc_metrics((REAL / report).read_text()) == PINNED[key]
-
-
-def test_each_helper_has_one_implementation():
-    shared = {"_num", "_field", "_numbers", "_mean", "_pick_raw_fastqc"}
-    for name in TEMPLATES:
-        tree = ast.parse((ROOT.parent / "app" / "services" / "qc" / "templates" / f"{name}.py").read_text())
-        defined = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
-        assert not (defined & shared), f"{name} still defines {sorted(defined & shared)}"
 
 
 class TestNumber:

@@ -342,3 +342,47 @@ test("an experiment past the first hundred is found by name and launched (#104)"
   await waitFor(() => expect(mockPost).toHaveBeenCalled());
   expect(lastPost()).toMatchObject({ experiment_id: 670 });
 });
+
+// A failed file read is not "No files found for this experiment.": the picker says the read failed,
+// and the next read (a new opening, or another experiment) shows the real files.
+function filesOf42Fail(times: number) {
+  const base = mockGet.getMockImplementation()!;
+  let failures = 0;
+  mockGet.mockImplementation((url: string, ...rest: unknown[]) => {
+    if (url.includes("/api/experiments/42/files") && failures < times) {
+      failures += 1;
+      return Promise.reject(new Error("Backend unavailable"));
+    }
+    return base(url, ...rest);
+  });
+}
+
+test("a failed file read says so instead of claiming the experiment has no files", async () => {
+  serve();
+  filesOf42Fail(Infinity);
+  render(<NotebooksPage />);
+  const dialog = await openDialog();
+  fireEvent.change(await within(dialog).findByRole("combobox", { name: "Experiment" }), { target: { value: "42" } });
+
+  expect(await within(dialog).findByTestId("experiment-files-load-failed")).toHaveTextContent(/could not be loaded/i);
+  expect(within(dialog).queryByText("No files found for this experiment.")).not.toBeInTheDocument();
+
+  fireEvent.change(within(dialog).getByRole("combobox", { name: "Experiment" }), { target: { value: "43" } });
+  expect(await within(dialog).findByText("b43.h5ad")).toBeInTheDocument();
+  expect(within(dialog).queryByTestId("experiment-files-load-failed")).not.toBeInTheDocument();
+});
+
+test("reopening after a failed file read reads again and shows the real files", async () => {
+  serve();
+  filesOf42Fail(1);
+  render(<NotebooksPage />);
+  let dialog = await openDialog();
+  fireEvent.change(await within(dialog).findByRole("combobox", { name: "Experiment" }), { target: { value: "42" } });
+  await within(dialog).findByTestId("experiment-files-load-failed");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+  dialog = await openDialog();
+  fireEvent.change(await within(dialog).findByRole("combobox", { name: "Experiment" }), { target: { value: "42" } });
+  expect(await within(dialog).findByText("a42.h5ad")).toBeInTheDocument();
+  expect(within(dialog).queryByTestId("experiment-files-load-failed")).not.toBeInTheDocument();
+});

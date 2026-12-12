@@ -84,14 +84,56 @@ export BIOAF_TEST_DATABASE_URL=postgresql+asyncpg://bioaf_test:test@localhost:55
 uv run pytest -n 4 --tb=short tests/
 ```
 
-Stop the disposable server afterward with `docker stop bioaf-test-postgres`. Fixtures isolate mutable
-module state and route sessions into per-invocation/per-worker schemas. Some test families use a
-migration-built worker baseline and reset or roll back changes; others still use the existing schema
-fixture. Schema fidelity is not universal. Historical upgrade tests need the repository's release tags
-and full Git history.
+Stop the disposable server afterward with `docker stop bioaf-test-postgres`. Without Docker,
+`uv run python -m tests.support.disposable_pg run -- python -m pytest ...` starts a throwaway
+PostgreSQL 16 server (initdb) for one command and removes it afterward. Historical upgrade tests need
+the repository's release tags and full Git history.
 
-For coverage, use `--cov=app --cov-report=term-missing --cov-report=json`. The separate unit selection is
-`uv run python -m tests.support.unit_selection -q -n 0`; it is reported separately from the combined suite.
+### Focused runs and the full suite
+
+While working, run the files that exercise what you changed, for example
+`uv run pytest -n 4 tests/test_upload_sessions.py`. The reviewed unit selection,
+`uv run python -m tests.support.unit_selection -q -n 0`, runs decision tests that need no database and
+is reported separately from the combined suite. The full suite (`tests/`, unit and integration tests
+together) is the gate: run it before opening a pull request, and CI runs it on every full PR. For
+coverage, add `--cov=app --cov-report=term-missing --cov-report=json`.
+
+### Database fixture routes
+
+Fixtures isolate mutable module state and route sessions into per-invocation, per-worker schemas. The
+route for each file comes from `tests/support/fixture_routes.py`, using the category the isolation
+inventory records for it (`tests/isolation_inventory.json`):
+
+- `rollback`: the worker's migration-built schema inside one outer transaction, rolled back after the
+  test. For files whose work all happens on one connection.
+- `migrated_reset`: the same migration-built schema, reset to its empty-upgrade baseline (migration
+  seeds included) before the test. For HTTP requests, independent sessions, committed events and
+  background work.
+- `existing`: a fresh `create_all` schema per test, dropped after. Slow; kept for files listed with a
+  reason (`KEPT_EXISTING`, `SEED_ASSUMING`, `UNRESOLVED_ISOLATED`) and for schema files.
+
+Both migrated routes start from what migrations seed, so set configuration with
+`tests.support.platform_config.set_platform_config` (insert or replace) rather than inserting
+`platform_config` rows that may already exist.
+
+A new test file must get a decision. Run `python -m tests.support.isolation_inventory --write` and
+review the diff. Then add the file to the pilot its category allows, after it passes there serially,
+in parallel and with `--shuffle-seed`, or list it in `fixture_routes.py` with the reason it stays
+isolated. `test_worker_schema_routes.py` fails on a database file with no decision.
+`BIOAF_FIXTURE_ROUTES=existing` forces the old route for comparisons, and
+`BIOAF_FIXTURE_TRIAL="rollback=single_connection;migrated_reset=real_commit"` tries whole categories
+without editing the lists.
+
+### Reading timing evidence
+
+`--phase-report=PATH` writes every setup, call and teardown duration as JSON lines, with a first line
+describing the run (commit, workers, database, durability, bcrypt rounds). CI uploads it, with JUnit
+and coverage, as the `backend-test-evidence` artifact. Summarize one or more reports with
+`python -m tests.plugins.phase_report REPORT.jsonl`, or compare variants with
+`python -m tests.plugins.phase_report compare base='a-*.jsonl' cand='b-*.jsonl'`. Phase sums add up
+time across workers, so a fall in worker-seconds is not an equal fall in wall time. Hosted runner
+speed varies widely between runs, so compare the same tests on the same commit and settings before
+claiming a saving.
 
 ## Frontend and Other Checks
 

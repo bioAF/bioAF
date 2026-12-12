@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
+from tests.support.platform_config import set_platform_config
 
 LEAKY = (
     "503 POST https://storage.googleapis.com/storage/v1/b/bioaf-ingest-acme-4bd459/o/"
@@ -40,10 +41,9 @@ def _adapter(**failures):
 
 @pytest_asyncio.fixture
 async def storage_config(session, admin_user):
-    from app.models.component import PlatformConfig
 
-    session.add(PlatformConfig(key="ingest_bucket_name", value="bioaf-ingest-test-abc123"))
-    session.add(PlatformConfig(key="raw_bucket_name", value="bioaf-raw-test-abc123"))
+    await set_platform_config(session, ingest_bucket_name="bioaf-ingest-test-abc123")
+    await set_platform_config(session, raw_bucket_name="bioaf-raw-test-abc123")
     await session.flush()
     await session.commit()
 

@@ -1,4 +1,7 @@
-"""Tests for Phase 22 migration: notebook session K8s columns and platform_config keys."""
+"""Phase 22 (migration 028): notebook session K8s columns and platform_config keys.
+
+The test schema is built by the real migration chain: the assertions read what the upgrade left,
+in this test's own schema, and nothing inserts the seeds first."""
 
 import pytest
 from sqlalchemy import text
@@ -11,7 +14,8 @@ async def test_notebook_sessions_has_k8s_columns(session):
         text("""
             SELECT column_name, data_type
             FROM information_schema.columns
-            WHERE table_name = 'compute_sessions'
+            WHERE table_schema = current_schema()
+            AND table_name = 'compute_sessions'
             AND column_name IN (
                 'k8s_pod_name', 'k8s_namespace', 'access_url',
                 'gcs_home_prefix', 'last_activity_at'
@@ -35,22 +39,7 @@ async def test_notebook_sessions_has_k8s_columns(session):
 
 
 @pytest.mark.asyncio
-async def test_platform_config_accepts_notebook_keys(session):
-    """Platform config table accepts the notebook-related keys from migration 028."""
-    # Simulate what the migration does: insert platform_config keys
-    await session.execute(
-        text("""
-            INSERT INTO platform_config (key, value) VALUES
-                ('k8s_notebook_namespace', 'bioaf-notebooks'),
-                ('notebook_idle_timeout_hours', '4'),
-                ('notebook_idle_warning_minutes', '15'),
-                ('bioaf_scrna_image', 'null'),
-                ('artifact_registry_repo', 'null')
-            ON CONFLICT (key) DO NOTHING
-        """)
-    )
-    await session.flush()
-
+async def test_the_migrated_schema_has_the_notebook_keys_with_their_defaults(session):
     result = await session.execute(
         text("""
             SELECT key, value FROM platform_config
@@ -61,13 +50,12 @@ async def test_platform_config_accepts_notebook_keys(session):
                 'bioaf_scrna_image',
                 'artifact_registry_repo'
             )
-            ORDER BY key
         """)
     )
-    rows = {row[0]: row[1] for row in result.fetchall()}
-
-    assert rows["k8s_notebook_namespace"] == "bioaf-notebooks"
-    assert rows["notebook_idle_timeout_hours"] == "4"
-    assert rows["notebook_idle_warning_minutes"] == "15"
-    assert rows["bioaf_scrna_image"] == "null"
-    assert rows["artifact_registry_repo"] == "null"
+    assert sorted(result.fetchall()) == [
+        ("artifact_registry_repo", "null"),
+        ("bioaf_scrna_image", "null"),
+        ("k8s_notebook_namespace", "bioaf-notebooks"),
+        ("notebook_idle_timeout_hours", "4"),
+        ("notebook_idle_warning_minutes", "15"),
+    ]

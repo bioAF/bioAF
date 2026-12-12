@@ -1,4 +1,10 @@
+import { dirname, join } from "path";
+import { fileURLToPath } from "url";
 import nextCoreWebVitals from "eslint-config-next/core-web-vitals";
+import bioaf from "./eslint-rules/index.cjs";
+import handRolledActionAllowance from "./eslint-rules/hand-rolled-action-button.allowlist.json" with { type: "json" };
+
+const SRC = join(dirname(fileURLToPath(import.meta.url)), "src");
 
 // eslint-plugin-react-hooks 7 recommends the React Compiler rules as errors. Adopting them is separate work from the
 // Next.js 16 migration, so only the two hook rules in force before it stay on: rules-of-hooks (error) and
@@ -32,6 +38,16 @@ const config = [
     rules: {
       "@next/next/no-img-element": "off",
       ...Object.fromEntries(REACT_COMPILER_RULES.map((rule) => [`react-hooks/${rule}`, "off"])),
+    },
+  },
+  {
+    // Primary and danger actions use components/ui/Button. The raw ones left from the sweep are held per file
+    // to exactly the count in the allowlist: tests/consistency/handRolledActionButtonRule.test.ts.
+    files: ["src/**/*.tsx"],
+    ignores: ["src/**/__tests__/**", "src/**/*.test.tsx", "src/components/ui/Button.tsx"],
+    plugins: { bioaf },
+    rules: {
+      "bioaf/hand-rolled-action-button": ["error", { root: SRC, allowance: handRolledActionAllowance }],
     },
   },
 ];

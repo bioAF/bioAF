@@ -73,10 +73,11 @@ class CaseDatabase:
         self.backups = self.dir / "backups"
         self.status = self.dir / "update-status"
 
-    async def create(self) -> None:
+    async def create(self, template: str | None = None) -> None:
         conn = await asyncpg.connect(plain(TEST_URL))
         try:
-            await conn.execute(f'CREATE DATABASE "{self.name}"')
+            clause = f' TEMPLATE "{template}" STRATEGY FILE_COPY' if template else ""
+            await conn.execute(f'CREATE DATABASE "{self.name}"{clause}')
         finally:
             await conn.close()
 
@@ -138,6 +139,58 @@ def case_database():
     asyncio.run(db.create())
     yield db
     asyncio.run(db.drop())
+
+
+async def _admin(*statements: str) -> None:
+    conn = await asyncpg.connect(plain(TEST_URL))
+    try:
+        for statement in statements:
+            await conn.execute(statement)
+    finally:
+        await conn.close()
+
+
+class ReleaseTemplates:
+    """Immutable prior-release databases, one per exact (release commit, migration head), cloned per case.
+
+    The first case for a release builds it with ``historical_runner.build`` into a template database;
+    the build's own connections are closed when its process exits, and the template is then closed to
+    connections, so it cannot change after it is built. Every case is ``CREATE DATABASE ... TEMPLATE``
+    (``STRATEGY FILE_COPY``: one checkpoint and a file copy, not the whole database through WAL):
+    its own writable copy, populated by the test itself. A build that fails is dropped and not cached.
+    ``close`` drops every template this process built; a hard kill leaves ``tmpl_*`` databases behind,
+    as it leaves ``hist_*`` case databases.
+    """
+
+    def __init__(self) -> None:
+        self._built: dict[tuple[str, str], str] = {}
+
+    def names(self) -> list[str]:
+        return sorted(self._built.values())
+
+    def _template(self, commit: str, head: str) -> str:
+        key = (commit, head)
+        if key in self._built:
+            return self._built[key]
+        name = f"tmpl_{uuid.uuid4().hex[:12]}"
+        asyncio.run(_admin(f'CREATE DATABASE "{name}"'))
+        try:
+            runner.build(commit, head, _with_database(TEST_URL, name))
+            asyncio.run(_admin(f'ALTER DATABASE "{name}" WITH ALLOW_CONNECTIONS false'))
+        except BaseException:
+            asyncio.run(_admin(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+            raise
+        self._built[key] = name
+        return name
+
+    def create_case(self, case: CaseDatabase, commit: str, head: str) -> None:
+        """Create ``case`` as a copy of the release's schema and seeds."""
+        asyncio.run(case.create(template=self._template(commit, head)))
+
+    def close(self) -> None:
+        for name in self._built.values():
+            asyncio.run(_admin(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        self._built.clear()
 
 
 def code_head() -> str:

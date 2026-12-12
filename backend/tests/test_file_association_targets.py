@@ -13,13 +13,13 @@ import pytest_asyncio
 from sqlalchemy import text
 
 from tests.test_upload_ingest_bucket import _storage_adapter
+from tests.support.platform_config import set_platform_config
 
 pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture
 async def world(session, admin_user, admin_token):
-    from app.models.component import PlatformConfig
     from app.models.experiment import Experiment
     from app.models.file import File
     from app.models.organization import Organization
@@ -27,7 +27,7 @@ async def world(session, admin_user, admin_token):
     from app.models.sample import Sample
 
     org = admin_user.organization_id
-    session.add(PlatformConfig(key="ingest_bucket_name", value="bioaf-ingest-test"))
+    await set_platform_config(session, ingest_bucket_name="bioaf-ingest-test")
     mine_exp, target_exp = Experiment(name="Mine", organization_id=org), Experiment(name="Target", organization_id=org)
     session.add_all([mine_exp, target_exp])
     await session.flush()

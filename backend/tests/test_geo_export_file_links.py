@@ -12,6 +12,7 @@ import pytest
 import pytest_asyncio
 
 from tests.support.geo_package import read_package
+from tests.support.platform_config import set_platform_config
 
 
 async def _file(session, org_id, exp_id, filename, file_type, *, uri_exp_id=None):
@@ -159,11 +160,10 @@ async def test_new_uploads_carry_their_selected_sample_into_geo(
     import io
     from unittest.mock import patch
 
-    from app.models.component import PlatformConfig
     from app.models.sample import Sample
     from tests.test_upload_ingest_bucket import _storage_adapter
 
-    session.add(PlatformConfig(key="ingest_bucket_name", value="bioaf-ingest-test"))
+    await set_platform_config(session, ingest_bucket_name="bioaf-ingest-test")
     resp = await client.post(
         "/api/experiments",
         json={"name": "GEO Uploads", "description": "New uploads."},

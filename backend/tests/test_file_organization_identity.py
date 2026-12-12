@@ -21,19 +21,18 @@ from app.models.file import File
 from app.services import storage_cleanup
 from app.services.file_organization import FileOrganizationService
 from tests.support.object_store import recording_store
+from tests.support.platform_config import set_platform_config
 
 pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture
 async def world(session, admin_user):
-    from app.models.component import PlatformConfig
     from app.models.experiment import Experiment
     from app.models.organization import Organization
 
     org = admin_user.organization_id
-    session.add(PlatformConfig(key="ingest_bucket_name", value="bioaf-ingest-test"))
-    session.add(PlatformConfig(key="raw_bucket_name", value="bioaf-raw-test"))
+    await set_platform_config(session, ingest_bucket_name="bioaf-ingest-test", raw_bucket_name="bioaf-raw-test")
     exps = [Experiment(name=f"E{n}", organization_id=org, owner_user_id=admin_user.id) for n in range(2)]
     foreign = Organization(name="Foreign", setup_complete=True)
     session.add_all([*exps, foreign])

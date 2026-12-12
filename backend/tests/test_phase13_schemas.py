@@ -3,7 +3,9 @@
 The Naming Profile schemas were rewritten in 2026-06 (see
 local/Naming Profiles/redesign-plan.md). This file now exercises the new
 shape; the closed-enum field-name tests it used to carry are gone with the
-feature they tested.
+feature they tested. Only the decisions the schemas make are here (validators, blank and empty
+rejections, the field-type enum, defaults); accepting a valid payload is proven through the API
+(test_naming_profile_api.py, test_ingest_api.py).
 """
 
 import pytest
@@ -35,13 +37,6 @@ def _number_segment(**overrides) -> SegmentDefinition:
 
 
 class TestSegmentDefinition:
-    def test_valid_segment(self):
-        seg = _number_segment()
-        assert seg.field_name == "SampleID"
-        assert seg.identifier == "SMP"
-        assert seg.field_type == "number"
-        assert seg.position == 0
-
     def test_invalid_field_type_value(self):
         with pytest.raises(ValidationError):
             SegmentDefinition(
@@ -57,12 +52,8 @@ class TestSegmentDefinition:
 
 
 class TestNamingProfileCreate:
-    def test_valid_profile(self):
-        profile = NamingProfileCreate(
-            name="Test Profile",
-            segments=[_number_segment()],
-        )
-        assert profile.name == "Test Profile"
+    def test_a_profile_without_options_gets_the_defaults(self):
+        profile = NamingProfileCreate(name="Test Profile", segments=[_number_segment()])
         assert profile.delimiter == "_"
         assert profile.strip_extension is True
         assert profile.experiment_template_id is None
@@ -81,14 +72,6 @@ class TestNamingProfileCreate:
 
 
 class TestNamingProfileTestRequest:
-    def test_valid_request(self):
-        req = NamingProfileTestRequest(
-            filenames=["test.fastq", "sample.bam"],
-            segments=[_number_segment()],
-        )
-        assert len(req.filenames) == 2
-        assert len(req.segments) == 1
-
     def test_empty_filenames_rejected(self):
         with pytest.raises(ValidationError):
             NamingProfileTestRequest(filenames=[], segments=[_number_segment()])
@@ -99,20 +82,12 @@ class TestNamingProfileTestRequest:
 
 
 class TestIngestSimulateRequest:
-    def test_valid_request(self):
-        req = IngestSimulateRequest(filename="test.fastq", file_size_bytes=1024)
-        assert req.filename == "test.fastq"
-
     def test_empty_filename_rejected(self):
         with pytest.raises(ValidationError):
             IngestSimulateRequest(filename="   ")
 
 
 class TestBulkReassignRequest:
-    def test_valid_request(self):
-        req = BulkReassignRequest(file_ids=[1, 2, 3], target_project_id=1)
-        assert len(req.file_ids) == 3
-
     def test_empty_file_ids_rejected(self):
         with pytest.raises(ValidationError):
             BulkReassignRequest(file_ids=[])

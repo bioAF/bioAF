@@ -125,3 +125,28 @@ test("reopening after a denial that lifted returns to the picker", async () => {
   expect(await screen.findByRole("option", { name: "Atlas" })).toBeInTheDocument();
   expect(screen.queryByText(/does not include viewing projects/)).not.toBeInTheDocument();
 });
+
+test("a failure offers no picker to create a duplicate from, and Retry shows the real projects", async () => {
+  const user = userEvent.setup();
+  let backendUp = false;
+  givenProjects(() =>
+    backendUp
+      ? Promise.resolve({ projects: [{ id: 2, name: "Atlas" }] })
+      : Promise.reject(new Error("Backend unavailable")),
+  );
+  render(<DatasetBrowser />);
+  await openAddToProject(user);
+
+  expect(screen.getByTestId("projects-load-failed")).toHaveTextContent(/could not be loaded/i);
+  expect(screen.queryByLabelText("Select Project")).not.toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: "+ Create New Project" })).not.toBeInTheDocument();
+  expect(submit()).toBeDisabled();
+
+  backendUp = true;
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+
+  expect(await screen.findByRole("option", { name: "Atlas" })).toBeInTheDocument();
+  expect(screen.queryByTestId("projects-load-failed")).not.toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText("Select Project"), "2");
+  expect(submit()).toBeEnabled();
+});

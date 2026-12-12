@@ -362,3 +362,36 @@ def test_seed_assuming_files_stay_on_the_existing_route():
     assert not (fixture_routes.SEED_ASSUMING & fixture_routes.KEPT_EXISTING)
     for name in fixture_routes.SEED_ASSUMING:
         assert fixture_routes.route_for(name) == "existing"
+
+
+def test_every_database_file_has_a_deliberate_route_decision():
+    """A file that uses the database is on a pilot, or isolated with a recorded reason.
+
+    Schema files keep a dedicated baseline by their category. Every other database file is either
+    characterized onto a migrated route or listed as a reviewed exception, so a new file cannot
+    sit on the slow isolated route without anyone deciding it should."""
+    import json
+    from pathlib import Path
+
+    inventory = json.loads((Path(__file__).parent / "isolation_inventory.json").read_text())["files"]
+    decided = (
+        fixture_routes.MIGRATED_RESET_PILOT
+        | fixture_routes.ROLLBACK_PILOT
+        | fixture_routes.KEPT_EXISTING
+        | fixture_routes.SEED_ASSUMING
+        | set(fixture_routes.UNRESOLVED_ISOLATED)
+    )
+    undecided = sorted(
+        name
+        for name, entry in inventory.items()
+        if entry["category"] not in {"no_database", "schema"} and name not in decided
+    )
+    assert undecided == [], "characterize these on a migrated route or record why they stay isolated"
+
+
+def test_unresolved_isolated_files_stay_isolated_and_say_why():
+    pilots = fixture_routes.MIGRATED_RESET_PILOT | fixture_routes.ROLLBACK_PILOT
+    for name, reason in fixture_routes.UNRESOLVED_ISOLATED.items():
+        assert name not in pilots | fixture_routes.KEPT_EXISTING | fixture_routes.SEED_ASSUMING, name
+        assert reason.strip(), name
+        assert fixture_routes.route_for(name) == "existing"

@@ -826,6 +826,10 @@ async def test_a_second_backup_while_one_runs_is_refused(monkeypatch, backup_db_
     with patch("app.adapters.registry.get_storage_adapter", return_value=adapter):
         first = asyncio_mod.create_task(BackupService.run_postgres_backup(_backup_session(), org_id=1))
         while not spawned:
+            # A first backup refused before pg_dump (for example below the scratch floor) would
+            # otherwise leave this waiting forever.
+            if first.done():
+                pytest.fail(f"the first backup returned before pg_dump started: {first.result()!r}")
             await asyncio_mod.sleep(0.01)
         second = await BackupService.run_postgres_backup(_backup_session(), org_id=1)
         response = await client.post(

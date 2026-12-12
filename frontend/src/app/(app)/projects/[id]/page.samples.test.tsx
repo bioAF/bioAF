@@ -105,3 +105,24 @@ test("a failure is reported, not shown as an empty list", async () => {
 
   expect(await screen.findByTestId("available-samples-load-failed")).toBeInTheDocument();
 });
+
+test("a failure does not claim there are no samples, cannot add, and reopening shows the real samples", async () => {
+  let backendUp = false;
+  givenSamples(() =>
+    backendUp
+      ? Promise.resolve({ samples: [option(6, "S6")], total: 1 })
+      : Promise.reject(new Error("Backend unavailable")),
+  );
+  await openPicker();
+
+  expect(await screen.findByTestId("available-samples-load-failed")).toHaveTextContent(/could not be loaded/i);
+  expect(screen.queryByText("No matching samples available.")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Add to Project" })).toBeDisabled();
+
+  backendUp = true;
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Samples" }));
+
+  expect(await screen.findByRole("checkbox", { name: "Select sample S6" })).toBeInTheDocument();
+  expect(screen.queryByTestId("available-samples-load-failed")).not.toBeInTheDocument();
+});

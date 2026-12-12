@@ -5,7 +5,7 @@
  * is worse than rendering emptiness: it is a false statement about the user's
  * data. A 500, an expired session and a deleted run all read identically.
  */
-import { render, screen, waitFor } from "@/testing/renderWithProviders";
+import { render, screen, waitFor, fireEvent } from "@/testing/renderWithProviders";
 import PipelineRunDetailPage from "./page";
 
 jest.mock("@/lib/auth", () => ({
@@ -244,5 +244,65 @@ describe("a run that failed before any progress was recorded", () => {
     await waitFor(() => expect(screen.queryByTestId("error-message")).not.toBeInTheDocument());
     expect(screen.queryByTestId("run-failure-reason")).not.toBeInTheDocument();
     expect(screen.queryByText(/ran out of memory/i)).not.toBeInTheDocument();
+  });
+});
+
+/**
+ * A custom run's pod system logs are read when a run has failed and the user is
+ * looking for why. "(empty)" says the pod printed nothing, which is the opposite
+ * of what a failed request means.
+ */
+describe("a custom run's pod system logs", () => {
+  const CUSTOM_RUN = {
+    id: 42,
+    status: "failed",
+    pipeline_name: "In-house QC",
+    pipeline_key: null,
+    custom_pipeline_version_id: 12,
+    experiment: null,
+    submitted_by: null,
+    created_at: "2026-06-01T00:00:00Z",
+    started_at: "2026-06-01T00:00:00Z",
+    completed_at: "2026-06-01T00:04:00Z",
+    error_message: null,
+    failure_reason: null,
+    progress: null,
+    parameters: {},
+    compute_job_ref: "bioaf-custom-42",
+    processes: [],
+  };
+
+  function mountRun(podLogs: () => Promise<unknown>) {
+    mockGet.mockImplementation((url: string) => {
+      if (url.includes("/logs?source=pod")) return podLogs();
+      if (url === "/api/pipeline-runs/42/logs") {
+        return Promise.resolve({ stdout: "terminal output", stderr: "", pod_logs_available: true });
+      }
+      if (url === "/api/pipeline-runs/42") return Promise.resolve(CUSTOM_RUN);
+      return Promise.resolve({});
+    });
+    render(<PipelineRunDetailPage />);
+  }
+
+  test("a failed read says so instead of showing an empty log, and showing them again reads the real logs", async () => {
+    let backendUp = false;
+    mountRun(() =>
+      backendUp
+        ? Promise.resolve({ stdout: "pod says the reference was missing", stderr: "" })
+        : Promise.reject(new Error("Backend unavailable")),
+    );
+    await screen.findByText("terminal output");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show System Logs" }));
+
+    expect(await screen.findByTestId("system-logs-load-failed")).toHaveTextContent(/could not be loaded/i);
+    expect(screen.queryByText("(empty)")).not.toBeInTheDocument();
+
+    backendUp = true;
+    fireEvent.click(screen.getByRole("button", { name: "Hide System Logs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show System Logs" }));
+
+    expect(await screen.findByText("pod says the reference was missing")).toBeInTheDocument();
+    expect(screen.queryByTestId("system-logs-load-failed")).not.toBeInTheDocument();
   });
 });

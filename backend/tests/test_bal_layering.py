@@ -45,6 +45,7 @@ and deliberately broad (it also freezes mentions in comments/docstrings); a NEW
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
 import pytest
@@ -166,6 +167,23 @@ def _iter_app_modules(*, exclude_adapters: bool):
         yield rel.as_posix(), path.read_text()
 
 
+@functools.cache
+def _findings_outside_adapters(detector, *args) -> frozenset[tuple[str, str]]:
+    """(module, finding) for every finding ``detector`` reports in a module outside adapters/.
+
+    Computed once per test process and shared by a guard and its stale-entry check: the app tree
+    is read-only while the suite runs. Synthetic detector cases call the detectors directly."""
+    return frozenset(
+        (rel, item) for rel, source in _iter_app_modules(exclude_adapters=True) for item in detector(source, *args)
+    )
+
+
+@functools.cache
+def _modules_outside_adapters_where(predicate) -> frozenset[str]:
+    """Modules outside adapters/ for which ``predicate`` holds, computed once per test process."""
+    return frozenset(rel for rel, source in _iter_app_modules(exclude_adapters=True) if predicate(source))
+
+
 # Every cloud/k8s SDK import that exists today outside adapters/, as
 # (module path relative to app/, forbidden dotted import). This set ONLY
 # SHRINKS: each later phase drains the leaks it owns and deletes the matching
@@ -194,10 +212,7 @@ SDK_IMPORT_ALLOWLIST: set[tuple[str, str]] = set()
 
 
 def test_no_cloud_sdk_imports_outside_adapters():
-    violations: set[tuple[str, str]] = set()
-    for rel, source in _iter_app_modules(exclude_adapters=True):
-        for sdk in _forbidden_sdk_imports_in_source(source):
-            violations.add((rel, sdk))
+    violations = _findings_outside_adapters(_forbidden_sdk_imports_in_source)
 
     new_leaks = sorted(violations - SDK_IMPORT_ALLOWLIST)
     assert not new_leaks, (
@@ -214,10 +229,7 @@ def test_sdk_allowlist_has_no_stale_entries():
     forces the allowlist to shrink monotonically instead of accumulating dead
     exemptions.
     """
-    actual: set[tuple[str, str]] = set()
-    for rel, source in _iter_app_modules(exclude_adapters=True):
-        for sdk in _forbidden_sdk_imports_in_source(source):
-            actual.add((rel, sdk))
+    actual = _findings_outside_adapters(_forbidden_sdk_imports_in_source)
 
     stale = sorted(SDK_IMPORT_ALLOWLIST - actual)
     assert not stale, (
@@ -418,10 +430,7 @@ def test_credential_detector_ignores_service_sdk_and_clean_imports():
 
 
 def test_no_credential_sdk_imports_outside_adapters():
-    violations: set[tuple[str, str]] = set()
-    for rel, source in _iter_app_modules(exclude_adapters=True):
-        for sdk in _forbidden_sdk_imports_in_source(source, CREDENTIAL_SDK_PREFIXES):
-            violations.add((rel, sdk))
+    violations = _findings_outside_adapters(_forbidden_sdk_imports_in_source, CREDENTIAL_SDK_PREFIXES)
 
     new_leaks = sorted(violations - CREDENTIAL_SDK_ALLOWLIST)
     assert not new_leaks, (
@@ -433,10 +442,7 @@ def test_no_credential_sdk_imports_outside_adapters():
 
 
 def test_credential_sdk_allowlist_has_no_stale_entries():
-    actual: set[tuple[str, str]] = set()
-    for rel, source in _iter_app_modules(exclude_adapters=True):
-        for sdk in _forbidden_sdk_imports_in_source(source, CREDENTIAL_SDK_PREFIXES):
-            actual.add((rel, sdk))
+    actual = _findings_outside_adapters(_forbidden_sdk_imports_in_source, CREDENTIAL_SDK_PREFIXES)
 
     stale = sorted(CREDENTIAL_SDK_ALLOWLIST - actual)
     assert not stale, (
@@ -486,10 +492,7 @@ def test_shell_cli_detector_ignores_non_gcp_shell():
 
 
 def test_no_gcp_cli_shell_strings_outside_adapters():
-    violations: set[tuple[str, str]] = set()
-    for rel, source in _iter_app_modules(exclude_adapters=True):
-        for token in _shell_cli_tokens_in_source(source):
-            violations.add((rel, token))
+    violations = _findings_outside_adapters(_shell_cli_tokens_in_source)
 
     new_leaks = sorted(violations - SHELL_CLI_ALLOWLIST)
     assert not new_leaks, (
@@ -501,10 +504,7 @@ def test_no_gcp_cli_shell_strings_outside_adapters():
 
 
 def test_shell_cli_allowlist_has_no_stale_entries():
-    actual: set[tuple[str, str]] = set()
-    for rel, source in _iter_app_modules(exclude_adapters=True):
-        for token in _shell_cli_tokens_in_source(source):
-            actual.add((rel, token))
+    actual = _findings_outside_adapters(_shell_cli_tokens_in_source)
 
     stale = sorted(SHELL_CLI_ALLOWLIST - actual)
     assert not stale, (
@@ -579,7 +579,7 @@ def test_gs_uri_detector_matches_only_gcs_scheme():
 
 
 def test_no_gs_uri_literals_outside_adapters():
-    violations = {rel for rel, source in _iter_app_modules(exclude_adapters=True) if _gs_uri_in_source(source)}
+    violations = _modules_outside_adapters_where(_gs_uri_in_source)
 
     new_leaks = sorted(violations - GS_URI_LITERAL_ALLOWLIST)
     assert not new_leaks, (
@@ -590,7 +590,7 @@ def test_no_gs_uri_literals_outside_adapters():
 
 
 def test_gs_uri_allowlist_has_no_stale_entries():
-    actual = {rel for rel, source in _iter_app_modules(exclude_adapters=True) if _gs_uri_in_source(source)}
+    actual = _modules_outside_adapters_where(_gs_uri_in_source)
 
     stale = sorted(GS_URI_LITERAL_ALLOWLIST - actual)
     assert not stale, (
@@ -705,7 +705,7 @@ def test_source_this_cannot_parse_fails_closed(detector, scheme):
 
 
 def test_no_s3_uri_literals_outside_adapters():
-    violations = {rel for rel, source in _iter_app_modules(exclude_adapters=True) if _s3_uri_in_source(source)}
+    violations = _modules_outside_adapters_where(_s3_uri_in_source)
 
     new_leaks = sorted(violations - S3_URI_LITERAL_ALLOWLIST)
     assert not new_leaks, (
@@ -716,7 +716,7 @@ def test_no_s3_uri_literals_outside_adapters():
 
 
 def test_s3_uri_allowlist_has_no_stale_entries():
-    actual = {rel for rel, source in _iter_app_modules(exclude_adapters=True) if _s3_uri_in_source(source)}
+    actual = _modules_outside_adapters_where(_s3_uri_in_source)
 
     stale = sorted(S3_URI_LITERAL_ALLOWLIST - actual)
     assert not stale, (
@@ -773,7 +773,7 @@ def test_aws_cli_detector_ignores_config_value_and_sdk_and_prose():
 
 
 def test_no_aws_cli_shell_strings_outside_adapters():
-    violations = {rel for rel, source in _iter_app_modules(exclude_adapters=True) if _aws_cli_in_source(source)}
+    violations = _modules_outside_adapters_where(_aws_cli_in_source)
 
     new_leaks = sorted(violations - AWS_CLI_ALLOWLIST)
     assert not new_leaks, (
@@ -784,7 +784,7 @@ def test_no_aws_cli_shell_strings_outside_adapters():
 
 
 def test_aws_cli_allowlist_has_no_stale_entries():
-    actual = {rel for rel, source in _iter_app_modules(exclude_adapters=True) if _aws_cli_in_source(source)}
+    actual = _modules_outside_adapters_where(_aws_cli_in_source)
 
     stale = sorted(AWS_CLI_ALLOWLIST - actual)
     assert not stale, (
