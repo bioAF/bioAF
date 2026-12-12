@@ -16,6 +16,7 @@ from googleapiclient.errors import HttpError
 from sqlalchemy import func, select, text
 
 from app.models.sample import Sample
+from app.services import google_sheets_errors as sheets_errors
 
 pytestmark = pytest.mark.asyncio
 
@@ -272,23 +273,53 @@ UPSTREAM_CASES = [
 ]
 
 
-@pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.parametrize(
-    "label,metadata_error,values_error,expected_status,expected_fragment",
-    UPSTREAM_CASES,
-    ids=[c[0] for c in UPSTREAM_CASES],
-)
-async def test_upstream_failures_are_classified_and_safe(
-    client,
-    admin_token,
-    session,
-    route,
-    label,
-    metadata_error,
-    values_error,
-    expected_status,
-    expected_fragment,
-):
+# The category each upstream case must classify as (app/services/google_sheets_errors.py).
+EXPECTED_CATEGORY = {
+    "rejected selection": sheets_errors.INVALID_SELECTION,
+    "not shared": sheets_errors.ACCESS_DENIED,
+    "generic permission denied is access, not API disabled": sheets_errors.ACCESS_DENIED,
+    "API disabled (legacy reason)": sheets_errors.API_DISABLED,
+    "API disabled (ErrorInfo reason)": sheets_errors.API_DISABLED,
+    "missing spreadsheet": sheets_errors.NOT_FOUND,
+    "malformed 403 body": sheets_errors.ACCESS_DENIED,
+    "empty 400 body": sheets_errors.INVALID_SELECTION,
+    "upstream authentication": sheets_errors.UPSTREAM_AUTH,
+    "rate limited (429)": sheets_errors.RATE_LIMITED,
+    "rate limited (legacy 403 reason)": sheets_errors.RATE_LIMITED,
+    "server failure": sheets_errors.UNAVAILABLE,
+    "timeout": sheets_errors.TIMEOUT,
+    "transport failure": sheets_errors.UNAVAILABLE,
+    "connection reset": sheets_errors.UNAVAILABLE,
+    "lazy credential refresh failure": sheets_errors.UPSTREAM_AUTH,
+    "auth transport failure": sheets_errors.UNAVAILABLE,
+    "unexpected rejection of bioAF's own values request": sheets_errors.UNEXPECTED,
+    "unexpected application failure": sheets_errors.UNEXPECTED,
+}
+_BY_LABEL = {case[0]: case for case in UPSTREAM_CASES}
+
+# Every route reads through the same classification and translation (api/sheets_import._read_sheet),
+# so each upstream case's response and redaction are proven once through the header route. The
+# sample preview and confirm routes keep one case per kind of translation: the access message that
+# names the reader account, a structured HTTP status, an exception without one, and an unexpected
+# failure.
+ROUTE_CASES = ["not shared", "rate limited (429)", "timeout", "unexpected application failure"]
+
+
+@pytest.mark.parametrize("label", list(EXPECTED_CATEGORY))
+def test_each_upstream_failure_is_classified_from_its_structure(label):
+    _, metadata_error, values_error, _, _ = _BY_LABEL[label]
+    phase, error = (sheets_errors.METADATA, metadata_error) if metadata_error else (sheets_errors.VALUES, values_error)
+    failure = sheets_errors.classify(error, phase)
+    assert failure.category == EXPECTED_CATEGORY[label]
+    assert failure.phase == phase
+
+
+def test_every_upstream_case_has_an_expected_category():
+    assert set(EXPECTED_CATEGORY) == set(_BY_LABEL)
+
+
+async def _assert_upstream_case(client, admin_token, session, route, label):
+    _, metadata_error, values_error, expected_status, expected_fragment = _BY_LABEL[label]
     await _seed_reader_sa(session)
     with (
         patch(
@@ -302,6 +333,17 @@ async def test_upstream_failures_are_classified_and_safe(
     assert response.status_code == expected_status, response.text
     _assert_safe(response)
     assert expected_fragment.lower() in response.json()["detail"].lower()
+
+
+@pytest.mark.parametrize("label", list(EXPECTED_CATEGORY))
+async def test_every_upstream_failure_is_answered_safely_on_the_header_route(client, admin_token, session, label):
+    await _assert_upstream_case(client, admin_token, session, "header", label)
+
+
+@pytest.mark.parametrize("label", ROUTE_CASES)
+@pytest.mark.parametrize("route", ["preview", "confirm"])
+async def test_the_sample_routes_answer_upstream_failures_the_same_way(client, admin_token, session, route, label):
+    await _assert_upstream_case(client, admin_token, session, route, label)
 
 
 @pytest.mark.parametrize("route", ROUTES)
