@@ -49,7 +49,8 @@ def _trial(filename: str) -> str | None:
 
 # real_commit files that passed on migrated_reset (trial A, 2026-11-05; plan 9 re-trial, 2026-11-07;
 # test-efficiency branch, 2026-12-11: every remaining eligible file characterized parallel, shuffled,
-# serial and as two concurrent invocations). test_terraform_lock_providers.py is classified
+# serial and as two concurrent invocations; the step-05 credential and identity files likewise, 2026-12-12).
+# test_terraform_lock_providers.py is classified
 # single_connection but its recovery path opens its own sessions, so it takes committed reset.
 MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
     {
@@ -76,6 +77,8 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_auto_ingest_neutralized.py",
         "test_auto_run_launch_outcome.py",
         "test_aws_config_api.py",
+        "test_aws_credentials_provider.py",
+        "test_aws_validation_sanitized.py",
         "test_backend_sync_route.py",
         "test_backfill_costs_cli.py",
         "test_background_writers.py",
@@ -175,6 +178,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_git_trust.py",
         "test_gitops.py",
         "test_gke_cluster_location.py",
+        "test_google_integration_isolation.py",
         "test_historical_foreign_links.py",
         "test_host_maintenance_api.py",
         "test_host_maintenance_enrollment.py",
@@ -357,6 +361,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_stack_api.py",
         "test_stack_deploy_background.py",
         "test_stack_operation_routes.py",
+        "test_startup_cloud_identity.py",
         "test_startup_gate.py",
         "test_startup_sequence.py",
         "test_storage.py",
