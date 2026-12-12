@@ -5794,6 +5794,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_storage_current_name.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_storage_destroy.py": {
    "category": "single_connection",
    "evidence": [
@@ -6032,6 +6037,32 @@
     "fixture:db_engine",
     "fixture:session",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_terraform_lock.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_terraform_lock_providers.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
+  "test_terraform_lock_recovery.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory"
    ],
    "route": "committed_reset_candidate"
   },

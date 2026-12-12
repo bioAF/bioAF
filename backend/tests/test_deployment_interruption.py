@@ -308,8 +308,6 @@ def real_module(monkeypatch):
     )
     monkeypatch.setattr("asyncio.create_subprocess_exec", AsyncMock(return_value=process))
     monkeypatch.setattr(TerraformExecutor, "_run_captured", cli_fake(return_value=show))
-    monkeypatch.setattr(TerraformExecutor, "_delete_gcs_lock_file", staticmethod(AsyncMock()))
-    monkeypatch.setattr(TerraformExecutor, "_load_gcs_credentials", AsyncMock(return_value=None))
     import tempfile
     from pathlib import Path
 

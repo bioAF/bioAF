@@ -26,6 +26,10 @@ from app.platform.run_output_layout import directory_prefix
 from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_word
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
+    CurrentObject,
+    ObjectTooLarge,
+    StorageAccessDenied,
+    StorageOutcomeUnknown,
     UploadedPart,
     UploadSessionGrant,
     UploadSessionState,
@@ -626,6 +630,19 @@ class GcsStorageProvider(StorageProvider):
         creds = await self._get_credentials()
         return await storage_workers.run("storage delete", self._gcs_delete_if_unchanged, identity, creds)
 
+    async def read_current(self, uri: str, *, max_bytes: int) -> CurrentObject:
+        if self.is_local:
+            data, version = await asyncio.to_thread(self._local_fs().read_current, uri, max_bytes)
+            return CurrentObject(uri=uri, data=data, condition=version)
+        creds = await self._get_credentials()
+        return await asyncio.to_thread(self._gcs_read_current, uri, max_bytes, creds)
+
+    async def delete_current(self, uri: str, condition: str) -> bool:
+        if self.is_local:
+            return await storage_workers.run("storage delete", self._local_fs().delete_current, uri, condition)
+        creds = await self._get_credentials()
+        return await storage_workers.run("storage delete", self._gcs_delete_current, uri, condition, creds)
+
     async def inspect_object(self, uri: str) -> ObjectObservation:
         if self.is_local:
             size, version, md = await asyncio.to_thread(self._local_fs().inspect, uri)
@@ -1090,6 +1107,56 @@ class GcsStorageProvider(StorageProvider):
             return False
         except PreconditionFailed as e:
             raise ObjectChanged(identity.uri) from e
+        return True
+
+    def _gcs_read_current(self, uri: str, max_bytes: int, creds) -> CurrentObject:
+        """The live generation's metadata, then exactly that generation's bytes (``ifGenerationMatch``).
+
+        A replacement between the two reads is read again, a bounded number of times.
+        """
+        from google.api_core.exceptions import Forbidden, NotFound, PreconditionFailed
+
+        bucket, key = self._parse_uri(uri)
+        blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
+        for _ in range(3):
+            try:
+                blob.reload(timeout=VERSION_LIST_TIMEOUT_SECONDS)
+                if (blob.size or 0) > max_bytes:
+                    raise ObjectTooLarge(uri)
+                generation = blob.generation
+                data = blob.download_as_bytes(if_generation_match=generation, timeout=VERSION_LIST_TIMEOUT_SECONDS)
+            except NotFound as e:
+                raise StorageObjectNotFound(uri) from e
+            except Forbidden as e:
+                raise StorageAccessDenied(uri, "Forbidden") from e
+            except PreconditionFailed:
+                continue
+            if len(data) > max_bytes:
+                raise ObjectTooLarge(uri)
+            return CurrentObject(uri=uri, data=data, condition=f"generation:{generation}")
+        raise ObjectChanged(uri)
+
+    def _gcs_delete_current(self, uri: str, condition: str, creds) -> bool:
+        """Delete the live object (no generation targeted) with ``ifGenerationMatch``: on a versioned
+        bucket it becomes noncurrent, so no older generation becomes live."""
+        from google.api_core.exceptions import Forbidden, NotFound, PreconditionFailed
+
+        kind, _, value = condition.partition(":")
+        if kind != "generation" or not value.isdigit():
+            raise ObjectChanged(uri)
+        bucket, key = self._parse_uri(uri)
+        try:
+            self._get_gcs_client(creds).bucket(bucket).blob(key).delete(
+                if_generation_match=int(value), timeout=VERSION_DELETE_TIMEOUT_SECONDS
+            )
+        except NotFound:
+            return False
+        except PreconditionFailed as e:
+            raise ObjectChanged(uri) from e
+        except Forbidden as e:
+            raise StorageAccessDenied(uri, "Forbidden") from e
+        except Exception as e:  # noqa: BLE001 - a transport or provider failure whose effect is not known
+            raise StorageOutcomeUnknown(uri, type(e).__name__) from e
         return True
 
     def _gcs_inspect_object(self, uri: str, creds) -> ObjectObservation:

@@ -292,7 +292,8 @@ async def abandon_run(
     current_user: dict = require_permission("infrastructure", "create"),
     session: AsyncSession = Depends(get_session),
 ) -> TerraformRunDetail:
-    """Abandon a stuck Terraform run and release the GCS state lock."""
+    """Abandon a stuck Terraform run. Its state lock is released only when its exit is proven and the
+    lock is provably the run's own (see docs/operations/terraform-lock-recovery.md)."""
     user_id = int(current_user["sub"])
 
     # Lock cleanup follows operation authority: never while another operation holds exclusion.
@@ -323,7 +324,7 @@ async def get_terraform_status(
     config = await PlatformConfigService.get_many(session, keys)
     cloud = get_terraform_cloud(await get_cloud_provider(session))
 
-    # Check for active run (includes awaiting_confirmation since those hold GCS locks)
+    # Check for an active run (a plan awaiting confirmation still blocks new runs)
     active_result = await session.execute(
         select(TerraformRun).where(TerraformRun.status.in_(["planning", "applying", "awaiting_confirmation"]))
     )

@@ -11,6 +11,21 @@ import type { components } from "../../contracts/internal-api";
 export type OperationView = components["schemas"]["OperationView"];
 export type OperationStep = components["schemas"]["OperationStep"];
 export type ActiveOperation = components["schemas"]["ActiveOperationResponse"];
+export type LockInspection = components["schemas"]["LockInspection"];
+export type LockInspectionResponse = components["schemas"]["LockInspectionResponse"];
+
+/** How a Terraform state lock looks in storage now, for the recovery form. Never a user or host name. */
+export function lockStateText(lock: LockInspection): string {
+  const seen = lock.observed;
+  if (!seen) return lock.next_action ?? "The lock location could not be identified.";
+  if (seen.state === "absent") return "No lock.";
+  if (seen.state === "denied") return "bioAF is not allowed to read this lock.";
+  if (seen.state === "unavailable") return "The lock could not be read. Try again shortly.";
+  if (seen.state === "malformed") return "A lock object bioAF cannot read as a Terraform lock.";
+  const taken = seen.created ? `, taken ${timeWithDay(seen.created)}` : "";
+  if (lock.claimed_by_this_operation) return `Lock taken by this operation (ID ${seen.lock_id})${taken}.`;
+  return `Lock ${seen.lock_id} (${seen.operation ?? "unknown operation"})${taken}, not taken by this operation.`;
+}
 
 /** How each action is named mid-sentence ("Closing this window does not stop the teardown."). */
 const ACTION_NOUNS: Record<string, string> = {

@@ -6,6 +6,7 @@
 - ``GET  /api/v1/infrastructure/operations``: recent operations (administrators).
 - ``GET  /api/v1/infrastructure/operations/{id}``: one operation, for the status popup (M2, M5).
 - ``POST /api/v1/infrastructure/operations/{id}/seen``: an administrator opened its outcome (M9).
+- ``GET  /api/v1/infrastructure/operations/{id}/locks``: its Terraform state locks as stored (configure).
 - ``POST /api/v1/infrastructure/operations/{id}/recover``: audited recovery (M10, configure).
 - ``POST /api/v1/infrastructure/operations/{id}/cancel``: stop at the next safe point (M16, configure).
 
@@ -74,6 +75,14 @@ class OperationResources(BaseModel):
     completed: list[str] = Field(default_factory=list)
 
 
+class OperationLock(BaseModel):
+    """A Terraform state lock the operation took that is not confirmed released."""
+
+    module: str
+    outcome: str | None = None
+    next_action: str | None = None
+
+
 class OperationView(BaseModel):
     id: int
     action: str
@@ -95,6 +104,8 @@ class OperationView(BaseModel):
     outcome_seen_at: datetime | None = None
     # The running Terraform step's resources, while one runs.
     resources: OperationResources | None = None
+    # Terraform state locks this operation took that are not confirmed released.
+    terraform_locks: list[OperationLock] = Field(default_factory=list)
 
 
 class ActiveOperationResponse(BaseModel):
@@ -112,9 +123,51 @@ class OperationListResponse(BaseModel):
     operations: list[OperationView]
 
 
+class ReviewedLockRequest(BaseModel):
+    """A lock the administrator inspected (``GET .../locks``) and attests belongs to this operation."""
+
+    module: str = Field(min_length=1, max_length=100)
+    # The inspected object's ``observed.version``: a lock that changed since is refused.
+    version: str = Field(min_length=1, max_length=300)
+    lock_id: str | None = Field(default=None, max_length=64)
+
+
 class RecoverRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
     confirm: bool = False
+    release_locks: list[ReviewedLockRequest] = Field(default_factory=list, max_length=20)
+
+
+class ObservedLock(BaseModel):
+    state: Literal["absent", "valid", "malformed", "denied", "unavailable"]
+    lock_id: str | None = None
+    # The ID ``terraform force-unlock`` takes: the generation on GCS, else the lock ID.
+    unlock_id: str | None = None
+    operation: str | None = None
+    created: str | None = None
+    version: str | None = None
+
+
+class LockClaimView(BaseModel):
+    status: Literal["preparing", "claiming", "held", "settled"]
+    outcome: str | None = None
+    lock_id: str
+
+
+class LockInspection(BaseModel):
+    module: str
+    # The sanitized lock object reference (provider:bucket/key); None when it cannot be identified.
+    backend: str | None = None
+    claim: LockClaimView | None = None
+    observed: ObservedLock | None = None
+    claimed_by_this_operation: bool = False
+    # Present and not this operation's claimed lock: release it only through a reviewed recovery.
+    reviewable: bool = False
+    next_action: str | None = None
+
+
+class LockInspectionResponse(BaseModel):
+    locks: list[LockInspection]
 
 
 async def _view(session: AsyncSession, op: InfrastructureOperation) -> OperationView:
@@ -214,9 +267,21 @@ async def recover_operation_endpoint(
 ) -> OperationView:
     if not body.confirm:
         raise HTTPException(status_code=400, detail="Confirm that this Terraform process is no longer running.")
-    op = await ops.recover(session, operation_id, int(current_user["sub"]), reason=body.reason)
+    reviewed = [ops.ReviewedLock(module=r.module, version=r.version, lock_id=r.lock_id) for r in body.release_locks]
+    op = await ops.recover(session, operation_id, int(current_user["sub"]), reason=body.reason, release_locks=reviewed)
     await session.commit()
     return await _view(session, op)
+
+
+@router.get("/api/v1/infrastructure/operations/{operation_id}/locks", response_model=LockInspectionResponse)
+async def operation_locks_endpoint(
+    operation_id: int,
+    current_user: dict = require_permission("infrastructure", "configure"),
+    session: AsyncSession = Depends(get_session),
+) -> LockInspectionResponse:
+    """Read each Terraform state lock the operation's modules use, as stored now. Changes nothing."""
+    op = await _get(session, operation_id)
+    return LockInspectionResponse(locks=[LockInspection(**lock) for lock in await ops.inspect_locks(session, op)])
 
 
 @router.post("/api/v1/infrastructure/operations/{operation_id}/cancel", response_model=OperationView)

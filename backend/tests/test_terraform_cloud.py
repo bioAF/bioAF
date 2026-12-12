@@ -17,6 +17,7 @@ from app.services.terraform_cloud import (
     GcpTerraformCloud,
     get_terraform_cloud,
 )
+from app.services.terraform_lock import LockTargetUnavailable
 
 
 # --- resolver ----------------------------------------------------------------
@@ -175,10 +176,31 @@ class TestAwsTerraformCloud:
     def test_not_configured_message_mentions_aws(self):
         assert "AWS" in self.cloud.not_configured_message()
 
-    def test_lock_object_path_is_deferred_none(self):
-        # S3 native (use_lockfile) lock deletion is a deferred follow-up, so there
-        # is no executor-deletable lock object yet and lock cleanup no-ops on AWS.
-        assert self.cloud.lock_object_path("storage") is None
+    def test_lock_target_is_the_s3_native_lock_beside_the_state_init_uses(self):
+        config = {"aws_account_id": "123456789012", "aws_region": "us-west-2"}
+        target = self.cloud.lock_target(config, "storage")
+        # The same bucket and key backend_init_args gives terraform init.
+        assert f"-backend-config=bucket={target.bucket}" in self.cloud.backend_init_args(config, "storage", False)
+        assert target.bucket == "bioaf-tfstate-123456789012-us-west-2"
+        assert target.state_key == "storage/terraform.tfstate"
+        assert target.lock_key == "storage/terraform.tfstate.tflock"
+        # Terraform's S3 lock records <bucket>/<state key> as its path.
+        assert target.payload_path == "bioaf-tfstate-123456789012-us-west-2/storage/terraform.tfstate"
+        assert (target.provider, target.scope, target.module, target.workspace) == (
+            "aws",
+            "123456789012",
+            "storage",
+            "default",
+        )
+
+    def test_lock_target_honours_the_recorded_state_bucket(self):
+        config = {"aws_account_id": "123456789012", "terraform_state_bucket": "recorded-state"}
+        assert self.cloud.lock_target(config, "compute").bucket == "recorded-state"
+
+    def test_lock_target_refuses_the_unknown_account_fallback(self):
+        # Without an account the bucket would be "bioaf-tfstate-unknown-...": never a lock to touch.
+        with pytest.raises(LockTargetUnavailable):
+            self.cloud.lock_target({"aws_region": "us-east-1"}, "storage")
 
 
 # --- GCP column (behavior-preserving) ---------------------------------------
@@ -235,11 +257,34 @@ class TestGcpTerraformCloud:
     def test_not_configured_message_mentions_gcp(self):
         assert "GCP" in self.cloud.not_configured_message()
 
-    def test_lock_object_path_is_gcs_default_tflock(self):
-        # The GCS lock object the executor deletes after a failed/abandoned run,
-        # unchanged from the previous hardcoded "{module}/default.tflock".
-        assert self.cloud.lock_object_path("compute") == "compute/default.tflock"
-        assert self.cloud.lock_object_path(None) is None
+    def test_lock_target_is_the_gcs_default_workspace_lock(self):
+        config = {"gcp_project_id": "proj-1", "terraform_state_bucket": "proj-1-tfstate"}
+        target = self.cloud.lock_target(config, "compute")
+        assert "-backend-config=prefix=compute" in self.cloud.backend_init_args(config, "compute", False)
+        assert target.bucket == "proj-1-tfstate"
+        assert target.state_key == "compute/default.tfstate"
+        assert target.lock_key == "compute/default.tflock"
+        # Terraform's GCS lock records the lock object's own URL as its path.
+        assert target.payload_path == "gs://proj-1-tfstate/compute/default.tflock"
+        assert (target.provider, target.scope, target.workspace) == ("gcp", "proj-1", "default")
+
+    def test_lock_target_needs_a_recorded_state_bucket_and_project(self):
+        with pytest.raises(LockTargetUnavailable):
+            self.cloud.lock_target({"gcp_project_id": "proj-1"}, "compute")
+        with pytest.raises(LockTargetUnavailable):
+            self.cloud.lock_target({"terraform_state_bucket": "b"}, "compute")
+
+
+@pytest.mark.parametrize("cloud", [AwsTerraformCloud(), GcpTerraformCloud()], ids=["aws", "gcp"])
+@pytest.mark.parametrize("module", ["", None, "../storage", "storage/x", "Storage", "a b", "x" * 101])
+def test_a_lock_target_refuses_a_module_name_that_is_not_one_module(cloud, module):
+    config = {
+        "aws_account_id": "123456789012",
+        "gcp_project_id": "proj-1",
+        "terraform_state_bucket": "state-bucket",
+    }
+    with pytest.raises(LockTargetUnavailable):
+        cloud.lock_target(config, module)
 
 
 def test_the_disk_settings_are_read_back_with_the_other_pool_settings():

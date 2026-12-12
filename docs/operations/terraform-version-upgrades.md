@@ -116,7 +116,8 @@ the other modules or for AWS until the same checks pass there.
 Restoring is a manual operator procedure and never automatic. Use it only when it is proven safe:
 
 1. Stop every infrastructure writer (no running or queued operation, no outside Terraform). Keep
-   the state lock in place.
+   the state lock in place. Releasing a stuck lock is a different procedure that never touches
+   state: see [terraform-lock-recovery.md](terraform-lock-recovery.md).
 2. Copy the current state object aside first, so nothing is lost.
 3. Check that the current object's generation or version, lineage and serial are the ones you
    expect.

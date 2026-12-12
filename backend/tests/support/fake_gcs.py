@@ -54,6 +54,10 @@ class FakeGcs:
     # Generation-targeted deletes GCS applies whose answer is then lost (raises ConnectionError).
     lose_replies: int = 0
     bucket_read_error: Exception | None = None
+    # Object reads ("read") and live-name deletes ("delete") refused with 403 Forbidden.
+    denied: set[str] = field(default_factory=set)
+    # Live-name deletes GCS applies whose answer is then lost (raises ConnectionError).
+    lose_current_delete_replies: int = 0
 
     def put(self, bucket: str, key: str, data: bytes, *, metadata=None, content_type=None) -> StoredBlob:
         stored = StoredBlob(data, next(_generations), dict(metadata) if metadata else None, content_type)
@@ -154,7 +158,9 @@ class FakeBlob:
     def exists(self) -> bool:
         return self._current() is not None
 
-    def reload(self) -> None:
+    def reload(self, **_kw) -> None:
+        if "read" in self.gcs.denied:
+            raise Forbidden("read refused")
         stored = self._current()
         if stored is None:
             raise NotFound("no such object")
@@ -164,10 +170,14 @@ class FakeBlob:
         self.metadata = dict(stored.metadata) if stored.metadata else None
         self.content_type = stored.content_type
 
-    def download_as_bytes(self, start=None, end=None, **_kw) -> bytes:
+    def download_as_bytes(self, start=None, end=None, if_generation_match=None, **_kw) -> bytes:
+        if "read" in self.gcs.denied:
+            raise Forbidden("read refused")
         stored = self._current()
         if stored is None:
             raise NotFound("no such object")
+        if if_generation_match is not None and stored.generation != if_generation_match:
+            raise PreconditionFailed("generation does not match")
         return stored.data[start : None if end is None else end + 1] if start is not None else stored.data
 
     def upload_from_string(self, data, content_type=None, if_generation_match=None, **_kw) -> None:
@@ -185,7 +195,16 @@ class FakeBlob:
         self.generation, self.size = stored.generation, len(stored.data)
 
     def delete(self, if_generation_match: int | None = None, timeout=None, retry=None) -> None:
+        if self._pinned is None and "delete" in self.gcs.denied:
+            raise Forbidden("delete refused")
         self._delete(if_generation_match, timeout, retry)
+        if self._pinned is None:
+            with self.gcs.lock:
+                lost = self.gcs.lose_current_delete_replies > 0
+                if lost:
+                    self.gcs.lose_current_delete_replies -= 1
+            if lost:
+                raise ConnectionError("reply lost")
         if self._pinned is not None:
             with self.gcs.lock:
                 lost = self.gcs.lose_replies > 0

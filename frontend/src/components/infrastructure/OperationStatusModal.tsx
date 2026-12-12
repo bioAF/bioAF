@@ -8,10 +8,13 @@ import { logError, loadFailureMessage } from "@/lib/errorReporting";
 import {
   footerHint,
   isActive,
+  lockStateText,
   operationTitle,
   shortTime,
   timeWithDay,
   stepStateText,
+  type LockInspection,
+  type LockInspectionResponse,
   type OperationStep,
   type OperationView,
 } from "@/lib/infrastructureOperations";
@@ -64,17 +67,70 @@ function StepRow({
   );
 }
 
+/** Terraform state locks the operation took that bioAF has not confirmed released, with the next step. */
+function UnreleasedLocks({ op }: { op: OperationView }) {
+  const locks = op.terraform_locks ?? [];
+  if (locks.length === 0) return null;
+  return (
+    <div className="mt-4 rounded border border-amber-200 bg-amber-50 p-3 text-sm">
+      <p className="font-medium text-amber-900">Terraform state locks not released</p>
+      <ul className="mt-1 space-y-1 text-amber-900">
+        {locks.map((lock) => (
+          <li key={lock.module}>
+            <span className="font-medium">{lock.module}</span>
+            {lock.next_action ? `: ${lock.next_action}` : ""}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function reviewKey(lock: LockInspection): string {
+  return `${lock.module}:${lock.observed?.version ?? ""}`;
+}
+
 function RecoveryForm({ op, onRecovered }: { op: OperationView; onRecovered: () => void }) {
   const [reason, setReason] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reviewed, setReviewed] = useState<Set<string>>(new Set());
+  const locks = useResource<LockInspectionResponse>(
+    `infrastructure:operation:${op.id}:locks`,
+    useCallback(
+      (signal: AbortSignal) =>
+        api.get<LockInspectionResponse>(`/api/v1/infrastructure/operations/${op.id}/locks`, { signal }),
+      [op.id],
+    ),
+    { onError: (e) => logError("reading Terraform state locks", e) },
+  );
+  const inspected = locks.data?.locks ?? [];
+  const lockStopped = op.error_category === "terraform_lock_pending" && Boolean(op.recovered_at);
+
+  const toggle = (lock: LockInspection) =>
+    setReviewed((prev) => {
+      const next = new Set(prev);
+      const key = reviewKey(lock);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
 
   const submit = async () => {
     setBusy(true);
     setError(null);
+    const releaseLocks = inspected
+      .filter((lock) => lock.reviewable && reviewed.has(reviewKey(lock)))
+      .map((lock) => ({ module: lock.module, version: lock.observed?.version, lock_id: lock.observed?.lock_id ?? null }));
     try {
-      await api.post(`/api/v1/infrastructure/operations/${op.id}/recover`, { reason: reason.trim(), confirm: true });
+      await api.post(`/api/v1/infrastructure/operations/${op.id}/recover`, {
+        reason: reason.trim(),
+        confirm: true,
+        ...(releaseLocks.length > 0 ? { release_locks: releaseLocks } : {}),
+      });
+      setReviewed(new Set());
+      void locks.refresh();
       onRecovered();
     } catch (e) {
       logError("recording infrastructure recovery", e);
@@ -86,15 +142,54 @@ function RecoveryForm({ op, onRecovered }: { op: OperationView; onRecovered: () 
 
   return (
     <div className="mt-4 space-y-3 border-t border-gray-200 pt-4">
-      <p className="text-sm text-gray-700">
-        bioAF could not confirm that Terraform stopped. Starting another action while it might still run could damage
-        your infrastructure records.
-      </p>
-      <p className="text-sm text-gray-700">
-        On the bioAF server, check that no Terraform process is running, for example with{" "}
-        <code className="rounded bg-gray-100 px-1">ps -ef | grep &apos;[t]erraform&apos;</code>. Then record the recovery
-        below.
-      </p>
+      {lockStopped ? (
+        <p className="text-sm text-gray-700">
+          The Terraform process was recorded as stopped. bioAF has not yet released the Terraform state lock it took;
+          recover the operation again once the step above is done.
+        </p>
+      ) : (
+        <>
+          <p className="text-sm text-gray-700">
+            bioAF could not confirm that Terraform stopped. Starting another action while it might still run could
+            damage your infrastructure records.
+          </p>
+          <p className="text-sm text-gray-700">
+            On the bioAF server that ran this operation, check that no Terraform process is running, for example with{" "}
+            <code className="rounded bg-gray-100 px-1">ps -ef | grep &apos;[t]erraform&apos;</code>, and that nobody is
+            running Terraform against this installation from elsewhere. Then record the recovery below.
+          </p>
+        </>
+      )}
+      {inspected.length > 0 && (
+        <div className="text-sm">
+          <p className="font-medium text-gray-800">Terraform state locks as stored now</p>
+          <ul className="mt-1 space-y-2">
+            {inspected.map((lock) => (
+              <li key={lock.module} className="rounded border border-gray-200 p-2">
+                <div className="flex justify-between gap-2">
+                  <span className="font-medium text-gray-800">{lock.module}</span>
+                  {lock.backend && <code className="text-xs text-gray-500">{lock.backend}</code>}
+                </div>
+                <p className="text-gray-700">{lockStateText(lock)}</p>
+                {lock.reviewable && (
+                  <label className="mt-1 flex items-start gap-2 text-gray-700">
+                    <input
+                      type="checkbox"
+                      className="mt-1"
+                      checked={reviewed.has(reviewKey(lock))}
+                      onChange={() => toggle(lock)}
+                    />
+                    <span>
+                      I checked that lock {lock.observed?.lock_id ?? "object"} belongs to this operation and its
+                      Terraform has stopped. Release it.
+                    </span>
+                  </label>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <label className="block text-sm font-medium text-gray-700" htmlFor={`recover-reason-${op.id}`}>
         Reason (saved in the audit log)
       </label>
@@ -447,6 +542,7 @@ export function OperationStatusModal({
           {op.action === "storage_destroy" && op.status === "failed" && configure.allowed("configure") && (
             <AllowUploads />
           )}
+          <UnreleasedLocks op={op} />
           {op.status === "recovery_required" && configure.allowed("configure") && (
             <RecoveryForm op={op} onRecovered={() => void read.refresh().then(onSettled)} />
           )}

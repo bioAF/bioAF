@@ -562,6 +562,31 @@ class LocalObjectFilesystem:
             self._clear_metadata(uri)
             return True
 
+    def read_current(self, uri: str, max_bytes: int) -> tuple[bytes, str]:
+        """(bytes, version) of the object now, read under the key's exclusion; at most ``max_bytes``."""
+        from app.adapters.models import ObjectTooLarge
+
+        with self._key_lock(uri):
+            size, version = self.identity(uri)
+            if size > max_bytes:
+                raise ObjectTooLarge(uri)
+            read, close = self.open_version(uri, version)
+            try:
+                data = read(max_bytes + 1)
+            finally:
+                close()
+        if len(data) > max_bytes:
+            raise ObjectTooLarge(uri)
+        return data, version
+
+    def delete_current(self, uri: str, version: str) -> bool:
+        """Remove ``uri`` only while it is exactly ``version`` (a filesystem keeps no older versions)."""
+        from app.adapters.models import ObjectChanged
+
+        if not version.startswith("local:"):
+            raise ObjectChanged(uri)
+        return self.delete_if_unchanged(uri, version)
+
     def inspect(self, uri: str) -> tuple[int, str, dict[str, str]]:
         """(size, version, metadata) of one version, read under the key's exclusion."""
         with self._key_lock(uri):

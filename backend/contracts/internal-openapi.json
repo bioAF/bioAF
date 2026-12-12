@@ -11996,6 +11996,122 @@
         "title": "LiteratureConfigUpdateRequest",
         "type": "object"
       },
+      "LockClaimView": {
+        "properties": {
+          "lock_id": {
+            "title": "Lock Id",
+            "type": "string"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "status": {
+            "enum": [
+              "preparing",
+              "claiming",
+              "held",
+              "settled"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "lock_id"
+        ],
+        "title": "LockClaimView",
+        "type": "object"
+      },
+      "LockInspection": {
+        "properties": {
+          "backend": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backend"
+          },
+          "claim": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LockClaimView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "claimed_by_this_operation": {
+            "default": false,
+            "title": "Claimed By This Operation",
+            "type": "boolean"
+          },
+          "module": {
+            "title": "Module",
+            "type": "string"
+          },
+          "next_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Action"
+          },
+          "observed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ObservedLock"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reviewable": {
+            "default": false,
+            "title": "Reviewable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "module"
+        ],
+        "title": "LockInspection",
+        "type": "object"
+      },
+      "LockInspectionResponse": {
+        "properties": {
+          "locks": {
+            "items": {
+              "$ref": "#/components/schemas/LockInspection"
+            },
+            "title": "Locks",
+            "type": "array"
+          }
+        },
+        "required": [
+          "locks"
+        ],
+        "title": "LockInspectionResponse",
+        "type": "object"
+      },
       "LoginRequest": {
         "properties": {
           "email": {
@@ -13129,6 +13245,81 @@
         "title": "NotificationRulesUpdate",
         "type": "object"
       },
+      "ObservedLock": {
+        "properties": {
+          "created": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created"
+          },
+          "lock_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lock Id"
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
+          "state": {
+            "enum": [
+              "absent",
+              "valid",
+              "malformed",
+              "denied",
+              "unavailable"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "unlock_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unlock Id"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "ObservedLock",
+        "type": "object"
+      },
       "OpenAccessLocationPayload": {
         "properties": {
           "host": {
@@ -13274,6 +13465,42 @@
           "operations"
         ],
         "title": "OperationListResponse",
+        "type": "object"
+      },
+      "OperationLock": {
+        "description": "A Terraform state lock the operation took that is not confirmed released.",
+        "properties": {
+          "module": {
+            "title": "Module",
+            "type": "string"
+          },
+          "next_action": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Action"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          }
+        },
+        "required": [
+          "module"
+        ],
+        "title": "OperationLock",
         "type": "object"
       },
       "OperationResources": {
@@ -13539,6 +13766,13 @@
               "$ref": "#/components/schemas/OperationStep"
             },
             "title": "Steps",
+            "type": "array"
+          },
+          "terraform_locks": {
+            "items": {
+              "$ref": "#/components/schemas/OperationLock"
+            },
+            "title": "Terraform Locks",
             "type": "array"
           }
         },
@@ -18087,6 +18321,14 @@
             "minLength": 1,
             "title": "Reason",
             "type": "string"
+          },
+          "release_locks": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewedLockRequest"
+            },
+            "maxItems": 20,
+            "title": "Release Locks",
+            "type": "array"
           }
         },
         "required": [
@@ -19819,6 +20061,41 @@
           "active"
         ],
         "title": "RestoreStatusResponse",
+        "type": "object"
+      },
+      "ReviewedLockRequest": {
+        "description": "A lock the administrator inspected (``GET .../locks``) and attests belongs to this operation.",
+        "properties": {
+          "lock_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lock Id"
+          },
+          "module": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Module",
+            "type": "string"
+          },
+          "version": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "module",
+          "version"
+        ],
+        "title": "ReviewedLockRequest",
         "type": "object"
       },
       "RoleCreate": {
@@ -50963,6 +51240,49 @@
         ]
       }
     },
+    "/api/v1/infrastructure/operations/{operation_id}/locks": {
+      "get": {
+        "description": "Read each Terraform state lock the operation's modules use, as stored now. Changes nothing.",
+        "operationId": "operation_locks_endpoint_api_v1_infrastructure_operations__operation_id__locks_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "title": "Operation Id",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LockInspectionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Operation Locks Endpoint",
+        "tags": [
+          "infrastructure_operations"
+        ]
+      }
+    },
     "/api/v1/infrastructure/operations/{operation_id}/recover": {
       "post": {
         "operationId": "recover_operation_endpoint_api_v1_infrastructure_operations__operation_id__recover_post",
@@ -52236,7 +52556,7 @@
     },
     "/api/v1/infrastructure/terraform/abandon/{run_id}": {
       "post": {
-        "description": "Abandon a stuck Terraform run and release the GCS state lock.",
+        "description": "Abandon a stuck Terraform run. Its state lock is released only when its exit is proven and the\nlock is provably the run's own (see docs/operations/terraform-lock-recovery.md).",
         "operationId": "abandon_run_api_v1_infrastructure_terraform_abandon__run_id__post",
         "parameters": [
           {

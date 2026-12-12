@@ -12,6 +12,7 @@ from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabiliti
 from app.adapters.job_specs import JobSpec
 from app.adapters.models import (
     ConditionalStorageUnsupported,
+    CurrentObject,
     ContainerObservation,
     ContainerPresence,
     NotebookWorkload,
@@ -558,6 +559,27 @@ class StorageProvider(ABC):
         ObjectChanged and deletes nothing. The expected identity is never ignored or coerced.
         """
         raise ConditionalStorageUnsupported("guarded delete")
+
+    async def read_current(self, uri: str, *, max_bytes: int) -> CurrentObject:
+        """The object's current bytes and the condition naming exactly that version, from one read.
+
+        Raises StorageObjectNotFound when nothing is current (a delete marker is nothing), ObjectTooLarge
+        when the object holds more than ``max_bytes`` (nothing is returned), and StorageAccessDenied when
+        the provider refuses the read.
+        """
+        raise ConditionalStorageUnsupported("current-name read")
+
+    async def delete_current(self, uri: str, condition: str) -> bool:
+        """Make ``uri``'s name absent only while its current version is the one ``condition`` names.
+
+        Never targets a stored version: on a versioned store the deleted version becomes noncurrent (S3
+        adds a delete marker; GCS keeps the generation noncurrent), so no older version becomes current.
+        True when deleted, False when nothing was current. Another current version raises ObjectChanged
+        and nothing is deleted; a condition of another kind is never coerced. A refusal raises
+        StorageAccessDenied. A request that may have applied raises StorageOutcomeUnknown: read the
+        object again before any other change.
+        """
+        raise ConditionalStorageUnsupported("current-name delete")
 
     async def inspect_object(self, uri: str) -> ObjectObservation:
         """The object's identity and the custom metadata of that same version, read together.

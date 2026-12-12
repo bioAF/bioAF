@@ -130,3 +130,87 @@ def test_startup_reconciles_operations():
 
     names = [s.name for s in startup.NORMAL_STEPS]
     assert "infrastructure_operations" in names
+
+
+async def _gcp_state(session) -> None:
+    for key, value in {
+        "gcp_project_id": "proj",
+        "terraform_state_bucket": "bioaf-tfstate",
+        "terraform_initialized": "true",
+    }.items():
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ).bindparams(k=key, v=value)
+        )
+    await session.commit()
+
+
+async def _settled_with_terraform_lock(session, admin_user, terraform_state) -> int:
+    """A settled operation whose compute run left a lock Terraform itself took (an earlier release)."""
+    from pathlib import Path
+
+    from app.models.component import TerraformRun
+    from app.services.terraform_cloud import GcpTerraformCloud
+
+    op_id = await _accepted(admin_user)
+    run = TerraformRun(
+        triggered_by_user_id=admin_user.id, action="apply", module_name="compute", status="failed", operation_id=op_id
+    )
+    session.add(run)
+    await session.flush()
+    await session.execute(
+        text(
+            "UPDATE infrastructure_operations SET child_run_ids = CAST(:c AS jsonb), status = 'interrupted', "
+            "exclusive_slot = NULL WHERE id = :i"
+        ).bindparams(c=f"[{run.id}]", i=op_id)
+    )
+    await session.commit()
+    target = GcpTerraformCloud().lock_target(
+        {"gcp_project_id": "proj", "terraform_state_bucket": "bioaf-tfstate"}, "compute"
+    )
+    path = Path(terraform_state.store._local_fs().path(terraform_state.store.build_uri(target.bucket, target.lock_key)))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"ID": "tf-held", "Who": "root@old", "Path": target.payload_path}))
+    return op_id
+
+
+@pytest.mark.asyncio
+async def test_lock_inspection_needs_configure(
+    client, admin_user, admin_token, comp_bio_token, session, terraform_state
+):
+    await _gcp_state(session)
+    op_id = await _settled_with_terraform_lock(session, admin_user, terraform_state)
+    path = f"/api/v1/infrastructure/operations/{op_id}/locks"
+
+    assert (await client.get(path, headers=_auth(comp_bio_token))).status_code == 403
+    resp = await client.get(path, headers=_auth(admin_token))
+    assert resp.status_code == 200
+    [lock] = resp.json()["locks"]
+    assert (lock["module"], lock["reviewable"], lock["observed"]["lock_id"]) == ("compute", True, "tf-held")
+    assert "root@old" not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_lock_is_released_through_recovery(client, admin_user, admin_token, session, terraform_state):
+    await _gcp_state(session)
+    op_id = await _settled_with_terraform_lock(session, admin_user, terraform_state)
+    [lock] = (await client.get(f"/api/v1/infrastructure/operations/{op_id}/locks", headers=_auth(admin_token))).json()[
+        "locks"
+    ]
+    reviewed = {"module": "compute", "version": lock["observed"]["version"], "lock_id": "tf-held"}
+    body = {"reason": "left by the previous release", "confirm": True, "release_locks": [reviewed]}
+
+    stale = {**body, "release_locks": [{**reviewed, "version": "local:0:0:0:0"}]}
+    refused = await client.post(
+        f"/api/v1/infrastructure/operations/{op_id}/recover", json=stale, headers=_auth(admin_token)
+    )
+    assert refused.status_code == 409
+
+    ok = await client.post(f"/api/v1/infrastructure/operations/{op_id}/recover", json=body, headers=_auth(admin_token))
+    assert ok.status_code == 200
+    after = (await client.get(f"/api/v1/infrastructure/operations/{op_id}/locks", headers=_auth(admin_token))).json()[
+        "locks"
+    ]
+    assert after[0]["observed"]["state"] == "absent"

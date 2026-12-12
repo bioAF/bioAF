@@ -23,6 +23,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from app.services.deployment_outputs import identifier_value
+from app.services.terraform_lock import DEFAULT_WORKSPACE, LockTarget, LockTargetUnavailable, require_module_name
 from app.platform.aws_installation import NEW_ROLE_PATH
 from app.services.eks_endpoint_policy import CONFIG_KEYS as EKS_CONFIG_KEYS
 
@@ -142,15 +143,13 @@ class TerraformCloud(ABC):
     def state_object_key(self, module_name: str) -> str:
         """Object key of ``module_name``'s remote state in the state bucket (the backend's own layout)."""
 
-    def lock_object_path(self, module_name: str | None) -> str | None:
-        """State-store object key for ``module_name``'s lock, or None when this
-        cloud has no executor-deletable lock object.
+    @abstractmethod
+    def lock_target(self, config: dict, module_name: str | None) -> LockTarget:
+        """``module_name``'s remote state and lock object, exactly as ``terraform init`` configures them.
 
-        The executor deletes this object via the storage adapter after a failed or
-        abandoned run. Default None (no deletable lock); each cloud overrides for
-        its remote-state backend's lock convention.
+        Raises LockTargetUnavailable when the installation's identity or state bucket is not recorded,
+        or the module name is not one module: nothing may then be locked or unlocked.
         """
-        return None
 
 
 class AwsTerraformCloud(TerraformCloud):
@@ -195,6 +194,32 @@ class AwsTerraformCloud(TerraformCloud):
     def state_object_key(self, module_name: str) -> str:
         # backend_init_args sets key=<module>/terraform.tfstate.
         return f"{module_name}/terraform.tfstate"
+
+    def lock_target(self, config: dict, module_name: str | None) -> LockTarget:
+        module = require_module_name(module_name)
+        account = identifier_value(config.get("aws_account_id"))
+        if not account:
+            # The derived bucket would name an "unknown" account: never a lock to touch.
+            raise LockTargetUnavailable(
+                "The AWS account is not recorded, so the Terraform state bucket cannot be identified."
+            )
+        bucket = identifier_value(self._state_bucket(config))
+        if not bucket:
+            raise LockTargetUnavailable(
+                "The Terraform state bucket is not recorded, so the state lock cannot be identified."
+            )
+        state_key = self.state_object_key(module)
+        return LockTarget(
+            provider="aws",
+            scope=account,
+            bucket=bucket,
+            module=module,
+            workspace=DEFAULT_WORKSPACE,
+            state_key=state_key,
+            # Terraform's S3 native lock is <state key>.tflock beside the state.
+            lock_key=f"{state_key}.tflock",
+            payload_path=f"{bucket}/{state_key}",
+        )
 
     def write_tfvars(self, work_dir: Path, module_name: str, config: dict) -> dict:
         region = config.get("aws_region") or "us-east-1"
@@ -343,13 +368,6 @@ class AwsTerraformCloud(TerraformCloud):
             from app.services import eks_endpoint
 
             await eks_endpoint.finish_destroy(session)
-
-    def lock_object_path(self, module_name: str | None) -> str | None:
-        # Deferred: Terraform's S3 backend with use_lockfile writes a <key>.tflock
-        # object whose deletion path differs from GCS; faithful S3 lock cleanup is
-        # a separate follow-up (see cleanup-items). Until then, no executor-driven
-        # lock deletion on AWS, so this returns None and lock cleanup no-ops.
-        return None
 
 
 _RESTORE = (
@@ -539,6 +557,29 @@ class GcpTerraformCloud(TerraformCloud):
         # The GCS backend stores the default workspace at <prefix>/default.tfstate; prefix == module.
         return f"{module_name}/default.tfstate"
 
+    def lock_target(self, config: dict, module_name: str | None) -> LockTarget:
+        module = require_module_name(module_name)
+        project = identifier_value(config.get("gcp_project_id"))
+        bucket = identifier_value(self.state_bucket(config))
+        if not project or not bucket:
+            raise LockTargetUnavailable(
+                "The GCP project or Terraform state bucket is not recorded, so the state lock cannot be identified."
+            )
+        from app.services.terraform_lock import state_store
+
+        lock_key = f"{module}/default.tflock"
+        return LockTarget(
+            provider="gcp",
+            scope=project,
+            bucket=bucket,
+            module=module,
+            workspace=DEFAULT_WORKSPACE,
+            state_key=self.state_object_key(module),
+            lock_key=lock_key,
+            # Terraform's GCS lock records the lock object's own URL: the state store's URI for it.
+            payload_path=state_store().build_uri(bucket, lock_key),
+        )
+
     def backend_init_args(self, config: dict, module_name: str | None, local_backend: bool) -> list[str]:
         if local_backend:
             return ["-backend=false"]
@@ -561,13 +602,6 @@ class GcpTerraformCloud(TerraformCloud):
 
     def not_configured_message(self) -> str:
         return "GCP credentials are not configured. Configure GCP settings before bootstrapping."
-
-    def lock_object_path(self, module_name: str | None) -> str | None:
-        # Unchanged from the executor's previous hardcoded path: the GCS backend
-        # writes the lock at "<prefix>/default.tflock" and prefix == module_name.
-        if not module_name:
-            return None
-        return f"{module_name}/default.tflock"
 
 
 def get_terraform_cloud(cloud_provider: str | None) -> TerraformCloud:

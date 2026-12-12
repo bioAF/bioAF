@@ -7588,6 +7588,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/infrastructure/operations/{operation_id}/locks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Operation Locks Endpoint
+         * @description Read each Terraform state lock the operation's modules use, as stored now. Changes nothing.
+         */
+        get: operations["operation_locks_endpoint_api_v1_infrastructure_operations__operation_id__locks_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/infrastructure/operations/{operation_id}/recover": {
         parameters: {
             query?: never;
@@ -8290,7 +8310,8 @@ export interface paths {
         put?: never;
         /**
          * Abandon Run
-         * @description Abandon a stuck Terraform run and release the GCS state lock.
+         * @description Abandon a stuck Terraform run. Its state lock is released only when its exit is proven and the
+         *     lock is provably the run's own (see docs/operations/terraform-lock-recovery.md).
          */
         post: operations["abandon_run_api_v1_infrastructure_terraform_abandon__run_id__post"];
         delete?: never;
@@ -13593,6 +13614,44 @@ export interface components {
             /** Max Tokens */
             max_tokens?: number | null;
         };
+        /** LockClaimView */
+        LockClaimView: {
+            /** Lock Id */
+            lock_id: string;
+            /** Outcome */
+            outcome?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "preparing" | "claiming" | "held" | "settled";
+        };
+        /** LockInspection */
+        LockInspection: {
+            /** Backend */
+            backend?: string | null;
+            claim?: components["schemas"]["LockClaimView"] | null;
+            /**
+             * Claimed By This Operation
+             * @default false
+             */
+            claimed_by_this_operation: boolean;
+            /** Module */
+            module: string;
+            /** Next Action */
+            next_action?: string | null;
+            observed?: components["schemas"]["ObservedLock"] | null;
+            /**
+             * Reviewable
+             * @default false
+             */
+            reviewable: boolean;
+        };
+        /** LockInspectionResponse */
+        LockInspectionResponse: {
+            /** Locks */
+            locks: components["schemas"]["LockInspection"][];
+        };
         /** LoginRequest */
         LoginRequest: {
             /**
@@ -14004,6 +14063,24 @@ export interface components {
             /** Rules */
             rules: components["schemas"]["NotificationRuleItem"][];
         };
+        /** ObservedLock */
+        ObservedLock: {
+            /** Created */
+            created?: string | null;
+            /** Lock Id */
+            lock_id?: string | null;
+            /** Operation */
+            operation?: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "absent" | "valid" | "malformed" | "denied" | "unavailable";
+            /** Unlock Id */
+            unlock_id?: string | null;
+            /** Version */
+            version?: string | null;
+        };
         /** OpenAccessLocationPayload */
         OpenAccessLocationPayload: {
             /** Host */
@@ -14045,6 +14122,18 @@ export interface components {
         OperationListResponse: {
             /** Operations */
             operations: components["schemas"]["OperationView"][];
+        };
+        /**
+         * OperationLock
+         * @description A Terraform state lock the operation took that is not confirmed released.
+         */
+        OperationLock: {
+            /** Module */
+            module: string;
+            /** Next Action */
+            next_action?: string | null;
+            /** Outcome */
+            outcome?: string | null;
         };
         /** OperationResources */
         OperationResources: {
@@ -14115,6 +14204,8 @@ export interface components {
             status: "accepted" | "running" | "stopping" | "succeeded" | "failed" | "cancelled" | "interrupted" | "recovery_required";
             /** Steps */
             steps?: components["schemas"]["OperationStep"][];
+            /** Terraform Locks */
+            terraform_locks?: components["schemas"]["OperationLock"][];
         };
         /**
          * OrgSettingsResponse
@@ -15519,6 +15610,8 @@ export interface components {
             confirm: boolean;
             /** Reason */
             reason: string;
+            /** Release Locks */
+            release_locks?: components["schemas"]["ReviewedLockRequest"][];
         };
         /** RecoveryCheckItem */
         RecoveryCheckItem: {
@@ -16056,6 +16149,18 @@ export interface components {
             seconds_remaining?: number | null;
             /** Started At */
             started_at?: string | null;
+        };
+        /**
+         * ReviewedLockRequest
+         * @description A lock the administrator inspected (``GET .../locks``) and attests belongs to this operation.
+         */
+        ReviewedLockRequest: {
+            /** Lock Id */
+            lock_id?: string | null;
+            /** Module */
+            module: string;
+            /** Version */
+            version: string;
         };
         /** RoleCreate */
         RoleCreate: {
@@ -33897,6 +34002,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OperationView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    operation_locks_endpoint_api_v1_infrastructure_operations__operation_id__locks_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                operation_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LockInspectionResponse"];
                 };
             };
             /** @description Validation Error */

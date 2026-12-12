@@ -57,17 +57,28 @@ confirmed within two minutes, the operation needs recovery and other actions sta
 
 **After a restart.** When the bioAF server restarts during an operation and bioAF can prove the old
 backend container stopped (the same container restarted), the operation is recorded as interrupted and
-administrators see a one-time banner. Running the action again continues with what already exists.
+administrators see a one-time banner. If the operation held a Terraform state lock, bioAF first releases
+it in the background; until then the operation shows **Recovery required**. Running the action again
+continues with what already exists.
 
 **Recovery required.** When bioAF cannot prove the Terraform process stopped (for example the backend now
-runs in a different container), infrastructure actions stay paused. To recover:
+runs in a different container), or cannot confirm that a Terraform state lock it took was released,
+infrastructure actions stay paused. To recover:
 
-1. Open the banner's **View details**.
-2. On the bioAF host, confirm no Terraform process is running, for example
-   `docker compose exec backend ps -ef | grep '[t]erraform'` and `ps -ef | grep '[t]erraform'` on the host.
+1. Open the banner's **View details**. It lists any Terraform state lock bioAF has not released and the
+   next step for it.
+2. On the bioAF server that ran the operation (the old container or host if the backend was replaced),
+   confirm no Terraform process is running, for example
+   `docker compose exec backend ps -ef | grep '[t]erraform'` and `ps -ef | grep '[t]erraform'` on the host,
+   and that nobody runs Terraform against this installation from elsewhere.
 3. Enter a reason, tick the confirmation, and click **Mark as recovered**. This needs
-   `infrastructure:configure`, is recorded in the audit log, and clears the stale Terraform lock. It is
-   refused while bioAF itself still sees the process running.
+   `infrastructure:configure` and is recorded in the audit log. It is refused while bioAF itself still sees
+   the process running. bioAF then releases each state lock it took for the operation, only if the stored
+   lock is still its own. A lock it cannot release yet keeps the operation in recovery with the reason; fix
+   it and recover again. A lock bioAF did not take is released only if you tick that exact lock.
+
+Recording that Terraform stopped and releasing the state lock are separate results: see
+[Terraform state lock recovery](operations/terraform-lock-recovery.md) for what each lock outcome means.
 
 Retrying an action through the API with the same `Idempotency-Key` header returns the same operation.
 

@@ -18,6 +18,11 @@ Startup recovery (approved D1): a confirmed restart of the recorded backend cont
 local Terraform processes stopped, so the operation becomes ``interrupted`` and releases the slot.
 Anything less (another container, an unreadable container start, a server reload) leaves it
 ``recovery_required`` with the slot held until an administrator records the recovery.
+
+Terraform state locks (``terraform_lock``): an operation never releases the slot while a state lock
+it took is unresolved. Its outcome is held as ``recovery_required`` (``terraform_lock_pending``) with
+the original outcome kept, and settles once every lock is confirmed released or confirmed not bioAF's:
+in the background after a confirmed restart, or when an administrator recovers it.
 """
 
 from __future__ import annotations
@@ -77,6 +82,14 @@ _current: ContextVar[int | None] = ContextVar("bioaf_infrastructure_operation", 
 CANCEL_BUDGET = timedelta(seconds=120)
 CANCEL_UNCONFIRMED = "bioAF asked Terraform to stop, but could not confirm that it did."
 CANCELLED_MESSAGE = "Cancelled. Work already done was not undone."
+
+# A Terraform state lock the operation took is not confirmed released (terraform_lock).
+LOCK_PENDING = "terraform_lock_pending"
+LOCK_PENDING_MESSAGE = (
+    "bioAF could not confirm that its Terraform state lock was released, so infrastructure actions wait until "
+    "this operation is recovered."
+)
+RESTARTED_MESSAGE = "The bioAF server restarted while this was running, and Terraform stopped with it."
 
 # The task running each operation in this process, so a cancellation can reach it.
 _op_tasks: dict[int, asyncio.Task] = {}
@@ -259,7 +272,77 @@ async def describe(session: AsyncSession, op: InfrastructureOperation) -> dict:
         "cancel_deadline": op.cancel_deadline,
         "recovered_at": op.recovered_at,
         "outcome_seen_at": op.outcome_seen_at,
+        "terraform_locks": await _lock_summary(session, op),
     }
+
+
+async def _lock_summary(session: AsyncSession, op: InfrastructureOperation) -> list[dict]:
+    """The operation's unresolved Terraform state locks, from its claims (no provider read)."""
+    from app.services import terraform_lock
+
+    summary = []
+    for claim in await terraform_lock.unsettled_claims(session, operation_id=op.id):
+        outcome = terraform_lock.Outcome(claim.outcome) if claim.outcome else None
+        summary.append(
+            {
+                "module": claim.module,
+                "outcome": outcome.value if outcome else None,
+                "next_action": terraform_lock.NEXT_ACTION.get(outcome) if outcome else None,
+            }
+        )
+    return summary
+
+
+async def inspect_locks(session: AsyncSession, op: InfrastructureOperation) -> list[dict]:
+    """Each module's current Terraform state lock as the provider reports it, beside bioAF's claim.
+
+    ``reviewable`` marks a lock an administrator may attest and release through ``recover``: one that is
+    present and is not the claimed lock of this operation (taken before this release, or unreadable).
+    Never carries the lock payload's user or host names.
+    """
+    from app.models.terraform_lock_claim import TerraformLockClaim
+    from app.services import terraform_lock
+
+    locks = []
+    for module in await operation_modules(session, op):
+        claim = (
+            await session.execute(
+                select(TerraformLockClaim)
+                .where(TerraformLockClaim.operation_id == op.id, TerraformLockClaim.module == module)
+                .order_by(TerraformLockClaim.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        entry: dict = {
+            "module": module,
+            "backend": None,
+            "claim": None,
+            "observed": None,
+            "claimed_by_this_operation": False,
+            "reviewable": False,
+            "next_action": None,
+        }
+        if claim is not None:
+            outcome = terraform_lock.Outcome(claim.outcome) if claim.outcome else None
+            entry["claim"] = {"status": claim.status, "outcome": claim.outcome, "lock_id": claim.lock_id}
+            if claim.status != "settled" and outcome is not None:
+                entry["next_action"] = terraform_lock.NEXT_ACTION.get(outcome)
+        try:
+            target = await _lock_target(session, module)
+        except terraform_lock.LockTargetUnavailable as exc:
+            entry["next_action"] = str(exc)
+            locks.append(entry)
+            continue
+        entry["backend"] = target.reference
+        seen = await terraform_lock.observe(target)
+        entry["observed"] = seen.public()
+        ours = claim is not None and claim.status != "settled" and seen.lock_id == claim.lock_id
+        entry["claimed_by_this_operation"] = ours
+        entry["reviewable"] = (
+            seen.state in (terraform_lock.LockState.VALID, terraform_lock.LockState.MALFORMED) and not ours
+        )
+        locks.append(entry)
+    return locks
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +483,14 @@ class OperationHandle:
     def __init__(self, operation_id: int):
         self.id = operation_id
 
-    async def _update(self, change: Callable[[InfrastructureOperation], None]) -> None:
+    async def _update(self, change: Callable[[InfrastructureOperation], None], *, locks: bool = False) -> None:
+        """Apply ``change`` to the operation under its row lock, in one short transaction.
+
+        ``locks``: the change is ``change(op, unsettled)`` with whether any of the operation's Terraform
+        lock claims is unsettled, read in this same transaction. A claim that settles and resumes the
+        operation (``settle_if_locks_released``) takes this row lock too, so it lands before this read or
+        after this commit, never between.
+        """
         async with _session_factory()() as session:
             op = (
                 await session.execute(
@@ -409,7 +499,13 @@ class OperationHandle:
                     .with_for_update(key_share=True)
                 )
             ).scalar_one()
-            change(op)
+            if locks:
+                from app.services import terraform_lock
+
+                unsettled = bool(await terraform_lock.unsettled_claims(session, operation_id=self.id))
+                change(op, unsettled)  # type: ignore[call-arg]
+            else:
+                change(op)
             await session.commit()
 
     async def step(
@@ -519,7 +615,7 @@ async def finish(operation_id: int, result: OperationResult) -> None:
     waiting = False
     live = _live_children(operation_id)
 
-    def change(op: InfrastructureOperation) -> None:
+    def change(op: InfrastructureOperation, lock_pending: bool) -> None:
         nonlocal waiting, result
         if op.exclusive_slot is None and op.status in TERMINAL_STATUSES:
             # Already settled (a completion raced a cancellation, or a duplicate finish): keep it.
@@ -534,6 +630,9 @@ async def finish(operation_id: int, result: OperationResult) -> None:
         if result.status != "recovery_required" and live(op):
             # A Terraform child is still alive: never release exclusion under it.
             result = OperationResult("recovery_required", CANCEL_UNCONFIRMED, "process_not_settled")
+        if result.status != "recovery_required" and lock_pending:
+            # A state lock it took is not confirmed released: hold the outcome and the slot.
+            result = _lock_pending_result(op, result)
         calls = _storage_calls(op.id)
         if result.status != "recovery_required" and (_unsettled_builds(op) or calls):
             # A storage call this operation made (a deletion the cancel interrupted the wait for)
@@ -563,11 +662,22 @@ async def finish(operation_id: int, result: OperationResult) -> None:
             op.exclusive_slot = None
         op.phase = None
 
-    await OperationHandle(operation_id)._update(change)
+    await OperationHandle(operation_id)._update(change, locks=True)
     if waiting:
         logger.info("Infrastructure operation %s waits for its image builds", operation_id)
     else:
         logger.info("Infrastructure operation %s finished: %s", operation_id, result.status)
+
+
+def _lock_pending_result(op: InfrastructureOperation, held: OperationResult) -> OperationResult:
+    """Recovery required for an unresolved state lock, keeping the outcome the work itself reached."""
+    effects = {
+        **(op.partial_effects or {}),
+        **(held.partial_effects or {}),
+        "original_result": {"status": held.status, "message": held.message, "category": held.category},
+    }
+    message = f"{held.message} {LOCK_PENDING_MESSAGE}" if held.message else LOCK_PENDING_MESSAGE
+    return OperationResult("recovery_required", message, LOCK_PENDING, effects)
 
 
 def _live_children(operation_id: int):
@@ -724,6 +834,8 @@ async def record_image_build(operation_id: int, kind: str, build_id: str) -> Non
 
 async def settle_external_build(build_id: str, provider_status: str) -> None:
     """Record a build's provider-confirmed status; settle its operation once nothing is pending."""
+    from app.services import terraform_lock
+
     if provider_status not in BUILD_TERMINAL:
         return
     async with _session_factory()() as session:
@@ -743,18 +855,28 @@ async def settle_external_build(build_id: str, provider_status: str) -> None:
             op.external_builds = builds
             state = {"succeeded": "done", "failed": "failed", "cancelled": "stopped"}[BUILD_TERMINAL[provider_status]]
             op.steps = [dict(s, state=state) if s.get("key") == f"build:{build_id}" else s for s in (op.steps or [])]
-            _settle_if_ready(op)
+            _settle_if_ready(op, lock_pending=bool(await terraform_lock.unsettled_claims(session, operation_id=op.id)))
         await session.commit()
 
 
-def _settle_if_ready(op: InfrastructureOperation) -> None:
-    """Record a held outcome once no cloud build or storage call of the operation is still running."""
+def _settle_if_ready(op: InfrastructureOperation, *, lock_pending: bool) -> None:
+    """Record a held outcome once no cloud build or storage call of the operation is still running.
+
+    While a state lock it took is unresolved, the outcome stays held as recovery required instead.
+    """
     pending = (op.partial_effects or {}).get("pending_result")
     if pending is None or op.status == "recovery_required" or op.exclusive_slot is None:
         return
     if _unsettled_builds(op) or _storage_calls(op.id):
         return
     result = _combined_result(op, pending)
+    if lock_pending:
+        held = _lock_pending_result(op, result)
+        op.status, op.message, op.error_category = held.status, held.message, held.category
+        op.partial_effects = held.partial_effects
+        op.phase = None
+        logger.info("Infrastructure operation %s waits for its Terraform state lock to be recovered", op.id)
+        return
     op.status = result.status
     op.message = result.message
     op.error_category = result.category
@@ -766,6 +888,8 @@ def _settle_if_ready(op: InfrastructureOperation) -> None:
 
 
 async def _settle_when_ready(operation_id: int) -> None:
+    from app.services import terraform_lock
+
     async with _session_factory()() as session:
         op = (
             await session.execute(
@@ -775,7 +899,7 @@ async def _settle_when_ready(operation_id: int) -> None:
             )
         ).scalar_one_or_none()
         if op is not None:
-            _settle_if_ready(op)
+            _settle_if_ready(op, lock_pending=bool(await terraform_lock.unsettled_claims(session, operation_id=op.id)))
         await session.commit()
 
 
@@ -1103,9 +1227,15 @@ async def drive_stack(
 
 
 async def reconcile_on_startup(session: AsyncSession) -> dict[str, int]:
-    """Settle operations a restart left behind, using recorded runner evidence only."""
+    """Settle operations a restart left behind, using recorded runner evidence only.
+
+    A confirmed restart of a lock claim's recorded container proves its Terraform exited; that proof
+    is recorded on the claim, and the lock itself is released afterwards by ``settle_pending_locks``
+    (it needs the provider). An operation with such a lock keeps the slot until then.
+    """
     now = current_runner()
-    counts = {"interrupted": 0, "recovery_required": 0, "external": 0}
+    counts = {"interrupted": 0, "recovery_required": 0, "external": 0, "lock_pending": 0}
+    await _record_restart_proofs(session, now)
     ops = (
         await session.execute(
             select(InfrastructureOperation).where(
@@ -1131,16 +1261,19 @@ async def reconcile_on_startup(session: AsyncSession) -> dict[str, int]:
             counts["interrupted"] += 1
         elif container_restarted(op.runner, now):
             if op.cancel_requested_at is not None:
-                _mark(op, "cancelled", CANCELLED_MESSAGE, "cancelled")
+                outcome = OperationResult("cancelled", CANCELLED_MESSAGE, "cancelled")
             else:
-                _mark(
-                    op,
-                    "interrupted",
-                    "The bioAF server restarted while this was running, and Terraform stopped with it.",
-                    "interrupted",
-                )
+                outcome = OperationResult("interrupted", RESTARTED_MESSAGE, "interrupted")
             await _fail_child_runs(session, op)
-            counts["interrupted"] += 1
+            if await _claims_unsettled(session, op.id):
+                held = _lock_pending_result(op, outcome)
+                op.status, op.message, op.error_category = held.status, held.message, held.category
+                op.partial_effects = held.partial_effects
+                op.phase = None
+                counts["lock_pending"] += 1
+            else:
+                _mark(op, outcome.status, outcome.message or "", outcome.category or outcome.status)
+                counts["interrupted"] += 1
         else:
             op.status = "recovery_required"
             op.error_category = "runner_unconfirmed"
@@ -1149,6 +1282,99 @@ async def reconcile_on_startup(session: AsyncSession) -> dict[str, int]:
             counts["recovery_required"] += 1
     await session.flush()
     return counts
+
+
+async def _claims_unsettled(session: AsyncSession, operation_id: int) -> bool:
+    from app.services import terraform_lock
+
+    return bool(await terraform_lock.unsettled_claims(session, operation_id=operation_id))
+
+
+async def _record_restart_proofs(session: AsyncSession, now: dict) -> None:
+    """A claim whose recorded container restarted since: every Terraform child under it exited."""
+    from app.services import terraform_lock
+
+    for claim in await terraform_lock.unsettled_claims(session):
+        if claim.exit_proof is None and container_restarted(claim.runner, now):
+            claim.exit_proof = "container_restart"
+    await session.flush()
+
+
+async def settle_pending_locks() -> dict[str, int]:
+    """Release every unsettled lock whose exit is proven, and settle operations that only waited on them.
+
+    Run in the background after startup reconciliation. A lock without a proven exit, or that cannot be
+    confirmed released, keeps its claim and its operation's recovery for an administrator.
+    """
+    from app.services import terraform_lock
+
+    async with _session_factory()() as session:
+        claims = [(c.id, c.operation_id) for c in await terraform_lock.unsettled_claims(session) if c.exit_proof]
+    counts = {"settled": 0, "pending": 0}
+    operations: set[int] = set()
+    for claim_id, operation_id in claims:
+        with terraform_lock._acting_for(operation_id):
+            outcome = await terraform_lock.settle(claim_id, exit_proof=None)
+        counts["settled" if outcome.completed else "pending"] += 1
+        if operation_id is not None:
+            operations.add(operation_id)
+    for operation_id in sorted(operations):
+        await settle_if_locks_released(operation_id)
+    return counts
+
+
+async def settle_if_locks_released(operation_id: int) -> bool:
+    """Resume the outcome an operation held only for its state locks, once none is unsettled.
+
+    Returns whether the held outcome was resumed. It then settles through the same barriers as any
+    outcome: while a cloud build or storage call of the operation still runs, it keeps exclusion.
+    """
+    resumed = False
+
+    def change(op: InfrastructureOperation, unsettled: bool) -> None:
+        nonlocal resumed
+        resumed = not unsettled and _resume_held_outcome(op)
+
+    await OperationHandle(operation_id)._update(change, locks=True)
+    if resumed:
+        logger.info(
+            "Infrastructure operation %s resumed its outcome once its Terraform state locks were released", operation_id
+        )
+    return resumed
+
+
+def _resume_held_outcome(op: InfrastructureOperation) -> bool:
+    """Put the outcome an unresolved state lock held back on the operation's normal settling path.
+
+    The held outcome becomes the operation's pending result, so ``_settle_if_ready`` records it only when
+    no cloud build or storage call of the operation is still running; until then it keeps the slot.
+    """
+    original = (op.partial_effects or {}).get("original_result")
+    if op.status != "recovery_required" or op.error_category != LOCK_PENDING or not original:
+        return False
+    _settle_after_recovery(op, original)
+    return True
+
+
+def _settle_after_recovery(op: InfrastructureOperation, outcome: dict) -> None:
+    """Record ``outcome`` through the operation's normal settling barriers (``_settle_if_ready``).
+
+    It becomes the pending result: recorded now when no cloud build or storage call of the operation is
+    running, otherwise when the last one settles. Until then the operation keeps exclusion.
+    """
+    effects = {k: v for k, v in (op.partial_effects or {}).items() if k != "original_result"}
+    effects["pending_result"] = outcome
+    op.partial_effects = effects
+    op.status = "stopping" if op.cancel_requested_at is not None else "running"
+    op.message = None
+    op.error_category = None
+    calls = _storage_calls(op.id)
+    op.phase = (
+        "Waiting for storage to finish"
+        if calls
+        else ("Waiting for image builds to finish" if _unsettled_builds(op) else None)
+    )
+    _settle_if_ready(op, lock_pending=False)
 
 
 def _hold_for_builds(op: InfrastructureOperation, *, restarted: bool) -> None:
@@ -1174,11 +1400,7 @@ def _hold_for_builds(op: InfrastructureOperation, *, restarted: bool) -> None:
     if op.status == "stopping":
         pending = {"status": "cancelled", "message": CANCELLED_MESSAGE, "category": "cancelled"}
     else:
-        pending = {
-            "status": "interrupted",
-            "message": "The bioAF server restarted while this was running, and Terraform stopped with it.",
-            "category": "interrupted",
-        }
+        pending = {"status": "interrupted", "message": RESTARTED_MESSAGE, "category": "interrupted"}
     effects["pending_result"] = pending
     op.partial_effects = effects
     op.phase = "Waiting for image builds to finish"
@@ -1259,8 +1481,41 @@ def _own_pid() -> int:
     return os.getpid()
 
 
-async def recover(session: AsyncSession, operation_id: int, user_id: int, *, reason: str) -> InfrastructureOperation:
-    """An administrator records that a recovery-required operation's Terraform process is gone."""
+@dataclass(frozen=True)
+class ReviewedLock:
+    """A lock an administrator inspected and attests belongs to this operation's stopped Terraform.
+
+    ``version`` is the observed object's condition from the inspection: a lock that changed since is
+    refused, never released. ``lock_id`` must match too when the lock is a readable Terraform lock.
+    """
+
+    module: str
+    version: str
+    lock_id: str | None = None
+
+
+RECOVERED_MESSAGE = (
+    "Marked as recovered by an administrator. Some changes may already exist; run the action again to finish."
+)
+
+
+async def recover(
+    session: AsyncSession,
+    operation_id: int,
+    user_id: int,
+    *,
+    reason: str,
+    release_locks: list[ReviewedLock] | None = None,
+) -> InfrastructureOperation:
+    """An administrator records that an operation's Terraform processes are gone, and recovers its locks.
+
+    The attestation is recorded on its own. It is the exit proof for every state lock bioAF took for the
+    operation: each is released only if it is still the claimed lock (``terraform_lock.settle``). A lock
+    bioAF cannot attribute (taken before this release, or not readable as its own) is released only when
+    the administrator reviewed exactly that object (``release_locks``). The operation keeps the slot
+    until every lock is resolved. An operation older code already settled can only have reviewed locks
+    released; it holds the slot again while that happens.
+    """
     from app.services.audit_service import log_action
 
     reason = (reason or "").strip()
@@ -1275,49 +1530,160 @@ async def recover(session: AsyncSession, operation_id: int, user_id: int, *, rea
         from app.exceptions import NotFoundError
 
         raise NotFoundError("Operation not found")
-    if op.status != "recovery_required":
+    reviewed = list(release_locks or [])
+    settled_before = op.status in TERMINAL_STATUSES and op.exclusive_slot is None
+    if op.status != "recovery_required" and not (settled_before and reviewed):
         raise StateError("Only an operation that needs recovery can be marked as recovered.")
     if _process_still_seen(op):
         raise StateError(RECOVERY_REFUSED)
     if _storage_calls(op.id):
         raise StateError(STORAGE_CALL_RUNNING)
-    _mark(
-        op,
-        "interrupted",
-        "Marked as recovered by an administrator. Some changes may already exist; run the action again to finish.",
-        "recovered",
-    )
-    op.recovered_at = _now()
-    op.recovered_by_user_id = user_id
-    op.recovery_reason = reason
-    await _fail_child_runs(session, op)
-    await _clear_stale_locks(session, op)
+    if settled_before:
+        await _retake_slot(session, op)
+
     await log_action(
         session,
         user_id=user_id,
         entity_type="infrastructure_operation",
         entity_id=op.id,
         action="infrastructure_operation_recovered",
-        details={"operation_id": op.id, "action": op.action, "reason": reason},
+        details={
+            "operation_id": op.id,
+            "action": op.action,
+            "reason": reason,
+            "reviewed_locks": [{"module": r.module, "version": r.version, "lock_id": r.lock_id} for r in reviewed],
+        },
+    )
+    if not settled_before:
+        op.recovered_at = _now()
+        op.recovered_by_user_id = user_id
+        op.recovery_reason = reason
+        await _fail_child_runs(session, op)
+    await session.flush()
+
+    from app.services import terraform_lock
+
+    outcomes = []
+    with terraform_lock._acting_for(op.id):
+        for claim in await terraform_lock.unsettled_claims(session, operation_id=op.id):
+            outcomes.append(await terraform_lock.settle(claim.id, exit_proof="operator"))
+        outcomes += await _release_reviewed(session, op, reviewed)
+    unresolved = [o for o in outcomes if not o.completed]
+
+    if settled_before:
+        op.exclusive_slot = None
+    elif unresolved:
+        if not (op.partial_effects or {}).get("original_result"):
+            # Once the locks are released (here or after a restart), this is the outcome to record.
+            op.partial_effects = {
+                **(op.partial_effects or {}),
+                "original_result": {"status": "interrupted", "message": RECOVERED_MESSAGE, "category": "recovered"},
+            }
+        op.status = "recovery_required"
+        op.error_category = LOCK_PENDING
+        op.message = (
+            "The Terraform process was recorded as stopped, but a Terraform state lock is not released yet: "
+            + terraform_lock.NEXT_ACTION.get(unresolved[0], LOCK_PENDING_MESSAGE)
+        )
+        op.phase = None
+    elif not _resume_held_outcome(op):
+        # Recovery of an unconfirmed process: what the work reached is unknown.
+        _settle_after_recovery(op, {"status": "interrupted", "message": RECOVERED_MESSAGE, "category": "recovered"})
+    await log_action(
+        session,
+        user_id=user_id,
+        entity_type="infrastructure_operation",
+        entity_id=op.id,
+        action="infrastructure_operation_lock_recovery",
+        details={"operation_id": op.id, "outcomes": [o.value for o in outcomes]},
     )
     await session.flush()
+    if unresolved and settled_before:
+        raise StateError(
+            "A reviewed Terraform state lock could not be released: "
+            + terraform_lock.NEXT_ACTION.get(unresolved[0], LOCK_PENDING_MESSAGE)
+        )
     return op
 
 
-async def _clear_stale_locks(session: AsyncSession, op: InfrastructureOperation) -> None:
-    from app.models.component import TerraformRun
-    from app.services.terraform_executor import TerraformExecutor
+async def _retake_slot(session: AsyncSession, op: InfrastructureOperation) -> None:
+    """Hold installation-wide exclusion again for a settled operation's lock recovery."""
+    from sqlalchemy import update
 
-    if not op.child_run_ids:
-        return
-    modules = (
-        await session.execute(select(TerraformRun.module_name).where(TerraformRun.id.in_(op.child_run_ids)))
-    ).scalars()
-    for module in {m for m in modules if m}:
-        try:
-            await TerraformExecutor._auto_cleanup_lock(session, module)
-        except Exception as exc:
-            logger.warning("Could not clear the Terraform lock for %s (error_type=%s)", module, type(exc).__name__)
+    try:
+        async with session.begin_nested():
+            await session.execute(
+                update(InfrastructureOperation).where(InfrastructureOperation.id == op.id).values(exclusive_slot=1)
+            )
+    except IntegrityError:
+        raise await _busy_error(session, op.action) from None
+    await session.refresh(op, ["exclusive_slot"])
+
+
+async def operation_modules(session: AsyncSession, op: InfrastructureOperation) -> list[str]:
+    """The Terraform modules the operation's runs and lock claims touched."""
+    from app.models.component import TerraformRun
+    from app.models.terraform_lock_claim import TerraformLockClaim
+
+    modules: set[str] = set()
+    if op.child_run_ids:
+        modules |= {
+            m
+            for m in (
+                await session.execute(select(TerraformRun.module_name).where(TerraformRun.id.in_(op.child_run_ids)))
+            ).scalars()
+            if m
+        }
+    modules |= set(
+        (
+            await session.execute(select(TerraformLockClaim.module).where(TerraformLockClaim.operation_id == op.id))
+        ).scalars()
+    )
+    return sorted(modules)
+
+
+async def _lock_target(session: AsyncSession, module: str):
+    from app.platform.cloud_provider import get_cloud_provider
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.services.terraform_cloud import get_terraform_cloud
+
+    cloud = get_terraform_cloud(await get_cloud_provider(session))
+    config = cloud.postprocess_config(await PlatformConfigService.get_many(session, cloud.config_keys()))
+    return cloud.lock_target(config, module)
+
+
+async def _release_reviewed(session: AsyncSession, op: InfrastructureOperation, reviewed: list[ReviewedLock]) -> list:
+    """Release each reviewed lock, only while it is still exactly the object the administrator reviewed."""
+    from app.services import terraform_lock
+
+    if not reviewed:
+        return []
+    modules = set(await operation_modules(session, op))
+    checked = []
+    for item in reviewed:
+        if item.module not in modules:
+            raise ValidationError(f"Operation #{op.id} did not run Terraform for the {item.module} module.")
+        target = await _lock_target(session, item.module)
+        seen = await terraform_lock.observe(target)
+        if seen.state is terraform_lock.LockState.ABSENT:
+            checked.append((target, None))
+            continue
+        same = seen.condition == item.version and (
+            seen.state is terraform_lock.LockState.MALFORMED or seen.lock_id == item.lock_id
+        )
+        if seen.state not in (terraform_lock.LockState.VALID, terraform_lock.LockState.MALFORMED) or not same:
+            raise ConflictError(
+                f"The {item.module} Terraform state lock changed since it was reviewed, so nothing was released. "
+                "Review it again."
+            )
+        checked.append((target, seen))
+    outcomes = []
+    for target, seen in checked:
+        if seen is None:
+            outcomes.append(terraform_lock.Outcome.NO_LOCK)
+        else:
+            outcomes.append(await terraform_lock.release_reviewed(target, seen, operation_id=op.id))
+    return outcomes
 
 
 async def mark_seen(session: AsyncSession, operation_id: int) -> None:

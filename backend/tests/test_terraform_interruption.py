@@ -116,8 +116,8 @@ async def _seed_config(session, initialized=True):
 
 
 @pytest.fixture
-def harness(monkeypatch):
-    """Patch process creation and terraform calls; journal lock deletion."""
+def harness(monkeypatch, terraform_state):
+    """Patch process creation and terraform calls; journal lock release (the state store's delete)."""
 
     class Harness:
         journal: list = []
@@ -135,14 +135,16 @@ def harness(monkeypatch):
     h = Harness()
     completed = MagicMock(returncode=0, stdout=json.dumps({"resource_changes": []}), stderr="")
 
-    async def delete_lock(*_args, **_kwargs):
+    release = terraform_state.store.delete_current
+
+    async def delete_lock(uri, condition):
         h.journal.append("lock_deleted")
+        return await release(uri, condition)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", h.create)
     monkeypatch.setattr(TerraformExecutor, "_run_captured", cli_fake(return_value=completed))
     monkeypatch.setattr(TerraformExecutor, "_prepare_work_dir", staticmethod(lambda *a: h.work_dir))
-    monkeypatch.setattr(TerraformExecutor, "_delete_gcs_lock_file", staticmethod(delete_lock))
-    monkeypatch.setattr(TerraformExecutor, "_load_gcs_credentials", AsyncMock(return_value=None))
+    monkeypatch.setattr(terraform_state.store, "delete_current", delete_lock)
     monkeypatch.setattr(terraform_stream, "STOP_TERM_SECONDS", 0.05)
     monkeypatch.setattr(terraform_stream, "STOP_KILL_SECONDS", 0.05)
     yield h
@@ -342,7 +344,8 @@ async def test_closing_after_success_keeps_the_completed_outcome(session, user_i
                 break
 
     assert (await _run_row(session)).status == "completed"
-    assert harness.journal == []
+    # bioAF holds the state lock for every command, so a success releases it too.
+    assert harness.journal == ["lock_deleted"]
 
 
 @pytest.mark.asyncio
@@ -475,7 +478,21 @@ async def _active_run(session, user_id, process, started_at=None):
         run.started_at = started_at
     await session.commit()
     _active_processes[run.id] = process
+    await _hold_lock(run)
     return run
+
+
+async def _hold_lock(run) -> int:
+    """The state lock the run took when it started (its durable claim and the lock object)."""
+    from app.services import terraform_lock
+    from app.services.terraform_cloud import GcpTerraformCloud
+
+    target = GcpTerraformCloud().lock_target(
+        {"gcp_project_id": "proj", "terraform_state_bucket": "bioaf-tfstate"}, run.module_name
+    )
+    return await terraform_lock.acquire(
+        target, command="apply", operation_id=None, run_id=run.id, terraform_version="1.17.2"
+    )
 
 
 @pytest.mark.asyncio
@@ -545,11 +562,21 @@ async def test_lock_cleanup_failure_does_not_hide_the_original_failure(session, 
     process.stdout.readline = explode
     gen = await _operation(session, user_id, "apply")
 
-    with patch.object(TerraformExecutor, "_auto_cleanup_lock", side_effect=lock_fails):
+    with patch.object(harness_store(), "delete_current", side_effect=lock_fails):
         events = [event async for event in gen]
 
     assert events[-1].event_type == "apply_error"
     assert events[-1].message == "stream broke"
+    # The lock could not be confirmed released, so its claim stays for recovery.
+    from app.services import terraform_lock
+
+    assert [c.outcome for c in await terraform_lock.unsettled_claims(session)] == ["uncertain"]
+
+
+def harness_store():
+    from app.services import terraform_state_guard
+
+    return terraform_state_guard.state_store()
 
 
 @pytest.mark.asyncio
