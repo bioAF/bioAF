@@ -23,6 +23,7 @@ from unittest.mock import patch
 from app.models.lab_document import LabDocument, LabDocumentVersion
 from app.models.upload_checkpoint import UploadCheckpoint
 from tests.support.document_uploads import GcsSessionStore, browser_send_parts
+from tests.support.platform_config import set_platform_config
 
 MIB = 1024 * 1024
 BASE = "/api/lab-knowledge"
@@ -508,9 +509,8 @@ async def test_file_upload_routes_refuse_a_document_upload(client, admin_token, 
 
 @pytest.mark.asyncio
 async def test_document_routes_refuse_a_data_file_upload(client, admin_token, session, s3):
-    from app.models.component import PlatformConfig
 
-    session.add(PlatformConfig(key="ingest_bucket_name", value="bioaf-ingest-test"))
+    await set_platform_config(session, ingest_bucket_name="bioaf-ingest-test")
     await session.commit()
     resp = await client.post(
         "/api/files/upload/initiate",

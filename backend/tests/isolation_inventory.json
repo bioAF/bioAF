@@ -4348,6 +4348,14 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_platform_config_support.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_plot_archive_fixes.py": {
    "category": "real_commit",
    "evidence": [

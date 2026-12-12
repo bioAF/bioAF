@@ -21,14 +21,14 @@ from app.models.file import File
 from app.models.upload_checkpoint import UploadCheckpoint
 from app.services.upload_service import UploadService
 from tests.test_upload_recovery import _adapter, _auth, _checkpoints, _experiment
+from tests.support.platform_config import set_platform_config
 
 
 @pytest_asyncio.fixture
 async def raw_storage(session, admin_user):
-    from app.models.component import PlatformConfig
 
-    session.add(PlatformConfig(key="ingest_bucket_name", value="bioaf-ingest-test"))
-    session.add(PlatformConfig(key="raw_bucket_name", value="bioaf-raw-test"))
+    await set_platform_config(session, ingest_bucket_name="bioaf-ingest-test")
+    await set_platform_config(session, raw_bucket_name="bioaf-raw-test")
     await session.commit()
 
 

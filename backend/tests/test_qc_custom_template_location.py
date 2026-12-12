@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.models.component import PlatformConfig
 from app.models.custom_pipeline import CustomPipeline
 from app.models.custom_pipeline_version import CustomPipelineVersion
 from app.models.environment import Environment
@@ -23,6 +22,7 @@ from app.models.pipeline_run import PipelineRun
 from app.models.project import Project
 from app.services.qc.templates import custom
 from app.services.run_output_location_service import RunOutputLocationService
+from tests.support.platform_config import set_platform_config
 
 
 async def _custom_run(session, admin_user, *, scope: str, qc_template: str | None = None) -> PipelineRun:
@@ -85,7 +85,7 @@ def local_storage(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["experiment", "project"])
 async def test_custom_qc_reads_metrics_from_the_runs_output_location(session, admin_user, local_storage, scope):
-    session.add(PlatformConfig(key="results_bucket_name", value="res"))
+    await set_platform_config(session, results_bucket_name="res")
     await session.flush()
     storage = local_storage
     run = await _custom_run(session, admin_user, scope=scope)
@@ -128,7 +128,7 @@ async def test_a_project_scoped_custom_run_with_a_built_in_template_reads_its_ow
     run's own directory, which for a project-scoped run is under the project, not `experiments/None`."""
     from app.services.qc_dashboard_service import QCDashboardService
 
-    session.add(PlatformConfig(key="results_bucket_name", value="res"))
+    await set_platform_config(session, results_bucket_name="res")
     await session.flush()
     storage = local_storage
     run = await _custom_run(session, admin_user, scope="project", qc_template=template)
@@ -151,7 +151,7 @@ async def test_plots_are_collected_from_the_runs_own_directory_and_keep_its_scop
     from app.services.qc.templates import bulk_rnaseq
     from app.services.qc_dashboard_service import QCDashboardService
 
-    session.add(PlatformConfig(key="results_bucket_name", value="res"))
+    await set_platform_config(session, results_bucket_name="res")
     await session.flush()
     storage = local_storage
     run = await _custom_run(session, admin_user, scope=scope, qc_template="bulk_rnaseq")

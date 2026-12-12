@@ -20,6 +20,7 @@ from app.models.file import File
 from app.models.upload_checkpoint import UploadCheckpoint
 from app.services import storage_write_admission
 from app.services.upload_service import UploadService
+from tests.support.platform_config import set_platform_config
 
 REF = re.compile(r"Reference UPL-[0-9A-F]{6}\.")
 
@@ -41,10 +42,9 @@ def _adapter(copy_failures: int = 0):
 
 @pytest_asyncio.fixture
 async def storage(session, admin_user):
-    from app.models.component import PlatformConfig
 
-    session.add(PlatformConfig(key="ingest_bucket_name", value="bioaf-ingest-test"))
-    session.add(PlatformConfig(key="raw_bucket_name", value="bioaf-raw-test"))
+    await set_platform_config(session, ingest_bucket_name="bioaf-ingest-test")
+    await set_platform_config(session, raw_bucket_name="bioaf-raw-test")
     await session.commit()
 
 
@@ -542,14 +542,13 @@ async def test_a_store_that_is_not_known_to_be_unusable_still_accepts_uploads(
 
 @pytest.mark.asyncio
 async def test_lab_document_and_literature_uploads_check_their_store(session, admin_user, storage):
-    from app.models.component import PlatformConfig
     from app.services.lab_document_upload_service import LabDocumentUploadService
     from app.services.literature.upload_service import upload_pdf_to_gcs
     from app.services.storage_identity import StoreHealth
     from app.services.storage_write_admission import UploadStorageUnavailableError
 
-    session.add(PlatformConfig(key="working_bucket_name", value="bioaf-working-test"))
-    session.add(PlatformConfig(key="literature_bucket_name", value="bioaf-literature-test"))
+    await set_platform_config(session, working_bucket_name="bioaf-working-test")
+    await set_platform_config(session, literature_bucket_name="bioaf-literature-test")
     await session.commit()
     cloud = MagicMock(is_local=False, named_containers=True)
     with _ingest_health(StoreHealth.NOT_FOUND), patch("app.adapters.registry.get_storage_adapter", return_value=cloud):

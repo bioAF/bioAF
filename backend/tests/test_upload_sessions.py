@@ -25,6 +25,7 @@ from app.adapters.storage.s3 import S3StorageProvider
 from app.models.upload_checkpoint import UploadCheckpoint
 from app.services import storage_write_admission
 from app.services.upload_service import UploadService
+from tests.support.platform_config import set_platform_config
 
 GCS_SESSION = "https://storage.googleapis.com/upload?upload_id=SECRET-SESSION"
 
@@ -96,10 +97,9 @@ def _status(state, received=None):
 
 @pytest_asyncio.fixture
 async def storage(session, admin_user):
-    from app.models.component import PlatformConfig
 
-    session.add(PlatformConfig(key="ingest_bucket_name", value="bioaf-ingest-test"))
-    session.add(PlatformConfig(key="raw_bucket_name", value="bioaf-raw-test"))
+    await set_platform_config(session, ingest_bucket_name="bioaf-ingest-test")
+    await set_platform_config(session, raw_bucket_name="bioaf-raw-test")
     await session.commit()
 
 

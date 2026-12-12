@@ -23,7 +23,6 @@ from sqlalchemy import select
 
 from app.adapters.storage import gcs as gcs_module
 from app.adapters.storage.gcs import GcsStorageProvider
-from app.models.component import PlatformConfig
 from app.models.experiment import Experiment
 from app.models.file import File
 from app.models.pipeline_run import PipelineRun
@@ -33,6 +32,7 @@ from app.platform.work_dir_layout import work_dir_key
 from app.services.validation_fetch_reaper import ValidationFetchReaper
 from app.services.validation_study_service import ValidationStudyService
 from app.services.work_dir_reaper import WORK_DIR_RETENTION_DAYS, WorkDirReaper
+from tests.support.platform_config import set_platform_config
 
 RAW = "bioaf-raw-test"
 RESULTS = "bioaf-results-test"
@@ -65,7 +65,7 @@ async def experiment(session, admin_user):
     exp = Experiment(organization_id=admin_user.organization_id, name="E", owner_user_id=admin_user.id)
     session.add(exp)
     await session.flush()
-    session.add(PlatformConfig(key="results_bucket_name", value=RESULTS))
+    await set_platform_config(session, results_bucket_name=RESULTS)
     await session.flush()
     return exp
 
