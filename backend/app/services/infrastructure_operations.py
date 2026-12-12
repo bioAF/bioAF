@@ -1349,8 +1349,18 @@ def _resume_held_outcome(op: InfrastructureOperation) -> bool:
     original = (op.partial_effects or {}).get("original_result")
     if op.status != "recovery_required" or op.error_category != LOCK_PENDING or not original:
         return False
+    _settle_after_recovery(op, original)
+    return True
+
+
+def _settle_after_recovery(op: InfrastructureOperation, outcome: dict) -> None:
+    """Record ``outcome`` through the operation's normal settling barriers (``_settle_if_ready``).
+
+    It becomes the pending result: recorded now when no cloud build or storage call of the operation is
+    running, otherwise when the last one settles. Until then the operation keeps exclusion.
+    """
     effects = {k: v for k, v in (op.partial_effects or {}).items() if k != "original_result"}
-    effects["pending_result"] = original
+    effects["pending_result"] = outcome
     op.partial_effects = effects
     op.status = "stopping" if op.cancel_requested_at is not None else "running"
     op.message = None
@@ -1362,7 +1372,6 @@ def _resume_held_outcome(op: InfrastructureOperation) -> bool:
         else ("Waiting for image builds to finish" if _unsettled_builds(op) else None)
     )
     _settle_if_ready(op, lock_pending=False)
-    return True
 
 
 def _hold_for_builds(op: InfrastructureOperation, *, restarted: bool) -> None:
@@ -1576,7 +1585,7 @@ async def recover(
         op.phase = None
     elif not _resume_held_outcome(op):
         # Recovery of an unconfirmed process: what the work reached is unknown.
-        _mark(op, "interrupted", RECOVERED_MESSAGE, "recovered")
+        _settle_after_recovery(op, {"status": "interrupted", "message": RECOVERED_MESSAGE, "category": "recovered"})
     await log_action(
         session,
         user_id=user_id,

@@ -401,3 +401,63 @@ async def test_a_timed_out_lock_write_stays_unresolved_until_it_ends_then_is_rel
     claim = await _claim(session, claim.id)
     assert (claim.status, claim.outcome) == ("settled", "released")
     assert backend.current() is None
+
+
+async def test_a_retried_write_refused_because_of_its_own_lock_still_holds_it(backend, session, monkeypatch):
+    """A PUT whose reply was lost, retried by the SDK, answers 412 against bioAF's own new lock."""
+    from app.adapters.models import DestinationExists
+
+    write = backend.adapter.write_bytes_create_only
+
+    async def applied_then_refused(uri, data, **kwargs):
+        await write(uri, data, **kwargs)
+        raise DestinationExists(uri)
+
+    monkeypatch.setattr(backend.adapter, "write_bytes_create_only", applied_then_refused)
+    claim_id = await _acquire(backend)
+
+    claim = await _claim(session, claim_id)
+    assert claim.status == "held"
+    assert json.loads(backend.current())["ID"] == claim.lock_id
+    assert await terraform_lock.settle(claim_id, exit_proof="exited") is Outcome.RELEASED
+
+
+async def test_a_delayed_write_that_fails_resumes_the_operation_it_held(backend, session, monkeypatch):
+    import asyncio
+
+    from app.services import infrastructure_operations as ops
+    from tests.test_infrastructure_operations import _op, _running, _seed_user
+
+    user_id = await _seed_user(session)
+    op_id = await _running(session, user_id)
+    monkeypatch.setattr(terraform_lock, "CALL_TIMEOUT_SECONDS", 0.05)
+    write = backend.adapter.write_bytes_create_only
+    proceed = asyncio.Event()
+
+    async def slow_then_lost(uri, data, **kwargs):
+        await proceed.wait()
+        await write(uri, data, **kwargs)
+        raise RuntimeError("reply lost")
+
+    monkeypatch.setattr(backend.adapter, "write_bytes_create_only", slow_then_lost)
+    token = ops._current.set(op_id)
+    try:
+        with pytest.raises(LockNotTaken):
+            await terraform_lock.acquire(
+                backend.target, command="plan", operation_id=op_id, run_id=1, terraform_version="1.17.2"
+            )
+        await ops.finish(op_id, ops.failed("Planning failed.", "plan_failed"))
+    finally:
+        ops._reset(token)
+    assert (await _op(session, op_id)).error_category == ops.LOCK_PENDING
+
+    proceed.set()
+    from app.adapters.storage import workers
+
+    for _ in range(300):
+        op = await _op(session, op_id)
+        if op.exclusive_slot is None and not workers.running():
+            break
+        await asyncio.sleep(0.01)
+    assert backend.current() is None
+    assert (op.status, op.exclusive_slot, op.message) == ("failed", None, "Planning failed.")

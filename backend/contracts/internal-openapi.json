@@ -12015,6 +12015,7 @@
           },
           "status": {
             "enum": [
+              "preparing",
               "claiming",
               "held",
               "settled"
@@ -52555,7 +52556,7 @@
     },
     "/api/v1/infrastructure/terraform/abandon/{run_id}": {
       "post": {
-        "description": "Abandon a stuck Terraform run and release the GCS state lock.",
+        "description": "Abandon a stuck Terraform run. Its state lock is released only when its exit is proven and the\nlock is provably the run's own (see docs/operations/terraform-lock-recovery.md).",
         "operationId": "abandon_run_api_v1_infrastructure_terraform_abandon__run_id__post",
         "parameters": [
           {

@@ -8310,7 +8310,8 @@ export interface paths {
         put?: never;
         /**
          * Abandon Run
-         * @description Abandon a stuck Terraform run and release the GCS state lock.
+         * @description Abandon a stuck Terraform run. Its state lock is released only when its exit is proven and the
+         *     lock is provably the run's own (see docs/operations/terraform-lock-recovery.md).
          */
         post: operations["abandon_run_api_v1_infrastructure_terraform_abandon__run_id__post"];
         delete?: never;
@@ -13623,7 +13624,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "claiming" | "held" | "settled";
+            status: "preparing" | "claiming" | "held" | "settled";
         };
         /** LockInspection */
         LockInspection: {

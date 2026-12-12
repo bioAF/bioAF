@@ -6058,12 +6058,13 @@
    "route": "rollback_candidate"
   },
   "test_terraform_lock_recovery.py": {
-   "category": "single_connection",
+   "category": "real_commit",
    "evidence": [
     "fixture:db_engine",
-    "fixture:session"
+    "fixture:session",
+    "async_session_factory"
    ],
-   "route": "rollback_candidate"
+   "route": "committed_reset_candidate"
   },
   "test_terraform_operations.py": {
    "category": "single_connection",

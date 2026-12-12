@@ -1,7 +1,9 @@
 """bioAF's durable record of one Terraform state lock it took or was about to take.
 
-A claim is committed before the lock object is written, so a crash at any point leaves evidence of
-exactly which lock ID bioAF may own. A claim is ``claiming`` until the create-only write is confirmed,
+A claim is committed before ``terraform init`` (``preparing``: the module and backend bioAF is about to
+use, whose init may leave the backend's own init lock) and before the lock object is written, so a crash
+at any point leaves evidence of exactly which lock bioAF may own. A claim is ``claiming`` while the
+create-only write is unconfirmed,
 ``held`` while bioAF owns the lock object, and ``settled`` once the lock is confirmed released or
 confirmed not bioAF's. At most one unsettled claim exists per lock object: an unresolved claim blocks
 the next claim on that object until recovery settles it.
@@ -15,7 +17,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
 
-CLAIM_STATUSES = ("claiming", "held", "settled")
+CLAIM_STATUSES = ("preparing", "claiming", "held", "settled")
 
 
 class TerraformLockClaim(Base):
@@ -52,7 +54,9 @@ class TerraformLockClaim(Base):
     settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
-        CheckConstraint("status IN ('claiming', 'held', 'settled')", name="ck_terraform_lock_claims_status"),
+        CheckConstraint(
+            "status IN ('preparing', 'claiming', 'held', 'settled')", name="ck_terraform_lock_claims_status"
+        ),
         CheckConstraint("command IN ('plan', 'apply', 'destroy')", name="ck_terraform_lock_claims_command"),
         # One unresolved claim per lock object.
         Index(

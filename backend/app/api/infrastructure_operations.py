@@ -149,7 +149,7 @@ class ObservedLock(BaseModel):
 
 
 class LockClaimView(BaseModel):
-    status: Literal["claiming", "held", "settled"]
+    status: Literal["preparing", "claiming", "held", "settled"]
     outcome: str | None = None
     lock_id: str
 

@@ -524,3 +524,65 @@ async def test_recovery_keeps_the_outcome_a_command_reached_before_its_lock_was_
     assert (op.status, op.exclusive_slot, op.message) == ("succeeded", None, "Deployed.")
     assert op.recovered_at is not None
     assert not await _lock_present(terraform_state)
+
+
+async def test_recovering_an_unconfirmed_process_waits_for_its_running_build(session, terraform_state):
+    user_id = await _seed_user(session)
+    await _seed_config(session)
+    op_id = await _running(session, user_id)
+    await session.execute(
+        text(
+            "UPDATE infrastructure_operations SET status = 'recovery_required', error_category = 'runner_unconfirmed', "
+            "external_builds = CAST(:b AS jsonb) WHERE id = :i"
+        ).bindparams(b=json.dumps([{"kind": "notebook", "build_id": "b7", "status": "WORKING"}]), i=op_id)
+    )
+    await session.commit()
+
+    await ops.recover(session, op_id, user_id, reason="old container gone")
+    await session.commit()
+
+    op = await _op(session, op_id)
+    assert op.exclusive_slot == 1, "recovery released exclusion while an image build still runs"
+    await ops.settle_external_build("b7", "SUCCESS")
+    op = await _op(session, op_id)
+    assert (op.status, op.exclusive_slot, op.error_category) == ("interrupted", None, "recovered")
+
+
+async def test_a_crash_during_init_leaves_the_module_recoverable(session, terraform_state):
+    """init runs before bioAF's lock and may leave Terraform's own init lock; the claim recorded before it
+    keeps the module and backend findable even when the run row is lost."""
+    user_id = await _seed_user(session)
+    await _seed_config(session)
+    op_id = await _running(session, user_id)
+    seen_claims: list = []
+
+    async def init_then_crash(*_args, **_kwargs):
+        from app.models.terraform_lock_claim import TerraformLockClaim
+
+        async with __import__("app.database", fromlist=["x"]).async_session_factory() as other:
+            seen_claims.extend(
+                (await other.execute(select(TerraformLockClaim.status, TerraformLockClaim.module))).all()
+            )
+        _terraform_lock(terraform_state, lock_id="init-lock")
+        raise RuntimeError("backend container killed during init")
+
+    token = ops._current.set(op_id)
+    try:
+        with (
+            patch.object(TerraformExecutor, "_prepare_work_dir", return_value=Path("/tmp")),
+            patch.object(TerraformExecutor, "_run_init", side_effect=init_then_crash),
+        ):
+            await TerraformExecutor.run_plan(session, user_id, "compute")
+    finally:
+        ops._reset(token)
+    await session.rollback()  # the run row never committed
+
+    assert seen_claims == [("preparing", "compute")]
+    await ops.finish(op_id, ops.failed("Planning failed.", "plan_failed"))
+    [lock] = await ops.inspect_locks(session, await _op(session, op_id))
+    assert (lock["module"], lock["reviewable"], lock["observed"]["lock_id"]) == ("compute", True, "init-lock")
+
+    reviewed = ops.ReviewedLock(module="compute", version=lock["observed"]["version"], lock_id="init-lock")
+    await ops.recover(session, op_id, user_id, reason="init lock left by the crash", release_locks=[reviewed])
+    await session.commit()
+    assert not await _lock_present(terraform_state)
