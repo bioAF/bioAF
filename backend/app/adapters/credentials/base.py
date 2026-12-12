@@ -68,6 +68,7 @@ class CredentialAcquisitionError(Exception):
         self.category = category
         self.exception_type = exception_type
 
+
 # Sentinel for load_credentials(impersonate_target=...): "derive the target from
 # config" (the default), as distinct from an explicit None (no impersonation) or
 # an explicit SA email. Lives on the seam so callers never touch the GCP-internal

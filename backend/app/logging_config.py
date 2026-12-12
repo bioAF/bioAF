@@ -2,9 +2,16 @@
 
 Every application module logs under ``bioaf`` (``get_app_logger(__name__)`` maps ``app.x`` to
 ``bioaf.x``). ``configure_logging`` installs the one application-owned stdout handler, which writes
-each record as one JSON object on one line. Root, Uvicorn, SQLAlchemy, Alembic and cloud SDK loggers
+each record as one JSON object on one line. Root, Uvicorn, SQLAlchemy, Alembic and Google SDK loggers
 are left alone, and ``bioaf`` keeps propagating so capture and embedding hosts still see records.
+
+The AWS SDK stack (botocore, boto3, s3transfer, urllib3) is the exception: its records can carry provider
+exception text (a failed credential refresh is logged with its traceback), signed URLs or request detail, and with
+no handler of their own Python's last-resort handler printed them whole to stderr. Their WARNING and higher records
+are forwarded to ``bioaf.sdk`` with controlled fields only (SDK logger, level, code location, exception type).
 """
+
+import os
 
 import functools
 import json
@@ -300,6 +307,48 @@ def _safe_name(record: logging.LogRecord) -> str:
     return name if isinstance(name, str) else APP_LOGGER
 
 
+SDK_LOGGERS = ("botocore", "boto3", "s3transfer", "urllib3")
+SDK_LOGGER = f"{APP_LOGGER}.sdk"
+
+
+class _SdkRecordForwarder(logging.Handler):
+    """Re-log an AWS SDK record under ``bioaf.sdk`` without its message arguments, exception text or traceback."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            exc_type = record.exc_info[0] if record.exc_info else None
+            logging.getLogger(SDK_LOGGER).log(
+                record.levelno,
+                "sdk log: logger=%s level=%s location=%s:%s exception_type=%s",
+                _safe_name(record),
+                record.levelname,
+                os.path.basename(str(record.pathname)),
+                record.lineno,
+                exc_type.__name__ if exc_type is not None else "none",
+            )
+        except Exception:
+            # Diagnostics must never fail the SDK call that logged.
+            pass
+
+
+def _route_sdk_loggers() -> None:
+    for name in SDK_LOGGERS:
+        sdk_logger = logging.getLogger(name)
+        _owned.pop(f"sdk:{name}", None)
+        # Any earlier forwarder goes, however it was recorded, so repeated configuration forwards once.
+        for previous in [h for h in sdk_logger.handlers if isinstance(h, _SdkRecordForwarder)]:
+            sdk_logger.removeHandler(previous)
+            previous.close()
+        forwarder = _SdkRecordForwarder()
+        _owned[f"sdk:{name}"] = forwarder
+        sdk_logger.addHandler(forwarder)
+        # The forwarder is the only path out: no propagation to root or the last-resort handler.
+        sdk_logger.propagate = False
+
+
 def configure_logging(*, debug: bool) -> None:
     """Install (or replace) the application-owned stdout handler and set the application level.
 
@@ -319,6 +368,7 @@ def configure_logging(*, debug: bool) -> None:
         previous.close()
     _owned["stdout"] = stdout_handler
     bioaf_logger.addHandler(stdout_handler)
+    _route_sdk_loggers()
 
 
 def attach_cloud_logging(
