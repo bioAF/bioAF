@@ -32,7 +32,9 @@ _SLOW = (
     "import sys, os, time; sys.stdin.buffer.read(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)",
 )
 _CRASH = ("-c", "import sys; sys.stdin.buffer.read(); sys.stderr.write('native fault'); sys.exit(3)")
-_ABORT = ("-c", "import os, sys; sys.stdin.buffer.read(); os.abort()")
+# Death by signal. SIGKILL rather than os.abort(): the pool treats every signal alike, and SIGABRT
+# makes macOS open a crash-reporter dialog for each run of the suite.
+_ABORT = ("-c", "import os, signal, sys; sys.stdin.buffer.read(); os.kill(os.getpid(), signal.SIGKILL)")
 _FLOOD = ("-c", "import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'x' * 5_000_000); sys.stdout.flush()")
 _ECHO = ("-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()[::-1])")
 
