@@ -35,6 +35,11 @@ from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ConnectionTargetInvalidError, ValidationError
 from app.platform.nextflow_params import INTERNAL_PARAMS, parameter_argument, refuse_malformed_parameter_names
 from app.platform.run_output_layout import directory_prefix, results_bucket_from_config, run_output_key
+from app.platform.node_capacity import (
+    GKE_ALLOCATABLE_FALLBACK,
+    GKE_DISK_ALLOCATABLE_FRACTION,
+    GKE_MACHINE_ALLOCATABLE,
+)
 from app.platform.work_dir_layout import work_dir_key
 from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
 from app.adapters.kubernetes.cluster_location import (
@@ -1330,25 +1335,9 @@ class KubernetesComputeProvider(ComputeProvider):
 
     _STEP_DISK_REQUEST_GB = 120
 
-    # Share of a node's raw disk that Kubernetes will actually allocate. Measured, not assumed: a
-    # 500 GB pd-standard node reports 339 GiB allocatable against 488 GiB capacity. Deliberately
-    # below that ratio, because a request over allocatable schedules nowhere and the failure is
-    # silent (pods simply stay Pending).
-    _ALLOCATABLE_DISK_FRACTION = 0.6
-
-    _MACHINE_ALLOCATABLE: dict[str, tuple[int, int]] = {
-        # (cpus, memory_gb)
-        "n2-highmem-16": (14, 110),
-        "n2-highmem-32": (30, 220),
-        "n2-highmem-8": (7, 55),
-        "n2-standard-16": (14, 55),
-        "n2-standard-8": (7, 27),
-        "n2-standard-4": (3, 13),
-        "e2-standard-16": (14, 55),
-        "e2-standard-8": (7, 27),
-        "e2-highmem-16": (14, 110),
-        "e2-highmem-8": (7, 55),
-    }
+    # Measured GKE allocatable capacity (app.platform.node_capacity), for specs without a resolved pool.
+    _ALLOCATABLE_DISK_FRACTION = GKE_DISK_ALLOCATABLE_FRACTION
+    _MACHINE_ALLOCATABLE = GKE_MACHINE_ALLOCATABLE
 
     @staticmethod
     def _build_nextflow_k8s_config(
@@ -1415,7 +1404,7 @@ class KubernetesComputeProvider(ComputeProvider):
             cpus, mem_gb = pipeline_pool.cpus, pipeline_pool.memory_gb
         else:
             machine = pipeline_machine_type or "n2-highmem-16"
-            cpus, mem_gb = KubernetesComputeProvider._MACHINE_ALLOCATABLE.get(machine, (14, 110))
+            cpus, mem_gb = KubernetesComputeProvider._MACHINE_ALLOCATABLE.get(machine, GKE_ALLOCATABLE_FALLBACK)
         # An unresolvable machine gets no ceiling at all: another machine's would be wrong.
         if cpus is not None and mem_gb is not None:
             lines.append(f"process.resourceLimits = [cpus: {cpus}, memory: '{mem_gb}.GB']")

@@ -18,6 +18,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from app.platform.node_capacity import (
+    GKE_ALLOCATABLE_FALLBACK,
+    GKE_DISK_ALLOCATABLE_FRACTION,
+    GKE_MACHINE_ALLOCATABLE,
+)
 from app.services.machine_types import MACHINE_TYPES, machine_type_capacity
 
 
@@ -120,30 +125,9 @@ _GCP_PIPELINE = (
     _gce("n2-highmem-32", 32, 256, "Large or multi-sample pipelines"),
 )
 
-# Measured allocatable (cpus, memory_gb) per GKE machine type, the Nextflow resourceLimits table.
-_GKE_ALLOCATABLE: dict[str, tuple[int, int]] = {
-    "n2-highmem-16": (14, 110),
-    "n2-highmem-32": (30, 220),
-    "n2-highmem-8": (7, 55),
-    "n2-standard-16": (14, 55),
-    "n2-standard-8": (7, 27),
-    "n2-standard-4": (3, 13),
-    "e2-standard-16": (14, 55),
-    "e2-standard-8": (7, 27),
-    "e2-highmem-16": (14, 110),
-    "e2-highmem-8": (7, 55),
-}
-# A machine outside the measured table is sized as the default pipeline machine (unchanged GCP rule).
-_GKE_ALLOCATABLE_FALLBACK = (14, 110)
-
-# Share of a GKE node's raw disk Kubernetes allocates. Measured: a 500 GB pd-standard node reports
-# 339 GiB allocatable against 488 GiB capacity; kept below that ratio because a request over
-# allocatable schedules nowhere.
-_GKE_DISK_ALLOCATABLE_FRACTION = 0.6
-
 
 def _gke_allocatable(shape: MachineShape) -> tuple[int, int]:
-    return _GKE_ALLOCATABLE.get(shape.name, _GKE_ALLOCATABLE_FALLBACK)
+    return GKE_MACHINE_ALLOCATABLE.get(shape.name, GKE_ALLOCATABLE_FALLBACK)
 
 
 _GCP = ClusterCatalog(
@@ -159,7 +143,7 @@ _GCP = ClusterCatalog(
     defaults=ClusterDefaults("n2-highmem-16", 20, True, 100, "pd-standard", "e2-standard-8", 5),
     _shape=machine_type_capacity,
     _allocatable=_gke_allocatable,
-    _disk_allocatable=lambda size: int(size * _GKE_DISK_ALLOCATABLE_FRACTION),
+    _disk_allocatable=lambda size: int(size * GKE_DISK_ALLOCATABLE_FRACTION),
     _aliases={},
 )
 
