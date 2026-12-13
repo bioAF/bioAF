@@ -159,16 +159,6 @@ class TerraformCloud(ABC):
     def cluster_edit_rows(self, rows: dict, current, normalized: dict, *, operation_id: int | None) -> dict:
         """The platform_config rows an accepted edit writes (its desired rows plus cloud bookkeeping)."""
 
-    def observation_keys(self) -> tuple[str, ...]:
-        """platform_config keys ``observed_pipeline_disk_type`` reads. Default: none."""
-        return ()
-
-    async def observed_pipeline_disk_type(self, rows: dict) -> str | None:
-        """The pipelines pool's disk type as its running infrastructure defines it, read-only, for a setting
-        the active settings leave unresolved; None when it cannot be read unambiguously. Default: None (a
-        cloud whose settings are always resolved)."""
-        return None
-
     @abstractmethod
     def state_bucket(self, config: dict) -> str | None:
         """The bucket holding this installation's remote Terraform state, or None when unrecorded."""
@@ -230,16 +220,6 @@ class AwsTerraformCloud(TerraformCloud):
         from app.services import aws_cluster_settings
 
         return aws_cluster_settings.normalize_edits(current, updates)
-
-    def observation_keys(self) -> tuple[str, ...]:
-        from app.services import aws_cluster_settings
-
-        return aws_cluster_settings.OBSERVATION_KEYS
-
-    async def observed_pipeline_disk_type(self, rows: dict) -> str | None:
-        from app.services import aws_cluster_settings
-
-        return await aws_cluster_settings.observed_pipeline_disk_type(rows)
 
     def cluster_edit_rows(self, rows: dict, current, normalized: dict, *, operation_id: int | None) -> dict:
         from app.services import aws_cluster_settings

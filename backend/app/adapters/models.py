@@ -717,6 +717,16 @@ class CellxgeneInstance(BaseModel):
     provider_details: dict = Field(default_factory=dict)
 
 
+class RegionalQuotas(dict):
+    """``get_regional_quotas``'s result: quota identifier -> ``QuotaMetric``, plus what the read observed
+    about the priced pool (``pool_disk_type``: the root volume type its launch configuration names, when
+    asked for and unambiguous). A plain dict from a reader that observes nothing more is equally valid."""
+
+    def __init__(self, *args, pool_disk_type: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pool_disk_type = pool_disk_type
+
+
 class QuotaMetric(BaseModel):
     """One regional cloud quota: what is in use, and the ceiling.
 

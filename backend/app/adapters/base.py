@@ -73,7 +73,9 @@ class ComputeProvider(ABC):
         """
         return None
 
-    async def get_regional_quotas(self, region: str | None = None, pool: str | None = None) -> dict | None:
+    async def get_regional_quotas(
+        self, region: str | None = None, pool: str | None = None, *, resolve_pool_disk_type: bool = False
+    ) -> dict | None:
         """Report the region's resource quotas, or None when unknown.
 
         Keyed by the cloud's own quota identifier (``SSD_TOTAL_GB``, ``CPUS``, ``L-34B43A08``, ...) with
@@ -82,7 +84,9 @@ class ComputeProvider(ABC):
         absent, never zero.
 
         ``pool`` names the cluster pool being priced. A reader that can attribute that pool's actual
-        resources reports them as each quota's ``pool_usage``; one that cannot leaves it None.
+        resources reports them as each quota's ``pool_usage``; one that cannot leaves it None. With
+        ``resolve_pool_disk_type`` a reader may also report the pool's launch disk type as the result's
+        ``pool_disk_type`` (``RegionalQuotas``), within the same read and checks.
 
         Returning None rather than raising is deliberate. The Components page
         calls this on every render, and a backend that cannot answer must

@@ -112,7 +112,7 @@ def _asg_template_reference(group: dict) -> dict | None:
     return None
 
 
-def node_group_root_volume(cluster: str, nodegroup: str, region: str | None) -> dict:
+def node_group_root_volume(cluster: str, nodegroup: str, region: str | None, *, clients=None) -> dict:
     """The root volume a managed node group's nodes launch with, as its Auto Scaling group defines it.
 
     Follows the group to its Auto Scaling group, then to the exact launch template version that group
@@ -122,19 +122,23 @@ def node_group_root_volume(cluster: str, nodegroup: str, region: str | None) -> 
 
     Returns ``{"device_name", "volume_type", "volume_size", "delete_on_termination", "encrypted",
     "kms_key_id", "source"}``; ``volume_type`` is None when neither defines it. Raises on any read
-    failure rather than guessing.
+    failure rather than guessing. ``clients(service)``, when given, supplies the (bounded) SDK clients.
     """
-    eks = _client("eks", region)
+
+    def client(service: str):
+        return clients(service) if clients is not None else _client(service, region)
+
+    eks = client("eks")
     group = eks.describe_nodegroup(clusterName=cluster, nodegroupName=nodegroup)["nodegroup"]
     asg_names = [asg["name"] for asg in (group.get("resources") or {}).get("autoScalingGroups") or []]
     if not asg_names:
         raise RuntimeError(f"node group {nodegroup} reports no Auto Scaling group")
-    groups = _client("autoscaling", region).describe_auto_scaling_groups(AutoScalingGroupNames=asg_names[:1])
+    groups = client("autoscaling").describe_auto_scaling_groups(AutoScalingGroupNames=asg_names[:1])
     found = (groups.get("AutoScalingGroups") or [None])[0]
     reference = _asg_template_reference(found or {})
     if reference is None:
         raise RuntimeError(f"the Auto Scaling group of {nodegroup} has no launch template")
-    ec2 = _client("ec2", region)
+    ec2 = client("ec2")
     versions = (
         ec2.describe_launch_template_versions(LaunchTemplateId=reference["id"], Versions=[reference["version"]]).get(
             "LaunchTemplateVersions"

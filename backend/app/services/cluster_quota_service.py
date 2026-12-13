@@ -94,20 +94,24 @@ class ClusterQuotaService:
             logger.debug("No compute adapter for quota preflight: %s", exc)
             return evaluate_demand(catalog.quota_demand(plan, {}), plan.max_nodes, None)
 
+        # A pool whose disk type the settings leave unresolved is priced at the type it launches with, read in
+        # the same bounded, identity-checked quota read (never recorded here).
+        resolve_disk = PIPELINE_DISK_TYPE in active.unresolved and not (proposed or {}).get(PIPELINE_DISK_TYPE)
         quotas = None
         try:
-            quotas = await adapter.get_regional_quotas(pool=PIPELINE_POOL_NAME)
+            if resolve_disk:
+                quotas = await adapter.get_regional_quotas(pool=PIPELINE_POOL_NAME, resolve_pool_disk_type=True)
+            else:
+                quotas = await adapter.get_regional_quotas(pool=PIPELINE_POOL_NAME)
         except Exception as exc:
             # The adapter is contracted to swallow its own failures; this is the
             # belt-and-braces path for a backend that does not honour that.
             logger.debug("Quota preflight could not read the cloud: %s", exc)
             quotas = None
 
-        if quotas and PIPELINE_DISK_TYPE in active.unresolved and not (proposed or {}).get(PIPELINE_DISK_TYPE):
-            # Priced as what the pool runs, when that can be read unambiguously; never recorded here.
-            observed = await cluster_settings.observed_pipeline_disk_type(session)
-            if observed:
-                plan = replace(plan, disk_type=observed)
+        observed = getattr(quotas, "pool_disk_type", None) if resolve_disk else None
+        if observed in catalog.disk_type_values():
+            plan = replace(plan, disk_type=observed)
 
         try:
             current_usage = await ClusterQuotaService._pool_credit(adapter, quotas, config, catalog)

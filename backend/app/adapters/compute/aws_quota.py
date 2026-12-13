@@ -8,19 +8,21 @@ it unchecked), never reported as zero usage or as an unlimited quota.
 - **Limits** come from Service Quotas ``GetServiceQuota`` (the account's applied value). A quota with no
   applied value, an error reason or a value of an unexpected shape is unchecked. Published defaults are
   never substituted. EBS storage limits are TiB and are converted once to GiB.
-- **Usage** follows the quota's own advertised ``UsageMetric`` through CloudWatch ``GetMetricData`` (its
-  namespace, name, dimensions and recommended statistic). Empty data, a non-complete status, a sample
-  older than the freshness bound or a metric that does not measure the quota's unit is not usage. Where
-  no suitable metric is available, a bounded inventory of the whole region is counted instead, including
-  resources unrelated to bioAF: running and pending instances, unused capacity-reservation slots
-  (On-Demand), open Spot requests still pending fulfillment (Spot), and every provisioned volume of the
-  type, attached or not (EBS). An incomplete enumeration leaves the dimension unchecked.
-- **Credit** follows the identity-verified pipeline node group to its Auto Scaling groups, their instances
-  and those instances' own volumes. Each instance and volume is attributed by its actual type, capacity
-  class and volume type (old and new shapes during a rolling replacement are each counted where they
-  bill). Only resources already included in the usage sample are credited, each once. A volume that is
-  kept on termination is not reclaimable and is not credited. When the group cannot be verified or read,
-  no dimension is reported: without the pool's own share, headroom is not known.
+- **Usage** follows the quota's advertised ``UsageMetric`` through CloudWatch ``GetMetricData`` only when it is
+  EC2's documented vCPU ``ResourceCount`` for the quota's own class; EBS storage has no documented usage
+  metric. Empty data, a non-complete status or a sample older than the freshness bound is not usage. Otherwise
+  a bounded inventory of the whole region is counted, including resources unrelated to bioAF: running
+  On-Demand instances (AWS does not count pending ones) and every unused slot of an active capacity
+  reservation; running Spot instances and open Spot requests (a Spot instance still pending leaves Spot
+  uncertain); every provisioned gp2/gp3 volume, attached or not. An incomplete enumeration leaves the
+  dimension unchecked.
+- **Credit** follows the identity-verified pipeline node group to its Auto Scaling groups, every instance they
+  name and those instances' own volumes, by each resource's actual type, capacity class and volume type. A
+  node in a capacity reservation and a volume kept on termination stay charged after a replacement, so they
+  are not credited. Against an inventory, each pool resource must appear exactly as the pool read describes it
+  (same quota and amount) or the dimensions involved are unchecked. Against a metric sample, a node pending,
+  departing, not InService, or launched near the sample may or may not be in it, so that dimension is measured
+  by inventory instead. When the group cannot be verified or read, no dimension is reported.
 
 Pure of the event loop: ``collect`` is blocking and runs off-loop under the caller's deadline.
 """
@@ -38,8 +40,8 @@ from typing import Any
 
 from app.adapters.compute import ec2_quota
 from app.adapters.credentials.blocking import SingleFlightBlocking
-from app.adapters.models import QuotaMetric
-from app.platform.eks_identity import verify_cluster
+from app.adapters.models import QuotaMetric, RegionalQuotas
+from app.platform.eks_identity import SNAPSHOT_KEY, verify_cluster
 
 logger = logging.getLogger("bioaf.adapters.compute.aws_quota")
 
@@ -245,17 +247,49 @@ def _read_limit(servicequotas, dim: ec2_quota.QuotaDimension) -> _Limit:
     return _Limit(float(value) * dim.limit_scale, quota.get("Unit"), quota.get("UsageMetric"))
 
 
+# --- admission ---------------------------------------------------------------------------------------
+
+# Identical reads in flight are coalesced; the work is owned until it settles (step 05's runner).
+reads = SingleFlightBlocking("aws-quota-read")
+
+_slots = threading.BoundedSemaphore(DEFAULT_BUDGETS.concurrent_reads)
+
+
+@contextmanager
+def read_slot(timeout: float):
+    """One of the installation's concurrent read slots, held by the blocking work itself until it exits."""
+    if not _slots.acquire(timeout=max(0.0, timeout)):
+        raise QuotaReadIncomplete("busy")
+    try:
+        yield
+    finally:
+        _slots.release()
+
+
 # --- usage from the advertised metric ------------------------------------------------------------------
+
+# The only usage metric shape accepted: EC2's documented vCPU ResourceCount for the quota's own class. EBS
+# storage has no documented usage metric, so its usage always comes from the volume inventory.
+_VCPU_METRIC_CLASS = {
+    ec2_quota.ON_DEMAND_STANDARD_VCPU: "Standard/OnDemand",
+    ec2_quota.SPOT_STANDARD_VCPU: "Standard/Spot",
+}
 
 
 def _suitable_metric(dim: ec2_quota.QuotaDimension, metric: dict | None) -> dict | None:
-    """The advertised usage metric when it measures this quota's unit; None otherwise."""
-    if not metric or not metric.get("MetricNamespace") or not metric.get("MetricName"):
+    """The advertised usage metric when it provably counts this quota's vCPU; None otherwise (use inventory)."""
+    if not metric or dim.unit != "vCPU":
         return None
     dimensions = metric.get("MetricDimensions") or {}
-    if dim.unit == "vCPU" and dimensions.get("Resource") not in (None, "vCPU"):
-        return None
-    if metric.get("MetricStatisticRecommendation") not in (None, "Maximum", "Sum"):
+    if (
+        metric.get("MetricNamespace") != "AWS/Usage"
+        or metric.get("MetricName") != "ResourceCount"
+        or dimensions.get("Service") != "EC2"
+        or dimensions.get("Type") != "Resource"
+        or dimensions.get("Resource") != "vCPU"
+        or dimensions.get("Class") != _VCPU_METRIC_CLASS.get(dim.code)
+        or metric.get("MetricStatisticRecommendation") not in (None, "Maximum")
+    ):
         return None
     return metric
 
@@ -263,7 +297,7 @@ def _suitable_metric(dim: ec2_quota.QuotaDimension, metric: dict | None) -> dict
 def _metric_usage(
     cloudwatch, metric: dict, now: datetime, budgets: AwsQuotaBudgets, deadline: _Deadline
 ) -> tuple[float, datetime]:
-    """The latest sample of the advertised metric within the freshness bound, and its time."""
+    """The latest sample of the advertised metric within the freshness bound, and its period start."""
     window = timedelta(seconds=budgets.usage_max_age_seconds)
     query = {
         "Id": "usage",
@@ -276,7 +310,7 @@ def _metric_usage(
                 ],
             },
             "Period": budgets.metric_period_seconds,
-            "Stat": metric.get("MetricStatisticRecommendation") or "Maximum",
+            "Stat": "Maximum",
         },
         "ReturnData": True,
     }
@@ -310,10 +344,14 @@ def _metric_usage(
     if not samples:
         raise QuotaReadIncomplete("stale")
     at, value = max(samples, key=lambda s: s[0])
-    at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    at = _aware(at)
     if (now - at).total_seconds() > budgets.usage_max_age_seconds or value is None or value < 0:
         raise QuotaReadIncomplete("stale")
     return float(value), at
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 # --- the region's inventory --------------------------------------------------------------------------
@@ -321,11 +359,12 @@ def _metric_usage(
 
 @dataclass
 class _Inventory:
-    """What the region's inventory counts against each quota, and the resources counted."""
+    """What the region's inventory counts against each quota, which dimensions it could not complete, and
+    each counted resource's (quota code, amount), for reconciling the pool's own resources against it."""
 
     usage: dict[str, float]
-    instance_ids: set[str]
-    volume_ids: set[str]
+    unknown: set[str]
+    resources: dict[str, tuple[str, float]]
 
 
 def _vcpus_by_type(ec2, types: Iterable[str], budgets: AwsQuotaBudgets, deadline: _Deadline) -> dict[str, int]:
@@ -343,19 +382,24 @@ def _vcpus_by_type(ec2, types: Iterable[str], budgets: AwsQuotaBudgets, deadline
             vcpus = (item.get("VCpuInfo") or {}).get("DefaultVCpus")
             if item.get("InstanceType") and isinstance(vcpus, int):
                 found[item["InstanceType"]] = vcpus
-    missing = set(wanted) - set(found)
-    if missing:
+    if set(wanted) - set(found):
         raise QuotaReadIncomplete("incomplete")
     return found
 
 
 def _instance_vcpu_inventory(ec2, budgets: AwsQuotaBudgets, deadline: _Deadline) -> _Inventory:
+    """Standard vCPU usage of the whole region.
+
+    On-Demand: running instances (AWS does not count pending, stopping or stopped ones) plus every unused slot
+    of an active capacity reservation (an occupied slot is its running instance). Spot: running Spot instances
+    plus open requests pending fulfillment; a Spot instance still pending makes the Spot count uncertain.
+    """
     instances = _pages(
         ec2.describe_instances,
         "Reservations",
         budgets,
         deadline,
-        Filters=[{"Name": "instance-state-name", "Values": list(_COUNTED_INSTANCE_STATES)}],
+        Filters=[{"Name": "instance-state-name", "Values": ["pending", "running"]}],
     )
     reservations = _pages(
         ec2.describe_capacity_reservations,
@@ -379,37 +423,49 @@ def _instance_vcpu_inventory(ec2, budgets: AwsQuotaBudgets, deadline: _Deadline)
     ]
     vcpus = _vcpus_by_type(ec2, [*all_types, *pending_types], budgets, deadline)
 
-    usage = {ec2_quota.ON_DEMAND_STANDARD_VCPU: 0.0, ec2_quota.SPOT_STANDARD_VCPU: 0.0}
-    counted: set[str] = set()
+    od, spot = ec2_quota.ON_DEMAND_STANDARD_VCPU, ec2_quota.SPOT_STANDARD_VCPU
+    usage = {od: 0.0, spot: 0.0}
+    unknown: set[str] = set()
+    resources: dict[str, tuple[str, float]] = {}
     for instance in instances:
+        instance_id = instance.get("InstanceId")
         kind = instance_quota_class(instance.get("InstanceType", ""))
         lifecycle = instance.get("InstanceLifecycle")
-        if kind is None or lifecycle not in (None, "spot"):
+        state = (instance.get("State") or {}).get("Name")
+        if not instance_id or kind is None or lifecycle not in (None, "spot"):
             raise QuotaReadIncomplete("incomplete")
-        instance_id = instance.get("InstanceId")
-        if not instance_id or instance_id in counted:
+        if instance_id in resources or kind != "standard":
             continue
-        counted.add(instance_id)
-        if kind == "standard":
-            usage[_cpu_code(lifecycle == "spot")] += vcpus[instance["InstanceType"]]
+        if lifecycle == "spot":
+            if state == "pending":
+                unknown.add(spot)
+                continue
+            code = spot
+        else:
+            if state != "running":
+                continue  # pending On-Demand does not count
+            code = od
+        amount = float(vcpus[instance["InstanceType"]])
+        usage[code] += amount
+        resources[instance_id] = (code, amount)
     for reservation in reservations:
         kind = instance_quota_class(reservation.get("InstanceType", ""))
         available = reservation.get("AvailableInstanceCount")
         if kind is None or not isinstance(available, int):
             raise QuotaReadIncomplete("incomplete")
         if kind == "standard":
-            # Occupied slots are the running instances counted above; unused slots still hold quota.
-            usage[ec2_quota.ON_DEMAND_STANDARD_VCPU] += available * vcpus[reservation["InstanceType"]]
+            usage[od] += available * vcpus[reservation["InstanceType"]]
     for instance_type in pending_types:
         kind = instance_quota_class(instance_type)
         if kind is None:
             raise QuotaReadIncomplete("incomplete")
         if kind == "standard":
-            usage[ec2_quota.SPOT_STANDARD_VCPU] += vcpus[instance_type]
-    return _Inventory(usage, counted, set())
+            usage[spot] += vcpus[instance_type]
+    return _Inventory(usage, unknown, resources)
 
 
 def _volume_inventory(ec2, budgets: AwsQuotaBudgets, deadline: _Deadline) -> _Inventory:
+    """Provisioned gp2 and gp3 GiB in the region, attached or not (a deleted volume holds nothing)."""
     volumes = _pages(
         ec2.describe_volumes,
         "Volumes",
@@ -418,17 +474,17 @@ def _volume_inventory(ec2, budgets: AwsQuotaBudgets, deadline: _Deadline) -> _In
         Filters=[{"Name": "volume-type", "Values": ["gp2", "gp3"]}],
     )
     usage = {ec2_quota.GP3_STORAGE: 0.0, ec2_quota.GP2_STORAGE: 0.0}
-    counted: set[str] = set()
+    resources: dict[str, tuple[str, float]] = {}
     for volume in volumes:
         volume_id, size = volume.get("VolumeId"), volume.get("Size")
         code = ec2_quota.storage_quota(volume.get("VolumeType"))
         if not volume_id or not isinstance(size, int) or code is None:
             raise QuotaReadIncomplete("incomplete")
-        if volume.get("State") == "deleted" or volume_id in counted:
+        if volume.get("State") == "deleted" or volume_id in resources:
             continue
-        counted.add(volume_id)
-        usage[code] += float(size)  # provisioned GiB, attached or not
-    return _Inventory(usage, set(), counted)
+        usage[code] += float(size)
+        resources[volume_id] = (code, float(size))
+    return _Inventory(usage, set(), resources)
 
 
 # --- the pipeline pool's own consumption ---------------------------------------------------------------
@@ -438,9 +494,15 @@ def _volume_inventory(ec2, budgets: AwsQuotaBudgets, deadline: _Deadline) -> _In
 class _PoolInstance:
     instance_id: str
     code: str | None  # the vCPU quota it draws on (None: not a Standard family)
-    vcpus: int
-    running: bool
+    vcpus: float
+    state: str
     launched_at: datetime | None
+    in_service: bool  # its Auto Scaling group reports it InService
+    reserved: bool  # it runs in a capacity reservation, which stays charged after it is replaced
+
+    def counts(self) -> bool:
+        """Whether AWS counts it now (running; a pending Spot instance is uncertain and handled apart)."""
+        return self.state == "running"
 
 
 @dataclass
@@ -448,17 +510,35 @@ class _PoolVolume:
     volume_id: str
     code: str | None
     size: float
-    reclaimable: bool
+    reclaimable: bool  # deleted with its instance
 
 
 @dataclass
 class _Pool:
     instances: list[_PoolInstance]
     volumes: list[_PoolVolume]
+    # Pool instances shutting down or recently terminated: a usage sample may still include them.
+    departing: bool = False
+    disk_type: str | None = None
 
 
-def _pool_resources(clients, cluster: str, pool: str, budgets: AwsQuotaBudgets, deadline: _Deadline) -> _Pool:
-    """The node group's actual instances and their volumes; empty when the group is verifiably absent."""
+_DEPARTING_STATES = ["shutting-down", "stopping", "terminated"]
+
+
+def _pool_resources(
+    clients,
+    cluster: str,
+    pool: str,
+    region: str | None,
+    budgets: AwsQuotaBudgets,
+    deadline: _Deadline,
+    *,
+    resolve_disk_type: bool,
+) -> _Pool:
+    """The node group's actual instances and their volumes; empty when the group is verifiably absent.
+
+    Every instance its Auto Scaling groups name must be described, or the pool is not known.
+    """
     eks = clients("eks")
     deadline.check()
     try:
@@ -471,7 +551,7 @@ def _pool_resources(clients, cluster: str, pool: str, budgets: AwsQuotaBudgets, 
     asg_names = [a.get("name") for a in (group.get("resources") or {}).get("autoScalingGroups") or []]
     if any(not name for name in asg_names):
         raise QuotaReadIncomplete("incomplete")
-    instance_ids: set[str] = set()
+    lifecycle: dict[str, str] = {}
     if asg_names:
         deadline.check()
         autoscaling = clients("autoscaling")
@@ -482,12 +562,32 @@ def _pool_resources(clients, cluster: str, pool: str, budgets: AwsQuotaBudgets, 
         if {g.get("AutoScalingGroupName") for g in found} != set(asg_names):
             raise QuotaReadIncomplete("incomplete")
         for asg in found:
-            instance_ids.update(i["InstanceId"] for i in asg.get("Instances") or [] if i.get("InstanceId"))
-    if not instance_ids:
-        return _Pool([], [])
+            for member in asg.get("Instances") or []:
+                if member.get("InstanceId"):
+                    lifecycle[member["InstanceId"]] = str(member.get("LifecycleState") or "")
+
+    disk_type = None
+    if resolve_disk_type:
+        disk_type = _launch_disk_type(clients, cluster, pool, region, len(asg_names))
 
     ec2 = clients("ec2")
-    ids = sorted(instance_ids)
+    departing = bool(
+        _pages(
+            ec2.describe_instances,
+            "Reservations",
+            budgets,
+            deadline,
+            Filters=[
+                {"Name": "tag:eks:cluster-name", "Values": [cluster]},
+                {"Name": "tag:eks:nodegroup-name", "Values": [pool]},
+                {"Name": "instance-state-name", "Values": _DEPARTING_STATES},
+            ],
+        )
+    )
+    if not lifecycle:
+        return _Pool([], [], departing=departing, disk_type=disk_type)
+
+    ids = sorted(lifecycle)
     described: list[dict] = []
     for start in range(0, len(ids), 100):
         described.extend(
@@ -499,24 +599,31 @@ def _pool_resources(clients, cluster: str, pool: str, budgets: AwsQuotaBudgets, 
                 Filters=[{"Name": "instance-id", "Values": ids[start : start + 100]}],
             )
         )
+    if {i.get("InstanceId") for i in described} != set(ids):
+        # An Auto Scaling group member EC2 did not describe: the pool's consumption is not known.
+        raise QuotaReadIncomplete("incomplete")
     vcpus = _vcpus_by_type(ec2, [str(i.get("InstanceType") or "") for i in described], budgets, deadline)
     instances: list[_PoolInstance] = []
     attached: dict[str, bool] = {}
     for item in described:
-        state = (item.get("State") or {}).get("Name")
-        if state not in _COUNTED_INSTANCE_STATES:
-            continue
-        kind = instance_quota_class(item.get("InstanceType", ""))
-        lifecycle = item.get("InstanceLifecycle")
-        if lifecycle not in (None, "spot"):
+        state = str((item.get("State") or {}).get("Name") or "")
+        lifecycle_type = item.get("InstanceLifecycle")
+        if lifecycle_type not in (None, "spot"):
             raise QuotaReadIncomplete("incomplete")
+        kind = instance_quota_class(item.get("InstanceType", ""))
+        if kind is None:
+            raise QuotaReadIncomplete("incomplete")
+        if state in _DEPARTING_STATES:
+            departing = True
         instances.append(
             _PoolInstance(
                 instance_id=item["InstanceId"],
-                code=_cpu_code(lifecycle == "spot") if kind == "standard" else None,
-                vcpus=vcpus[item["InstanceType"]],
-                running=state == "running",
-                launched_at=item.get("LaunchTime"),
+                code=_cpu_code(lifecycle_type == "spot") if kind == "standard" else None,
+                vcpus=float(vcpus[item["InstanceType"]]),
+                state=state,
+                launched_at=_aware(item["LaunchTime"]) if item.get("LaunchTime") else None,
+                in_service=lifecycle.get(item["InstanceId"]) == "InService",
+                reserved=bool(item.get("CapacityReservationId")),
             )
         )
         for mapping in item.get("BlockDeviceMappings") or []:
@@ -547,44 +654,25 @@ def _pool_resources(clients, cluster: str, pool: str, budgets: AwsQuotaBudgets, 
             )
     if {v.volume_id for v in volumes} != set(volume_ids):
         raise QuotaReadIncomplete("incomplete")
-    return _Pool(instances, volumes)
+    return _Pool(instances, volumes, departing=departing, disk_type=disk_type)
 
 
-def _credit(pool: _Pool, code: str, included: Callable[[str, _PoolInstance | _PoolVolume], bool]) -> float:
-    """The pool's reclaimable consumption in ``code`` that the usage sample already includes, each once."""
-    total = 0.0
-    seen: set[str] = set()
-    for instance in pool.instances:
-        if instance.code == code and instance.instance_id not in seen and included(code, instance):
-            seen.add(instance.instance_id)
-            total += instance.vcpus
-    for volume in pool.volumes:
-        if volume.code == code and volume.reclaimable and volume.volume_id not in seen and included(code, volume):
-            seen.add(volume.volume_id)
-            total += volume.size
-    return total
+def _launch_disk_type(clients, cluster: str, pool: str, region: str | None, asg_count: int) -> str | None:
+    """The root volume type the group launches with, when it has exactly one launch configuration."""
+    if asg_count != 1:
+        return None
+    from app.adapters.eks_control_plane import aws as eks_control_plane
 
-
-# --- admission ---------------------------------------------------------------------------------------
-
-# Identical reads in flight are coalesced; the work is owned until it settles (step 05's runner).
-reads = SingleFlightBlocking("aws-quota-read")
-
-_slots = threading.BoundedSemaphore(DEFAULT_BUDGETS.concurrent_reads)
-
-
-@contextmanager
-def read_slot(timeout: float):
-    """One of the installation's concurrent read slots, held by the blocking work itself until it exits."""
-    if not _slots.acquire(timeout=max(0.0, timeout)):
-        raise QuotaReadIncomplete("busy")
     try:
-        yield
-    finally:
-        _slots.release()
+        root = eks_control_plane.node_group_root_volume(cluster, pool, region, clients=clients)
+    except Exception as exc:
+        note_unchecked("pipeline disk type", failure_category(exc))
+        return None
+    volume_type = root.get("volume_type")
+    return volume_type if ec2_quota.storage_quota(volume_type) else None
 
 
-# --- one read ----------------------------------------------------------------------------------------
+# --- credit --------------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -592,7 +680,87 @@ class _Usage:
     value: float
     sampled_at: datetime
     source: str  # "metric" or "inventory"
-    resource_ids: frozenset[str] = frozenset()
+
+
+def _metric_credit(pool: _Pool, code: str, sample: _Usage, budgets: AwsQuotaBudgets) -> float | None:
+    """The pool's reclaimable vCPU a metric sample includes, or None when that cannot be established.
+
+    A node launched near the sample's period, a pending or departing node, or one its Auto Scaling group
+    does not report InService may or may not be in the sample: the dimension is then measured by inventory.
+    """
+    if pool.departing:
+        return None
+    period_end = sample.sampled_at + timedelta(seconds=budgets.metric_period_seconds)
+    lag = timedelta(seconds=budgets.metric_inclusion_lag_seconds)
+    total = 0.0
+    for instance in pool.instances:
+        if instance.code != code:
+            continue
+        if not instance.counts() or not instance.in_service or instance.launched_at is None:
+            return None
+        if instance.launched_at > period_end + lag:
+            continue  # launched after the sample: neither in it nor credited
+        if instance.launched_at > sample.sampled_at - lag:
+            return None
+        if not instance.reserved:
+            total += instance.vcpus
+    return total
+
+
+def _inventory_credit(pool: _Pool, inventory: _Inventory, codes: Iterable[str]) -> dict[str, float | None]:
+    """The pool's reclaimable consumption per code, reconciled resource by resource against the inventory.
+
+    A pool resource the inventory does not show the same way (missing while it counts, or with another quota
+    or amount) is inconsistent evidence: every code involved is unchecked (None).
+    """
+    credit: dict[str, float | None] = {code: 0.0 for code in codes}
+
+    def reject(*involved: str | None) -> None:
+        for code in involved:
+            if code in credit:
+                credit[code] = None
+
+    def add(code: str | None, amount: float) -> None:
+        if code in credit and credit[code] is not None:
+            credit[code] = (credit[code] or 0.0) + amount
+
+    for instance in pool.instances:
+        seen = inventory.resources.get(instance.instance_id)
+        if instance.code is None:
+            continue
+        if not instance.counts():
+            if seen is not None:
+                reject(instance.code, seen[0])
+            continue
+        if seen != (instance.code, instance.vcpus):
+            reject(instance.code, seen[0] if seen else None)
+            continue
+        if not instance.reserved:
+            add(instance.code, instance.vcpus)
+    for volume in pool.volumes:
+        seen = inventory.resources.get(volume.volume_id)
+        if volume.code is None:
+            if seen is not None:
+                reject(seen[0])
+            continue
+        if seen != (volume.code, volume.size):
+            reject(volume.code, seen[0] if seen else None)
+            continue
+        if volume.reclaimable:
+            add(volume.code, volume.size)
+    return credit
+
+
+# --- one read ----------------------------------------------------------------------------------------
+
+
+def identity_fingerprint(config: dict) -> str:
+    """A digest of what identifies the deployment (the recorded snapshot, or the endpoint and CA without
+    one): reads for different recorded identities are never coalesced into one result."""
+    import hashlib
+
+    parts = [str(config.get(key) or "") for key in (SNAPSHOT_KEY, "gke_cluster_endpoint", "gke_cluster_ca_cert")]
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
 
 
 def collect(
@@ -603,12 +771,14 @@ def collect(
     budgets: AwsQuotaBudgets = DEFAULT_BUDGETS,
     now: datetime | None = None,
     deadline_at: float | None = None,
-) -> dict[str, QuotaMetric]:
+    resolve_disk_type: bool = False,
+) -> RegionalQuotas:
     """The verified dimensions for the configured account and region. Blocking; run off the event loop.
 
     ``clients(service)`` returns a bounded SDK client. Raises only for failures that make every dimension
-    unknowable (the account or deployment cannot be verified); a single dimension that cannot be measured
-    is left out.
+    unknowable (the account or deployment cannot be verified, or the pool cannot be read); a single
+    dimension that cannot be measured is left out. With ``resolve_disk_type``, the pool's launch disk type is
+    read too (same identity check, credentials and deadline) and reported as ``pool_disk_type``.
     """
     now = now or datetime.now(timezone.utc)
     deadline = _Deadline(deadline_at if deadline_at is not None else time.monotonic() + budgets.overall_seconds)
@@ -631,7 +801,9 @@ def collect(
         if mismatch:
             limit_cache.clear((caller_account, region))
             raise QuotaReadIncomplete(f"identity_{mismatch}")
-        pool_resources = _pool_resources(clients, cluster, pool, budgets, deadline)
+        pool_resources = _pool_resources(
+            clients, cluster, pool, region or None, budgets, deadline, resolve_disk_type=resolve_disk_type
+        )
 
     servicequotas = clients("service-quotas")
     limits: dict[str, _Limit] = {}
@@ -649,21 +821,30 @@ def collect(
             note_unchecked(code, failure_category(exc))
 
     usage: dict[str, _Usage] = {}
+    credit: dict[str, float | None] = {}
     inventory_needed: list[str] = []
     cloudwatch = None
     for code, limit in limits.items():
-        dim = ec2_quota.DIMENSIONS[code]
-        metric = _suitable_metric(dim, limit.usage_metric)
+        metric = _suitable_metric(ec2_quota.DIMENSIONS[code], limit.usage_metric)
         if metric is None:
             inventory_needed.append(code)
             continue
         try:
             cloudwatch = cloudwatch or clients("cloudwatch")
             value, at = _metric_usage(cloudwatch, metric, now, budgets, deadline)
-            usage[code] = _Usage(value, at, "metric")
         except Exception as exc:
             note_unchecked(code, failure_category(exc))
             inventory_needed.append(code)
+            continue
+        sample = _Usage(value, at, "metric")
+        if pool_resources is not None:
+            held = _metric_credit(pool_resources, code, sample, budgets)
+            if held is None:
+                # The pool is changing around the sample: measure the dimension from one inventory instead.
+                inventory_needed.append(code)
+                continue
+            credit[code] = held
+        usage[code] = sample
 
     ec2 = clients("ec2") if inventory_needed else None
     vcpu_codes = [c for c in inventory_needed if ec2_quota.DIMENSIONS[c].unit == "vCPU"]
@@ -674,34 +855,26 @@ def collect(
         try:
             sampled = datetime.now(timezone.utc)
             inventory = read(ec2, budgets, deadline)
-            for code in codes:
-                usage[code] = _Usage(
-                    inventory.usage[code],
-                    sampled,
-                    "inventory",
-                    frozenset(inventory.instance_ids | inventory.volume_ids),
-                )
         except Exception as exc:
             for code in codes:
                 note_unchecked(code, failure_category(exc))
+            continue
+        reconciled = _inventory_credit(pool_resources, inventory, codes) if pool_resources is not None else {}
+        for code in codes:
+            if code in inventory.unknown:
+                note_unchecked(code, "incomplete")
+                continue
+            if pool_resources is not None:
+                if reconciled.get(code) is None:
+                    note_unchecked(code, "inconsistent")
+                    continue
+                credit[code] = reconciled[code]
+            usage[code] = _Usage(inventory.usage[code], sampled, "inventory")
 
-    def included(code: str, resource: _PoolInstance | _PoolVolume) -> bool:
-        sample = usage[code]
-        if sample.source == "inventory":
-            resource_id = resource.instance_id if isinstance(resource, _PoolInstance) else resource.volume_id
-            return resource_id in sample.resource_ids
-        # A metric sample: only a running instance launched safely before the sample is in it.
-        if not isinstance(resource, _PoolInstance) or not resource.running or resource.launched_at is None:
-            return False
-        launched = (
-            resource.launched_at if resource.launched_at.tzinfo else resource.launched_at.replace(tzinfo=timezone.utc)
-        )
-        return (sample.sampled_at - launched).total_seconds() >= budgets.metric_inclusion_lag_seconds
-
-    out: dict[str, QuotaMetric] = {}
+    out = RegionalQuotas(pool_disk_type=pool_resources.disk_type if pool_resources is not None else None)
     for code, sample in usage.items():
-        credit = _credit(pool_resources, code, included) if pool_resources is not None else None
-        if credit is not None and credit > sample.value:
+        held = credit.get(code) if pool_resources is not None else None
+        if held is not None and held > sample.value:
             # The pool's own resources exceed what the sample counts: the two do not describe the same moment.
             note_unchecked(code, "inconsistent")
             continue
@@ -710,7 +883,7 @@ def collect(
             usage=sample.value,
             limit=limits[code].value,
             unit=ec2_quota.DIMENSIONS[code].unit,
-            pool_usage=credit,
+            pool_usage=held,
             sampled_at=sample.sampled_at,
             source=sample.source,
         )

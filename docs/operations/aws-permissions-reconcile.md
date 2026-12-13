@@ -37,7 +37,7 @@ permissions.
   volumes, images or log groups, write IAM or read secrets.
 - **Quota preflight reads.** `bioaf-app-access-services` lets the app read the four pipeline pool
   quotas (`servicequotas:GetServiceQuota` on their exact ARNs) and their usage metrics
-  (`cloudwatch:GetMetricData`), so the Configure form can check AWS quota as it does on GCP. Read
+  (`cloudwatch:GetMetricData`, in this region only), so the Configure form can check AWS quota as it does on GCP. Read
   only; no quota increase. Until reconciled, the quota check reports `unverified`. See
   [Cluster configuration](cluster-configuration.md#the-quota-check-before-applying).
 - **Ownership tags.** Existing EC2 resources, the app VM, and the roles and instance profiles bioAF

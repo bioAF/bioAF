@@ -56,12 +56,20 @@ def usage_metric(cls: str) -> dict:
     }
 
 
-def instance(instance_id, instance_type, *, spot=False, state="running", launched=None, volumes=()):
+def instance(
+    instance_id, instance_type, *, spot=False, state="running", launched=None, volumes=(), reservation=None, pool=False
+):
     item = {
         "InstanceId": instance_id,
         "InstanceType": instance_type,
         "State": {"Name": state},
         "LaunchTime": launched or NOW - timedelta(hours=1),
+        "Tags": [
+            {"Key": "eks:cluster-name", "Value": CLUSTER},
+            {"Key": "eks:nodegroup-name", "Value": "bioaf-pipelines"},
+        ]
+        if pool
+        else [],
         "BlockDeviceMappings": [
             {"DeviceName": f"/dev/xvd{chr(97 + n)}", "Ebs": {"VolumeId": vid, "DeleteOnTermination": keep}}
             for n, (vid, keep) in enumerate(volumes)
@@ -69,6 +77,8 @@ def instance(instance_id, instance_type, *, spot=False, state="running", launche
     }
     if spot:
         item["InstanceLifecycle"] = "spot"
+    if reservation:
+        item["CapacityReservationId"] = reservation
     return item
 
 
@@ -103,6 +113,13 @@ class Scenario:
     caller_account: str = ACCOUNT
     live_created: str = "2026-12-01T10:00:00.250000+00:00"
     page_size: int = 1000
+    # Auto Scaling lifecycle state by instance (default InService).
+    asg_lifecycle: dict = field(default_factory=dict)
+    # Fields a describe-by-ID returns differently from the region listing (a resource that changed between reads).
+    by_id_overrides: dict = field(default_factory=dict)
+    # Instances an Auto Scaling group names that EC2 does not describe.
+    undescribed: set = field(default_factory=set)
+    launch_volume_type: str | None = "gp2"
     failures: dict = field(default_factory=dict)  # "service.method" -> exception
     calls: list = field(default_factory=list)
 
@@ -169,7 +186,11 @@ class _Client:
             "AutoScalingGroups": [
                 {
                     "AutoScalingGroupName": n,
-                    "Instances": [{"InstanceId": i} for i in self._s.asg_instances.get(n, [])],
+                    "Instances": [
+                        {"InstanceId": i, "LifecycleState": self._s.asg_lifecycle.get(i, "InService")}
+                        for i in self._s.asg_instances.get(n, [])
+                    ],
+                    "LaunchTemplate": {"LaunchTemplateId": "lt-0eks", "Version": "1"},
                 }
                 for n in AutoScalingGroupNames
                 if n in self._s.asg_instances
@@ -204,12 +225,29 @@ class _Client:
 
     # -- ec2 --------------------------------------------------------------------------------------
 
+    def _by_id(self, items, filters, id_key):
+        if not any(f["Name"] in ("instance-id", "volume-id") for f in filters or []):
+            return items
+        out = []
+        for item in items:
+            if item[id_key] in self._s.undescribed:
+                continue
+            out.append({**item, **self._s.by_id_overrides.get(item[id_key], {})})
+        return out
+
     def _describe_instances(self, Filters=None, NextToken=None):
         def attr(i, name):
+            if name.startswith("tag:"):
+                return next((t["Value"] for t in i.get("Tags") or [] if t["Key"] == name[4:]), None)
             return {"instance-state-name": i["State"]["Name"], "instance-id": i["InstanceId"]}.get(name)
 
-        items = self._filter(self._s.instances, Filters, attr)
+        items = self._by_id(self._filter(self._s.instances, Filters, attr), Filters, "InstanceId")
         return self._page(items, "Reservations", NextToken, wrap=lambda chunk: [{"Instances": chunk}] if chunk else [])
+
+    def _describe_launch_template_versions(self, LaunchTemplateId=None, Versions=None):
+        ebs = {"VolumeSize": 100, **({"VolumeType": self._s.launch_volume_type} if self._s.launch_volume_type else {})}
+        mapping = {"DeviceName": "/dev/xvda", "Ebs": ebs}
+        return {"LaunchTemplateVersions": [{"LaunchTemplateData": {"BlockDeviceMappings": [mapping]}}]}
 
     def _describe_capacity_reservations(self, Filters=None, NextToken=None):
         items = self._filter(self._s.reservations, Filters, lambda r, n: r.get("State") if n == "state" else None)
@@ -223,7 +261,8 @@ class _Client:
         def attr(v, name):
             return {"volume-type": v["VolumeType"], "volume-id": v["VolumeId"]}.get(name)
 
-        return self._page(self._filter(self._s.volumes, Filters, attr), "Volumes", NextToken)
+        items = self._by_id(self._filter(self._s.volumes, Filters, attr), Filters, "VolumeId")
+        return self._page(items, "Volumes", NextToken)
 
     def _describe_instance_types(self, InstanceTypes=None, NextToken=None):
         items = [{"InstanceType": t, "VCpuInfo": {"DefaultVCpus": VCPUS[t]}} for t in InstanceTypes or [] if t in VCPUS]

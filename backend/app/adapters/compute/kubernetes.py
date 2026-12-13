@@ -1022,7 +1022,9 @@ class KubernetesComputeProvider(ComputeProvider):
             for quota in (region_info.quotas or [])
         }
 
-    async def get_regional_quotas(self, region: str | None = None, pool: str | None = None) -> dict | None:
+    async def get_regional_quotas(
+        self, region: str | None = None, pool: str | None = None, *, resolve_pool_disk_type: bool = False
+    ) -> dict | None:
         """Read the region's quotas, or None when they cannot be determined.
 
         This is what the Components page preflight runs on. Moving the pipeline
@@ -1036,7 +1038,7 @@ class KubernetesComputeProvider(ComputeProvider):
         has not granted it must still be able to configure its cluster.
         """
         if _on_eks():
-            return await self._aws_regional_quotas(region, pool)
+            return await self._aws_regional_quotas(region, pool, resolve_pool_disk_type)
         await self._ensure_cluster_config_fresh()
         cfg = self._cluster_config or {}
 
@@ -1053,7 +1055,7 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.debug("Regional quota read failed for %s/%s: %s", project_id, target_region, exc)
             return None
 
-    async def _aws_regional_quotas(self, region: str | None, pool: str | None) -> dict | None:
+    async def _aws_regional_quotas(self, region: str | None, pool: str | None, resolve_disk_type: bool) -> dict | None:
         """The AWS reader (``aws_quota``) for the configured account and region, or None when unknowable.
 
         Credentials are the step 05 instance-role session with bounded clients. One overall deadline covers
@@ -1088,9 +1090,18 @@ class KubernetesComputeProvider(ComputeProvider):
                     pool=pool,
                     budgets=budgets,
                     deadline_at=deadline,
+                    resolve_disk_type=resolve_disk_type,
                 )
 
-        key = (cfg.get("aws_account_id"), target_region, cfg.get("gke_cluster_name"), pool)
+        # Only reads for the same recorded deployment identity share one result.
+        key = (
+            cfg.get("aws_account_id"),
+            target_region,
+            cfg.get("gke_cluster_name"),
+            pool,
+            resolve_disk_type,
+            aws_quota.identity_fingerprint(cfg),
+        )
         try:
             return await aws_quota.reads.run(key, work, timeout=max(0.0, deadline - time.monotonic()))
         except Exception as exc:
