@@ -377,6 +377,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_aws_quota_reader.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_aws_references_multipart_lifecycle_terraform.py": {
    "category": "no_database",
    "evidence": [],
@@ -1496,6 +1501,11 @@
    "route": "none"
   },
   "test_domain_exceptions.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_eks_cluster_identity.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"

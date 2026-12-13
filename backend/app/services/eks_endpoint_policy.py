@@ -23,10 +23,11 @@ import json
 from datetime import datetime
 
 from app.exceptions import ValidationError
+from app.platform import eks_identity
 
 MODE_KEY = "aws_eks_endpoint_mode"
 CIDRS_KEY = "aws_eks_public_access_cidrs"
-SNAPSHOT_KEY = "aws_eks_endpoint_snapshot"
+SNAPSHOT_KEY = eks_identity.SNAPSHOT_KEY
 CUTOVER_KEY = "aws_eks_endpoint_cutover"
 RETENTION_KEY = "aws_eks_log_retention_days"
 LOG_TYPES_KEY = "aws_eks_log_types"
@@ -204,19 +205,7 @@ def state_cluster(state: dict | None) -> dict | None:
 
 
 def _parse_time(value) -> datetime | None:
-    if isinstance(value, datetime):
-        return value
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def _same_instant(a, b) -> bool:
-    left, right = _parse_time(a), _parse_time(b)
-    return left is not None and right is not None and abs((left - right).total_seconds()) < 1
+    return eks_identity.parse_time(value)
 
 
 def _live_endpoint(live: dict) -> dict:
@@ -287,13 +276,13 @@ def require_same_cluster(recorded: dict, live: dict, state_attributes: dict | No
         raise ValidationError(
             "The recorded cluster identity has no ARN or creation time, so the cluster cannot be verified."
         )
-    if live.get("arn") != arn or not _same_instant(live.get("createdAt"), created):
+    if not eks_identity.same_cluster(arn, created, live):
         raise ValidationError(
             "The live EKS cluster is not the recorded cluster (ARN or creation time differ); it may have been "
             "replaced. Nothing was changed; review the cluster before planning again."
         )
     if state_attributes is not None and (
-        state_attributes.get("arn") != arn or not _same_instant(state_attributes.get("created_at"), created)
+        state_attributes.get("arn") != arn or not eks_identity.same_instant(state_attributes.get("created_at"), created)
     ):
         raise ValidationError(
             "The remote compute state does not describe the recorded cluster (ARN or creation time differ). "

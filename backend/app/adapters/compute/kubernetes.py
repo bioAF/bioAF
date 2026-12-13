@@ -217,6 +217,8 @@ class KubernetesComputeProvider(ComputeProvider):
         # identity the pipeline KSA is annotated with (GCP derives a GSA email
         # from project_id instead).
         "aws_region",
+        # The recorded EKS identity (ARN and creation time): quota credit is attributed only to this cluster.
+        "aws_eks_endpoint_snapshot",
         "pipeline_runner_role_arn",
         # The in-cluster Cluster Autoscaler's IRSA role + optional image override.
         # AWS-only: absent on GCP (GKE autoscales node pools natively), so the
@@ -1033,6 +1035,8 @@ class KubernetesComputeProvider(ComputeProvider):
         is a service account without `compute.regions.get`, and an install that
         has not granted it must still be able to configure its cluster.
         """
+        if _on_eks():
+            return await self._aws_regional_quotas(region, pool)
         await self._ensure_cluster_config_fresh()
         cfg = self._cluster_config or {}
 
@@ -1047,6 +1051,51 @@ class KubernetesComputeProvider(ComputeProvider):
             # Debug, not warning: an install without the read permission would
             # otherwise log this on every render of the Components page.
             logger.debug("Regional quota read failed for %s/%s: %s", project_id, target_region, exc)
+            return None
+
+    async def _aws_regional_quotas(self, region: str | None, pool: str | None) -> dict | None:
+        """The AWS reader (``aws_quota``) for the configured account and region, or None when unknowable.
+
+        Credentials are the step 05 instance-role session with bounded clients. One overall deadline covers
+        acquisition and every read; identical requests in flight are coalesced, and at most
+        ``concurrent_reads`` reads run per installation. A read that outlives its caller keeps its slot until
+        its blocking call exits, so repeated polls cannot pile up threads. No Google credential or API is used.
+        """
+        from app.adapters.compute import aws_quota
+        from app.adapters.credentials.aws import AwsCredentialsProvider
+
+        if self.is_local:
+            return None
+        budgets = aws_quota.DEFAULT_BUDGETS
+        deadline = time.monotonic() + budgets.overall_seconds
+        await self._ensure_cluster_config_fresh()
+        cfg = dict(self._cluster_config or {})
+        if region:
+            cfg["aws_region"] = region
+        credentials = AwsCredentialsProvider()
+        try:
+            context = await credentials.acquire(cfg)
+        except Exception as exc:
+            logger.warning("AWS quota read skipped: credentials unavailable (error_type=%s)", type(exc).__name__)
+            return None
+        target_region = cfg.get("aws_region") or None
+
+        def work():
+            with aws_quota.read_slot(timeout=max(0.0, deadline - time.monotonic())):
+                return aws_quota.collect(
+                    lambda service: credentials.client(service, target_region, session=context.session),
+                    cfg,
+                    pool=pool,
+                    budgets=budgets,
+                    deadline_at=deadline,
+                )
+
+        key = (cfg.get("aws_account_id"), target_region, cfg.get("gke_cluster_name"), pool)
+        try:
+            return await aws_quota.reads.run(key, work, timeout=max(0.0, deadline - time.monotonic()))
+        except Exception as exc:
+            category = aws_quota.failure_category(exc) if not isinstance(exc, TimeoutError) else "deadline"
+            logger.warning("AWS quota read unavailable (%s)", category)
             return None
 
     # GKE stamps every node with the pool it belongs to. This is the label the
