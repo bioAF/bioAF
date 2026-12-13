@@ -35,6 +35,11 @@ permissions.
   `bioaf-app-created-role-boundary`, which lists only the actions those policies need and repeats
   the app's denials: no app-created role can terminate unrelated instances, delete unrelated
   volumes, images or log groups, write IAM or read secrets.
+- **Quota preflight reads.** `bioaf-app-access-services` lets the app read the four pipeline pool
+  quotas (`servicequotas:GetServiceQuota` on their exact ARNs) and their usage metrics
+  (`cloudwatch:GetMetricData`), so the Configure form can check AWS quota as it does on GCP. Read
+  only; no quota increase. Until reconciled, the quota check reports `unverified`. See
+  [Cluster configuration](cluster-configuration.md#the-quota-check-before-applying).
 - **Ownership tags.** Existing EC2 resources, the app VM, and the roles and instance profiles bioAF
   created get the `bioaf:installation` tag. Only an operator can add it to IAM resources.
   Packer tags its temporary key pair, builder, and new work-node AMIs and snapshots at creation

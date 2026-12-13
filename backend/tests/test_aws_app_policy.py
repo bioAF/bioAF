@@ -694,3 +694,50 @@ def test_only_well_formed_work_node_role_names_become_legacy_arns():
 def test_a_protected_role_cannot_be_passed_by_its_iam_tag(app):
     ctx = {"iam:PassedToService": "eks.amazonaws.com", "iam:ResourceTag/bioaf:protected": "true", **PASS_OWNED}
     assert decide(app, Request("iam:PassRole", _new("bioaf-acme-1-cluster"), ctx)) == "explicit_deny"
+
+
+# --- Quota preflight reads (step 07) ----------------------------------------------------------
+
+QUOTAS = {"ec2": ("L-1216C47A", "L-34B43A08"), "ebs": ("L-7A658B76", "L-D18FCD1D")}
+
+
+def _quota_arn(service: str, code: str, region: str = R, account: str = A) -> str:
+    return f"arn:aws:servicequotas:{region}:{account}:{service}/{code}"
+
+
+@pytest.mark.parametrize(("service", "code"), [(s, c) for s, codes in QUOTAS.items() for c in codes])
+def test_the_app_reads_exactly_the_pool_quotas_it_prices(app, service, code):
+    assert allowed(app, Request("servicequotas:GetServiceQuota", _quota_arn(service, code)))
+
+
+@pytest.mark.parametrize(
+    "arn",
+    [
+        _quota_arn("ec2", "L-1216C47A", region="us-east-1"),
+        _quota_arn("ec2", "L-1216C47A", account="999999999999"),
+        _quota_arn("ec2", "L-DB2E81BA"),  # another quota (G and VT On-Demand)
+        _quota_arn("s3", "L-DC2B2D3D"),
+    ],
+)
+def test_no_other_quota_region_or_account_is_readable(app, arn):
+    assert not allowed(app, Request("servicequotas:GetServiceQuota", arn))
+
+
+def test_the_app_reads_usage_metrics(app):
+    assert allowed(app, Request("cloudwatch:GetMetricData", "*"))
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "servicequotas:RequestServiceQuotaIncrease",
+        "servicequotas:PutServiceQuotaIncreaseRequestIntoTemplate",
+        "servicequotas:AssociateServiceQuotaTemplate",
+        "cloudwatch:PutMetricData",
+        "cloudwatch:PutMetricAlarm",
+        "cloudwatch:DeleteAlarms",
+    ],
+)
+def test_observing_quota_grants_no_change_or_increase(app, action):
+    assert not allowed(app, Request(action, "*"))
+    assert not allowed(app, Request(action, _quota_arn("ec2", "L-34B43A08")))
