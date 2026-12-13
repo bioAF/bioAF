@@ -355,7 +355,7 @@ resource "aws_eks_node_group" "system" {
 # EKS keeps its managed AMI and bootstrap and attaches the cluster security group as it does
 # without a template. A disk edit is a new template version, which EKS rolls the nodes onto.
 resource "aws_launch_template" "pipelines" {
-  count                  = var.pipeline_launch_template ? 1 : 0
+  count                  = var.pipeline_launch_template && var.pipeline_launch_template_override == null ? 1 : 0
   name                   = "${local.cluster_name}-pipelines"
   description            = "bioAF pipelines node root volume"
   update_default_version = true
@@ -373,6 +373,14 @@ resource "aws_launch_template" "pipelines" {
   }
 }
 
+locals {
+  # The template the pipelines group uses: one attached outside bioAF (kept as it is), this
+  # module's own, or none (EKS's default template, with disk_size on the group).
+  pipeline_template = var.pipeline_launch_template_override != null ? var.pipeline_launch_template_override : (
+    var.pipeline_launch_template ? { id = aws_launch_template.pipelines[0].id, version = tostring(aws_launch_template.pipelines[0].latest_version) } : null
+  )
+}
+
 resource "aws_eks_node_group" "pipelines" {
   cluster_name    = aws_eks_cluster.this.name
   node_group_name = "bioaf-pipelines"
@@ -381,13 +389,13 @@ resource "aws_eks_node_group" "pipelines" {
   instance_types  = [var.pipeline_instance_type]
   capacity_type   = var.pipeline_use_spot ? "SPOT" : "ON_DEMAND"
   # EKS refuses a disk size on a group whose launch template carries the disk.
-  disk_size = var.pipeline_launch_template ? null : var.pipeline_disk_size_gb
+  disk_size = local.pipeline_template == null ? var.pipeline_disk_size_gb : null
 
   dynamic "launch_template" {
-    for_each = aws_launch_template.pipelines
+    for_each = local.pipeline_template == null ? [] : [local.pipeline_template]
     content {
       id      = launch_template.value.id
-      version = launch_template.value.latest_version
+      version = launch_template.value.version
     }
   }
 

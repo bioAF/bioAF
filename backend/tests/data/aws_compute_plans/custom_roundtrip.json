@@ -1345,7 +1345,7 @@
  ],
  "existing_state": null,
  "legacy_ref": "951415e6",
- "module_digest": "97f08d7f22fcab7886078b0b4b976971883b7adb322f24bf938dd566a8c8fbba",
+ "module_digest": "3fd24b45d15c91862a7efc3ca4ab5764a490b56c4bcd8b5282a894bfd5956dee",
  "provider_selections": {
   "registry.terraform.io/hashicorp/aws": "5.100.0",
   "registry.terraform.io/hashicorp/tls": "4.4.2"

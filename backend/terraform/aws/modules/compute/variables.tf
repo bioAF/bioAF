@@ -105,6 +105,15 @@ variable "pipeline_disk_type" {
   }
 }
 
+variable "pipeline_launch_template_override" {
+  type = object({
+    id      = string
+    version = string
+  })
+  default     = null
+  description = "A launch template the pipelines group already uses that this module did not create (attached outside bioAF). The backend passes it back unchanged so unrelated plans keep it rather than replacing the group; it is never created or edited here."
+}
+
 variable "pipeline_root_volume" {
   type = object({
     device_name           = optional(string, "/dev/xvda")

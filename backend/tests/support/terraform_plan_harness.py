@@ -418,6 +418,11 @@ CUSTOM_SETTINGS = {
     "pipeline_disk_type": "gp3",
 }
 
+EXTERNAL_SETTINGS = {
+    **LEGACY_SETTINGS,
+    "pipeline_launch_template_override": {"id": "lt-0e0e0e0e0e0e0e0e0", "version": "3"},
+}
+
 SCENARIOS: dict[str, tuple[str | None, dict]] = {
     # A new installation: the backend selects the template; every other value is the module default.
     "fresh_defaults": (None, {"pipeline_launch_template": True}),
@@ -451,6 +456,9 @@ SCENARIOS: dict[str, tuple[str | None, dict]] = {
     "custom_pipeline_max_nodes": ("custom", {**CUSTOM_SETTINGS, "pipeline_max_nodes": 9}),
     "custom_pipeline_machine": ("custom", {**CUSTOM_SETTINGS, "pipeline_instance_type": "r5.8xlarge"}),
     "custom_pipeline_spot_off": ("custom", {**CUSTOM_SETTINGS, "pipeline_use_spot": False}),
+    # A group on a launch template attached outside bioAF: kept through unrelated edits.
+    "external_unchanged": ("external", EXTERNAL_SETTINGS),
+    "external_pipeline_max_nodes": ("external", {**EXTERNAL_SETTINGS, "pipeline_max_nodes": 4}),
 }
 
 
@@ -480,6 +488,7 @@ def generate(out_dir: Path = FIXTURES) -> list[Path]:
         states = {
             "legacy": existing_state(legacy, BASE_TFVARS),
             "custom": existing_state(current, {**BASE_TFVARS, **CUSTOM_SETTINGS}),
+            "external": existing_state(current, {**BASE_TFVARS, **EXTERNAL_SETTINGS}),
         }
         # The harness check: each existing state planned with the inputs it was made from is a no-op.
         roundtrips = {

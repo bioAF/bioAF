@@ -37,7 +37,7 @@ def _fixture(name: str) -> dict:
     return json.loads((FIXTURES / f"{name}.json").read_text())
 
 
-def _all_fixtures() -> list[str]:
+def _all_fixtures() -> list[str]:  # every scenario plus the two harness roundtrips
     return sorted([*harness.SCENARIOS, "legacy_roundtrip_on_legacy_module", "custom_roundtrip"])
 
 
@@ -237,3 +237,20 @@ def test_a_machine_or_spot_change_on_the_template_installation_replaces_the_grou
     assert _replaced(changed[PIPELINES])
     assert [cause] in changed[PIPELINES]["replace_paths"]
     assert _changes(name)[TEMPLATE]["actions"] == ["no-op"]
+
+
+# --- a group on a launch template attached outside bioAF ----------------------------------------
+
+
+def test_an_externally_attached_template_is_kept_through_an_unrelated_plan():
+    changes = _changes("external_unchanged")
+    assert _changed("external_unchanged") == {}
+    assert TEMPLATE not in changes
+    assert changes[PIPELINES]["after"]["launch_template"][0]["id"] == "lt-0e0e0e0e0e0e0e0e0"
+
+
+def test_a_node_limit_on_an_externally_templated_group_is_an_update_that_keeps_its_template():
+    changed = _only_changes("external_pipeline_max_nodes", {PIPELINES})
+    group = changed[PIPELINES]
+    assert group["actions"] == ["update"]
+    assert group["after"]["launch_template"] == group["before"]["launch_template"]
