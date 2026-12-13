@@ -401,3 +401,70 @@ async def test_no_more_than_two_reads_run_at_once_and_a_timed_out_read_keeps_its
             break
         await asyncio.sleep(0.05)
     assert aws_quota.reads.in_flight() == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_google_settings_on_an_aws_installation_are_never_used(eks_adapter):
+    from unittest.mock import patch
+
+    eks_adapter._cluster_config.update(
+        {"gcp_project_id": "old-project", "gcp_region": "us-central1", "gcp_service_account_key": "{}"}
+    )
+    with patch("google.cloud.compute_v1.RegionsClient", side_effect=AssertionError("no Compute API on AWS")):
+        quotas = await eks_adapter.get_regional_quotas(pool="bioaf-pipelines")
+        metrics = await eks_adapter.get_cluster_metrics()
+    assert set(quotas) == {OD, SPOT, GP3, GP2}
+    assert metrics.unavailable == "pricing_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_restored_access_recovers_on_the_next_read(eks_adapter):
+    eks_adapter.scenario.failures["service-quotas.get_service_quota"] = client_error("AccessDeniedException", 403)
+    eks_adapter.scenario.failures["cloudwatch.get_metric_data"] = client_error("AccessDenied", 403)
+    denied = await eks_adapter.get_regional_quotas(pool="bioaf-pipelines")
+    assert denied == {}
+    eks_adapter.scenario.failures.clear()
+    restored = await eks_adapter.get_regional_quotas(pool="bioaf-pipelines")
+    assert set(restored) == {OD, SPOT, GP3, GP2}
+    assert restored[SPOT].source == "metric"
+
+
+@pytest.mark.asyncio
+async def test_each_read_acquires_current_credentials(eks_adapter):
+    from app.adapters.credentials.aws import AwsCredentialsProvider
+
+    await eks_adapter.get_regional_quotas(pool="bioaf-pipelines")
+    await eks_adapter.get_regional_quotas(pool="bioaf-pipelines")
+    assert AwsCredentialsProvider.acquire.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cached_limits_never_make_a_stale_usage_sample_current(eks_adapter):
+    first = await eks_adapter.get_regional_quotas(pool="bioaf-pipelines")
+    assert first[SPOT].source == "metric"
+    eks_adapter.scenario.samples["Standard/Spot"] = [(NOW - timedelta(minutes=30), 48.0)]
+    eks_adapter.scenario.failures["ec2.describe_instances"] = client_error("RequestLimitExceeded")
+    second = await eks_adapter.get_regional_quotas(pool="bioaf-pipelines")
+    assert SPOT not in second
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_poll_leaves_the_read_owned_until_it_finishes(eks_adapter, monkeypatch):
+    import asyncio
+    import threading
+
+    release, entered = threading.Event(), threading.Semaphore(0)
+    collect, state = _blocking_collect(release, entered)
+    monkeypatch.setattr(aws_quota, "collect", collect)
+    poll = asyncio.create_task(eks_adapter.get_regional_quotas(pool="bioaf-pipelines"))
+    await asyncio.to_thread(entered.acquire, True, 2)
+    poll.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await poll
+    assert aws_quota.reads.in_flight() == 1 and state["inside"] == 1
+    release.set()
+    for _ in range(50):
+        if aws_quota.reads.in_flight() == 0:
+            break
+        await asyncio.sleep(0.05)
+    assert aws_quota.reads.in_flight() == 0 and state["inside"] == 0
