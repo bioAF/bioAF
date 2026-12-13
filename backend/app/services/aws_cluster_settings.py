@@ -31,6 +31,7 @@ from app.exceptions import UnprocessableError, ValidationError
 from app.logging_config import get_app_logger
 from app.platform.platform_config_service import PlatformConfigService
 from app.services import cluster_settings as cs
+from app.services import eks_endpoint
 from app.services.cluster_catalog import catalog_for
 
 logger = get_app_logger(__name__)
@@ -480,7 +481,9 @@ async def finish_apply(session: AsyncSession, config: dict, *, run_id: int | Non
     if template and rep == TEMPLATE:
         values[cs.PIPELINE_DISK_TYPE] = resolved.get("pipeline_disk_type")
     baseline = {
-        "cluster": previous.get("cluster") or rows.get("gke_cluster_name"),
+        # After an initial deploy the cluster's name output is stored only later: derive it the way
+        # the module names the cluster.
+        "cluster": previous.get("cluster") or rows.get("gke_cluster_name") or eks_endpoint.cluster_name(config),
         "representation": rep,
         "values": values,
     }

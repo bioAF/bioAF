@@ -224,3 +224,31 @@ async def test_aws_preflight_is_unverified_for_a_proposed_change(client, admin_t
     )
     assert response.status_code == 200
     assert response.json()["status"] == "unverified"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gcp", "aws"])
+async def test_a_configure_request_is_accepted_while_work_is_running(
+    client, admin_token, admin_user, session, provider
+):
+    """No pool gate: the change is planned and applied as before; the confirmation warns of disruption."""
+    from app.models.notebook_session import NotebookSession
+
+    await _install(session, provider)
+    session.add(
+        NotebookSession(
+            user_id=admin_user.id,
+            organization_id=admin_user.organization_id,
+            session_type="jupyter",
+            resource_profile="small",
+            cpu_cores=2,
+            memory_gb=8,
+            status="running",
+            compute_job_ref="bioaf-notebook-1",
+        )
+    )
+    await session.commit()
+    machine = "n2-highmem-32" if provider == "gcp" else "r5.8xlarge"
+    response, plan = await _post(client, admin_token, {"k8s_interactive_machine_type": machine})
+    assert response.status_code == 200
+    plan.assert_awaited_once()

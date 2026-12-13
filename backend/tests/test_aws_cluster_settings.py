@@ -605,3 +605,14 @@ async def test_a_group_deleted_part_way_through_its_replacement_is_recreated_wit
         "kms_key_id": "k",
     }
     assert resolved["pipeline_max_nodes"] == 12
+
+
+@pytest.mark.asyncio
+async def test_an_initial_deploy_records_its_cluster_before_the_name_output_is_stored(session):
+    await _seed(session, {"org_slug": "acme", "compute_stack_uid": "c0ffee"})
+    config = await _prepare(session, _state(pipelines=False))
+    config = {**config, "org_slug": "acme", "compute_stack_uid": "c0ffee"}
+    await aws.finish_apply(session, config, run_id=1, succeeded=True)
+    baseline = json.loads(await PlatformConfigService.get(session, aws.BASELINE_KEY))
+    assert (baseline["cluster"], baseline["representation"]) == (CLUSTER, "template")
+    assert baseline["values"]["k8s_pipeline_disk_type"] == "gp3"

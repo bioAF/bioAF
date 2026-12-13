@@ -90,6 +90,11 @@ def _cluster_name(config: dict, attributes: dict | None) -> str:
     return f"bioaf-{org_slug}-{suffix or 'pending'}"
 
 
+def cluster_name(config: dict) -> str:
+    """The EKS cluster name this installation's compute module creates (from its naming inputs)."""
+    return _cluster_name(config, None)
+
+
 def _cutover_target(cutover: dict) -> dict:
     if cutover["mode"] == policy.PRIVATE_ONLY:
         return {"endpoint_public_access": False, "endpoint_private_access": True, "public_access_cidrs": []}
