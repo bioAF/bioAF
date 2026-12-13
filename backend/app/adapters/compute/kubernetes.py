@@ -1076,7 +1076,7 @@ class KubernetesComputeProvider(ComputeProvider):
         try:
             context = await credentials.acquire(cfg)
         except Exception as exc:
-            logger.warning("AWS quota read skipped: credentials unavailable (error_type=%s)", type(exc).__name__)
+            aws_quota.note_unchecked("every dimension", aws_quota.failure_category(exc))
             return None
         target_region = cfg.get("aws_region") or None
 
@@ -1094,8 +1094,8 @@ class KubernetesComputeProvider(ComputeProvider):
         try:
             return await aws_quota.reads.run(key, work, timeout=max(0.0, deadline - time.monotonic()))
         except Exception as exc:
-            category = aws_quota.failure_category(exc) if not isinstance(exc, TimeoutError) else "deadline"
-            logger.warning("AWS quota read unavailable (%s)", category)
+            category = "deadline" if isinstance(exc, TimeoutError) else aws_quota.failure_category(exc)
+            aws_quota.note_unchecked("every dimension", category)
             return None
 
     # GKE stamps every node with the pool it belongs to. This is the label the

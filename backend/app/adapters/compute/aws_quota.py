@@ -147,13 +147,17 @@ _REMEDIATION = {
     "deadline": "the read did not finish within its time budget",
     "inconsistent": "the pool's resources and the usage sample disagree; retry",
     "busy": "other quota reads are still running; retry",
+    "account_mismatch": "the credentials' account is not the configured aws_account_id",
+    "auth": "the instance role's credentials were rejected or expired",
+    "timeout": "retry later",
+    "transport": "the AWS API could not be reached",
 }
 
 _logged: dict[tuple[str, str], float] = {}
 _LOG_INTERVAL_SECONDS = 600.0
 
 
-def _note(dimension: str, category: str) -> None:
+def note_unchecked(dimension: str, category: str) -> None:
     """Log a dimension left unchecked, at most once per interval per (dimension, category)."""
     key = (dimension, category)
     now = time.monotonic()
@@ -161,7 +165,15 @@ def _note(dimension: str, category: str) -> None:
         return
     _logged[key] = now
     logger.warning(
-        "AWS quota %s left unchecked (%s): %s", dimension, category, _REMEDIATION.get(category, "see the logs")
+        "AWS quota %s left unchecked (%s): %s",
+        dimension,
+        category,
+        _REMEDIATION.get(
+            category,
+            "the cluster is not the one this installation recorded; nothing is credited until it matches"
+            if category.startswith("identity_")
+            else "see the logs",
+        ),
     )
 
 
@@ -634,7 +646,7 @@ def collect(
             limits[code] = _read_limit(servicequotas, dim)
             limit_cache.put(key, {"limit": limits[code]})
         except Exception as exc:
-            _note(code, failure_category(exc))
+            note_unchecked(code, failure_category(exc))
 
     usage: dict[str, _Usage] = {}
     inventory_needed: list[str] = []
@@ -650,7 +662,7 @@ def collect(
             value, at = _metric_usage(cloudwatch, metric, now, budgets, deadline)
             usage[code] = _Usage(value, at, "metric")
         except Exception as exc:
-            _note(code, failure_category(exc))
+            note_unchecked(code, failure_category(exc))
             inventory_needed.append(code)
 
     ec2 = clients("ec2") if inventory_needed else None
@@ -671,7 +683,7 @@ def collect(
                 )
         except Exception as exc:
             for code in codes:
-                _note(code, failure_category(exc))
+                note_unchecked(code, failure_category(exc))
 
     def included(code: str, resource: _PoolInstance | _PoolVolume) -> bool:
         sample = usage[code]
@@ -691,7 +703,7 @@ def collect(
         credit = _credit(pool_resources, code, included) if pool_resources is not None else None
         if credit is not None and credit > sample.value:
             # The pool's own resources exceed what the sample counts: the two do not describe the same moment.
-            _note(code, "inconsistent")
+            note_unchecked(code, "inconsistent")
             continue
         out[code] = QuotaMetric(
             metric=code,
