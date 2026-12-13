@@ -45,7 +45,7 @@ def test_an_ec2_pool_is_sized_as_itself():
     assert _line(config, "process.resourceLimits") == "process.resourceLimits = [cpus: 7, memory: '55.GB']"
     assert _line(config, "process.disk") == 'process.disk = { "89.GB" }'
     star = _line(config, "process { withName: 'STAR_ALIGN'")
-    assert f"--limitBAMsortRAM {10 * 1024**3}" in star
+    assert star is not None and f"--limitBAMsortRAM {10 * 1024**3}" in star
 
 
 def test_an_unresolvable_pool_gets_no_gce_fallback_limits():

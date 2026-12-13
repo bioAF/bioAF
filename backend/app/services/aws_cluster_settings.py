@@ -79,7 +79,8 @@ def _now() -> str:
 def active_settings(rows: dict) -> cs.ActiveClusterSettings:
     adopted = _adopted(rows)
     baseline = _json(rows, BASELINE_KEY) or {}
-    recorded = baseline.get("values") if isinstance(baseline.get("values"), dict) else {}
+    values_in_baseline = baseline.get("values")
+    recorded: dict = values_in_baseline if isinstance(values_in_baseline, dict) else {}
     deployed = rows.get("compute_deployed") == "true"
     values: dict = {}
     unresolved: list[str] = []
@@ -427,24 +428,21 @@ async def _record_baseline(
     disk_size = pipelines.get("disk_size")
     if rep == TEMPLATE:
         disk_size = _template_root(pools.template).get("volume_size")
-    baseline = {
-        "cluster": pools.cluster_name,
-        "representation": rep,
-        "values": {
-            cs.PIPELINE_MACHINE: pipelines.get("machine"),
-            cs.PIPELINE_MAX_NODES: pipelines.get("max_nodes"),
-            cs.PIPELINE_SPOT: pipelines.get("spot"),
-            cs.PIPELINE_DISK_SIZE: disk_size,
-            cs.PIPELINE_DISK_TYPE: disk_type,
-            cs.INTERACTIVE_MACHINE: interactive.get("machine"),
-            cs.INTERACTIVE_MAX_NODES: interactive.get("max_nodes"),
-        },
+    values: dict = {
+        cs.PIPELINE_MACHINE: pipelines.get("machine"),
+        cs.PIPELINE_MAX_NODES: pipelines.get("max_nodes"),
+        cs.PIPELINE_SPOT: pipelines.get("spot"),
+        cs.PIPELINE_DISK_SIZE: disk_size,
+        cs.PIPELINE_DISK_TYPE: disk_type,
+        cs.INTERACTIVE_MACHINE: interactive.get("machine"),
+        cs.INTERACTIVE_MAX_NODES: interactive.get("max_nodes"),
     }
+    baseline: dict = {"cluster": pools.cluster_name, "representation": rep, "values": values}
     previous = _json(config, BASELINE_KEY) or {}
     same = previous.get("cluster") == baseline["cluster"] and previous.get("representation") == rep
     if same and disk_type is None:
         # An unreadable type does not erase one read earlier for the same cluster's same representation.
-        baseline["values"][cs.PIPELINE_DISK_TYPE] = (previous.get("values") or {}).get(cs.PIPELINE_DISK_TYPE)
+        values[cs.PIPELINE_DISK_TYPE] = (previous.get("values") or {}).get(cs.PIPELINE_DISK_TYPE)
     if root_volume is not None:
         baseline["root_volume"] = root_volume
     elif same and previous.get("root_volume"):

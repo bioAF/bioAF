@@ -172,5 +172,5 @@ async def test_a_disk_edit_whose_root_volume_cannot_be_read_fails_the_plan_with_
     ):
         run = await TerraformExecutor.run_plan(session=session, user_id=user_id, module_name="compute")
     assert run.status == "failed"
-    assert "Nothing was changed" in run.error_message
+    assert "Nothing was changed" in (run.error_message or "")
     assert await PlatformConfigService.get(session, "aws_pipeline_disk_edit")
