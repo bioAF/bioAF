@@ -205,3 +205,38 @@ class TestPoolViabilityOnGet:
         assert quota["status"] == "block"
         assert quota["achievable_nodes"] == 0
         assert "SSD_TOTAL_GB" in quota["message"]
+
+
+async def _state(session):
+    """Everything a read could change: configuration rows and infrastructure operations."""
+    from sqlalchemy import text
+
+    rows = (await session.execute(text("SELECT key, value FROM platform_config ORDER BY key"))).all()
+    operations = (await session.execute(text("SELECT count(*) FROM infrastructure_operations"))).scalar()
+    return [tuple(r) for r in rows], operations
+
+
+class TestReadsHaveNoSideEffects:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("quotas", [_quotas(), None])
+    async def test_preflight_and_get_config_write_nothing(self, client, admin_token, session, quotas):
+        await _seed_pipeline_pool(session)
+        before = await _state(session)
+
+        with (
+            patch("app.services.cluster_quota_service.get_compute_adapter", return_value=_adapter(quotas, 3)),
+            patch("app.api.stack_deploy.TerraformExecutor.run_plan", new_callable=AsyncMock) as mock_plan,
+        ):
+            preflight = await client.post(
+                "/api/v1/infrastructure/cluster/config/preflight",
+                json={"k8s_pipeline_disk_size_gb": 500, "k8s_pipeline_disk_type": "pd-balanced"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            config = await client.get(
+                "/api/v1/infrastructure/cluster/config", headers={"Authorization": f"Bearer {admin_token}"}
+            )
+
+        assert preflight.status_code == 200 and config.status_code == 200
+        mock_plan.assert_not_called()
+        session.expire_all()
+        assert await _state(session) == before

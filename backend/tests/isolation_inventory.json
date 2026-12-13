@@ -846,6 +846,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_cluster_quota_contract.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cluster_quota_demand.py": {
    "category": "single_connection",
    "evidence": [

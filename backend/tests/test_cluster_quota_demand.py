@@ -66,3 +66,78 @@ async def test_aws_preflight_is_unverified_and_never_reads_a_gce_quota(session):
     with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=adapter):
         verdict = await ClusterQuotaService.evaluate_pipeline_pool(session, proposed={"k8s_pipeline_max_nodes": 50})
     assert verdict.status == "unverified"
+
+
+# -- the GCP reference: existing-pool credit from the live node count and the current shape --------
+
+
+def _gcp_quota_adapter(quotas, node_count):
+    from app.adapters.models import QuotaMetric
+
+    adapter = MagicMock()
+    adapter.get_regional_quotas = AsyncMock(
+        return_value=None
+        if quotas is None
+        else {name: QuotaMetric(metric=name, usage=usage, limit=limit) for name, (usage, limit) in quotas.items()}
+    )
+    adapter.count_pool_nodes = AsyncMock(return_value=node_count)
+    return adapter
+
+
+# A region whose disk quota the running pool itself mostly holds: 8 nodes x 500 GB of 4090 GB in use.
+_HELD = {"DISKS_TOTAL_GB": (4090.0, 4096.0), "CPUS": (135.0, 200.0), "N2_CPUS": (128.0, 200.0)}
+
+
+async def _gcp_pool(session, max_nodes="8"):
+    await _rows(
+        session,
+        compute_deployed="true",
+        k8s_pipeline_machine_type="n2-highmem-16",
+        k8s_pipeline_max_nodes=max_nodes,
+        k8s_pipeline_disk_size_gb="500",
+        k8s_pipeline_disk_type="pd-standard",
+    )
+
+
+@pytest.mark.asyncio
+async def test_gcp_nets_the_running_pool_out_of_its_own_headroom(session):
+    await _gcp_pool(session)
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=_gcp_quota_adapter(_HELD, 8)):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
+    assert verdict.status == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("node_count", [None, 0])
+async def test_gcp_gives_no_credit_for_an_unknown_or_empty_pool(session, node_count):
+    await _gcp_pool(session)
+    with patch(
+        "app.services.cluster_quota_service.get_compute_adapter",
+        return_value=_gcp_quota_adapter(_HELD, node_count),
+    ):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
+    # 6 GB free cannot hold one 500 GB node once the pool's own disks are not netted out.
+    assert verdict.status == "block"
+    assert verdict.binding_metric == "DISKS_TOTAL_GB"
+
+
+@pytest.mark.asyncio
+async def test_gcp_credits_the_current_shape_not_the_proposed_one(session):
+    await _gcp_pool(session)
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=_gcp_quota_adapter(_HELD, 8)):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(
+            session, proposed={"k8s_pipeline_disk_size_gb": 1000}
+        )
+    # Credit is 8 x 500 GB (what runs): 4006 GB free fits four 1000 GB nodes, not eight.
+    assert verdict.status == "warn"
+    assert verdict.achievable_nodes == 4
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_quota_never_asks_for_the_node_count(session):
+    await _gcp_pool(session)
+    adapter = _gcp_quota_adapter(None, 8)
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=adapter):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
+    assert verdict.status == "unverified"
+    adapter.count_pool_nodes.assert_not_called()
