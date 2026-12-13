@@ -61,7 +61,11 @@ export interface NotebookSupport {
 }
 
 export function notebookSupportForMachine(machineType: string): NotebookSupport {
-  const cap = machineTypeCapacity(machineType);
+  return notebookSupportForCapacity(machineTypeCapacity(machineType));
+}
+
+/** Which notebook sizes a pool node of this capacity supports (null: unknown, none claimed). */
+export function notebookSupportForCapacity(cap: { cpu: number; memory: number } | null): NotebookSupport {
   if (!cap) return { supported: [], topLabel: null, supportSentence: "" };
 
   // Notebook pods run with requests == limits, so a tier only schedules when

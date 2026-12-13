@@ -10,17 +10,31 @@ import { logError, loadFailureMessage } from "@/lib/errorReporting";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { LoadingSpinner } from "@/components/shared/LoadingSpinner";
 import { StaleNotice } from "@/components/shared/StaleNotice";
-import { notebookSupportForMachine } from "@/lib/notebookCapacity";
+import { machineTypeCapacity, notebookSupportForCapacity } from "@/lib/notebookCapacity";
+import { describeDiskFor } from "./clusterDiskOptions";
 import {
-  INTERACTIVE_MACHINE_OPTIONS,
-  PIPELINE_MACHINE_OPTIONS,
-  formatMachineOptionLabel,
-} from "@/lib/clusterMachineOptions";
-import { DISK_TYPE_OPTIONS, describeDiskFor } from "./clusterDiskOptions";
+  diskSizeLabel,
+  diskTypeOptions,
+  machineOptions,
+  redeployImpact,
+  redeployNote,
+  shapeOf,
+} from "./clusterConfigOptions";
 import { applyIsBlocked, describePoolCapacity, describeVerdict, type QuotaVerdict } from "./clusterQuotaVerdict";
 import type { ClusterConfig, StackStatus } from "./infrastructureTypes";
 import { Card } from "@/components/ui/Card";
 import { NOT_SET } from "@/lib/placeholders";
+
+/** Impact wording before the configuration has loaded: GCP's, which needs only the edits. */
+const GCP_DEFAULT_CONFIG: ClusterConfig = {
+  k8s_pipeline_machine_type: "",
+  k8s_pipeline_max_nodes: 0,
+  k8s_pipeline_use_spot: false,
+  k8s_pipeline_disk_size_gb: 0,
+  k8s_pipeline_disk_type: null,
+  k8s_interactive_machine_type: "",
+  k8s_interactive_max_nodes: 0,
+};
 
 /** The provider's name for an install whose provider is known; neutral wording otherwise. */
 function providerName(cloudProvider: string | null | undefined): string {
@@ -119,20 +133,20 @@ export function ClusterStatusCard({
   }, [configEdits, showConfigPanel, clusterConfig]);
 
   /**
-   * True when the pending edits change something in a pool's `node_config`,
-   * which is what forces GKE to recreate the pool: the machine type, or the
-   * node disk's size or type. Scaling max_nodes or flipping spot does not
-   * destroy running work, so the confirmation must not claim it does.
+   * What applying the pending edits does to running work, per provider. On GCP a change in a
+   * pool's node_config (machine type, node disk) recreates the pool and nothing else does; on AWS a
+   * machine, Spot or disk change replaces nodes and a lower node limit can remove them. The
+   * confirmation never claims running work continues when it would not.
    */
-  function redeployRecreatesAPool(): boolean {
-    return (
-      configEdits.k8s_pipeline_machine_type !== undefined ||
-      // A disk change recreates the node pool, exactly like a machine-type change.
-      configEdits.k8s_pipeline_disk_size_gb !== undefined ||
-      configEdits.k8s_pipeline_disk_type !== undefined ||
-      configEdits.k8s_interactive_machine_type !== undefined
+  const impact = redeployImpact(clusterConfig ?? GCP_DEFAULT_CONFIG, configEdits);
+
+  /** A pool node's notebook support, from the shape this installation resolves for its machine. */
+  function supportFor(machineType: string) {
+    return notebookSupportForCapacity(
+      clusterConfig ? shapeOf(clusterConfig, machineType) : cloudProvider === "aws" ? null : machineTypeCapacity(machineType),
     );
   }
+  const diskManagedElsewhere = clusterConfig?.pipeline_disk_change === "unsupported";
 
   async function handleApplyClusterConfig() {
     setShowRedeployConfirm(false);
@@ -207,7 +221,7 @@ export function ClusterStatusCard({
               <p>Name: {stackStatus.cluster.interactive_pool.name}</p>
               {(() => {
                 const mt = stackStatus.cluster.interactive_pool.machine_type;
-                const support = notebookSupportForMachine(mt);
+                const support = supportFor(mt);
                 return (
                   <>
                     <p>
@@ -265,9 +279,9 @@ export function ClusterStatusCard({
                     className="w-full border rounded px-2 py-1 text-sm mt-1 bg-white"
                     disabled={configSaving}
                   >
-                    {PIPELINE_MACHINE_OPTIONS.map((opt) => (
+                    {machineOptions(clusterConfig, "pipeline").map((opt) => (
                       <option key={opt.value} value={opt.value}>
-                        {formatMachineOptionLabel(opt)}
+                        {opt.label}
                       </option>
                     ))}
                   </select>
@@ -286,7 +300,7 @@ export function ClusterStatusCard({
                 )}
                 <div>
                   <label htmlFor="pipeline-disk-size" className="text-xs text-gray-500">
-                    Node Disk (GB)
+                    {diskSizeLabel(clusterConfig)}
                   </label>
                   <input id="pipeline-disk-size"
                     type="number"
@@ -297,7 +311,7 @@ export function ClusterStatusCard({
                       setConfigEdits({ ...configEdits, k8s_pipeline_disk_size_gb: Number(e.target.value) })
                     }
                     className="w-full border rounded px-2 py-1 text-sm mt-1"
-                    disabled={configSaving}
+                    disabled={configSaving || diskManagedElsewhere}
                   />
                   <p className="mt-1 text-xs text-gray-500">
                     {describeDiskFor(
@@ -310,17 +324,26 @@ export function ClusterStatusCard({
                     Node Disk Type
                   </label>
                   <select id="pipeline-disk-type"
-                    value={configEdits.k8s_pipeline_disk_type ?? clusterConfig.k8s_pipeline_disk_type}
-                    onChange={(e) => setConfigEdits({ ...configEdits, k8s_pipeline_disk_type: e.target.value })}
+                    value={configEdits.k8s_pipeline_disk_type ?? clusterConfig.k8s_pipeline_disk_type ?? ""}
+                    onChange={(e) => {
+                      const { k8s_pipeline_disk_type: _unchanged, ...rest } = configEdits;
+                      // The "not read yet" entry is not a value to apply.
+                      setConfigEdits(e.target.value ? { ...rest, k8s_pipeline_disk_type: e.target.value } : rest);
+                    }}
                     className="w-full border rounded px-2 py-1 text-sm mt-1 bg-white"
-                    disabled={configSaving}
+                    disabled={configSaving || diskManagedElsewhere}
                   >
-                    {DISK_TYPE_OPTIONS.map((opt) => (
+                    {diskTypeOptions(clusterConfig).map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
                       </option>
                     ))}
                   </select>
+                  {diskManagedElsewhere && (
+                    <p className="mt-1 text-xs text-gray-500" data-testid="disk-managed-elsewhere">
+                      This node group&apos;s disk is set by a launch template attached outside bioAF, so it is changed there.
+                    </p>
+                  )}
                 </div>
                 {has("spot_retry") && (
                 <div className="flex items-center gap-2">
@@ -385,9 +408,9 @@ export function ClusterStatusCard({
                     className="w-full border rounded px-2 py-1 text-sm mt-1 bg-white"
                     disabled={configSaving}
                   >
-                    {INTERACTIVE_MACHINE_OPTIONS.map((opt) => (
+                    {machineOptions(clusterConfig, "interactive").map((opt) => (
                       <option key={opt.value} value={opt.value}>
-                        {formatMachineOptionLabel(opt)}
+                        {opt.label}
                       </option>
                     ))}
                   </select>
@@ -395,7 +418,7 @@ export function ClusterStatusCard({
                     const selected =
                       configEdits.k8s_interactive_machine_type ??
                       clusterConfig.k8s_interactive_machine_type;
-                    const sentence = notebookSupportForMachine(selected).supportSentence;
+                    const sentence = supportFor(selected).supportSentence;
                     return sentence ? (
                       <p className="text-xs text-gray-500 mt-1">{sentence}</p>
                     ) : null;
@@ -416,9 +439,7 @@ export function ClusterStatusCard({
               </div>
             </div>
             <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2 mt-4">
-              Applying these changes redeploys the cluster immediately. Replacing a
-              machine type recreates its node pool, which stops pipelines and notebooks
-              running on it.
+              {redeployNote(clusterConfig)}
             </p>
             {(() => {
               // What this region's quota allows for the pending edits. A config that
@@ -476,31 +497,14 @@ export function ClusterStatusCard({
         awaiting_confirmation flow that e4ed8f9 removed stays removed. */}
     <ConfirmDialog
       open={showRedeployConfirm}
-      variant={redeployRecreatesAPool() ? "danger" : "default"}
-      title={
-        redeployRecreatesAPool()
-          ? "Replace the machine type and redeploy?"
-          : "Redeploy the cluster now?"
-      }
+      variant={impact.danger ? "danger" : "default"}
+      title={impact.title}
       message={
-        redeployRecreatesAPool() ? (
-          <>
-            <p>
-              Replacing a machine type recreates its node pool. Pipelines and
-              notebooks running on that pool stop immediately and are not
-              resumed.
-            </p>
-            <p>Nothing changes if you cancel.</p>
-          </>
-        ) : (
-          <>
-            <p>
-              Applying these changes redeploys the cluster now. The node pools
-              are kept, so work already running continues.
-            </p>
-            <p>Nothing changes if you cancel.</p>
-          </>
-        )
+        <>
+          {impact.paragraphs.map((paragraph) => (
+            <p key={paragraph}>{paragraph}</p>
+          ))}
+        </>
       }
       confirmLabel="Redeploy"
       busy={configSaving}
