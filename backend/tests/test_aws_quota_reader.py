@@ -468,3 +468,21 @@ async def test_a_cancelled_poll_leaves_the_read_owned_until_it_finishes(eks_adap
             break
         await asyncio.sleep(0.05)
     assert aws_quota.reads.in_flight() == 0 and state["inside"] == 0
+
+
+def test_a_fresh_installation_without_a_snapshot_is_credited_by_its_recorded_endpoint_and_ca(monkeypatch):
+    from tests.support import fake_aws_quota
+
+    endpoint, ca = "https://ABC.gr7.us-west-1.eks.amazonaws.com", "Q0EtREFUQQ=="
+    config = {k: v for k, v in CONFIG.items() if k != "aws_eks_endpoint_snapshot"}
+    config.update({"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": ca})
+    original = fake_aws_quota._Client._describe_cluster
+
+    def live(self, name):
+        cluster = original(self, name)["cluster"]
+        return {"cluster": {**cluster, "endpoint": endpoint, "certificateAuthority": {"data": ca}}}
+
+    monkeypatch.setattr(fake_aws_quota._Client, "_describe_cluster", live)
+    assert _read(_pool_scenario(), config=config)[SPOT].pool_usage == 16.0
+    with pytest.raises(aws_quota.QuotaReadIncomplete, match="identity_endpoint_mismatch"):
+        _read(_pool_scenario(), config={**config, "gke_cluster_ca_cert": "b3RoZXI="})
