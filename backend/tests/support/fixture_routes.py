@@ -50,7 +50,7 @@ def _trial(filename: str) -> str | None:
 # real_commit files that passed on migrated_reset (trial A, 2026-11-05; plan 9 re-trial, 2026-11-07;
 # test-efficiency branch, 2026-12-11: every remaining eligible file characterized parallel, shuffled,
 # serial and as two concurrent invocations; the step-05 credential and identity files likewise, 2026-12-12;
-# the cluster configuration files, 2026-12-13).
+# the cluster configuration files, 2026-12-13; the cluster observation files, 2026-12-13).
 # test_terraform_lock_providers.py is classified
 # single_connection but its recovery path opens its own sessions, so it takes committed reset.
 MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
@@ -60,6 +60,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_adapter_neutral_helpers.py",
         "test_admin_user_management.py",
         "test_agent_review_artifact_builder.py",
+        "test_aws_quota_reader.py",
         "test_agent_review_builder_api.py",
         "test_agent_review_job_service.py",
         "test_agent_review_prompt_service.py",
@@ -415,7 +416,8 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
 )
 
 # single_connection files that passed on rollback (trial B, 2026-11-05, the 2026-12-11
-# characterization and the cluster configuration files, 2026-12-13) and on migrated_reset.
+# characterization, the cluster configuration files and the cluster observation files, 2026-12-13) and on
+# migrated_reset.
 ROLLBACK_PILOT: frozenset[str] = frozenset(
     {
         "test_assess_cascade_qc_cli.py",
@@ -445,6 +447,7 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_data_search_service.py",
         "test_default_environment_versions.py",
         "test_delivery_attempt_ownership.py",
+        "test_eks_cluster_observations.py",
         "test_eks_cluster_status.py",
         "test_eks_endpoint_hooks.py",
         "test_emitted_name_matching.py",
@@ -513,6 +516,7 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_pipeline_reference_linkage.py",
         "test_pipeline_run_missing_files.py",
         "test_pipeline_run_samplesheet_contract.py",
+        "test_pipeline_scheduling_parity.py",
         "test_pipeline_unschedulable.py",
         "test_platform_config_support.py",
         "test_provenance_reports.py",

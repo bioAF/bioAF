@@ -37,6 +37,7 @@ _APP_DIR = str(Path(_app_package.__file__).resolve().parent)
 RESET_STATE: tuple[tuple[str, str], ...] = (
     ("app.middleware.rate_limit", "rate_limit_requests"),
     ("app.services.role_service", "_permission_cache"),
+    ("app.adapters.compute.aws_quota", "_logged"),
     ("app.services.api_key_service", "_LAST_USED_DEBOUNCE"),
     ("app.services.request_health", "_counters"),
     ("app.services.vocabulary_validator", "_cache"),
