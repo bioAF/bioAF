@@ -294,21 +294,49 @@ async def prepare_run(
     pipelines = _group_values(pools.pipelines)
     interactive = _group_values(pools.interactive)
     region = config.get("aws_region")
+    # What this cluster's groups ran when last recorded: the fallback for a group missing from the
+    # state while the cluster is still there (an apply interrupted part way through a replacement),
+    # so it is recreated as it was rather than with module defaults.
+    baseline = _json(config, BASELINE_KEY) or {}
+    recorded = (
+        (baseline.get("values") or {}) if pools.cluster_name and baseline.get("cluster") == pools.cluster_name else {}
+    )
+
+    def _observed(group: dict, field: str, key: str):
+        value = group.get(field)
+        return value if value is not None else recorded.get(key)
 
     tfvars: dict = {
-        "pipeline_instance_type": _setting(cs.PIPELINE_MACHINE, adopted, config, pipelines.get("machine")),
-        "pipeline_max_nodes": _setting(cs.PIPELINE_MAX_NODES, adopted, config, pipelines.get("max_nodes")),
-        "pipeline_use_spot": _setting(cs.PIPELINE_SPOT, adopted, config, pipelines.get("spot")),
-        "interactive_instance_type": _setting(cs.INTERACTIVE_MACHINE, adopted, config, interactive.get("machine")),
-        "interactive_max_nodes": _setting(cs.INTERACTIVE_MAX_NODES, adopted, config, interactive.get("max_nodes")),
+        "pipeline_instance_type": _setting(
+            cs.PIPELINE_MACHINE, adopted, config, _observed(pipelines, "machine", cs.PIPELINE_MACHINE)
+        ),
+        "pipeline_max_nodes": _setting(
+            cs.PIPELINE_MAX_NODES, adopted, config, _observed(pipelines, "max_nodes", cs.PIPELINE_MAX_NODES)
+        ),
+        "pipeline_use_spot": _setting(
+            cs.PIPELINE_SPOT, adopted, config, _observed(pipelines, "spot", cs.PIPELINE_SPOT)
+        ),
+        "interactive_instance_type": _setting(
+            cs.INTERACTIVE_MACHINE, adopted, config, _observed(interactive, "machine", cs.INTERACTIVE_MACHINE)
+        ),
+        "interactive_max_nodes": _setting(
+            cs.INTERACTIVE_MAX_NODES, adopted, config, _observed(interactive, "max_nodes", cs.INTERACTIVE_MAX_NODES)
+        ),
     }
     observed_type: str | None = None
+    observed_root: dict | None = None
 
     if rep == FRESH:
+        recorded_type = recorded.get(cs.PIPELINE_DISK_TYPE)
         tfvars["pipeline_launch_template"] = True
-        tfvars["pipeline_disk_size_gb"] = _setting(cs.PIPELINE_DISK_SIZE, adopted, config, None)
-        tfvars["pipeline_disk_type"] = _setting(cs.PIPELINE_DISK_TYPE, adopted, config, None)
-        observed_type = None
+        tfvars["pipeline_disk_size_gb"] = _setting(
+            cs.PIPELINE_DISK_SIZE, adopted, config, recorded.get(cs.PIPELINE_DISK_SIZE)
+        )
+        tfvars["pipeline_disk_type"] = _setting(
+            cs.PIPELINE_DISK_TYPE, adopted, config, recorded_type if recorded_type in SELECTABLE_DISK_TYPES else None
+        )
+        if recorded and isinstance(baseline.get("root_volume"), dict):
+            tfvars["pipeline_root_volume"] = baseline["root_volume"]
     elif rep == TEMPLATE:
         root = _template_root(pools.template)
         tfvars["pipeline_launch_template"] = True
@@ -316,6 +344,7 @@ async def prepare_run(
         tfvars["pipeline_disk_type"] = _setting(cs.PIPELINE_DISK_TYPE, adopted, config, root.get("volume_type"))
         tfvars["pipeline_root_volume"] = _root_volume_input(root)
         observed_type = root.get("volume_type")
+        observed_root = tfvars["pipeline_root_volume"]
     elif rep == EXTERNAL:
         attached = _group_template(pools.pipelines) or {}
         if _disk_edit_pending(config, pools):
@@ -341,6 +370,7 @@ async def prepare_run(
                     "read access and retry."
                 ) from exc
             observed_type = observed.get("volume_type")
+            observed_root = _root_volume_input(observed)
             if cs.PIPELINE_DISK_TYPE in adopted:
                 disk_type = _setting(cs.PIPELINE_DISK_TYPE, adopted, config, None)
             elif observed_type in SELECTABLE_DISK_TYPES:
@@ -359,12 +389,13 @@ async def prepare_run(
             tfvars["pipeline_launch_template"] = False
             tfvars["pipeline_disk_size_gb"] = size_in_state
             try:
-                observed_type = (await _observed_root_volume(pools.cluster_name or "", region)).get("volume_type")
+                observed = await _observed_root_volume(pools.cluster_name or "", region)
+                observed_type, observed_root = observed.get("volume_type"), _root_volume_input(observed)
             except Exception as exc:  # a display fact only here: an unrelated plan never depends on it
                 logger.info("Pipeline root volume not read for the configuration baseline: %s", exc)
 
     if phase == "plan":
-        await _record_baseline(session, config, pools, rep, observed_type)
+        await _record_baseline(session, config, pools, rep, observed_type, observed_root)
     config[RESOLVED_KEY] = tfvars
     return config
 
@@ -383,9 +414,13 @@ async def _set(session: AsyncSession, config: dict, key: str, value: str) -> Non
     await session.flush()
 
 
-async def _record_baseline(session, config, pools: StatePools, rep: str, disk_type: str | None) -> None:
+async def _record_baseline(
+    session, config, pools: StatePools, rep: str, disk_type: str | None, root_volume: dict | None
+) -> None:
     """What the identified cluster's state runs, for the configuration view of unconfigured fields."""
     if rep == FRESH:
+        # Nothing to record for a group that does not exist yet; a baseline recorded before a group
+        # went missing part way through its replacement is what recreates it, so it is kept.
         return
     pipelines = _group_values(pools.pipelines)
     interactive = _group_values(pools.interactive)
@@ -406,10 +441,14 @@ async def _record_baseline(session, config, pools: StatePools, rep: str, disk_ty
         },
     }
     previous = _json(config, BASELINE_KEY) or {}
-    if previous.get("cluster") == baseline["cluster"] and disk_type is None:
+    same = previous.get("cluster") == baseline["cluster"] and previous.get("representation") == rep
+    if same and disk_type is None:
         # An unreadable type does not erase one read earlier for the same cluster's same representation.
-        if previous.get("representation") == rep:
-            baseline["values"][cs.PIPELINE_DISK_TYPE] = (previous.get("values") or {}).get(cs.PIPELINE_DISK_TYPE)
+        baseline["values"][cs.PIPELINE_DISK_TYPE] = (previous.get("values") or {}).get(cs.PIPELINE_DISK_TYPE)
+    if root_volume is not None:
+        baseline["root_volume"] = root_volume
+    elif same and previous.get("root_volume"):
+        baseline["root_volume"] = previous["root_volume"]
     if previous != baseline:
         await _set(session, config, BASELINE_KEY, json.dumps(baseline, sort_keys=True))
 
@@ -447,6 +486,9 @@ async def finish_apply(session: AsyncSession, config: dict, *, run_id: int | Non
         "representation": rep,
         "values": values,
     }
+    root_volume = resolved.get("pipeline_root_volume") or previous.get("root_volume")
+    if root_volume:
+        baseline["root_volume"] = root_volume
     await _set(session, rows, BASELINE_KEY, json.dumps(baseline, sort_keys=True))
     if rows.get(DISK_EDIT_KEY):
         await _set(session, rows, DISK_EDIT_KEY, "")

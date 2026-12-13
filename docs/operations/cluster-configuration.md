@@ -1,0 +1,97 @@
+# Cluster configuration (pipeline and interactive pools)
+
+**Infrastructure > Components > Cluster Status > Configure** sets seven values: the pipeline pool's
+machine, maximum nodes, Spot use, node disk size and node disk type, and the interactive pool's
+machine and maximum nodes. **Apply and redeploy** saves them, plans the compute stack and applies the
+plan in one operation. This page covers how each cloud represents the settings, what an AWS
+upgrade does with values saved before this release, how the AWS pipeline disk is migrated, the
+permissions involved, and rollback limits.
+
+## What each cloud offers
+
+| Setting | GCP | AWS |
+| --- | --- | --- |
+| Machines | GCE machine types (the listed choices, or any custom name GCE accepts) | EC2 instance types of the standard m, r and c families. GPU, Graviton (ARM) and burstable types are refused. |
+| Disk size | 50-1000 GB | 50-1000 GiB (EBS sizes are GiB) |
+| Disk type | `pd-standard`, `pd-balanced`, `pd-ssd` | `gp3` (default for new node groups), `gp2` |
+
+Each cloud refuses the other's values (for example `pd-ssd` on AWS) with an error before anything
+is saved or planned. On AWS a historical GCE name with an exact CPU-shape equivalent (for example
+`n2-highmem-16`, saved as `r5.4xlarge`) is accepted and saved as its EC2 type.
+
+The disk is each node's boot and ephemeral storage (container images, task work directories). It is
+not the scratch volume or the durable output storage.
+
+## AWS: what an upgrade does with earlier saved values
+
+Before this release the AWS compute stack ignored all seven values: every AWS cluster runs the
+compute module's defaults (`r5.4xlarge`, 20 nodes, Spot, 100 GiB, `m5.2xlarge`, 5 nodes),
+whatever the form showed. Database migrations also stored GCE names on every installation.
+
+After the upgrade:
+
+- Nothing changes by itself. Every compute plan (an upgrade, **Check for Infrastructure Updates**,
+  a redeploy) reads the cluster's node groups from the remote compute state and passes those exact
+  values back for any setting that has not been configured since the upgrade.
+- A setting becomes configured when an **Apply and redeploy** includes it. Only the settings an edit
+  includes change; the others keep what the cluster runs.
+- The configuration form shows what the cluster runs, not the earlier saved values. The disk type
+  of an existing node group shows as "not read yet" until the first compute plan reads it from the
+  group's launch template.
+
+## AWS: the pipeline node disk
+
+Existing pipeline node groups use EKS's own launch template, with the disk size set on the group.
+bioAF's own launch template (root volume only) is needed to set the disk type. Attaching it to an
+existing group replaces the group, so it happens only when an operator changes the disk:
+
+| Change | What happens to the pipeline node group |
+| --- | --- |
+| First change of disk size or type on an existing group | The group is replaced under the same name (`bioaf-pipelines`), with the same labels, taints and autoscaler discovery. Work running on it stops. |
+| Later disk changes | A new template version. EKS replaces the group's nodes with new ones; work running on them stops. |
+| Machine type or Spot | The group is replaced (EKS cannot change these in place). |
+| Maximum nodes | Updated in place. Lowering it below the running count can remove nodes. |
+| Upgrade, unrelated edits, Check for Infrastructure Updates | Nothing. |
+
+A size-only change keeps the node group's current type (a `gp2` group stays `gp2`); a type-only
+change keeps the size. Explicit encryption and KMS settings of the root volume are carried into the
+new template. The template sets only the root volume: EKS keeps choosing the AMI and bootstrap,
+attaches the cluster security group and applies its own instance metadata settings, as it did
+before.
+
+The plan stops with nothing changed when:
+
+- the current root volume cannot be read (check the app's `ec2:Describe*` and `autoscaling:Describe*`
+  access and retry), or
+- a size-only change is requested on a group whose current type bioAF does not offer (for example
+  `io1`): include `gp3` or `gp2` in the change.
+
+A pipeline group that uses a launch template attached outside bioAF keeps that template on every
+plan; bioAF refuses to change its disk (change it in that template instead).
+
+New AWS installations create the pipeline group with bioAF's template at 100 GiB `gp3`. The
+interactive, system and pipeline-head groups keep their existing disks (100, 30 and 30 GiB).
+
+## Permissions
+
+The installer's existing `bioaf-app-access-core` policy covers the launch template lifecycle:
+`ec2:CreateLaunchTemplate` with the installation tag at creation (the compute stack's default tags
+supply it), new versions, default-version changes and deletion of templates carrying the tag, and
+`ec2:Describe*` / `autoscaling:Describe*` for reading the current root volume. No new permission is
+added in this release. If a first disk change fails with an access error naming `ec2:RunInstances`
+or a launch template, reconcile the app policy with the procedure in
+[AWS permission reconciliation](aws-permissions-reconcile.md) and report it.
+
+## Recovery and rollback
+
+- A failed or interrupted apply keeps the saved values and any accepted disk change. Fix the cause
+  and apply again; the next plan retries the same change. A pool replaced only part way is completed
+  by that apply.
+- To undo a change, apply the previous values as a new change. Reverting the application does not
+  undo a template adoption or replacement.
+- Do not roll the application back below this release on AWS once any of these settings has been
+  applied or a disk change adopted the template. Earlier releases ignore the settings: their next
+  compute plan would return the groups to the module defaults and, after a template adoption, remove
+  the template and replace the pipeline group. If a rollback is unavoidable, review that release's
+  compute plan before applying anything.
+- GCP is unchanged: its settings have always been applied as saved.

@@ -577,3 +577,31 @@ async def test_teardown_forgets_the_cluster_but_keeps_configured_settings(sessio
     rows = await _config(session)
     assert not rows.get(aws.BASELINE_KEY) and not rows.get(aws.DISK_EDIT_KEY)
     assert aws.active_settings(rows).settings.pipeline_max_nodes == 9
+
+
+@pytest.mark.asyncio
+async def test_a_group_deleted_part_way_through_its_replacement_is_recreated_with_what_it_had(session):
+    """An apply interrupted after the old group was deleted: the next plan must not fall back to defaults."""
+    await _seed(
+        session,
+        {
+            "compute_deployed": "true",
+            "k8s_pipeline_disk_size_gb": "200",
+            aws.ADOPTED_KEY: ["k8s_pipeline_disk_size_gb"],
+            aws.DISK_EDIT_KEY: {"cluster": CLUSTER},
+        },
+    )
+    encrypted = {**ROOT_GP2, "encrypted": True, "kms_key_id": "k"}
+    with _root_read(result=encrypted):
+        await _prepare(session, _state(pipeline_max=12))  # the plan: records what the group ran
+    partial = _state(pipelines=False)
+    resolved = await _resolved(session, partial, phase="apply")
+    assert resolved["pipeline_launch_template"] is True
+    assert (resolved["pipeline_disk_size_gb"], resolved["pipeline_disk_type"]) == (200, "gp2")
+    assert resolved["pipeline_root_volume"] == {
+        "device_name": "/dev/xvda",
+        "delete_on_termination": True,
+        "encrypted": True,
+        "kms_key_id": "k",
+    }
+    assert resolved["pipeline_max_nodes"] == 12
