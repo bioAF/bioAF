@@ -1500,6 +1500,14 @@
    "evidence": [],
    "route": "none"
   },
+  "test_eks_cluster_observations.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_eks_cluster_status.py": {
    "category": "single_connection",
    "evidence": [

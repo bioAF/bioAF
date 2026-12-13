@@ -1052,11 +1052,18 @@ class KubernetesComputeProvider(ComputeProvider):
     # GKE stamps every node with the pool it belongs to. This is the label the
     # cluster autoscaler and `kubectl get nodes -l` both key on.
     _NODE_POOL_LABEL = "cloud.google.com/gke-nodepool"
+    # EKS stamps managed node-group nodes with their group's name.
+    _EKS_NODE_GROUP_LABEL = "eks.amazonaws.com/nodegroup"
+
+    @classmethod
+    def _pool_label(cls) -> str:
+        """The node label naming a node's pool on this installation's cluster."""
+        return cls._EKS_NODE_GROUP_LABEL if _on_eks() else cls._NODE_POOL_LABEL
 
     def _count_pool_nodes(self, pool_name: str) -> int:
-        """Blocking count of the pool's nodes. Called off-loop."""
+        """Blocking count of the pool's registered nodes (Ready or not). Called off-loop."""
         core_client = self._get_k8s_core_client()
-        nodes = core_client.list_node(label_selector=f"{self._NODE_POOL_LABEL}={pool_name}")
+        nodes = core_client.list_node(label_selector=f"{self._pool_label()}={pool_name}")
         return len(nodes.items or [])
 
     async def count_pool_nodes(self, pool_name: str) -> int | None:
@@ -2181,7 +2188,7 @@ class KubernetesComputeProvider(ComputeProvider):
                     min_nodes=scaling.get("minSize"),
                     max_nodes=scaling.get("maxSize"),
                     # desiredSize is what the group should maintain, not what runs: count the Ready nodes.
-                    current_nodes=await self._ready_nodes(f"eks.amazonaws.com/nodegroup={group_name}"),
+                    current_nodes=await self._ready_nodes(f"{self._EKS_NODE_GROUP_LABEL}={group_name}"),
                     # What the autoscaler wants now (its Auto Scaling group), not the node group's initial size.
                     desired_nodes=group.get("asgDesiredCapacity"),
                     spot=group.get("capacityType") == "SPOT",
@@ -2300,6 +2307,17 @@ class KubernetesComputeProvider(ComputeProvider):
         If the GKE API call fails, returns safe zeros so the cost endpoint
         does not 500.
         """
+
+        if _on_eks():
+            # No AWS rate source yet (step 13), and these were never measured: leave them unset. The marker keeps
+            # the cost sync from reading a missing rate as zero and overwriting today's estimates. No Google call.
+            return {
+                "cpu_utilization_pct": None,
+                "memory_utilization_pct": None,
+                "cost_burn_rate_hourly": None,
+                "node_pools": [],
+                "unavailable": "pricing_unavailable",
+            }
 
         def _fallback(reason: str) -> dict:
             # The existing zero-valued shape, marked so consumers never read it as zero activity.
