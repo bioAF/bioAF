@@ -700,3 +700,30 @@ async def test_a_missing_legacy_group_without_a_disk_edit_is_recreated_as_legacy
     assert resolved["pipeline_disk_size_gb"] == 100
     assert resolved["pipeline_instance_type"] == "r5.8xlarge"
     assert "pipeline_disk_type" not in resolved
+
+
+@pytest.mark.asyncio
+async def test_the_unset_cluster_name_marker_is_not_a_cluster(session):
+    """platform_config marks an unset name with the literal "null": it must not tie a baseline or a
+    disk edit to a cluster called "null"."""
+    rows = {"compute_deployed": "true", "gke_cluster_name": "null"}
+    writes = aws.edit_rows(rows, aws.active_settings(rows), {"k8s_pipeline_disk_size_gb": 200}, operation_id=1)
+    assert json.loads(writes[aws.DISK_EDIT_KEY])["cluster"] == ""
+    await _seed(
+        session,
+        {
+            "gke_cluster_name": "null",
+            "org_slug": "acme",
+            "compute_stack_uid": "c0ffee",
+            "k8s_pipeline_disk_size_gb": "200",
+            aws.ADOPTED_KEY: ["k8s_pipeline_disk_size_gb"],
+            aws.DISK_EDIT_KEY: writes[aws.DISK_EDIT_KEY],
+        },
+    )
+    with _root_read():
+        config = await _prepare(session, _state())
+    assert config[aws.RESOLVED_KEY]["pipeline_launch_template"] is True
+    await aws.finish_apply(
+        session, {**config, "org_slug": "acme", "compute_stack_uid": "c0ffee"}, run_id=1, succeeded=True
+    )
+    assert json.loads(await PlatformConfigService.get(session, aws.BASELINE_KEY))["cluster"] == CLUSTER

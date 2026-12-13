@@ -33,6 +33,7 @@ from app.platform.platform_config_service import PlatformConfigService
 from app.services import cluster_settings as cs
 from app.services import eks_endpoint
 from app.services.cluster_catalog import catalog_for
+from app.services.deployment_outputs import identifier_value
 
 logger = get_app_logger(__name__)
 
@@ -157,7 +158,11 @@ def edit_rows(rows: dict, current: cs.ActiveClusterSettings, normalized: dict, *
     # whole-form echo is not one.
     if any(key in normalized and normalized[key] != current.settings.value(key) for key in cs.DISK_KEYS):
         writes[DISK_EDIT_KEY] = json.dumps(
-            {"cluster": rows.get("gke_cluster_name") or "", "operation_id": operation_id, "accepted_at": _now()}
+            {
+                "cluster": identifier_value(rows.get("gke_cluster_name")),
+                "operation_id": operation_id,
+                "accepted_at": _now(),
+            }
         )
     return writes
 
@@ -533,7 +538,9 @@ async def finish_apply(session: AsyncSession, config: dict, *, run_id: int | Non
     baseline = {
         # After an initial deploy the cluster's name output is stored only later: derive it the way
         # the module names the cluster.
-        "cluster": previous.get("cluster") or rows.get("gke_cluster_name") or eks_endpoint.cluster_name(config),
+        "cluster": identifier_value(previous.get("cluster"))
+        or identifier_value(rows.get("gke_cluster_name"))
+        or eks_endpoint.cluster_name(config),
         "representation": rep,
         "values": values,
     }

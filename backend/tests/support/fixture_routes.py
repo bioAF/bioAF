@@ -49,7 +49,8 @@ def _trial(filename: str) -> str | None:
 
 # real_commit files that passed on migrated_reset (trial A, 2026-11-05; plan 9 re-trial, 2026-11-07;
 # test-efficiency branch, 2026-12-11: every remaining eligible file characterized parallel, shuffled,
-# serial and as two concurrent invocations; the step-05 credential and identity files likewise, 2026-12-12).
+# serial and as two concurrent invocations; the step-05 credential and identity files likewise, 2026-12-12;
+# the cluster configuration files, 2026-12-13).
 # test_terraform_lock_providers.py is classified
 # single_connection but its recovery path opens its own sessions, so it takes committed reset.
 MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
@@ -103,7 +104,9 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_cellxgene.py",
         "test_certificate_report.py",
         "test_certificate_upload.py",
+        "test_cluster_config_api.py",
         "test_cluster_quota_api.py",
+        "test_cluster_status_pools.py",
         "test_cluster_transport_probe.py",
         "test_cluster_transport_probe_installation.py",
         "test_code_service.py",
@@ -411,8 +414,8 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
     }
 )
 
-# single_connection files that passed on rollback (trial B, 2026-11-05, and the 2026-12-11
-# characterization) and on migrated_reset.
+# single_connection files that passed on rollback (trial B, 2026-11-05, the 2026-12-11
+# characterization and the cluster configuration files, 2026-12-13) and on migrated_reset.
 ROLLBACK_PILOT: frozenset[str] = frozenset(
     {
         "test_assess_cascade_qc_cli.py",
@@ -420,6 +423,8 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_assistant_models.py",
         "test_assistant_tool_service.py",
         "test_aws_backend_sync_terraform.py",
+        "test_aws_cluster_settings.py",
+        "test_aws_cluster_settings_executor.py",
         "test_aws_compute_plan_guardrails.py",
         "test_bcrypt_service_test_rounds.py",
         "test_bootstrap_bamtofastq.py",
@@ -427,6 +432,8 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_bootstrap_metadata.py",
         "test_cellxgene_image_digest.py",
         "test_cellxgene_image_service_aws.py",
+        "test_cluster_quota_demand.py",
+        "test_cluster_settings.py",
         "test_cluster_status.py",
         "test_component_queue_orchestrator.py",
         "test_component_toggle_service.py",
@@ -482,11 +489,13 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_migration_081.py",
         "test_migration_093.py",
         "test_migration_101.py",
+        "test_nextflow_pool_sizing.py",
         "test_notebook_execution.py",
         "test_notebook_exposure_containment.py",
         "test_notebook_gateway_port.py",
         "test_notebook_gcs_bucket.py",
         "test_notebook_image_service.py",
+        "test_notebook_pool_capacity.py",
         "test_owner_children.py",
         "test_packer_pins.py",
         "test_periodic_transactions.py",
@@ -498,6 +507,7 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_pipeline_monitor.py",
         "test_pipeline_monitor_custom.py",
         "test_pipeline_monitor_preemption.py",
+        "test_pipeline_oom_machine.py",
         "test_pipeline_output_service.py",
         "test_pipeline_output_visibility.py",
         "test_pipeline_reference_linkage.py",
