@@ -20,7 +20,6 @@ from app.services.audit_service import log_action
 from app.services.post_commit_events import defer_event
 from app.services.event_types import SESSION_IDLE
 from app.services.quota_service import QuotaService
-from app.services.machine_types import machine_type_capacity
 from app.services.session_bucket import _bucket_filter
 from app.adapters.models import TerminationResult
 from app.adapters.registry import get_notebook_adapter
@@ -67,19 +66,16 @@ class NotebookService:
         (Infrastructure > Components); the full ladder is always returned so the
         UI can show larger tiers as unavailable rather than hiding them.
         """
-        machine_type_value = await PlatformConfigService.get(session, INTERACTIVE_POOL_MACHINE_TYPE_KEY)
-        pool_machine_type = (
-            machine_type_value.strip()
-            if machine_type_value and machine_type_value.strip()
-            else DEFAULT_INTERACTIVE_POOL_MACHINE_TYPE
-        )
-        capacity = machine_type_capacity(pool_machine_type) or machine_type_capacity(
-            DEFAULT_INTERACTIVE_POOL_MACHINE_TYPE
-        )
-        # The default machine type is in the curated catalog, so the fallback is
-        # always defined. The literal here just keeps the type checker happy if
-        # the catalog and the default ever drift.
-        node_cpu, node_mem = capacity if capacity is not None else (4, 16)
+        from app.services import cluster_settings
+
+        active = await cluster_settings.active(session)
+        pool_machine_type = active.settings.interactive_machine_type
+        shape = active.interactive_shape()
+        if shape is None and active.provider == "gcp":
+            # GCP's long-standing rule: a name it cannot read is sized as the default pool.
+            shape = active.catalog.shape(DEFAULT_INTERACTIVE_POOL_MACHINE_TYPE)
+        # On AWS an unresolvable machine gets no capacity at all, never another machine's.
+        node_cpu, node_mem = (shape.cpu, shape.memory_gb) if shape is not None else (0, 0)
         profiles = [
             {
                 "name": name,

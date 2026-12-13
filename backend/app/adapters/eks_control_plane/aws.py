@@ -1,4 +1,4 @@
-"""Read-only EKS, CloudWatch Logs and IAM lookups for the AWS deploy guardrails (plans 04B, 04C).
+"""Read-only EKS, Auto Scaling, EC2, CloudWatch Logs and IAM lookups for the AWS deploy guardrails.
 
 The endpoint policy needs the live cluster (identity and endpoint settings) and whether the
 cluster's control-plane log group already exists; the role-path step needs whether a role or
@@ -97,3 +97,82 @@ def role_arn(name: str) -> str | None:
         if _missing(exc):
             return None
         raise
+
+
+def _asg_template_reference(group: dict) -> dict | None:
+    """The launch template (id and the exact version string) an Auto Scaling group launches from."""
+    direct = group.get("LaunchTemplate")
+    if direct and direct.get("LaunchTemplateId"):
+        return {"id": direct["LaunchTemplateId"], "version": str(direct.get("Version") or "$Default")}
+    mixed = ((group.get("MixedInstancesPolicy") or {}).get("LaunchTemplate") or {}).get(
+        "LaunchTemplateSpecification"
+    ) or {}
+    if mixed.get("LaunchTemplateId"):
+        return {"id": mixed["LaunchTemplateId"], "version": str(mixed.get("Version") or "$Default")}
+    return None
+
+
+def node_group_root_volume(cluster: str, nodegroup: str, region: str | None) -> dict:
+    """The root volume a managed node group's nodes launch with, as its Auto Scaling group defines it.
+
+    Follows the group to its Auto Scaling group, then to the exact launch template version that group
+    uses (directly or through a mixed-instances policy, never assuming the latest version), and reads
+    that version's mapping for the root device. When the mapping leaves the type to the AMI, the AMI's
+    own root mapping is read. Works for a group scaled to zero (no running node is needed).
+
+    Returns ``{"device_name", "volume_type", "volume_size", "delete_on_termination", "encrypted",
+    "kms_key_id", "source"}``; ``volume_type`` is None when neither defines it. Raises on any read
+    failure rather than guessing.
+    """
+    eks = _client("eks", region)
+    group = eks.describe_nodegroup(clusterName=cluster, nodegroupName=nodegroup)["nodegroup"]
+    asg_names = [asg["name"] for asg in (group.get("resources") or {}).get("autoScalingGroups") or []]
+    if not asg_names:
+        raise RuntimeError(f"node group {nodegroup} reports no Auto Scaling group")
+    groups = _client("autoscaling", region).describe_auto_scaling_groups(AutoScalingGroupNames=asg_names[:1])
+    found = (groups.get("AutoScalingGroups") or [None])[0]
+    reference = _asg_template_reference(found or {})
+    if reference is None:
+        raise RuntimeError(f"the Auto Scaling group of {nodegroup} has no launch template")
+    ec2 = _client("ec2", region)
+    versions = (
+        ec2.describe_launch_template_versions(LaunchTemplateId=reference["id"], Versions=[reference["version"]]).get(
+            "LaunchTemplateVersions"
+        )
+        or []
+    )
+    if not versions:
+        raise RuntimeError(f"launch template {reference['id']} version {reference['version']} was not found")
+    data = versions[0].get("LaunchTemplateData") or {}
+    image_id = data.get("ImageId")
+    image = None
+    root_device = None
+    if image_id:
+        images = ec2.describe_images(ImageIds=[image_id]).get("Images") or []
+        image = images[0] if images else None
+        root_device = (image or {}).get("RootDeviceName")
+    mappings = data.get("BlockDeviceMappings") or []
+    mapping = next((m for m in mappings if root_device and m.get("DeviceName") == root_device), None)
+    if mapping is None and len(mappings) == 1:
+        mapping = mappings[0]
+    ebs = (mapping or {}).get("Ebs") or {}
+    source = "launch_template"
+    volume_type = ebs.get("VolumeType")
+    if volume_type is None and image is not None:
+        image_root = next(
+            (m for m in image.get("BlockDeviceMappings") or [] if m.get("DeviceName") == root_device), None
+        )
+        volume_type = ((image_root or {}).get("Ebs") or {}).get("VolumeType")
+        source = "ami" if volume_type else source
+    return {
+        "device_name": (mapping or {}).get("DeviceName") or root_device,
+        "volume_type": volume_type,
+        "volume_size": ebs.get("VolumeSize"),
+        "delete_on_termination": ebs.get("DeleteOnTermination"),
+        "encrypted": ebs.get("Encrypted"),
+        "kms_key_id": ebs.get("KmsKeyId"),
+        "source": source,
+        "launch_template": reference,
+        # The instance metadata settings nodes launch with (IMDS tokens, hop limit, tags).
+        "metadata_options": data.get("MetadataOptions"),
+    }

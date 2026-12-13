@@ -1,4 +1,12 @@
+import type { components } from "../../../../../contracts/internal-api";
 import type { QuotaVerdict } from "./clusterQuotaVerdict";
+
+type Schemas = components["schemas"];
+
+/** The provider's configuration choices, as GET /cluster/config reports them. */
+export type ClusterCatalog = Schemas["ClusterCatalogResponse"];
+export type ClusterMachineChoice = Schemas["ClusterMachineOptionResponse"];
+export type MachineShape = Schemas["MachineShapeResponse"];
 
 /** What the infrastructure components page reads from the stack endpoints. */
 
@@ -82,10 +90,18 @@ export interface ClusterConfig {
   k8s_pipeline_max_nodes: number;
   k8s_pipeline_use_spot: boolean;
   k8s_pipeline_disk_size_gb: number;
-  k8s_pipeline_disk_type: string;
+  /** null while an existing pool's disk type has not been read (AWS); see unresolved_settings. */
+  k8s_pipeline_disk_type: string | null;
   k8s_interactive_machine_type: string;
   k8s_interactive_max_nodes: number;
   // What the CURRENT pool can build. Terraform reporting success and GKE reporting
   // RUNNING were both true of a pool with zero capacity; this is what tells them apart.
   pipeline_pool_quota?: QuotaVerdict | null;
+  cloud_provider?: Schemas["ClusterConfigResponse"]["cloud_provider"];
+  catalog?: ClusterCatalog | null;
+  unresolved_settings?: Schemas["ClusterConfigResponse"]["unresolved_settings"];
+  /** What a pipeline disk change does here: replace_pool, recycle_nodes or unsupported. */
+  pipeline_disk_change?: Schemas["ClusterConfigResponse"]["pipeline_disk_change"];
+  pipeline_machine_shape?: MachineShape | null;
+  interactive_machine_shape?: MachineShape | null;
 }

@@ -24,6 +24,7 @@ from app.models.project import Project
 from app.models.sample import Sample
 from app.schemas.pipeline_run import PipelineRunLaunchRequest
 from app.platform.nextflow_params import refuse_unlaunchable_parameters
+from app.services import cluster_settings
 from app.services.audit_service import log_action
 from app.services.event_types import PIPELINE_FAILED, PIPELINE_STARTED
 from app.services.launch_outcome import mark_submission_failed, record_submission_accepted
@@ -1151,6 +1152,8 @@ class PipelineRunService:
             work_dir=run.work_dir,
             resume_from_run_id=data.resume_from_run_id,
             input_files=tuple(s.external_id or str(s.id) for s in samples),
+            # Task limits and disk requests sized for this provider's configured pipelines pool.
+            pipeline_pool=await cluster_settings.pipeline_job_capacity(session),
         )
         try:
             job_result = await get_compute_adapter().submit_job(job_spec)

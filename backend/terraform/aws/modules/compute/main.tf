@@ -348,6 +348,47 @@ resource "aws_eks_node_group" "system" {
   ]
 }
 
+# The pipelines root disk, when the backend selects the template representation. Deliberately
+# minimal: the root block-device mapping and the instance metadata settings (and, through the
+# provider's default tags, the installation tag the app's CreateLaunchTemplate permission requires).
+# AMI, user data, instance type, security groups, network interfaces and instance profile stay unset,
+# so EKS keeps its managed AMI and bootstrap and attaches the cluster security group as it does
+# without a template. Metadata settings are explicit because EKS otherwise raises the hop limit to 2
+# for a custom template. A disk edit is a new template version, which EKS rolls the nodes onto.
+resource "aws_launch_template" "pipelines" {
+  count                  = var.pipeline_launch_template && var.pipeline_launch_template_override == null ? 1 : 0
+  name                   = "${local.cluster_name}-pipelines"
+  description            = "bioAF pipelines node root volume"
+  update_default_version = true
+
+  block_device_mappings {
+    device_name = var.pipeline_root_volume.device_name
+
+    ebs {
+      volume_size           = var.pipeline_disk_size_gb
+      volume_type           = var.pipeline_disk_type
+      delete_on_termination = tostring(var.pipeline_root_volume.delete_on_termination)
+      encrypted             = var.pipeline_root_volume.encrypted == null ? null : tostring(var.pipeline_root_volume.encrypted)
+      kms_key_id            = var.pipeline_root_volume.kms_key_id
+    }
+  }
+
+  metadata_options {
+    http_endpoint               = var.pipeline_metadata_options.http_endpoint
+    http_tokens                 = var.pipeline_metadata_options.http_tokens
+    http_put_response_hop_limit = var.pipeline_metadata_options.http_put_response_hop_limit
+    instance_metadata_tags      = var.pipeline_metadata_options.instance_metadata_tags
+  }
+}
+
+locals {
+  # The template the pipelines group uses: one attached outside bioAF (kept as it is), this
+  # module's own, or none (EKS's default template, with disk_size on the group).
+  pipeline_template = var.pipeline_launch_template_override != null ? var.pipeline_launch_template_override : (
+    var.pipeline_launch_template ? { id = aws_launch_template.pipelines[0].id, version = tostring(aws_launch_template.pipelines[0].latest_version) } : null
+  )
+}
+
 resource "aws_eks_node_group" "pipelines" {
   cluster_name    = aws_eks_cluster.this.name
   node_group_name = "bioaf-pipelines"
@@ -355,7 +396,16 @@ resource "aws_eks_node_group" "pipelines" {
   subnet_ids      = aws_subnet.public[*].id
   instance_types  = [var.pipeline_instance_type]
   capacity_type   = var.pipeline_use_spot ? "SPOT" : "ON_DEMAND"
-  disk_size       = 100
+  # EKS refuses a disk size on a group whose launch template carries the disk.
+  disk_size = local.pipeline_template == null ? var.pipeline_disk_size_gb : null
+
+  dynamic "launch_template" {
+    for_each = local.pipeline_template == null ? [] : [local.pipeline_template]
+    content {
+      id      = launch_template.value.id
+      version = launch_template.value.version
+    }
+  }
 
   scaling_config {
     min_size     = 0

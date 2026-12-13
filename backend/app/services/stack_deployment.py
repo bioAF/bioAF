@@ -136,6 +136,11 @@ async def _select_default_pool_zone(session: AsyncSession, compute_region: str |
     return await get_work_node_adapter().probe_zone_capacity(candidate_zones)
 
 
+# The pool names both compute modules (GKE node pools, EKS node groups) give the two workload pools.
+PIPELINE_POOL_NAME = "bioaf-pipelines"
+INTERACTIVE_POOL_NAME = "bioaf-interactive"
+
+
 async def get_cluster_status(session: AsyncSession) -> StackStatus:
     """Get the current stack and cluster status.
 
@@ -191,9 +196,10 @@ async def get_cluster_status(session: AsyncSession) -> StackStatus:
                 spot=pool.spot,
                 status=pool.status,
             )
-            if "pipeline" in pool.name:
+            # Exact names (both compute modules use them): bioaf-pipeline-head also contains "pipeline".
+            if pool.name == PIPELINE_POOL_NAME:
                 pipeline_pool = pool_info
-            elif "interactive" in pool.name:
+            elif pool.name == INTERACTIVE_POOL_NAME:
                 interactive_pool = pool_info
 
         # Fallback if pools not found

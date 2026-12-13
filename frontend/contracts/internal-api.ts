@@ -7324,7 +7324,11 @@ export interface paths {
         };
         /**
          * Get Cluster Config
-         * @description Return current cluster configuration from platform_config.
+         * @description Return the active cluster configuration and the provider's choices.
+         *
+         *     GCP reports its stored rows over the module defaults, as always. AWS reports what its cluster
+         *     runs for any field not yet configured through this endpoint, so rows Terraform never received
+         *     are not shown as the provider's configuration.
          */
         get: operations["get_cluster_config_api_v1_infrastructure_cluster_config_get"];
         put?: never;
@@ -10796,8 +10800,32 @@ export interface components {
             /** Skipped */
             skipped: number;
         };
+        /**
+         * ClusterCatalogResponse
+         * @description The provider's choices for the configuration form. Membership means bioAF supports the value,
+         *     not that the region has stock or quota for it.
+         */
+        ClusterCatalogResponse: {
+            /** Disk Types */
+            disk_types: components["schemas"]["ClusterDiskTypeOptionResponse"][];
+            /** Disk Unit */
+            disk_unit: string;
+            /** Interactive Machines */
+            interactive_machines: components["schemas"]["ClusterMachineOptionResponse"][];
+            /** Pipeline Machines */
+            pipeline_machines: components["schemas"]["ClusterMachineOptionResponse"][];
+            /** Provider */
+            provider: string;
+        };
         /** ClusterConfigResponse */
         ClusterConfigResponse: {
+            catalog?: components["schemas"]["ClusterCatalogResponse"] | null;
+            /**
+             * Cloud Provider
+             * @default gcp
+             */
+            cloud_provider: string;
+            interactive_machine_shape?: components["schemas"]["MachineShapeResponse"] | null;
             /** K8S Interactive Machine Type */
             k8s_interactive_machine_type: string;
             /** K8S Interactive Max Nodes */
@@ -10805,14 +10833,25 @@ export interface components {
             /** K8S Pipeline Disk Size Gb */
             k8s_pipeline_disk_size_gb: number;
             /** K8S Pipeline Disk Type */
-            k8s_pipeline_disk_type: string;
+            k8s_pipeline_disk_type: string | null;
             /** K8S Pipeline Machine Type */
             k8s_pipeline_machine_type: string;
             /** K8S Pipeline Max Nodes */
             k8s_pipeline_max_nodes: number;
             /** K8S Pipeline Use Spot */
             k8s_pipeline_use_spot: boolean;
+            /**
+             * Pipeline Disk Change
+             * @default replace_pool
+             */
+            pipeline_disk_change: string;
+            pipeline_machine_shape?: components["schemas"]["MachineShapeResponse"] | null;
             pipeline_pool_quota?: components["schemas"]["QuotaVerdictResponse"] | null;
+            /**
+             * Unresolved Settings
+             * @default []
+             */
+            unresolved_settings: string[];
         };
         /** ClusterConfigUpdate */
         ClusterConfigUpdate: {
@@ -10823,13 +10862,20 @@ export interface components {
             /** K8S Pipeline Disk Size Gb */
             k8s_pipeline_disk_size_gb?: number | null;
             /** K8S Pipeline Disk Type */
-            k8s_pipeline_disk_type?: ("pd-standard" | "pd-balanced" | "pd-ssd") | null;
+            k8s_pipeline_disk_type?: ("pd-standard" | "pd-balanced" | "pd-ssd" | "gp3" | "gp2") | null;
             /** K8S Pipeline Machine Type */
             k8s_pipeline_machine_type?: string | null;
             /** K8S Pipeline Max Nodes */
             k8s_pipeline_max_nodes?: number | null;
             /** K8S Pipeline Use Spot */
             k8s_pipeline_use_spot?: boolean | null;
+        };
+        /** ClusterDiskTypeOptionResponse */
+        ClusterDiskTypeOptionResponse: {
+            /** Label */
+            label: string;
+            /** Value */
+            value: string;
         };
         /** ClusterInfo */
         ClusterInfo: {
@@ -10841,6 +10887,24 @@ export interface components {
             pipeline_pool: components["schemas"]["NodePoolStatus"];
             /** Status */
             status: string;
+        };
+        /** ClusterMachineOptionResponse */
+        ClusterMachineOptionResponse: {
+            /** Cpu */
+            cpu: number;
+            /** Description */
+            description: string;
+            /** Label */
+            label: string;
+            /** Memory Gb */
+            memory_gb: number;
+            /**
+             * Recommended
+             * @default false
+             */
+            recommended: boolean;
+            /** Value */
+            value: string;
         };
         /** ClusteringDiff */
         ClusteringDiff: {
@@ -13671,6 +13735,13 @@ export interface components {
              * @default bearer
              */
             token_type: string;
+        };
+        /** MachineShapeResponse */
+        MachineShapeResponse: {
+            /** Cpu */
+            cpu: number;
+            /** Memory Gb */
+            memory_gb: number;
         };
         /** MachineTypeResponse */
         MachineTypeResponse: {

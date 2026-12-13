@@ -1,0 +1,1353 @@
+{
+ "changes": [
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"interactive/enabled\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/enabled",
+      "propagate_at_launch": false,
+      "value": "true"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/enabled",
+      "propagate_at_launch": false,
+      "value": "true"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"interactive/label\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/label/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "interactive"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/label/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "interactive"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"interactive/owned\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/bioaf-acme-c0ffee",
+      "propagate_at_launch": false,
+      "value": "owned"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/bioaf-acme-c0ffee",
+      "propagate_at_launch": false,
+      "value": "owned"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"interactive/taint\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/taint/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "interactive:NoSchedule"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/taint/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "interactive:NoSchedule"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipeline_head/enabled\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/enabled",
+      "propagate_at_launch": false,
+      "value": "true"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/enabled",
+      "propagate_at_launch": false,
+      "value": "true"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipeline_head/label\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/label/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "pipeline-head"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/label/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "pipeline-head"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipeline_head/owned\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/bioaf-acme-c0ffee",
+      "propagate_at_launch": false,
+      "value": "owned"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/bioaf-acme-c0ffee",
+      "propagate_at_launch": false,
+      "value": "owned"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipeline_head/taint\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/taint/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "pipeline-head:NoSchedule"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/taint/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "pipeline-head:NoSchedule"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "delete",
+    "create"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipelines/enabled\"]",
+   "after": {
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/enabled",
+      "propagate_at_launch": false,
+      "value": "true"
+     }
+    ]
+   },
+   "after_unknown": {
+    "autoscaling_group_name": true,
+    "id": true,
+    "tag": [
+     {}
+    ]
+   },
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipelines-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/enabled",
+      "propagate_at_launch": false,
+      "value": "true"
+     }
+    ]
+   },
+   "replace_paths": [
+    [
+     "autoscaling_group_name"
+    ]
+   ],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "delete",
+    "create"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipelines/label\"]",
+   "after": {
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/label/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "pipelines"
+     }
+    ]
+   },
+   "after_unknown": {
+    "autoscaling_group_name": true,
+    "id": true,
+    "tag": [
+     {}
+    ]
+   },
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipelines-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/label/bioaf.io/pool",
+      "propagate_at_launch": false,
+      "value": "pipelines"
+     }
+    ]
+   },
+   "replace_paths": [
+    [
+     "autoscaling_group_name"
+    ]
+   ],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "delete",
+    "create"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipelines/owned\"]",
+   "after": {
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/bioaf-acme-c0ffee",
+      "propagate_at_launch": false,
+      "value": "owned"
+     }
+    ]
+   },
+   "after_unknown": {
+    "autoscaling_group_name": true,
+    "id": true,
+    "tag": [
+     {}
+    ]
+   },
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipelines-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/bioaf-acme-c0ffee",
+      "propagate_at_launch": false,
+      "value": "owned"
+     }
+    ]
+   },
+   "replace_paths": [
+    [
+     "autoscaling_group_name"
+    ]
+   ],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_cloudwatch_log_group.control_plane",
+   "replace_paths": [],
+   "type": "aws_cloudwatch_log_group"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_access_entry.app[0]",
+   "replace_paths": [],
+   "type": "aws_eks_access_entry"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_access_policy_association.app_admin[0]",
+   "replace_paths": [],
+   "type": "aws_eks_access_policy_association"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_addon.coredns",
+   "replace_paths": [],
+   "type": "aws_eks_addon"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_addon.ebs_csi",
+   "replace_paths": [],
+   "type": "aws_eks_addon"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_addon.kube_proxy",
+   "replace_paths": [],
+   "type": "aws_eks_addon"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_addon.vpc_cni",
+   "replace_paths": [],
+   "type": "aws_eks_addon"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_cluster.this",
+   "replace_paths": [],
+   "type": "aws_eks_cluster"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_node_group.interactive",
+   "after": {
+    "ami_type": "harness-aws_eks_node_group-interactive-ami_type",
+    "arn": "arn:aws:iam::123456789012:harness/aws_eks_node_group-interactive-arn",
+    "capacity_type": "ON_DEMAND",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "disk_size": 100,
+    "force_update_version": null,
+    "id": "harness-aws_eks_node_group-interactive-id",
+    "instance_types": [
+     "m5.2xlarge"
+    ],
+    "labels": {
+     "bioaf.io/pool": "interactive"
+    },
+    "launch_template": [],
+    "node_group_name": "bioaf-interactive",
+    "node_group_name_prefix": "harness-aws_eks_node_group-interactive-node_group_name_prefix",
+    "node_repair_config": [
+     {
+      "enabled": null
+     }
+    ],
+    "node_role_arn": "arn:aws:iam::123456789012:harness/aws_iam_role-node-arn",
+    "release_version": "harness-aws_eks_node_group-interactive-release_version",
+    "remote_access": [],
+    "resources": [
+     {
+      "autoscaling_groups": [
+       {
+        "name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name"
+       }
+      ],
+      "remote_access_security_group_id": "harness-aws_eks_node_group-interactive-resources-remote_access_security_group_id"
+     }
+    ],
+    "scaling_config": [
+     {
+      "desired_size": 0,
+      "max_size": 5,
+      "min_size": 0
+     }
+    ],
+    "status": "harness-aws_eks_node_group-interactive-status",
+    "subnet_ids": [
+     "harness-aws_subnet-public-id"
+    ],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "taint": [
+     {
+      "effect": "NO_SCHEDULE",
+      "key": "bioaf.io/pool",
+      "value": "interactive"
+     }
+    ],
+    "timeouts": null,
+    "update_config": [
+     {
+      "max_unavailable": null,
+      "max_unavailable_percentage": null
+     }
+    ],
+    "version": "harness-aws_eks_node_group-interactive-version"
+   },
+   "after_unknown": {},
+   "before": {
+    "ami_type": "harness-aws_eks_node_group-interactive-ami_type",
+    "arn": "arn:aws:iam::123456789012:harness/aws_eks_node_group-interactive-arn",
+    "capacity_type": "ON_DEMAND",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "disk_size": 100,
+    "force_update_version": null,
+    "id": "harness-aws_eks_node_group-interactive-id",
+    "instance_types": [
+     "m5.2xlarge"
+    ],
+    "labels": {
+     "bioaf.io/pool": "interactive"
+    },
+    "launch_template": [],
+    "node_group_name": "bioaf-interactive",
+    "node_group_name_prefix": "harness-aws_eks_node_group-interactive-node_group_name_prefix",
+    "node_repair_config": [
+     {
+      "enabled": null
+     }
+    ],
+    "node_role_arn": "arn:aws:iam::123456789012:harness/aws_iam_role-node-arn",
+    "release_version": "harness-aws_eks_node_group-interactive-release_version",
+    "remote_access": [],
+    "resources": [
+     {
+      "autoscaling_groups": [
+       {
+        "name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name"
+       }
+      ],
+      "remote_access_security_group_id": "harness-aws_eks_node_group-interactive-resources-remote_access_security_group_id"
+     }
+    ],
+    "scaling_config": [
+     {
+      "desired_size": 0,
+      "max_size": 5,
+      "min_size": 0
+     }
+    ],
+    "status": "harness-aws_eks_node_group-interactive-status",
+    "subnet_ids": [
+     "harness-aws_subnet-public-id"
+    ],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "taint": [
+     {
+      "effect": "NO_SCHEDULE",
+      "key": "bioaf.io/pool",
+      "value": "interactive"
+     }
+    ],
+    "timeouts": null,
+    "update_config": [
+     {
+      "max_unavailable": null,
+      "max_unavailable_percentage": null
+     }
+    ],
+    "version": "harness-aws_eks_node_group-interactive-version"
+   },
+   "replace_paths": [],
+   "type": "aws_eks_node_group"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_node_group.pipeline_head",
+   "after": {
+    "ami_type": "harness-aws_eks_node_group-pipeline_head-ami_type",
+    "arn": "arn:aws:iam::123456789012:harness/aws_eks_node_group-pipeline_head-arn",
+    "capacity_type": "ON_DEMAND",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "disk_size": 30,
+    "force_update_version": null,
+    "id": "harness-aws_eks_node_group-pipeline_head-id",
+    "instance_types": [
+     "t3.large"
+    ],
+    "labels": {
+     "bioaf.io/pool": "pipeline-head"
+    },
+    "launch_template": [],
+    "node_group_name": "bioaf-pipeline-head",
+    "node_group_name_prefix": "harness-aws_eks_node_group-pipeline_head-node_group_name_prefix",
+    "node_repair_config": [
+     {
+      "enabled": null
+     }
+    ],
+    "node_role_arn": "arn:aws:iam::123456789012:harness/aws_iam_role-node-arn",
+    "release_version": "harness-aws_eks_node_group-pipeline_head-release_version",
+    "remote_access": [],
+    "resources": [
+     {
+      "autoscaling_groups": [
+       {
+        "name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name"
+       }
+      ],
+      "remote_access_security_group_id": "harness-aws_eks_node_group-pipeline_head-resources-remote_access_security_group_id"
+     }
+    ],
+    "scaling_config": [
+     {
+      "desired_size": 0,
+      "max_size": 5,
+      "min_size": 0
+     }
+    ],
+    "status": "harness-aws_eks_node_group-pipeline_head-status",
+    "subnet_ids": [
+     "harness-aws_subnet-public-id"
+    ],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "taint": [
+     {
+      "effect": "NO_SCHEDULE",
+      "key": "bioaf.io/pool",
+      "value": "pipeline-head"
+     }
+    ],
+    "timeouts": null,
+    "update_config": [
+     {
+      "max_unavailable": null,
+      "max_unavailable_percentage": null
+     }
+    ],
+    "version": "harness-aws_eks_node_group-pipeline_head-version"
+   },
+   "after_unknown": {},
+   "before": {
+    "ami_type": "harness-aws_eks_node_group-pipeline_head-ami_type",
+    "arn": "arn:aws:iam::123456789012:harness/aws_eks_node_group-pipeline_head-arn",
+    "capacity_type": "ON_DEMAND",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "disk_size": 30,
+    "force_update_version": null,
+    "id": "harness-aws_eks_node_group-pipeline_head-id",
+    "instance_types": [
+     "t3.large"
+    ],
+    "labels": {
+     "bioaf.io/pool": "pipeline-head"
+    },
+    "launch_template": [],
+    "node_group_name": "bioaf-pipeline-head",
+    "node_group_name_prefix": "harness-aws_eks_node_group-pipeline_head-node_group_name_prefix",
+    "node_repair_config": [
+     {
+      "enabled": null
+     }
+    ],
+    "node_role_arn": "arn:aws:iam::123456789012:harness/aws_iam_role-node-arn",
+    "release_version": "harness-aws_eks_node_group-pipeline_head-release_version",
+    "remote_access": [],
+    "resources": [
+     {
+      "autoscaling_groups": [
+       {
+        "name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name"
+       }
+      ],
+      "remote_access_security_group_id": "harness-aws_eks_node_group-pipeline_head-resources-remote_access_security_group_id"
+     }
+    ],
+    "scaling_config": [
+     {
+      "desired_size": 0,
+      "max_size": 5,
+      "min_size": 0
+     }
+    ],
+    "status": "harness-aws_eks_node_group-pipeline_head-status",
+    "subnet_ids": [
+     "harness-aws_subnet-public-id"
+    ],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "taint": [
+     {
+      "effect": "NO_SCHEDULE",
+      "key": "bioaf.io/pool",
+      "value": "pipeline-head"
+     }
+    ],
+    "timeouts": null,
+    "update_config": [
+     {
+      "max_unavailable": null,
+      "max_unavailable_percentage": null
+     }
+    ],
+    "version": "harness-aws_eks_node_group-pipeline_head-version"
+   },
+   "replace_paths": [],
+   "type": "aws_eks_node_group"
+  },
+  {
+   "actions": [
+    "delete",
+    "create"
+   ],
+   "address": "aws_eks_node_group.pipelines",
+   "after": {
+    "capacity_type": "SPOT",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "force_update_version": null,
+    "instance_types": [
+     "r5.4xlarge"
+    ],
+    "labels": {
+     "bioaf.io/pool": "pipelines"
+    },
+    "launch_template": [
+     {}
+    ],
+    "node_group_name": "bioaf-pipelines",
+    "node_role_arn": "arn:aws:iam::123456789012:harness/aws_iam_role-node-arn",
+    "remote_access": [],
+    "scaling_config": [
+     {
+      "desired_size": 0,
+      "max_size": 20,
+      "min_size": 0
+     }
+    ],
+    "subnet_ids": [
+     "harness-aws_subnet-public-id"
+    ],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "taint": [],
+    "timeouts": null
+   },
+   "after_unknown": {
+    "ami_type": true,
+    "arn": true,
+    "disk_size": true,
+    "id": true,
+    "instance_types": [
+     false
+    ],
+    "labels": {},
+    "launch_template": [
+     {
+      "id": true,
+      "name": true,
+      "version": true
+     }
+    ],
+    "node_group_name_prefix": true,
+    "node_repair_config": true,
+    "release_version": true,
+    "remote_access": [],
+    "resources": true,
+    "scaling_config": [
+     {}
+    ],
+    "status": true,
+    "subnet_ids": [
+     false
+    ],
+    "tags_all": {},
+    "taint": [],
+    "update_config": true,
+    "version": true
+   },
+   "before": {
+    "ami_type": "harness-aws_eks_node_group-pipelines-ami_type",
+    "arn": "arn:aws:iam::123456789012:harness/aws_eks_node_group-pipelines-arn",
+    "capacity_type": "SPOT",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "disk_size": 100,
+    "force_update_version": null,
+    "id": "harness-aws_eks_node_group-pipelines-id",
+    "instance_types": [
+     "r5.4xlarge"
+    ],
+    "labels": {
+     "bioaf.io/pool": "pipelines"
+    },
+    "launch_template": [],
+    "node_group_name": "bioaf-pipelines",
+    "node_group_name_prefix": "harness-aws_eks_node_group-pipelines-node_group_name_prefix",
+    "node_repair_config": [
+     {
+      "enabled": null
+     }
+    ],
+    "node_role_arn": "arn:aws:iam::123456789012:harness/aws_iam_role-node-arn",
+    "release_version": "harness-aws_eks_node_group-pipelines-release_version",
+    "remote_access": [],
+    "resources": [
+     {
+      "autoscaling_groups": [
+       {
+        "name": "harness-aws_eks_node_group-pipelines-resources-autoscaling_groups-name"
+       }
+      ],
+      "remote_access_security_group_id": "harness-aws_eks_node_group-pipelines-resources-remote_access_security_group_id"
+     }
+    ],
+    "scaling_config": [
+     {
+      "desired_size": 0,
+      "max_size": 20,
+      "min_size": 0
+     }
+    ],
+    "status": "harness-aws_eks_node_group-pipelines-status",
+    "subnet_ids": [
+     "harness-aws_subnet-public-id"
+    ],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "taint": [],
+    "timeouts": null,
+    "update_config": [
+     {
+      "max_unavailable": null,
+      "max_unavailable_percentage": null
+     }
+    ],
+    "version": "harness-aws_eks_node_group-pipelines-version"
+   },
+   "replace_paths": [
+    [
+     "launch_template",
+     0,
+     "id"
+    ]
+   ],
+   "type": "aws_eks_node_group"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_eks_node_group.system",
+   "after": {
+    "ami_type": "harness-aws_eks_node_group-system-ami_type",
+    "arn": "arn:aws:iam::123456789012:harness/aws_eks_node_group-system-arn",
+    "capacity_type": "ON_DEMAND",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "disk_size": 30,
+    "force_update_version": null,
+    "id": "harness-aws_eks_node_group-system-id",
+    "instance_types": [
+     "t3.large"
+    ],
+    "labels": {
+     "bioaf.io/pool": "system"
+    },
+    "launch_template": [],
+    "node_group_name": "bioaf-system",
+    "node_group_name_prefix": "harness-aws_eks_node_group-system-node_group_name_prefix",
+    "node_repair_config": [
+     {
+      "enabled": null
+     }
+    ],
+    "node_role_arn": "arn:aws:iam::123456789012:harness/aws_iam_role-node-arn",
+    "release_version": "harness-aws_eks_node_group-system-release_version",
+    "remote_access": [],
+    "resources": [
+     {
+      "autoscaling_groups": [
+       {
+        "name": "harness-aws_eks_node_group-system-resources-autoscaling_groups-name"
+       }
+      ],
+      "remote_access_security_group_id": "harness-aws_eks_node_group-system-resources-remote_access_security_group_id"
+     }
+    ],
+    "scaling_config": [
+     {
+      "desired_size": 1,
+      "max_size": 2,
+      "min_size": 1
+     }
+    ],
+    "status": "harness-aws_eks_node_group-system-status",
+    "subnet_ids": [
+     "harness-aws_subnet-public-id"
+    ],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "taint": [],
+    "timeouts": null,
+    "update_config": [
+     {
+      "max_unavailable": null,
+      "max_unavailable_percentage": null
+     }
+    ],
+    "version": "harness-aws_eks_node_group-system-version"
+   },
+   "after_unknown": {},
+   "before": {
+    "ami_type": "harness-aws_eks_node_group-system-ami_type",
+    "arn": "arn:aws:iam::123456789012:harness/aws_eks_node_group-system-arn",
+    "capacity_type": "ON_DEMAND",
+    "cluster_name": "bioaf-acme-c0ffee",
+    "disk_size": 30,
+    "force_update_version": null,
+    "id": "harness-aws_eks_node_group-system-id",
+    "instance_types": [
+     "t3.large"
+    ],
+    "labels": {
+     "bioaf.io/pool": "system"
+    },
+    "launch_template": [],
+    "node_group_name": "bioaf-system",
+    "node_group_name_prefix": "harness-aws_eks_node_group-system-node_group_name_prefix",
+    "node_repair_config": [
+     {
+      "enabled": null
+     }
+    ],
+    "node_role_arn": "arn:aws:iam::123456789012:harness/aws_iam_role-node-arn",
+    "release_version": "harness-aws_eks_node_group-system-release_version",
+    "remote_access": [],
+    "resources": [
+     {
+      "autoscaling_groups": [
+       {
+        "name": "harness-aws_eks_node_group-system-resources-autoscaling_groups-name"
+       }
+      ],
+      "remote_access_security_group_id": "harness-aws_eks_node_group-system-resources-remote_access_security_group_id"
+     }
+    ],
+    "scaling_config": [
+     {
+      "desired_size": 1,
+      "max_size": 2,
+      "min_size": 1
+     }
+    ],
+    "status": "harness-aws_eks_node_group-system-status",
+    "subnet_ids": [
+     "harness-aws_subnet-public-id"
+    ],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "taint": [],
+    "timeouts": null,
+    "update_config": [
+     {
+      "max_unavailable": null,
+      "max_unavailable_percentage": null
+     }
+    ],
+    "version": "harness-aws_eks_node_group-system-version"
+   },
+   "replace_paths": [],
+   "type": "aws_eks_node_group"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_instance_profile.work_node",
+   "replace_paths": [],
+   "type": "aws_iam_instance_profile"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_openid_connect_provider.oidc",
+   "replace_paths": [],
+   "type": "aws_iam_openid_connect_provider"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role.cluster",
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role.cluster_autoscaler",
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role.ebs_csi",
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role.node",
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role.runner[\"cellxgene\"]",
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role.runner[\"notebook\"]",
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role.runner[\"pipeline\"]",
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role.work_node",
+   "replace_paths": [],
+   "type": "aws_iam_role"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.cluster",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.cluster_autoscaler",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.ebs_csi",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.node_cni",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.node_ecr",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.node_eks_worker",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.node_s3",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.runner_s3[\"cellxgene\"]",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.runner_s3[\"notebook\"]",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.runner_s3[\"pipeline\"]",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_iam_role_policy_attachment.work_node_s3",
+   "replace_paths": [],
+   "type": "aws_iam_role_policy_attachment"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_internet_gateway.this",
+   "replace_paths": [],
+   "type": "aws_internet_gateway"
+  },
+  {
+   "actions": [
+    "create"
+   ],
+   "address": "aws_launch_template.pipelines[0]",
+   "after": {
+    "block_device_mappings": [
+     {
+      "device_name": "/dev/xvda",
+      "ebs": [
+       {
+        "delete_on_termination": "true",
+        "encrypted": null,
+        "kms_key_id": null,
+        "snapshot_id": null,
+        "volume_size": 200,
+        "volume_type": "gp2"
+       }
+      ],
+      "no_device": null,
+      "virtual_name": null
+     }
+    ],
+    "capacity_reservation_specification": [],
+    "cpu_options": [],
+    "credit_specification": [],
+    "description": "bioAF pipelines node root volume",
+    "disable_api_stop": null,
+    "disable_api_termination": null,
+    "ebs_optimized": null,
+    "elastic_gpu_specifications": [],
+    "elastic_inference_accelerator": [],
+    "enclave_options": [],
+    "hibernation_options": [],
+    "iam_instance_profile": [],
+    "image_id": null,
+    "instance_initiated_shutdown_behavior": null,
+    "instance_market_options": [],
+    "instance_requirements": [],
+    "instance_type": null,
+    "kernel_id": null,
+    "key_name": null,
+    "license_specification": [],
+    "maintenance_options": [],
+    "metadata_options": [
+     {
+      "http_endpoint": "enabled",
+      "http_put_response_hop_limit": 1,
+      "http_tokens": "required",
+      "instance_metadata_tags": "disabled"
+     }
+    ],
+    "monitoring": [],
+    "name": "bioaf-acme-c0ffee-pipelines",
+    "network_interfaces": [],
+    "placement": [],
+    "private_dns_name_options": [],
+    "ram_disk_id": null,
+    "security_group_names": null,
+    "tag_specifications": [],
+    "tags": null,
+    "tags_all": {
+     "bioaf:installation": "123456789012-us-east-1"
+    },
+    "update_default_version": true,
+    "user_data": null,
+    "vpc_security_group_ids": null
+   },
+   "after_unknown": {
+    "arn": true,
+    "block_device_mappings": [
+     {
+      "ebs": [
+       {
+        "iops": true,
+        "throughput": true,
+        "volume_initialization_rate": true
+       }
+      ]
+     }
+    ],
+    "capacity_reservation_specification": [],
+    "cpu_options": [],
+    "credit_specification": [],
+    "default_version": true,
+    "elastic_gpu_specifications": [],
+    "elastic_inference_accelerator": [],
+    "enclave_options": [],
+    "hibernation_options": [],
+    "iam_instance_profile": [],
+    "id": true,
+    "instance_market_options": [],
+    "instance_requirements": [],
+    "latest_version": true,
+    "license_specification": [],
+    "maintenance_options": [],
+    "metadata_options": [
+     {
+      "http_protocol_ipv6": true
+     }
+    ],
+    "monitoring": [],
+    "name_prefix": true,
+    "network_interfaces": [],
+    "placement": [],
+    "private_dns_name_options": [],
+    "tag_specifications": [],
+    "tags_all": {}
+   },
+   "before": null,
+   "replace_paths": [],
+   "type": "aws_launch_template"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_route_table.public",
+   "replace_paths": [],
+   "type": "aws_route_table"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_route_table_association.public[0]",
+   "replace_paths": [],
+   "type": "aws_route_table_association"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_route_table_association.public[1]",
+   "replace_paths": [],
+   "type": "aws_route_table_association"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_security_group.work_node",
+   "replace_paths": [],
+   "type": "aws_security_group"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_subnet.public[0]",
+   "replace_paths": [],
+   "type": "aws_subnet"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_subnet.public[1]",
+   "replace_paths": [],
+   "type": "aws_subnet"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_vpc.this",
+   "replace_paths": [],
+   "type": "aws_vpc"
+  }
+ ],
+ "existing_state": "legacy",
+ "legacy_ref": "951415e6",
+ "module_digest": "28b8357428118b3b9922173293ee5db39bc25ec69512706fd676ff2825953187",
+ "provider_selections": {
+  "registry.terraform.io/hashicorp/aws": "5.100.0",
+  "registry.terraform.io/hashicorp/tls": "4.4.2"
+ },
+ "roundtrip": false,
+ "scenario": "legacy_adopt_size_keeps_gp2",
+ "settings": {
+  "interactive_instance_type": "m5.2xlarge",
+  "interactive_max_nodes": 5,
+  "pipeline_disk_size_gb": 200,
+  "pipeline_disk_type": "gp2",
+  "pipeline_instance_type": "r5.4xlarge",
+  "pipeline_launch_template": true,
+  "pipeline_max_nodes": 20,
+  "pipeline_use_spot": true
+ },
+ "terraform_version": "1.17.2"
+}

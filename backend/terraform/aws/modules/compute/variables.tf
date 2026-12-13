@@ -69,6 +69,73 @@ variable "pipeline_use_spot" {
   description = "Whether the pipelines node group uses Spot capacity (task pods, cheap + preemptible)."
 }
 
+# --- Pipelines node disk (the AWS counterparts of k8s_pipeline_disk_size_gb / _disk_type) ---
+#
+# The backend decides the representation per installation and passes it explicitly: a fresh group
+# and one whose operator edited its disk use the managed launch template below; a group created
+# before that template existed keeps EKS's own (disk_size on the group) until its disk is edited,
+# because adopting a template replaces the group. The defaults are the safe legacy shape, so a plan
+# that sends no settings never replaces an existing group.
+
+variable "pipeline_launch_template" {
+  type        = bool
+  default     = false
+  description = "Whether the pipelines node group uses the module's launch template for its root disk. Adopting it on an existing group replaces the group; the backend sets it for fresh groups and explicit disk edits only."
+}
+
+variable "pipeline_disk_size_gb" {
+  type        = number
+  default     = 100
+  description = "Root (boot and ephemeral) volume size of each pipelines node, in GiB."
+
+  validation {
+    condition     = var.pipeline_disk_size_gb >= 1 && floor(var.pipeline_disk_size_gb) == var.pipeline_disk_size_gb
+    error_message = "The pipelines disk size must be a whole number of GiB."
+  }
+}
+
+variable "pipeline_disk_type" {
+  type        = string
+  default     = "gp3"
+  description = "EBS volume type of each pipelines node's root volume when the launch template is used. The application offers gp2 and gp3; other root-capable types an existing template already uses are preserved."
+
+  validation {
+    condition     = contains(["gp2", "gp3", "io1", "io2", "standard"], var.pipeline_disk_type)
+    error_message = "The pipelines disk type must be an EBS root volume type (gp2, gp3, io1, io2 or standard)."
+  }
+}
+
+variable "pipeline_metadata_options" {
+  type = object({
+    http_endpoint               = optional(string, "enabled")
+    http_tokens                 = optional(string, "required")
+    http_put_response_hop_limit = optional(number, 1)
+    instance_metadata_tags      = optional(string, "disabled")
+  })
+  default     = {}
+  description = "Instance metadata settings of the pipelines launch template. Explicit because EKS gives a group with a custom template a hop limit of 2 when the template leaves them unset, which lets ordinary pods reach the node's credentials. The defaults are EKS's own settings for a group without a template; the backend passes an adopting group's observed settings."
+}
+
+variable "pipeline_launch_template_override" {
+  type = object({
+    id      = string
+    version = string
+  })
+  default     = null
+  description = "A launch template the pipelines group already uses that this module did not create (attached outside bioAF). The backend passes it back unchanged so unrelated plans keep it rather than replacing the group; it is never created or edited here."
+}
+
+variable "pipeline_root_volume" {
+  type = object({
+    device_name           = optional(string, "/dev/xvda")
+    delete_on_termination = optional(bool, true)
+    encrypted             = optional(bool)
+    kms_key_id            = optional(string)
+  })
+  default     = {}
+  description = "Root-volume facts carried into the launch template when a group adopts it: the device the AMI boots from, and the deletion and encryption settings the previous template set explicitly (unset: the account's EBS defaults apply, as before)."
+}
+
 variable "pipeline_head_instance_type" {
   type        = string
   default     = "t3.large"

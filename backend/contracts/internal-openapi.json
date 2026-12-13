@@ -3282,8 +3282,76 @@
         "title": "CleanupAllResponse",
         "type": "object"
       },
+      "ClusterCatalogResponse": {
+        "description": "The provider's choices for the configuration form. Membership means bioAF supports the value,\nnot that the region has stock or quota for it.",
+        "properties": {
+          "disk_types": {
+            "items": {
+              "$ref": "#/components/schemas/ClusterDiskTypeOptionResponse"
+            },
+            "title": "Disk Types",
+            "type": "array"
+          },
+          "disk_unit": {
+            "title": "Disk Unit",
+            "type": "string"
+          },
+          "interactive_machines": {
+            "items": {
+              "$ref": "#/components/schemas/ClusterMachineOptionResponse"
+            },
+            "title": "Interactive Machines",
+            "type": "array"
+          },
+          "pipeline_machines": {
+            "items": {
+              "$ref": "#/components/schemas/ClusterMachineOptionResponse"
+            },
+            "title": "Pipeline Machines",
+            "type": "array"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "pipeline_machines",
+          "interactive_machines",
+          "disk_types",
+          "disk_unit"
+        ],
+        "title": "ClusterCatalogResponse",
+        "type": "object"
+      },
       "ClusterConfigResponse": {
         "properties": {
+          "catalog": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClusterCatalogResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cloud_provider": {
+            "default": "gcp",
+            "title": "Cloud Provider",
+            "type": "string"
+          },
+          "interactive_machine_shape": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MachineShapeResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "k8s_interactive_machine_type": {
             "title": "K8S Interactive Machine Type",
             "type": "string"
@@ -3297,8 +3365,15 @@
             "type": "integer"
           },
           "k8s_pipeline_disk_type": {
-            "title": "K8S Pipeline Disk Type",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "K8S Pipeline Disk Type"
           },
           "k8s_pipeline_machine_type": {
             "title": "K8S Pipeline Machine Type",
@@ -3312,6 +3387,21 @@
             "title": "K8S Pipeline Use Spot",
             "type": "boolean"
           },
+          "pipeline_disk_change": {
+            "default": "replace_pool",
+            "title": "Pipeline Disk Change",
+            "type": "string"
+          },
+          "pipeline_machine_shape": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MachineShapeResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pipeline_pool_quota": {
             "anyOf": [
               {
@@ -3321,6 +3411,14 @@
                 "type": "null"
               }
             ]
+          },
+          "unresolved_settings": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Settings",
+            "type": "array"
           }
         },
         "required": [
@@ -3378,7 +3476,9 @@
                 "enum": [
                   "pd-standard",
                   "pd-balanced",
-                  "pd-ssd"
+                  "pd-ssd",
+                  "gp3",
+                  "gp2"
                 ],
                 "type": "string"
               },
@@ -3425,6 +3525,24 @@
         "title": "ClusterConfigUpdate",
         "type": "object"
       },
+      "ClusterDiskTypeOptionResponse": {
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "label"
+        ],
+        "title": "ClusterDiskTypeOptionResponse",
+        "type": "object"
+      },
       "ClusterInfo": {
         "properties": {
           "cluster_name": {
@@ -3461,6 +3579,44 @@
           "interactive_pool"
         ],
         "title": "ClusterInfo",
+        "type": "object"
+      },
+      "ClusterMachineOptionResponse": {
+        "properties": {
+          "cpu": {
+            "title": "Cpu",
+            "type": "integer"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "memory_gb": {
+            "title": "Memory Gb",
+            "type": "integer"
+          },
+          "recommended": {
+            "default": false,
+            "title": "Recommended",
+            "type": "boolean"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "label",
+          "description",
+          "cpu",
+          "memory_gb"
+        ],
+        "title": "ClusterMachineOptionResponse",
         "type": "object"
       },
       "ClusteringDiff": {
@@ -12147,6 +12303,24 @@
           "access_token"
         ],
         "title": "LoginResponse",
+        "type": "object"
+      },
+      "MachineShapeResponse": {
+        "properties": {
+          "cpu": {
+            "title": "Cpu",
+            "type": "integer"
+          },
+          "memory_gb": {
+            "title": "Memory Gb",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cpu",
+          "memory_gb"
+        ],
+        "title": "MachineShapeResponse",
         "type": "object"
       },
       "MachineTypeResponse": {
@@ -50677,7 +50851,7 @@
     },
     "/api/v1/infrastructure/cluster/config": {
       "get": {
-        "description": "Return current cluster configuration from platform_config.",
+        "description": "Return the active cluster configuration and the provider's choices.\n\nGCP reports its stored rows over the module defaults, as always. AWS reports what its cluster\nruns for any field not yet configured through this endpoint, so rows Terraform never received\nare not shown as the provider's configuration.",
         "operationId": "get_cluster_config_api_v1_infrastructure_cluster_config_get",
         "responses": {
           "200": {

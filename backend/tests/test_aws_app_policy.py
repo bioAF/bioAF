@@ -324,6 +324,26 @@ def test_a_launch_without_the_ownership_tag_or_into_another_network_is_refused(a
     assert not allowed(app, Request("ec2:RunInstances", f"arn:aws:ec2:{R}::image/ami-x", {"ec2:Owner": "099720109477"}))
 
 
+def test_eks_can_validate_a_node_group_launch_through_an_installation_owned_template(app):
+    """EKS authorizes RunInstances as the caller, untagged, with the template (seen live). The
+    template must be this installation's; the instance-side resources are then allowed."""
+    via_template = {"ec2:LaunchTemplate": f"{EC2}:launch-template/lt-1", "ec2:IsLaunchTemplateResource": "true"}
+    assert allowed(app, Request("ec2:RunInstances", f"{EC2}:launch-template/lt-1", OWNED))
+    for resource in ("instance/*", "volume/*", "network-interface/*", "security-group/sg-eks"):
+        assert allowed(app, Request("ec2:RunInstances", f"{EC2}:{resource}", via_template))
+    assert allowed(
+        app, Request("ec2:RunInstances", f"arn:aws:ec2:{R}::image/ami-eks", {**via_template, "ec2:Owner": "amazon"})
+    )
+
+
+def test_a_launch_through_another_template_is_refused(app):
+    assert not allowed(app, Request("ec2:RunInstances", f"{EC2}:launch-template/lt-foreign"))
+    other_account = {"ec2:LaunchTemplate": "arn:aws:ec2:us-west-1:999999999999:launch-template/lt-x"}
+    assert not allowed(app, Request("ec2:RunInstances", f"{EC2}:instance/*", other_account))
+    # Without a template, an untagged launch is still refused.
+    assert not allowed(app, Request("ec2:RunInstances", f"{EC2}:security-group/sg-eks"))
+
+
 def test_only_owned_instances_are_terminated(app):
     assert allowed(app, Request("ec2:TerminateInstances", f"{EC2}:instance/i-1", OWNED))
     assert not allowed(app, Request("ec2:TerminateInstances", f"{EC2}:instance/i-2"))

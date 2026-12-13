@@ -311,6 +311,27 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_aws_cluster_settings.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
+  "test_aws_cluster_settings_executor.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
+  "test_aws_compute_plan_fixtures.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_aws_compute_plan_guardrails.py": {
    "category": "single_connection",
    "evidence": [
@@ -795,6 +816,21 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cluster_catalog.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_cluster_config_api.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_cluster_quota.py": {
    "category": "no_database",
    "evidence": [],
@@ -810,10 +846,26 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_cluster_quota_demand.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_cluster_quota_reader.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_cluster_settings.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_cluster_status.py": {
    "category": "single_connection",
@@ -822,6 +874,16 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_cluster_status_pools.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_cluster_transport_probe.py": {
    "category": "real_commit",
@@ -1460,6 +1522,11 @@
    "route": "rollback_candidate"
   },
   "test_eks_endpoint_policy.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_eks_node_group_root_volume.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -3628,6 +3695,14 @@
    "evidence": [],
    "route": "none"
   },
+  "test_nextflow_pool_sizing.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_nextflow_profile_and_defaults.py": {
    "category": "no_database",
    "evidence": [],
@@ -3833,6 +3908,14 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_notebook_pool_capacity.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_notebook_protected_launch.py": {
    "category": "real_commit",
@@ -4215,6 +4298,14 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_pipeline_oom_machine.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_pipeline_output_service.py": {
    "category": "single_connection",

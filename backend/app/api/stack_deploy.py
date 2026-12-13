@@ -33,7 +33,7 @@ from app.services.cluster_quota_service import ClusterQuotaService
 from app.services.component_service import KUBERNETES_COMPONENTS, ComponentService
 from app.services.terraform_cloud import AwsTerraformCloud, GcpTerraformCloud, get_terraform_cloud
 from app.services.notebook_image_service import cancel_build
-from app.services import infra_update_service
+from app.services import cluster_settings, infra_update_service
 from app.services import infrastructure_operations as ops
 from app.services.stack_deployment import (
     StackStatus,
@@ -171,18 +171,60 @@ class QuotaVerdictResponse(BaseModel):
     message: str = ""
 
 
+class ClusterMachineOptionResponse(BaseModel):
+    value: str
+    label: str
+    description: str
+    recommended: bool = False
+    cpu: int
+    memory_gb: int
+
+
+class ClusterDiskTypeOptionResponse(BaseModel):
+    value: str
+    label: str
+
+
+class ClusterCatalogResponse(BaseModel):
+    """The provider's choices for the configuration form. Membership means bioAF supports the value,
+    not that the region has stock or quota for it."""
+
+    provider: str
+    pipeline_machines: list[ClusterMachineOptionResponse]
+    interactive_machines: list[ClusterMachineOptionResponse]
+    disk_types: list[ClusterDiskTypeOptionResponse]
+    # The provider's unit for the *_gb disk fields: GB on GCE, GiB on EBS.
+    disk_unit: str
+
+
+class MachineShapeResponse(BaseModel):
+    cpu: int
+    memory_gb: int
+
+
 class ClusterConfigResponse(BaseModel):
     k8s_pipeline_machine_type: str
     k8s_pipeline_max_nodes: int
     k8s_pipeline_use_spot: bool
     k8s_pipeline_disk_size_gb: int
-    k8s_pipeline_disk_type: str
+    # None only where the actual value is not known yet (an existing AWS node group's disk type before
+    # it has been read); see unresolved_settings.
+    k8s_pipeline_disk_type: str | None
     k8s_interactive_machine_type: str
     k8s_interactive_max_nodes: int
     # What the CURRENT pipeline pool can actually build. Present so an operator
     # sees an unbuildable pool on the page rather than discovering it hours later
     # when a run's pods sit Pending forever.
     pipeline_pool_quota: QuotaVerdictResponse | None = None
+    cloud_provider: str = "gcp"
+    catalog: ClusterCatalogResponse | None = None
+    # k8s_* keys whose actual value is not known yet: shown as such, never replaced by a default.
+    unresolved_settings: list[str] = []
+    # What a pipeline disk change does here: replace_pool, recycle_nodes, or unsupported.
+    pipeline_disk_change: str = "replace_pool"
+    # The CPU and memory behind each configured machine; None when the name cannot be resolved.
+    pipeline_machine_shape: MachineShapeResponse | None = None
+    interactive_machine_shape: MachineShapeResponse | None = None
 
 
 class ClusterConfigUpdate(BaseModel):
@@ -193,7 +235,8 @@ class ClusterConfigUpdate(BaseModel):
     # same control for standalone VMs all along. Below ~50 GB a node cannot hold a container image
     # and a work dir at once; the ceiling is GCE's.
     k8s_pipeline_disk_size_gb: int | None = Field(default=None, ge=50, le=1000)
-    k8s_pipeline_disk_type: Literal["pd-standard", "pd-balanced", "pd-ssd"] | None = None
+    # GCE and EBS types: each provider accepts only its own (checked before anything is written).
+    k8s_pipeline_disk_type: Literal["pd-standard", "pd-balanced", "pd-ssd", "gp3", "gp2"] | None = None
     k8s_interactive_machine_type: str | None = None
     k8s_interactive_max_nodes: int | None = None
 
@@ -812,30 +855,48 @@ async def get_cluster_config(
     current_user: dict = require_permission("infrastructure", "view"),
     session: AsyncSession = Depends(get_session),
 ) -> ClusterConfigResponse:
-    """Return current cluster configuration from platform_config."""
-    keys = [
-        "k8s_pipeline_machine_type",
-        "k8s_pipeline_max_nodes",
-        "k8s_pipeline_use_spot",
-        "k8s_pipeline_disk_size_gb",
-        "k8s_pipeline_disk_type",
-        "k8s_interactive_machine_type",
-        "k8s_interactive_max_nodes",
-    ]
-    config = await PlatformConfigService.get_many(session, keys)
+    """Return the active cluster configuration and the provider's choices.
 
+    GCP reports its stored rows over the module defaults, as always. AWS reports what its cluster
+    runs for any field not yet configured through this endpoint, so rows Terraform never received
+    are not shown as the provider's configuration.
+    """
+    active = await cluster_settings.active(session)
     return ClusterConfigResponse(
-        k8s_pipeline_machine_type=config.get("k8s_pipeline_machine_type", "n2-highmem-16"),
-        k8s_pipeline_max_nodes=int(config.get("k8s_pipeline_max_nodes", "20")),
-        k8s_pipeline_use_spot=config.get("k8s_pipeline_use_spot", "true") == "true",
-        # Defaults mirror the terraform variables, so an install that never set them reports what
-        # its pool actually runs rather than a zero.
-        k8s_pipeline_disk_size_gb=int(config.get("k8s_pipeline_disk_size_gb", "100")),
-        k8s_pipeline_disk_type=config.get("k8s_pipeline_disk_type", "pd-standard"),
-        k8s_interactive_machine_type=config.get("k8s_interactive_machine_type", "e2-standard-8"),
-        k8s_interactive_max_nodes=int(config.get("k8s_interactive_max_nodes", "5")),
+        **active.settings.wire(),
         pipeline_pool_quota=_verdict_response(await ClusterQuotaService.evaluate_pipeline_pool(session)),
+        cloud_provider=active.provider,
+        catalog=_catalog_response(active.catalog),
+        unresolved_settings=list(active.unresolved),
+        pipeline_disk_change=active.pipeline_disk_change,
+        pipeline_machine_shape=_shape_response(active.pipeline_shape()),
+        interactive_machine_shape=_shape_response(active.interactive_shape()),
     )
+
+
+def _option_response(option) -> ClusterMachineOptionResponse:
+    return ClusterMachineOptionResponse(
+        value=option.value,
+        label=option.label,
+        description=option.description,
+        recommended=option.recommended,
+        cpu=option.cpu,
+        memory_gb=option.memory_gb,
+    )
+
+
+def _catalog_response(catalog) -> ClusterCatalogResponse:
+    return ClusterCatalogResponse(
+        provider=catalog.provider,
+        pipeline_machines=[_option_response(o) for o in catalog.pipeline_machines],
+        interactive_machines=[_option_response(o) for o in catalog.interactive_machines],
+        disk_types=[ClusterDiskTypeOptionResponse(value=d.value, label=d.label) for d in catalog.disk_types],
+        disk_unit=catalog.disk_unit,
+    )
+
+
+def _shape_response(shape) -> MachineShapeResponse | None:
+    return MachineShapeResponse(cpu=shape.cpu, memory_gb=shape.memory_gb) if shape else None
 
 
 def _verdict_response(verdict) -> QuotaVerdictResponse:
@@ -885,6 +946,8 @@ async def update_cluster_config(
     # quota must never stop an operator (a missing IAM role would otherwise make
     # this page unusable).
     updates = body.model_dump(exclude_none=True)
+    # A value this provider cannot represent is refused before an operation exists or a row changes.
+    await cluster_settings.normalize_edits(session, updates)
     verdict = await ClusterQuotaService.evaluate_pipeline_pool(session, proposed=updates)
     if verdict.status == "block":
         raise HTTPException(status_code=400, detail=verdict.message)
@@ -898,9 +961,9 @@ async def update_cluster_config(
 
     async with ops.owned(op_id) as handle:
         await handle.step("plan", "Planning changes", "running")
-        for key, value in updates.items():
-            await PlatformConfigService.set(session, key, str(value).lower() if isinstance(value, bool) else str(value))
-        await session.flush()
+        # The desired rows, plus what the provider records about the edit (on AWS: the fields it
+        # configures and an explicit disk change), compared with the configuration before any write.
+        await cluster_settings.record_edits(session, updates, operation_id=op_id)
         run = await TerraformExecutor.run_plan(session, user_id, module_name="compute")
         if run.status == "failed":
             await session.commit()

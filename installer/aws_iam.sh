@@ -126,6 +126,9 @@ ${retag},${share}
 JSON
         ;;
     bioaf-app-access-core)
+        # Ec2LaunchViaOwnedTemplate: EKS validates a managed node group's launch template by authorizing
+        # RunInstances as the caller, untagged, with ec2:LaunchTemplate set. The template resource itself
+        # must carry this installation's tag (Ec2ChangeOwned), so only bioAF's own templates qualify.
         cat <<JSON
 {"Version":"2012-10-17","Statement":[
 {"Sid":"Read","Effect":"Allow","Action":["ec2:Describe*","ec2:GetInstanceTypesFromInstanceRequirements","ec2:GetManagedPrefixListEntries","eks:Describe*","eks:List*","autoscaling:Describe*","iam:Get*","iam:List*","logs:Describe*","ecr:GetAuthorizationToken","ecr:Describe*","codebuild:BatchGet*","ce:GetCostAndUsage","s3:ListAllMyBuckets","sts:GetCallerIdentity"],"Resource":"*"},
@@ -137,6 +140,7 @@ JSON
 {"Sid":"Ec2ChangeOwned","Effect":"Allow","Action":["ec2:Create*","ec2:Delete*","ec2:Modify*","ec2:Attach*","ec2:Detach*","ec2:Associate*","ec2:Disassociate*","ec2:Replace*","ec2:Authorize*","ec2:Revoke*","ec2:Update*","ec2:AcceptVpcPeeringConnection","ec2:RunInstances","ec2:TerminateInstances","ec2:StopInstances","ec2:StartInstances","ec2:RebootInstances"],"Resource":"${ec2}:*","Condition":{${owned}}},
 {"Sid":"Ec2RuleObjects","Effect":"Allow","Action":["ec2:Authorize*","ec2:Revoke*","ec2:ModifySecurityGroupRules"],"Resource":"${ec2}:security-group-rule/*"},
 {"Sid":"Ec2WorkNodeImages","Effect":"Allow","Action":"ec2:RunInstances","Resource":"arn:aws:ec2:${r}::image/*","Condition":{"StringEquals":{"ec2:Owner":"${a}"}}},
+{"Sid":"Ec2LaunchViaOwnedTemplate","Effect":"Allow","Action":"ec2:RunInstances","Resource":["${ec2}:instance/*","${ec2}:volume/*","${ec2}:network-interface/*","${ec2}:security-group/*","arn:aws:ec2:${r}::image/*"],"Condition":{"ArnLike":{"ec2:LaunchTemplate":"${ec2}:launch-template/*"}}},
 {"Sid":"AppNetwork","Effect":"Allow","Action":["ec2:CreateSecurityGroup","ec2:DeleteSecurityGroup","ec2:Authorize*","ec2:Revoke*","ec2:ModifySecurityGroupRules","ec2:UpdateSecurityGroupRuleDescriptions*","ec2:ModifyInstanceAttribute","ec2:CreateRoute","ec2:ReplaceRoute","ec2:DeleteRoute"],"Resource":["${ec2}:security-group/*","${ec2}:route-table/*"],"Condition":{"StringEquals":{"ec2:Vpc":"${ec2}:vpc/${vpc}"}}},
 {"Sid":"AppVpc","Effect":"Allow","Action":["ec2:CreateSecurityGroup","ec2:CreateVpcPeeringConnection","ec2:AcceptVpcPeeringConnection"],"Resource":"${ec2}:vpc/${vpc}"},
 {"Sid":"ClusterSecurityGroup","Effect":"Allow","Action":["ec2:AuthorizeSecurityGroupIngress","ec2:RevokeSecurityGroupIngress"],"Resource":"${ec2}:security-group/*","Condition":{"StringLike":{"aws:ResourceTag/aws:eks:cluster-name":"bioaf-*"}}},

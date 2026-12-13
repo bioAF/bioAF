@@ -26,6 +26,17 @@ from app.services.deployment_outputs import identifier_value
 from app.services.terraform_lock import DEFAULT_WORKSPACE, LockTarget, LockTargetUnavailable, require_module_name
 from app.platform.aws_installation import NEW_ROLE_PATH
 from app.services.eks_endpoint_policy import CONFIG_KEYS as EKS_CONFIG_KEYS
+from app.services.cluster_settings import SETTING_KEYS as CLUSTER_SETTING_KEYS
+
+# Kept literal here (aws_cluster_settings imports cluster_settings, which resolves this module).
+AWS_CLUSTER_CONFIG_KEYS = (
+    "aws_cluster_settings_adopted",
+    "aws_cluster_settings_baseline",
+    "aws_pipeline_disk_edit",
+    "compute_deployed",
+    "gke_cluster_name",
+    "aws_region",
+)
 
 # The deployed layout: GCP modules at /app/terraform/modules (the executor's
 # MODULES_DIR), AWS modules at /app/terraform/aws/modules. Kept here (not imported
@@ -130,6 +141,24 @@ class TerraformCloud(ABC):
         """After a successful destroy. Default: nothing."""
         return None
 
+    # --- cluster settings (the seven editable k8s_* pool settings) ---
+
+    @abstractmethod
+    def cluster_setting_keys(self) -> tuple[str, ...]:
+        """platform_config keys, beyond the k8s_* rows, this cloud resolves active settings from."""
+
+    @abstractmethod
+    def active_cluster_settings(self, rows: dict):
+        """The active ``cluster_settings.ActiveClusterSettings`` from rows already read."""
+
+    @abstractmethod
+    def normalize_cluster_edits(self, current, updates: dict) -> dict:
+        """Refuse (UnprocessableError) an edit this cloud cannot represent; return it in native values."""
+
+    @abstractmethod
+    def cluster_edit_rows(self, rows: dict, current, normalized: dict, *, operation_id: int | None) -> dict:
+        """The platform_config rows an accepted edit writes (its desired rows plus cloud bookkeeping)."""
+
     @abstractmethod
     def state_bucket(self, config: dict) -> str | None:
         """The bucket holding this installation's remote Terraform state, or None when unrecorded."""
@@ -173,7 +202,29 @@ class AwsTerraformCloud(TerraformCloud):
             "compute_deployed",
             "gke_cluster_name",
             *EKS_CONFIG_KEYS,
+            # The seven pool settings and which of them are configured (step 06): prepare_run turns them
+            # into the compute inputs, resolving unconfigured ones from the identified state.
+            *CLUSTER_SETTING_KEYS,
+            *AWS_CLUSTER_CONFIG_KEYS,
         ]
+
+    def cluster_setting_keys(self) -> tuple[str, ...]:
+        return AWS_CLUSTER_CONFIG_KEYS
+
+    def active_cluster_settings(self, rows: dict):
+        from app.services import aws_cluster_settings
+
+        return aws_cluster_settings.active_settings(rows)
+
+    def normalize_cluster_edits(self, current, updates: dict) -> dict:
+        from app.services import aws_cluster_settings
+
+        return aws_cluster_settings.normalize_edits(current, updates)
+
+    def cluster_edit_rows(self, rows: dict, current, normalized: dict, *, operation_id: int | None) -> dict:
+        from app.services import aws_cluster_settings
+
+        return aws_cluster_settings.edit_rows(rows, current, normalized, operation_id=operation_id)
 
     def _state_bucket(self, config: dict) -> str:
         explicit = config.get("terraform_state_bucket")
@@ -265,6 +316,9 @@ class AwsTerraformCloud(TerraformCloud):
                 tfvars["app_security_group_id"] = app_sg
             # Explicit endpoint/logging inputs resolved by prepare_run for a plan or apply (plan 04C).
             tfvars.update(config.get("_eks_resolved") or {})
+            # The pool settings prepare_run resolved from the identified state (step 06). Absent before
+            # prepare_run and for destroy/output reads, which then plan the module's safe defaults.
+            tfvars.update(config.get("_cluster_resolved") or {})
             if "_aws_role_paths" in config:
                 tfvars["role_paths"] = config["_aws_role_paths"]
                 tfvars["profile_paths"] = config.get("_aws_profile_paths") or {}
@@ -324,9 +378,10 @@ class AwsTerraformCloud(TerraformCloud):
         config = {**config, "_aws_role_paths": paths["roles"], "_aws_profile_paths": paths["profiles"]}
         if module_name == "image_build":
             return config
-        from app.services import eks_endpoint
+        from app.services import aws_cluster_settings, eks_endpoint
 
-        return await eks_endpoint.prepare_run(session, config, phase=phase, run_id=run_id, pull_state=pull_once)
+        config = await eks_endpoint.prepare_run(session, config, phase=phase, run_id=run_id, pull_state=pull_once)
+        return await aws_cluster_settings.prepare_run(session, config, phase=phase, run_id=run_id, pull_state=pull_once)
 
     def review_plan(self, module_name, config, raw_plan):
         if module_name != "compute":
@@ -354,15 +409,19 @@ class AwsTerraformCloud(TerraformCloud):
 
     async def finish_apply(self, session, module_name, config, *, run_id, succeeded):
         if module_name == "compute":
-            from app.services import eks_endpoint
+            from app.services import aws_cluster_settings, eks_endpoint
 
-            await eks_endpoint.finish_apply(session, config, run_id=run_id, succeeded=succeeded)
+            try:
+                await eks_endpoint.finish_apply(session, config, run_id=run_id, succeeded=succeeded)
+            finally:
+                await aws_cluster_settings.finish_apply(session, config, run_id=run_id, succeeded=succeeded)
 
     async def finish_destroy(self, session, module_name):
         if module_name == "compute":
-            from app.services import eks_endpoint
+            from app.services import aws_cluster_settings, eks_endpoint
 
             await eks_endpoint.finish_destroy(session)
+            await aws_cluster_settings.finish_destroy(session)
 
 
 _RESTORE = (
@@ -544,6 +603,37 @@ class GcpTerraformCloud(TerraformCloud):
         from app.services.terraform_executor import TerraformExecutor
 
         return TerraformExecutor._write_tfvars(work_dir, module_name, config)
+
+    # GCP's k8s_* rows have always reached Terraform: a stored row is the desired value, with the
+    # long-standing defaults when absent.
+
+    def cluster_setting_keys(self) -> tuple[str, ...]:
+        return ()
+
+    def active_cluster_settings(self, rows: dict):
+        from app.services import cluster_settings
+        from app.services.cluster_catalog import catalog_for
+
+        catalog = catalog_for("gcp")
+        return cluster_settings.ActiveClusterSettings(
+            provider="gcp",
+            settings=cluster_settings.settings_from_rows(rows, catalog.defaults),
+            catalog=catalog,
+        )
+
+    def normalize_cluster_edits(self, current, updates: dict) -> dict:
+        from app.exceptions import UnprocessableError
+        from app.services import cluster_settings
+
+        disk_type = updates.get(cluster_settings.PIPELINE_DISK_TYPE)
+        if disk_type is not None and disk_type not in current.catalog.disk_type_values():
+            raise UnprocessableError(f"{disk_type} is not a GCE disk type. Choose pd-standard, pd-balanced or pd-ssd.")
+        return dict(updates)
+
+    def cluster_edit_rows(self, rows: dict, current, normalized: dict, *, operation_id: int | None) -> dict:
+        from app.services import cluster_settings
+
+        return {key: cluster_settings.wire_string(value) for key, value in normalized.items()}
 
     def state_bucket(self, config: dict) -> str | None:
         return config.get("terraform_state_bucket") or None
