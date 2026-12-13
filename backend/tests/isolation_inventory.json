@@ -319,6 +319,14 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_aws_cluster_settings_executor.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_aws_compute_plan_fixtures.py": {
    "category": "no_database",
    "evidence": [],
