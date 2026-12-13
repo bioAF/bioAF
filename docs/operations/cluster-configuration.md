@@ -110,10 +110,14 @@ replacement.
 
 On AWS a dimension that cannot be measured completely (no applied value, a denied or throttled read,
 a stale metric, an incomplete listing, an unverified cluster, a pool resource that two reads describe
-differently, a Spot instance still starting) is reported as not checked rather than as free. While pool
-nodes are starting, stopping or were launched near the metric's sample, the dimension is counted from
-the region's inventory instead. A pipeline group from before this release whose disk type is not recorded yet is priced at
-the type its launch configuration reads, when that is unambiguous; nothing is written.
+differently, a Spot instance still starting) is reported as not checked rather than as free. Each
+dimension stands alone: a lookup only one quota needs (capacity reservations for On-Demand, Spot
+requests for Spot, volumes for storage) leaves only that quota unchecked, so the others can still
+block. A resource listed twice is counted once. While pool nodes are starting, stopping or were
+launched near the metric's sample (including nodes of a group that was deleted), the dimension is
+counted from the region's inventory instead. A pipeline group from before this release whose disk
+type is not recorded yet is priced at the type its launch configuration reads, when that is
+unambiguous; nothing is written.
 
 **Permissions (AWS):** the reads need `servicequotas:GetServiceQuota` on exactly those four quota ARNs
 in this account and region, and `cloudwatch:GetMetricData` in this region only (`aws:RequestedRegion`;
@@ -122,7 +126,7 @@ CloudWatch has no metric-level resource or namespace condition for it). Both are
 `eks:Describe*` and `sts:GetCallerIdentity` grants cover the rest. No quota-increase or write action is
 granted. **Existing AWS installations** keep `unverified` until an operator reconciles the app policy
 ([AWS permission reconciliation](aws-permissions-reconcile.md)); configuration stays usable meanwhile.
-The backend logs `AWS quota <code> left unchecked (<reason>)` with the next step when a read is refused.
+The backend logs `AWS quota <code> left unchecked (<reason> at <operation>)` once per quota that ends up unchecked, naming the AWS operation that failed and the next step.
 GCP needs no new permission.
 
 Reverting the application removes the AWS check (it returns `unverified` again); it changes no saved

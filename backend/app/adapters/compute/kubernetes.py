@@ -1106,7 +1106,7 @@ class KubernetesComputeProvider(ComputeProvider):
             return await aws_quota.reads.run(key, work, timeout=max(0.0, deadline - time.monotonic()))
         except Exception as exc:
             category = "deadline" if isinstance(exc, TimeoutError) else aws_quota.failure_category(exc)
-            aws_quota.note_unchecked("every dimension", category)
+            aws_quota.note_unchecked("every dimension", category, getattr(exc, "operation", None))
             return None
 
     # GKE stamps every node with the pool it belongs to. This is the label the

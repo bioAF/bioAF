@@ -119,7 +119,9 @@ def test_a_partial_metric_response_without_more_pages_is_not_usage():
     scenario = Scenario(metric_status="PartialData")
     scenario.failures["ec2.describe_capacity_reservations"] = client_error("RequestLimitExceeded")
     result = _read(scenario)
-    assert SPOT not in result and OD not in result
+    # Neither partial sample is used: On-Demand's inventory fails, Spot's own inventory stands.
+    assert OD not in result
+    assert result[SPOT].source == "inventory"
 
 
 def test_a_metric_that_does_not_count_vcpu_is_not_used_for_a_vcpu_quota():
@@ -153,10 +155,17 @@ def test_the_inventory_counts_the_whole_region_including_open_spot_requests_and_
     assert result[SPOT].usage == 16 + 8
 
 
-def test_an_instance_of_an_unknown_family_leaves_the_vcpu_inventory_unchecked():
+def test_an_instance_of_an_unknown_family_leaves_its_capacity_class_unchecked():
+    scenario = Scenario(instances=[instance("i-new", "q9.xlarge"), instance("i-spot", "q9.xlarge", spot=True)])
+    scenario.samples["Standard/Spot"] = []
+    scenario.samples["Standard/OnDemand"] = []
+    result = _read(scenario)
+    assert OD not in result and SPOT not in result
     scenario = Scenario(instances=[instance("i-new", "q9.xlarge")])
     scenario.samples["Standard/Spot"] = []
-    assert SPOT not in _read(scenario)
+    scenario.samples["Standard/OnDemand"] = []
+    result = _read(scenario)
+    assert OD not in result and result[SPOT].source == "inventory"
 
 
 def test_ebs_usage_is_every_provisioned_volume_of_its_type_attached_or_not():
@@ -257,14 +266,20 @@ def test_a_scaled_to_zero_pool_has_zero_credit_not_unknown():
     assert all(m.pool_usage == 0.0 for m in result.values())
 
 
-@pytest.mark.parametrize(
-    "failure", ["autoscaling.describe_auto_scaling_groups", "ec2.describe_instance_types", "eks.describe_nodegroup"]
-)
+@pytest.mark.parametrize("failure", ["autoscaling.describe_auto_scaling_groups", "eks.describe_nodegroup"])
 def test_an_unreadable_pool_withholds_every_dimension(failure):
     scenario = _pool_scenario()
     scenario.failures[failure] = client_error("ThrottlingException")
     with pytest.raises(Exception):
         _read(scenario)
+
+
+def test_unreadable_node_sizes_leave_only_the_vcpu_dimensions_unchecked():
+    scenario = _pool_scenario()
+    scenario.failures["ec2.describe_instance_types"] = client_error("ThrottlingException")
+    result = _read(scenario)
+    assert OD not in result and SPOT not in result
+    assert result[GP3].pool_usage == 200.0 and result[GP2].pool_usage == 100.0
 
 
 def test_an_auto_scaling_group_missing_from_the_response_is_not_an_empty_pool():
@@ -687,3 +702,144 @@ async def test_review_5_the_adapter_reads_the_launch_disk_type_only_when_asked(e
     assert "ec2.describe_launch_template_versions" not in eks_adapter.scenario.calls
     resolved = await eks_adapter.get_regional_quotas(pool="bioaf-pipelines", resolve_pool_disk_type=True)
     assert resolved.pool_disk_type == "gp2"
+
+
+# -- regressions from the second review (each reproduced first) ----------------------------------------------
+
+
+def test_review2_1_a_denied_spot_request_lookup_never_hides_an_on_demand_block():
+    scenario = Scenario(instances=[instance("i-unrelated", "m5.2xlarge")])
+    scenario.quotas[OD] = {"Value": 16.0}  # inventory
+    scenario.failures["ec2.describe_spot_instance_requests"] = client_error("UnauthorizedOperation", 403)
+    result = _read(scenario)
+    assert result[OD].usage == 8.0
+    assert _verdict(result).status == "block"
+
+
+def test_review2_1_a_throttled_reservation_lookup_never_hides_a_spot_block():
+    scenario = Scenario(instances=[instance("i-unrelated", "m5.2xlarge", spot=True)])
+    scenario.quotas[SPOT] = {"Value": 16.0}  # inventory
+    scenario.failures["ec2.describe_capacity_reservations"] = client_error("RequestLimitExceeded")
+    result = _read(scenario)
+    assert result[SPOT].usage == 8.0
+    assert _verdict(result, use_spot=True).status == "block"
+
+
+def test_review2_1_a_denied_attached_volume_lookup_leaves_only_storage_unchecked():
+    scenario = Scenario(
+        instances=[
+            instance("i-unrelated", "r5.4xlarge"),
+            instance("i-pool", "m5.2xlarge", spot=True, volumes=[("vol-pool", True)]),
+        ],
+        volumes=[volume("vol-pool", "gp3", 100)],
+        asg_instances={"eks-pipelines-asg": ["i-pool"]},
+    )
+    scenario.quotas[OD] = {"Value": 16.0, "UsageMetric": fake_usage_metric("Standard/OnDemand")}
+    scenario.samples["Standard/OnDemand"] = [(NOW - timedelta(minutes=2), 16.0)]
+    scenario.failures["ec2.describe_volumes"] = client_error("UnauthorizedOperation", 403)
+    result = _read(scenario)
+    assert GP3 not in result and GP2 not in result
+    assert _verdict(result, disk_type="gp3").status == "block"
+
+
+def _departed_node_scenario(**overrides) -> Scenario:
+    """A pipeline node terminated moments ago that the latest usage sample still counts."""
+    scenario = Scenario(instances=[instance("i-gone", "r5.4xlarge", state="terminated", pool=True)], **overrides)
+    scenario.quotas[OD] = {"Value": 16.0, "UsageMetric": fake_usage_metric("Standard/OnDemand")}
+    scenario.samples["Standard/OnDemand"] = [(NOW - timedelta(minutes=2), 16.0)]
+    return scenario
+
+
+def test_review2_2_a_deleted_node_group_is_judged_like_an_empty_one():
+    empty = _read(_departed_node_scenario())
+    deleted = _read(_departed_node_scenario(nodegroup=None))
+    assert _verdict(empty).status == "ok"
+    assert _verdict(deleted).status == _verdict(empty).status
+    assert deleted[OD].source == "inventory" and deleted[OD].usage == 0.0
+
+
+def _duplicated_pool_node(**overrides) -> Scenario:
+    """A 16 vCPU quota: one 8 vCPU pipeline node, one unrelated 8 vCPU node, the pipeline node listed twice."""
+    pool_node = instance("i-pool", "m5.2xlarge", pool=True)
+    scenario = Scenario(
+        instances=[pool_node, instance("i-other", "m5.2xlarge"), dict(pool_node)],
+        asg_instances={"eks-pipelines-asg": ["i-pool"]},
+        page_size=1,
+        **overrides,
+    )
+    scenario.quotas[OD] = {"Value": 16.0}
+    return scenario
+
+
+def test_review2_3_a_resource_repeated_across_pages_is_credited_once_against_an_inventory():
+    result = _read(_duplicated_pool_node())
+    assert (result[OD].usage, result[OD].pool_usage) == (16.0, 8.0)
+    assert _verdict(result).status == "block"
+
+
+def test_review2_3_a_resource_repeated_across_pages_is_credited_once_against_a_metric():
+    scenario = _duplicated_pool_node()
+    scenario.quotas[OD]["UsageMetric"] = fake_usage_metric("Standard/OnDemand")
+    scenario.samples["Standard/OnDemand"] = [(NOW - timedelta(minutes=2), 16.0)]
+    result = _read(scenario)
+    assert (result[OD].source, result[OD].pool_usage) == ("metric", 8.0)
+    assert _verdict(result).status == "block"
+
+
+def test_review2_3_conflicting_observations_of_one_pool_node_are_inconsistent():
+    scenario = _duplicated_pool_node()
+    scenario.instances[2]["InstanceType"] = "r5.4xlarge"
+    with pytest.raises(aws_quota.QuotaReadIncomplete, match="inconsistent"):
+        _read(scenario)
+
+
+def test_review2_3_conflicting_observations_in_the_region_leave_only_their_class_unchecked():
+    scenario = _duplicated_pool_node()
+    scenario.instances[2]["InstanceType"] = "r5.4xlarge"
+    scenario.samples["Standard/Spot"] = []
+    result = _read(scenario, pool=None)
+    assert OD not in result
+    assert result[SPOT].source == "inventory"
+
+
+def test_review2_4_a_node_that_entered_a_reservation_between_reads_is_not_credited():
+    scenario = Scenario(
+        instances=[instance("i-res", "r5.4xlarge", reservation="cr-1", pool=True)],
+        reservations=[{"InstanceType": "r5.4xlarge", "AvailableInstanceCount": 0, "State": "active"}],
+        asg_instances={"eks-pipelines-asg": ["i-res"]},
+        by_id_overrides={"i-res": {"CapacityReservationId": None}},  # the pool read saw it before it entered
+    )
+    scenario.quotas[OD] = {"Value": 16.0}
+    result = _read(scenario)
+    assert OD not in result
+    assert _verdict(result, machine_type="r5.2xlarge", max_nodes=2).status != "ok"
+
+
+def test_review2_5_the_launch_disk_type_reuses_the_observed_group_and_auto_scaling_groups():
+    scenario = _pool_scenario(launch_volume_type="gp2")
+    result = aws_quota.collect(clients(scenario), CONFIG, pool="bioaf-pipelines", now=NOW, resolve_disk_type=True)
+    assert result.pool_disk_type == "gp2"
+    assert scenario.calls.count("eks.describe_nodegroup") == 1
+    assert scenario.calls.count("autoscaling.describe_auto_scaling_groups") == 1
+
+
+def test_review2_6_a_metric_gap_the_inventory_fills_is_not_reported_unchecked(caplog):
+    scenario = Scenario(instances=[instance("i-1", "m5.2xlarge")])
+    scenario.samples["Standard/OnDemand"] = []
+    aws_quota._logged.clear()
+    with caplog.at_level("WARNING", logger="bioaf.adapters.compute.aws_quota"):
+        result = _read(scenario)
+    assert result[OD].source == "inventory"
+    assert "unchecked" not in caplog.text
+
+
+def test_review2_6_a_denied_ec2_read_names_that_operation_not_quota_permissions(caplog):
+    scenario = Scenario()
+    scenario.samples["Standard/OnDemand"] = []
+    scenario.failures["ec2.describe_capacity_reservations"] = client_error("UnauthorizedOperation", 403)
+    aws_quota._logged.clear()
+    with caplog.at_level("WARNING", logger="bioaf.adapters.compute.aws_quota"):
+        result = _read(scenario)
+    assert OD not in result
+    assert "ec2:DescribeCapacityReservations" in caplog.text
+    assert "servicequotas" not in caplog.text and "cloudwatch" not in caplog.text
