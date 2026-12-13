@@ -240,3 +240,107 @@ class TestReadsHaveNoSideEffects:
         mock_plan.assert_not_called()
         session.expire_all()
         assert await _state(session) == before
+
+
+# -- AWS: the same routes, with the AWS reader's evidence ---------------------------------------------
+
+
+@pytest.fixture
+def aws_quota_adapter(mode_adapter_factory, monkeypatch):
+    from app.adapters.compute import aws_quota
+    from tests.support.fake_aws_quota import Scenario, eks_adapter
+
+    aws_quota.limit_cache.clear(())
+    return eks_adapter(mode_adapter_factory, monkeypatch, Scenario())
+
+
+async def _seed_aws_pool(session):
+    await _set_config(session, "cloud_provider", "aws")
+    await _set_config(session, "compute_deployed", "true")
+    await _set_config(session, "compute_stack", "kubernetes")
+    await _set_config(session, "gke_cluster_name", "bioaf-acme-c0ffee")
+    await _set_config(session, "aws_region", "us-west-1")
+    await _set_config(session, "k8s_pipeline_disk_type", "gp3")
+    await _set_config(session, "aws_cluster_settings_adopted", '["k8s_pipeline_disk_type"]')
+    await session.commit()
+
+
+class TestAwsUsesTheSameRoutes:
+    @pytest.mark.asyncio
+    async def test_aws_preflight_reports_a_real_verdict(self, client, admin_token, session, aws_quota_adapter):
+        await _seed_aws_pool(session)
+        with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=aws_quota_adapter):
+            response = await client.post(
+                "/api/v1/infrastructure/cluster/config/preflight",
+                json={"k8s_pipeline_max_nodes": 20},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        verdict = response.json()
+        # Spot: 128 applied, 48 in use, 16 vCPU per r5.4xlarge -> 5 of 20.
+        assert (verdict["status"], verdict["achievable_nodes"], verdict["binding_metric"]) == ("warn", 5, "L-34B43A08")
+
+    @pytest.mark.asyncio
+    async def test_aws_get_config_reports_what_the_current_pool_can_build(
+        self, client, admin_token, session, aws_quota_adapter
+    ):
+        await _seed_aws_pool(session)
+        with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=aws_quota_adapter):
+            response = await client.get(
+                "/api/v1/infrastructure/cluster/config", headers={"Authorization": f"Bearer {admin_token}"}
+            )
+        quota = response.json()["pipeline_pool_quota"]
+        assert (quota["status"], quota["achievable_nodes"]) == ("warn", 5)
+
+    @pytest.mark.asyncio
+    async def test_aws_configure_refuses_a_pool_that_cannot_build_one_node_before_any_write(
+        self, client, admin_token, session, aws_quota_adapter
+    ):
+        await _seed_aws_pool(session)
+        aws_quota_adapter.scenario.quotas["L-34B43A08"]["Value"] = 56.0  # 8 vCPU free: not one 16 vCPU node
+        before = await _state(session)
+        with (
+            patch("app.services.cluster_quota_service.get_compute_adapter", return_value=aws_quota_adapter),
+            patch("app.api.stack_deploy.TerraformExecutor.run_plan", new_callable=AsyncMock) as mock_plan,
+        ):
+            response = await client.post(
+                "/api/v1/infrastructure/cluster/config",
+                json={"k8s_pipeline_max_nodes": 10},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        assert response.status_code == 400
+        assert "L-34B43A08" in response.json()["detail"]
+        mock_plan.assert_not_called()
+        session.expire_all()
+        assert await _state(session) == before
+
+    @pytest.mark.asyncio
+    async def test_aws_configure_proceeds_when_the_quota_reads_are_denied(
+        self, client, admin_token, session, aws_quota_adapter
+    ):
+        from tests.support.fake_aws_quota import client_error
+
+        await _seed_aws_pool(session)
+        aws_quota_adapter.scenario.failures["service-quotas.get_service_quota"] = client_error(
+            "AccessDeniedException", 403
+        )
+        mock_run = MagicMock()
+        mock_run.id = 103
+        mock_run.status = "awaiting_confirmation"
+        with (
+            patch("app.services.cluster_quota_service.get_compute_adapter", return_value=aws_quota_adapter),
+            patch("app.api.stack_deploy.TerraformExecutor.run_plan", new_callable=AsyncMock) as mock_plan,
+            patch("app.api.stack_deploy._run_apply_background", new_callable=AsyncMock),
+        ):
+            mock_plan.return_value = mock_run
+            preflight = await client.post(
+                "/api/v1/infrastructure/cluster/config/preflight",
+                json={"k8s_pipeline_max_nodes": 10},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            response = await client.post(
+                "/api/v1/infrastructure/cluster/config",
+                json={"k8s_pipeline_max_nodes": 10},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        assert preflight.json()["status"] == "unverified"
+        assert response.status_code == 200
