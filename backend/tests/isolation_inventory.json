@@ -875,6 +875,16 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_cluster_status_pools.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_cluster_transport_probe.py": {
    "category": "real_commit",
    "evidence": [
