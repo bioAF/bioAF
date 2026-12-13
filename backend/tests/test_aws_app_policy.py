@@ -723,8 +723,10 @@ def test_no_other_quota_region_or_account_is_readable(app, arn):
     assert not allowed(app, Request("servicequotas:GetServiceQuota", arn))
 
 
-def test_the_app_reads_usage_metrics(app):
-    assert allowed(app, Request("cloudwatch:GetMetricData", "*"))
+def test_the_app_reads_usage_metrics_only_in_its_own_region(app):
+    assert allowed(app, Request("cloudwatch:GetMetricData", "*", {"aws:RequestedRegion": R}))
+    assert not allowed(app, Request("cloudwatch:GetMetricData", "*", {"aws:RequestedRegion": "us-east-1"}))
+    assert not allowed(app, Request("cloudwatch:GetMetricData", "*"))
 
 
 @pytest.mark.parametrize(
