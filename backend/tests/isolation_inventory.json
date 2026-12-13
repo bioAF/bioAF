@@ -311,6 +311,14 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_aws_cluster_settings.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_aws_compute_plan_fixtures.py": {
    "category": "no_database",
    "evidence": [],
@@ -824,6 +832,14 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_cluster_settings.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_cluster_status.py": {
    "category": "single_connection",
@@ -1470,6 +1486,11 @@
    "route": "rollback_candidate"
   },
   "test_eks_endpoint_policy.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_eks_node_group_root_volume.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
