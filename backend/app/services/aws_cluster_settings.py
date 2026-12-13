@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.credentials.blocking import SingleFlightBlocking
+from app.platform.eks_identity import SNAPSHOT_KEY
 from app.exceptions import UnprocessableError, ValidationError
 from app.logging_config import get_app_logger
 from app.platform.platform_config_service import PlatformConfigService
@@ -283,6 +285,57 @@ def _template_metadata(template: dict | None) -> dict:
     blocks = (template or {}).get("metadata_options") or []
     block = blocks[0] if blocks else {}
     return {name: block[name] for name in _METADATA_FIELDS.values() if block.get(name) not in (None, "")}
+
+
+OBSERVATION_TIMEOUT_SECONDS = 10.0
+_disk_type_reads = SingleFlightBlocking("aws-legacy-disk-type-read")
+
+# What the read-only disk-type observation identifies the cluster by (app/platform/eks_identity.py).
+OBSERVATION_KEYS = (
+    "gke_cluster_name",
+    "aws_region",
+    "aws_account_id",
+    "gke_cluster_endpoint",
+    "gke_cluster_ca_cert",
+    SNAPSHOT_KEY,
+)
+
+
+async def observed_pipeline_disk_type(rows: dict) -> str | None:
+    """The legacy pipelines group's root volume type, read-only, when the group is this installation's (by
+    the recorded cluster identity) and launches from exactly one launch configuration; else None.
+
+    For pricing a quota preflight only: nothing is recorded, and the setting stays unresolved until the
+    compute plan identifies it from state.
+    """
+    from app.adapters.eks_control_plane import aws
+    from app.platform.eks_identity import verify_cluster
+
+    cluster = identifier_value(rows.get("gke_cluster_name"))
+    region = identifier_value(rows.get("aws_region")) or None
+    if not cluster:
+        return None
+
+    def read() -> dict | None:
+        live = aws.describe_cluster(cluster, region)
+        mismatch = verify_cluster(rows, live)
+        if mismatch:
+            logger.info("Legacy pipeline disk type not read: cluster identity %s", mismatch)
+            return None
+        return aws.node_group_root_volume(cluster, "bioaf-pipelines", region)
+
+    try:
+        # Bounded wait; repeated polls join the read in flight rather than starting more threads.
+        root = await _disk_type_reads.run(
+            (cluster, region, rows.get(SNAPSHOT_KEY)), read, timeout=OBSERVATION_TIMEOUT_SECONDS
+        )
+    except Exception as exc:
+        logger.info("Legacy pipeline disk type not read (error_type=%s)", type(exc).__name__)
+        return None
+    if root is None or root.get("auto_scaling_groups") != 1:
+        return None
+    volume_type = root.get("volume_type")
+    return volume_type if volume_type in SELECTABLE_DISK_TYPES else None
 
 
 async def _observed_root_volume(cluster: str, region: str | None) -> dict:

@@ -198,3 +198,102 @@ async def test_a_node_count_that_raises_leaves_the_verdict_unverified_never_bloc
     with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=adapter):
         verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
     assert verdict.status == "unverified"
+
+
+# -- a legacy AWS pool's disk type, read (never written) from its own launch configuration ---------------
+
+_LEGACY_ARN = "arn:aws:eks:us-west-1:043671579834:cluster/bioaf-acme-c0ffee"
+
+
+def _legacy_eks(monkeypatch, *, asgs=("eks-pipelines-asg",), volume_type="gp2", created="2026-12-01T10:00:00Z"):
+    from app.adapters.eks_control_plane import aws as eks
+
+    class _Eks:
+        def describe_cluster(self, name):
+            return {"cluster": {"name": name, "arn": _LEGACY_ARN, "createdAt": created}}
+
+        def describe_nodegroup(self, clusterName, nodegroupName):
+            return {"nodegroup": {"resources": {"autoScalingGroups": [{"name": n} for n in asgs]}}}
+
+    class _AutoScaling:
+        def describe_auto_scaling_groups(self, AutoScalingGroupNames):
+            return {"AutoScalingGroups": [{"LaunchTemplate": {"LaunchTemplateId": "lt-1", "Version": "1"}}]}
+
+    class _Ec2:
+        def describe_launch_template_versions(self, LaunchTemplateId, Versions):
+            ebs = {"VolumeSize": 100, "VolumeType": volume_type}
+            return {
+                "LaunchTemplateVersions": [
+                    {"LaunchTemplateData": {"BlockDeviceMappings": [{"DeviceName": "/dev/xvda", "Ebs": ebs}]}}
+                ]
+            }
+
+    fakes = {"eks": _Eks(), "autoscaling": _AutoScaling(), "ec2": _Ec2()}
+    monkeypatch.setattr(eks, "_client", lambda service, region: fakes[service])
+
+
+async def _legacy_aws_pool(session):
+    await _rows(
+        session,
+        cloud_provider="aws",
+        compute_deployed="true",
+        gke_cluster_name="bioaf-acme-c0ffee",
+        aws_region="us-west-1",
+        aws_account_id="043671579834",
+        aws_eks_endpoint_snapshot='{"cluster_arn": "%s", "created_at": "2026-12-01T10:00:00+00:00"}' % _LEGACY_ARN,
+    )
+
+
+def _storage_quotas_adapter():
+    from app.adapters.models import QuotaMetric
+
+    adapter = MagicMock()
+    adapter.get_regional_quotas = AsyncMock(
+        return_value={
+            code: QuotaMetric(metric=code, usage=0.0, limit=51200.0 if code != "L-34B43A08" else 1024.0, pool_usage=0.0)
+            for code in ("L-34B43A08", "L-7A658B76", "L-D18FCD1D")
+        }
+    )
+    return adapter
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_aws_pools_disk_type_is_read_from_its_launch_configuration(session, monkeypatch):
+    await _legacy_aws_pool(session)
+    _legacy_eks(monkeypatch, volume_type="gp2")
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=_storage_quotas_adapter()):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
+    assert verdict.status == "ok" and not verdict.unverified_metrics
+    # Read-only: the settings still record the type as unresolved.
+    from app.services import cluster_settings
+
+    assert "k8s_pipeline_disk_type" in (await cluster_settings.active(session)).unresolved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "eks_state",
+    [
+        {"asgs": ("eks-a", "eks-b")},  # two launch configurations: ambiguous
+        {"volume_type": None},  # neither template nor AMI names it
+        {"volume_type": "io2"},  # not a pool disk choice
+        {"created": "2026-12-09T08:00:00Z"},  # a replaced cluster under the same name
+    ],
+)
+async def test_a_legacy_disk_type_that_cannot_be_read_unambiguously_stays_unchecked(session, monkeypatch, eks_state):
+    await _legacy_aws_pool(session)
+    _legacy_eks(monkeypatch, **eks_state)
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=_storage_quotas_adapter()):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
+    assert verdict.status == "unverified"
+
+
+@pytest.mark.asyncio
+async def test_a_proposed_disk_type_is_priced_without_reading_the_legacy_one(session, monkeypatch):
+    from app.adapters.eks_control_plane import aws as eks
+
+    await _legacy_aws_pool(session)
+    monkeypatch.setattr(eks, "_client", MagicMock(side_effect=AssertionError("no read needed")))
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=_storage_quotas_adapter()):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session, proposed={"k8s_pipeline_disk_type": "gp3"})
+    assert verdict.status == "ok"

@@ -12,6 +12,7 @@ account without `compute.regions.get`, or an unreachable cluster all produce an
 
 from __future__ import annotations
 
+from dataclasses import replace
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +31,7 @@ logger = get_app_logger(__name__)
 # The GKE node pool the pipeline workload runs on. Its name is fixed by the
 # compute terraform module.
 PIPELINE_POOL_NAME = "bioaf-pipelines"
+PIPELINE_DISK_TYPE = cluster_settings.PIPELINE_DISK_TYPE
 
 
 def _plan_from(config: dict, overrides: dict | None = None, defaults=None) -> PoolPlan:
@@ -100,6 +102,12 @@ class ClusterQuotaService:
             # belt-and-braces path for a backend that does not honour that.
             logger.debug("Quota preflight could not read the cloud: %s", exc)
             quotas = None
+
+        if quotas and PIPELINE_DISK_TYPE in active.unresolved and not (proposed or {}).get(PIPELINE_DISK_TYPE):
+            # Priced as what the pool runs, when that can be read unambiguously; never recorded here.
+            observed = await cluster_settings.observed_pipeline_disk_type(session)
+            if observed:
+                plan = replace(plan, disk_type=observed)
 
         try:
             current_usage = await ClusterQuotaService._pool_credit(adapter, quotas, config, catalog)

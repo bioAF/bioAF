@@ -175,4 +175,6 @@ def node_group_root_volume(cluster: str, nodegroup: str, region: str | None) -> 
         "launch_template": reference,
         # The instance metadata settings nodes launch with (IMDS tokens, hop limit, tags).
         "metadata_options": data.get("MetadataOptions"),
+        # More than one means the group's launch configuration is not unambiguous (only the first is read).
+        "auto_scaling_groups": len(asg_names),
     }

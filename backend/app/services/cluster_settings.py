@@ -173,6 +173,15 @@ async def active(session: AsyncSession) -> ActiveClusterSettings:
     return resolve(provider, rows)
 
 
+async def observed_pipeline_disk_type(session: AsyncSession) -> str | None:
+    """The pipelines pool's disk type read (never written) from its running infrastructure, for an
+    installation whose active settings leave it unresolved; None when it cannot be read unambiguously."""
+    provider = await _provider(session)
+    cloud = _cloud(provider)
+    rows = await PlatformConfigService.get_many(session, list(cloud.observation_keys()))
+    return await cloud.observed_pipeline_disk_type(rows)
+
+
 async def normalize_edits(session: AsyncSession, updates: dict) -> dict:
     """Refuse an edit this provider cannot represent, before anything is written; return the edit in
     the provider's native values (an AWS alias becomes its EC2 type)."""
