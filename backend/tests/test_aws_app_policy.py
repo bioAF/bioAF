@@ -331,7 +331,9 @@ def test_eks_can_validate_a_node_group_launch_through_an_installation_owned_temp
     assert allowed(app, Request("ec2:RunInstances", f"{EC2}:launch-template/lt-1", OWNED))
     for resource in ("instance/*", "volume/*", "network-interface/*", "security-group/sg-eks"):
         assert allowed(app, Request("ec2:RunInstances", f"{EC2}:{resource}", via_template))
-    assert allowed(app, Request("ec2:RunInstances", f"arn:aws:ec2:{R}::image/ami-eks", {**via_template, "ec2:Owner": "amazon"}))
+    assert allowed(
+        app, Request("ec2:RunInstances", f"arn:aws:ec2:{R}::image/ami-eks", {**via_template, "ec2:Owner": "amazon"})
+    )
 
 
 def test_a_launch_through_another_template_is_refused(app):
