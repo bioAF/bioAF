@@ -23,7 +23,8 @@ from app.services.cluster_quota import (
     evaluate_pool_quota,
     per_node_costs,
 )
-from app.platform.platform_config_service import PlatformConfigService
+from app.exceptions import DomainError
+from app.services import cluster_settings
 
 logger = get_app_logger(__name__)
 
@@ -31,21 +32,16 @@ logger = get_app_logger(__name__)
 # compute terraform module.
 PIPELINE_POOL_NAME = "bioaf-pipelines"
 
-_PIPELINE_KEYS = [
-    "k8s_pipeline_machine_type",
-    "k8s_pipeline_max_nodes",
-    "k8s_pipeline_use_spot",
-    "k8s_pipeline_disk_size_gb",
-    "k8s_pipeline_disk_type",
-]
 
+def _plan_from(config: dict, overrides: dict | None = None, defaults=None) -> PoolPlan:
+    """Build a pool shape from the active settings (``k8s_*`` keys), with optional overrides.
 
-def _plan_from(config: dict, overrides: dict | None = None) -> PoolPlan:
-    """Build a pool shape from stored config, with optional proposed overrides.
-
-    Defaults mirror the terraform variables so an install that never wrote these
-    rows is priced as what its pool actually runs, not as zero.
+    Defaults are the provider's, so an install that never wrote these rows is priced as what its
+    pool actually runs, not as zero. A disk type that is not known yet is reported as ``unknown``.
     """
+    from app.services.cluster_catalog import catalog_for
+
+    defaults = defaults or catalog_for("gcp").defaults
     merged = {**config, **{k: v for k, v in (overrides or {}).items() if v is not None}}
 
     def _int(key: str, default: int) -> int:
@@ -58,12 +54,15 @@ def _plan_from(config: dict, overrides: dict | None = None) -> PoolPlan:
     if isinstance(use_spot, str):
         use_spot = use_spot == "true"
 
+    disk_type = merged.get("k8s_pipeline_disk_type")
     return PoolPlan(
-        machine_type=str(merged.get("k8s_pipeline_machine_type") or "n2-highmem-16"),
-        max_nodes=_int("k8s_pipeline_max_nodes", 20),
-        disk_size_gb=_int("k8s_pipeline_disk_size_gb", 100),
-        disk_type=str(merged.get("k8s_pipeline_disk_type") or "pd-standard"),
-        use_spot=bool(use_spot if use_spot is not None else True),
+        machine_type=str(merged.get("k8s_pipeline_machine_type") or defaults.pipeline_machine_type),
+        max_nodes=_int("k8s_pipeline_max_nodes", defaults.pipeline_max_nodes),
+        disk_size_gb=_int("k8s_pipeline_disk_size_gb", defaults.pipeline_disk_size_gb),
+        disk_type=str(disk_type)
+        if disk_type
+        else ("unknown" if "k8s_pipeline_disk_type" in merged else defaults.pipeline_disk_type),
+        use_spot=bool(use_spot if use_spot is not None else defaults.pipeline_use_spot),
     )
 
 
@@ -82,13 +81,16 @@ class ClusterQuotaService:
         GKE reporting RUNNING were both true of a pool that could not create an
         instance, and this is the number that tells them apart.
         """
-        config = await PlatformConfigService.get_many(session, _PIPELINE_KEYS)
+        active = await cluster_settings.active(session)
+        config = active.settings.wire()
+        proposed = await ClusterQuotaService._native(session, proposed)
+        defaults = active.catalog.defaults
 
         try:
             adapter = get_compute_adapter()
         except Exception as exc:
             logger.debug("No compute adapter for quota preflight: %s", exc)
-            return evaluate_pool_quota(_plan_from(config, proposed), None)
+            return evaluate_pool_quota(_plan_from(config, proposed, defaults), None)
 
         quotas = None
         node_count = None
@@ -107,7 +109,27 @@ class ClusterQuotaService:
             # Price the pool's EXISTING shape, not the proposed one: those are the
             # nodes currently drawing on the quota. Netting them out is what stops
             # an operator being blocked by their own running pool.
-            current_plan = _plan_from(config)
+            current_plan = _plan_from(config, defaults=defaults)
             current_usage = {metric: cost * node_count for metric, cost in per_node_costs(current_plan, quotas).items()}
 
-        return evaluate_pool_quota(_plan_from(config, proposed), quotas, current_usage)
+        return evaluate_pool_quota(_plan_from(config, proposed, defaults), quotas, current_usage)
+
+    @staticmethod
+    async def _native(session: AsyncSession, proposed: dict | None) -> dict | None:
+        """A proposed edit in the provider's native values; a value it cannot represent is left as
+        given (the configure request refuses it; a preflight only prices)."""
+        if not proposed:
+            return proposed
+        try:
+            return await cluster_settings.normalize_edits(session, proposed)
+        except DomainError:
+            return proposed
+
+    @staticmethod
+    async def pipeline_pool_demand(session: AsyncSession, proposed: dict | None = None) -> PoolPlan:
+        """The pipeline pool's resource demand (active settings, optionally under a proposed edit), in
+        the provider's native terms: what a quota reader prices."""
+        active = await cluster_settings.active(session)
+        return _plan_from(
+            active.settings.wire(), await ClusterQuotaService._native(session, proposed), active.catalog.defaults
+        )

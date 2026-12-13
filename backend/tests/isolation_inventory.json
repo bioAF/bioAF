@@ -813,6 +813,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cluster_config_api.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_cluster_quota.py": {
    "category": "no_database",
    "evidence": [],
@@ -827,6 +837,14 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_cluster_quota_demand.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_cluster_quota_reader.py": {
    "category": "no_database",
