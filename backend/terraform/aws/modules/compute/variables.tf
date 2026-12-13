@@ -105,6 +105,17 @@ variable "pipeline_disk_type" {
   }
 }
 
+variable "pipeline_metadata_options" {
+  type = object({
+    http_endpoint               = optional(string, "enabled")
+    http_tokens                 = optional(string, "required")
+    http_put_response_hop_limit = optional(number, 1)
+    instance_metadata_tags      = optional(string, "disabled")
+  })
+  default     = {}
+  description = "Instance metadata settings of the pipelines launch template. Explicit because EKS gives a group with a custom template a hop limit of 2 when the template leaves them unset, which lets ordinary pods reach the node's credentials. The defaults are EKS's own settings for a group without a template; the backend passes an adopting group's observed settings."
+}
+
 variable "pipeline_launch_template_override" {
   type = object({
     id      = string

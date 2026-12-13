@@ -110,8 +110,8 @@ def test_a_fresh_pipelines_group_gets_a_minimal_100_gib_gp3_launch_template():
     assert root["volume_size"] == 100
     assert root["volume_type"] == "gp3"
     assert root["delete_on_termination"] == "true"
-    # Only the root disk: EKS keeps the AMI, bootstrap, cluster security group, instance profile and
-    # metadata settings it would have used without a template.
+    # The root disk and the instance metadata settings only: EKS keeps the AMI, bootstrap, cluster
+    # security group and instance profile it would have used without a template.
     for unset in (
         "image_id",
         "user_data",
@@ -119,11 +119,16 @@ def test_a_fresh_pipelines_group_gets_a_minimal_100_gib_gp3_launch_template():
         "vpc_security_group_ids",
         "security_group_names",
         "iam_instance_profile",
-        "metadata_options",
         "network_interfaces",
         "key_name",
     ):
         assert after.get(unset) in (None, [], ""), unset
+    # Metadata settings are explicit: EKS gives a group with a custom template a hop limit of 2 when the
+    # template leaves them unset (seen live), which lets ordinary pods reach the node's credentials. The
+    # template keeps EKS's own no-template settings: IMDSv2 required, hop limit 1, tags off.
+    (metadata,) = after["metadata_options"]
+    assert (metadata["http_tokens"], metadata["http_put_response_hop_limit"]) == ("required", 1)
+    assert (metadata["http_endpoint"], metadata["instance_metadata_tags"]) == ("enabled", "disabled")
     # The app may create a launch template only with this installation's tag at creation.
     assert INSTALLATION_TAG.items() <= (after.get("tags_all") or {}).items()
 

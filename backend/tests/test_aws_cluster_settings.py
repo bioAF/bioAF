@@ -616,3 +616,66 @@ async def test_an_initial_deploy_records_its_cluster_before_the_name_output_is_s
     baseline = json.loads(await PlatformConfigService.get(session, aws.BASELINE_KEY))
     assert (baseline["cluster"], baseline["representation"]) == (CLUSTER, "template")
     assert baseline["values"]["k8s_pipeline_disk_type"] == "gp3"
+
+
+METADATA_HOP_1 = {"HttpTokens": "required", "HttpPutResponseHopLimit": 1, "InstanceMetadataTags": "disabled"}
+
+
+@pytest.mark.asyncio
+async def test_adoption_keeps_the_groups_observed_instance_metadata_settings(session):
+    await _seed(
+        session,
+        {
+            "k8s_pipeline_disk_size_gb": "120",
+            aws.ADOPTED_KEY: ["k8s_pipeline_disk_size_gb"],
+            aws.DISK_EDIT_KEY: {"cluster": CLUSTER},
+        },
+    )
+    with _root_read(result={**ROOT_GP2, "metadata_options": METADATA_HOP_1}):
+        resolved = await _resolved(session, _state())
+    assert resolved["pipeline_metadata_options"] == {
+        "http_tokens": "required",
+        "http_put_response_hop_limit": 1,
+        "instance_metadata_tags": "disabled",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_template_installation_keeps_its_templates_metadata_settings(session):
+    await _seed(session, {})
+    template = {
+        **_our_template(),
+        "metadata_options": [
+            {
+                "http_endpoint": "enabled",
+                "http_tokens": "required",
+                "http_put_response_hop_limit": 1,
+                "instance_metadata_tags": "disabled",
+            }
+        ],
+    }
+    state = _state(template={"id": LT_ID, "version": "2"}, our_template=template)
+    resolved = await _resolved(session, state)
+    assert resolved["pipeline_metadata_options"] == {
+        "http_endpoint": "enabled",
+        "http_tokens": "required",
+        "http_put_response_hop_limit": 1,
+        "instance_metadata_tags": "disabled",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_partly_replaced_group_is_recreated_with_its_metadata_settings(session):
+    await _seed(
+        session,
+        {
+            "compute_deployed": "true",
+            "k8s_pipeline_disk_size_gb": "120",
+            aws.ADOPTED_KEY: ["k8s_pipeline_disk_size_gb"],
+            aws.DISK_EDIT_KEY: {"cluster": CLUSTER},
+        },
+    )
+    with _root_read(result={**ROOT_GP2, "metadata_options": METADATA_HOP_1}):
+        await _prepare(session, _state())
+    resolved = await _resolved(session, _state(pipelines=False), phase="apply")
+    assert resolved["pipeline_metadata_options"]["http_put_response_hop_limit"] == 1

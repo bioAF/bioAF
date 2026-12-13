@@ -258,6 +258,28 @@ def _root_volume_input(root: dict) -> dict:
     return out
 
 
+_METADATA_FIELDS = {
+    "HttpEndpoint": "http_endpoint",
+    "HttpTokens": "http_tokens",
+    "HttpPutResponseHopLimit": "http_put_response_hop_limit",
+    "InstanceMetadataTags": "instance_metadata_tags",
+}
+
+
+def _metadata_input(observed: dict | None) -> dict:
+    """``pipeline_metadata_options`` from an EC2 MetadataOptions record (the fields it sets)."""
+    return {
+        name: (observed or {})[key] for key, name in _METADATA_FIELDS.items() if (observed or {}).get(key) is not None
+    }
+
+
+def _template_metadata(template: dict | None) -> dict:
+    """This module's template's metadata settings in state, in the module's input shape."""
+    blocks = (template or {}).get("metadata_options") or []
+    block = blocks[0] if blocks else {}
+    return {name: block[name] for name in _METADATA_FIELDS.values() if block.get(name) not in (None, "")}
+
+
 async def _observed_root_volume(cluster: str, region: str | None) -> dict:
     """The legacy group's root volume as EKS's own launch template (the exact version its Auto Scaling
     group uses) and, where that leaves the type to the AMI, the AMI define it. Raises when unreadable."""
@@ -327,6 +349,7 @@ async def prepare_run(
     }
     observed_type: str | None = None
     observed_root: dict | None = None
+    observed_metadata: dict | None = None
 
     if rep == FRESH:
         recorded_type = recorded.get(cs.PIPELINE_DISK_TYPE)
@@ -339,6 +362,8 @@ async def prepare_run(
         )
         if recorded and isinstance(baseline.get("root_volume"), dict):
             tfvars["pipeline_root_volume"] = baseline["root_volume"]
+        if recorded and isinstance(baseline.get("metadata_options"), dict) and baseline["metadata_options"]:
+            tfvars["pipeline_metadata_options"] = baseline["metadata_options"]
     elif rep == TEMPLATE:
         root = _template_root(pools.template)
         tfvars["pipeline_launch_template"] = True
@@ -347,6 +372,10 @@ async def prepare_run(
         tfvars["pipeline_root_volume"] = _root_volume_input(root)
         observed_type = root.get("volume_type")
         observed_root = tfvars["pipeline_root_volume"]
+        metadata = _template_metadata(pools.template)
+        if metadata:
+            tfvars["pipeline_metadata_options"] = metadata
+        observed_metadata = metadata or None
     elif rep == EXTERNAL:
         attached = _group_template(pools.pipelines) or {}
         if _disk_edit_pending(config, pools):
@@ -373,6 +402,7 @@ async def prepare_run(
                 ) from exc
             observed_type = observed.get("volume_type")
             observed_root = _root_volume_input(observed)
+            observed_metadata = _metadata_input(observed.get("metadata_options"))
             if cs.PIPELINE_DISK_TYPE in adopted:
                 disk_type = _setting(cs.PIPELINE_DISK_TYPE, adopted, config, None)
             elif observed_type in SELECTABLE_DISK_TYPES:
@@ -387,17 +417,21 @@ async def prepare_run(
             tfvars["pipeline_disk_size_gb"] = _setting(cs.PIPELINE_DISK_SIZE, adopted, config, size_in_state)
             tfvars["pipeline_disk_type"] = disk_type
             tfvars["pipeline_root_volume"] = _root_volume_input(observed)
+            if observed_metadata:
+                # Keep the instance metadata settings the group's nodes run with today.
+                tfvars["pipeline_metadata_options"] = observed_metadata
         else:
             tfvars["pipeline_launch_template"] = False
             tfvars["pipeline_disk_size_gb"] = size_in_state
             try:
                 observed = await _observed_root_volume(pools.cluster_name or "", region)
                 observed_type, observed_root = observed.get("volume_type"), _root_volume_input(observed)
+                observed_metadata = _metadata_input(observed.get("metadata_options"))
             except Exception as exc:  # a display fact only here: an unrelated plan never depends on it
                 logger.info("Pipeline root volume not read for the configuration baseline: %s", exc)
 
     if phase == "plan":
-        await _record_baseline(session, config, pools, rep, observed_type, observed_root)
+        await _record_baseline(session, config, pools, rep, observed_type, observed_root, observed_metadata)
     config[RESOLVED_KEY] = tfvars
     return config
 
@@ -417,7 +451,13 @@ async def _set(session: AsyncSession, config: dict, key: str, value: str) -> Non
 
 
 async def _record_baseline(
-    session, config, pools: StatePools, rep: str, disk_type: str | None, root_volume: dict | None
+    session,
+    config,
+    pools: StatePools,
+    rep: str,
+    disk_type: str | None,
+    root_volume: dict | None,
+    metadata_options: dict | None = None,
 ) -> None:
     """What the identified cluster's state runs, for the configuration view of unconfigured fields."""
     if rep == FRESH:
@@ -448,6 +488,10 @@ async def _record_baseline(
         baseline["root_volume"] = root_volume
     elif same and previous.get("root_volume"):
         baseline["root_volume"] = previous["root_volume"]
+    if metadata_options:
+        baseline["metadata_options"] = metadata_options
+    elif same and previous.get("metadata_options"):
+        baseline["metadata_options"] = previous["metadata_options"]
     if previous != baseline:
         await _set(session, config, BASELINE_KEY, json.dumps(baseline, sort_keys=True))
 
@@ -490,6 +534,9 @@ async def finish_apply(session: AsyncSession, config: dict, *, run_id: int | Non
     root_volume = resolved.get("pipeline_root_volume") or previous.get("root_volume")
     if root_volume:
         baseline["root_volume"] = root_volume
+    metadata_options = resolved.get("pipeline_metadata_options") or previous.get("metadata_options")
+    if metadata_options:
+        baseline["metadata_options"] = metadata_options
     await _set(session, rows, BASELINE_KEY, json.dumps(baseline, sort_keys=True))
     if rows.get(DISK_EDIT_KEY):
         await _set(session, rows, DISK_EDIT_KEY, "")

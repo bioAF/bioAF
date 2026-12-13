@@ -36,6 +36,7 @@ class _Ec2:
         self.image_type = image_type
         self.image_id = image_id
         self.versions_asked = None
+        self.metadata = None
 
     def describe_launch_template_versions(self, LaunchTemplateId, Versions):
         assert LaunchTemplateId == TEMPLATE
@@ -43,6 +44,8 @@ class _Ec2:
         data = {"BlockDeviceMappings": self.mappings}
         if self.image_id:
             data["ImageId"] = self.image_id
+        if self.metadata:
+            data["MetadataOptions"] = self.metadata
         return {"LaunchTemplateVersions": [{"LaunchTemplateData": data}]}
 
     def describe_images(self, ImageIds):
@@ -115,3 +118,12 @@ def test_a_type_neither_defines_is_reported_unknown_not_guessed():
 def test_a_group_without_a_template_reference_is_an_error_not_a_guess():
     with _clients({}, _Ec2([])), pytest.raises(RuntimeError, match="no launch template"):
         aws.node_group_root_volume("bioaf-acme-c0ffee", "bioaf-pipelines", None)
+
+
+def test_the_templates_instance_metadata_settings_are_read():
+    group = {"LaunchTemplate": {"LaunchTemplateId": TEMPLATE, "Version": "1"}}
+    ec2 = _Ec2([{"DeviceName": "/dev/xvda", "Ebs": {"VolumeSize": 100, "VolumeType": "gp3"}}])
+    ec2.metadata = {"HttpTokens": "required", "HttpPutResponseHopLimit": 1, "InstanceMetadataTags": "disabled"}
+    with _clients(group, ec2):
+        root = aws.node_group_root_volume("bioaf-acme-c0ffee", "bioaf-pipelines", None)
+    assert root["metadata_options"] == ec2.metadata

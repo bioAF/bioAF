@@ -1204,6 +1204,14 @@
     "key_name": null,
     "license_specification": [],
     "maintenance_options": [],
+    "metadata_options": [
+     {
+      "http_endpoint": "enabled",
+      "http_put_response_hop_limit": 1,
+      "http_tokens": "required",
+      "instance_metadata_tags": "disabled"
+     }
+    ],
     "monitoring": [],
     "name": "bioaf-acme-c0ffee-pipelines",
     "network_interfaces": [],
@@ -1248,7 +1256,11 @@
     "latest_version": true,
     "license_specification": [],
     "maintenance_options": [],
-    "metadata_options": true,
+    "metadata_options": [
+     {
+      "http_protocol_ipv6": true
+     }
+    ],
     "monitoring": [],
     "name_prefix": true,
     "network_interfaces": [],
@@ -1320,7 +1332,7 @@
  ],
  "existing_state": "legacy",
  "legacy_ref": "951415e6",
- "module_digest": "3fd24b45d15c91862a7efc3ca4ab5764a490b56c4bcd8b5282a894bfd5956dee",
+ "module_digest": "28b8357428118b3b9922173293ee5db39bc25ec69512706fd676ff2825953187",
  "provider_selections": {
   "registry.terraform.io/hashicorp/aws": "5.100.0",
   "registry.terraform.io/hashicorp/tls": "4.4.2"

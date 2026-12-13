@@ -54,10 +54,12 @@ existing group replaces the group, so it happens only when an operator changes t
 | Upgrade, unrelated edits, Check for Infrastructure Updates | Nothing. |
 
 A size-only change keeps the node group's current type (a `gp2` group stays `gp2`); a type-only
-change keeps the size. Explicit encryption and KMS settings of the root volume are carried into the
-new template. The template sets only the root volume: EKS keeps choosing the AMI and bootstrap,
-attaches the cluster security group and applies its own instance metadata settings, as it did
-before.
+change keeps the size. Explicit encryption and KMS settings of the root volume, and the nodes'
+instance metadata settings (IMDSv2 required, hop limit 1), are carried into the new template. The
+template sets only the root volume and those metadata settings: EKS keeps choosing the AMI and
+bootstrap and attaches the cluster security group, as it did before. The metadata settings are
+explicit because EKS raises the hop limit to 2 for a group whose template leaves them unset, which
+would let ordinary pods reach the node's instance credentials.
 
 The plan stops with nothing changed when:
 
@@ -74,13 +76,22 @@ interactive, system and pipeline-head groups keep their existing disks (100, 30 
 
 ## Permissions
 
-The installer's existing `bioaf-app-access-core` policy covers the launch template lifecycle:
-`ec2:CreateLaunchTemplate` with the installation tag at creation (the compute stack's default tags
-supply it), new versions, default-version changes and deletion of templates carrying the tag, and
-`ec2:Describe*` / `autoscaling:Describe*` for reading the current root volume. No new permission is
-added in this release. If a first disk change fails with an access error naming `ec2:RunInstances`
-or a launch template, reconcile the app policy with the procedure in
-[AWS permission reconciliation](aws-permissions-reconcile.md) and report it.
+This release adds one statement to the installer's `bioaf-app-access-core` policy:
+`Ec2LaunchViaOwnedTemplate`. When a managed node group uses a launch template, EKS checks it by
+authorizing `ec2:RunInstances` as bioAF's app role, without tags, through that template. The
+statement allows `ec2:RunInstances` on instances, volumes, network interfaces, security groups and
+images only when the call names a launch template (`ec2:LaunchTemplate`); the template itself must
+carry this installation's `bioaf:installation` tag (the existing `Ec2ChangeOwned` statement), so only
+bioAF's own templates qualify. The existing statements already cover creating the tagged template,
+its versions and deletion, and the `ec2:Describe*` / `autoscaling:Describe*` reads.
+
+**Existing AWS installations:** reconcile the app policy with operator credentials before the first
+pipeline disk change, following [AWS permission reconciliation](aws-permissions-reconcile.md). The
+application cannot grant this itself. Without it, the first disk change fails at node group creation
+with `You are not authorized to launch instances with this launch template`; because the old group
+is removed first, the pipeline pool then has no node group until the change is applied again after
+the reconciliation (the next apply recreates it with the requested disk). New installations get the
+statement from the installer.
 
 ## Recovery and rollback
 

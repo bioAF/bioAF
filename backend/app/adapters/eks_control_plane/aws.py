@@ -173,4 +173,6 @@ def node_group_root_volume(cluster: str, nodegroup: str, region: str | None) -> 
         "kms_key_id": ebs.get("KmsKeyId"),
         "source": source,
         "launch_template": reference,
+        # The instance metadata settings nodes launch with (IMDS tokens, hop limit, tags).
+        "metadata_options": data.get("MetadataOptions"),
     }

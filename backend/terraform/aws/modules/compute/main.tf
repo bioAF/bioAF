@@ -349,11 +349,12 @@ resource "aws_eks_node_group" "system" {
 }
 
 # The pipelines root disk, when the backend selects the template representation. Deliberately
-# minimal: only the root block-device mapping (and, through the provider's default tags, the
-# installation tag the app's CreateLaunchTemplate permission requires). AMI, user data, instance
-# type, security groups, network interfaces, instance profile and metadata options stay unset, so
-# EKS keeps its managed AMI and bootstrap and attaches the cluster security group as it does
-# without a template. A disk edit is a new template version, which EKS rolls the nodes onto.
+# minimal: the root block-device mapping and the instance metadata settings (and, through the
+# provider's default tags, the installation tag the app's CreateLaunchTemplate permission requires).
+# AMI, user data, instance type, security groups, network interfaces and instance profile stay unset,
+# so EKS keeps its managed AMI and bootstrap and attaches the cluster security group as it does
+# without a template. Metadata settings are explicit because EKS otherwise raises the hop limit to 2
+# for a custom template. A disk edit is a new template version, which EKS rolls the nodes onto.
 resource "aws_launch_template" "pipelines" {
   count                  = var.pipeline_launch_template && var.pipeline_launch_template_override == null ? 1 : 0
   name                   = "${local.cluster_name}-pipelines"
@@ -370,6 +371,13 @@ resource "aws_launch_template" "pipelines" {
       encrypted             = var.pipeline_root_volume.encrypted == null ? null : tostring(var.pipeline_root_volume.encrypted)
       kms_key_id            = var.pipeline_root_volume.kms_key_id
     }
+  }
+
+  metadata_options {
+    http_endpoint               = var.pipeline_metadata_options.http_endpoint
+    http_tokens                 = var.pipeline_metadata_options.http_tokens
+    http_put_response_hop_limit = var.pipeline_metadata_options.http_put_response_hop_limit
+    instance_metadata_tags      = var.pipeline_metadata_options.instance_metadata_tags
   }
 }
 

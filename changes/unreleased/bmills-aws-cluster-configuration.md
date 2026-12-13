@@ -12,5 +12,7 @@
   nodes, and lowering a node limit can remove running nodes. GCP's choices and confirmations are unchanged.
 - Size notebook tiers and Nextflow task limits from the pool's real EC2 shape on AWS, instead of the GCE
   defaults.
+- Existing AWS installations: reconcile the app policy (it gains `Ec2LaunchViaOwnedTemplate`) before the
+  first pipeline disk change; EKS refuses the new launch template without it.
 - See `docs/operations/cluster-configuration.md` for the AWS upgrade behavior, permissions and rollback
   limits.
