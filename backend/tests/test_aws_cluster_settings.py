@@ -679,3 +679,24 @@ async def test_a_partly_replaced_group_is_recreated_with_its_metadata_settings(s
         await _prepare(session, _state())
     resolved = await _resolved(session, _state(pipelines=False), phase="apply")
     assert resolved["pipeline_metadata_options"]["http_put_response_hop_limit"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_missing_legacy_group_without_a_disk_edit_is_recreated_as_legacy(session):
+    """A legacy group lost part way through a machine or Spot replacement: recreate it as it was,
+    without adopting the template (which only an explicit disk edit does)."""
+    await _seed(
+        session,
+        {
+            "compute_deployed": "true",
+            "k8s_pipeline_machine_type": "r5.8xlarge",
+            aws.ADOPTED_KEY: ["k8s_pipeline_machine_type"],
+        },
+    )
+    with _root_read():
+        await _prepare(session, _state())  # records the legacy baseline
+    resolved = await _resolved(session, _state(pipelines=False), phase="apply")
+    assert resolved["pipeline_launch_template"] is False
+    assert resolved["pipeline_disk_size_gb"] == 100
+    assert resolved["pipeline_instance_type"] == "r5.8xlarge"
+    assert "pipeline_disk_type" not in resolved

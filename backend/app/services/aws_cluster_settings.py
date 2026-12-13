@@ -351,7 +351,13 @@ async def prepare_run(
     observed_root: dict | None = None
     observed_metadata: dict | None = None
 
-    if rep == FRESH:
+    if rep == FRESH and recorded and baseline.get("representation") == LEGACY and not _disk_edit_pending(config, pools):
+        # A legacy group lost part way through a machine or Spot replacement: recreate it as it was.
+        # Only an explicit disk edit adopts the template (which also needs EKS's template launch
+        # permission an installation may not have reconciled yet).
+        tfvars["pipeline_launch_template"] = False
+        tfvars["pipeline_disk_size_gb"] = recorded.get(cs.PIPELINE_DISK_SIZE) or _DEFAULTS.pipeline_disk_size_gb
+    elif rep == FRESH:
         recorded_type = recorded.get(cs.PIPELINE_DISK_TYPE)
         tfvars["pipeline_launch_template"] = True
         tfvars["pipeline_disk_size_gb"] = _setting(
