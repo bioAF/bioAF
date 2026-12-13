@@ -311,6 +311,11 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_aws_compute_plan_fixtures.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_aws_compute_plan_guardrails.py": {
    "category": "single_connection",
    "evidence": [

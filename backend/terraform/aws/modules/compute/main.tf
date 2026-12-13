@@ -348,6 +348,31 @@ resource "aws_eks_node_group" "system" {
   ]
 }
 
+# The pipelines root disk, when the backend selects the template representation. Deliberately
+# minimal: only the root block-device mapping (and, through the provider's default tags, the
+# installation tag the app's CreateLaunchTemplate permission requires). AMI, user data, instance
+# type, security groups, network interfaces, instance profile and metadata options stay unset, so
+# EKS keeps its managed AMI and bootstrap and attaches the cluster security group as it does
+# without a template. A disk edit is a new template version, which EKS rolls the nodes onto.
+resource "aws_launch_template" "pipelines" {
+  count                  = var.pipeline_launch_template ? 1 : 0
+  name                   = "${local.cluster_name}-pipelines"
+  description            = "bioAF pipelines node root volume"
+  update_default_version = true
+
+  block_device_mappings {
+    device_name = var.pipeline_root_volume.device_name
+
+    ebs {
+      volume_size           = var.pipeline_disk_size_gb
+      volume_type           = var.pipeline_disk_type
+      delete_on_termination = tostring(var.pipeline_root_volume.delete_on_termination)
+      encrypted             = var.pipeline_root_volume.encrypted == null ? null : tostring(var.pipeline_root_volume.encrypted)
+      kms_key_id            = var.pipeline_root_volume.kms_key_id
+    }
+  }
+}
+
 resource "aws_eks_node_group" "pipelines" {
   cluster_name    = aws_eks_cluster.this.name
   node_group_name = "bioaf-pipelines"
@@ -355,7 +380,16 @@ resource "aws_eks_node_group" "pipelines" {
   subnet_ids      = aws_subnet.public[*].id
   instance_types  = [var.pipeline_instance_type]
   capacity_type   = var.pipeline_use_spot ? "SPOT" : "ON_DEMAND"
-  disk_size       = 100
+  # EKS refuses a disk size on a group whose launch template carries the disk.
+  disk_size = var.pipeline_launch_template ? null : var.pipeline_disk_size_gb
+
+  dynamic "launch_template" {
+    for_each = aws_launch_template.pipelines
+    content {
+      id      = launch_template.value.id
+      version = launch_template.value.latest_version
+    }
+  }
 
   scaling_config {
     min_size     = 0
