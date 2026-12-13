@@ -800,6 +800,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cluster_catalog.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cluster_quota.py": {
    "category": "no_database",
    "evidence": [],
