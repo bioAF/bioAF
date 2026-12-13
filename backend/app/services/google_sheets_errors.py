@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from googleapiclient.errors import HttpError
 
-from app.adapters.credentials import get_credentials_provider
+from app.adapters.credentials import get_google_credentials_provider
 
 logger = logging.getLogger("bioaf.sheets")
 
@@ -120,7 +120,7 @@ def classify(exc: BaseException, phase: str) -> SheetsFailure:
         return _classify_http_error(exc, phase)
     if isinstance(exc, TimeoutError):
         return SheetsFailure(TIMEOUT, phase)
-    credential_kind = get_credentials_provider().credential_failure_kind(exc)
+    credential_kind = get_google_credentials_provider().credential_failure_kind(exc)
     if credential_kind is not None:
         return SheetsFailure(_CREDENTIAL_KINDS[credential_kind], phase)
     if isinstance(exc, ConnectionError) or _is_http_transport_error(exc):
@@ -134,7 +134,7 @@ def classify_credential_construction(exc: BaseException) -> SheetsFailure | None
     Only the narrow credential-construction call is wrapped with this, so malformed stored key
     data (ValueError/KeyError/TypeError from JSON or key parsing) is a credential problem there.
     Returns None for anything else so it propagates as an unexpected failure."""
-    if get_credentials_provider().credential_failure_kind(exc) is not None:
+    if get_google_credentials_provider().credential_failure_kind(exc) is not None:
         return classify(exc, CREDENTIALS)
     if isinstance(exc, (ValueError, KeyError, TypeError)):
         return SheetsFailure(UPSTREAM_AUTH, CREDENTIALS)

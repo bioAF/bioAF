@@ -339,6 +339,17 @@ generate_env() {
     existing_secret_key=$(read_env_value "SECRET_KEY")
     existing_environment=$(read_env_value "BIOAF_ENVIRONMENT")
     existing_encryption_keys=$(read_env_value "BIOAF_ENCRYPTION_KEYS")
+    # Optional bootstrap cloud identity staged from the setup prefill (installer/cloud_identity.sh): kept as is.
+    local existing_cloud_provider existing_aws_account_id existing_aws_region identity_section=""
+    existing_cloud_provider=$(read_env_value "BIOAF_CLOUD_PROVIDER")
+    existing_aws_account_id=$(read_env_value "BIOAF_AWS_ACCOUNT_ID")
+    existing_aws_region=$(read_env_value "BIOAF_AWS_REGION")
+    if [ -n "$existing_cloud_provider$existing_aws_account_id$existing_aws_region" ]; then
+        identity_section=$'\n# Cloud identity (optional; staged from the setup prefill, the stored configuration stays authoritative)'
+        [ -n "$existing_cloud_provider" ] && identity_section+=$'\n'"BIOAF_CLOUD_PROVIDER=$existing_cloud_provider"
+        [ -n "$existing_aws_account_id" ] && identity_section+=$'\n'"BIOAF_AWS_ACCOUNT_ID=$existing_aws_account_id"
+        [ -n "$existing_aws_region" ] && identity_section+=$'\n'"BIOAF_AWS_REGION=$existing_aws_region"
+    fi
 
     # Determine values: keep existing unless --force or missing
     local pg_user pg_password pg_db secret_key environment encryption_keys
@@ -446,6 +457,9 @@ BIOAF_EDGE_TOKEN=$(openssl rand -hex 32)
 # Environment
 BIOAF_ENVIRONMENT=$environment
 ENVEOF
+    if [ -n "$identity_section" ]; then
+        printf '%s\n' "$identity_section" >> "$ENV_FILE"
+    fi
 
     green "Environment file written to docker/.env"
 

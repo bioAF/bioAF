@@ -183,14 +183,34 @@ async def bootstrap_metadata(ctx: StartupContext) -> None:
     from app.database import async_session_factory
     from app.services.bootstrap_metadata import (
         persist_app_sa_from_metadata,
+        persist_bootstrap_aws_target,
         persist_bootstrap_sa_from_metadata,
         persist_cloud_provider,
     )
 
     async with async_session_factory() as session:
         await persist_cloud_provider(session)
+        await persist_bootstrap_aws_target(session)
         await persist_bootstrap_sa_from_metadata(session)
         await persist_app_sa_from_metadata(session)
+
+
+async def cloud_identity(ctx: StartupContext) -> None:
+    """Resolve the installation's cloud from the stored configuration before any provider consumer.
+
+    Required, unlike the metadata step above: the stored cloud_provider (else the optional BIOAF_CLOUD_PROVIDER,
+    else the GCP default) selects every seam before the direct log sink and the registry build providers, so a
+    known AWS installation never falls back to GCP while metadata is unavailable. An invalid stored cloud or
+    override stops startup here. The resolution is forgotten only after owned work has settled.
+    """
+    from app.database import async_session_factory
+    from app.platform.cloud_provider import installation_identity, load_resolved_backends, reset_resolved_backends
+
+    ctx.after_work.callback(reset_resolved_backends)
+    async with async_session_factory() as session:
+        await load_resolved_backends(session)
+    identity = installation_identity()
+    logger.info("Installation cloud: %s (source=%s)", identity.cloud, identity.source)
 
 
 async def cloud_logging(ctx: StartupContext) -> None:
@@ -508,6 +528,7 @@ async def interrupted_local_jobs(ctx: StartupContext) -> None:
 
 NORMAL_STEPS = [
     Step("bootstrap_metadata", bootstrap_metadata, "optional", "Bootstrap metadata read skipped: %s", logging.INFO),
+    Step("cloud_identity", cloud_identity),
     Step("cloud_logging", cloud_logging, "optional", "Direct log sink not configured: %s", logging.INFO),
     Step("smtp_settings", smtp_settings, "optional", "Could not load SMTP settings from database: %s"),
     Step("notifications", notifications),

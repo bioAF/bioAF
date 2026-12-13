@@ -43,11 +43,6 @@ def aws_role_not_yet_passable(message: str) -> bool:
     return "iam:PassRole" in message and ("AccessDenied" in message or "not authorized" in message)
 
 
-async def _noop_cleanup() -> None:
-    """No credential temp files to remove (the AWS provider uses ambient creds)."""
-    return None
-
-
 class TerraformCloud(ABC):
     """The cloud-divergent operations the TerraformExecutor delegates to."""
 
@@ -293,11 +288,11 @@ class AwsTerraformCloud(TerraformCloud):
         return args
 
     async def build_provider_env(self, config: dict) -> tuple[dict, Callable[[], Awaitable[None]]]:
-        region = config.get("aws_region") or "us-east-1"
-        # No credential injection: on the EC2 VM the bioaf-app instance profile is
-        # the ambient credential (IMDS), the same role S3StorageProvider uses.
-        env = {"AWS_REGION": region, "AWS_DEFAULT_REGION": region}
-        return env, _noop_cleanup
+        # The credentials seam owns the child's authentication: region only, so the child resolves the bioaf-app
+        # instance profile (IMDS) itself and refreshes it for its whole lifetime.
+        from app.adapters.credentials import create_credentials_provider
+
+        return await create_credentials_provider("aws").build_subprocess_env(config)
 
     def is_configured(self, config: dict) -> bool:
         # The account identity gates bootstrap; the VM's instance profile supplies
@@ -592,10 +587,10 @@ class GcpTerraformCloud(TerraformCloud):
         return args
 
     async def build_provider_env(self, config: dict) -> tuple[dict, Callable[[], Awaitable[None]]]:
-        from app.adapters.credentials.credential_injector import GCPCredentialInjector
+        # The credentials seam owns the child's authentication (the injector's temp key or impersonation env).
+        from app.adapters.credentials import create_credentials_provider
 
-        env, cleanup = await GCPCredentialInjector.build_env(config)
-        return env, cleanup
+        return await create_credentials_provider("gcp").build_subprocess_env(config)
 
     def is_configured(self, config: dict) -> bool:
         return config.get("gcp_credentials_configured", "false") == "true"

@@ -96,7 +96,7 @@ async def _get_gke_credentials(session: AsyncSession):
     vm_default returns None so the GKE client uses the VM's attached identity.
     Same pattern as GcsStorageService.get_credentials().
     """
-    from app.adapters.credentials import get_credentials_provider
+    from app.adapters.credentials import get_google_credentials_provider
     from app.platform.platform_config_service import PlatformConfigService
 
     config = await PlatformConfigService.get_many(
@@ -112,7 +112,7 @@ async def _get_gke_credentials(session: AsyncSession):
         return None
 
     try:
-        return get_credentials_provider().load_credentials(config)
+        return get_google_credentials_provider().load_credentials(config)
     except Exception as e:
         logger.warning("Failed to load GKE credentials from platform_config: %s", e)
         return None

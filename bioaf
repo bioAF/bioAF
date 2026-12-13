@@ -57,6 +57,11 @@ if [ -f "$SCRIPT_DIR/installer/managed_file.sh" ]; then
     # shellcheck source=installer/managed_file.sh
     source "$SCRIPT_DIR/installer/managed_file.sh"
 fi
+# Optional bootstrap cloud identity, staged from the setup prefill into docker/.env (plan step 05).
+if [ -f "$SCRIPT_DIR/installer/cloud_identity.sh" ]; then
+    # shellcheck source=installer/cloud_identity.sh
+    source "$SCRIPT_DIR/installer/cloud_identity.sh"
+fi
 # The host python3 check. Sourced now, like the host I/O program below, so an update that checks out another
 # release keeps using the code this process started with.
 if [ -f "$SCRIPT_DIR/installer/host_prereqs.sh" ]; then
@@ -569,6 +574,29 @@ build_setup_reexec_cmd() {
     printf '%s' "${cmd% }"
 }
 
+setup_prefill_path() {
+    # The prefill `./bioaf setup` applies: the explicit --prefill path, else (with --local-build) the one this host
+    # already holds (discover_prefill_file), else nothing. Usage: setup_prefill_path <explicit> <local_build>
+    if [ -n "$1" ]; then
+        echo "$1"
+    elif [ "$2" = true ]; then
+        discover_prefill_file
+    fi
+}
+
+stage_setup_cloud_identity() {
+    # Copy the prefill's non-secret cloud identity into docker/.env before the backend first starts, so it knows
+    # its cloud before the database is available. Optional: a prefill without identity changes nothing, and a
+    # failure here leaves the earlier file and does not stop setup (the prefill's platform_config write still
+    # records the identity). Usage: stage_setup_cloud_identity <prefill>
+    [ -n "$1" ] || return 0
+    command -v cloud_identity_stage >/dev/null 2>&1 || return 0
+    if ! cloud_identity_stage "$1" "$ENV_FILE"; then
+        yellow "Could not stage the cloud identity into docker/.env; setup continues and the stored configuration applies."
+    fi
+    return 0
+}
+
 discover_prefill_file() {
     # Echo the first prefill file present on this host, in priority order:
     # the install-gcp.sh handoff drop (~/.bioaf-prefill.yaml), then the
@@ -717,6 +745,16 @@ cmd_setup() {
             "$SCRIPT_DIR/install.sh" generate-certs
     fi
 
+    # --local-build pre-applies the prefill install-gcp.sh already dropped on this host; an explicit --prefill
+    # always wins. Resolved now so its cloud identity reaches docker/.env before the backend first starts.
+    if [ "$local_build" = true ] && [ -z "$prefill_path" ]; then
+        prefill_path="$(setup_prefill_path "" "$local_build")"
+        [ -n "$prefill_path" ] && green "Using prefill found on this host: $prefill_path"
+    fi
+    if [ -n "$prefill_path" ]; then
+        step "Stage cloud identity from the prefill" -- stage_setup_cloud_identity "$prefill_path"
+    fi
+
     # Remove stale database volume if it exists. The volume holds the
     # old password from a previous install, which won't match the newly
     # generated credentials.
@@ -799,11 +837,8 @@ for v in cfg.get('volumes', {}).values():
     #
     # --local-build pre-applies the prefill install-gcp.sh already dropped on
     # this host, so `./bioaf setup --local-build` fills platform_config without
-    # an explicit --prefill. An explicit --prefill always wins.
-    if [ "$local_build" = true ] && [ -z "$prefill_path" ]; then
-        prefill_path="$(discover_prefill_file)"
-        [ -n "$prefill_path" ] && green "Using prefill found on this host: $prefill_path"
-    fi
+    # an explicit --prefill (resolved above, before the first startup). An
+    # explicit --prefill always wins.
 
     if [ -n "$prefill_path" ]; then
         step "Copy prefill into backend container" -- \

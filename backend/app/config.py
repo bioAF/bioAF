@@ -13,6 +13,9 @@ from app.settings_contract import (
     LogDelivery,
     SettingsError,
     describe_settings_error,
+    parse_aws_account_id,
+    parse_aws_region,
+    parse_cloud_provider,
     parse_compute_mode,
     parse_log_delivery,
 )
@@ -88,6 +91,13 @@ class Settings(BaseSettings):
     jwt_secret_key: str = "dev-secret-key-change-in-production"
     jwt_algorithm: str = "HS256"
     jwt_expiry_hours: int = 24
+
+    # Optional bootstrap identity (BIOAF_CLOUD_PROVIDER / BIOAF_AWS_ACCOUNT_ID / BIOAF_AWS_REGION). Empty means
+    # absent: existing installations keep their stored cloud, or the GCP default when none is stored. Used only to
+    # fill the pre-database gap; the stored platform_config values stay authoritative after the schema gate.
+    cloud_provider: str = ""
+    aws_account_id: str = ""
+    aws_region: str = ""
 
     # GCP
     gcp_project_id: str = ""
@@ -242,6 +252,21 @@ class Settings(BaseSettings):
         if not 1 <= value <= MAX_FILE_VERIFICATION_CONCURRENCY:
             raise ValueError(f"file_verification_concurrency must be between 1 and {MAX_FILE_VERIFICATION_CONCURRENCY}")
         return value
+
+    @field_validator("cloud_provider", mode="before")
+    @classmethod
+    def _normalize_cloud_provider(cls, value: object) -> str:
+        return parse_cloud_provider(value)
+
+    @field_validator("aws_account_id", mode="before")
+    @classmethod
+    def _normalize_aws_account_id(cls, value: object) -> str:
+        return parse_aws_account_id(value)
+
+    @field_validator("aws_region", mode="before")
+    @classmethod
+    def _normalize_aws_region(cls, value: object) -> str:
+        return parse_aws_region(value)
 
     @field_validator("log_delivery", mode="before")
     @classmethod

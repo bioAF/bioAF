@@ -9,13 +9,18 @@ state in code paths the user must run later.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
+import re
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.logging_config import is_running_on_gce
 from app.platform.cloud_provider import CLOUD_PROVIDER_KEY, DEFAULT_CLOUD_PROVIDER, SUPPORTED_CLOUD_PROVIDERS
 from app.platform.platform_config_service import PlatformConfigService
 
@@ -32,16 +37,91 @@ _METADATA_TIMEOUT_SECONDS = 2.0
 _CLOUD_PROVIDER_ATTR_URL = "http://metadata.google.internal/computeMetadata/v1/instance/attributes/bioaf_cloud_provider"
 _IMDS_TOKEN_URL = "http://169.254.169.254/latest/api/token"  # link-local IMDS endpoint
 _IMDS_TOKEN_TTL_HEADER = {"X-aws-ec2-metadata-token-ttl-seconds": "21600"}
+_GCE_PROBE_URL = "http://169.254.169.254/computeMetadata/v1/project/project-id"
+_GOOGLE_FLAVOR = {"Metadata-Flavor": "Google"}
+
+# Metadata is a bounded fallback and consistency signal (plan step 05): every probe goes only to the fixed
+# endpoint it names, bypasses any configured proxy, does not follow redirects, and reads at most this many bytes.
+_METADATA_MAX_BYTES = 4096
+# Cloud discovery (explicit attribute, GCE probe, EC2 probe) as a whole: one attempt per endpoint, each bounded by
+# _METADATA_TIMEOUT_SECONDS, all within this total. No retry loop.
+_DISCOVERY_BUDGET_SECONDS = 8.0
+_monotonic = time.monotonic
+# An IMDSv2 session token: an opaque base64-style string. Anything else (an HTML page, an empty body) is not EC2.
+_IMDS_TOKEN = re.compile(r"[A-Za-z0-9_\-+/=]{16,1024}")
+
+_discovery_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "bioaf_metadata_discovery_deadline", default=None
+)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: a metadata probe must never become a request to another endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401 - urllib hook
+        return None
+
+
+# No ProxyHandler entries: HTTP(S)_PROXY in the environment is ignored for metadata probes.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+@dataclass(frozen=True)
+class MetadataResponse:
+    status: int
+    headers: Mapping[str, str]  # lower-cased names
+    body: bytes
+
+
+def _metadata_request(
+    url: str, *, method: str = "GET", headers: Mapping[str, str] | None = None, timeout: float | None = None
+) -> MetadataResponse | None:
+    """One bounded request to a fixed metadata endpoint, or None (unreachable, non-2xx, redirect, oversized)."""
+    req = urllib.request.Request(url, method=method, headers=dict(headers or {}))
+    try:
+        with _OPENER.open(req, timeout=timeout or _METADATA_TIMEOUT_SECONDS) as resp:
+            body = resp.read(_METADATA_MAX_BYTES + 1)
+            if len(body) > _METADATA_MAX_BYTES:
+                return None
+            return MetadataResponse(resp.status, {k.lower(): v for k, v in resp.headers.items()}, body)
+    except Exception:
+        # Any failure (unreachable, refused redirect, non-2xx, malformed HTTP, timeout) means "no answer": the
+        # probe is an optional signal and its caller applies the resolution rules.
+        return None
+
+
+@contextmanager
+def _discovery_budget() -> Iterator[None]:
+    """Bound every probe made inside the block (this task and threads started from it) to one total budget."""
+    token = _discovery_deadline.set(_monotonic() + _DISCOVERY_BUDGET_SECONDS)
+    try:
+        yield
+    finally:
+        _discovery_deadline.reset(token)
+
+
+def _probe(url: str, **kwargs) -> MetadataResponse | None:
+    """A metadata request within the per-request timeout and any remaining discovery budget."""
+    timeout = _METADATA_TIMEOUT_SECONDS
+    deadline = _discovery_deadline.get()
+    if deadline is not None:
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            return None
+        timeout = min(timeout, remaining)
+    return _metadata_request(url, timeout=timeout, **kwargs)
 
 
 def _read_metadata_attribute(url: str = _METADATA_URL) -> str | None:
-    """Synchronously read a VM-metadata attribute. Returns None when absent."""
-    req = urllib.request.Request(url, headers={"Metadata-Flavor": "Google"})
-    try:
-        with urllib.request.urlopen(req, timeout=_METADATA_TIMEOUT_SECONDS) as resp:
-            return resp.read().decode().strip()
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+    """Synchronously read a GCE VM-metadata attribute. Returns None when absent or not from GCE's server."""
+    response = _probe(url, headers=_GOOGLE_FLAVOR)
+    if response is None or response.status != 200 or response.headers.get("metadata-flavor") != "Google":
         return None
+    try:
+        value = response.body.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    return value or None
 
 
 async def get_attached_sa_email() -> str | None:
@@ -102,18 +182,22 @@ async def persist_app_sa_from_metadata(session: AsyncSession) -> bool:
 
 
 def _read_explicit_cloud_provider() -> str | None:
-    """Read the installer-stamped ``bioaf_cloud_provider`` value.
+    """Read the intended cloud: the optional ``BIOAF_CLOUD_PROVIDER`` setting, else the GCE attribute.
 
-    Today this reads the GCE metadata attribute. The EC2 explicit read (user-data
-    / instance tag via IMDSv2) is stage 7c; until then EC2 installs are identified
-    by auto-detection instead, so this returning None on EC2 is expected.
+    The setting is the host-configuration handoff the installers write before first startup (validated by
+    settings, so it is ``gcp``, ``aws`` or absent); it needs no metadata access, which is how an EC2 install is
+    identified when IMDS is unavailable. Without it, the installer-stamped ``bioaf_cloud_provider`` GCE metadata
+    attribute is read; on EC2 that returns None and auto-detection applies.
     """
-    return _read_metadata_attribute(_CLOUD_PROVIDER_ATTR_URL)
+    from app.platform.cloud_provider import bootstrap_cloud
+
+    return bootstrap_cloud() or _read_metadata_attribute(_CLOUD_PROVIDER_ATTR_URL)
 
 
 def _is_gce() -> bool:
-    """True if running on a GCE instance (Metadata-Flavor: Google probe)."""
-    return is_running_on_gce()
+    """True if the GCE metadata server answers, with its ``Metadata-Flavor: Google`` response header."""
+    response = _probe(_GCE_PROBE_URL, headers=_GOOGLE_FLAVOR)
+    return response is not None and response.status == 200 and response.headers.get("metadata-flavor") == "Google"
 
 
 def _is_ec2_imdsv2() -> bool:
@@ -123,12 +207,14 @@ def _is_ec2_imdsv2() -> bool:
     successful token response reliably identifies an EC2 instance with no risk of
     a GCE false positive.
     """
-    req = urllib.request.Request(_IMDS_TOKEN_URL, method="PUT", headers=_IMDS_TOKEN_TTL_HEADER)
-    try:
-        with urllib.request.urlopen(req, timeout=_METADATA_TIMEOUT_SECONDS) as resp:
-            return resp.status == 200 and bool(resp.read().strip())
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+    response = _probe(_IMDS_TOKEN_URL, method="PUT", headers=_IMDS_TOKEN_TTL_HEADER)
+    if response is None or response.status != 200:
         return False
+    try:
+        token = response.body.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return False
+    return bool(_IMDS_TOKEN.fullmatch(token))
 
 
 def _detect_cloud_provider() -> str | None:
@@ -186,8 +272,10 @@ async def persist_cloud_provider(session: AsyncSession) -> bool:
     if existing:
         return True
 
-    explicit = await asyncio.to_thread(_read_explicit_cloud_provider)
-    detected = await asyncio.to_thread(_detect_cloud_provider)
+    with _discovery_budget():
+        # to_thread copies this context, so the probes in the worker threads share the one deadline.
+        explicit = await asyncio.to_thread(_read_explicit_cloud_provider)
+        detected = await asyncio.to_thread(_detect_cloud_provider)
     resolved = _reconcile(explicit, detected)
     if resolved is None:
         logger.info(
@@ -200,3 +288,25 @@ async def persist_cloud_provider(session: AsyncSession) -> bool:
     await session.commit()
     logger.info("Persisted cloud_provider=%s (explicit=%s detected=%s).", resolved, explicit, detected)
     return True
+
+
+async def persist_bootstrap_aws_target(session: AsyncSession) -> bool:
+    """Fill absent ``aws_account_id`` / ``aws_region`` rows from the optional bootstrap settings.
+
+    Fill-only: a stored value is never overwritten, so a later configuration edit or prefill write stays
+    authoritative and a stale host setting cannot undo it. Returns True when a row was written.
+    """
+    from app.config import settings
+
+    wanted = {"aws_account_id": settings.aws_account_id, "aws_region": settings.aws_region}
+    wanted = {key: value for key, value in wanted.items() if value}
+    if not wanted:
+        return False
+    stored = await PlatformConfigService.get_many(session, list(wanted))
+    missing = {key: value for key, value in wanted.items() if not stored.get(key)}
+    for key, value in missing.items():
+        await PlatformConfigService.set(session, key, value)
+    if missing:
+        await session.commit()
+        logger.info("Filled absent AWS target settings from bootstrap configuration: %s", sorted(missing))
+    return bool(missing)

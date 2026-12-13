@@ -147,3 +147,21 @@ async def test_maintenance_asks_for_a_restart_once_a_retry_completes(db_engine, 
                 break
             await asyncio.sleep(0.01)
     assert restarts == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_closed_gate_resolves_no_stored_cloud(db_engine, monkeypatch, real_secrets):
+    """Behind a closed gate the stored configuration may not match this code, so no cloud is resolved from it."""
+    from app.platform import cloud_provider
+
+    async def _closed(_engine):
+        return FAILED
+
+    async def _must_not_run(*_a, **_k):
+        raise AssertionError("the stored cloud was read while the gate was closed")
+
+    monkeypatch.setattr(schema_upgrade, "compatibility", _closed)
+    monkeypatch.setattr(main_module, "engine", db_engine)
+    monkeypatch.setattr(cloud_provider, "load_resolved_backends", _must_not_run)
+    async with main_module.lifespan(FastAPI()):
+        assert cloud_provider.installation_identity().source == "default"

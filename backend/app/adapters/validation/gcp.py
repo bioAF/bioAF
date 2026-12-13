@@ -34,13 +34,20 @@ import yaml
 from google.cloud import container_v1, resourcemanager_v3, storage
 from google.cloud import service_usage_v1
 
-from app.adapters.credentials import get_credentials_provider
+from app.adapters.credentials import get_google_credentials_provider
+from app.adapters.credentials.base import CredentialsProvider
 from app.schemas.gcp_config import (
     GCPValidationCheck,
     GCPValidationResult,
     PermissionDetail,
     SAProbeResult,
 )
+
+
+def get_credentials_provider() -> CredentialsProvider:
+    """The Google credentials provider: GCP validation probes Google credentials, on any installation cloud. Tests patch this seam."""
+    return get_google_credentials_provider()
+
 
 # Maps each tested IAM permission to the role we recommend for granting it.
 _PERMISSION_ROLE_MAP: dict[str, str] = {

@@ -24,6 +24,8 @@ See [architecture and support status](architecture.md) before choosing a deploym
 - [Terraform Version Upgrades](operations/terraform-version-upgrades.md): the automatic raw-state
   backups taken before a new Terraform binary uses a module's state, blocked operations, and rollback
   and restoration rules.
+- [Cloud Identity and Credentials](operations/cloud-identity-and-credentials.md): how an installation knows its
+  cloud, how the backend authenticates on Google Cloud and AWS, validation messages, upgrade and rollback.
 - [Terraform State Lock Recovery](operations/terraform-lock-recovery.md): how bioAF holds and releases
   each module's Terraform state lock, what each recovery outcome means, and how to release a lock bioAF
   did not take.

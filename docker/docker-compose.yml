@@ -59,6 +59,11 @@ services:
       # The application has no default; it normalizes case/whitespace and rejects unknown values.
       BIOAF_COMPUTE_MODE: ${BIOAF_COMPUTE_MODE:-kubernetes}
       BIOAF_GCP_PROJECT_ID: ${GCP_PROJECT_ID:-}
+      # Optional bootstrap cloud identity, staged into docker/.env from the setup prefill. Empty means absent: the
+      # stored cloud (or the GCP default) applies, and the stored values stay authoritative once the database is up.
+      BIOAF_CLOUD_PROVIDER: ${BIOAF_CLOUD_PROVIDER:-}
+      BIOAF_AWS_ACCOUNT_ID: ${BIOAF_AWS_ACCOUNT_ID:-}
+      BIOAF_AWS_REGION: ${BIOAF_AWS_REGION:-}
       # One centralized log path. stdout: the host's Ops Agent ships the backend's JSON lines (setup
       # and start configure it on GCE). Set direct only where nothing collects container output.
       BIOAF_LOG_DELIVERY: ${BIOAF_LOG_DELIVERY:-stdout}

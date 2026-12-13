@@ -17,7 +17,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.credentials import get_credentials_provider
+from app.adapters.credentials import get_google_credentials_provider
+from app.adapters.credentials.base import CredentialsProvider
 from app.api.dependencies import require_permission
 from app.api.streaming_responses import ClosingStreamingResponse
 from app.api.terraform_streaming import client_event
@@ -29,6 +30,12 @@ from app.services import infrastructure_operations as ops
 from app.services.terraform_executor import TerraformExecutor, TerraformProgressEvent
 
 logger = logging.getLogger("bioaf.billing_export_api")
+
+
+def get_credentials_provider() -> CredentialsProvider:
+    """The Google credentials provider: the billing export is a BigQuery dataset, on any installation cloud. Tests patch this seam."""
+    return get_google_credentials_provider()
+
 
 router = APIRouter(tags=["billing_export"])
 

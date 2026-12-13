@@ -63,9 +63,10 @@ def authorized_request(credentials: Any, method: str, url: str, body: dict | Non
     """
     import urllib.request
 
-    from app.adapters.credentials import get_credentials_provider
+    from app.adapters.credentials import get_google_credentials_provider
 
-    token = get_credentials_provider().bearer_token(credentials)
+    # Cloud Build is a Google API: always a Google bearer token, whatever cloud the installation is.
+    token = get_google_credentials_provider().bearer_token(credentials)
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
