@@ -3677,6 +3677,14 @@
    "evidence": [],
    "route": "none"
   },
+  "test_nextflow_pool_sizing.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_nextflow_profile_and_defaults.py": {
    "category": "no_database",
    "evidence": [],
@@ -3882,6 +3890,14 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_notebook_pool_capacity.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_notebook_protected_launch.py": {
    "category": "real_commit",
@@ -4264,6 +4280,14 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_pipeline_oom_machine.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_pipeline_output_service.py": {
    "category": "single_connection",

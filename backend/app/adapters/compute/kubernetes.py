@@ -24,7 +24,13 @@ from app.config import compute_mode_for
 from app.settings_contract import ComputeMode, is_simulated
 from app.adapters.base import ComputeProvider
 from app.adapters.compute.k8s_manifest import ManifestInputs, NextflowLaunch, build_job_manifest, builds_nextflow
-from app.adapters.job_specs import CustomCommandJobSpec, JobSpec, NextflowJobSpec, job_spec_from_dict
+from app.adapters.job_specs import (
+    CustomCommandJobSpec,
+    JobSpec,
+    NextflowJobSpec,
+    PipelinePoolCapacity,
+    job_spec_from_dict,
+)
 from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ConnectionTargetInvalidError, ValidationError
 from app.platform.nextflow_params import INTERNAL_PARAMS, parameter_argument, refuse_malformed_parameter_names
@@ -1353,6 +1359,7 @@ class KubernetesComputeProvider(ComputeProvider):
         ignore_igenomes_base: bool = False,
         pipeline_disk_gb: int | None = None,
         run_id: int | None = None,
+        pipeline_pool: PipelinePoolCapacity | None = None,
     ) -> str:
         """Build a nextflow.config for K8s executor mode.
 
@@ -1402,9 +1409,16 @@ class KubernetesComputeProvider(ComputeProvider):
         # Prevents retry escalation from requesting more than a single
         # node can provide, and retries Spot preemptions without
         # escalating resources.
-        machine = pipeline_machine_type or "n2-highmem-16"
-        cpus, mem_gb = KubernetesComputeProvider._MACHINE_ALLOCATABLE.get(machine, (14, 110))
-        lines.append(f"process.resourceLimits = [cpus: {cpus}, memory: '{mem_gb}.GB']")
+        # The pool's capacity comes resolved from the service for this provider; without it (a legacy
+        # dict spec) the GKE table sizes the cluster's machine name, as it always has.
+        if pipeline_pool is not None:
+            cpus, mem_gb = pipeline_pool.cpus, pipeline_pool.memory_gb
+        else:
+            machine = pipeline_machine_type or "n2-highmem-16"
+            cpus, mem_gb = KubernetesComputeProvider._MACHINE_ALLOCATABLE.get(machine, (14, 110))
+        # An unresolvable machine gets no ceiling at all: another machine's would be wrong.
+        if cpus is not None and mem_gb is not None:
+            lines.append(f"process.resourceLimits = [cpus: {cpus}, memory: '{mem_gb}.GB']")
 
         # Ephemeral storage, which nothing declared until run 43 was evicted for want of it:
         # "The node was low on resource: ephemeral-storage ... Container was using 80520660Ki,
@@ -1422,8 +1436,11 @@ class KubernetesComputeProvider(ComputeProvider):
         # 488 GiB of capacity and only 339 GiB allocatable: the OS, container images and kubelet's
         # eviction threshold take roughly 30%, not the flat 20 GB the previous formula assumed. A
         # request above allocatable schedules nowhere at all.
-        raw_disk_gb = pipeline_disk_gb or 100
-        allocatable_gb = int(raw_disk_gb * KubernetesComputeProvider._ALLOCATABLE_DISK_FRACTION)
+        if pipeline_pool is not None:
+            allocatable_gb = pipeline_pool.disk_allocatable_gb
+        else:
+            raw_disk_gb = pipeline_disk_gb or 100
+            allocatable_gb = int(raw_disk_gb * KubernetesComputeProvider._ALLOCATABLE_DISK_FRACTION)
         disk_request_gb = max(10, min(KubernetesComputeProvider._STEP_DISK_REQUEST_GB, allocatable_gb))
         lines.append(f'process.disk = {{ "{disk_request_gb}.GB" }}')
 
@@ -1498,14 +1515,16 @@ class KubernetesComputeProvider(ComputeProvider):
         # the upstream flags are carried here verbatim. They mirror
         # conf/modules.config in nf-core/scrnaseq 4.1.0 and should be re-checked when
         # the pipeline version moves.
-        sort_ram_gb = max(4, min(mem_gb // 2, mem_gb - KubernetesComputeProvider._GENOME_INDEX_RESERVE_GB))
-        sort_ram_bytes = sort_ram_gb * 1024**3
-        star_args = (
-            "--readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph "
-            "--twopassMode Basic --outSAMtype BAM SortedByCoordinate "
-            f"--limitBAMsortRAM {sort_ram_bytes}"
-        )
-        lines.append(f"process {{ withName: 'STAR_ALIGN' {{ ext.args = '{star_args}' }} }}")
+        # Sized from the node's memory, so it is left to the pipeline when that is unknown.
+        if mem_gb is not None:
+            sort_ram_gb = max(4, min(mem_gb // 2, mem_gb - KubernetesComputeProvider._GENOME_INDEX_RESERVE_GB))
+            sort_ram_bytes = sort_ram_gb * 1024**3
+            star_args = (
+                "--readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph "
+                "--twopassMode Basic --outSAMtype BAM SortedByCoordinate "
+                f"--limitBAMsortRAM {sort_ram_bytes}"
+            )
+            lines.append(f"process {{ withName: 'STAR_ALIGN' {{ ext.args = '{star_args}' }} }}")
 
         return "\n".join(lines)
 
@@ -1745,6 +1764,7 @@ class KubernetesComputeProvider(ComputeProvider):
             ignore_igenomes_base=on_aws,
             pipeline_disk_gb=int(pipeline_disk_raw) if pipeline_disk_raw.isdigit() else None,
             run_id=spec.run_id or None,
+            pipeline_pool=spec.pipeline_pool,
         )
         return NextflowLaunch(image=self.NEXTFLOW_IMAGE, command=tuple(command), config=config)
 

@@ -195,3 +195,18 @@ async def record_edits(session: AsyncSession, updates: dict, *, operation_id: in
         await PlatformConfigService.set(session, key, value)
     await session.flush()
     return writes
+
+
+def job_pool_capacity(current: ActiveClusterSettings):
+    """The pipelines pool's capacity in the job spec's terms (the adapter's typed input)."""
+    from app.adapters.job_specs import PipelinePoolCapacity
+
+    capacity = current.pipeline_pool_capacity()
+    return PipelinePoolCapacity(
+        cpus=capacity.cpus, memory_gb=capacity.memory_gb, disk_allocatable_gb=capacity.disk_allocatable_gb
+    )
+
+
+async def pipeline_job_capacity(session: AsyncSession):
+    """What a Nextflow task may request on the configured pipelines pool, for this installation."""
+    return job_pool_capacity(await active(session))

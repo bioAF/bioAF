@@ -9,7 +9,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.platform.platform_config_service import PlatformConfigService
 from app.models.pipeline_process import PipelineProcess
 from app.models.pipeline_run import PipelineRun
 from app.services.audit_service import log_action
@@ -528,9 +527,10 @@ class PipelineMonitorService:
 
     @staticmethod
     async def _get_pipeline_machine_type(session: AsyncSession) -> str:
-        """Read the pipeline machine type from platform_config."""
-        val = await PlatformConfigService.get(session, "k8s_pipeline_machine_type")
-        return val if val is not None else "unknown"
+        """The machine the pipelines pool runs, as the active cluster settings resolve it."""
+        from app.services import cluster_settings
+
+        return (await cluster_settings.active(session)).settings.pipeline_machine_type or "unknown"
 
     @staticmethod
     async def _populate_progress(

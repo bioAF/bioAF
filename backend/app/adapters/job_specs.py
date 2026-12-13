@@ -44,6 +44,17 @@ class InitStep:
 
 
 @dataclass(frozen=True)
+class PipelinePoolCapacity:
+    """What one node of the pipelines pool can grant a task pod, resolved by the service from the
+    configured pool for this provider. ``cpus``/``memory_gb`` are None when the pool's machine cannot
+    be resolved: the task then gets no resource ceiling rather than another machine's."""
+
+    cpus: int | None
+    memory_gb: int | None
+    disk_allocatable_gb: int
+
+
+@dataclass(frozen=True)
 class NextflowJobSpec:
     run_id: int
     pipeline_key: str
@@ -60,6 +71,9 @@ class NextflowJobSpec:
     # Run this instead of the Nextflow command the backend would build, in this image.
     command: tuple[str, ...] | None = None
     container_image: str | None = None
+    # The pipelines pool's capacity, for task resource limits and disk requests. None (a legacy dict
+    # spec): the backend sizes from the cluster's GCE machine name, as it always has.
+    pipeline_pool: PipelinePoolCapacity | None = None
 
     def __post_init__(self) -> None:
         # A read-only copy: the caller's dict stays the caller's.
