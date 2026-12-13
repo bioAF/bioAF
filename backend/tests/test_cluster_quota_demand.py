@@ -141,3 +141,60 @@ async def test_an_unreadable_quota_never_asks_for_the_node_count(session):
         verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
     assert verdict.status == "unverified"
     adapter.count_pool_nodes.assert_not_called()
+
+
+# -- AWS: the same service path prices native EC2/EBS demand and credits what the pool actually holds ---
+
+
+def _aws_quota_adapter(spot_usage, spot_held, spot_limit=64.0):
+    from app.adapters.models import QuotaMetric
+
+    adapter = MagicMock()
+    adapter.get_regional_quotas = AsyncMock(
+        return_value={
+            "L-34B43A08": QuotaMetric(metric="L-34B43A08", usage=spot_usage, limit=spot_limit, pool_usage=spot_held),
+            "L-7A658B76": QuotaMetric(metric="L-7A658B76", usage=200.0, limit=51200.0, pool_usage=200.0),
+        }
+    )
+    adapter.count_pool_nodes = AsyncMock(side_effect=AssertionError("AWS credit is the pool's actual resources"))
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("held", "nodes"), [(16.0, 2), (0.0, 1)])
+async def test_aws_credits_the_pools_attributed_consumption_by_quota_key(session, held, nodes):
+    await _rows(session, cloud_provider="aws", compute_deployed="true", k8s_pipeline_disk_type="gp3")
+    adapter = _aws_quota_adapter(spot_usage=48.0, spot_held=held)
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=adapter):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session, proposed={"k8s_pipeline_max_nodes": 5})
+    assert (verdict.status, verdict.achievable_nodes, verdict.binding_metric) == ("warn", nodes, "L-34B43A08")
+    assert adapter.get_regional_quotas.call_args.kwargs.get("pool") == "bioaf-pipelines"
+
+
+@pytest.mark.asyncio
+async def test_aws_blocks_through_the_same_service_path_when_one_node_cannot_fit(session):
+    await _rows(session, cloud_provider="aws", compute_deployed="true", k8s_pipeline_disk_type="gp3")
+    adapter = _aws_quota_adapter(spot_usage=0.0, spot_held=0.0, spot_limit=8.0)
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=adapter):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
+    assert verdict.status == "block" and verdict.binding_metric == "L-34B43A08"
+
+
+@pytest.mark.asyncio
+async def test_an_aws_legacy_pool_with_an_unknown_disk_type_leaves_storage_unchecked(session):
+    await _rows(session, cloud_provider="aws", compute_deployed="true")
+    adapter = _aws_quota_adapter(spot_usage=0.0, spot_held=0.0, spot_limit=1024.0)
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=adapter):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
+    assert verdict.status == "unverified" and verdict.achievable_nodes == 64
+    assert any("EBS" in name for name in verdict.unverified_metrics)
+
+
+@pytest.mark.asyncio
+async def test_a_node_count_that_raises_leaves_the_verdict_unverified_never_blocked(session):
+    await _gcp_pool(session)
+    adapter = _gcp_quota_adapter(_HELD, 8)
+    adapter.count_pool_nodes = AsyncMock(side_effect=RuntimeError("cluster unreachable"))
+    with patch("app.services.cluster_quota_service.get_compute_adapter", return_value=adapter):
+        verdict = await ClusterQuotaService.evaluate_pipeline_pool(session)
+    assert verdict.status == "unverified"

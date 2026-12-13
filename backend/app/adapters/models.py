@@ -730,6 +730,14 @@ class QuotaMetric(BaseModel):
     metric: str
     usage: float
     limit: float
+    # Optional evidence, all in the quota's own unit (vCPU, GB on GCE, GiB on EBS). ``pool_usage`` is the
+    # pipeline pool's own reclaimable consumption already included in ``usage``, when the reader attributes it
+    # from the pool's actual resources; None leaves netting to the caller (GCP: live node count x current shape).
+    unit: str | None = None
+    pool_usage: float | None = None
+    # When ``usage`` was measured, and how ("metric", "inventory", "region").
+    sampled_at: datetime | None = None
+    source: str | None = None
 
 
 # --- Terminal instructions (ssh_exec) ----------------------------------------

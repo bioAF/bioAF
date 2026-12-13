@@ -18,6 +18,8 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from app.adapters.compute import ec2_quota
+from app.services.cluster_quota import PoolPlan, QuotaDemand, gce_demand
 from app.platform.node_capacity import (
     GKE_ALLOCATABLE_FALLBACK,
     GKE_DISK_ALLOCATABLE_FRACTION,
@@ -76,6 +78,7 @@ class ClusterCatalog:
     _allocatable: Callable[[MachineShape], tuple[int, int]]
     _disk_allocatable: Callable[[int], int]
     _aliases: dict[str, str]
+    _quota_demand: Callable[["ClusterCatalog", PoolPlan, dict], QuotaDemand]
 
     def shape(self, name: str | None) -> MachineShape | None:
         """The CPU and memory behind a machine name, or None when this provider cannot resolve it."""
@@ -96,6 +99,10 @@ class ClusterCatalog:
 
     def disk_type_values(self) -> tuple[str, ...]:
         return tuple(d.value for d in self.disk_types)
+
+    def quota_demand(self, plan: PoolPlan, quotas: dict) -> QuotaDemand:
+        """What one node of ``plan`` (native terms) consumes by this provider's quota keys."""
+        return self._quota_demand(self, plan, quotas)
 
 
 # --- GCP ------------------------------------------------------------------------------------------
@@ -145,6 +152,7 @@ _GCP = ClusterCatalog(
     _allocatable=_gke_allocatable,
     _disk_allocatable=lambda size: int(size * GKE_DISK_ALLOCATABLE_FRACTION),
     _aliases={},
+    _quota_demand=lambda _catalog, plan, quotas: gce_demand(plan, quotas),
 )
 
 
@@ -214,6 +222,15 @@ def _eks_disk_allocatable(size_gib: int) -> int:
     return max(1, math.floor(size_gib * 0.9) - 1)
 
 
+def _ec2_quota_demand(catalog: ClusterCatalog, plan: PoolPlan, quotas: dict) -> QuotaDemand:
+    """Total vCPU from the catalog's shape (not pod-allocatable capacity) and the root volume in GiB."""
+    shape = catalog.shape(plan.machine_type)
+    per_node, unchecked = ec2_quota.per_node(
+        plan.machine_type, shape.cpu if shape else None, plan.disk_type, plan.disk_size_gb, plan.use_spot
+    )
+    return QuotaDemand(per_node, unchecked)
+
+
 _AWS = ClusterCatalog(
     provider="aws",
     pipeline_machines=_AWS_PIPELINE,
@@ -228,6 +245,7 @@ _AWS = ClusterCatalog(
     _allocatable=_eks_allocatable,
     _disk_allocatable=_eks_disk_allocatable,
     _aliases=_cluster_aliases(),
+    _quota_demand=_ec2_quota_demand,
 )
 
 _CATALOGS = {"gcp": _GCP, "aws": _AWS}

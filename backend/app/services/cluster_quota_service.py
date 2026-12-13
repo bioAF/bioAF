@@ -20,8 +20,7 @@ from app.adapters.registry import get_compute_adapter
 from app.services.cluster_quota import (
     PoolPlan,
     QuotaVerdict,
-    evaluate_pool_quota,
-    per_node_costs,
+    evaluate_demand,
 )
 from app.exceptions import DomainError
 from app.services import cluster_settings
@@ -84,35 +83,51 @@ class ClusterQuotaService:
         active = await cluster_settings.active(session)
         config = active.settings.wire()
         proposed = await ClusterQuotaService._native(session, proposed)
-        defaults = active.catalog.defaults
+        catalog = active.catalog
+        plan = _plan_from(config, proposed, catalog.defaults)
 
         try:
             adapter = get_compute_adapter()
         except Exception as exc:
             logger.debug("No compute adapter for quota preflight: %s", exc)
-            return evaluate_pool_quota(_plan_from(config, proposed, defaults), None)
+            return evaluate_demand(catalog.quota_demand(plan, {}), plan.max_nodes, None)
 
         quotas = None
-        node_count = None
         try:
-            quotas = await adapter.get_regional_quotas()
-            if quotas is not None:
-                node_count = await adapter.count_pool_nodes(PIPELINE_POOL_NAME)
+            quotas = await adapter.get_regional_quotas(pool=PIPELINE_POOL_NAME)
         except Exception as exc:
             # The adapter is contracted to swallow its own failures; this is the
             # belt-and-braces path for a backend that does not honour that.
             logger.debug("Quota preflight could not read the cloud: %s", exc)
             quotas = None
 
-        current_usage: dict[str, float] = {}
-        if quotas is not None and node_count:
-            # Price the pool's EXISTING shape, not the proposed one: those are the
-            # nodes currently drawing on the quota. Netting them out is what stops
-            # an operator being blocked by their own running pool.
-            current_plan = _plan_from(config, defaults=defaults)
-            current_usage = {metric: cost * node_count for metric, cost in per_node_costs(current_plan, quotas).items()}
+        try:
+            current_usage = await ClusterQuotaService._pool_credit(adapter, quotas, config, catalog)
+        except Exception as exc:
+            # Same belt-and-braces: without the pool's own consumption the headroom is not known.
+            logger.debug("Quota preflight could not measure the pool's own usage: %s", exc)
+            quotas, current_usage = None, {}
+        return evaluate_demand(catalog.quota_demand(plan, quotas or {}), plan.max_nodes, quotas, current_usage)
 
-        return evaluate_pool_quota(_plan_from(config, proposed, defaults), quotas, current_usage)
+    @staticmethod
+    async def _pool_credit(adapter, quotas, config: dict, catalog) -> dict[str, float]:
+        """What the pipeline pool already holds, by quota key, netted out of its own headroom.
+
+        A reader that attributes the pool's actual resources (AWS) reports it on each quota; that is the
+        credit. Otherwise (GCP) the pool's live node count is priced at its EXISTING shape, not the
+        proposed one: those are the nodes currently drawing on the quota. Netting them out is what stops
+        an operator being blocked by their own running pool.
+        """
+        if not quotas:
+            return {}
+        attributed = {name: q.pool_usage for name, q in quotas.items() if q.pool_usage is not None}
+        if attributed:
+            return attributed
+        node_count = await adapter.count_pool_nodes(PIPELINE_POOL_NAME)
+        if not node_count:
+            return {}
+        current = catalog.quota_demand(_plan_from(config, defaults=catalog.defaults), quotas)
+        return {metric: cost * node_count for metric, cost in current.per_node.items()}
 
     @staticmethod
     async def _native(session: AsyncSession, proposed: dict | None) -> dict | None:

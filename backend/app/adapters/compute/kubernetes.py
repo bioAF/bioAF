@@ -1020,7 +1020,7 @@ class KubernetesComputeProvider(ComputeProvider):
             for quota in (region_info.quotas or [])
         }
 
-    async def get_regional_quotas(self, region: str | None = None) -> dict | None:
+    async def get_regional_quotas(self, region: str | None = None, pool: str | None = None) -> dict | None:
         """Read the region's quotas, or None when they cannot be determined.
 
         This is what the Components page preflight runs on. Moving the pipeline

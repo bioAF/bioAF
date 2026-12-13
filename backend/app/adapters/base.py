@@ -73,12 +73,16 @@ class ComputeProvider(ABC):
         """
         return None
 
-    async def get_regional_quotas(self, region: str | None = None) -> dict | None:
+    async def get_regional_quotas(self, region: str | None = None, pool: str | None = None) -> dict | None:
         """Report the region's resource quotas, or None when unknown.
 
-        Keyed by cloud metric name (``SSD_TOTAL_GB``, ``CPUS``, ...) with
-        `cluster_quota.QuotaMetric` values. None means "could not be read": no
-        reader on this backend, no credentials, or the cloud call failed.
+        Keyed by the cloud's own quota identifier (``SSD_TOTAL_GB``, ``CPUS``, ``L-34B43A08``, ...) with
+        ``QuotaMetric`` values in each quota's own unit. None means "could not be read": no reader on this
+        backend, no credentials, or the cloud call failed. A dimension the reader could not verify is
+        absent, never zero.
+
+        ``pool`` names the cluster pool being priced. A reader that can attribute that pool's actual
+        resources reports them as each quota's ``pool_usage``; one that cannot leaves it None.
 
         Returning None rather than raising is deliberate. The Components page
         calls this on every render, and a backend that cannot answer must
