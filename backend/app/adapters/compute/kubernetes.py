@@ -117,6 +117,18 @@ def _on_eks() -> bool:
     return backend_for("cluster_auth") == "eks"
 
 
+# The Kubernetes service account every pipeline Job runs as; its annotation binds it to the cloud identity.
+PIPELINE_RUNNER_SERVICE_ACCOUNT = "bioaf-pipeline-runner"
+
+
+class PipelineRunnerIdentityError(RuntimeError):
+    """A pipeline Job could not be bound to its intended cloud identity, so it was not submitted.
+
+    Raised before the Job exists. The launch records it like any other refused submission
+    (``launch_outcome``): the run fails with the plain message and this detail goes to the server log.
+    """
+
+
 def _cluster_status_from_dict(d: dict) -> ClusterStatus:
     return ClusterStatus(
         controller_status=d.get("controller_status"),
@@ -934,6 +946,52 @@ class KubernetesComputeProvider(ComputeProvider):
             desired=self._pod_identity.pod_identity_annotations(gcp_sa_email),
         )
 
+    def _pipeline_runner_identity(self, on_eks: bool) -> str:
+        """The cloud identity the runner service account is bound to on this cluster.
+
+        EKS: the IRSA role from the deployment outputs, required; there is no other identity a
+        pipeline Job may use. GKE: the ``bioaf-pipeline-runner`` Google service account of the
+        configured project (empty when none is configured, as before).
+        """
+        cfg = self._cluster_config or {}
+        if on_eks:
+            role = cfg.get("pipeline_runner_role_arn") or ""
+            if role == "null" or not role:
+                raise PipelineRunnerIdentityError(
+                    "The pipeline runner role is not configured for this EKS cluster "
+                    "(pipeline_runner_role_arn is missing from the deployment outputs), so the Job was not "
+                    "submitted. Re-run the compute deployment to restore it."
+                )
+            return role
+        project_id = cfg.get("gcp_project_id", "")
+        return f"{PIPELINE_RUNNER_SERVICE_ACCOUNT}@{project_id}.iam.gserviceaccount.com" if project_id else ""
+
+    def _require_runner_binding(self, namespace: str, identity: str) -> None:
+        """Bind the runner service account to ``identity`` and confirm it, or refuse the launch.
+
+        A stale or missing binding is corrected first. If the correction is denied, or the account
+        cannot be read, the pod would run as some other identity (or none), so nothing is submitted.
+        """
+        core_v1 = self._get_k8s_core_client()
+        desired = self._pod_identity.pod_identity_annotations(identity)
+        ensure_service_account_annotations(
+            core_v1, namespace=namespace, service_account=PIPELINE_RUNNER_SERVICE_ACCOUNT, desired=desired
+        )
+        try:
+            account = core_v1.read_namespaced_service_account(name=PIPELINE_RUNNER_SERVICE_ACCOUNT, namespace=namespace)
+        except Exception as exc:
+            raise PipelineRunnerIdentityError(
+                f"Could not read the {PIPELINE_RUNNER_SERVICE_ACCOUNT} service account in {namespace} to confirm "
+                "its cloud identity, so the Job was not submitted."
+            ) from exc
+        current = (account.metadata.annotations if account.metadata else None) or {}
+        if any(current.get(key) != value for key, value in desired.items()):
+            raise PipelineRunnerIdentityError(
+                f"The {PIPELINE_RUNNER_SERVICE_ACCOUNT} service account in {namespace} is not bound to the configured "
+                "pipeline runner role and could not be corrected, so the Job was not submitted. Check that the "
+                "backend may patch service accounts in that namespace."
+            )
+
     # -- K8s API implementations (production) --
 
     _GKE_STATUS_MAP = {
@@ -1699,29 +1757,38 @@ class KubernetesComputeProvider(ComputeProvider):
         # pod-identity annotation (the PodIdentity seam maps it): on GCP the
         # bioaf-pipeline-runner GSA email -> iam.gke.io/gcp-service-account; on AWS
         # the IRSA role ARN -> eks.amazonaws.com/role-arn.
+        #
+        # The resolved cluster backend selects the credential path. A leftover setting from another
+        # cloud (a project ID on EKS, a role ARN on GKE) never does.
         cfg = self._cluster_config or {}
-        project_id = cfg.get("gcp_project_id", "")
         runner_role_arn = cfg.get("pipeline_runner_role_arn", "")
-        on_aws = bool(runner_role_arn and runner_role_arn != "null")
-        if on_aws:
-            pipeline_runner_identity = runner_role_arn
-        elif project_id:
-            pipeline_runner_identity = f"bioaf-pipeline-runner@{project_id}.iam.gserviceaccount.com"
-        else:
-            pipeline_runner_identity = ""
+        on_eks = _on_eks()
+        pipeline_runner_identity = self._pipeline_runner_identity(on_eks)
         if not self._namespace_ready:
             await self.ensure_pipeline_namespace(namespace, gcp_sa_email=pipeline_runner_identity)
+        if on_eks:
+            # Checked on every launch, cached namespace or not: the binding the pod gets is the one
+            # on the service account when the Job is created.
+            await k8s_call(self._require_runner_binding, namespace, pipeline_runner_identity)
 
         # On EKS, make sure the Cluster Autoscaler is running before the head pod
         # goes Pending -- otherwise its scale-to-zero pool never gets a node and
         # the run hangs with empty logs. No-op on GCP (native autoscaling).
         await self._ensure_autoscaler_if_aws()
 
-        # Ensure GCS credentials secret exists for bucket access. Read the
-        # SA key fresh from platform_config so a key saved or rotated through
-        # the Settings UI takes effect without a backend restart.
-        credential_source, sa_key = await self._read_gcp_credentials()
-        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, credential_source, sa_key)
+        if on_eks:
+            # EKS pods authenticate through IRSA. No Google key is read, created or mounted, even
+            # when stale Google settings or an old Secret remain; an old Secret is left untouched.
+            has_gcs_secret = False
+        else:
+            # Ensure GCS credentials secret exists for bucket access. Read the
+            # SA key fresh from platform_config so a key saved or rotated through
+            # the Settings UI takes effect without a backend restart.
+            credential_source, sa_key = await self._read_gcp_credentials()
+            has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, credential_source, sa_key)
+
+        # Nextflow's iGenomes policy is unchanged: it still follows the configured runner role.
+        on_aws = bool(runner_role_arn and runner_role_arn != "null")
 
         # job_name embeds an epoch-second suffix so the K8s Job name and the
         # derived GCS paths (-with-report, -with-trace, persisted log) are
