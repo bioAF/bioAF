@@ -73,6 +73,18 @@ class PoolPlan:
 
 
 @dataclass(frozen=True)
+class QuotaDemand:
+    """What one node of a pool consumes, by quota key, in each quota's own unit.
+
+    ``unchecked`` names required dimensions the provider's mapping could not identify (an unresolved
+    disk type, an unknown machine): they are reported unverified, never dropped as if free.
+    """
+
+    per_node: dict[str, float]
+    unchecked: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class QuotaVerdict:
     """What the preflight concluded, in terms an operator can act on."""
 
@@ -166,15 +178,35 @@ def per_node_costs(plan: PoolPlan, quotas: dict[str, QuotaMetric]) -> dict[str, 
     return costs
 
 
+def gce_demand(plan: PoolPlan, quotas: dict[str, QuotaMetric]) -> QuotaDemand:
+    """GCE's mapping of a pool shape onto its regional quotas (the established GCP behavior)."""
+    return QuotaDemand(per_node_costs(plan, quotas))
+
+
 def evaluate_pool_quota(
     plan: PoolPlan,
     quotas: dict[str, QuotaMetric] | None,
     pool_current_usage: dict[str, float] | None = None,
 ) -> QuotaVerdict:
-    """Decide whether `plan` can be built against `quotas`.
+    """Decide whether `plan` can be built against `quotas`, priced with GCE's mapping.
 
     `quotas` of None means the quota could not be read at all; the verdict is
     `unverified` and never blocks.
+    """
+    return evaluate_demand(gce_demand(plan, quotas or {}), plan.max_nodes, quotas, pool_current_usage)
+
+
+def evaluate_demand(
+    demand: QuotaDemand,
+    max_nodes: int,
+    quotas: dict[str, QuotaMetric] | None,
+    pool_current_usage: dict[str, float] | None = None,
+) -> QuotaVerdict:
+    """The one decision both clouds share: how many nodes of `demand` the read quotas allow.
+
+    For each dimension: usage net of the pool's own credit (floored at zero), subtracted from the limit
+    (floored at zero), divided by per-node demand and rounded down. The smallest count binds, ties to the
+    dimension with the least absolute headroom. Missing evidence alone never blocks.
     """
     if quotas is None:
         return QuotaVerdict(
@@ -186,11 +218,11 @@ def evaluate_pool_quota(
 
     pool_current_usage = pool_current_usage or {}
 
-    per_node = per_node_costs(plan, quotas)
+    per_node = demand.per_node
 
     supported: dict[str, int] = {}
     free_by_metric: dict[str, float] = {}
-    unverified: list[str] = []
+    unverified: list[str] = list(demand.unchecked)
     for metric_name, cost in per_node.items():
         result = _headroom(metric_name, cost, quotas, pool_current_usage)
         if result is None:
@@ -229,9 +261,9 @@ def evaluate_pool_quota(
             unverified_metrics=tuple(unverified),
         )
 
-    if achievable < plan.max_nodes:
+    if achievable < max_nodes:
         message = (
-            f"{binding_metric} supports {achievable} of {plan.max_nodes} nodes at these "
+            f"{binding_metric} supports {achievable} of {max_nodes} nodes at these "
             f"settings. The pool will run at reduced concurrency rather than fail."
         )
         return QuotaVerdict(

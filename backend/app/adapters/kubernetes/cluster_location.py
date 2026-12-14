@@ -65,6 +65,14 @@ def classify_provider_failure(exc: BaseException) -> str:
         return "denied"
     if isinstance(exc, (gexc.DeadlineExceeded, TimeoutError)):
         return "timeout"
+    # The same outcome for an EKS, Auto Scaling or EC2 read the AWS credentials provider classifies as denied.
+    from app.adapters.credentials.aws import AwsCredentialsProvider
+
+    aws = AwsCredentialsProvider()
+    if aws.is_permission_denied(exc):
+        return "denied"
+    if aws.credential_failure_kind(exc) == "timeout":
+        return "timeout"
     return "unavailable"
 
 

@@ -179,3 +179,23 @@ async def test_pool_node_count_is_unknown_when_the_cluster_is_unreachable(adapte
     netting-out would then hand back, unknown must not."""
     with patch.object(adapter, "_get_k8s_core_client", side_effect=RuntimeError("no cluster")):
         assert await adapter.count_pool_nodes("bioaf-pipelines") is None
+
+
+@pytest.mark.asyncio
+async def test_gcp_reader_answers_the_preflights_pool_scoped_call_unchanged(adapter):
+    """The preflight names the pool it prices; GCP leaves netting to the node count, so it returns the
+    same region quotas, unattributed."""
+    fake_client = MagicMock()
+    fake_client.get.return_value = _fake_region([("SSD_TOTAL_GB", 30.0, 500.0)])
+    with (
+        patch("google.cloud.compute_v1.RegionsClient", return_value=fake_client),
+        patch.object(adapter, "_get_gcp_credentials", return_value=MagicMock(), create=True),
+    ):
+        quotas = await adapter.get_regional_quotas(pool="bioaf-pipelines")
+    assert quotas["SSD_TOTAL_GB"].limit == 500.0
+    assert quotas["SSD_TOTAL_GB"].pool_usage is None
+
+
+@pytest.mark.asyncio
+async def test_a_provider_without_a_reader_answers_the_pool_scoped_call_with_unknown():
+    assert await bare(ComputeProvider).get_regional_quotas(pool="bioaf-pipelines") is None

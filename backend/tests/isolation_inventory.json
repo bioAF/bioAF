@@ -377,6 +377,13 @@
    "evidence": [],
    "route": "none"
   },
+  "test_aws_quota_reader.py": {
+   "category": "real_commit",
+   "evidence": [
+    "create_task"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_aws_references_multipart_lifecycle_terraform.py": {
    "category": "no_database",
    "evidence": [],
@@ -845,6 +852,11 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_cluster_quota_contract.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_cluster_quota_demand.py": {
    "category": "single_connection",
@@ -1494,6 +1506,19 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_eks_cluster_identity.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_eks_cluster_observations.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_eks_cluster_status.py": {
    "category": "single_connection",
@@ -4458,6 +4483,14 @@
     "ddl"
    ],
    "route": "dedicated_schema"
+  },
+  "test_pipeline_scheduling_parity.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_pipeline_task_pod_isolation.py": {
    "category": "no_database",

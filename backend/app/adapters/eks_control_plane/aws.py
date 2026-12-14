@@ -131,10 +131,16 @@ def node_group_root_volume(cluster: str, nodegroup: str, region: str | None) -> 
         raise RuntimeError(f"node group {nodegroup} reports no Auto Scaling group")
     groups = _client("autoscaling", region).describe_auto_scaling_groups(AutoScalingGroupNames=asg_names[:1])
     found = (groups.get("AutoScalingGroups") or [None])[0]
-    reference = _asg_template_reference(found or {})
+    return asg_root_volume(found or {}, lambda service: _client(service, region), nodegroup)
+
+
+def asg_root_volume(auto_scaling_group: dict, clients, nodegroup: str) -> dict:
+    """``node_group_root_volume`` from an Auto Scaling group record the caller already observed, so the
+    group is not read again (``clients(service)`` supplies the SDK clients)."""
+    reference = _asg_template_reference(auto_scaling_group)
     if reference is None:
         raise RuntimeError(f"the Auto Scaling group of {nodegroup} has no launch template")
-    ec2 = _client("ec2", region)
+    ec2 = clients("ec2")
     versions = (
         ec2.describe_launch_template_versions(LaunchTemplateId=reference["id"], Versions=[reference["version"]]).get(
             "LaunchTemplateVersions"

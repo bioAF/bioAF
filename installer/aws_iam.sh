@@ -199,6 +199,8 @@ JSON
 {"Sid":"Builds","Effect":"Allow","Action":["codebuild:CreateProject","codebuild:UpdateProject","codebuild:DeleteProject","codebuild:StartBuild","codebuild:StopBuild"],"Resource":"arn:aws:codebuild:${r}:${a}:project/bioaf-*"},
 {"Sid":"BuildLogs","Effect":"Allow","Action":["logs:GetLogEvents","logs:FilterLogEvents"],"Resource":["arn:aws:logs:${r}:${a}:log-group:/aws/codebuild/bioaf-*","arn:aws:logs:${r}:${a}:log-group:/aws/codebuild/bioaf-*:*"]},
 {"Sid":"ControlPlaneLogGroup","Effect":"Allow","Action":["logs:CreateLogGroup","logs:PutRetentionPolicy","logs:DeleteRetentionPolicy","logs:TagResource","logs:UntagResource","logs:ListTagsForResource","logs:TagLogGroup","logs:UntagLogGroup","logs:ListTagsLogGroup"],"Resource":["arn:aws:logs:${r}:${a}:log-group:/aws/eks/bioaf-*/cluster","arn:aws:logs:${r}:${a}:log-group:/aws/eks/bioaf-*/cluster:*"]},
+{"Sid":"QuotaObservation","Effect":"Allow","Action":"servicequotas:GetServiceQuota","Resource":["arn:aws:servicequotas:${r}:${a}:ec2/L-1216C47A","arn:aws:servicequotas:${r}:${a}:ec2/L-34B43A08","arn:aws:servicequotas:${r}:${a}:ebs/L-7A658B76","arn:aws:servicequotas:${r}:${a}:ebs/L-D18FCD1D"]},
+{"Sid":"UsageMetrics","Effect":"Allow","Action":"cloudwatch:GetMetricData","Resource":"*","Condition":{"StringEquals":{"aws:RequestedRegion":"${r}"}}},
 ${logdel}
 ]}
 JSON

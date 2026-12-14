@@ -717,6 +717,16 @@ class CellxgeneInstance(BaseModel):
     provider_details: dict = Field(default_factory=dict)
 
 
+class RegionalQuotas(dict):
+    """``get_regional_quotas``'s result: quota identifier -> ``QuotaMetric``, plus what the read observed
+    about the priced pool (``pool_disk_type``: the root volume type its launch configuration names, when
+    asked for and unambiguous). A plain dict from a reader that observes nothing more is equally valid."""
+
+    def __init__(self, *args, pool_disk_type: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pool_disk_type = pool_disk_type
+
+
 class QuotaMetric(BaseModel):
     """One regional cloud quota: what is in use, and the ceiling.
 
@@ -730,6 +740,14 @@ class QuotaMetric(BaseModel):
     metric: str
     usage: float
     limit: float
+    # Optional evidence, all in the quota's own unit (vCPU, GB on GCE, GiB on EBS). ``pool_usage`` is the
+    # pipeline pool's own reclaimable consumption already included in ``usage``, when the reader attributes it
+    # from the pool's actual resources; None leaves netting to the caller (GCP: live node count x current shape).
+    unit: str | None = None
+    pool_usage: float | None = None
+    # When ``usage`` was measured, and how ("metric", "inventory", "region").
+    sampled_at: datetime | None = None
+    source: str | None = None
 
 
 # --- Terminal instructions (ssh_exec) ----------------------------------------

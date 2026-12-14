@@ -93,6 +93,45 @@ is removed first, the pipeline pool then has no node group until the change is a
 the reconciliation (the next apply recreates it with the requested disk). New installations get the
 statement from the installer.
 
+## The quota check before applying
+
+The Configure form, `GET /api/v1/infrastructure/cluster/config` and the preflight check whether the
+pipeline pool's maximum fits the region's quota, and **Apply** refuses a pool that cannot build a
+single node (`block`) before anything is saved or planned. `warn` (fewer nodes than the maximum fit)
+and `unverified` (some required quota could not be checked) never block. The check is a steady-state
+estimate: it does not reserve capacity, predict stock, or cover temporary extra nodes during a
+replacement.
+
+| | GCP | AWS |
+| --- | --- | --- |
+| Quotas | Region quotas: the machine family and aggregate CPU quota, Spot fallback to `CPUS`, `SSD_TOTAL_GB` or `DISKS_TOTAL_GB` | Service Quotas applied values: `L-1216C47A` (Standard On-Demand vCPU) or `L-34B43A08` (Standard Spot vCPU), and `L-7A658B76` (gp3) or `L-D18FCD1D` (gp2) storage in GiB |
+| Usage | The region's reported usage | vCPU: EC2's CloudWatch usage metric for the quota's class (at most 15 minutes old), else a complete count of the region: running On-Demand instances outside a capacity reservation plus the full size of each reservation the account owns that counts toward the quota (active, scheduled, pending, assessing or delayed; a reservation shared from another account counts toward that account), running Spot instances and open Spot requests (a fulfilled request once). Storage: every gp2/gp3 volume, attached or not |
+| The pool's own nodes | Live node count x current shape | The pipeline node group's actual instances and volumes, by their real type and class, only after the cluster's identity (recorded ARN and creation time, or name, account, region, endpoint and CA) matches. Nodes in a capacity reservation and volumes kept on termination are not credited: they stay charged after a replacement. A volume is credited only while it is still attached to the node that names it and deleted with it |
+
+On AWS a dimension that cannot be measured completely (no applied value, a denied or throttled read,
+a stale metric, an incomplete listing, an unverified cluster, a pool resource that two reads describe
+differently, a Spot instance still starting) is reported as not checked rather than as free. Each
+dimension stands alone: a lookup only one quota needs (capacity reservations for On-Demand, Spot
+requests for Spot, volumes for storage) leaves only that quota unchecked, so the others can still
+block. A resource listed twice is counted once, and repeats that disagree, or a record without an ID, leave only its quota unchecked. Node group membership a response omits is not checked, never treated as an empty pool. While pool nodes are starting, stopping or were
+launched near the metric's sample (including nodes of a group that was deleted), the dimension is
+counted from the region's inventory instead. A pipeline group from before this release whose disk
+type is not recorded yet is priced at the type its launch configuration reads, when that is
+unambiguous; nothing is written.
+
+**Permissions (AWS):** the reads need `servicequotas:GetServiceQuota` on exactly those four quota ARNs
+in this account and region, and `cloudwatch:GetMetricData` in this region only (`aws:RequestedRegion`;
+CloudWatch has no metric-level resource or namespace condition for it). Both are in the installer's
+`bioaf-app-access-services` policy; the existing `ec2:Describe*`, `autoscaling:Describe*`,
+`eks:Describe*` and `sts:GetCallerIdentity` grants cover the rest. No quota-increase or write action is
+granted. **Existing AWS installations** keep `unverified` until an operator reconciles the app policy
+([AWS permission reconciliation](aws-permissions-reconcile.md)); configuration stays usable meanwhile.
+The backend logs `AWS quota <code> left unchecked (<reason> at <operation>)` once per quota that ends up unchecked, naming the AWS operation that failed and the next step.
+GCP needs no new permission.
+
+Reverting the application removes the AWS check (it returns `unverified` again); it changes no saved
+setting or resource. Leaving the two grants in place after a rollback is harmless.
+
 ## Recovery and rollback
 
 - A failed or interrupted apply keeps the saved values and any accepted disk change. Fix the cause

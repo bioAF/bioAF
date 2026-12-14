@@ -217,6 +217,8 @@ class KubernetesComputeProvider(ComputeProvider):
         # identity the pipeline KSA is annotated with (GCP derives a GSA email
         # from project_id instead).
         "aws_region",
+        # The recorded EKS identity (ARN and creation time): quota credit is attributed only to this cluster.
+        "aws_eks_endpoint_snapshot",
         "pipeline_runner_role_arn",
         # The in-cluster Cluster Autoscaler's IRSA role + optional image override.
         # AWS-only: absent on GCP (GKE autoscales node pools natively), so the
@@ -1020,7 +1022,9 @@ class KubernetesComputeProvider(ComputeProvider):
             for quota in (region_info.quotas or [])
         }
 
-    async def get_regional_quotas(self, region: str | None = None) -> dict | None:
+    async def get_regional_quotas(
+        self, region: str | None = None, pool: str | None = None, *, resolve_pool_disk_type: bool = False
+    ) -> dict | None:
         """Read the region's quotas, or None when they cannot be determined.
 
         This is what the Components page preflight runs on. Moving the pipeline
@@ -1033,6 +1037,8 @@ class KubernetesComputeProvider(ComputeProvider):
         is a service account without `compute.regions.get`, and an install that
         has not granted it must still be able to configure its cluster.
         """
+        if _on_eks():
+            return await self._aws_regional_quotas(region, pool, resolve_pool_disk_type)
         await self._ensure_cluster_config_fresh()
         cfg = self._cluster_config or {}
 
@@ -1049,14 +1055,75 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.debug("Regional quota read failed for %s/%s: %s", project_id, target_region, exc)
             return None
 
+    async def _aws_regional_quotas(self, region: str | None, pool: str | None, resolve_disk_type: bool) -> dict | None:
+        """The AWS reader (``aws_quota``) for the configured account and region, or None when unknowable.
+
+        Credentials are the step 05 instance-role session with bounded clients. One overall deadline covers
+        acquisition and every read; identical requests in flight are coalesced, and at most
+        ``concurrent_reads`` reads run per installation. A read that outlives its caller keeps its slot until
+        its blocking call exits, so repeated polls cannot pile up threads. No Google credential or API is used.
+        """
+        from app.adapters.compute import aws_quota
+        from app.adapters.credentials.aws import AwsCredentialsProvider
+
+        if self.is_local:
+            return None
+        budgets = aws_quota.DEFAULT_BUDGETS
+        deadline = time.monotonic() + budgets.overall_seconds
+        await self._ensure_cluster_config_fresh()
+        cfg = dict(self._cluster_config or {})
+        if region:
+            cfg["aws_region"] = region
+        credentials = AwsCredentialsProvider()
+        try:
+            context = await credentials.acquire(cfg)
+        except Exception as exc:
+            aws_quota.note_unchecked("every dimension", aws_quota.failure_category(exc))
+            return None
+        target_region = cfg.get("aws_region") or None
+
+        def work():
+            with aws_quota.read_slot(timeout=max(0.0, deadline - time.monotonic())):
+                return aws_quota.collect(
+                    lambda service: credentials.client(service, target_region, session=context.session),
+                    cfg,
+                    pool=pool,
+                    budgets=budgets,
+                    deadline_at=deadline,
+                    resolve_disk_type=resolve_disk_type,
+                )
+
+        # Only reads for the same recorded deployment identity share one result.
+        key = (
+            cfg.get("aws_account_id"),
+            target_region,
+            cfg.get("gke_cluster_name"),
+            pool,
+            resolve_disk_type,
+            aws_quota.identity_fingerprint(cfg),
+        )
+        try:
+            return await aws_quota.reads.run(key, work, timeout=max(0.0, deadline - time.monotonic()))
+        except Exception as exc:
+            category = "deadline" if isinstance(exc, TimeoutError) else aws_quota.failure_category(exc)
+            aws_quota.note_unchecked("every dimension", category, getattr(exc, "operation", None))
+            return None
+
     # GKE stamps every node with the pool it belongs to. This is the label the
     # cluster autoscaler and `kubectl get nodes -l` both key on.
     _NODE_POOL_LABEL = "cloud.google.com/gke-nodepool"
+    # EKS stamps managed node-group nodes with their group's name.
+    _EKS_NODE_GROUP_LABEL = "eks.amazonaws.com/nodegroup"
+
+    @classmethod
+    def _pool_label(cls) -> str:
+        """The node label naming a node's pool on this installation's cluster."""
+        return cls._EKS_NODE_GROUP_LABEL if _on_eks() else cls._NODE_POOL_LABEL
 
     def _count_pool_nodes(self, pool_name: str) -> int:
-        """Blocking count of the pool's nodes. Called off-loop."""
+        """Blocking count of the pool's registered nodes (Ready or not). Called off-loop."""
         core_client = self._get_k8s_core_client()
-        nodes = core_client.list_node(label_selector=f"{self._NODE_POOL_LABEL}={pool_name}")
+        nodes = core_client.list_node(label_selector=f"{self._pool_label()}={pool_name}")
         return len(nodes.items or [])
 
     async def count_pool_nodes(self, pool_name: str) -> int | None:
@@ -2181,7 +2248,7 @@ class KubernetesComputeProvider(ComputeProvider):
                     min_nodes=scaling.get("minSize"),
                     max_nodes=scaling.get("maxSize"),
                     # desiredSize is what the group should maintain, not what runs: count the Ready nodes.
-                    current_nodes=await self._ready_nodes(f"eks.amazonaws.com/nodegroup={group_name}"),
+                    current_nodes=await self._ready_nodes(f"{self._EKS_NODE_GROUP_LABEL}={group_name}"),
                     # What the autoscaler wants now (its Auto Scaling group), not the node group's initial size.
                     desired_nodes=group.get("asgDesiredCapacity"),
                     spot=group.get("capacityType") == "SPOT",
@@ -2300,6 +2367,17 @@ class KubernetesComputeProvider(ComputeProvider):
         If the GKE API call fails, returns safe zeros so the cost endpoint
         does not 500.
         """
+
+        if _on_eks():
+            # No AWS rate source yet (step 13), and these were never measured: leave them unset. The marker keeps
+            # the cost sync from reading a missing rate as zero and overwriting today's estimates. No Google call.
+            return {
+                "cpu_utilization_pct": None,
+                "memory_utilization_pct": None,
+                "cost_burn_rate_hourly": None,
+                "node_pools": [],
+                "unavailable": "pricing_unavailable",
+            }
 
         def _fallback(reason: str) -> dict:
             # The existing zero-valued shape, marked so consumers never read it as zero activity.
