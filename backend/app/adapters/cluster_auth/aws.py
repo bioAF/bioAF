@@ -60,6 +60,8 @@ class EksClusterAuthProvider(ClusterAuthProvider):
     """EKS control-plane auth: STS presigned-URL token + the cluster endpoint/CA."""
 
     token_ttl_seconds = 840  # 14 min; under the ~15-min EKS STS token life
+    # EKS authenticates with STS and pods with IRSA: a Google service account key is never needed.
+    unused_credential_keys = frozenset({"gcp_service_account_key"})
     # auth_header_name (lowercase ``authorization``, for websocket-exec) is the
     # base default now that GKE needs it too; no per-cloud override required.
 

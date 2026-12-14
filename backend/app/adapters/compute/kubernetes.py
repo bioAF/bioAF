@@ -252,6 +252,7 @@ class KubernetesComputeProvider(ComputeProvider):
             session_factory=session_factory,
             invalidate_client_on_force=True,
             refresh_strategy="simple",
+            skip_unused_credentials=True,
         )
         self._pod_identity_provider = None
 

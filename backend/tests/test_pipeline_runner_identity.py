@@ -351,3 +351,49 @@ async def test_gke_workload_identity_mode_mounts_no_key(mode_adapter_factory):
     await _submit(mode_adapter_factory, cluster, cloud="gke", config=GCP_CONFIG, creds=("vm_default", ""), spec=CUSTOM)
     assert cluster.secrets_created == []
     assert _google_material(cluster.submitted) == []
+
+
+# -- the real configuration refresh (step 08 review, P2) --------------------------------------------------
+
+
+@pytest.mark.parametrize("cluster_backend", ["eks", "gke"])
+@pytest.mark.asyncio
+async def test_the_eks_compute_adapter_never_reads_or_decrypts_the_google_key(
+    session, db_engine, mode_adapter_factory, cluster_backend
+):
+    """``load_cluster_config`` reads platform_config through the real service. On EKS the stored
+    (encrypted) Google key is not requested, so it is never decrypted or cached; GKE still loads it
+    for its key mode."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.platform import encryption_service
+    from app.platform.platform_config_service import PlatformConfigService
+
+    await PlatformConfigService.set(session, "gcp_service_account_key", SA_KEY)
+    await PlatformConfigService.set(session, "gke_cluster_endpoint", "https://cluster.example")
+    await PlatformConfigService.set(session, "pipeline_runner_role_arn", ROLE)
+    await session.commit()
+
+    decrypted: list[str] = []
+    real_decrypt = encryption_service.decrypt
+
+    def recording_decrypt(value):
+        plain = real_decrypt(value)
+        decrypted.append(plain)
+        return plain
+
+    provider = mode_adapter_factory(
+        KubernetesComputeProvider, async_sessionmaker(db_engine, expire_on_commit=False), mode=ComputeMode.KUBERNETES
+    )
+    with (
+        patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)),
+        patch.object(encryption_service, "decrypt", recording_decrypt),
+    ):
+        config = await provider.load_cluster_config(force=True)
+
+    if cluster_backend == "eks":
+        assert "gcp_service_account_key" not in config
+        assert all("CANARY-KEY" not in value for value in decrypted)
+        assert config["pipeline_runner_role_arn"] == ROLE
+    else:
+        assert config["gcp_service_account_key"] == SA_KEY

@@ -228,8 +228,12 @@ class GkeConnection:
         session_factory=None,
         invalidate_client_on_force: bool = True,
         refresh_strategy: str = "simple",
+        skip_unused_credentials: bool = False,
     ):
         self._config_keys = config_keys
+        # Leave out the stored credentials the resolved cluster auth never uses (step 08: EKS
+        # compute reads no Google key). Opt-in per provider; notebooks and cellxgene are unchanged.
+        self._skip_unused_credentials = skip_unused_credentials
         self._session_factory = session_factory
         self._invalidate_client_on_force = invalidate_client_on_force
         self._refresh_strategy = refresh_strategy
@@ -274,7 +278,11 @@ class GkeConnection:
         async with self._session_factory() as session:
             # get_many decrypts gcp_service_account_key; the credential consumers
             # (credential_injector / kube client) expect the plaintext JSON.
-            self._cluster_config = await PlatformConfigService.get_many(session, self._config_keys)
+            keys = self._config_keys
+            if self._skip_unused_credentials:
+                unused = self._cluster_auth.unused_credential_keys
+                keys = [key for key in keys if key not in unused]
+            self._cluster_config = await PlatformConfigService.get_many(session, keys)
 
         if force and self._invalidate_client_on_force:
             self._api_client = None
