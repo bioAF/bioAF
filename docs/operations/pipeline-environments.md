@@ -28,7 +28,8 @@ rules hold on GCP and AWS:
   `bioaf-env-org3-env12-qa-env:v1.2-<attempt ID>` on AWS. No two builds share an image: not two
   Environments with the same name, not concurrent or retried builds, and not an older Environment
   whose own name happens to look like a new one (`org3-env12-qa-env`, whose images are tagged
-  `v<version>.<build>` only). Versions built earlier keep the image URI recorded when they were
+  `v<version>.<build>` only). A very long Environment name is shortened in the image name so the
+  registry path stays within Docker's 255-character limit; the IDs keep it unique. Versions built earlier keep the image URI recorded when they were
   built, and launches and reproductions use that recorded URI.
 - **Each build reads its own source archive**, uploaded to
   `builds/environments/<org>/<environment>/<version>/v<version>.<build>/<attempt>/source.tar.gz` in the
@@ -57,7 +58,9 @@ No new permissions, Terraform changes or schema migrations are needed.
 | `pipeline outputs could not be copied` | Output save | Check that the runner identity can write the results bucket. Files saved before the failure stay in the run's location and are registered; the rest are lost when the pod is removed (one hour after the Job finishes), so capture the pod's `/outputs` first if you need them. |
 
 Cancelling a run stops its pod: Kubernetes sends TERM to the Job's main process, which passes it
-to the pipeline program, waits for the program's own shutdown handling, then saves `/outputs`. A
+to every process of the pipeline command (its own process group), waits for their shutdown handling,
+then saves `/outputs`. In a script of several steps the running step finishes its shutdown and the
+later steps do not start; the run's status is that step's (for a pipeline, its last member's). A
 program that does not exit within the pod's grace period, or that is killed (out of memory, node
 loss), cannot be relied on to save. The program runs as a background job of the wrapper shell, so
 its standard input is empty and SIGINT is ignored for it (Kubernetes sends TERM, not INT).
@@ -76,8 +79,9 @@ version <id> from <archive> to <image>`:
    the retry's or overwrite it. It only costs a second build; cancel the orphaned one in the
    provider if it is still running. Its image is never recorded on a version.
 
-Two requests to build the same version are admitted one at a time; the second is refused while the
-first is building. The build poller applies a provider result only while the version still records
+Two requests to build the same version are admitted one at a time: a second request while the first
+is starting or building is refused at once. A version found building with no recorded build ID (from
+before this release) is marked failed by the poller so it can be built again. The build poller applies a provider result only while the version still records
 that build, so a late result for an earlier attempt changes nothing.
 
 ## Rolling back
