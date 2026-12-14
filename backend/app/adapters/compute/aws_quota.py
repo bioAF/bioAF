@@ -26,14 +26,18 @@ usage or as an unlimited quota.
 Every resource observation follows the same rules (the mechanics are in ``aws_evidence``; the resource kinds below):
 
 1. **Identity.** Each resource is keyed by its own ID; an observation without one cannot be attributed.
-2. **Once.** A resource listed more than once is counted once; repeats that disagree are rejected.
+2. **Once.** A resource listed more than once is counted once; repeats that disagree on anything the decision
+   uses (each kind's projection, including a reservation's owner and an instance's Spot request) are
+   rejected, so the outcome never depends on page order.
 3. **Completeness.** A listing past its bounds, a field AWS documents as optional but the decision needs
    (node group resources, an Auto Scaling group's instances), or a resource a reference names but no listing
    describes, is incomplete, never empty.
 4. **Reconciliation.** The pool's resources must appear in the region's inventory exactly as the pool read saw
    them (quota, amount, reservation, attachment owner and deletion behavior), in both directions (a volume the
    region attributes to a pool node must be one that node names); a reservation's occupancy must be consistent
-   with the instances listed in it; a Spot request listed open must not name an instance already counted.
+   with the instances listed in it; a Spot request listed open must not name an instance already counted. A
+   volume's attachment keeps its instance through attaching and detaching, so a transition is recognized as
+   the pool's and is never credited.
 5. **Per dimension.** A rejected, incomplete or inconsistent observation, or a failed lookup, leaves unchecked
    only the dimensions it would count toward; the rest stand. Only reads every dimension needs (the account,
    the cluster's identity, the pool's membership) withhold everything.
@@ -190,18 +194,28 @@ def _instance_projection(item: dict) -> tuple:
         item.get("InstanceLifecycle"),
         (item.get("State") or {}).get("Name"),
         item.get("CapacityReservationId"),
+        item.get("SpotInstanceRequestId"),
     )
 
 
-def _attachment(item: dict) -> tuple[str | None, bool]:
-    """A volume's owner (the instance it is attached to; "changing" while attaching or detaching) and whether
-    it is deleted with that instance."""
+@dataclass(frozen=True)
+class _Attachment:
+    """A volume's attachment as EC2 reports it: the instances involved, whatever the attachment state (so a
+    volume attaching to or detaching from a pool node is still recognized as that node's), whether every
+    attachment is settled, and whether the volume is deleted with its instance."""
+
+    owners: tuple[str, ...] = ()
+    settled: bool = True
+    reclaimable: bool = False
+
+
+def _attachment(item: dict) -> _Attachment:
     attachments = item.get("Attachments") or []
     if not attachments:
-        return None, False
-    if len(attachments) != 1 or attachments[0].get("State") != "attached":
-        return "changing", False
-    return attachments[0].get("InstanceId"), bool(attachments[0].get("DeleteOnTermination"))
+        return _Attachment()
+    owners = tuple(sorted(str(a.get("InstanceId") or "") for a in attachments))
+    settled = len(attachments) == 1 and attachments[0].get("State") == "attached" and all(owners)
+    return _Attachment(owners, settled, settled and bool(attachments[0].get("DeleteOnTermination")))
 
 
 def _volume_codes(item: dict) -> set[str]:
@@ -226,7 +240,13 @@ POOL_INSTANCE = Kind(
 )
 RESERVATION = Kind(
     "CapacityReservationId",
-    lambda r: (r.get("InstanceType"), r.get("TotalInstanceCount"), r.get("AvailableInstanceCount"), r.get("State")),
+    lambda r: (
+        r.get("InstanceType"),
+        r.get("TotalInstanceCount"),
+        r.get("AvailableInstanceCount"),
+        r.get("State"),
+        r.get("OwnerId"),
+    ),
     lambda r: {OD},
 )
 SPOT_REQUEST = Kind(
@@ -258,8 +278,7 @@ class _Seen:
     code: str
     amount: float
     reservation: str | None = None
-    owner: str | None = None
-    reclaimable: bool = False
+    attachment: _Attachment | None = None
 
 
 # --- limits -----------------------------------------------------------------------------------------
@@ -639,9 +658,8 @@ def _volume_inventory(
             continue
         if item.get("State") == "deleted" or code not in failures.wanted:
             continue
-        owner, reclaimable = _attachment(item)
         usage[code] += float(size)
-        resources[item["VolumeId"]] = _Seen(code, float(size), owner=owner, reclaimable=reclaimable)
+        resources[item["VolumeId"]] = _Seen(code, float(size), attachment=_attachment(item))
     return _Inventory(usage, failures, resources)
 
 
@@ -671,11 +689,14 @@ class _PoolVolume:
     volume_id: str
     code: str | None
     size: float
-    owner: str | None
-    reclaimable: bool  # deleted with its instance
+    attachment: _Attachment
+
+    @property
+    def reclaimable(self) -> bool:  # attached to its node only, and deleted with it
+        return self.attachment.reclaimable
 
     def seen(self) -> _Seen:
-        return _Seen(self.code or "", self.size, owner=self.owner, reclaimable=self.reclaimable)
+        return _Seen(self.code or "", self.size, attachment=self.attachment)
 
 
 @dataclass
@@ -869,12 +890,18 @@ def _pool_volumes(ec2, devices: dict[str, list[tuple[str, bool]]], failures: Fai
         if not isinstance(size, int):
             failures.add(_volume_codes(item), QuotaReadIncomplete("incomplete", listed.operation))
             continue
-        owner, reclaimable = _attachment(item)
+        attached = _attachment(item)
         named = devices.get(item["VolumeId"]) or []
-        if code is not None and (len(named) != 1 or named[0] != (owner, reclaimable)):
+        consistent = (
+            len(named) == 1
+            and attached.settled
+            and attached.owners == (named[0][0],)
+            and attached.reclaimable == named[0][1]
+        )
+        if code is not None and not consistent:
             failures.add([code], QuotaReadIncomplete("inconsistent", listed.operation))
             continue
-        volumes.append(_PoolVolume(item["VolumeId"], code, float(size), owner, reclaimable))
+        volumes.append(_PoolVolume(item["VolumeId"], code, float(size), attached))
     described = listed.ids(VOLUME) | {str(v.get(VOLUME.id_key)) for v in listed.rejected}
     if set(devices) - described:
         # A volume a node names but no listing describes: its type, and so its quota, is unknown.
@@ -976,7 +1003,7 @@ def _inventory_credit(pool: _Pool, inventory: _Inventory, codes: Iterable[str]) 
     # The reverse direction: a volume the region shows attached to a pool node that the node did not name.
     named = {volume.volume_id for volume in pool.volumes}
     for volume_id, seen in inventory.resources.items():
-        if seen.owner in pool.members and volume_id not in named:
+        if seen.attachment and set(seen.attachment.owners) & pool.members and volume_id not in named:
             reject(seen.code)
     return credit
 

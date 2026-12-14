@@ -1113,3 +1113,54 @@ def test_review4_a_running_spot_instance_and_an_unrelated_open_request_both_coun
     )
     scenario.quotas[SPOT] = {"Value": 16.0}
     assert _read(scenario, pool=None)[SPOT].usage == 16.0
+
+
+# -- fifth review: observation order and attachment transitions --------------------------------------------------
+
+
+def _conflicting_pair(case: str):
+    """Two observations of one resource disagreeing only on a field the decision uses, the dimension involved."""
+    if case == "reservation-owner":
+        a = reservation("cr-1", "r5.4xlarge", 1, 1)
+        b = reservation("cr-1", "r5.4xlarge", 1, 1, owner="111111111111")
+        return "reservations", a, b, OD
+    if case == "reservation-owner-missing":
+        a = reservation("cr-1", "r5.4xlarge", 1, 1)
+        b = {k: v for k, v in a.items() if k != "OwnerId"}
+        return "reservations", a, b, OD
+    a = instance("i-s", "m5.2xlarge", spot=True, spot_request="sir-1")
+    b = instance("i-s", "m5.2xlarge", spot=True)
+    return "instances", a, b, SPOT
+
+
+@pytest.mark.parametrize("case", ["reservation-owner", "reservation-owner-missing", "spot-request-id"])
+@pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
+def test_review5_disagreeing_observations_are_unchecked_whatever_the_page_order(case, reverse):
+    field_name, a, b, code = _conflicting_pair(case)
+    scenario = Scenario(page_size=1)
+    if case == "spot-request-id":
+        scenario.spot_requests = [spot_request("sir-1", "m5.2xlarge", state="active", instance_id="i-s")]
+    setattr(scenario, field_name, [b, a] if reverse else [a, b])
+    scenario.samples["Standard/OnDemand"] = []
+    scenario.samples["Standard/Spot"] = []
+    result = _read(scenario, pool=None)
+    assert code not in result
+
+
+@pytest.mark.parametrize("state", ["attached", "attaching", "detaching"])
+def test_review5_a_pool_nodes_volume_in_any_attachment_state_the_node_does_not_name_is_unchecked(state):
+    scenario = _full_gp3_with_pool_volume()
+    scenario.volumes[0]["Attachments"] = [{"VolumeId": "vol-p", **attachment("i-pool", state=state)}]
+    scenario.by_id_overrides = {"i-pool": {"BlockDeviceMappings": []}}
+    result = _read(scenario)
+    assert GP3 not in result
+    assert GP2 in result and OD in result
+
+
+@pytest.mark.parametrize("state", ["attaching", "detaching"])
+def test_review5_a_pool_volume_in_transition_is_never_credited(state):
+    scenario = _full_gp3_with_pool_volume()
+    scenario.volumes[0]["Attachments"] = [{"VolumeId": "vol-p", **attachment("i-pool", state=state)}]
+    scenario.by_id_overrides = {"vol-p": {"Attachments": [{"VolumeId": "vol-p", **attachment("i-pool")}]}}
+    result = _read(scenario)
+    assert GP3 not in result
