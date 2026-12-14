@@ -614,3 +614,47 @@ def test_an_entrypoint_cannot_bypass_the_save(images, stores, backend, entrypoin
     result, prefix = stores.run(images[backend], backend, entrypoint)
     assert result.exit_code == status, result.output
     assert stores.objects(backend, prefix) == {"a.txt": b"x"}
+
+
+# -- graceful termination (step 08 review, P1) -----------------------------------------------------------------
+
+# A program with its own shutdown handler: on TERM it writes a file and exits 0.
+GRACEFUL_APP = (
+    'sh -c \'trap "printf cleaned > /outputs/cleanup.txt; exit 0" TERM; printf up > /outputs/started.txt;'
+    " while :; do sleep 1 & wait $!; done'"
+)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    "entrypoint",
+    [f"exec {GRACEFUL_APP}", GRACEFUL_APP, f"cd /tmp && {GRACEFUL_APP}"],
+    ids=["exec", "plain", "compound"],
+)
+def test_termination_reaches_the_program_and_the_save_still_runs(images, stores, backend, entrypoint):
+    """Kubernetes stops a Job's pod by sending TERM to the container's main process (the wrapper).
+    The program's own handler must run, its exit status must be the container's, and the save must
+    still happen."""
+    prefix = f"projects/1/runs/{uuid.uuid4().hex[:8]}"
+    scheme = "s3" if backend == "s3" else "gs"
+    script = wrapper(backend, entrypoint, f"{scheme}://{BUCKET}/{prefix}")
+    name = f"bioaf-p08-term-{uuid.uuid4().hex[:8]}"
+    _docker(
+        "run", "-d", "--name", name, "--platform", PLATFORM, "--network", stores.network,
+        "--mount", "type=tmpfs,destination=/outputs", "-v", f"{stores.workdir}:/w:ro",
+        *stores._environment(backend, denied=False), "--entrypoint", "/bin/sh", images[backend], "-c", script,
+    )  # fmt: skip
+    try:
+        for _ in range(120):
+            if _docker("exec", name, "test", "-f", "/outputs/started.txt", check=False).returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            pytest.fail("the program never started")
+        _docker("stop", "-t", "30", name)
+        exit_code = int(_docker("inspect", "-f", "{{.State.ExitCode}}", name).stdout.strip())
+        logs = _docker("logs", name, check=False)
+    finally:
+        _docker("rm", "-f", name, check=False)
+    assert exit_code == 0, logs.stdout + logs.stderr
+    assert stores.objects(backend, prefix) == {"started.txt": b"up", "cleanup.txt": b"cleaned"}

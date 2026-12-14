@@ -1195,10 +1195,28 @@ class CustomPipelineService:
         )
         # The trap body is one quoted word: the copy's own quoting cannot end it early.
         trap = f"trap {shell_word(body)} EXIT"
-        # The entrypoint runs in a subshell, so an `exec` or an EXIT trap of its own cannot replace
-        # the shell or trap that saves /outputs. Its exit status is the subshell's, which `set -e`
-        # (or the end of the script) hands to the trap unchanged.
-        return "#!/bin/sh\nset -e\n" + trap + "\n(\n" + entrypoint_command + "\n)\n"
+        # The entrypoint runs in a child subshell, so an `exec` or an EXIT trap of its own cannot
+        # replace the shell or trap that saves /outputs. This shell (the container's main process,
+        # which Kubernetes signals to stop the pod) forwards TERM to the child, so the program's own
+        # shutdown handler still runs, then waits for it to finish and hands its exit status to the
+        # save. The shell runs the subshell's last command in place, so `exec prog`, `prog` and
+        # `cd dir && prog` all receive the signal themselves.
+        return (
+            "#!/bin/sh\nset -e\n"
+            + trap
+            + "\nbioaf_child=\n"
+            + 'trap \'[ -z "$bioaf_child" ] || kill -TERM "$bioaf_child" 2>/dev/null || :\' TERM\n'
+            + "(\n"
+            + entrypoint_command
+            + "\n) &\n"
+            + "bioaf_child=$!\n"
+            + "set +e\n"
+            + 'wait "$bioaf_child"\n'
+            + "bioaf_status=$?\n"
+            # A wait interrupted by the forwarded signal returns early; keep waiting for the real status.
+            + 'while kill -0 "$bioaf_child" 2>/dev/null; do wait "$bioaf_child"; bioaf_status=$?; done\n'
+            + 'exit "$bioaf_status"\n'
+        )
 
     @staticmethod
     async def _fetch_ssh_private_key(session: AsyncSession, user_id: int) -> str | None:
