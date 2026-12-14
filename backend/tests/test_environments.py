@@ -910,5 +910,69 @@ async def test_deleting_an_environment_a_custom_pipeline_uses_is_refused_clearly
 
     response = await client.delete(f"/api/v1/environments/{env_id}", headers=headers)
     assert response.status_code == 409, response.text
-    assert "Uses it" in response.json()["detail"]
+    # The refusal names nothing the caller may not be allowed to see (no pipeline names).
+    assert "still in use" in response.json()["detail"]
+    assert "Uses it" not in response.json()["detail"]
     assert (await session.execute(select(EnvironmentVersion).where(EnvironmentVersion.id == ver_id))).scalar_one()
+
+    # The same rule for deleting the version itself.
+    version_delete = await client.delete(f"/api/v1/environments/{env_id}/versions/{ver_id}", headers=headers)
+    assert version_delete.status_code == 409, version_delete.text
+    assert "still in use" in version_delete.json()["detail"]
+    assert "Uses it" not in version_delete.json()["detail"]
+
+
+@pytest.mark.parametrize("target", ["environment", "version"])
+@pytest.mark.asyncio
+async def test_an_environment_a_session_ran_in_is_not_deleted(client, admin_token, session, admin_user, target):
+    """A notebook or work session records the Environment Version it ran in; deleting either the
+    Environment or that version is refused with 409 (it used to fail with a bare 500)."""
+    from app.models.notebook_session import ComputeSession
+
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    env_id = (
+        await client.post("/api/v1/environments", json={"name": f"session-env-{target}"}, headers=headers)
+    ).json()["id"]
+    ver_id = (
+        await client.post(
+            f"/api/v1/environments/{env_id}/versions",
+            json={"definition_format": "dockerfile", "definition_content": "FROM python:3.11"},
+            headers=headers,
+        )
+    ).json()["id"]
+    session.add(
+        ComputeSession(
+            user_id=admin_user.id,
+            organization_id=admin_user.organization_id,
+            session_type="notebook",
+            resource_profile="small",
+            cpu_cores=2,
+            memory_gb=4,
+            status="stopped",
+            environment_version_id=ver_id,
+        )
+    )
+    await session.commit()
+    url = (
+        f"/api/v1/environments/{env_id}"
+        if target == "environment"
+        else f"/api/v1/environments/{env_id}/versions/{ver_id}"
+    )
+    response = await client.delete(url, headers=headers)
+    assert response.status_code == 409, response.text
+    assert "still in use" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_an_unused_version_and_environment_still_delete(client, admin_token):
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    env_id = (await client.post("/api/v1/environments", json={"name": "unused-env"}, headers=headers)).json()["id"]
+    ver_id = (
+        await client.post(
+            f"/api/v1/environments/{env_id}/versions",
+            json={"definition_format": "dockerfile", "definition_content": "FROM python:3.11"},
+            headers=headers,
+        )
+    ).json()["id"]
+    assert (await client.delete(f"/api/v1/environments/{env_id}/versions/{ver_id}", headers=headers)).status_code == 204
+    assert (await client.delete(f"/api/v1/environments/{env_id}", headers=headers)).status_code == 204
