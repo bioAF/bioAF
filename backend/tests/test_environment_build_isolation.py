@@ -662,3 +662,51 @@ async def test_a_long_environment_name_still_builds_to_a_valid_unique_image(sess
     assert cloud.submissions[0].image_uri.rsplit(":", 1)[0] != cloud.submissions[1].image_uri.rsplit(":", 1)[0]
     if cloud.name == "aws":
         assert all(len(r) <= 255 for r in cloud.repositories)
+
+
+# -- a build without a provider ID (step 08 review, P2) ------------------------------------------------------
+
+
+@pytest.mark.parametrize("returned", ["", None])
+@pytest.mark.asyncio
+async def test_a_submission_without_a_build_id_is_not_recorded_as_building(session, admin_user, cloud, returned):
+    from app.adapters.image_build import get_image_build_provider
+
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "No Id Env", "noid")
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    builder = type(get_image_build_provider())
+    try:
+        with patch.object(builder, "submit_build", lambda self, *a, **k: returned), pytest.raises(RuntimeError):
+            await _build(session, admin_user.organization_id, admin_user.id, env, version)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    await session.refresh(version)
+    assert (version.status, version.build_id) == ("draft", None)
+
+
+@pytest.mark.asyncio
+async def test_a_version_left_building_without_a_build_id_is_released_for_retry(session, admin_user, cloud):
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Stuck Env", "stuck")
+    version.status, version.build_id = "building", None
+    await session.flush()
+    deferred = MagicMock()
+    patches = cloud.patches()
+    patches += [
+        patch("app.services.notebook_image_service.check_build_status", AsyncMock(side_effect=AssertionError)),
+        patch("app.services.environment_build_service.defer_event", deferred),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        changed = await EnvironmentBuildService.poll_in_progress_builds(session)
+        await session.refresh(version)
+        assert (changed, version.status) == (1, "failed")
+        deferred.assert_not_called()
+        await _build(session, admin_user.organization_id, admin_user.id, env, version)  # retry is admitted
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert version.status == "building" and version.build_id

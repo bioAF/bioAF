@@ -708,6 +708,40 @@ async def _still_current(session: AsyncSession, version: EnvironmentVersion, bui
     return True
 
 
+def _require_build_id(build_id: str | None, version: EnvironmentVersion) -> None:
+    """Refuse to record a build that has no ID: with nothing to poll, "building" would be permanent.
+
+    The provider may still have started something; the attempt is logged before submission for
+    reconciliation, and the version stays as it was so it can be built again.
+    """
+    if not build_id:
+        raise RuntimeError(f"The image builder returned no build ID for environment version {version.id}")
+
+
+async def _release_unpollable(session: AsyncSession, version: EnvironmentVersion) -> bool:
+    """Mark a version that is building with no build ID failed, re-checked under a row lock."""
+    current = (
+        await session.execute(
+            select(EnvironmentVersion.status, EnvironmentVersion.build_id)
+            .where(EnvironmentVersion.id == version.id)
+            .with_for_update(skip_locked=True)
+        )
+    ).one_or_none()
+    if current is None or current.status != "building" or current.build_id:
+        return False
+    version.status = "failed"
+    logger.error("Environment version %d was building with no build ID; marked failed so it can be retried", version.id)
+    await log_action(
+        session,
+        user_id=None,
+        entity_type="environment_version",
+        entity_id=version.id,
+        action="build_failed",
+        details={"build_id": None, "version_number": version.version_number, "reason": "build_id_missing"},
+    )
+    return True
+
+
 class EnvironmentBuildService:
     @staticmethod
     async def build_version(
@@ -842,6 +876,7 @@ class EnvironmentBuildService:
         )
 
         # Update version record
+        _require_build_id(build_id, version)
         version.status = "building"
         # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
         version.notebook_capability = None
@@ -943,6 +978,7 @@ class EnvironmentBuildService:
         )
 
         # Update version record
+        _require_build_id(build_id, version)
         version.status = "building"
         # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
         version.notebook_capability = None
@@ -1028,6 +1064,7 @@ class EnvironmentBuildService:
             timeout="3600s",
         )
 
+        _require_build_id(build_id, version)
         version.status = "building"
         # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
         version.notebook_capability = None
@@ -1085,6 +1122,10 @@ class EnvironmentBuildService:
         for version in building_versions:
             build_id = version.build_id
             if not build_id:
+                # Building with no build to poll (recorded before submissions required an ID): it can
+                # never finish, and while it is building it cannot be retried. Release it as failed.
+                if await _release_unpollable(session, version):
+                    changed += 1
                 continue
 
             status = await check_build_status(session, build_id)
