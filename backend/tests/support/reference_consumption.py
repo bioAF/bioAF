@@ -19,6 +19,7 @@ Explicit reads prove consumption by this pipeline only; they are not automatic s
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from app.platform.run_output_layout import uri_within
@@ -48,13 +49,28 @@ class ReferenceBinding:
     files: tuple[BoundFile, ...]
 
 
-def bind(detail: dict, *, storage, references_bucket: str) -> ReferenceBinding:
-    """The picker value and authorized files of one dataset, from its detail response."""
+def bind(detail: dict, *, storage, references_bucket: str, category: str) -> ReferenceBinding:
+    """The picker value and authorized files of one dataset, from its detail response.
+
+    ``category`` is the variable's ``reference_category`` (``any`` accepts every category). The
+    prefix must be exactly the one a transfer writes: ``<category>/<name>/<version>/<operation>/``
+    with this dataset's own slugged name and version and a 32-hex operation token.
+    """
+    from app.services.reference_data_service import _slugify
+
     if detail.get("status") != "active":
         raise BindingRefused(f"dataset {detail.get('id')} is {detail.get('status')!r}, not active")
+    if category != "any" and detail.get("category") != category:
+        raise BindingRefused(f"dataset {detail.get('id')} is category {detail.get('category')!r}, not {category!r}")
     prefix = detail["gcs_prefix"]
-    if not prefix.endswith("/") or prefix.count("/") < 4:
+    parts = prefix.split("/")
+    if len(parts) != 5 or parts[4] != "":
         raise BindingRefused(f"prefix {prefix!r} has no operation component")
+    expected = [detail["category"], _slugify(detail["name"]), _slugify(detail["version"])]
+    if parts[:3] != expected:
+        raise BindingRefused(f"prefix {prefix!r} is not this dataset's ({'/'.join(expected)}/...)")
+    if not re.fullmatch(r"[0-9a-f]{32}", parts[3]):
+        raise BindingRefused(f"prefix {prefix!r} does not end in a transfer operation token")
     directory = storage.build_uri(references_bucket, prefix)
     files = []
     for f in detail.get("files") or []:
@@ -84,7 +100,14 @@ def reader_script(storage, bindings: dict[str, ReferenceBinding]) -> str:
     """The workload: verify the selections, read every bound file, summarize what was read."""
     # No EXIT trap of its own: the entrypoint runs inside the Job wrapper's shell, whose EXIT trap saves
     # /outputs, and a second trap would replace it.
+    from app.services.custom_pipeline_service import CustomPipelineService
+
     lines = ["set -eu", 'scratch="$(mktemp -d)"', "summary=$(mktemp)"]
+    # The same guarded key activation the Job's own storage commands use: on GCS key mode the key file
+    # is mounted and must be activated; otherwise (Workload Identity, IRSA) it is a no-op or absent.
+    auth = CustomPipelineService._optional_auth(storage, "/secrets/gcp/key.json")
+    if auth:
+        lines.append(auth)
     for variable, binding in sorted(bindings.items()):
         env = param_env(variable)
         lines.append(

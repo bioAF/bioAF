@@ -83,19 +83,30 @@ async def test_a_view_only_user_binds_both_transfers_from_the_detail_response(
     cls, scheme = PROVIDERS[provider]
     storage = cls(mode=ComputeMode.KUBERNETES)
     org = admin_user.organization_id
-    upload = await _dataset(session, org, scheme, name="tiny", category="genome", operation="op-up1", files=UPLOAD)
-    archive = await _dataset(session, org, scheme, name="kraken", category="index", operation="op-url2", files=ARCHIVE)
+    upload = await _dataset(
+        session, org, scheme, name="tiny", category="genome", operation="1b2c3d4e5f60718293a4b5c6d7e8f901", files=UPLOAD
+    )
+    archive = await _dataset(
+        session,
+        org,
+        scheme,
+        name="kraken",
+        category="index",
+        operation="9a8b7c6d5e4f30211203f4e5d6c7b8a9",
+        files=ARCHIVE,
+    )
     bindings = {}
     for dataset in (upload, archive):
         response = await client.get(
             f"/api/references/{dataset.id}", headers={"Authorization": f"Bearer {comp_bio_token}"}
         )
         assert response.status_code == 200, response.text
-        bindings[dataset.id] = bind(response.json(), storage=storage, references_bucket=REFERENCES)
+        category = "genome" if dataset.id == upload.id else "index"
+        bindings[dataset.id] = bind(response.json(), storage=storage, references_bucket=REFERENCES, category=category)
 
     # The picker value ReferencePicker builds: /data/references/<gcs_prefix>, operation included.
-    assert bindings[upload.id].picker_value == "/data/references/genome/tiny/v1/op-up1/"
-    assert bindings[archive.id].picker_value == "/data/references/index/kraken/v1/op-url2/"
+    assert bindings[upload.id].picker_value == "/data/references/genome/tiny/v1/1b2c3d4e5f60718293a4b5c6d7e8f901/"
+    assert bindings[archive.id].picker_value == "/data/references/index/kraken/v1/9a8b7c6d5e4f30211203f4e5d6c7b8a9/"
     assert {(b.relative_name, b.size_bytes, b.md5) for b in bindings[upload.id].files} == {
         (rel, *v) for rel, v in UPLOAD.items()
     }
@@ -124,7 +135,7 @@ async def test_metadata_outside_the_fixture_boundary_is_never_a_grant(
         "s3",
         name="tiny",
         category="genome",
-        operation="op-x",
+        operation="cccccccccccccccccccccccccccccccc",
         files=UPLOAD,
         **kwargs,
     )
@@ -135,7 +146,7 @@ async def test_metadata_outside_the_fixture_boundary_is_never_a_grant(
         await client.get(f"/api/references/{dataset.id}", headers={"Authorization": f"Bearer {comp_bio_token}"})
     ).json()
     with pytest.raises(BindingRefused, match=reason):
-        bind(detail, storage=storage, references_bucket=REFERENCES)
+        bind(detail, storage=storage, references_bucket=REFERENCES, category="genome")
 
 
 def test_a_file_from_another_operation_of_the_same_dataset_is_refused():
@@ -143,14 +154,17 @@ def test_a_file_from_another_operation_of_the_same_dataset_is_refused():
     detail = {
         "id": 1,
         "status": "active",
-        "gcs_prefix": "genome/tiny/v1/op-a/",
+        "category": "genome",
+        "name": "tiny",
+        "version": "v1",
+        "gcs_prefix": "genome/tiny/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
         "files": [
-            {"storage_uri": f"gs://{REFERENCES}/genome/tiny/v1/op-b/tiny.fa", "filename": "tiny.fa",
+            {"storage_uri": f"gs://{REFERENCES}/genome/tiny/v1/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/tiny.fa", "filename": "tiny.fa",
              "size_bytes": 1, "md5_checksum": "0" * 32},
         ],
     }  # fmt: skip
     with pytest.raises(BindingRefused, match="outside"):
-        bind(detail, storage=storage, references_bucket=REFERENCES)
+        bind(detail, storage=storage, references_bucket=REFERENCES, category="genome")
 
 
 @pytest.mark.parametrize("provider", sorted(PROVIDERS))
@@ -160,23 +174,29 @@ def test_the_reader_copies_only_bound_objects_with_the_backends_own_command(prov
     detail = {
         "id": 5,
         "status": "active",
-        "gcs_prefix": "genome/tiny/v1/op-a/",
+        "category": "genome",
+        "name": "tiny",
+        "version": "v1",
+        "gcs_prefix": "genome/tiny/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
         "files": [
-            {"storage_uri": f"{scheme}://{REFERENCES}/genome/tiny/v1/op-a/{rel}", "filename": rel,
+            {"storage_uri": f"{scheme}://{REFERENCES}/genome/tiny/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/{rel}", "filename": rel,
              "size_bytes": size, "md5_checksum": md5}
             for rel, (size, md5) in UPLOAD.items()
         ],
     }  # fmt: skip
-    script = reader_script(storage, {"genome_ref": bind(detail, storage=storage, references_bucket=REFERENCES)})
+    binding = bind(detail, storage=storage, references_bucket=REFERENCES, category="genome")
+    script = reader_script(storage, {"genome_ref": binding})
     from app.platform.shell_args import ShellExpr
 
     for rel in UPLOAD:
-        uri = f"{scheme}://{REFERENCES}/genome/tiny/v1/op-a/{rel}"
+        uri = f"{scheme}://{REFERENCES}/genome/tiny/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/{rel}"
         assert storage.cli_copy_in(uri, ShellExpr('"$local_file"')) in script
     import re
 
     named = re.findall(rf"{scheme}://[a-z0-9][\w.-]*/[^\s'\"]*", script)
-    assert named and all(u.startswith(f"{scheme}://{REFERENCES}/genome/tiny/v1/op-a/") for u in named)
+    assert named and all(
+        u.startswith(f"{scheme}://{REFERENCES}/genome/tiny/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/") for u in named
+    )
     assert '"$PARAM_GENOME_REF' not in script  # the selection is compared, never used as a location
     assert param_env("genome_ref") == "PARAM_GENOME_REF"
 
@@ -202,8 +222,18 @@ async def test_reference_selections_reach_the_job_as_values_only(
 ):
     cls, scheme = PROVIDERS[provider]
     org, user = admin_user.organization_id, admin_user.id
-    upload = await _dataset(session, org, scheme, name="tiny", category="genome", operation="op-up1", files=UPLOAD)
-    archive = await _dataset(session, org, scheme, name="kraken", category="index", operation="op-url2", files=ARCHIVE)
+    upload = await _dataset(
+        session, org, scheme, name="tiny", category="genome", operation="1b2c3d4e5f60718293a4b5c6d7e8f901", files=UPLOAD
+    )
+    archive = await _dataset(
+        session,
+        org,
+        scheme,
+        name="kraken",
+        category="index",
+        operation="9a8b7c6d5e4f30211203f4e5d6c7b8a9",
+        files=ARCHIVE,
+    )
     env = Environment(name="Ref Env", organization_id=org, created_by_user_id=user, environment_type="pipeline")
     session.add(env)
     await session.flush()
@@ -284,3 +314,50 @@ async def test_reference_selections_reach_the_job_as_values_only(
         .where(pipeline_run_references.c.pipeline_run_id == run.id)
     )
     assert linked == 0
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"category": "annotation"}, "category"),
+        ({"gcs_prefix": f"genome/other/v1/{'a' * 32}/"}, "prefix"),
+        ({"gcs_prefix": "genome/tiny/v2/" + "a" * 32 + "/"}, "prefix"),
+        ({"gcs_prefix": "genome/tiny/v1/op-a/"}, "operation"),
+    ],
+    ids=["other-category", "other-name", "other-version", "not-an-operation"],
+)
+def test_a_dataset_must_be_the_selected_category_at_its_own_transfer_prefix(change, reason):
+    storage = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    prefix = change.get("gcs_prefix", f"genome/tiny/v1/{'a' * 32}/")
+    detail = {
+        "id": 9, "status": "active", "category": change.get("category", "genome"), "name": "tiny", "version": "v1",
+        "gcs_prefix": prefix,
+        "files": [{"storage_uri": f"s3://{REFERENCES}/{prefix}tiny.fa", "filename": "tiny.fa",
+                   "size_bytes": 1, "md5_checksum": "0" * 32}],
+    }  # fmt: skip
+    with pytest.raises(BindingRefused, match=reason):
+        bind(detail, storage=storage, references_bucket=REFERENCES, category="genome")
+
+
+@pytest.mark.parametrize("provider", sorted(PROVIDERS))
+def test_the_reader_authenticates_like_the_jobs_own_storage_commands(provider):
+    """GCS key mode mounts a key file the storage CLI must activate (guarded: a no-op without it);
+    S3 authenticates ambiently through IRSA."""
+    from app.services.custom_pipeline_service import CustomPipelineService
+
+    cls, scheme = PROVIDERS[provider]
+    storage = cls(mode=ComputeMode.KUBERNETES)
+    prefix = f"genome/tiny/v1/{'a' * 32}/"
+    detail = {
+        "id": 5, "status": "active", "category": "genome", "name": "tiny", "version": "v1", "gcs_prefix": prefix,
+        "files": [{"storage_uri": f"{scheme}://{REFERENCES}/{prefix}tiny.fa", "filename": "tiny.fa",
+                   "size_bytes": 1, "md5_checksum": "0" * 32}],
+    }  # fmt: skip
+    script = reader_script(
+        storage, {"genome_ref": bind(detail, storage=storage, references_bucket=REFERENCES, category="genome")}
+    )
+    auth = CustomPipelineService._optional_auth(storage, "/secrets/gcp/key.json")
+    if provider == "gcs":
+        assert auth and auth in script and script.index(auth) < script.index("tiny.fa")
+    else:
+        assert auth == "" and "activate-service-account" not in script

@@ -516,8 +516,14 @@ def _content(seed: str, size: int) -> bytes:
 # Stand-ins for the two step-02 transfers: a multi-file upload with one object over 64 MiB, and an
 # imported archive with nested members.
 FIXTURES = {
-    "genome_ref": ("genome/tiny/v1/op-up1/", {"tiny.fa": 30506, "tiny.gtf": 9467, "big.bin": 65 * 1024 * 1024 + 7}),
-    "kraken_db": ("index/kraken/v1/op-url2/", {"kraken2/hash.k2d": 96580, "kraken2/opts.k2d": 64}),
+    "genome_ref": (
+        "genome/tiny/v1/1b2c3d4e5f60718293a4b5c6d7e8f901/",
+        {"tiny.fa": 30506, "tiny.gtf": 9467, "big.bin": 65 * 1024 * 1024 + 7},
+    ),
+    "kraken_db": (
+        "index/kraken/v1/9a8b7c6d5e4f30211203f4e5d6c7b8a9/",
+        {"kraken2/hash.k2d": 96580, "kraken2/opts.k2d": 64},
+    ),
 }
 
 
@@ -539,8 +545,14 @@ def references(stores):
                     {"storage_uri": uri, "filename": rel, "size_bytes": size,
                      "md5_checksum": hashlib.md5(data).hexdigest()}  # noqa: S324 - the recorded MD5, as stored
                 )  # fmt: skip
-            detail = {"id": dataset_id, "status": "active", "gcs_prefix": prefix, "files": detail_files}
-            bindings[variable] = bind(detail, storage=_adapter(backend), references_bucket=REFERENCES)
+            category, name, version = prefix.split("/")[:3]
+            detail = {
+                "id": dataset_id, "status": "active", "category": category, "name": name, "version": version,
+                "gcs_prefix": prefix, "files": detail_files,
+            }  # fmt: skip
+            bindings[variable] = bind(
+                detail, storage=_adapter(backend), references_bucket=REFERENCES, category=category
+            )
         found[backend] = (bindings, contents)
     return found
 
@@ -574,7 +586,7 @@ def test_a_selection_other_than_the_bound_one_reads_nothing(images, stores, refe
 
     bindings, _ = references[backend]
     script = reader_script(_adapter(backend), bindings)
-    wrong = _selections(bindings, kraken_db="/data/references/index/kraken/v1/op-other/")
+    wrong = _selections(bindings, kraken_db="/data/references/index/kraken/v1/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/")
     result, prefix = stores.run(images[backend], backend, script, env=wrong)
     assert result.exit_code == WRONG_SELECTION, result.output
     assert "is not the bound selection" in result.output
