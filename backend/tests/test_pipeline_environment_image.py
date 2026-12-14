@@ -423,3 +423,43 @@ def test_the_image_carries_no_credentials(images, backend):
     history = _docker("history", "--no-trunc", "--format", "{{.CreatedBy}}", images[backend]).stdout
     for marker in ("AKIA", "aws_secret", "private_key", "BEGIN ", "token"):
         assert marker not in history
+
+
+# -- input staging (the init container that runs before the Job's command) ----------------------------------
+
+
+def _stage_script(backend: str, specs: list[dict]) -> str:
+    from app.services.custom_pipeline_service import CustomPipelineService
+
+    with patch("app.adapters.registry.get_storage_adapter", return_value=_adapter(backend)):
+        return " && ".join(CustomPipelineService._build_stage_commands(specs))
+
+
+def _put(stores: Stores, backend: str, key: str, data: bytes) -> str:
+    if backend == "s3":
+        stores._s3().put_object(Bucket=BUCKET, Key=key, Body=data)
+        return f"s3://{BUCKET}/{key}"
+    query = urllib.parse.urlencode({"uploadType": "media", "name": key})
+    request = urllib.request.Request(f"{stores.gcs_url}/upload/storage/v1/b/{BUCKET}/o?{query}", data=data)
+    urllib.request.urlopen(request).close()
+    return f"gs://{BUCKET}/{key}"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_input_staging_copies_files_and_stops_at_the_first_failure(stores, backend):
+    """The stage-inputs init container joins its copies with ``&&`` (k8s_manifest), so a failed copy
+    fails the init container and Kubernetes never starts the Job's command."""
+    image = _adapter(backend).staging_image()
+    run = uuid.uuid4().hex[:8]
+    present = _put(stores, backend, f"inputs/{run}/present.txt", b"staged bytes")
+    missing = present.replace("present.txt", "missing.txt")
+    ok = _stage_script(backend, [{"gcs_uri": present, "relative_path": "dir/present.txt"}])
+    good = stores.shell(image, f"{ok} && [ \"$(cat /data/dir/present.txt)\" = 'staged bytes' ]", backend=backend)
+    assert good.exit_code == 0, good.output
+    failing = _stage_script(
+        backend,
+        [{"gcs_uri": missing, "relative_path": "missing.txt"}, {"gcs_uri": present, "relative_path": "after.txt"}],
+    )
+    bad = stores.shell(image, f"mkdir -p /data && {{ {failing}; }}; rc=$?; ls /data; exit $rc", backend=backend)
+    assert bad.exit_code != 0, bad.output
+    assert "after.txt" not in bad.output
