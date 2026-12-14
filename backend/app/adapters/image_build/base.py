@@ -78,11 +78,15 @@ class ImageBuildProvider(ABC):
         image_uri: str,
         build_sa: str | None,
         timeout: str,
+        idempotency_key: str | None = None,
     ) -> str:
         """Submit a build of ``image_uri`` from the build context at
         ``context_object_uri`` (a storage URI). ``build_sa`` is the identity the
         build runs as (or ``None``); ``timeout`` is the cloud's timeout string.
-        Returns the backend build id.
+        ``idempotency_key`` identifies one submission attempt: a provider whose
+        client retries a call (CodeBuild through the AWS SDK) passes it so a retry
+        after a lost reply returns the build already started instead of starting
+        another. Returns the backend build id.
         """
 
     def submit_vm_image_build(

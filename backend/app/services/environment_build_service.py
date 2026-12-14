@@ -888,6 +888,7 @@ class EnvironmentBuildService:
             image_uri=image_uri,
             build_sa=build_sa,
             timeout="7200s",
+            idempotency_key=attempt.attempt_id,
         )
 
         # Update version record

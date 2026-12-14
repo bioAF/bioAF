@@ -108,7 +108,10 @@ class GcpCloudBuildProvider(ImageBuildProvider):
         image_uri: str,
         build_sa: str | None,
         timeout: str,
+        idempotency_key: str | None = None,
     ) -> str:
+        # Cloud Build's create call is one HTTP request with no client retry (authorized_request), so
+        # there is no retried duplicate to deduplicate; ``idempotency_key`` is accepted and unused.
         project_id = config["project_id"]
         bucket, obj = _parse_gs_uri(context_object_uri)
         build_url = f"{_CLOUD_BUILD_API}/projects/{project_id}/builds"

@@ -830,3 +830,53 @@ def test_provider_requests_carry_explicit_timeouts():
     for config in made:
         assert config.connect_timeout <= 30 and config.read_timeout <= 60
         assert config.retries["total_max_attempts"] <= 5
+
+
+# -- idempotent submission (step 08 review 3, P1) --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_sdk_retry_after_a_lost_codebuild_reply_starts_one_build(session, admin_user, cloud):
+    """CodeBuild deduplicates StartBuild calls that carry the same idempotencyToken (within 5 minutes).
+    The SDK retries a call whose reply was lost; with the attempt's ID as the token, the retry returns
+    the build already started instead of starting a second one that pushes the same image."""
+    if cloud.name != "aws":
+        pytest.skip("Cloud Build submissions are a single HTTP request with no client retry")
+    from app.adapters.image_build.aws import CodeBuildImageBuildProvider
+
+    started: dict[str, str] = {}
+    calls: list[dict] = []
+
+    def start_build(**kwargs):
+        calls.append(kwargs)
+        token = kwargs.get("idempotencyToken")
+        if token and token in started:
+            return {"build": {"id": started[token]}}
+        build_id = f"bioaf-image-build:run-{len(calls)}"
+        if token:
+            started[token] = build_id
+        return {"build": {"id": build_id}}
+
+    codebuild = MagicMock()
+
+    def retried_start_build(**kwargs):
+        start_build(**kwargs)  # the first reply is lost
+        return start_build(**kwargs)  # the SDK's automatic retry
+
+    codebuild.start_build.side_effect = retried_start_build
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Retry Token Env", "tok")
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    try:
+        with patch.object(CodeBuildImageBuildProvider, "_client", return_value=codebuild):
+            await _build(session, admin_user.organization_id, admin_user.id, env, version)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert len(calls) == 2
+    assert calls[0]["idempotencyToken"] == calls[1]["idempotencyToken"]
+    assert len(set(started.values())) == 1
+    await session.refresh(version)
+    assert version.build_id == "bioaf-image-build:run-1"
+    assert calls[0]["idempotencyToken"] in version.image_uri  # the token is the attempt ID
