@@ -420,6 +420,19 @@ def _safe_image_name(env_name: str) -> str:
     return env_name.lower().replace(" ", "-").replace("_", "-")
 
 
+def _environment_image_name(organization_id: int, environment_id: int, env_name: str, *, aws: bool) -> str:
+    """The registry image name for an Environment's container builds: owner IDs, then the readable name.
+
+    AWS keeps the ``bioaf-env-`` namespace the CodeBuild role's ECR push scope (``bioaf-*``) requires;
+    GCP's shared Artifact Registry repository needs no prefix.
+    """
+    for value in (organization_id, environment_id):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"Image name owner IDs must be non-negative integers, got {value!r}")
+    name = f"org{organization_id}-env{environment_id}-{_safe_image_name(env_name)}"
+    return f"bioaf-env-{name}" if aws else name
+
+
 async def _is_notebook_environment(session: AsyncSession, environment_id: int) -> bool:
     env_type = await session.scalar(select(Environment.environment_type).where(Environment.id == environment_id))
     return env_type == "notebook"
@@ -718,8 +731,13 @@ class EnvironmentBuildService:
         # POST_BUILD). So env images live under the bioaf-env- namespace on AWS. GCP
         # uses a single shared Artifact Registry repo with no per-repo IAM scoping,
         # so it keeps the bare name (byte-identical to the pre-seam path).
-        safe_name = _safe_image_name(env.name)
-        image_name = f"bioaf-env-{safe_name}" if platform.cloud_provider == "aws" else safe_name
+        #
+        # The name also carries the Organization and Environment IDs (owner decision, step 08): equal
+        # names in two Organizations, or two names that normalize alike in one, used to share an image
+        # and tag, so a late push could replace another version's image. With the Environment ID in
+        # the name and (environment, version, build) unique, each version row has its own image.
+        # Published versions keep the image URI recorded when they were built.
+        image_name = _environment_image_name(org_id, env.id, env.name, aws=platform.cloud_provider == "aws")
         tag = _image_tag(version.version_number, version.build_number)
 
         # Ensure the destination repository exists (idempotent). GCP ignores the

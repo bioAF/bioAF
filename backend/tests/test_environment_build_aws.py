@@ -109,17 +109,26 @@ async def test_build_version_docker_on_aws_routes_through_ecr_codebuild(session,
     assert build_id == "bioaf-image-build:run-7"
     # ECR is one repo per image: the per-environment repo is ensured under the
     # bioaf-env- namespace so it matches the CodeBuild role's bioaf-* push scope.
-    ecr_mk.return_value.create_repository.assert_called_once_with(repositoryName="bioaf-env-custom-env")
+    org, env_id = admin_user.organization_id, env.id
+    ecr_mk.return_value.create_repository.assert_called_once_with(
+        repositoryName=f"bioaf-env-org{org}-env{env_id}-custom-env"
+    )
     # CodeBuild targets the project with the ECR image URI, tagged v<version>.<build>.
     kwargs = cb_mk.return_value.start_build.call_args.kwargs
     assert kwargs["projectName"] == "bioaf-image-build"
     env_vars = {e["name"]: e["value"] for e in kwargs["environmentVariablesOverride"]}
-    assert env_vars["IMAGE_URI"] == "043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-custom-env:v1.1"
+    assert (
+        env_vars["IMAGE_URI"]
+        == f"043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-org{org}-env{env_id}-custom-env:v1.1"
+    )
     # The version record reflects the build.
     await session.refresh(version)
     assert version.status == "building"
     assert version.build_id == "bioaf-image-build:run-7"
-    assert version.image_uri == "043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-custom-env:v1.1"
+    assert (
+        version.image_uri
+        == f"043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-org{org}-env{env_id}-custom-env:v1.1"
+    )
 
 
 @pytest.mark.asyncio
@@ -147,7 +156,8 @@ async def test_build_version_docker_on_aws_raises_without_codebuild_project(sess
 
 @pytest.mark.asyncio
 async def test_build_version_docker_on_gcp_is_byte_identical(session, admin_user):
-    """The GCP path is unchanged: AR image URI + a Cloud Build storageSource build."""
+    """The GCP path is unchanged: a Cloud Build storageSource build to the Artifact Registry image
+    (named with its Organization and Environment IDs since step 08)."""
     await _seed_config(
         session,
         gcp_project_id="bioaf-test",
@@ -182,7 +192,9 @@ async def test_build_version_docker_on_gcp_is_byte_identical(session, admin_user
         )
 
     assert build_id == "gcp-build-1"
-    expected_uri = "us-central1-docker.pkg.dev/bioaf-test/bioaf-images/gcp-env:v1.1"
+    expected_uri = (
+        f"us-central1-docker.pkg.dev/bioaf-test/bioaf-images/org{admin_user.organization_id}-env{env.id}-gcp-env:v1.1"
+    )
     await session.refresh(version)
     assert version.image_uri == expected_uri
     assert version.status == "building"

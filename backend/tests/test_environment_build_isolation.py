@@ -280,3 +280,68 @@ async def test_an_unconfirmed_upload_is_never_submitted(session, admin_user, clo
     assert version.status == "draft" and version.build_id is None
     # An object a lost reply may have written is left for reconciliation, never deleted here.
     assert len(cloud.store.objects) == (1 if failure == "lost_reply" else 0)
+
+
+# -- the registry destination ------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_builds_of_different_versions_never_target_the_same_image(session, admin_user, cloud):
+    """Equal names in two Organizations, names that normalize alike in one, and a rebuild each push
+    to their own image, so no build can replace another version's image, however late it pushes."""
+    org_a, user = admin_user.organization_id, admin_user.id
+    org_b = await _second_org(session)
+    env_a, v_a = await _pipeline_env(session, org_a, user, "QA Env", "a")
+    env_a2, v_a2 = await _pipeline_env(session, org_a, user, "qa_env", "a2")
+    env_b, v_b = await _pipeline_env(session, org_b, user, "QA Env", "b")
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    try:
+        for org_id, env, version in ((org_a, env_a, v_a), (org_a, env_a2, v_a2), (org_b, env_b, v_b)):
+            await _build(session, org_id, user, env, version)
+        rebuild = await _version(session, env_a, user, version_number=1, build_number=2, tag="a-rebuild")
+        await _build(session, org_a, user, env_a, rebuild)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+    images = [s.image_uri for s in cloud.submissions]
+    assert len(set(images)) == 4
+    for version in (v_a, v_a2, v_b, rebuild):
+        await session.refresh(version)
+    assert [v.image_uri for v in (v_a, v_a2, v_b, rebuild)] == images
+    # Each image names its Organization and Environment; the tag stays v<version>.<build>.
+    for (org_id, env), uri in zip(((org_a, env_a), (org_a, env_a2), (org_b, env_b), (org_a, env_a)), images):
+        name, tag = uri.rsplit("/", 1)[1].rsplit(":", 1)
+        assert f"org{org_id}-env{env.id}-" in name
+    assert [uri.rsplit(":", 1)[1] for uri in images] == ["v1.1", "v1.1", "v1.1", "v1.2"]
+    if cloud.name == "aws":
+        # One ECR repository per image, inside the CodeBuild role's bioaf-* push scope.
+        assert all(r.startswith("bioaf-env-org") for r in cloud.repositories)
+        assert len(set(cloud.repositories)) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_published_version_keeps_its_recorded_image_after_a_rebuild(session, admin_user, cloud):
+    env, published = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Old Env", "old")
+    legacy = (
+        "043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-old-env:v1.1"
+        if cloud.name == "aws"
+        else "us-central1-docker.pkg.dev/bioaf-test/bioaf-images/old-env:v1.1"
+    )
+    published.status, published.image_uri, published.build_id = "ready", legacy, "earlier-build"
+    await session.flush()
+    rebuild = await _version(session, env, admin_user.id, version_number=1, build_number=2, tag="new")
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    try:
+        await _build(session, admin_user.organization_id, admin_user.id, env, rebuild)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    await session.refresh(published)
+    await session.refresh(rebuild)
+    assert published.image_uri == legacy and published.status == "ready"
+    assert rebuild.image_uri != legacy and rebuild.image_uri.endswith(":v1.2")
