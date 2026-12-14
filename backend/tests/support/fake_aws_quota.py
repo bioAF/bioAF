@@ -82,8 +82,33 @@ def instance(
     return item
 
 
-def volume(volume_id, volume_type, size, state="in-use"):
-    return {"VolumeId": volume_id, "VolumeType": volume_type, "Size": size, "State": state}
+def volume(volume_id, volume_type, size, state="in-use", attachments=None):
+    """A volume; without explicit ``attachments`` the fake derives them from the instances' block devices."""
+    item = {"VolumeId": volume_id, "VolumeType": volume_type, "Size": size, "State": state}
+    if attachments is not None:
+        item["Attachments"] = attachments
+    return item
+
+
+def attachment(instance_id, *, delete_on_termination=True, state="attached"):
+    return {"InstanceId": instance_id, "State": state, "DeleteOnTermination": delete_on_termination}
+
+
+def reservation(reservation_id, instance_type, total, available, state="active"):
+    return {
+        "CapacityReservationId": reservation_id,
+        "InstanceType": instance_type,
+        "TotalInstanceCount": total,
+        "AvailableInstanceCount": available,
+        "State": state,
+    }
+
+
+def spot_request(request_id, instance_type, state="open", instance_id=None):
+    item = {"SpotInstanceRequestId": request_id, "State": state, "LaunchSpecification": {"InstanceType": instance_type}}
+    if instance_id:
+        item["InstanceId"] = instance_id
+    return item
 
 
 @dataclass
@@ -120,6 +145,10 @@ class Scenario:
     # Instances an Auto Scaling group names that EC2 does not describe.
     undescribed: set = field(default_factory=set)
     launch_volume_type: str | None = "gp2"
+    launch_image_id: str | None = None  # the launch template names an AMI (its root mapping is then read)
+    # Response fields EKS and Auto Scaling document as optional, omitted: "nodegroup.resources",
+    # "nodegroup.autoScalingGroups", or "asg.Instances:<asg name>".
+    omitted: set = field(default_factory=set)
     failures: dict = field(default_factory=dict)  # "service.method" -> exception
     calls: list = field(default_factory=list)
 
@@ -174,28 +203,26 @@ class _Client:
     def _describe_nodegroup(self, clusterName, nodegroupName):
         if self._s.nodegroup is None:
             raise client_error("ResourceNotFoundException", 404)
-        return {
-            "nodegroup": {
-                "nodegroupName": nodegroupName,
-                "resources": {"autoScalingGroups": [{"name": n} for n in self._s.nodegroup["asgs"]]},
-            }
-        }
+        group = {"nodegroupName": nodegroupName}
+        if "nodegroup.resources" not in self._s.omitted:
+            group["resources"] = {}
+            if "nodegroup.autoScalingGroups" not in self._s.omitted:
+                group["resources"]["autoScalingGroups"] = [{"name": n} for n in self._s.nodegroup["asgs"]]
+        return {"nodegroup": group}
 
     def _describe_auto_scaling_groups(self, AutoScalingGroupNames):
-        return {
-            "AutoScalingGroups": [
-                {
-                    "AutoScalingGroupName": n,
-                    "Instances": [
-                        {"InstanceId": i, "LifecycleState": self._s.asg_lifecycle.get(i, "InService")}
-                        for i in self._s.asg_instances.get(n, [])
-                    ],
-                    "LaunchTemplate": {"LaunchTemplateId": "lt-0eks", "Version": "1"},
-                }
-                for n in AutoScalingGroupNames
-                if n in self._s.asg_instances
-            ]
-        }
+        groups = []
+        for n in AutoScalingGroupNames:
+            if n not in self._s.asg_instances:
+                continue
+            group = {"AutoScalingGroupName": n, "LaunchTemplate": {"LaunchTemplateId": "lt-0eks", "Version": "1"}}
+            if f"asg.Instances:{n}" not in self._s.omitted:
+                group["Instances"] = [
+                    {"InstanceId": i, "LifecycleState": self._s.asg_lifecycle.get(i, "InService")}
+                    for i in self._s.asg_instances.get(n, [])
+                ]
+            groups.append(group)
+        return {"AutoScalingGroups": groups}
 
     # -- service quotas / cloudwatch ------------------------------------------------------------
 
@@ -230,16 +257,16 @@ class _Client:
             return items
         out = []
         for item in items:
-            if item[id_key] in self._s.undescribed:
+            if item.get(id_key) in self._s.undescribed:
                 continue
-            out.append({**item, **self._s.by_id_overrides.get(item[id_key], {})})
+            out.append({**item, **self._s.by_id_overrides.get(item.get(id_key), {})})
         return out
 
     def _describe_instances(self, Filters=None, NextToken=None):
         def attr(i, name):
             if name.startswith("tag:"):
                 return next((t["Value"] for t in i.get("Tags") or [] if t["Key"] == name[4:]), None)
-            return {"instance-state-name": i["State"]["Name"], "instance-id": i["InstanceId"]}.get(name)
+            return {"instance-state-name": i["State"]["Name"], "instance-id": i.get("InstanceId")}.get(name)
 
         items = self._by_id(self._filter(self._s.instances, Filters, attr), Filters, "InstanceId")
         return self._page(items, "Reservations", NextToken, wrap=lambda chunk: [{"Instances": chunk}] if chunk else [])
@@ -247,7 +274,13 @@ class _Client:
     def _describe_launch_template_versions(self, LaunchTemplateId=None, Versions=None):
         ebs = {"VolumeSize": 100, **({"VolumeType": self._s.launch_volume_type} if self._s.launch_volume_type else {})}
         mapping = {"DeviceName": "/dev/xvda", "Ebs": ebs}
-        return {"LaunchTemplateVersions": [{"LaunchTemplateData": {"BlockDeviceMappings": [mapping]}}]}
+        data = {"BlockDeviceMappings": [mapping]}
+        if self._s.launch_image_id:
+            data["ImageId"] = self._s.launch_image_id
+        return {"LaunchTemplateVersions": [{"LaunchTemplateData": data}]}
+
+    def _describe_images(self, ImageIds=None):
+        return {"Images": [{"ImageId": i, "RootDeviceName": "/dev/xvda"} for i in ImageIds or []]}
 
     def _describe_capacity_reservations(self, Filters=None, NextToken=None):
         items = self._filter(self._s.reservations, Filters, lambda r, n: r.get("State") if n == "state" else None)
@@ -259,10 +292,30 @@ class _Client:
 
     def _describe_volumes(self, Filters=None, NextToken=None):
         def attr(v, name):
-            return {"volume-type": v["VolumeType"], "volume-id": v["VolumeId"]}.get(name)
+            return {"volume-type": v["VolumeType"], "volume-id": v.get("VolumeId")}.get(name)
 
-        items = self._by_id(self._filter(self._s.volumes, Filters, attr), Filters, "VolumeId")
+        volumes = [self._attached(v) for v in self._s.volumes]
+        items = self._by_id(self._filter(volumes, Filters, attr), Filters, "VolumeId")
         return self._page(items, "Volumes", NextToken)
+
+    def _attached(self, item):
+        """A volume with its attachments as EC2 reports them: explicit, or from the live instances' devices."""
+        if "Attachments" in item:
+            return item
+        found = [
+            {
+                "VolumeId": item.get("VolumeId"),
+                "InstanceId": i["InstanceId"],
+                "Device": m["DeviceName"],
+                "State": "attached",
+                "DeleteOnTermination": m["Ebs"]["DeleteOnTermination"],
+            }
+            for i in self._s.instances
+            if i["State"]["Name"] != "terminated"
+            for m in i.get("BlockDeviceMappings") or []
+            if m["Ebs"]["VolumeId"] == item.get("VolumeId")
+        ]
+        return {**item, "Attachments": found}
 
     def _describe_instance_types(self, InstanceTypes=None, NextToken=None):
         items = [{"InstanceType": t, "VCpuInfo": {"DefaultVCpus": VCPUS[t]}} for t in InstanceTypes or [] if t in VCPUS]

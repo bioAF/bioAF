@@ -105,15 +105,15 @@ replacement.
 | | GCP | AWS |
 | --- | --- | --- |
 | Quotas | Region quotas: the machine family and aggregate CPU quota, Spot fallback to `CPUS`, `SSD_TOTAL_GB` or `DISKS_TOTAL_GB` | Service Quotas applied values: `L-1216C47A` (Standard On-Demand vCPU) or `L-34B43A08` (Standard Spot vCPU), and `L-7A658B76` (gp3) or `L-D18FCD1D` (gp2) storage in GiB |
-| Usage | The region's reported usage | vCPU: EC2's CloudWatch usage metric for the quota's class (at most 15 minutes old), else a complete count of the region: running On-Demand instances and unused capacity-reservation slots, running Spot instances and open Spot requests. Storage: every gp2/gp3 volume, attached or not |
-| The pool's own nodes | Live node count x current shape | The pipeline node group's actual instances and volumes, by their real type and class, only after the cluster's identity (recorded ARN and creation time, or name, account, region, endpoint and CA) matches. Nodes in a capacity reservation and volumes kept on termination are not credited: they stay charged after a replacement |
+| Usage | The region's reported usage | vCPU: EC2's CloudWatch usage metric for the quota's class (at most 15 minutes old), else a complete count of the region: running On-Demand instances outside a capacity reservation plus each active reservation's full size (its occupancy must match the instances running in it), running Spot instances and open Spot requests. Storage: every gp2/gp3 volume, attached or not |
+| The pool's own nodes | Live node count x current shape | The pipeline node group's actual instances and volumes, by their real type and class, only after the cluster's identity (recorded ARN and creation time, or name, account, region, endpoint and CA) matches. Nodes in a capacity reservation and volumes kept on termination are not credited: they stay charged after a replacement. A volume is credited only while it is still attached to the node that names it and deleted with it |
 
 On AWS a dimension that cannot be measured completely (no applied value, a denied or throttled read,
 a stale metric, an incomplete listing, an unverified cluster, a pool resource that two reads describe
 differently, a Spot instance still starting) is reported as not checked rather than as free. Each
 dimension stands alone: a lookup only one quota needs (capacity reservations for On-Demand, Spot
 requests for Spot, volumes for storage) leaves only that quota unchecked, so the others can still
-block. A resource listed twice is counted once. While pool nodes are starting, stopping or were
+block. A resource listed twice is counted once, and repeats that disagree, or a record without an ID, leave only its quota unchecked. Node group membership a response omits is not checked, never treated as an empty pool. While pool nodes are starting, stopping or were
 launched near the metric's sample (including nodes of a group that was deleted), the dimension is
 counted from the region's inventory instead. A pipeline group from before this release whose disk
 type is not recorded yet is priced at the type its launch configuration reads, when that is

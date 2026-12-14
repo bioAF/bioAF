@@ -20,7 +20,10 @@ from tests.support.fake_aws_quota import (
     Scenario,
     client_error,
     clients,
+    attachment,
     instance,
+    reservation,
+    spot_request,
     volume,
 )
 from tests.support.fake_aws_quota import usage_metric as fake_usage_metric
@@ -139,10 +142,10 @@ def test_the_inventory_counts_the_whole_region_including_open_spot_requests_and_
             instance("i-spot", "r5.4xlarge", spot=True),
             instance("i-gpu", "g5.xlarge"),  # its own quota, not Standard
         ],
-        reservations=[{"InstanceType": "c5.xlarge", "AvailableInstanceCount": 2, "State": "active"}],
+        reservations=[reservation("cr-c5", "c5.xlarge", 2, 2)],
         spot_requests=[
-            {"State": "open", "LaunchSpecification": {"InstanceType": "r5.2xlarge"}},
-            {"State": "active", "LaunchSpecification": {"InstanceType": "r5.4xlarge"}, "InstanceId": "i-spot"},
+            spot_request("sir-open", "r5.2xlarge"),
+            spot_request("sir-done", "r5.4xlarge", state="active", instance_id="i-spot"),
         ],
     )
     for cls in ("Standard/OnDemand", "Standard/Spot"):
@@ -558,7 +561,7 @@ def test_review_2_a_pool_node_in_a_capacity_reservation_is_not_credited():
     """A fully used 16 vCPU reservation keeps charging after its r5.4xlarge is replaced by r5.2xlarge."""
     scenario = Scenario(
         instances=[instance("i-res", "r5.4xlarge", reservation="cr-1", pool=True)],
-        reservations=[{"InstanceType": "r5.4xlarge", "AvailableInstanceCount": 0, "State": "active"}],
+        reservations=[reservation("cr-1", "r5.4xlarge", 1, 0)],
         asg_instances={"eks-pipelines-asg": ["i-res"]},
     )
     scenario.quotas[OD] = {"Value": 16.0}
@@ -805,7 +808,7 @@ def test_review2_3_conflicting_observations_in_the_region_leave_only_their_class
 def test_review2_4_a_node_that_entered_a_reservation_between_reads_is_not_credited():
     scenario = Scenario(
         instances=[instance("i-res", "r5.4xlarge", reservation="cr-1", pool=True)],
-        reservations=[{"InstanceType": "r5.4xlarge", "AvailableInstanceCount": 0, "State": "active"}],
+        reservations=[reservation("cr-1", "r5.4xlarge", 1, 0)],
         asg_instances={"eks-pipelines-asg": ["i-res"]},
         by_id_overrides={"i-res": {"CapacityReservationId": None}},  # the pool read saw it before it entered
     )
@@ -843,3 +846,183 @@ def test_review2_6_a_denied_ec2_read_names_that_operation_not_quota_permissions(
     assert OD not in result
     assert "ec2:DescribeCapacityReservations" in caplog.text
     assert "servicequotas" not in caplog.text and "cloudwatch" not in caplog.text
+
+
+# -- the common evidence rules, across every resource type (third review) --------------------------------------
+#
+# Each resource type the reader lists (instances, capacity reservations, Spot requests, volumes) follows the same
+# rules: counted once by its ID; repeats that disagree, or an observation without an ID, leave only the dimension
+# it would count toward unchecked.
+
+
+def _listed_twice(kind: str, *, conflicting: bool = False, anonymous: bool = False):
+    """A scenario listing one resource of ``kind`` twice (or once without an ID), the dimension it counts toward,
+    its usage when counted once, and a dimension it must not affect."""
+    if kind == "instance":
+        item, extra = instance("i-a", "m5.2xlarge"), {"InstanceType": "r5.4xlarge"}
+        scenario, code, other = Scenario(instances=[]), OD, SPOT
+        target = scenario.instances
+    elif kind == "reservation":
+        item, extra = reservation("cr-a", "m5.2xlarge", 1, 1), {"TotalInstanceCount": 2}
+        scenario, code, other = Scenario(reservations=[]), OD, SPOT
+        target = scenario.reservations
+    elif kind == "spot_request":
+        item, extra = spot_request("sir-a", "m5.2xlarge"), {"LaunchSpecification": {"InstanceType": "r5.4xlarge"}}
+        scenario, code, other = Scenario(spot_requests=[]), SPOT, OD
+        target = scenario.spot_requests
+    else:
+        item, extra = volume("vol-a", "gp3", 100, state="available", attachments=[]), {"Size": 200}
+        scenario, code, other = Scenario(volumes=[]), GP3, GP2
+        target = scenario.volumes
+    id_key = {"instance": "InstanceId", "reservation": "CapacityReservationId", "spot_request": "SpotInstanceRequestId"}
+    if anonymous:
+        target.append({k: v for k, v in item.items() if k != id_key.get(kind, "VolumeId")})
+    else:
+        target.extend([item, {**item, **extra} if conflicting else dict(item)])
+    scenario.page_size = 1
+    for cls in ("Standard/OnDemand", "Standard/Spot"):
+        scenario.samples[cls] = []  # inventory
+    return scenario, code, other
+
+
+KINDS = ["instance", "reservation", "spot_request", "volume"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_review3_every_resource_type_is_counted_once_by_its_id(kind):
+    scenario, code, _ = _listed_twice(kind)
+    result = _read(scenario, pool=None)
+    assert result[code].usage == (100.0 if kind == "volume" else 8.0)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_review3_disagreeing_repeats_leave_only_their_dimension_unchecked(kind):
+    scenario, code, other = _listed_twice(kind, conflicting=True)
+    result = _read(scenario, pool=None)
+    assert code not in result
+    assert other in result
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_review3_an_observation_without_an_id_leaves_only_its_dimension_unchecked(kind):
+    scenario, code, other = _listed_twice(kind, anonymous=True)
+    result = _read(scenario, pool=None)
+    assert code not in result
+    assert other in result
+
+
+@pytest.mark.parametrize("kind", ["reservation", "spot_request"])
+def test_review3_a_repeated_reservation_or_spot_request_never_blocks_a_pool_that_fits(kind):
+    scenario, code, _ = _listed_twice(kind)
+    scenario.quotas[code] = {"Value": 16.0}
+    result = _read(scenario, pool=None)
+    assert _verdict(result, machine_type="m5.2xlarge", use_spot=code == SPOT).status == "ok"
+
+
+# -- completeness: missing membership is never an empty pool -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "omitted", ["nodegroup.resources", "nodegroup.autoScalingGroups", "asg.Instances:eks-pipelines-asg"]
+)
+def test_review3_membership_the_response_omits_is_incomplete_not_empty(omitted):
+    scenario = _pool_scenario(omitted={omitted})
+    with pytest.raises(aws_quota.QuotaReadIncomplete, match="incomplete"):
+        _read(scenario)
+
+
+# -- reconciliation: volume ownership and deletion behavior ----------------------------------------------------
+
+
+def _full_gp3_with_pool_volume() -> Scenario:
+    """A fully used 1 TiB gp3 quota: a 100 GiB pipeline root volume (deleted with its node) and 924 GiB unrelated."""
+    scenario = Scenario(
+        instances=[instance("i-pool", "m5.2xlarge", volumes=[("vol-p", True)]), instance("i-other", "m5.2xlarge")],
+        volumes=[volume("vol-p", "gp3", 100), volume("vol-u", "gp3", 924, state="available", attachments=[])],
+        asg_instances={"eks-pipelines-asg": ["i-pool"]},
+    )
+    scenario.quotas[GP3] = {"Value": 1.0}
+    return scenario
+
+
+def test_review3_a_consistently_owned_pool_volume_is_credited():
+    result = _read(_full_gp3_with_pool_volume())
+    assert (result[GP3].usage, result[GP3].pool_usage) == (1024.0, 100.0)
+    assert _verdict(result, machine_type="m5.2xlarge").status == "ok"
+
+
+@pytest.mark.parametrize(
+    "region_view, pool_view",
+    [
+        ([], [attachment("i-pool")]),  # detached after the pool read
+        ([attachment("i-other")], [attachment("i-pool")]),  # moved to another instance
+        ([attachment("i-pool", delete_on_termination=False)], [attachment("i-pool")]),  # now kept on termination
+        ([attachment("i-pool")], [attachment("i-pool", delete_on_termination=False)]),  # pool reads disagree
+    ],
+    ids=["detached", "moved", "retained", "pool-reads-disagree"],
+)
+def test_review3_a_pool_volume_whose_ownership_changed_is_never_credited(region_view, pool_view):
+    scenario = _full_gp3_with_pool_volume()
+    scenario.volumes[0]["Attachments"] = [{"VolumeId": "vol-p", **a} for a in region_view]
+    scenario.by_id_overrides = {"vol-p": {"Attachments": [{"VolumeId": "vol-p", **a} for a in pool_view]}}
+    result = _read(scenario)
+    assert GP3 not in result
+    assert GP2 in result and OD in result
+    assert _verdict(result, machine_type="m5.2xlarge").status != "ok"
+
+
+# -- reconciliation: reservation occupancy -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "instances, reservations",
+    [
+        ([], [reservation("cr-1", "r5.4xlarge", 1, 0)]),  # occupied, but no occupant listed
+        ([instance("i-r", "r5.4xlarge", reservation="cr-1")], [reservation("cr-1", "r5.4xlarge", 1, 1)]),  # inverse
+        ([instance("i-r", "r5.4xlarge", reservation="cr-gone")], []),  # an occupant of no listed reservation
+    ],
+    ids=["missing-occupant", "unreported-occupant", "unknown-reservation"],
+)
+def test_review3_reservation_occupancy_that_disagrees_with_the_instances_is_unchecked(instances, reservations):
+    scenario = Scenario(instances=instances, reservations=reservations)
+    scenario.samples["Standard/OnDemand"] = []
+    result = _read(scenario, pool=None)
+    assert OD not in result
+    assert SPOT in result
+
+
+def test_review3_a_consistently_occupied_reservation_counts_once():
+    scenario = Scenario(
+        instances=[instance("i-r", "r5.4xlarge", reservation="cr-1"), instance("i-free", "m5.2xlarge")],
+        reservations=[reservation("cr-1", "r5.4xlarge", 2, 1)],  # one slot occupied, one unused
+    )
+    scenario.samples["Standard/OnDemand"] = []
+    assert _read(scenario, pool=None)[OD].usage == 8 + 2 * 16
+
+
+# -- per-dimension failures inside the pool read ---------------------------------------------------------------
+
+
+def test_review3_an_on_demand_pools_size_lookup_never_hides_a_spot_block():
+    scenario = Scenario(instances=[instance("i-od", "m5.2xlarge")], asg_instances={"eks-pipelines-asg": ["i-od"]})
+    scenario.quotas[SPOT] = {"Value": 8.0, "UsageMetric": fake_usage_metric("Standard/Spot")}
+    scenario.samples["Standard/Spot"] = [(NOW - timedelta(minutes=2), 0.0)]
+    assert _verdict(_read(scenario), use_spot=True).status == "block"
+    scenario.failures["ec2.describe_instance_types"] = client_error("ThrottlingException")
+    result = _read(scenario)
+    assert OD not in result
+    assert _verdict(result, use_spot=True).status == "block"
+
+
+# -- diagnostics name the operation that failed, through the shared root-volume reader ------------------------
+
+
+def test_review3_a_denied_image_read_during_disk_detection_names_that_operation(caplog):
+    scenario = _pool_scenario(launch_image_id="ami-0eks")
+    scenario.failures["ec2.describe_images"] = client_error("UnauthorizedOperation", 403)
+    aws_quota._logged.clear()
+    with caplog.at_level("WARNING", logger="bioaf.adapters.compute.aws_quota"):
+        result = aws_quota.collect(clients(scenario), CONFIG, pool="bioaf-pipelines", now=NOW, resolve_disk_type=True)
+    assert result.pool_disk_type is None
+    assert "ec2:DescribeImages" in caplog.text
+    assert "DescribeLaunchTemplateVersions" not in caplog.text
