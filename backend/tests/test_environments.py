@@ -862,3 +862,53 @@ async def test_get_conda_template_for_work_node(client, admin_token):
     )
     assert resp2.status_code == 200
     assert resp2.json()["definition_format"] == "conda"
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_environment_a_custom_pipeline_uses_is_refused_clearly(
+    client, admin_token, session, admin_user
+):
+    """A Custom Pipeline version (even one whose pipeline was deleted, which only disables it) keeps
+    its Environment Version: runs record and reproduce through it. Deleting that Environment used to
+    fail on the foreign key with a bare 500; it is refused with 409 and nothing is removed."""
+    from sqlalchemy import select
+
+    from app.models.custom_pipeline import CustomPipeline
+    from app.models.custom_pipeline_version import CustomPipelineVersion
+    from app.models.environment_version import EnvironmentVersion
+
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    env_id = (await client.post("/api/v1/environments", json={"name": "in-use-env"}, headers=headers)).json()["id"]
+    ver_id = (
+        await client.post(
+            f"/api/v1/environments/{env_id}/versions",
+            json={"definition_format": "dockerfile", "definition_content": "FROM python:3.11"},
+            headers=headers,
+        )
+    ).json()["id"]
+    pipeline = CustomPipeline(
+        organization_id=admin_user.organization_id,
+        name="Uses it",
+        pipeline_key=f"uses-it-{admin_user.id}",
+        created_by_user_id=admin_user.id,
+    )
+    session.add(pipeline)
+    await session.flush()
+    session.add(
+        CustomPipelineVersion(
+            custom_pipeline_id=pipeline.id,
+            version_number=1,
+            code_source_type="inline",
+            entrypoint_command="true",
+            environment_version_id=ver_id,
+            created_by_user_id=admin_user.id,
+        )
+    )
+    await session.commit()
+    deleted = await client.delete(f"/api/v1/custom-pipelines/{pipeline.id}", headers=headers)
+    assert deleted.status_code == 200
+
+    response = await client.delete(f"/api/v1/environments/{env_id}", headers=headers)
+    assert response.status_code == 409, response.text
+    assert "Uses it" in response.json()["detail"]
+    assert (await session.execute(select(EnvironmentVersion).where(EnvironmentVersion.id == ver_id))).scalar_one()

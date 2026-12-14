@@ -298,6 +298,32 @@ class EnvironmentService:
         if not env:
             raise NotFoundError("Environment not found")
 
+        # Custom Pipeline versions keep the Environment Version they run in (runs record and reproduce
+        # through it), including versions of a deleted pipeline, which is only disabled. Refuse rather
+        # than fail on the foreign key.
+        from app.models.custom_pipeline import CustomPipeline
+        from app.models.custom_pipeline_version import CustomPipelineVersion
+
+        users = (
+            (
+                await session.execute(
+                    select(CustomPipeline.name)
+                    .join(CustomPipelineVersion, CustomPipelineVersion.custom_pipeline_id == CustomPipeline.id)
+                    .join(EnvironmentVersion, EnvironmentVersion.id == CustomPipelineVersion.environment_version_id)
+                    .where(EnvironmentVersion.environment_id == environment_id)
+                    .distinct()
+                    .order_by(CustomPipeline.name)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if users:
+            raise ConflictError(
+                "This environment cannot be deleted because Custom Pipeline versions run in it "
+                f"(including deleted pipelines): {', '.join(users)}."
+            )
+
         await log_action(
             session,
             user_id=user_id,
