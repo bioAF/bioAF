@@ -345,3 +345,49 @@ async def test_a_published_version_keeps_its_recorded_image_after_a_rebuild(sess
     await session.refresh(rebuild)
     assert published.image_uri == legacy and published.status == "ready"
     assert rebuild.image_uri != legacy and rebuild.image_uri.endswith(":v1.2")
+
+
+@pytest.mark.asyncio
+async def test_a_slow_registry_or_builder_does_not_block_the_event_loop(session, admin_user, cloud):
+    import asyncio
+    import time
+
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Slow Env", "s")
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    from app.adapters.image_build import get_image_build_provider
+    from app.adapters.image_registry import get_image_registry_provider
+
+    builder, registry = type(get_image_build_provider()), type(get_image_registry_provider())
+    real_submit, real_ensure = builder.submit_build, registry.ensure_repository
+
+    def slow_submit(self, *a, **k):
+        time.sleep(0.3)
+        return real_submit(self, *a, **k)
+
+    def slow_ensure(self, *a, **k):
+        time.sleep(0.3)
+        return real_ensure(self, *a, **k)
+
+    task = asyncio.create_task(ticker())
+    try:
+        with (
+            patch.object(builder, "submit_build", slow_submit),
+            patch.object(registry, "ensure_repository", slow_ensure),
+        ):
+            await _build(session, admin_user.organization_id, admin_user.id, env, version)
+    finally:
+        task.cancel()
+        for p in reversed(patches):
+            p.stop()
+    # 0.6 s of blocking SDK work; the loop kept turning throughout.
+    assert ticks >= 30, ticks

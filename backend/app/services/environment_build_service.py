@@ -7,6 +7,7 @@ Uses Cloud Build REST APIs with google-auth credentials.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -743,7 +744,10 @@ class EnvironmentBuildService:
         # Ensure the destination repository exists (idempotent). GCP ignores the
         # name (shared AR repo); ECR creates the per-image repo.
         credentials = await resolve_image_credentials(session, platform)
-        get_image_registry_provider().ensure_repository(credentials, platform.config, image_name)
+        # The registry and builder clients are blocking SDK calls; they run off the event loop.
+        await asyncio.to_thread(
+            get_image_registry_provider().ensure_repository, credentials, platform.config, image_name
+        )
 
         # Upload build context (cloud-neutral: build_uri + upload_file) to this attempt's own object,
         # keyed by the rows verified above. The ID is generated once, before the upload.
@@ -768,7 +772,8 @@ class EnvironmentBuildService:
         if platform.cloud_provider != "aws" and not build_sa:
             build_sa = getattr(credentials, "service_account_email", None)
 
-        build_id = get_image_build_provider().submit_build(
+        build_id = await asyncio.to_thread(
+            get_image_build_provider().submit_build,
             credentials,
             platform.config,
             context_object_uri=context_uri,
