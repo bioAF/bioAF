@@ -253,12 +253,16 @@ async def trigger_build(
         raise
     except HTTPException:
         raise
-    except Exception as e:
-        # Surface the real error to the client instead of letting it
-        # bubble up as a bare 500 (which the frontend renders as
-        # "Unknown error"). Log full stack server-side for debugging.
+    except Exception:
+        # A plain message rather than a bare 500 (which the frontend renders as "Unknown error").
+        # The provider's own text (account IDs, role ARNs, request IDs, raw API payloads) goes to
+        # the server log with the full stack, never to the client.
         logger.exception("Build trigger failed for env=%d version=%d", environment_id, version_id)
-        raise HTTPException(500, f"Build failed to start: {e}")
+        raise HTTPException(
+            500,
+            "Build failed to start. An administrator can find the technical details in the server logs "
+            f"for environment version {version_id}.",
+        )
 
     version = await EnvironmentService.get_version(session, org_id, environment_id, version_id)
     if not version:

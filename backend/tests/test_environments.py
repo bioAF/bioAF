@@ -501,10 +501,11 @@ async def test_build_logs_endpoint(client, admin_token):
 
 @pytest.mark.asyncio
 async def test_trigger_build_surfaces_real_error_message(monkeypatch, client, admin_token):
-    """When the build pipeline raises a non-ValueError (e.g. GCP API
-    failure), the endpoint should return a structured error with a
-    useful message instead of bubbling up as a 500 with no body --
-    which the frontend renders as a meaningless "Unknown error"."""
+    """When the build pipeline raises a non-ValueError (e.g. a cloud API
+    failure), the endpoint returns a structured, plain error instead of a 500
+    with no body (which the frontend renders as "Unknown error"). The provider's
+    own text (account IDs, role ARNs, request IDs) stays in the server log
+    (step 08, owner decision)."""
     from app.services import environment_build_service
 
     create_resp = await client.post(
@@ -534,8 +535,10 @@ async def test_trigger_build_surfaces_real_error_message(monkeypatch, client, ad
     assert response.status_code == 500
     body = response.json()
     detail = body.get("detail", "")
-    assert "packer step failed" in detail or "permission denied" in detail, (
-        f"Build endpoint should surface the underlying error message, got: {body!r}"
+    assert "packer step failed" not in detail and "permission denied" not in detail, body
+    assert detail == (
+        "Build failed to start. An administrator can find the technical details in the server logs "
+        f"for environment version {ver_id}."
     )
 
 
