@@ -16,6 +16,7 @@ seam; storage I/O is stubbed. DB-bound (platform_config + the resolved-backend
 cache), so CI-only locally per the repo conventions.
 """
 
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -117,18 +118,16 @@ async def test_build_version_docker_on_aws_routes_through_ecr_codebuild(session,
     kwargs = cb_mk.return_value.start_build.call_args.kwargs
     assert kwargs["projectName"] == "bioaf-image-build"
     env_vars = {e["name"]: e["value"] for e in kwargs["environmentVariablesOverride"]}
-    assert (
-        env_vars["IMAGE_URI"]
-        == f"043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-org{org}-env{env_id}-custom-env:v1.1"
+    # Tagged v<version>.<build>-<attempt ID>: each submission has its own tag (step 08 review).
+    expected_image = re.escape(
+        f"043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-org{org}-env{env_id}-custom-env:v1.1-"
     )
+    assert re.fullmatch(expected_image + "[0-9a-f]{32}", env_vars["IMAGE_URI"])
     # The version record reflects the build.
     await session.refresh(version)
     assert version.status == "building"
     assert version.build_id == "bioaf-image-build:run-7"
-    assert (
-        version.image_uri
-        == f"043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-org{org}-env{env_id}-custom-env:v1.1"
-    )
+    assert version.image_uri == env_vars["IMAGE_URI"]
 
 
 @pytest.mark.asyncio
@@ -192,11 +191,12 @@ async def test_build_version_docker_on_gcp_is_byte_identical(session, admin_user
         )
 
     assert build_id == "gcp-build-1"
-    expected_uri = (
-        f"us-central1-docker.pkg.dev/bioaf-test/bioaf-images/org{admin_user.organization_id}-env{env.id}-gcp-env:v1.1"
+    expected_image = re.escape(
+        f"us-central1-docker.pkg.dev/bioaf-test/bioaf-images/org{admin_user.organization_id}-env{env.id}-gcp-env:v1.1-"
     )
     await session.refresh(version)
-    assert version.image_uri == expected_uri
+    assert re.fullmatch(expected_image + "[0-9a-f]{32}", version.image_uri)
+    expected_uri = version.image_uri
     assert version.status == "building"
 
     body = captured["body"]

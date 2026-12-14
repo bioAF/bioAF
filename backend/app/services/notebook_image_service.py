@@ -7,6 +7,8 @@ credentials to avoid additional package dependencies.
 
 from __future__ import annotations
 
+import asyncio
+
 import io
 import logging
 import tarfile
@@ -216,7 +218,10 @@ async def check_build_status(session: AsyncSession, build_id: str) -> str:
     """
     platform = await resolve_image_platform(session)
     credentials = await resolve_image_credentials(session, platform)
-    return get_image_build_provider().check_build_status(credentials, platform.config, build_id)
+    # A blocking SDK read (boto3 / google-auth requests): off the event loop.
+    return await asyncio.to_thread(
+        get_image_build_provider().check_build_status, credentials, platform.config, build_id
+    )
 
 
 SCIENTIFIC_IMAGE_DIGEST_KEY = "bioaf_scrna_image_digest"
@@ -260,7 +265,7 @@ async def check_build_result(session: AsyncSession, build_id: str) -> BuildResul
     try:
         platform = await resolve_image_platform(session)
         credentials = await resolve_image_credentials(session, platform)
-        return get_image_build_provider().build_result(credentials, platform.config, build_id)
+        return await asyncio.to_thread(get_image_build_provider().build_result, credentials, platform.config, build_id)
     except Exception as exc:
         logger.warning("Could not read the result of build %s: %s", build_id, type(exc).__name__)
         return BuildResult("UNKNOWN", None, None)

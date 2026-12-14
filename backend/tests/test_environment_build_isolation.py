@@ -315,7 +315,11 @@ async def test_builds_of_different_versions_never_target_the_same_image(session,
     for (org_id, env), uri in zip(((org_a, env_a), (org_a, env_a2), (org_b, env_b), (org_a, env_a)), images):
         name, tag = uri.rsplit("/", 1)[1].rsplit(":", 1)
         assert f"org{org_id}-env{env.id}-" in name
-    assert [uri.rsplit(":", 1)[1] for uri in images] == ["v1.1", "v1.1", "v1.1", "v1.2"]
+    import re
+
+    tags = [uri.rsplit(":", 1)[1] for uri in images]
+    assert [t.split("-", 1)[0] for t in tags] == ["v1.1", "v1.1", "v1.1", "v1.2"]
+    assert all(re.fullmatch(r"v1\.[12]-[0-9a-f]{32}", t) for t in tags)
     if cloud.name == "aws":
         # One ECR repository per image, inside the CodeBuild role's bioaf-* push scope.
         assert all(r.startswith("bioaf-env-org") for r in cloud.repositories)
@@ -344,7 +348,7 @@ async def test_a_published_version_keeps_its_recorded_image_after_a_rebuild(sess
     await session.refresh(published)
     await session.refresh(rebuild)
     assert published.image_uri == legacy and published.status == "ready"
-    assert rebuild.image_uri != legacy and rebuild.image_uri.endswith(":v1.2")
+    assert rebuild.image_uri != legacy and ":v1.2-" in rebuild.image_uri
 
 
 @pytest.mark.asyncio
@@ -391,3 +395,162 @@ async def test_a_slow_registry_or_builder_does_not_block_the_event_loop(session,
             p.stop()
     # 0.6 s of blocking SDK work; the loop kept turning throughout.
     assert ticks >= 30, ticks
+
+
+# -- concurrent admission and stale provider results (step 08 review, P1) ----------------------------------
+
+
+@pytest.mark.asyncio
+async def test_two_requests_to_build_one_version_submit_one_build(session, admin_user, cloud, db_engine):
+    import asyncio
+    import time
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.adapters.image_build import get_image_build_provider
+    from app.exceptions import StateError
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    org, user = admin_user.organization_id, admin_user.id
+    env, version = await _pipeline_env(session, org, user, "Race Env", "race")
+    await session.commit()
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    builder = type(get_image_build_provider())
+    real_submit = builder.submit_build
+
+    def slow_submit(self, *a, **k):
+        time.sleep(0.3)  # both requests are in flight together
+        return real_submit(self, *a, **k)
+
+    async def request() -> str:
+        async with factory() as own:
+            try:
+                await EnvironmentBuildService.build_version(own, org, user, env.id, version.id)
+                await own.commit()
+                return "submitted"
+            except StateError:
+                await own.rollback()
+                return "refused"
+
+    try:
+        with patch.object(builder, "submit_build", slow_submit):
+            outcomes = await asyncio.gather(request(), request())
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert sorted(outcomes) == ["refused", "submitted"]
+    assert len(cloud.submissions) == 1
+    async with factory() as check:
+        row = await check.get(EnvironmentVersion, version.id)
+        assert row.status == "building"
+        assert row.image_uri == cloud.submissions[0].image_uri
+
+
+@pytest.mark.parametrize("provider_status", ["SUCCESS", "FAILURE"])
+@pytest.mark.asyncio
+async def test_a_result_for_a_build_the_version_no_longer_records_changes_nothing(
+    session, admin_user, cloud, db_engine, provider_status
+):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Stale Env", "stale")
+    version.status, version.build_id, version.image_uri = "building", "build-1", "registry.example/x:v1.1-a"
+    await session.commit()
+
+    async def provider_reports(_session, build_id):
+        # While the provider is being asked about build-1, the version moves on to build-2.
+        async with factory() as other:
+            row = await other.get(EnvironmentVersion, version.id)
+            row.build_id, row.image_uri = "build-2", "registry.example/x:v1.1-b"
+            await other.commit()
+        return provider_status
+
+    deferred = MagicMock()
+    patches = cloud.patches()
+    patches += [
+        patch("app.services.notebook_image_service.check_build_status", side_effect=provider_reports),
+        patch("app.services.environment_build_service.defer_event", deferred),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        async with factory() as poller:
+            changed = await EnvironmentBuildService.poll_in_progress_builds(poller)
+            await poller.commit()
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert changed == 0
+    deferred.assert_not_called()
+    async with factory() as check:
+        row = await check.get(EnvironmentVersion, version.id)
+        assert (row.status, row.build_id) == ("building", "build-2")
+
+
+@pytest.mark.asyncio
+async def test_a_result_for_the_recorded_build_is_still_applied(session, admin_user, cloud, db_engine):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Current Env", "cur")
+    version.status, version.build_id, version.image_uri = "building", "build-1", "registry.example/x:v1.1-a"
+    await session.commit()
+    deferred = MagicMock()
+    patches = cloud.patches()
+    patches += [
+        patch("app.services.notebook_image_service.check_build_status", AsyncMock(return_value="SUCCESS")),
+        patch("app.services.environment_build_service.defer_event", deferred),
+    ]
+    for p in patches:
+        p.start()
+    try:
+        async with factory() as poller:
+            changed = await EnvironmentBuildService.poll_in_progress_builds(poller)
+            await poller.commit()
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert changed == 1
+    assert deferred.call_count == 1
+    async with factory() as check:
+        assert (await check.get(EnvironmentVersion, version.id)).status == "ready"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_status_read_does_not_block_the_event_loop(session, admin_user, cloud):
+    import asyncio
+    import time
+
+    from app.adapters.image_build import get_image_build_provider
+
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Poll Env", "p")
+    version.status, version.build_id = "building", "build-1"
+    await session.flush()
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    builder = type(get_image_build_provider())
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    def slow_status(self, *a, **k):
+        time.sleep(0.4)
+        return "WORKING"
+
+    task = asyncio.create_task(ticker())
+    try:
+        with patch.object(builder, "check_build_status", slow_status):
+            await EnvironmentBuildService.poll_in_progress_builds(session)
+    finally:
+        task.cancel()
+        for p in reversed(patches):
+            p.stop()
+    assert ticks >= 20, ticks

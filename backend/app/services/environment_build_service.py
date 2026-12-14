@@ -439,9 +439,14 @@ async def _is_notebook_environment(session: AsyncSession, environment_id: int) -
     return env_type == "notebook"
 
 
-def _image_tag(version_number: int, build_number: int = 1) -> str:
-    """The ``v<version>.<build>`` tag used for an environment image."""
-    return f"v{version_number}.{build_number}"
+def _image_tag(version_number: int, build_number: int = 1, attempt_id: str | None = None) -> str:
+    """The tag of an environment image: ``v<version>.<build>``, then the build attempt's ID.
+
+    Every submission pushes its own tag, so no build, concurrent, retried or from before an upgrade,
+    can replace another build's image.
+    """
+    tag = f"v{version_number}.{build_number}"
+    return f"{tag}-{attempt_id}" if attempt_id else tag
 
 
 # Notebook environments (plan 03.5B): the shared notebook base and runtime contract, so a notebook
@@ -654,6 +659,32 @@ async def _upload_vm_build_context(
     return object_path
 
 
+async def _still_current(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> bool:
+    """Whether ``build_id`` is still the version's build, re-read under a row lock.
+
+    A provider result describes one build. It is applied only while the version is still building
+    that build: a result for a build the version no longer records is stale and changes nothing
+    (no status, no audit entry, no completion event and so no cascade).
+    """
+    current = (
+        await session.execute(
+            select(EnvironmentVersion.status, EnvironmentVersion.build_id)
+            .where(EnvironmentVersion.id == version.id)
+            .with_for_update()
+        )
+    ).one_or_none()
+    if current is None or current.status != "building" or current.build_id != build_id:
+        logger.warning(
+            "Ignoring the result of build %s for environment version %d: the version now records %s (%s)",
+            build_id,
+            version.id,
+            current.build_id if current else None,
+            current.status if current else "deleted",
+        )
+        return False
+    return True
+
+
 class EnvironmentBuildService:
     @staticmethod
     async def build_version(
@@ -674,11 +705,16 @@ class EnvironmentBuildService:
         if not env:
             raise NotFoundError("Environment not found")
 
+        # Locked until the caller commits, so two requests to build the same version are admitted one
+        # at a time: the second sees "building" and is refused instead of submitting a second build.
         ver_result = await session.execute(
-            select(EnvironmentVersion).where(
+            select(EnvironmentVersion)
+            .where(
                 EnvironmentVersion.id == version_id,
                 EnvironmentVersion.environment_id == environment_id,
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         version = ver_result.scalar_one_or_none()
         if not version:
@@ -739,7 +775,15 @@ class EnvironmentBuildService:
         # the name and (environment, version, build) unique, each version row has its own image.
         # Published versions keep the image URI recorded when they were built.
         image_name = _environment_image_name(org_id, env.id, env.name, aws=platform.cloud_provider == "aws")
-        tag = _image_tag(version.version_number, version.build_number)
+        # The attempt (and its ID) is fixed before anything is uploaded or submitted.
+        attempt = BuildContextAttempt(
+            organization_id=org_id,
+            environment_id=env.id,
+            version_id=version.id,
+            version_number=version.version_number,
+            build_number=version.build_number,
+        )
+        tag = _image_tag(version.version_number, version.build_number, attempt.attempt_id)
 
         # Ensure the destination repository exists (idempotent). GCP ignores the
         # name (shared AR repo); ECR creates the per-image repo.
@@ -750,14 +794,7 @@ class EnvironmentBuildService:
         )
 
         # Upload build context (cloud-neutral: build_uri + upload_file) to this attempt's own object,
-        # keyed by the rows verified above. The ID is generated once, before the upload.
-        attempt = BuildContextAttempt(
-            organization_id=org_id,
-            environment_id=env.id,
-            version_id=version.id,
-            version_number=version.version_number,
-            build_number=version.build_number,
-        )
+        # keyed by the rows verified above.
         object_path = await _upload_version_build_context(
             session, working_bucket, version, env.name, env.environment_type, attempt=attempt
         )
@@ -1024,17 +1061,20 @@ class EnvironmentBuildService:
         changed = 0
         completed_versions: list[EnvironmentVersion] = []
         for version in building_versions:
-            if not version.build_id:
+            build_id = version.build_id
+            if not build_id:
                 continue
 
-            status = await check_build_status(session, version.build_id)
+            status = await check_build_status(session, build_id)
 
             if status == "SUCCESS":
                 if await _is_notebook_environment(session, version.environment_id):
                     from app.services.notebook_image_service import MAX_EVIDENCE_ATTEMPTS, check_build_result
                     from app.services.notebook_runtime import capability_from_build
 
-                    result = await check_build_result(session, version.build_id)
+                    result = await check_build_result(session, build_id)
+                    if not await _still_current(session, version, build_id):
+                        continue
                     if result.status == "UNKNOWN":
                         # Unreadable (transient), not "no evidence": stay building and read it again,
                         # going ahead unverified only after the last attempt.
@@ -1052,6 +1092,8 @@ class EnvironmentBuildService:
                         image_uri=version.image_uri or "",
                         build_id=version.build_id,
                     )
+                if not await _still_current(session, version, build_id):
+                    continue
                 version.status = "ready"
                 changed += 1
                 completed_versions.append(version)
@@ -1072,6 +1114,8 @@ class EnvironmentBuildService:
                     },
                 )
             elif status in ("FAILURE", "CANCELLED", "TIMEOUT"):
+                if not await _still_current(session, version, build_id):
+                    continue
                 version.status = "failed"
                 changed += 1
                 logger.error(
