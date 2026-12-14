@@ -17,3 +17,5 @@
 - Each build reads its own source archive, and a version builds one attempt at a time; a late result
   for an earlier attempt no longer marks a version ready.
 - A build that fails to start shows a plain message; the cloud provider's error is in the server log.
+- Deleting an Environment that Custom Pipeline versions still run in (including deleted pipelines)
+  is refused with a clear message instead of failing with a server error.
