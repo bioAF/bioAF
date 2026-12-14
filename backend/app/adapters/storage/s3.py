@@ -375,7 +375,11 @@ class S3StorageProvider(StorageProvider):
     def cli_copy_out_contents(self, local_dir: str, uri: str) -> str:
         # `aws s3 cp --recursive DIR PREFIX` copies DIR's contents under PREFIX (dotfiles too). The
         # old `/outputs/*` glob gave `aws s3 cp` one source per entry, which it rejects above one.
-        return shell_join(["aws", "s3", "cp", "--recursive", absolute_path(local_dir), self._remote(uri)])
+        # `--no-follow-symlinks` skips links as `gcloud storage rsync` does on GCS: by default the AWS CLI
+        # follows them and saved files from outside DIR.
+        return shell_join(
+            ["aws", "s3", "cp", "--recursive", "--no-follow-symlinks", absolute_path(local_dir), self._remote(uri)]
+        )
 
     def sync_in_command(self, remote_prefix: str, local_dir: str) -> list[str]:
         # `|| true` so a missing/empty prefix does not fail the stage-in init

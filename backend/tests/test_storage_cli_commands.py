@@ -316,7 +316,7 @@ class TestCloudCopyCommandsContinued:
         sh.run(S3StorageProvider().cli_copy_out_contents(str(outputs), "s3://b/run/"))
         assert sh.calls() == [
             ["storage", "rsync", "--recursive", GCS_RSYNC_EXCLUDE, str(outputs), "gs://b/run/"],
-            ["s3", "cp", "--recursive", str(outputs), "s3://b/run/"],
+            ["s3", "cp", "--recursive", "--no-follow-symlinks", str(outputs), "s3://b/run/"],
         ]
 
     @pytest.mark.parametrize(
