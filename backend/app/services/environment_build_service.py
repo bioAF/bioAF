@@ -421,17 +421,12 @@ def _safe_image_name(env_name: str) -> str:
     return env_name.lower().replace(" ", "-").replace("_", "-")
 
 
-def _environment_image_name(organization_id: int, environment_id: int, env_name: str, *, aws: bool) -> str:
-    """The registry image name for an Environment's container builds: owner IDs, then the readable name.
-
-    AWS keeps the ``bioaf-env-`` namespace the CodeBuild role's ECR push scope (``bioaf-*``) requires;
-    GCP's shared Artifact Registry repository needs no prefix.
-    """
+def _environment_image_name(organization_id: int, environment_id: int, env_name: str) -> str:
+    """An Environment's image name before the registry's own namespace: owner IDs, then the readable name."""
     for value in (organization_id, environment_id):
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise ValueError(f"Image name owner IDs must be non-negative integers, got {value!r}")
-    name = f"org{organization_id}-env{environment_id}-{_safe_image_name(env_name)}"
-    return f"bioaf-env-{name}" if aws else name
+    return f"org{organization_id}-env{environment_id}-{_safe_image_name(env_name)}"
 
 
 async def _is_notebook_environment(session: AsyncSession, environment_id: int) -> bool:
@@ -762,19 +757,14 @@ class EnvironmentBuildService:
         # ECR repository (one repo per image); on GCP it is the image within the
         # shared Artifact Registry repo.
         #
-        # AWS namespacing: the CodeBuild role's ECR push is scoped to bioaf-*
-        # repositories (the system bioaf-scrna / bioaf-cellxgene images match; a
-        # bare custom-env name like "default-notebook" does NOT, so the push 403s in
-        # POST_BUILD). So env images live under the bioaf-env- namespace on AWS. GCP
-        # uses a single shared Artifact Registry repo with no per-repo IAM scoping,
-        # so it keeps the bare name (byte-identical to the pre-seam path).
-        #
-        # The name also carries the Organization and Environment IDs (owner decision, step 08): equal
-        # names in two Organizations, or two names that normalize alike in one, used to share an image
-        # and tag, so a late push could replace another version's image. With the Environment ID in
-        # the name and (environment, version, build) unique, each version row has its own image.
-        # Published versions keep the image URI recorded when they were built.
-        image_name = _environment_image_name(org_id, env.id, env.name, aws=platform.cloud_provider == "aws")
+        # The registry adds its own namespace (ECR: bioaf-env-, inside the CodeBuild role's bioaf-*
+        # push scope; Artifact Registry: none). The name carries the Organization and Environment IDs
+        # and the tag the build attempt's ID (owner decision and review, step 08), so no build can
+        # replace another version's or another attempt's image. Published versions keep the image
+        # URI recorded when they were built.
+        image_name = get_image_registry_provider().environment_image_name(
+            _environment_image_name(org_id, env.id, env.name)
+        )
         # The attempt (and its ID) is fixed before anything is uploaded or submitted.
         attempt = BuildContextAttempt(
             organization_id=org_id,

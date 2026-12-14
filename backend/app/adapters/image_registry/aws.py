@@ -34,6 +34,10 @@ class EcrImageRegistryProvider(ImageRegistryProvider):
 
         return boto3.client("ecr", region_name=region or None)
 
+    def environment_image_name(self, name: str) -> str:
+        # The CodeBuild role may push only to bioaf-* repositories; a bare user name would 403.
+        return f"bioaf-env-{name}"
+
     def image_uri(self, config: dict, name: str, tag: str) -> str:
         return f"{config['account_id']}.dkr.ecr.{config['region']}.amazonaws.com/{name}:{tag}"
 
