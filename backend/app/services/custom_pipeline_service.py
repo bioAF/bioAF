@@ -1195,21 +1195,30 @@ class CustomPipelineService:
         )
         # The trap body is one quoted word: the copy's own quoting cannot end it early.
         trap = f"trap {shell_word(body)} EXIT"
-        # The entrypoint runs in a child subshell, so an `exec` or an EXIT trap of its own cannot
-        # replace the shell or trap that saves /outputs. This shell (the container's main process,
-        # which Kubernetes signals to stop the pod) forwards TERM to the child, so the program's own
-        # shutdown handler still runs, then waits for it to finish and hands its exit status to the
-        # save. The shell runs the subshell's last command in place, so `exec prog`, `prog` and
-        # `cd dir && prog` all receive the signal themselves.
+        # The entrypoint runs in a child shell, so an `exec` or an EXIT trap of its own cannot replace
+        # the shell or trap that saves /outputs. This shell is the container's main process, which
+        # Kubernetes signals to stop the pod. Where `setsid` exists (the conda pipeline base has it),
+        # the child gets its own process group and TERM is forwarded to the whole group, so every
+        # program of a pipeline or sequence gets it, not only the last. The child shell traps TERM to
+        # stop after the step that is running finishes, with that step's status, so its shutdown
+        # handling completes and no later step starts. This shell waits for the child's real status,
+        # then saves. Without `setsid`, TERM goes to the child alone.
+        script = "trap 'exit $?' TERM\n" + entrypoint_command + "\n"
         return (
             "#!/bin/sh\nset -e\n"
             + trap
-            + "\nbioaf_child=\n"
-            + 'trap \'[ -z "$bioaf_child" ] || kill -TERM "$bioaf_child" 2>/dev/null || :\' TERM\n'
-            + "(\n"
-            + entrypoint_command
-            + "\n) &\n"
-            + "bioaf_child=$!\n"
+            + "\nbioaf_child=\nbioaf_target=\n"
+            + 'trap \'[ -z "$bioaf_target" ] || kill -TERM "$bioaf_target" 2>/dev/null || :\' TERM\n'
+            + f"bioaf_script={shell_word(script)}\n"
+            + "if command -v setsid >/dev/null 2>&1; then\n"
+            + '  setsid /bin/sh -ec "$bioaf_script" &\n'
+            + "  bioaf_child=$!\n"
+            + '  bioaf_target="-$bioaf_child"\n'
+            + "else\n"
+            + '  /bin/sh -ec "$bioaf_script" &\n'
+            + "  bioaf_child=$!\n"
+            + '  bioaf_target="$bioaf_child"\n'
+            + "fi\n"
             + "set +e\n"
             + 'wait "$bioaf_child"\n'
             + "bioaf_status=$?\n"

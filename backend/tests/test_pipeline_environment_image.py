@@ -627,11 +627,21 @@ GRACEFUL_APP = (
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
-    "entrypoint",
-    [f"exec {GRACEFUL_APP}", GRACEFUL_APP, f"cd /tmp && {GRACEFUL_APP}"],
-    ids=["exec", "plain", "compound"],
+    "entrypoint,status",
+    [
+        (f"exec {GRACEFUL_APP}", 0),
+        (GRACEFUL_APP, 0),
+        (f"cd /tmp && {GRACEFUL_APP}", 0),
+        # Not the last command: the program still gets TERM, and the rest of the script does not run.
+        (f"{GRACEFUL_APP}; printf late > /outputs/after.txt", 0),
+        (f"{GRACEFUL_APP} && printf late > /outputs/after.txt", 0),
+        # Pipelines: every member gets TERM; the status is the pipeline's (its last member's).
+        (f"printf go | {GRACEFUL_APP}", 0),
+        (f"{GRACEFUL_APP} | cat", 143),
+    ],
+    ids=["exec", "plain", "compound", "sequence", "and-list", "pipeline-last", "pipeline-first"],
 )
-def test_termination_reaches_the_program_and_the_save_still_runs(images, stores, backend, entrypoint):
+def test_termination_reaches_the_program_and_the_save_still_runs(images, stores, backend, entrypoint, status):
     """Kubernetes stops a Job's pod by sending TERM to the container's main process (the wrapper).
     The program's own handler must run, its exit status must be the container's, and the save must
     still happen."""
@@ -656,5 +666,5 @@ def test_termination_reaches_the_program_and_the_save_still_runs(images, stores,
         logs = _docker("logs", name, check=False)
     finally:
         _docker("rm", "-f", name, check=False)
-    assert exit_code == 0, logs.stdout + logs.stderr
+    assert exit_code == status, logs.stdout + logs.stderr
     assert stores.objects(backend, prefix) == {"started.txt": b"up", "cleanup.txt": b"cleaned"}
