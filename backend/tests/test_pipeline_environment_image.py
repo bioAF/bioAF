@@ -46,6 +46,7 @@ FAKE_GCS = "fsouza/fake-gcs-server:1.52.2@sha256:d47b4cf8b87006cab8fbbecfa5f06a2
 ENV_NAME = "qa-minimal"
 MINIMAL_YML = f"name: {ENV_NAME}\nchannels:\n  - conda-forge\ndependencies:\n  - python=3.12\n"
 BUCKET = "bioaf-results-test"
+REFERENCES = "bioaf-references-test"
 BACKENDS = ("gcs", "s3")
 OTHER = {"gcs": "s3", "s3": "gcs"}
 
@@ -154,23 +155,28 @@ class Stores:
             }
         return [arg for name, value in values.items() for arg in ("-e", f"{name}={value}")]
 
-    def shell(self, image: str, script: str, *, backend: str, denied: bool = False) -> Result:
+    def shell(self, image: str, script: str, *, backend: str, denied: bool = False, env: dict | None = None) -> Result:
         """Run ``script`` as the Job's main container does: entrypoint overridden, ``/bin/sh -c``."""
+        extra = [arg for name, value in (env or {}).items() for arg in ("-e", f"{name}={value}")]
         proc = _docker(
             "run", "--rm", "--platform", PLATFORM, "--network", self.network,
             "--mount", "type=tmpfs,destination=/outputs",
             "-v", f"{self.workdir}:/w:ro",
-            *self._environment(backend, denied=denied),
+            *self._environment(backend, denied=denied), *extra,
             "--entrypoint", "/bin/sh", image, "-c", script,
             check=False,
         )  # fmt: skip
         return Result(proc.returncode, proc.stdout + proc.stderr)
 
-    def run(self, image: str, backend: str, entrypoint: str, *, denied: bool = False, bucket: str = BUCKET):
+    def run(self, image: str, backend: str, entrypoint: str, *, denied: bool = False, bucket: str = BUCKET, env=None):
         prefix = f"projects/1/runs/{uuid.uuid4().hex[:8]}"
         scheme = "s3" if backend == "s3" else "gs"
         result = self.shell(
-            image, wrapper(backend, entrypoint, f"{scheme}://{bucket}/{prefix}"), backend=backend, denied=denied
+            image,
+            wrapper(backend, entrypoint, f"{scheme}://{bucket}/{prefix}"),
+            backend=backend,
+            denied=denied,
+            env=env,
         )
         return result, prefix
 
@@ -258,13 +264,14 @@ def stores(tmp_path_factory):
         policy = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}]}
         iam.put_user_policy(UserName="pipeline-runner", PolicyName="results", PolicyDocument=json.dumps(policy))
         found = Stores(network, moto, gcs, moto_port, gcs_port, key, workdir)
-        found._s3().create_bucket(Bucket=BUCKET)
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{gcs_port}/storage/v1/b?project=bioaf-test",
-            data=json.dumps({"name": BUCKET}).encode(),
-            headers={"content-type": "application/json"},
-        )
-        urllib.request.urlopen(request).close()
+        for bucket in (BUCKET, REFERENCES):
+            found._s3().create_bucket(Bucket=bucket)
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{gcs_port}/storage/v1/b?project=bioaf-test",
+                data=json.dumps({"name": bucket}).encode(),
+                headers={"content-type": "application/json"},
+            )
+            urllib.request.urlopen(request).close()
         yield found
     finally:
         _docker("rm", "-f", moto, gcs, check=False)
@@ -436,14 +443,14 @@ def _stage_script(backend: str, specs: list[dict]) -> str:
         return " && ".join(CustomPipelineService._build_stage_commands(specs))
 
 
-def _put(stores: Stores, backend: str, key: str, data: bytes) -> str:
+def _put(stores: Stores, backend: str, key: str, data: bytes, bucket: str = BUCKET) -> str:
     if backend == "s3":
-        stores._s3().put_object(Bucket=BUCKET, Key=key, Body=data)
-        return f"s3://{BUCKET}/{key}"
+        stores._s3().put_object(Bucket=bucket, Key=key, Body=data)
+        return f"s3://{bucket}/{key}"
     query = urllib.parse.urlencode({"uploadType": "media", "name": key})
-    request = urllib.request.Request(f"{stores.gcs_url}/upload/storage/v1/b/{BUCKET}/o?{query}", data=data)
+    request = urllib.request.Request(f"{stores.gcs_url}/upload/storage/v1/b/{bucket}/o?{query}", data=data)
     urllib.request.urlopen(request).close()
-    return f"gs://{BUCKET}/{key}"
+    return f"gs://{bucket}/{key}"
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -495,3 +502,103 @@ def test_a_conda_name_cannot_add_a_build_step(tmp_path, name):
     # No build step started at all (BuildKit logs each as "#N [stage-0 i/n] ..."), so no injected one did.
     steps = [line for line in log.splitlines() if re.match(r"#\d+ \[(?:\S+ )?\d+/\d+\]", line)]
     assert steps == [], steps
+
+
+# -- Reference Dataset consumption by a test-owned pipeline (stage 6) ----------------------------------------
+
+
+def _content(seed: str, size: int) -> bytes:
+    """Deterministic bytes of ``size`` (no randomness: the summary must be reproducible)."""
+    block = hashlib.sha256(seed.encode()).digest() * 2048
+    return (block * (size // len(block) + 1))[:size]
+
+
+# Stand-ins for the two step-02 transfers: a multi-file upload with one object over 64 MiB, and an
+# imported archive with nested members.
+FIXTURES = {
+    "genome_ref": ("genome/tiny/v1/op-up1/", {"tiny.fa": 30506, "tiny.gtf": 9467, "big.bin": 65 * 1024 * 1024 + 7}),
+    "kraken_db": ("index/kraken/v1/op-url2/", {"kraken2/hash.k2d": 96580, "kraken2/opts.k2d": 64}),
+}
+
+
+@pytest.fixture(scope="module")
+def references(stores):
+    """Per backend: the bindings the detail responses yield and the bytes each file holds."""
+    from tests.support.reference_consumption import bind
+
+    found = {}
+    for backend in BACKENDS:
+        bindings, contents = {}, {}
+        for dataset_id, (variable, (prefix, files)) in enumerate(sorted(FIXTURES.items()), start=1):
+            detail_files = []
+            for rel, size in files.items():
+                data = _content(f"{variable}/{rel}", size)
+                contents[(variable, rel)] = data
+                uri = _put(stores, backend, f"{prefix}{rel}", data, bucket=REFERENCES)
+                detail_files.append(
+                    {"storage_uri": uri, "filename": rel, "size_bytes": size,
+                     "md5_checksum": hashlib.md5(data).hexdigest()}  # noqa: S324 - the recorded MD5, as stored
+                )  # fmt: skip
+            detail = {"id": dataset_id, "status": "active", "gcs_prefix": prefix, "files": detail_files}
+            bindings[variable] = bind(detail, storage=_adapter(backend), references_bucket=REFERENCES)
+        found[backend] = (bindings, contents)
+    return found
+
+
+def _selections(bindings, **override) -> dict[str, str]:
+    from tests.support.reference_consumption import param_env
+
+    values = {variable: b.picker_value for variable, b in bindings.items()} | override
+    return {param_env(variable): value for variable, value in values.items()}
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_pipeline_reads_both_selected_references_and_saves_what_it_read(images, stores, references, backend):
+    from tests.support.reference_consumption import reader_script
+
+    bindings, contents = references[backend]
+    script = reader_script(_adapter(backend), bindings)
+    result, prefix = stores.run(images[backend], backend, script, env=_selections(bindings))
+    assert result.exit_code == 0, result.output
+    expected = sorted(
+        f"{variable}\t{rel}\t{len(data)}\t{hashlib.md5(data).hexdigest()}\t{hashlib.sha256(data).hexdigest()}"  # noqa: S324
+        for (variable, rel), data in contents.items()
+    )
+    summary = stores.objects(backend, prefix)["reference-consumption.tsv"].decode()
+    assert summary.splitlines() == expected
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_selection_other_than_the_bound_one_reads_nothing(images, stores, references, backend):
+    from tests.support.reference_consumption import WRONG_SELECTION, reader_script
+
+    bindings, _ = references[backend]
+    script = reader_script(_adapter(backend), bindings)
+    wrong = _selections(bindings, kraken_db="/data/references/index/kraken/v1/op-other/")
+    result, prefix = stores.run(images[backend], backend, script, env=wrong)
+    assert result.exit_code == WRONG_SELECTION, result.output
+    assert "is not the bound selection" in result.output
+    assert stores.objects(backend, prefix) == {}
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_a_missing_or_altered_reference_file_fails_the_run(images, stores, references, backend):
+    import dataclasses
+
+    from tests.support.reference_consumption import MISMATCH, ReferenceBinding, reader_script
+
+    bindings, _ = references[backend]
+    genome = bindings["genome_ref"]
+    missing = dataclasses.replace(
+        genome.files[0], storage_uri=genome.files[0].storage_uri.rsplit("/", 1)[0] + "/not-there.fa"
+    )
+    altered = dataclasses.replace(genome.files[0], md5="0" * 32)
+    for files, expected in (((missing, *genome.files[1:]), None), ((altered, *genome.files[1:]), MISMATCH)):
+        changed = dict(bindings, genome_ref=ReferenceBinding(genome.dataset_id, genome.picker_value, files))
+        result, prefix = stores.run(
+            images[backend], backend, reader_script(_adapter(backend), changed), env=_selections(bindings)
+        )
+        assert result.exit_code != 0, result.output
+        if expected is not None:
+            assert result.exit_code == expected, result.output
+        assert "reference-consumption.tsv" not in stores.objects(backend, prefix)
