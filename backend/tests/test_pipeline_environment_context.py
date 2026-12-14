@@ -21,7 +21,11 @@ import pytest
 
 from app.adapters.storage.gcs import GcsStorageProvider
 from app.adapters.storage.s3 import S3StorageProvider
-from app.services.environment_build_service import _build_conda_dockerfile, _upload_version_build_context
+from app.services.environment_build_service import (
+    BuildContextAttempt,
+    _build_conda_dockerfile,
+    _upload_version_build_context,
+)
 from app.services.environment_service import DEFAULT_PIPELINE_CONDA_YML
 from app.settings_contract import ComputeMode
 
@@ -57,7 +61,12 @@ async def capture_context(mode_adapter_factory, backend: str, definition: str) -
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch.object(type(storage), "upload_file", AsyncMock(side_effect=upload)),
     ):
-        await _upload_version_build_context(None, "bioaf-working", _version(definition), "QA Env", "pipeline")
+        attempt = BuildContextAttempt(
+            organization_id=1, environment_id=3, version_id=7, version_number=1, build_number=1
+        )
+        await _upload_version_build_context(
+            None, "bioaf-working", _version(definition), "QA Env", "pipeline", attempt=attempt
+        )
     with tarfile.open(fileobj=io.BytesIO(uploaded["archive"]), mode="r:gz") as tar:
         return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
 

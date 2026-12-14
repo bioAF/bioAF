@@ -83,18 +83,17 @@ def render_context(backend: str, directory: Path) -> Path:
         definition_format="conda",
         definition_content=MINIMAL_YML,
     )
-    attempt = getattr(ebs, "BuildContextAttempt", None)
-    extra = (
-        {"attempt": attempt(organization_id=1, environment_id=3, version_id=7, version_number=1, build_number=1)}
-        if attempt
-        else {}
+    attempt = ebs.BuildContextAttempt(
+        organization_id=1, environment_id=3, version_id=7, version_number=1, build_number=1
     )
     with (
         patch("app.services.storage_write_admission.background_write", admitted),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch.object(type(storage), "upload_file", AsyncMock(side_effect=upload)),
     ):
-        asyncio.run(ebs._upload_version_build_context(None, "bioaf-working", version, "QA Env", "pipeline", **extra))
+        asyncio.run(
+            ebs._upload_version_build_context(None, "bioaf-working", version, "QA Env", "pipeline", attempt=attempt)
+        )
     directory.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(uploaded["archive"]), mode="r:gz") as tar:
         tar.extractall(directory, filter="data")

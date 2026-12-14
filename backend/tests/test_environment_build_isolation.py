@@ -1,0 +1,282 @@
+"""Each Environment image build reads its own source archive and writes its own image.
+
+The build service uploads a source archive and submits a build that fetches it later. These tests
+drive ``EnvironmentBuildService.build_version`` on both clouds through the real Cloud Build and
+CodeBuild providers (their SDK calls captured) and an in-memory object store, then let every
+provider "fetch" only after all submissions: each must find its own archive, and no archive may
+have changed under an earlier submission.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import tarfile
+from dataclasses import dataclass, field
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import text
+
+import app.platform.cloud_provider as cp
+from app.models.environment import Environment
+from app.models.environment_version import EnvironmentVersion
+from app.models.organization import Organization
+from app.services.environment_build_service import EnvironmentBuildService
+
+WORKING = {"gcp": "bioaf-working-gcp", "aws": "bioaf-working-aws"}
+SCHEME = {"gcp": "gs", "aws": "s3"}
+
+
+async def _seed(session, **kv: str) -> None:
+    for k, v in kv.items():
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ),
+            {"k": k, "v": v},
+        )
+    await session.commit()
+
+
+@dataclass
+class Store:
+    """An object store whose contents can be read back after the fact."""
+
+    scheme: str
+    objects: dict[str, bytes] = field(default_factory=dict)
+    fail_with: BaseException | None = None
+    store_before_failing: bool = False
+
+    def adapter(self):
+        storage = MagicMock()
+        storage.build_uri.side_effect = lambda bucket, key: f"{self.scheme}://{bucket}/{key.lstrip('/')}"
+        storage.pipeline_runtime_layer.return_value = "RUN true\n"
+
+        async def upload(uri, body, content_type=None):
+            if self.fail_with is not None and not self.store_before_failing:
+                raise self.fail_with
+            self.objects[uri] = body.getvalue()
+            if self.fail_with is not None:
+                raise self.fail_with
+
+        storage.upload_file = AsyncMock(side_effect=upload)
+        return storage
+
+
+@dataclass
+class Submission:
+    context_uri: str
+    image_uri: str
+
+
+class Cloud:
+    """One installation: its config, its object store and what its builder was asked to do."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.store = Store(SCHEME[name])
+        self.submissions: list[Submission] = []
+        self.repositories: list[str] = []
+
+    def patches(self):
+        from app.adapters.image_build.aws import CodeBuildImageBuildProvider
+        from app.adapters.image_registry.aws import EcrImageRegistryProvider
+
+        storage = self.store.adapter()
+        common = [patch("app.adapters.registry.get_storage_adapter", return_value=storage)]
+        if self.name == "aws":
+            codebuild, ecr = MagicMock(), MagicMock()
+
+            def start_build(**kwargs):
+                env = {e["name"]: e["value"] for e in kwargs["environmentVariablesOverride"]}
+                self.submissions.append(Submission(env["CONTEXT_URI"], env["IMAGE_URI"]))
+                return {"build": {"id": f"bioaf-image-build:run-{len(self.submissions)}"}}
+
+            codebuild.start_build.side_effect = start_build
+            ecr.create_repository.side_effect = lambda repositoryName: self.repositories.append(repositoryName)
+            return [
+                *common,
+                patch.object(CodeBuildImageBuildProvider, "_client", return_value=codebuild),
+                patch.object(EcrImageRegistryProvider, "_client", return_value=ecr),
+            ]
+
+        def authorized_request(credentials, method, url, body=None):
+            if method == "POST" and url.endswith("/builds"):
+                source = body["source"]["storageSource"]
+                self.submissions.append(Submission(f"gs://{source['bucket']}/{source['object']}", body["images"][0]))
+                return {"metadata": {"build": {"id": f"gcp-build-{len(self.submissions)}"}}}
+            return {}
+
+        return [
+            *common,
+            patch("app.services.notebook_image_service._get_credentials", AsyncMock(return_value=MagicMock())),
+            patch("app.adapters.image_build.gcp.authorized_request", side_effect=authorized_request),
+            patch("app.adapters.image_registry.gcp.authorized_request", side_effect=authorized_request),
+        ]
+
+    def archive(self, uri: str) -> dict[str, bytes]:
+        with tarfile.open(fileobj=io.BytesIO(self.store.objects[uri]), mode="r:gz") as tar:
+            return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+
+
+@pytest_asyncio.fixture(params=["gcp", "aws"])
+async def cloud(request, session):
+    name = request.param
+    if name == "aws":
+        await _seed(
+            session,
+            cloud_provider="aws",
+            aws_account_id="043671579834",
+            aws_region="us-west-1",
+            aws_codebuild_project="bioaf-image-build",
+            working_bucket_name=WORKING["aws"],
+        )
+        await cp.load_resolved_backends(session)
+    else:
+        await _seed(
+            session,
+            gcp_project_id="bioaf-test",
+            gcp_region="us-central1",
+            gcp_service_account_email="sa@bioaf-test.iam.gserviceaccount.com",
+            working_bucket_name=WORKING["gcp"],
+        )
+    try:
+        yield Cloud(name)
+    finally:
+        cp.reset_resolved_backends()
+
+
+def _definition(tag: str) -> str:
+    return f"name: env-{tag}\nchannels:\n  - conda-forge\ndependencies:\n  - python=3.12\n# {tag}\n"
+
+
+async def _pipeline_env(session, org_id: int, user_id: int, name: str, tag: str):
+    env = Environment(
+        name=name, organization_id=org_id, created_by_user_id=user_id, environment_type="pipeline", visibility="team"
+    )
+    session.add(env)
+    await session.flush()
+    version = await _version(session, env, user_id, version_number=1, build_number=1, tag=tag)
+    return env, version
+
+
+async def _version(session, env, user_id: int, *, version_number: int, build_number: int, tag: str):
+    version = EnvironmentVersion(
+        environment_id=env.id,
+        version_number=version_number,
+        build_number=build_number,
+        status="draft",
+        definition_format="conda",
+        definition_content=_definition(tag),
+        created_by_user_id=user_id,
+    )
+    session.add(version)
+    await session.flush()
+    return version
+
+
+async def _second_org(session) -> int:
+    org = Organization(name="Other Org", setup_complete=True)
+    session.add(org)
+    await session.flush()
+    return org.id
+
+
+async def _build(session, org_id: int, user_id: int, env, version) -> str:
+    return await EnvironmentBuildService.build_version(session, org_id, user_id, env.id, version.id)
+
+
+@pytest.mark.asyncio
+async def test_every_submission_reads_its_own_archive_after_all_uploads(session, admin_user, cloud):
+    org_a, user = admin_user.organization_id, admin_user.id
+    org_b = await _second_org(session)
+    env_a, v_a = await _pipeline_env(session, org_a, user, "QA Env", "a")
+    env_a2, v_a2 = await _pipeline_env(session, org_a, user, "qa_env", "a2")
+    env_b, v_b = await _pipeline_env(session, org_b, user, "QA Env", "b")
+
+    expected: list[tuple[str, str]] = []  # (definition the submission must read, owner path prefix)
+    snapshots: list[dict[str, bytes]] = []
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    try:
+        for org_id, env, version in ((org_a, env_a, v_a), (org_a, env_a2, v_a2), (org_b, env_b, v_b)):
+            await _build(session, org_id, user, env, version)
+            expected.append((version.definition_content, f"builds/environments/{org_id}/{env.id}/{version.id}/v1.1/"))
+            snapshots.append(dict(cloud.store.objects))
+        # A rebuild: a new version row with the next build number.
+        rebuild = await _version(session, env_a, user, version_number=1, build_number=2, tag="a-rebuild")
+        await _build(session, org_a, user, env_a, rebuild)
+        expected.append((rebuild.definition_content, f"builds/environments/{org_a}/{env_a.id}/{rebuild.id}/v1.2/"))
+        snapshots.append(dict(cloud.store.objects))
+        # A retry of a failed build: the same row and build number, a new attempt.
+        v_b.status = "failed"
+        await session.flush()
+        await _build(session, org_b, user, env_b, v_b)
+        expected.append((v_b.definition_content, f"builds/environments/{org_b}/{env_b.id}/{v_b.id}/v1.1/"))
+    finally:
+        for p in reversed(patches):
+            p.stop()
+
+    uris = [s.context_uri for s in cloud.submissions]
+    assert len(uris) == 5 and len(set(uris)) == 5
+    bucket_root = f"{SCHEME[cloud.name]}://{WORKING[cloud.name]}/"
+    for submission, (definition, owner) in zip(cloud.submissions, expected, strict=True):
+        # Every provider fetches only now, after every later upload.
+        assert submission.context_uri.startswith(bucket_root + owner)
+        assert submission.context_uri.endswith("/source.tar.gz")
+        assert cloud.archive(submission.context_uri)["environment.yml"] == definition.encode()
+    # No upload replaced an object an earlier submission depends on.
+    for snapshot in snapshots:
+        for uri, data in snapshot.items():
+            assert hashlib.sha256(cloud.store.objects[uri]).digest() == hashlib.sha256(data).digest()
+
+
+@pytest.mark.asyncio
+async def test_a_retried_upload_never_reuses_an_earlier_attempts_key(session, admin_user, cloud):
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Retry Env", "r")
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    try:
+        await _build(session, admin_user.organization_id, admin_user.id, env, version)
+        version.status = "failed"
+        await session.flush()
+        await _build(session, admin_user.organization_id, admin_user.id, env, version)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    first, second = (s.context_uri for s in cloud.submissions)
+    assert first != second
+    assert first in cloud.store.objects and second in cloud.store.objects
+
+
+@pytest.mark.parametrize("failure", ["denied", "lost_reply", "paused"])
+@pytest.mark.asyncio
+async def test_an_unconfirmed_upload_is_never_submitted(session, admin_user, cloud, failure):
+    from app.services import storage_write_admission
+
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Unconfirmed Env", "u")
+    if failure == "denied":
+        cloud.store.fail_with = PermissionError("403 denied")
+    elif failure == "lost_reply":
+        cloud.store.fail_with, cloud.store.store_before_failing = TimeoutError("reply lost"), True
+    patches = cloud.patches()
+    if failure == "paused":
+        patches.append(patch.object(storage_write_admission, "_paused_now", AsyncMock(return_value=True)))
+    for p in patches:
+        p.start()
+    try:
+        with pytest.raises(Exception):
+            await _build(session, admin_user.organization_id, admin_user.id, env, version)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert cloud.submissions == []
+    await session.refresh(version)
+    assert version.status == "draft" and version.build_id is None
+    # An object a lost reply may have written is left for reconciliation, never deleted here.
+    assert len(cloud.store.objects) == (1 if failure == "lost_reply" else 0)

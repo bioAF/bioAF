@@ -366,7 +366,7 @@ async def test_dockerfile_build_context_substitutes_storage_placeholder():
     import io as _io
     import tarfile as _tarfile
 
-    from app.services.environment_build_service import _upload_version_build_context
+    from app.services.environment_build_service import BuildContextAttempt, _upload_version_build_context
 
     version = MagicMock()
     version.definition_format = "dockerfile"
@@ -384,7 +384,15 @@ async def test_dockerfile_build_context_substitutes_storage_placeholder():
     storage.upload_file = AsyncMock(side_effect=_capture)
 
     with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
-        await _upload_version_build_context(None, "bioaf-working", version, "My Env")
+        await _upload_version_build_context(
+            None,
+            "bioaf-working",
+            version,
+            "My Env",
+            attempt=BuildContextAttempt(
+                organization_id=1, environment_id=1, version_id=1, version_number=1, build_number=1
+            ),
+        )
 
     tf = _tarfile.open(fileobj=_io.BytesIO(captured["data"]), mode="r:gz")
     dockerfile = tf.extractfile("Dockerfile").read().decode()

@@ -12,6 +12,8 @@ import json
 import logging
 import tarfile
 import time
+import uuid
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -484,14 +486,55 @@ def _build_conda_dockerfile(
     return dockerfile, definition_content
 
 
+@dataclass(frozen=True)
+class BuildContextAttempt:
+    """One submission of an Environment Version's container build, and the archive it alone reads.
+
+    Every attempt gets its own object, keyed by the verified Organization, Environment and Environment
+    Version, the ``v<version>.<build>`` tag and a server-generated attempt ID. Names are not part of the
+    key: two Environments can normalize to the same name, and a retried failed version keeps its build
+    number. The builder fetches the archive after submission, so a later upload must never replace it.
+    """
+
+    organization_id: int
+    environment_id: int
+    version_id: int
+    version_number: int
+    build_number: int
+    attempt_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def object_path(self) -> str:
+        for value in (
+            self.organization_id,
+            self.environment_id,
+            self.version_id,
+            self.version_number,
+            self.build_number,
+        ):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"Build context key parts must be non-negative integers, got {value!r}")
+        if not (len(self.attempt_id) == 32 and all(c in "0123456789abcdef" for c in self.attempt_id)):
+            raise ValueError("A build attempt ID is a 32-character lowercase hex string")
+        return (
+            f"builds/environments/{self.organization_id}/{self.environment_id}/{self.version_id}/"
+            f"v{self.version_number}.{self.build_number}/{self.attempt_id}/source.tar.gz"
+        )
+
+
 async def _upload_version_build_context(
     session: AsyncSession,
     working_bucket: str,
     version: EnvironmentVersion,
     env_name: str,
     environment_type: str = "pipeline",
+    *,
+    attempt: BuildContextAttempt,
 ) -> str:
-    """Create a tar.gz with the build context and upload to storage."""
+    """Create a tar.gz with the build context and upload it to the attempt's own object.
+
+    Returns the bucket-relative object path. Raises if the upload is refused or unconfirmed; the
+    caller then submits nothing. An object a lost reply may have written is left in place.
+    """
     from app.adapters.registry import get_storage_adapter
 
     from app.services.notebook_runtime import add_check_script
@@ -540,8 +583,7 @@ async def _upload_version_build_context(
             tar.addfile(info, io.BytesIO(df_bytes))
 
     buf.seek(0)
-    safe_name = _safe_image_name(env_name)
-    object_path = f"builds/{safe_name}/v{version.version_number}/source.tar.gz"
+    object_path = attempt.object_path()
     adapter = get_storage_adapter()
     context_uri = adapter.build_uri(working_bucket, object_path)
     await upload_build_context(context_uri, buf)
@@ -685,9 +727,17 @@ class EnvironmentBuildService:
         credentials = await resolve_image_credentials(session, platform)
         get_image_registry_provider().ensure_repository(credentials, platform.config, image_name)
 
-        # Upload build context (cloud-neutral: build_uri + upload_file)
+        # Upload build context (cloud-neutral: build_uri + upload_file) to this attempt's own object,
+        # keyed by the rows verified above. The ID is generated once, before the upload.
+        attempt = BuildContextAttempt(
+            organization_id=org_id,
+            environment_id=env.id,
+            version_id=version.id,
+            version_number=version.version_number,
+            build_number=version.build_number,
+        )
         object_path = await _upload_version_build_context(
-            session, working_bucket, version, env.name, env.environment_type
+            session, working_bucket, version, env.name, env.environment_type, attempt=attempt
         )
         context_uri = get_storage_adapter().build_uri(working_bucket, object_path)
 
@@ -727,6 +777,7 @@ class EnvironmentBuildService:
                 "environment_id": environment_id,
                 "version_number": version.version_number,
                 "build_id": build_id,
+                "build_context": context_uri,
             },
         )
 
