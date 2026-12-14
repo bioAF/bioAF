@@ -129,6 +129,13 @@ class FakeCluster:
         call = self.batch.create_namespaced_job.call_args
         return None if call is None else json.loads(json.dumps(call.kwargs["body"]))
 
+    @property
+    def submitted(self) -> dict:
+        """The Job the cluster received; fails the test when none was submitted."""
+        job = self.job
+        assert job is not None, "no Job was submitted"
+        return job
+
 
 def _backend(cluster_backend: str):
     def backend_for(seam: str) -> str:
@@ -222,7 +229,7 @@ async def test_eks_never_receives_a_google_key_even_with_stale_key_settings(
     assert cluster.secret_reads == []
     assert cluster.secrets_created == []
     assert cluster.secrets_deleted == []
-    assert _google_material(cluster.job) == []
+    assert _google_material(cluster.submitted) == []
 
 
 @pytest.mark.asyncio
@@ -237,8 +244,8 @@ async def test_eks_nextflow_gets_no_google_key_and_keeps_its_igenomes_policy(mod
         spec=NEXTFLOW,
     )
     assert cluster.secrets_created == []
-    assert _google_material(cluster.job) == []
-    assert "--igenomes_ignore" in json.dumps(cluster.job)
+    assert _google_material(cluster.submitted) == []
+    assert "--igenomes_ignore" in json.dumps(cluster.submitted)
 
 
 @pytest.mark.asyncio
@@ -246,10 +253,10 @@ async def test_first_eks_launch_binds_the_runner_to_the_configured_role_not_a_go
     cluster = FakeCluster(namespace_exists=False, annotations=None)
     await _submit(mode_adapter_factory, cluster, cloud="eks", config=AWS_CONFIG, creds=("vm_default", ""), spec=CUSTOM)
     assert cluster.annotations == {IRSA: ROLE}
-    pod = cluster.job["spec"]["template"]["spec"]
+    pod = cluster.submitted["spec"]["template"]["spec"]
     # One pod-level service account: the init and main containers share the IRSA binding.
     assert pod["serviceAccountName"] == "bioaf-pipeline-runner"
-    assert all("serviceAccountName" not in c for c in _containers(cluster.job))
+    assert all("serviceAccountName" not in c for c in _containers(cluster.submitted))
 
 
 @pytest.mark.parametrize("role", ["", "null"])
@@ -283,7 +290,7 @@ async def test_a_stale_runner_binding_is_corrected_before_submission(mode_adapte
         spec=CUSTOM,
         namespace_ready=namespace_ready,
     )
-    assert cluster.annotations[IRSA] == ROLE
+    assert cluster.annotations is not None and cluster.annotations[IRSA] == ROLE
     assert cluster.job is not None
 
 
@@ -335,7 +342,7 @@ async def test_gke_with_a_leftover_role_keeps_workload_identity_and_its_key_mode
     )
     assert cluster.annotations == {WI: GSA}
     assert [s["metadata"]["name"] for s in cluster.secrets_created] == ["bioaf-gcs-sa-key"]
-    assert _google_material(cluster.job) != []
+    assert _google_material(cluster.submitted) != []
 
 
 @pytest.mark.asyncio
@@ -343,4 +350,4 @@ async def test_gke_workload_identity_mode_mounts_no_key(mode_adapter_factory):
     cluster = FakeCluster(namespace_exists=True, annotations={WI: GSA})
     await _submit(mode_adapter_factory, cluster, cloud="gke", config=GCP_CONFIG, creds=("vm_default", ""), spec=CUSTOM)
     assert cluster.secrets_created == []
-    assert _google_material(cluster.job) == []
+    assert _google_material(cluster.submitted) == []

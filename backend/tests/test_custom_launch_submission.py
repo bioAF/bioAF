@@ -9,6 +9,7 @@ key mode the Google key.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -43,9 +44,18 @@ from tests.test_pipeline_runner_identity import (
     _google_material,
 )
 
+
+@dataclass(frozen=True)
+class Cloud:
+    storage: type
+    scheme: str
+    config: dict
+    identity: type
+
+
 CLOUDS = {
-    "eks": dict(storage=S3StorageProvider, scheme="s3", config=AWS_CONFIG, identity=EksIrsaPodIdentityProvider),
-    "gke": dict(storage=GcsStorageProvider, scheme="gs", config=GCP_CONFIG, identity=GkePodIdentityProvider),
+    "eks": Cloud(storage=S3StorageProvider, scheme="s3", config=AWS_CONFIG, identity=EksIrsaPodIdentityProvider),
+    "gke": Cloud(storage=GcsStorageProvider, scheme="gs", config=GCP_CONFIG, identity=GkePodIdentityProvider),
 }
 IMAGE = {"eks": "043671579834.dkr.ecr.us-west-1.amazonaws.com/bioaf-env-org1-env1-x:v1.1"}
 
@@ -119,14 +129,14 @@ async def test_the_same_launch_reaches_each_cluster_with_its_own_mechanics(
 ):
     spec = CLOUDS[cloud]
     image_uri = IMAGE.get(cloud, "us-central1-docker.pkg.dev/bioaf-test/bioaf-images/org1-env1-x:v1.1")
-    version, exp, data_file = await _setup(session, admin_user, spec["scheme"], image_uri)
+    version, exp, data_file = await _setup(session, admin_user, spec.scheme, image_uri)
 
-    storage = mode_adapter_factory(spec["storage"], org_slug="t", mode=ComputeMode.KUBERNETES)
+    storage = mode_adapter_factory(spec.storage, org_slug="t", mode=ComputeMode.KUBERNETES)
     storage._bucket_config = {"results_bucket_name": "bioaf-results-test", "raw_bucket_name": "bioaf-raw-test"}
     compute = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
-    compute._pod_identity_provider = spec["identity"]()
+    compute._pod_identity_provider = spec.identity()
     compute._namespace_ready, compute._autoscaler_ready = False, True
-    compute._cluster_config = dict(spec["config"])
+    compute._cluster_config = dict(spec.config)
     cluster = FakeCluster(namespace_exists=False, annotations=None)
 
     async def fresh():
@@ -155,9 +165,9 @@ async def test_the_same_launch_reaches_each_cluster_with_its_own_mechanics(
 
     # The same run decisions on both clouds.
     assert run.status == "running" and run.failure_reason is None
-    assert run.compute_job_ref == cluster.job["metadata"]["name"]
+    assert run.compute_job_ref == cluster.submitted["metadata"]["name"]
 
-    pod = cluster.job["spec"]["template"]["spec"]
+    pod = cluster.submitted["spec"]["template"]["spec"]
     inits = {c["name"]: c for c in pod["initContainers"]}
     (main,) = pod["containers"]
     assert main["image"] == image_uri  # the recorded image, as is
@@ -170,12 +180,12 @@ async def test_the_same_launch_reaches_each_cluster_with_its_own_mechanics(
     if cloud == "eks":
         assert cluster.annotations == {IRSA: ROLE}
         assert cluster.secrets_created == [] and cluster.secret_reads == []
-        assert _google_material(cluster.job) == []
+        assert _google_material(cluster.submitted) == []
     else:
         assert cluster.annotations == {WI: "bioaf-pipeline-runner@bioaf-test.iam.gserviceaccount.com"}
         has_key = key_mode == "service_account_key"
         assert bool(cluster.secrets_created) is has_key
         # The guarded activation (a no-op without a key file) stays in the scripts in both modes, as before.
-        mounted = [m for m in _google_material(cluster.job) if not m.startswith("activation")]
+        mounted = [m for m in _google_material(cluster.submitted) if not m.startswith("activation")]
         assert bool(mounted) is has_key
-    assert "CANARY-KEY" not in json.dumps(cluster.job)
+    assert "CANARY-KEY" not in json.dumps(cluster.submitted)

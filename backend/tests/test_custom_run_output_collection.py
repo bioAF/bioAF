@@ -193,6 +193,7 @@ async def test_completed_and_failed_runs_register_exactly_their_own_saved_files(
             # Read back independently of the listing, by the registered URI.
             read = await storage.read_bytes(record.storage_uri)
             assert hashlib.sha256(read).digest() == hashlib.sha256(data).digest()
+        assert run.output_files_json is not None
         assert sorted(run.output_files_json["files"]) == sorted(r.rsplit("/", 1)[-1] for r in files)
 
 

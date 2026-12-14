@@ -268,8 +268,8 @@ async def test_reference_selections_reach_the_job_as_values_only(
     spec = captured["spec"]
     assert run.status == "running"
     # The values, exactly, in both places the workload can read them.
-    env = {e.name: e.value for e in spec.extra_env}
-    assert {n: env[param_env(n)] for n in picks} == picks
+    env_vars = {e.name: e.value for e in spec.extra_env}
+    assert {n: env_vars[param_env(n)] for n in picks} == picks
     params_init = next(s for s in spec.extra_init_containers if s.name == "write-params")
     params = json.loads(params_init.command[2].split("printf '%s' '", 1)[1].rsplit("' > /data/params.json", 1)[0])
     assert params == picks
