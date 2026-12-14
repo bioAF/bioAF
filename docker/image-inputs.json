@@ -489,6 +489,11 @@
       "name": "pipeline-helper-images",
       "consumer": "backend/app/services/custom_pipeline_service.py, backend/app/adapters/job_specs.py, backend/app/adapters/notebooks/kubernetes.py",
       "detail": "alpine:3.19 helper images for custom pipelines and job specs are outside plan 05's owners and stay as they are. The alpine/git client is pinned (alpine-git, dec-sec step 03)."
+    },
+    {
+      "name": "pipeline-environment-google-cli",
+      "consumer": "backend/app/adapters/storage/gcs.py",
+      "detail": "Conda pipeline Environment images on GCS install google-cloud-cli from Google's signed apt repository at build time (pipeline_runtime_layer), not a pinned version; the release is whatever the repository serves (595.0.0 on 2026-12-13). The rendered Dockerfile is unchanged from before step 08. S3 images copy the AWS CLI from the pinned aws-cli reference instead."
     }
   ]
 }
