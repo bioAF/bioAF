@@ -12,9 +12,11 @@ usage or as an unlimited quota.
   EC2's documented vCPU ``ResourceCount`` for the quota's own class; EBS storage has no documented usage
   metric. Empty data, a non-complete status or a sample older than the freshness bound is not usage. Otherwise
   a bounded inventory of the whole region is counted, including resources unrelated to bioAF. On-Demand: running
-  instances outside a capacity reservation plus every active reservation's full size (AWS charges a
-  reservation whether or not it is occupied). Spot: running Spot instances plus open requests. Storage: every
-  provisioned gp2/gp3 volume, attached or not.
+  instances outside a capacity reservation plus the full size of every reservation the account owns in a state
+  that consumes quota (active, scheduled, pending, assessing, delayed; occupied or not, and including other
+  accounts' instances in one it shares); a reservation shared from another account is that account's. Spot:
+  running Spot instances plus open requests, a fulfilled request counted once. Storage: every provisioned
+  gp2/gp3 volume, attached or not.
 - **Credit** follows the identity-verified pipeline node group to its Auto Scaling groups, every instance they
   name and those instances' own volumes, by each resource's actual type, capacity class and volume type. A node
   in a capacity reservation and a volume not deleted with its node stay charged after a replacement, so they are
@@ -29,8 +31,9 @@ Every resource observation follows the same rules (the mechanics are in ``aws_ev
    (node group resources, an Auto Scaling group's instances), or a resource a reference names but no listing
    describes, is incomplete, never empty.
 4. **Reconciliation.** The pool's resources must appear in the region's inventory exactly as the pool read saw
-   them (quota, amount, reservation, attachment owner and deletion behavior), and a reservation's occupancy must
-   match the instances running in it.
+   them (quota, amount, reservation, attachment owner and deletion behavior), in both directions (a volume the
+   region attributes to a pool node must be one that node names); a reservation's occupancy must be consistent
+   with the instances listed in it; a Spot request listed open must not name an instance already counted.
 5. **Per dimension.** A rejected, incomplete or inconsistent observation, or a failed lookup, leaves unchecked
    only the dimensions it would count toward; the rest stand. Only reads every dimension needs (the account,
    the cluster's identity, the pool's membership) withhold everything.
@@ -133,6 +136,7 @@ _REMEDIATION = {
     "deadline": "the read did not finish within its time budget",
     "inconsistent": "observations of the same resources disagree; retry",
     "changing": "a Spot instance is still launching; retry",
+    "unattributed": "a capacity reservation's state or owner does not establish whose quota it consumes",
     "busy": "other quota reads are still running; retry",
     "account_mismatch": "the credentials' account is not the configured aws_account_id",
     "auth": "the instance role's credentials were rejected or expired",
@@ -450,13 +454,24 @@ def _sizes(ec2, failures: Failures, types: dict[str, list[str]], budgets, deadli
     return found
 
 
-def _instance_vcpu_inventory(ec2, codes: Iterable[str], budgets: AwsQuotaBudgets, deadline: Deadline) -> _Inventory:
-    """Standard vCPU usage of the whole region, for the vCPU quotas in ``codes``, each measured on its own.
+# Reservation states AWS documents as counting toward the On-Demand quota, and states it documents nothing
+# about (their presence leaves On-Demand unchecked rather than guessed). Finished states hold nothing.
+_CONSUMING_RESERVATION_STATES = ("active", "scheduled", "pending", "assessing", "delayed")
+_UNDOCUMENTED_RESERVATION_STATES = ("cancelling", "payment-pending", "unavailable")
 
-    On-Demand: running instances outside a reservation plus each active reservation's full size, after its
-    occupancy is reconciled against the instances running in it. Spot: running Spot instances plus open
-    requests; a Spot instance still pending makes the Spot count uncertain. Only the instance listing is shared
-    by the two dimensions.
+
+def _instance_vcpu_inventory(
+    ec2, codes: Iterable[str], budgets: AwsQuotaBudgets, deadline: Deadline, *, account: str
+) -> _Inventory:
+    """Standard vCPU usage of the whole region for ``account``, for the vCPU quotas in ``codes``, each measured
+    on its own.
+
+    On-Demand: running instances outside a reservation plus the full size of every reservation ``account`` owns
+    in a state that consumes quota (all of a reservation's usage, including other accounts' instances in a shared
+    one, is its owner's). A reservation shared from another account is not this account's usage. Each
+    reservation's occupancy must be consistent with the instances listed in it. Spot: running Spot instances plus
+    open requests, a fulfilled request counted once (through its instance); a Spot instance still pending makes
+    the Spot count uncertain. Only the instance listing is shared by the two dimensions.
     """
     failures = Failures(set(codes) & set(_VCPU_CODES))
     instances = listing(
@@ -477,7 +492,12 @@ def _instance_vcpu_inventory(ec2, codes: Iterable[str], budgets: AwsQuotaBudgets
                 RESERVATION,
                 budgets,
                 deadline,
-                Filters=[{"Name": "state", "Values": ["active"]}],
+                Filters=[
+                    {
+                        "Name": "state",
+                        "Values": [*_CONSUMING_RESERVATION_STATES, *_UNDOCUMENTED_RESERVATION_STATES],
+                    }
+                ],
             ),
         )
         if OD in failures.wanted
@@ -534,10 +554,17 @@ def _instance_vcpu_inventory(ec2, codes: Iterable[str], budgets: AwsQuotaBudgets
             ):
                 failures.add([OD], QuotaReadIncomplete("incomplete", reservations.operation))
                 continue
-            if total - available != occupants.get(item["CapacityReservationId"], 0):
+            state, owner = item.get("State"), item.get("OwnerId")
+            if state in _UNDOCUMENTED_RESERVATION_STATES or not owner:
+                failures.add([OD], QuotaReadIncomplete("unattributed", reservations.operation))
+                continue
+            listed_occupants = occupants.get(item["CapacityReservationId"], 0)
+            # Other accounts may occupy a shared reservation unseen, so fewer listed occupants than occupied slots
+            # is expected; more, or any occupant of a reservation not yet active, is not.
+            if listed_occupants > total - available or (state != "active" and listed_occupants):
                 failures.add([OD], QuotaReadIncomplete("inconsistent", reservations.operation))
                 continue
-            if kind == "standard":
+            if kind == "standard" and owner == account:
                 held.append((item["InstanceType"], total))
         listed = reservations.ids(RESERVATION) | {str(r.get(RESERVATION.id_key)) for r in reservations.rejected}
         if set(occupants) - listed:
@@ -546,6 +573,12 @@ def _instance_vcpu_inventory(ec2, codes: Iterable[str], budgets: AwsQuotaBudgets
     pending: list[str] = []
     if requests is not None:
         failures.reject(requests, SPOT_REQUEST)
+        open_ids = requests.ids(SPOT_REQUEST)
+        listed_ids = instances.ids(INSTANCE)
+        fulfilled = {i.get("SpotInstanceRequestId") for i in instances.items} & open_ids
+        if fulfilled or any(r.get("InstanceId") in listed_ids for r in requests.items):
+            # A request still listed open beside the instance fulfilling it: counting both would count it twice.
+            failures.add([SPOT], QuotaReadIncomplete("inconsistent", requests.operation))
         for item in requests.items:
             instance_type = str((item.get("LaunchSpecification") or {}).get("InstanceType") or "")
             kind = instance_quota_class(instance_type)
@@ -582,8 +615,11 @@ def _instance_vcpu_inventory(ec2, codes: Iterable[str], budgets: AwsQuotaBudgets
     return _Inventory(usage, failures, resources)
 
 
-def _volume_inventory(ec2, codes: Iterable[str], budgets: AwsQuotaBudgets, deadline: Deadline) -> _Inventory:
-    """Provisioned gp2 and gp3 GiB in the region, attached or not (a deleted volume holds nothing)."""
+def _volume_inventory(
+    ec2, codes: Iterable[str], budgets: AwsQuotaBudgets, deadline: Deadline, *, account: str
+) -> _Inventory:
+    """Provisioned gp2 and gp3 GiB in the region, attached or not (a deleted volume holds nothing). Volumes
+    belong to the account that lists them, so ``account`` needs no check here."""
     failures = Failures(set(codes) & set(_STORAGE_CODES))
     volumes = listing(
         ec2.describe_volumes,
@@ -652,6 +688,9 @@ class _Pool:
     disk_type: str | None = None
     # Dimensions whose pool consumption could not be read, and why (the rest stand).
     failed: dict[str, QuotaReadIncomplete] = field(default_factory=dict)
+    # Every Auto Scaling group member, whatever its class: a volume the region attributes to one of them must
+    # be one the pool read found through that member.
+    members: set[str] = field(default_factory=set)
 
 
 _DEPARTING_STATES = ["shutting-down", "stopping", "terminated"]
@@ -808,7 +847,9 @@ def _pool_resources(
                 )
 
     volumes = _pool_volumes(ec2, devices, failures, budgets, deadline)
-    return _Pool(instances, volumes, departing=departing, disk_type=disk_type, failed=dict(failures))
+    return _Pool(
+        instances, volumes, departing=departing, disk_type=disk_type, failed=dict(failures), members=set(lifecycle)
+    )
 
 
 def _pool_volumes(ec2, devices: dict[str, list[tuple[str, bool]]], failures: Failures, budgets, deadline):
@@ -932,6 +973,11 @@ def _inventory_credit(pool: _Pool, inventory: _Inventory, codes: Iterable[str]) 
             reject(volume.code, seen.code if seen else None)
         elif volume.reclaimable:
             add(volume.code, volume.size)
+    # The reverse direction: a volume the region shows attached to a pool node that the node did not name.
+    named = {volume.volume_id for volume in pool.volumes}
+    for volume_id, seen in inventory.resources.items():
+        if seen.owner in pool.members and volume_id not in named:
+            reject(seen.code)
     return credit
 
 
@@ -1040,7 +1086,7 @@ def collect(
             continue
         try:
             sampled = datetime.now(timezone.utc)
-            inventory = read(clients("ec2"), codes, budgets, deadline)
+            inventory = read(clients("ec2"), codes, budgets, deadline, account=caller_account)
         except Exception as exc:
             for code in codes:
                 reasons[code] = as_incomplete(exc)

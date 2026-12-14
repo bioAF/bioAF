@@ -57,7 +57,16 @@ def usage_metric(cls: str) -> dict:
 
 
 def instance(
-    instance_id, instance_type, *, spot=False, state="running", launched=None, volumes=(), reservation=None, pool=False
+    instance_id,
+    instance_type,
+    *,
+    spot=False,
+    state="running",
+    launched=None,
+    volumes=(),
+    reservation=None,
+    pool=False,
+    spot_request=None,
 ):
     item = {
         "InstanceId": instance_id,
@@ -79,6 +88,8 @@ def instance(
         item["InstanceLifecycle"] = "spot"
     if reservation:
         item["CapacityReservationId"] = reservation
+    if spot_request:
+        item["SpotInstanceRequestId"] = spot_request
     return item
 
 
@@ -94,9 +105,10 @@ def attachment(instance_id, *, delete_on_termination=True, state="attached"):
     return {"InstanceId": instance_id, "State": state, "DeleteOnTermination": delete_on_termination}
 
 
-def reservation(reservation_id, instance_type, total, available, state="active"):
+def reservation(reservation_id, instance_type, total, available, state="active", owner=ACCOUNT):
     return {
         "CapacityReservationId": reservation_id,
+        "OwnerId": owner,
         "InstanceType": instance_type,
         "TotalInstanceCount": total,
         "AvailableInstanceCount": available,

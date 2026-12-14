@@ -977,11 +977,10 @@ def test_review3_a_pool_volume_whose_ownership_changed_is_never_credited(region_
 @pytest.mark.parametrize(
     "instances, reservations",
     [
-        ([], [reservation("cr-1", "r5.4xlarge", 1, 0)]),  # occupied, but no occupant listed
         ([instance("i-r", "r5.4xlarge", reservation="cr-1")], [reservation("cr-1", "r5.4xlarge", 1, 1)]),  # inverse
         ([instance("i-r", "r5.4xlarge", reservation="cr-gone")], []),  # an occupant of no listed reservation
     ],
-    ids=["missing-occupant", "unreported-occupant", "unknown-reservation"],
+    ids=["unreported-occupant", "unknown-reservation"],
 )
 def test_review3_reservation_occupancy_that_disagrees_with_the_instances_is_unchecked(instances, reservations):
     scenario = Scenario(instances=instances, reservations=reservations)
@@ -1026,3 +1025,91 @@ def test_review3_a_denied_image_read_during_disk_detection_names_that_operation(
     assert result.pool_disk_type is None
     assert "ec2:DescribeImages" in caplog.text
     assert "DescribeLaunchTemplateVersions" not in caplog.text
+
+
+def test_review3_an_occupied_reservation_without_a_visible_occupant_still_counts_at_full_size():
+    """Another account may run in a reservation this account owns and shares; all of it is this account's."""
+    scenario = Scenario(reservations=[reservation("cr-1", "r5.4xlarge", 1, 0)])
+    scenario.samples["Standard/OnDemand"] = []
+    assert _read(scenario, pool=None)[OD].usage == 16.0
+
+
+# -- fourth review ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("state", ["scheduled", "pending", "assessing", "delayed"])
+def test_review4_every_reservation_state_that_consumes_quota_is_counted(state):
+    scenario = Scenario(reservations=[reservation("cr-f", "r5.4xlarge", 2, 2, state=state)])
+    scenario.quotas[OD] = {"Value": 32.0}
+    result = _read(scenario, pool=None)
+    assert result[OD].usage == 32.0
+    assert _verdict(result, machine_type="m5.2xlarge").status == "block"
+
+
+@pytest.mark.parametrize("state", ["cancelling", "payment-pending", "unavailable"])
+def test_review4_a_reservation_whose_consumption_is_undocumented_leaves_on_demand_unchecked(state):
+    scenario = Scenario(reservations=[reservation("cr-f", "r5.4xlarge", 2, 2, state=state)])
+    scenario.quotas[OD] = {"Value": 32.0}
+    result = _read(scenario, pool=None)
+    assert OD not in result and SPOT in result
+
+
+@pytest.mark.parametrize("state", ["expired", "cancelled", "failed"])
+def test_review4_a_finished_reservation_consumes_nothing(state):
+    scenario = Scenario(reservations=[reservation("cr-f", "r5.4xlarge", 2, 2, state=state)])
+    scenario.quotas[OD] = {"Value": 32.0}
+    assert _read(scenario, pool=None)[OD].usage == 0.0
+
+
+@pytest.mark.parametrize(
+    "mappings",
+    [None, [], [{"DeviceName": "/dev/xvda", "Ebs": {}}]],
+    ids=["missing-mapping", "empty-mapping", "mapping-without-volume-id"],
+)
+def test_review4_a_volume_the_region_attributes_to_a_pool_node_the_node_does_not_name_is_inconsistent(mappings):
+    scenario = _full_gp3_with_pool_volume()
+    scenario.by_id_overrides = {"i-pool": {"BlockDeviceMappings": mappings}}
+    result = _read(scenario)
+    assert GP3 not in result
+    assert GP2 in result and OD in result
+
+
+def test_review4_a_reservation_shared_from_another_account_is_not_this_accounts_usage():
+    scenario = Scenario(
+        instances=[instance("i-r", "r5.4xlarge", reservation="cr-shared")],
+        reservations=[reservation("cr-shared", "r5.4xlarge", 2, 1, owner="111111111111")],
+    )
+    scenario.quotas[OD] = {"Value": 16.0}
+    result = _read(scenario, pool=None)
+    assert result[OD].usage == 0.0
+    assert _verdict(result).status == "ok"
+
+
+def test_review4_a_reservation_whose_owner_is_not_reported_leaves_on_demand_unchecked():
+    item = reservation("cr-x", "r5.4xlarge", 1, 1)
+    del item["OwnerId"]
+    scenario = Scenario(reservations=[item])
+    scenario.quotas[OD] = {"Value": 16.0}
+    result = _read(scenario, pool=None)
+    assert OD not in result and SPOT in result
+
+
+@pytest.mark.parametrize("request_names_instance", [True, False])
+def test_review4_a_fulfilled_spot_request_still_listed_open_is_never_counted_twice(request_names_instance):
+    scenario = Scenario(
+        instances=[instance("i-s", "m5.2xlarge", spot=True, spot_request="sir-1")],
+        spot_requests=[spot_request("sir-1", "m5.2xlarge", instance_id="i-s" if request_names_instance else None)],
+    )
+    scenario.quotas[SPOT] = {"Value": 16.0}
+    result = _read(scenario, pool=None)
+    assert SPOT not in result and OD in result
+    assert _verdict(result, use_spot=True, machine_type="m5.2xlarge").status != "block"
+
+
+def test_review4_a_running_spot_instance_and_an_unrelated_open_request_both_count():
+    scenario = Scenario(
+        instances=[instance("i-s", "m5.2xlarge", spot=True, spot_request="sir-1")],
+        spot_requests=[spot_request("sir-2", "m5.2xlarge")],
+    )
+    scenario.quotas[SPOT] = {"Value": 16.0}
+    assert _read(scenario, pool=None)[SPOT].usage == 16.0
