@@ -38,6 +38,10 @@ class ClusterAuthProvider(ABC):
     # on GKE -> 401 and EKS -> 403 with capital, both OK with lowercase.)
     auth_header_name: str = "authorization"
 
+    # Stored credentials of another cloud that this provider never uses. A connection that opts in
+    # leaves them out of its platform_config read, so they are not requested, decrypted or cached.
+    unused_credential_keys: frozenset[str] = frozenset()
+
     @abstractmethod
     def cluster_endpoint(self, cluster_config: dict) -> str:
         """Raw control-plane endpoint from cluster_config ("" if unset)."""

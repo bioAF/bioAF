@@ -375,7 +375,11 @@ class S3StorageProvider(StorageProvider):
     def cli_copy_out_contents(self, local_dir: str, uri: str) -> str:
         # `aws s3 cp --recursive DIR PREFIX` copies DIR's contents under PREFIX (dotfiles too). The
         # old `/outputs/*` glob gave `aws s3 cp` one source per entry, which it rejects above one.
-        return shell_join(["aws", "s3", "cp", "--recursive", absolute_path(local_dir), self._remote(uri)])
+        # `--no-follow-symlinks` skips links as `gcloud storage rsync` does on GCS: by default the AWS CLI
+        # follows them and saved files from outside DIR.
+        return shell_join(
+            ["aws", "s3", "cp", "--recursive", "--no-follow-symlinks", absolute_path(local_dir), self._remote(uri)]
+        )
 
     def sync_in_command(self, remote_prefix: str, local_dir: str) -> list[str]:
         # `|| true` so a missing/empty prefix does not fail the stage-in init
@@ -394,6 +398,16 @@ class S3StorageProvider(StorageProvider):
         # The AWS CLI image ships the `aws s3` CLI for stage in/out. Pinned and recorded in
         # docker/image-inputs.json; refreshed only by a reviewed change.
         return "amazon/aws-cli:2.42.5@sha256:4e569d37c0b93893f660946f9b00a442b1172b1c4ba86338a3a1af3937ed62b5"
+
+    def pipeline_runtime_layer(self) -> str:
+        # The AWS CLI v2 bundle (its own Python, CA bundle and libraries; glibc and libz from the base)
+        # copied from the same pinned image that stages inputs, so one pin serves both containers and
+        # nothing is downloaded at build time. /usr/local/bin is outside the user's conda environment.
+        # `aws --version` fails the build if the bundle cannot run on the pipeline base.
+        return (
+            f"COPY --from={self.staging_image()} /usr/local/aws-cli/ /usr/local/aws-cli/\n"
+            "RUN ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws && aws --version\n"
+        )
 
     def nextflow_scratch_directives(self, work_dir: str) -> list[str]:
         # The S3 analog of the GCS ScratchWorkDir: Wave + Fusion mount the s3://

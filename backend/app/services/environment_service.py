@@ -185,6 +185,32 @@ dependencies:
 """
 
 
+async def _refuse_if_in_use(session: AsyncSession, version_ids: list[int], subject: str) -> None:
+    """Refuse (409) deleting Environment Versions that any other record still points at.
+
+    The referencing tables come from the schema itself (every foreign key to
+    ``environment_versions.id``): Custom Pipeline versions, including those of a deleted pipeline,
+    which is only disabled, and the compute sessions that ran in a version, today. Deleting through
+    one of them used to fail on the foreign key with a bare 500. The message names no referencing
+    record, so it discloses nothing the caller may not be permitted to see.
+    """
+    from sqlalchemy import exists
+
+    from app.database import Base
+
+    if not version_ids:
+        return
+    target = EnvironmentVersion.__table__.c.id
+    for table in Base.metadata.sorted_tables:
+        for fk in table.foreign_keys:
+            if fk.column is not target or table is EnvironmentVersion.__table__:
+                continue
+            if await session.scalar(select(exists().where(fk.parent.in_(version_ids)))):
+                raise ConflictError(
+                    f"{subject} cannot be deleted because it is still in use by pipelines or sessions that ran in it."
+                )
+
+
 class EnvironmentService:
     @staticmethod
     async def list_environments(
@@ -297,6 +323,17 @@ class EnvironmentService:
         env = await EnvironmentService.get_environment(session, org_id, environment_id)
         if not env:
             raise NotFoundError("Environment not found")
+
+        versions = (
+            (
+                await session.execute(
+                    select(EnvironmentVersion.id).where(EnvironmentVersion.environment_id == environment_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        await _refuse_if_in_use(session, list(versions), "This environment")
 
         await log_action(
             session,
@@ -417,6 +454,7 @@ class EnvironmentService:
         version = await EnvironmentService.get_version(session, org_id, environment_id, version_id)
         if not version:
             raise NotFoundError("Version not found")
+        await _refuse_if_in_use(session, [version.id], "This environment version")
 
         await session.delete(version)
         await session.flush()

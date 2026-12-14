@@ -19,6 +19,14 @@ from typing import Any
 class ImageRegistryProvider(ABC):
     """Cloud-specific image-URI construction + repository provisioning."""
 
+    def environment_image_name(self, name: str) -> str:
+        """The registry image name for a user Environment's image called ``name``.
+
+        GCP keeps ``name`` in the shared Artifact Registry repository. ECR overrides this to add the
+        ``bioaf-env-`` namespace the CodeBuild role's push scope (``bioaf-*``) requires.
+        """
+        return name
+
     @abstractmethod
     def image_uri(self, config: dict, name: str, tag: str) -> str:
         """Full registry URI for image ``name:tag`` (``config`` carries project/region)."""

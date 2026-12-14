@@ -273,7 +273,7 @@ def test_custom_pipeline_exit_trap_copies_outputs_and_keeps_the_exit_status(sh, 
             target,
         ]
     else:
-        assert call == ["s3", "cp", "--recursive", str(outputs), target]
+        assert call == ["s3", "cp", "--recursive", "--no-follow-symlinks", str(outputs), target]
 
 
 @pytest.mark.parametrize("storage", [GcsStorageProvider(), S3StorageProvider()], ids=["gcs", "s3"])

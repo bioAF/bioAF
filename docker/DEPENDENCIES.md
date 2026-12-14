@@ -100,6 +100,16 @@ fix. The same script keeps the service images free of package managers their pro
 backend, npm/npx/corepack/yarn in the frontend runner) and of cairo and gdk-pixbuf, which WeasyPrint does not load.
 Work node and notebook/analysis images are user machines and keep their tools.
 
+### Pipeline Environment storage CLI
+
+A conda pipeline Environment image carries the storage CLI its Job uses to save `/outputs`, chosen by the storage
+adapter (`pipeline_runtime_layer`). On S3 it is the AWS CLI v2 bundle copied from the pinned `aws-cli` reference, the
+same pin the stage-inputs container runs, so refreshing that pin refreshes both. On GCS it is `google-cloud-cli` from
+Google's signed apt repository, resolved at build time (a recorded limitation). Rebuilding an Environment Version picks
+up the current CLI; existing images are never changed. `BIOAF_PIPELINE_IMAGE_TESTS=1 pytest
+backend/tests/test_pipeline_environment_image.py` builds both images for linux/amd64 and runs the save against local
+stand-ins; run it after a refresh of either input.
+
 Terraform is verified twice before extraction: `SHA256SUMS` must carry a valid signature whose primary key is
 HashiCorp Security's `C874011F0AB405110D02105534365D9472D7468F` (committed as
 `backend/release-keys/hashicorp-security.asc`), and the archive must match both that list and the recorded hash.

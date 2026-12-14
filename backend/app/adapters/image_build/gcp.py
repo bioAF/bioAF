@@ -53,6 +53,11 @@ def work_node_build_zone(region: str) -> str:
     return random.choice(preferred)
 
 
+# One Google REST call (Cloud Build, Artifact Registry): bounded so no caller, or lock a caller holds,
+# waits on an unresponsive endpoint.
+GCP_REQUEST_TIMEOUT_SECONDS = 30
+
+
 def authorized_request(credentials: Any, method: str, url: str, body: dict | None = None) -> dict:
     """Make an authenticated HTTP request to a GCP REST API.
 
@@ -76,7 +81,7 @@ def authorized_request(credentials: Any, method: str, url: str, body: dict | Non
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
 
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=GCP_REQUEST_TIMEOUT_SECONDS) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         error_body = e.read().decode() if e.fp else ""
@@ -103,7 +108,10 @@ class GcpCloudBuildProvider(ImageBuildProvider):
         image_uri: str,
         build_sa: str | None,
         timeout: str,
+        idempotency_key: str | None = None,
     ) -> str:
+        # Cloud Build's create call is one HTTP request with no client retry (authorized_request), so
+        # there is no retried duplicate to deduplicate; ``idempotency_key`` is accepted and unused.
         project_id = config["project_id"]
         bucket, obj = _parse_gs_uri(context_object_uri)
         build_url = f"{_CLOUD_BUILD_API}/projects/{project_id}/builds"

@@ -138,7 +138,11 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         """Construct the boto3 CodeBuild client (lazy import; ambient creds)."""
         import boto3
 
-        return boto3.client("codebuild", region_name=region or None)
+        from botocore.config import Config
+
+        # Bounded so no caller, or lock a caller holds, waits on an unresponsive endpoint.
+        bounded = Config(connect_timeout=10, read_timeout=30, retries={"mode": "standard", "total_max_attempts": 3})
+        return boto3.client("codebuild", region_name=region or None, config=bounded)
 
     def submit_build(
         self,
@@ -149,6 +153,7 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         image_uri: str,
         build_sa: str | None,
         timeout: str,
+        idempotency_key: str | None = None,
     ) -> str:
         region = config["region"]
         project = config["codebuild_project"]
@@ -158,7 +163,11 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         compute = "BUILD_GENERAL1_LARGE" if minutes >= _HEAVY_BUILD_MINUTES else "BUILD_GENERAL1_MEDIUM"
 
         cb = self._client(region)
+        # The SDK retries a StartBuild whose reply was lost; CodeBuild deduplicates calls carrying the
+        # same idempotencyToken (5 minutes), so a retry returns this attempt's build, not a second one.
+        token = {"idempotencyToken": idempotency_key} if idempotency_key else {}
         result = cb.start_build(
+            **token,
             projectName=project,
             buildspecOverride=_BUILDSPEC,
             computeTypeOverride=compute,

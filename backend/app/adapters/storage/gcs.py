@@ -196,6 +196,21 @@ for f do
 done
 exit 1"""
 
+# The storage CLI layer of a conda pipeline Environment image (``pipeline_runtime_layer``). Kept byte for
+# byte as the conda template carried it before the layer moved to the adapters, so GCS images render the
+# same Dockerfile they always have.
+_PIPELINE_RUNTIME_LAYER = """\
+RUN apt-get update && \\
+    apt-get install -y --no-install-recommends curl gnupg ca-certificates apt-transport-https && \\
+    curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \\
+      | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \\
+    echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \\
+      > /etc/apt/sources.list.d/google-cloud-sdk.list && \\
+    apt-get update && \\
+    apt-get install -y --no-install-recommends google-cloud-cli && \\
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+"""
+
 
 # A forward-only upload goes resumable in chunks of this size (a multiple of 256 KiB).
 STREAM_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
@@ -406,6 +421,13 @@ class GcsStorageProvider(StorageProvider):
         # The Google Cloud SDK slim image ships gsutil + gcloud storage for stage in/out. Pinned and recorded in
         # docker/image-inputs.json; refreshed only by a reviewed change.
         return "google/cloud-sdk:594.0.1-slim@sha256:d4ae364d5c6c3167de01f9de269c7d1e105b67fcfe104c7ecf8d2acd81e14e7d"
+
+    def pipeline_runtime_layer(self) -> str:
+        # The Google Cloud CLI at the OS layer, from Google's signed apt repository (resolved at build
+        # time; see docker/image-inputs.json limitations). It supplies `gcloud storage rsync/cp` and the
+        # optional key activation; the Debian base supplies find, sh, curl, od, tr, sed and awk for the
+        # literal-name upload fallback.
+        return _PIPELINE_RUNTIME_LAYER
 
     def input_mount_spec(
         self, *, name: str, bucket: str, mount_path: str, key_prefix: str = ""

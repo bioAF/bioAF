@@ -7,13 +7,17 @@ Uses Cloud Build REST APIs with google-auth credentials.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import tarfile
 import time
+import uuid
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.image_build import get_image_build_provider
@@ -343,26 +347,17 @@ def _get_vm_image_uri(project_id: str, env_name: str, version_number: int, build
     return f"projects/{project_id}/global/images/{name}"
 
 
-# Template for wrapping a conda environment.yml in a Dockerfile.
+# Template for wrapping a conda environment.yml in a Dockerfile (pipeline Environments).
 #
-# The cloud SDK / CLI is installed at the OS layer (parallel to how GCE work-node
-# base images already carry it) so the pipeline entrypoint trap can sync
-# /outputs/ to the results bucket without depending on whatever the user puts in
-# their conda env. Without the CLI in the container, the output-sync trap (which
-# shells out to the storage adapter's copy command) silently no-ops.
+# ``{storage_runtime_layer}`` is the storage adapter's ``pipeline_runtime_layer()``: the backend's CLI,
+# installed at the OS layer outside the user's conda environment, so the Job's EXIT trap can save
+# /outputs/ to the results bucket whatever the user's environment contains. Without that CLI the
+# trap's copy command fails: the wrapper prints its copy diagnostic and the run fails (exit 1 when the
+# command itself succeeded), with nothing saved.
 CONDA_DOCKERFILE_TEMPLATE = """\
 FROM continuumio/miniconda3:26.7.1-1@sha256:eca594d684f495c1a02beff33a9fab53aec8c5830eaf431bb149912dc6c9e4c1
 
-RUN apt-get update && \\
-    apt-get install -y --no-install-recommends curl gnupg ca-certificates apt-transport-https && \\
-    curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \\
-      | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \\
-    echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \\
-      > /etc/apt/sources.list.d/google-cloud-sdk.list && \\
-    apt-get update && \\
-    apt-get install -y --no-install-recommends google-cloud-cli && \\
-    apt-get clean && rm -rf /var/lib/apt/lists/*
-
+{storage_runtime_layer}
 COPY environment.yml /tmp/environment.yml
 RUN conda env create -f /tmp/environment.yml && \\
     conda clean -afy
@@ -427,14 +422,55 @@ def _safe_image_name(env_name: str) -> str:
     return env_name.lower().replace(" ", "-").replace("_", "-")
 
 
+# Docker refuses a repository path (the image reference without its registry host and tag) over this.
+_REPOSITORY_PATH_MAX = 255
+
+
+def _environment_image_name(organization_id: int, environment_id: int, env_name: str) -> str:
+    """An Environment's image name before the registry's own namespace: owner IDs, then the readable name."""
+    for value in (organization_id, environment_id):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"Image name owner IDs must be non-negative integers, got {value!r}")
+    return f"org{organization_id}-env{environment_id}-{_safe_image_name(env_name)}"
+
+
+def _repository_path(image_uri: str) -> str:
+    """``host/path:tag`` -> ``path``."""
+    return image_uri.rsplit(":", 1)[0].split("/", 1)[1]
+
+
+def _environment_image(registry, config: dict, organization_id: int, environment_id: int, env_name: str, tag: str):
+    """The registry image name and URI for an Environment build, within Docker's path limit.
+
+    The owner IDs make the name unique, so when the readable part would push the repository path
+    past the limit it is shortened; it never decides uniqueness. Returns ``(image_name, image_uri)``.
+    """
+    readable = _environment_image_name(organization_id, environment_id, env_name)
+    owner = f"org{organization_id}-env{environment_id}"
+    while True:
+        name = registry.environment_image_name(readable)
+        uri = registry.image_uri(config, name, tag)
+        overflow = len(_repository_path(uri)) - _REPOSITORY_PATH_MAX
+        if overflow <= 0:
+            return name, uri
+        if len(readable) <= len(owner):
+            raise ValidationError("The image registry path is too long for any Environment image name.")
+        readable = readable[: max(len(readable) - overflow, len(owner))].rstrip("-._") or owner
+
+
 async def _is_notebook_environment(session: AsyncSession, environment_id: int) -> bool:
     env_type = await session.scalar(select(Environment.environment_type).where(Environment.id == environment_id))
     return env_type == "notebook"
 
 
-def _image_tag(version_number: int, build_number: int = 1) -> str:
-    """The ``v<version>.<build>`` tag used for an environment image."""
-    return f"v{version_number}.{build_number}"
+def _image_tag(version_number: int, build_number: int = 1, attempt_id: str | None = None) -> str:
+    """The tag of an environment image: ``v<version>.<build>``, then the build attempt's ID.
+
+    Every submission pushes its own tag, so no build, concurrent, retried or from before an upgrade,
+    can replace another build's image.
+    """
+    tag = f"v{version_number}.{build_number}"
+    return f"{tag}-{attempt_id}" if attempt_id else tag
 
 
 # Notebook environments (plan 03.5B): the shared notebook base and runtime contract, so a notebook
@@ -453,11 +489,15 @@ ENV PATH=/opt/conda/envs/{env_name}/bin:$PATH
 
 
 def _build_conda_dockerfile(
-    definition_content: str, env_name: str, environment_type: str = "pipeline"
+    definition_content: str,
+    env_name: str,
+    environment_type: str = "pipeline",
+    storage_runtime_layer: str | None = None,
 ) -> tuple[str, str]:
     """Generate a Dockerfile from a conda environment.yml.
 
-    Notebook environments use the notebook runtime contract; pipelines keep the generic builder.
+    Notebook environments use the notebook runtime contract; pipelines keep the generic builder, with
+    ``storage_runtime_layer`` (default: the selected storage adapter's ``pipeline_runtime_layer()``).
     Returns (dockerfile_content, environment_yml_content).
     """
     import yaml
@@ -469,7 +509,14 @@ def _build_conda_dockerfile(
     conda_env_name = data.get("name", "base") if data else "base"
 
     if environment_type != "notebook":
-        return CONDA_DOCKERFILE_TEMPLATE.format(env_name=conda_env_name), definition_content
+        if storage_runtime_layer is None:
+            from app.adapters.registry import get_storage_adapter
+
+            storage_runtime_layer = get_storage_adapter().pipeline_runtime_layer()
+        dockerfile = CONDA_DOCKERFILE_TEMPLATE.format(
+            env_name=conda_env_name, storage_runtime_layer=storage_runtime_layer
+        )
+        return dockerfile, definition_content
     has_r = notebook_runtime.conda_has_r(definition_content)
     prefix = f"/opt/conda/envs/{conda_env_name}"
     dockerfile = (
@@ -482,14 +529,55 @@ def _build_conda_dockerfile(
     return dockerfile, definition_content
 
 
+@dataclass(frozen=True)
+class BuildContextAttempt:
+    """One submission of an Environment Version's container build, and the archive it alone reads.
+
+    Every attempt gets its own object, keyed by the verified Organization, Environment and Environment
+    Version, the ``v<version>.<build>`` tag and a server-generated attempt ID. Names are not part of the
+    key: two Environments can normalize to the same name, and a retried failed version keeps its build
+    number. The builder fetches the archive after submission, so a later upload must never replace it.
+    """
+
+    organization_id: int
+    environment_id: int
+    version_id: int
+    version_number: int
+    build_number: int
+    attempt_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def object_path(self) -> str:
+        for value in (
+            self.organization_id,
+            self.environment_id,
+            self.version_id,
+            self.version_number,
+            self.build_number,
+        ):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"Build context key parts must be non-negative integers, got {value!r}")
+        if not (len(self.attempt_id) == 32 and all(c in "0123456789abcdef" for c in self.attempt_id)):
+            raise ValueError("A build attempt ID is a 32-character lowercase hex string")
+        return (
+            f"builds/environments/{self.organization_id}/{self.environment_id}/{self.version_id}/"
+            f"v{self.version_number}.{self.build_number}/{self.attempt_id}/source.tar.gz"
+        )
+
+
 async def _upload_version_build_context(
     session: AsyncSession,
     working_bucket: str,
     version: EnvironmentVersion,
     env_name: str,
     environment_type: str = "pipeline",
+    *,
+    attempt: BuildContextAttempt,
 ) -> str:
-    """Create a tar.gz with the build context and upload to storage."""
+    """Create a tar.gz with the build context and upload it to the attempt's own object.
+
+    Returns the bucket-relative object path. Raises if the upload is refused or unconfirmed; the
+    caller then submits nothing. An object a lost reply may have written is left in place.
+    """
     from app.adapters.registry import get_storage_adapter
 
     from app.services.notebook_runtime import add_check_script
@@ -500,7 +588,10 @@ async def _upload_version_build_context(
         add_check_script(tar)
         if version.definition_format == "conda":
             dockerfile_content, env_yml = _build_conda_dockerfile(
-                version.definition_content, env_name, environment_type
+                version.definition_content,
+                env_name,
+                environment_type,
+                storage_runtime_layer=get_storage_adapter().pipeline_runtime_layer(),
             )
             # Add Dockerfile
             df_bytes = dockerfile_content.encode()
@@ -535,8 +626,7 @@ async def _upload_version_build_context(
             tar.addfile(info, io.BytesIO(df_bytes))
 
     buf.seek(0)
-    safe_name = _safe_image_name(env_name)
-    object_path = f"builds/{safe_name}/v{version.version_number}/source.tar.gz"
+    object_path = attempt.object_path()
     adapter = get_storage_adapter()
     context_uri = adapter.build_uri(working_bucket, object_path)
     await upload_build_context(context_uri, buf)
@@ -593,6 +683,73 @@ async def _upload_vm_build_context(
     return object_path
 
 
+async def _still_current(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> bool:
+    """Whether ``build_id`` is still the version's build, re-read under a row lock.
+
+    A provider result describes one build. It is applied only while the version is still building
+    that build: a result for a build the version no longer records is stale and changes nothing
+    (no status, no audit entry, no completion event and so no cascade).
+    """
+    current = (
+        await session.execute(
+            select(EnvironmentVersion.status, EnvironmentVersion.build_id)
+            .where(EnvironmentVersion.id == version.id)
+            # A locked row is a build being started: leave it to the next poll instead of waiting.
+            .with_for_update(skip_locked=True)
+        )
+    ).one_or_none()
+    if current is None:
+        return False
+    if current.status != "building" or current.build_id != build_id:
+        logger.warning(
+            "Ignoring the result of build %s for environment version %d: the version now records %s (%s)",
+            build_id,
+            version.id,
+            current.build_id if current else None,
+            current.status if current else "deleted",
+        )
+        return False
+    return True
+
+
+# PostgreSQL lock_not_available, raised by SELECT ... FOR UPDATE NOWAIT on a locked row.
+_LOCK_NOT_AVAILABLE = "55P03"
+
+
+def _require_build_id(build_id: str | None, version: EnvironmentVersion) -> None:
+    """Refuse to record a build that has no ID: with nothing to poll, "building" would be permanent.
+
+    The provider may still have started something; the attempt is logged before submission for
+    reconciliation, and the version stays as it was so it can be built again.
+    """
+    if not build_id:
+        raise RuntimeError(f"The image builder returned no build ID for environment version {version.id}")
+
+
+async def _release_unpollable(session: AsyncSession, version: EnvironmentVersion) -> bool:
+    """Mark a version that is building with no build ID failed, re-checked under a row lock."""
+    current = (
+        await session.execute(
+            select(EnvironmentVersion.status, EnvironmentVersion.build_id)
+            .where(EnvironmentVersion.id == version.id)
+            .with_for_update(skip_locked=True)
+        )
+    ).one_or_none()
+    if current is None or current.status != "building" or current.build_id:
+        return False
+    version.status = "failed"
+    logger.error("Environment version %d was building with no build ID; marked failed so it can be retried", version.id)
+    await log_action(
+        session,
+        user_id=None,
+        entity_type="environment_version",
+        entity_id=version.id,
+        action="build_failed",
+        details={"build_id": None, "version_number": version.version_number, "reason": "build_id_missing"},
+    )
+    return True
+
+
 class EnvironmentBuildService:
     @staticmethod
     async def build_version(
@@ -613,12 +770,24 @@ class EnvironmentBuildService:
         if not env:
             raise NotFoundError("Environment not found")
 
-        ver_result = await session.execute(
-            select(EnvironmentVersion).where(
-                EnvironmentVersion.id == version_id,
-                EnvironmentVersion.environment_id == environment_id,
+        # Locked until the caller commits, so two requests to build the same version are admitted one
+        # at a time. NOWAIT: a second request while the first is starting its build is refused at once
+        # rather than held behind the first one's provider calls.
+        try:
+            ver_result = await session.execute(
+                select(EnvironmentVersion)
+                .where(
+                    EnvironmentVersion.id == version_id,
+                    EnvironmentVersion.environment_id == environment_id,
+                )
+                .with_for_update(nowait=True)
+                .execution_options(populate_existing=True)
             )
-        )
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
+                raise
+            await session.rollback()
+            raise StateError("A build of this version is already being started") from exc
         version = ver_result.scalar_one_or_none()
         if not version:
             raise NotFoundError("Version not found")
@@ -665,28 +834,39 @@ class EnvironmentBuildService:
         # ECR repository (one repo per image); on GCP it is the image within the
         # shared Artifact Registry repo.
         #
-        # AWS namespacing: the CodeBuild role's ECR push is scoped to bioaf-*
-        # repositories (the system bioaf-scrna / bioaf-cellxgene images match; a
-        # bare custom-env name like "default-notebook" does NOT, so the push 403s in
-        # POST_BUILD). So env images live under the bioaf-env- namespace on AWS. GCP
-        # uses a single shared Artifact Registry repo with no per-repo IAM scoping,
-        # so it keeps the bare name (byte-identical to the pre-seam path).
-        safe_name = _safe_image_name(env.name)
-        image_name = f"bioaf-env-{safe_name}" if platform.cloud_provider == "aws" else safe_name
-        tag = _image_tag(version.version_number, version.build_number)
+        # The registry adds its own namespace (ECR: bioaf-env-, inside the CodeBuild role's bioaf-*
+        # push scope; Artifact Registry: none). The name carries the Organization and Environment IDs
+        # and the tag the build attempt's ID (owner decision and review, step 08), so no build can
+        # replace another version's or another attempt's image. Published versions keep the image
+        # URI recorded when they were built.
+
+        # The attempt (and its ID) is fixed before anything is uploaded or submitted.
+        attempt = BuildContextAttempt(
+            organization_id=org_id,
+            environment_id=env.id,
+            version_id=version.id,
+            version_number=version.version_number,
+            build_number=version.build_number,
+        )
+        tag = _image_tag(version.version_number, version.build_number, attempt.attempt_id)
+        image_name, image_uri = _environment_image(
+            get_image_registry_provider(), platform.config, org_id, env.id, env.name, tag
+        )
 
         # Ensure the destination repository exists (idempotent). GCP ignores the
         # name (shared AR repo); ECR creates the per-image repo.
         credentials = await resolve_image_credentials(session, platform)
-        get_image_registry_provider().ensure_repository(credentials, platform.config, image_name)
+        # The registry and builder clients are blocking SDK calls; they run off the event loop.
+        await asyncio.to_thread(
+            get_image_registry_provider().ensure_repository, credentials, platform.config, image_name
+        )
 
-        # Upload build context (cloud-neutral: build_uri + upload_file)
+        # Upload build context (cloud-neutral: build_uri + upload_file) to this attempt's own object,
+        # keyed by the rows verified above.
         object_path = await _upload_version_build_context(
-            session, working_bucket, version, env.name, env.environment_type
+            session, working_bucket, version, env.name, env.environment_type, attempt=attempt
         )
         context_uri = get_storage_adapter().build_uri(working_bucket, object_path)
-
-        image_uri = get_image_registry_provider().image_uri(platform.config, image_name, tag)
 
         # On GCP, fall back to the credentials' own SA when no explicit build SA is
         # configured (matches the pre-seam behavior). AWS has no build SA (the
@@ -695,16 +875,24 @@ class EnvironmentBuildService:
         if platform.cloud_provider != "aws" and not build_sa:
             build_sa = getattr(credentials, "service_account_email", None)
 
-        build_id = get_image_build_provider().submit_build(
+        # Logged before submitting: if the provider's reply is lost, or this request's commit fails,
+        # the build may still run, and this line is how an operator finds it in the provider's history.
+        logger.info(
+            "Submitting image build for environment version %d from %s to %s", version.id, context_uri, image_uri
+        )
+        build_id = await asyncio.to_thread(
+            get_image_build_provider().submit_build,
             credentials,
             platform.config,
             context_object_uri=context_uri,
             image_uri=image_uri,
             build_sa=build_sa,
             timeout="7200s",
+            idempotency_key=attempt.attempt_id,
         )
 
         # Update version record
+        _require_build_id(build_id, version)
         version.status = "building"
         # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
         version.notebook_capability = None
@@ -722,6 +910,7 @@ class EnvironmentBuildService:
                 "environment_id": environment_id,
                 "version_number": version.version_number,
                 "build_id": build_id,
+                "build_context": context_uri,
             },
         )
 
@@ -805,6 +994,7 @@ class EnvironmentBuildService:
         )
 
         # Update version record
+        _require_build_id(build_id, version)
         version.status = "building"
         # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
         version.notebook_capability = None
@@ -890,6 +1080,7 @@ class EnvironmentBuildService:
             timeout="3600s",
         )
 
+        _require_build_id(build_id, version)
         version.status = "building"
         # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
         version.notebook_capability = None
@@ -945,17 +1136,24 @@ class EnvironmentBuildService:
         changed = 0
         completed_versions: list[EnvironmentVersion] = []
         for version in building_versions:
-            if not version.build_id:
+            build_id = version.build_id
+            if not build_id:
+                # Building with no build to poll (recorded before submissions required an ID): it can
+                # never finish, and while it is building it cannot be retried. Release it as failed.
+                if await _release_unpollable(session, version):
+                    changed += 1
                 continue
 
-            status = await check_build_status(session, version.build_id)
+            status = await check_build_status(session, build_id)
 
             if status == "SUCCESS":
                 if await _is_notebook_environment(session, version.environment_id):
                     from app.services.notebook_image_service import MAX_EVIDENCE_ATTEMPTS, check_build_result
                     from app.services.notebook_runtime import capability_from_build
 
-                    result = await check_build_result(session, version.build_id)
+                    result = await check_build_result(session, build_id)
+                    if not await _still_current(session, version, build_id):
+                        continue
                     if result.status == "UNKNOWN":
                         # Unreadable (transient), not "no evidence": stay building and read it again,
                         # going ahead unverified only after the last attempt.
@@ -973,6 +1171,8 @@ class EnvironmentBuildService:
                         image_uri=version.image_uri or "",
                         build_id=version.build_id,
                     )
+                if not await _still_current(session, version, build_id):
+                    continue
                 version.status = "ready"
                 changed += 1
                 completed_versions.append(version)
@@ -993,6 +1193,8 @@ class EnvironmentBuildService:
                     },
                 )
             elif status in ("FAILURE", "CANCELLED", "TIMEOUT"):
+                if not await _still_current(session, version, build_id):
+                    continue
                 version.status = "failed"
                 changed += 1
                 logger.error(

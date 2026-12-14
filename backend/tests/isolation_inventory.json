@@ -1193,6 +1193,14 @@
    "evidence": [],
    "route": "none"
   },
+  "test_custom_launch_submission.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_custom_pipeline_cascade.py": {
    "category": "real_commit",
    "evidence": [
@@ -1256,6 +1264,14 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_custom_run_output_collection.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_custom_version_variables.py": {
    "category": "single_connection",
@@ -1627,6 +1643,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_entrypoint_wrapper_save.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_environment_build_aws.py": {
    "category": "single_connection",
    "evidence": [
@@ -1634,6 +1655,17 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_environment_build_isolation.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_environment_template_provenance.py": {
    "category": "single_connection",
@@ -4251,6 +4283,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_pipeline_environment_context.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_pipeline_environment_image.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_pipeline_io_lineage.py": {
    "category": "single_connection",
    "evidence": [
@@ -4461,6 +4503,16 @@
     "fixture:db_engine",
     "fixture:session",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_pipeline_runner_identity.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
   },
@@ -4872,6 +4924,16 @@
    "route": "rollback_candidate"
   },
   "test_reference_by_name.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_reference_consumption.py": {
    "category": "real_commit",
    "evidence": [
     "fixture:client",

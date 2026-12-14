@@ -501,10 +501,11 @@ async def test_build_logs_endpoint(client, admin_token):
 
 @pytest.mark.asyncio
 async def test_trigger_build_surfaces_real_error_message(monkeypatch, client, admin_token):
-    """When the build pipeline raises a non-ValueError (e.g. GCP API
-    failure), the endpoint should return a structured error with a
-    useful message instead of bubbling up as a 500 with no body --
-    which the frontend renders as a meaningless "Unknown error"."""
+    """When the build pipeline raises a non-ValueError (e.g. a cloud API
+    failure), the endpoint returns a structured, plain error instead of a 500
+    with no body (which the frontend renders as "Unknown error"). The provider's
+    own text (account IDs, role ARNs, request IDs) stays in the server log
+    (step 08, owner decision)."""
     from app.services import environment_build_service
 
     create_resp = await client.post(
@@ -534,8 +535,10 @@ async def test_trigger_build_surfaces_real_error_message(monkeypatch, client, ad
     assert response.status_code == 500
     body = response.json()
     detail = body.get("detail", "")
-    assert "packer step failed" in detail or "permission denied" in detail, (
-        f"Build endpoint should surface the underlying error message, got: {body!r}"
+    assert "packer step failed" not in detail and "permission denied" not in detail, body
+    assert detail == (
+        "Build failed to start. An administrator can find the technical details in the server logs "
+        f"for environment version {ver_id}."
     )
 
 
@@ -859,3 +862,117 @@ async def test_get_conda_template_for_work_node(client, admin_token):
     )
     assert resp2.status_code == 200
     assert resp2.json()["definition_format"] == "conda"
+
+
+@pytest.mark.asyncio
+async def test_deleting_an_environment_a_custom_pipeline_uses_is_refused_clearly(
+    client, admin_token, session, admin_user
+):
+    """A Custom Pipeline version (even one whose pipeline was deleted, which only disables it) keeps
+    its Environment Version: runs record and reproduce through it. Deleting that Environment used to
+    fail on the foreign key with a bare 500; it is refused with 409 and nothing is removed."""
+    from sqlalchemy import select
+
+    from app.models.custom_pipeline import CustomPipeline
+    from app.models.custom_pipeline_version import CustomPipelineVersion
+    from app.models.environment_version import EnvironmentVersion
+
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    env_id = (await client.post("/api/v1/environments", json={"name": "in-use-env"}, headers=headers)).json()["id"]
+    ver_id = (
+        await client.post(
+            f"/api/v1/environments/{env_id}/versions",
+            json={"definition_format": "dockerfile", "definition_content": "FROM python:3.11"},
+            headers=headers,
+        )
+    ).json()["id"]
+    pipeline = CustomPipeline(
+        organization_id=admin_user.organization_id,
+        name="Uses it",
+        pipeline_key=f"uses-it-{admin_user.id}",
+        created_by_user_id=admin_user.id,
+    )
+    session.add(pipeline)
+    await session.flush()
+    session.add(
+        CustomPipelineVersion(
+            custom_pipeline_id=pipeline.id,
+            version_number=1,
+            code_source_type="inline",
+            entrypoint_command="true",
+            environment_version_id=ver_id,
+            created_by_user_id=admin_user.id,
+        )
+    )
+    await session.commit()
+    deleted = await client.delete(f"/api/v1/custom-pipelines/{pipeline.id}", headers=headers)
+    assert deleted.status_code == 200
+
+    response = await client.delete(f"/api/v1/environments/{env_id}", headers=headers)
+    assert response.status_code == 409, response.text
+    # The refusal names nothing the caller may not be allowed to see (no pipeline names).
+    assert "still in use" in response.json()["detail"]
+    assert "Uses it" not in response.json()["detail"]
+    assert (await session.execute(select(EnvironmentVersion).where(EnvironmentVersion.id == ver_id))).scalar_one()
+
+    # The same rule for deleting the version itself.
+    version_delete = await client.delete(f"/api/v1/environments/{env_id}/versions/{ver_id}", headers=headers)
+    assert version_delete.status_code == 409, version_delete.text
+    assert "still in use" in version_delete.json()["detail"]
+    assert "Uses it" not in version_delete.json()["detail"]
+
+
+@pytest.mark.parametrize("target", ["environment", "version"])
+@pytest.mark.asyncio
+async def test_an_environment_a_session_ran_in_is_not_deleted(client, admin_token, session, admin_user, target):
+    """A notebook or work session records the Environment Version it ran in; deleting either the
+    Environment or that version is refused with 409 (it used to fail with a bare 500)."""
+    from app.models.notebook_session import ComputeSession
+
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    env_id = (
+        await client.post("/api/v1/environments", json={"name": f"session-env-{target}"}, headers=headers)
+    ).json()["id"]
+    ver_id = (
+        await client.post(
+            f"/api/v1/environments/{env_id}/versions",
+            json={"definition_format": "dockerfile", "definition_content": "FROM python:3.11"},
+            headers=headers,
+        )
+    ).json()["id"]
+    session.add(
+        ComputeSession(
+            user_id=admin_user.id,
+            organization_id=admin_user.organization_id,
+            session_type="notebook",
+            resource_profile="small",
+            cpu_cores=2,
+            memory_gb=4,
+            status="stopped",
+            environment_version_id=ver_id,
+        )
+    )
+    await session.commit()
+    url = (
+        f"/api/v1/environments/{env_id}"
+        if target == "environment"
+        else f"/api/v1/environments/{env_id}/versions/{ver_id}"
+    )
+    response = await client.delete(url, headers=headers)
+    assert response.status_code == 409, response.text
+    assert "still in use" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_an_unused_version_and_environment_still_delete(client, admin_token):
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    env_id = (await client.post("/api/v1/environments", json={"name": "unused-env"}, headers=headers)).json()["id"]
+    ver_id = (
+        await client.post(
+            f"/api/v1/environments/{env_id}/versions",
+            json={"definition_format": "dockerfile", "definition_content": "FROM python:3.11"},
+            headers=headers,
+        )
+    ).json()["id"]
+    assert (await client.delete(f"/api/v1/environments/{env_id}/versions/{ver_id}", headers=headers)).status_code == 204
+    assert (await client.delete(f"/api/v1/environments/{env_id}", headers=headers)).status_code == 204

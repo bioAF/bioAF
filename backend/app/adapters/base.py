@@ -357,6 +357,20 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
+    def pipeline_runtime_layer(self) -> str:
+        """Dockerfile instructions that give a conda pipeline Environment image this backend's storage CLI.
+
+        A Custom Pipeline Job saves ``/outputs`` with ``cli_copy_out_contents``, run in the Environment
+        image itself, so the image needs the CLI those commands name, installed outside the user's conda
+        environment. The conda Dockerfile renderer inserts this once, after the pinned Miniconda
+        ``FROM`` and before the user's environment is created. GCS -> the Google Cloud CLI from Google's
+        signed apt repository; S3 -> the AWS CLI copied from the pinned staging image.
+
+        Fixed, trusted text for the pinned pipeline base: it takes no user text, credentials, bucket or
+        deployment setting, and has no side effects. Ends with a newline.
+        """
+        raise NotImplementedError
+
     def input_mount_spec(
         self, *, name: str, bucket: str, mount_path: str, key_prefix: str = ""
     ) -> tuple[dict, dict, dict]:
