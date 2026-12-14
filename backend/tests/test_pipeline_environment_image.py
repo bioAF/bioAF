@@ -602,3 +602,15 @@ def test_a_missing_or_altered_reference_file_fails_the_run(images, stores, refer
         if expected is not None:
             assert result.exit_code == expected, result.output
         assert "reference-consumption.tsv" not in stores.objects(backend, prefix)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(
+    "entrypoint,status",
+    [("exec sh -c 'printf x > /outputs/a.txt'", 0), ("trap 'true' EXIT; printf x > /outputs/a.txt; exit 3", 3)],
+    ids=["exec", "own-exit-trap"],
+)
+def test_an_entrypoint_cannot_bypass_the_save(images, stores, backend, entrypoint, status):
+    result, prefix = stores.run(images[backend], backend, entrypoint)
+    assert result.exit_code == status, result.output
+    assert stores.objects(backend, prefix) == {"a.txt": b"x"}

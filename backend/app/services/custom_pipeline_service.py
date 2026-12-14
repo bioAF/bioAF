@@ -1195,7 +1195,10 @@ class CustomPipelineService:
         )
         # The trap body is one quoted word: the copy's own quoting cannot end it early.
         trap = f"trap {shell_word(body)} EXIT"
-        return "#!/bin/sh\nset -e\n" + trap + "\n" + entrypoint_command
+        # The entrypoint runs in a subshell, so an `exec` or an EXIT trap of its own cannot replace
+        # the shell or trap that saves /outputs. Its exit status is the subshell's, which `set -e`
+        # (or the end of the script) hands to the trap unchanged.
+        return "#!/bin/sh\nset -e\n" + trap + "\n(\n" + entrypoint_command + "\n)\n"
 
     @staticmethod
     async def _fetch_ssh_private_key(session: AsyncSession, user_id: int) -> str | None:
