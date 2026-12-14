@@ -67,9 +67,10 @@ its standard input is empty and SIGINT is ignored for it (Kubernetes sends TERM,
 
 ## An uncertain build submission
 
-`Build failed to start` means bioAF could not confirm the build. The version stays **draft** and
-records no build. Before the submission the backend logs `Submitting image build for environment
-version <id> from <archive> to <image>`:
+`Build failed to start` means bioAF could not confirm the build. Nothing about it is recorded: the
+version keeps the status it had before the request (**draft** for a first build; **failed**, with the
+earlier build's ID, for a retry) and can be built again. Before the submission the backend logs
+`Submitting image build for environment version <id> from <archive> to <image>`:
 
 1. Find that line for the version in the backend log.
 2. Look for a build of that archive in the provider's history (Cloud Build: builds whose source is
