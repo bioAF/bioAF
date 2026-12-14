@@ -1,7 +1,7 @@
 # Pinned for reproducibility (postmortem of build 28b547ac: floating :latest left
 # R 4.1.2 too old for current packages). Bump these ARGs deliberately; never float
 # to :latest. After changing a pin, validate with a Cloud Build, then lock results.
-FROM quay.io/jupyter/scipy-notebook:2026-12-07@sha256:f0e5673fea90aeef9e25b8740bca9966cc9e773eed171ff5c4bb27c4eb640f21
+FROM quay.io/jupyter/scipy-notebook:2026-12-14@sha256:b3c10962478a8f68171b20580828397181f4a3f8fae945d5c94f9f1eb9ac1b01
 
 USER root
 
