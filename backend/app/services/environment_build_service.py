@@ -343,26 +343,17 @@ def _get_vm_image_uri(project_id: str, env_name: str, version_number: int, build
     return f"projects/{project_id}/global/images/{name}"
 
 
-# Template for wrapping a conda environment.yml in a Dockerfile.
+# Template for wrapping a conda environment.yml in a Dockerfile (pipeline Environments).
 #
-# The cloud SDK / CLI is installed at the OS layer (parallel to how GCE work-node
-# base images already carry it) so the pipeline entrypoint trap can sync
-# /outputs/ to the results bucket without depending on whatever the user puts in
-# their conda env. Without the CLI in the container, the output-sync trap (which
-# shells out to the storage adapter's copy command) silently no-ops.
+# ``{storage_runtime_layer}`` is the storage adapter's ``pipeline_runtime_layer()``: the backend's CLI,
+# installed at the OS layer outside the user's conda environment, so the Job's EXIT trap can save
+# /outputs/ to the results bucket whatever the user's environment contains. Without that CLI the
+# trap's copy command fails: the wrapper prints its copy diagnostic and the run fails (exit 1 when the
+# command itself succeeded), with nothing saved.
 CONDA_DOCKERFILE_TEMPLATE = """\
 FROM continuumio/miniconda3:26.7.1-1@sha256:eca594d684f495c1a02beff33a9fab53aec8c5830eaf431bb149912dc6c9e4c1
 
-RUN apt-get update && \\
-    apt-get install -y --no-install-recommends curl gnupg ca-certificates apt-transport-https && \\
-    curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \\
-      | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg && \\
-    echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \\
-      > /etc/apt/sources.list.d/google-cloud-sdk.list && \\
-    apt-get update && \\
-    apt-get install -y --no-install-recommends google-cloud-cli && \\
-    apt-get clean && rm -rf /var/lib/apt/lists/*
-
+{storage_runtime_layer}
 COPY environment.yml /tmp/environment.yml
 RUN conda env create -f /tmp/environment.yml && \\
     conda clean -afy
@@ -453,11 +444,15 @@ ENV PATH=/opt/conda/envs/{env_name}/bin:$PATH
 
 
 def _build_conda_dockerfile(
-    definition_content: str, env_name: str, environment_type: str = "pipeline"
+    definition_content: str,
+    env_name: str,
+    environment_type: str = "pipeline",
+    storage_runtime_layer: str | None = None,
 ) -> tuple[str, str]:
     """Generate a Dockerfile from a conda environment.yml.
 
-    Notebook environments use the notebook runtime contract; pipelines keep the generic builder.
+    Notebook environments use the notebook runtime contract; pipelines keep the generic builder, with
+    ``storage_runtime_layer`` (default: the selected storage adapter's ``pipeline_runtime_layer()``).
     Returns (dockerfile_content, environment_yml_content).
     """
     import yaml
@@ -469,7 +464,14 @@ def _build_conda_dockerfile(
     conda_env_name = data.get("name", "base") if data else "base"
 
     if environment_type != "notebook":
-        return CONDA_DOCKERFILE_TEMPLATE.format(env_name=conda_env_name), definition_content
+        if storage_runtime_layer is None:
+            from app.adapters.registry import get_storage_adapter
+
+            storage_runtime_layer = get_storage_adapter().pipeline_runtime_layer()
+        dockerfile = CONDA_DOCKERFILE_TEMPLATE.format(
+            env_name=conda_env_name, storage_runtime_layer=storage_runtime_layer
+        )
+        return dockerfile, definition_content
     has_r = notebook_runtime.conda_has_r(definition_content)
     prefix = f"/opt/conda/envs/{conda_env_name}"
     dockerfile = (
@@ -500,7 +502,10 @@ async def _upload_version_build_context(
         add_check_script(tar)
         if version.definition_format == "conda":
             dockerfile_content, env_yml = _build_conda_dockerfile(
-                version.definition_content, env_name, environment_type
+                version.definition_content,
+                env_name,
+                environment_type,
+                storage_runtime_layer=get_storage_adapter().pipeline_runtime_layer(),
             )
             # Add Dockerfile
             df_bytes = dockerfile_content.encode()
