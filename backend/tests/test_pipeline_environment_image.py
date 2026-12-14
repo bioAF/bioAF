@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -463,3 +464,34 @@ def test_input_staging_copies_files_and_stops_at_the_first_failure(stores, backe
     bad = stores.shell(image, f"mkdir -p /data && {{ {failing}; }}; rc=$?; ls /data; exit $rc", backend=backend)
     assert bad.exit_code != 0, bad.output
     assert "after.txt" not in bad.output
+
+
+# -- conda names are data -------------------------------------------------------------------------------------
+
+INJECTING_NAMES = [
+    'qa"]\nRUN\techo\tINJECTED-BY-NAME\n#',
+    'qa"]\nRUN\techo\tINJECTED-BY-NAME\n#"',
+    "qa\nRUN\techo\tINJECTED-BY-NAME\n#",
+]
+
+
+@pytest.mark.parametrize("name", INJECTING_NAMES, ids=["closing-json", "balanced-quote", "bare-newline"])
+def test_a_conda_name_cannot_add_a_build_step(tmp_path, name):
+    """The name reaches the Dockerfile's SHELL (JSON) and ENV lines. Conda accepts quotes, tabs and
+    line breaks in a name, but no name parses as both, so an injected line never runs: the build
+    fails before its first step."""
+    from app.services.environment_build_service import _build_conda_dockerfile
+
+    definition = f"name: {json.dumps(name)}\nchannels:\n  - conda-forge\ndependencies: []\n"
+    with patch("app.adapters.registry.get_storage_adapter", return_value=_adapter("s3")):
+        dockerfile, yml = _build_conda_dockerfile(definition, "QA Env")
+    (tmp_path / "Dockerfile").write_text(dockerfile)
+    (tmp_path / "environment.yml").write_text(yml)
+    proc = _docker(
+        "buildx", "build", "--platform", PLATFORM, "--progress", "plain", "--no-cache", str(tmp_path), check=False
+    )  # fmt: skip
+    assert proc.returncode != 0
+    log = proc.stdout + proc.stderr
+    # No build step started at all (BuildKit logs each as "#N [stage-0 i/n] ..."), so no injected one did.
+    steps = [line for line in log.splitlines() if re.match(r"#\d+ \[(?:\S+ )?\d+/\d+\]", line)]
+    assert steps == [], steps
