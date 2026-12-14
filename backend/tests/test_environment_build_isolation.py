@@ -710,3 +710,123 @@ async def test_a_version_left_building_without_a_build_id_is_released_for_retry(
         for p in reversed(patches):
             p.stop()
     assert version.status == "building" and version.build_id
+
+
+# -- bounded locks and provider calls (step 08 review, P2) ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_second_build_request_is_refused_at_once_not_queued_behind_the_first(
+    session, admin_user, cloud, db_engine
+):
+    import asyncio
+    import time
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.adapters.image_build import get_image_build_provider
+    from app.exceptions import StateError
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    org, user = admin_user.organization_id, admin_user.id
+    env, version = await _pipeline_env(session, org, user, "Nowait Env", "nw")
+    await session.commit()
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    builder = type(get_image_build_provider())
+    real_submit = builder.submit_build
+    submitting = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def slow_submit(self, *a, **k):
+        loop.call_soon_threadsafe(submitting.set)
+        time.sleep(2)
+        return real_submit(self, *a, **k)
+
+    async def first():
+        async with factory() as own:
+            await EnvironmentBuildService.build_version(own, org, user, env.id, version.id)
+            await own.commit()
+
+    async def second() -> float:
+        await submitting.wait()
+        started = time.monotonic()
+        async with factory() as own:
+            with pytest.raises(StateError):
+                await EnvironmentBuildService.build_version(own, org, user, env.id, version.id)
+        return time.monotonic() - started
+
+    try:
+        with patch.object(builder, "submit_build", slow_submit):
+            _, waited = await asyncio.gather(first(), second())
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert waited < 1.0, waited
+    assert len(cloud.submissions) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_poller_skips_a_version_whose_build_is_being_started(session, admin_user, cloud, db_engine):
+    from sqlalchemy import select as sa_select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Locked Env", "lk")
+    version.status, version.build_id = "building", "build-1"
+    await session.commit()
+    patches = cloud.patches()
+    patches.append(patch("app.services.notebook_image_service.check_build_status", AsyncMock(return_value="SUCCESS")))
+    for p in patches:
+        p.start()
+    try:
+        async with factory() as holder:
+            await holder.execute(
+                sa_select(EnvironmentVersion).where(EnvironmentVersion.id == version.id).with_for_update()
+            )
+            async with factory() as poller:
+                import asyncio
+
+                changed = await asyncio.wait_for(EnvironmentBuildService.poll_in_progress_builds(poller), 5)
+                await poller.rollback()
+            await holder.rollback()
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert changed == 0
+
+
+def test_provider_requests_carry_explicit_timeouts():
+    from unittest.mock import MagicMock as Mock
+
+    from app.adapters.image_build import aws as build_aws
+    from app.adapters.image_build import gcp as build_gcp
+    from app.adapters.image_registry import aws as registry_aws
+
+    seen = {}
+
+    def urlopen(req, timeout=None):
+        seen["timeout"] = timeout
+        response = Mock()
+        response.__enter__ = lambda s: s
+        response.__exit__ = lambda *a: False
+        response.read.return_value = b"{}"
+        return response
+
+    provider = Mock()
+    provider.bearer_token.return_value = "t"
+    with (
+        patch("urllib.request.urlopen", urlopen),
+        patch("app.adapters.credentials.get_google_credentials_provider", return_value=provider),
+    ):
+        build_gcp.authorized_request(None, "GET", "https://cloudbuild.googleapis.com/v1/x")
+    assert seen["timeout"] and seen["timeout"] <= 60
+    made = []
+    with patch("boto3.client", side_effect=lambda service, **kw: made.append(kw["config"])):
+        build_aws.CodeBuildImageBuildProvider()._client("us-west-1")
+        registry_aws.EcrImageRegistryProvider()._client("us-west-1")
+    assert len(made) == 2
+    for config in made:
+        assert config.connect_timeout <= 30 and config.read_timeout <= 60
+        assert config.retries["total_max_attempts"] <= 5

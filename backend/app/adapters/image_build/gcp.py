@@ -53,6 +53,11 @@ def work_node_build_zone(region: str) -> str:
     return random.choice(preferred)
 
 
+# One Google REST call (Cloud Build, Artifact Registry): bounded so no caller, or lock a caller holds,
+# waits on an unresponsive endpoint.
+GCP_REQUEST_TIMEOUT_SECONDS = 30
+
+
 def authorized_request(credentials: Any, method: str, url: str, body: dict | None = None) -> dict:
     """Make an authenticated HTTP request to a GCP REST API.
 
@@ -76,7 +81,7 @@ def authorized_request(credentials: Any, method: str, url: str, body: dict | Non
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
 
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=GCP_REQUEST_TIMEOUT_SECONDS) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         error_body = e.read().decode() if e.fp else ""

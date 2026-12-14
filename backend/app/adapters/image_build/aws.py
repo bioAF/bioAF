@@ -138,7 +138,11 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         """Construct the boto3 CodeBuild client (lazy import; ambient creds)."""
         import boto3
 
-        return boto3.client("codebuild", region_name=region or None)
+        from botocore.config import Config
+
+        # Bounded so no caller, or lock a caller holds, waits on an unresponsive endpoint.
+        bounded = Config(connect_timeout=10, read_timeout=30, retries={"mode": "standard", "total_max_attempts": 3})
+        return boto3.client("codebuild", region_name=region or None, config=bounded)
 
     def submit_build(
         self,

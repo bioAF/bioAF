@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.image_build import get_image_build_provider
@@ -693,10 +694,13 @@ async def _still_current(session: AsyncSession, version: EnvironmentVersion, bui
         await session.execute(
             select(EnvironmentVersion.status, EnvironmentVersion.build_id)
             .where(EnvironmentVersion.id == version.id)
-            .with_for_update()
+            # A locked row is a build being started: leave it to the next poll instead of waiting.
+            .with_for_update(skip_locked=True)
         )
     ).one_or_none()
-    if current is None or current.status != "building" or current.build_id != build_id:
+    if current is None:
+        return False
+    if current.status != "building" or current.build_id != build_id:
         logger.warning(
             "Ignoring the result of build %s for environment version %d: the version now records %s (%s)",
             build_id,
@@ -706,6 +710,10 @@ async def _still_current(session: AsyncSession, version: EnvironmentVersion, bui
         )
         return False
     return True
+
+
+# PostgreSQL lock_not_available, raised by SELECT ... FOR UPDATE NOWAIT on a locked row.
+_LOCK_NOT_AVAILABLE = "55P03"
 
 
 def _require_build_id(build_id: str | None, version: EnvironmentVersion) -> None:
@@ -763,16 +771,23 @@ class EnvironmentBuildService:
             raise NotFoundError("Environment not found")
 
         # Locked until the caller commits, so two requests to build the same version are admitted one
-        # at a time: the second sees "building" and is refused instead of submitting a second build.
-        ver_result = await session.execute(
-            select(EnvironmentVersion)
-            .where(
-                EnvironmentVersion.id == version_id,
-                EnvironmentVersion.environment_id == environment_id,
+        # at a time. NOWAIT: a second request while the first is starting its build is refused at once
+        # rather than held behind the first one's provider calls.
+        try:
+            ver_result = await session.execute(
+                select(EnvironmentVersion)
+                .where(
+                    EnvironmentVersion.id == version_id,
+                    EnvironmentVersion.environment_id == environment_id,
+                )
+                .with_for_update(nowait=True)
+                .execution_options(populate_existing=True)
             )
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
+                raise
+            await session.rollback()
+            raise StateError("A build of this version is already being started") from exc
         version = ver_result.scalar_one_or_none()
         if not version:
             raise NotFoundError("Version not found")

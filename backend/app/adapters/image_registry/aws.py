@@ -32,7 +32,11 @@ class EcrImageRegistryProvider(ImageRegistryProvider):
         """
         import boto3
 
-        return boto3.client("ecr", region_name=region or None)
+        from botocore.config import Config
+
+        # Bounded so no caller, or lock a caller holds, waits on an unresponsive endpoint.
+        bounded = Config(connect_timeout=10, read_timeout=30, retries={"mode": "standard", "total_max_attempts": 3})
+        return boto3.client("ecr", region_name=region or None, config=bounded)
 
     def environment_image_name(self, name: str) -> str:
         # The CodeBuild role may push only to bioaf-* repositories; a bare user name would 403.
