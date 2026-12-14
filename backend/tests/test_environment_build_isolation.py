@@ -627,3 +627,38 @@ async def test_a_failed_commit_after_submission_leaves_a_retryable_draft(
     async with async_sessionmaker(db_engine, expire_on_commit=False)() as check:
         row = await check.get(EnvironmentVersion, version.id)
         assert (row.status, row.image_uri) == ("building", second.image_uri)
+
+
+# -- name length (step 08 review, P2) ------------------------------------------------------------------------
+
+# Docker refuses a repository path (the reference without the registry host and tag) over 255
+# characters. These are the longest names that fit before step 08 on each test installation:
+# "bioaf-test/bioaf-images/" + 231 on GCP, "bioaf-env-" + 245 on AWS.
+LONGEST_EARLIER_NAME = {"gcp": 231, "aws": 245}
+
+
+@pytest.mark.parametrize("extra", [0, 40])
+@pytest.mark.asyncio
+async def test_a_long_environment_name_still_builds_to_a_valid_unique_image(session, admin_user, cloud, extra):
+    # Environment.name holds at most 255 characters: the longest name a user can create.
+    length = min(LONGEST_EARLIER_NAME[cloud.name] + extra, 255)
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "n" * length, "long")
+    other, other_version = await _pipeline_env(
+        session, admin_user.organization_id, admin_user.id, "n" * (length - 1) + "m", "long2"
+    )
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    try:
+        await _build(session, admin_user.organization_id, admin_user.id, env, version)
+        await _build(session, admin_user.organization_id, admin_user.id, other, other_version)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    for submission, owner in zip(cloud.submissions, (env, other)):
+        repository = submission.image_uri.rsplit(":", 1)[0].split("/", 1)[1]
+        assert len(repository) <= 255, (len(repository), repository)
+        assert f"org{admin_user.organization_id}-env{owner.id}-" in repository
+    assert cloud.submissions[0].image_uri.rsplit(":", 1)[0] != cloud.submissions[1].image_uri.rsplit(":", 1)[0]
+    if cloud.name == "aws":
+        assert all(len(r) <= 255 for r in cloud.repositories)
