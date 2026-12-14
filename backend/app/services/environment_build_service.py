@@ -799,6 +799,11 @@ class EnvironmentBuildService:
         if platform.cloud_provider != "aws" and not build_sa:
             build_sa = getattr(credentials, "service_account_email", None)
 
+        # Logged before submitting: if the provider's reply is lost, or this request's commit fails,
+        # the build may still run, and this line is how an operator finds it in the provider's history.
+        logger.info(
+            "Submitting image build for environment version %d from %s to %s", version.id, context_uri, image_uri
+        )
         build_id = await asyncio.to_thread(
             get_image_build_provider().submit_build,
             credentials,

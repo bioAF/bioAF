@@ -554,3 +554,76 @@ async def test_a_slow_status_read_does_not_block_the_event_loop(session, admin_u
         for p in reversed(patches):
             p.stop()
     assert ticks >= 20, ticks
+
+
+# -- uncertain submission outcomes (step 08 review, P2) ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_lost_submission_reply_leaves_the_version_retryable_without_reuse(session, admin_user, cloud, caplog):
+    """The provider accepted the build but its reply was lost: the version stays draft (bioAF cannot
+    know), the attempt is logged so an operator can find the provider's build, and a retry gets its
+    own archive and image tag, so the orphaned build can never be taken for the retry's."""
+    import logging
+
+    from app.adapters.image_build import get_image_build_provider
+
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Lost Env", "lost")
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    builder = type(get_image_build_provider())
+    real_submit = builder.submit_build
+
+    def accepted_then_lost(self, *a, **k):
+        real_submit(self, *a, **k)  # the provider has the build
+        raise TimeoutError("reply lost")
+
+    try:
+        with caplog.at_level(logging.INFO, logger="bioaf.environment_build"):
+            with patch.object(builder, "submit_build", accepted_then_lost), pytest.raises(TimeoutError):
+                await _build(session, admin_user.organization_id, admin_user.id, env, version)
+        await session.refresh(version)
+        assert (version.status, version.build_id, version.image_uri) == ("draft", None, None)
+        orphan = cloud.submissions[0]
+        assert any(orphan.context_uri in r.getMessage() and orphan.image_uri in r.getMessage() for r in caplog.records)
+        await _build(session, admin_user.organization_id, admin_user.id, env, version)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    retry = cloud.submissions[1]
+    assert retry.context_uri != orphan.context_uri and retry.image_uri != orphan.image_uri
+    assert version.image_uri == retry.image_uri
+
+
+@pytest.mark.asyncio
+async def test_a_failed_commit_after_submission_leaves_a_retryable_draft(
+    client, session, admin_user, admin_token, cloud, db_engine
+):
+    """The build was submitted, then the request's commit failed: the client gets the plain message,
+    nothing is recorded, and Build again submits a separate attempt."""
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    env, version = await _pipeline_env(session, admin_user.organization_id, admin_user.id, "Commit Env", "commit")
+    await session.commit()
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    url = f"/api/v1/environments/{env.id}/versions/{version.id}/build"
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    try:
+        with patch.object(AsyncSession, "commit", AsyncMock(side_effect=ConnectionError("commit lost"))):
+            failed = await client.post(url, headers=headers)
+        retried = await client.post(url, headers=headers)
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    assert failed.status_code == 500
+    assert "commit lost" not in failed.text
+    assert retried.status_code == 200, retried.text
+    assert len(cloud.submissions) == 2
+    first, second = cloud.submissions
+    assert first.context_uri != second.context_uri and first.image_uri != second.image_uri
+    async with async_sessionmaker(db_engine, expire_on_commit=False)() as check:
+        row = await check.get(EnvironmentVersion, version.id)
+        assert (row.status, row.image_uri) == ("building", second.image_uri)

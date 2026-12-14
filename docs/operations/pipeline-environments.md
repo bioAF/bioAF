@@ -23,17 +23,20 @@ rules hold on GCP and AWS:
   fails. Rebuild the version (Pipeline Templates, **Rebuild**), then select the rebuilt version in
   each Custom Pipeline that uses it. Nothing is rebuilt automatically. GCP images are built from the
   same Dockerfile as before.
-- **New Environment images carry their Organization and Environment IDs in their names**, for example
-  `bioaf-images/org3-env12-qa-env:v1.2` on GCP and `bioaf-env-org3-env12-qa-env:v1.2` on AWS. Two
-  Environments that share a name (in different Organizations, or `QA Env` and `qa_env` in one) can
-  no longer build to the same image. Versions built earlier keep the image URI recorded when they
-  were built, and launches and reproductions use that recorded URI.
+- **New Environment images carry their Organization and Environment IDs in their names and the build
+  attempt in their tags**, for example `bioaf-images/org3-env12-qa-env:v1.2-<attempt ID>` on GCP and
+  `bioaf-env-org3-env12-qa-env:v1.2-<attempt ID>` on AWS. No two builds share an image: not two
+  Environments with the same name, not concurrent or retried builds, and not an older Environment
+  whose own name happens to look like a new one (`org3-env12-qa-env`, whose images are tagged
+  `v<version>.<build>` only). Versions built earlier keep the image URI recorded when they were
+  built, and launches and reproductions use that recorded URI.
 - **Each build reads its own source archive**, uploaded to
   `builds/environments/<org>/<environment>/<version>/v<version>.<build>/<attempt>/source.tar.gz` in the
   working bucket. Archives are kept (they are small); a build already queued at upgrade time still
   reads its old `builds/<name>/v<version>/source.tar.gz`. Delete old archives only for builds that
   have finished.
-- **EKS Jobs never receive a Google key.** On an EKS cluster the Job is bound only to the
+- **EKS Jobs never receive a Google key**, and the pipeline compute adapter no longer reads or
+  decrypts a stored one on EKS. On an EKS cluster the Job is bound only to the
   `pipeline_runner_role_arn` IRSA role. A `bioaf-gcs-sa-key` Secret left in the `bioaf-pipelines`
   namespace by an earlier configuration is no longer read or mounted, and bioAF does not delete it.
   Remove it when convenient: `kubectl -n bioaf-pipelines delete secret bioaf-gcs-sa-key`.
@@ -47,14 +50,35 @@ No new permissions, Terraform changes or schema migrations are needed.
 | What you see | Where it failed | What to do |
 | --- | --- | --- |
 | Build status **failed** | Image build (Cloud Build or CodeBuild) | Open the build logs from the version. A missing or failing `aws --version` step means the pinned AWS CLI could not run on the base; report it. |
-| `Build failed to start` | Before the build was submitted | Read the backend log line for that Environment Version (registry, builder or working bucket access). |
+| `Build failed to start` | Submission, or recording it | The build may or may not be running: the provider can accept it and its reply be lost, or bioAF's own save can fail afterwards. See [an uncertain build submission](#an-uncertain-build-submission). |
 | Run failed, `submission_failed` | Job submission | On EKS check the log for `PipelineRunnerIdentityError`: the `pipeline_runner_role_arn` deployment output is missing, or the `bioaf-pipeline-runner` service account's `eks.amazonaws.com/role-arn` annotation could not be corrected. Re-run the compute deployment, or let the backend patch service accounts in `bioaf-pipelines`. Check for a Job labeled with the run before launching again. |
 | Pod `Init:Error` on `stage-inputs` | Input copy | The command never started. Check that the runner identity can read the input File. |
 | `aws: not found` or `gcloud: not found` in the pod log | Old image | Rebuild the Environment Version (above). |
 | `pipeline outputs could not be copied` | Output save | Check that the runner identity can write the results bucket. Files saved before the failure stay in the run's location and are registered; the rest are lost when the pod is removed (one hour after the Job finishes), so capture the pod's `/outputs` first if you need them. |
 
-A command that is cancelled or killed (out of memory, node loss) cannot be relied on to save: the
-EXIT trap does not run on a forced kill.
+Cancelling a run stops its pod: Kubernetes sends TERM to the Job's main process, which passes it
+to the pipeline program, waits for the program's own shutdown handling, then saves `/outputs`. A
+program that does not exit within the pod's grace period, or that is killed (out of memory, node
+loss), cannot be relied on to save. The program runs as a background job of the wrapper shell, so
+its standard input is empty and SIGINT is ignored for it (Kubernetes sends TERM, not INT).
+
+## An uncertain build submission
+
+`Build failed to start` means bioAF could not confirm the build. The version stays **draft** and
+records no build. Before the submission the backend logs `Submitting image build for environment
+version <id> from <archive> to <image>`:
+
+1. Find that line for the version in the backend log.
+2. Look for a build of that archive in the provider's history (Cloud Build: builds whose source is
+   that object; CodeBuild: builds of the image-build project whose `CONTEXT_URI` is that URI).
+3. Retrying with **Build** is safe for the images either way: every attempt has its own archive
+   and image tag (`v<version>.<build>-<attempt ID>`), so a build that did run can never be taken for
+   the retry's or overwrite it. It only costs a second build; cancel the orphaned one in the
+   provider if it is still running. Its image is never recorded on a version.
+
+Two requests to build the same version are admitted one at a time; the second is refused while the
+first is building. The build poller applies a provider result only while the version still records
+that build, so a late result for an earlier attempt changes nothing.
 
 ## Rolling back
 
