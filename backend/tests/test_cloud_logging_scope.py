@@ -80,3 +80,54 @@ def test_the_read_is_bounded_in_time(monkeypatch):
     monkeypatch.setattr(kubernetes, "CLOUD_LOGGING_DEADLINE_SECONDS", 0.0)
     result, _, _ = _read(CFG, _entries("line one", "line two"))
     assert result is None
+
+
+UID = "0f8b2c1e-7d3a-4b5e-9c6f-123456789abc"
+
+
+def test_a_run_with_a_recorded_uid_reads_only_its_own_launchs_entries():
+    provider = KubernetesComputeProvider()
+    provider._cluster_config = dict(CFG)
+    client = MagicMock()
+    client.list_entries.return_value = _entries("mine")
+    with (
+        patch("google.cloud.logging.Client", return_value=client),
+        patch("app.adapters.compute.kubernetes._load_gcp_credentials", return_value=MagicMock()),
+    ):
+        assert provider._read_cloud_logging(JOB, job_uid=UID) == "mine"
+    query = client.list_entries.call_args.kwargs["filter_"]
+    assert f'labels."k8s-pod/controller-uid"="{UID}"' in query
+    assert f'labels."k8s-pod/batch_kubernetes_io/controller-uid"="{UID}"' in query
+
+
+def test_a_run_from_before_uids_keeps_the_name_scoped_query():
+    """Owner decision (2026-12-14): older runs keep Cloud Logging, scoped by cluster and Job name."""
+    result, client, _ = _read(CFG, _entries("older run"))
+    assert result == "older run"
+    assert "controller-uid" not in client.list_entries.call_args.kwargs["filter_"]
+
+
+@pytest.mark.asyncio
+async def test_the_deadline_bounds_the_whole_call_including_a_slow_first_page(monkeypatch):
+    import asyncio
+    import time
+
+    monkeypatch.setattr(kubernetes, "CLOUD_LOGGING_DEADLINE_SECONDS", 0.05)
+    provider = KubernetesComputeProvider()
+    provider._cluster_config = dict(CFG)
+
+    def slow_pages(**_kw):
+        time.sleep(0.5)  # the first page takes far longer than the budget
+        yield MagicMock(payload="late line")
+
+    client = MagicMock()
+    client.list_entries.side_effect = slow_pages
+    with (
+        patch("google.cloud.logging.Client", return_value=client),
+        patch("app.adapters.compute.kubernetes._load_gcp_credentials", return_value=MagicMock()),
+    ):
+        started = asyncio.get_running_loop().time()
+        result = await provider._cloud_logging(JOB, "bioaf-pipelines", UID)
+        elapsed = asyncio.get_running_loop().time() - started
+    assert result is None
+    assert elapsed < 0.4

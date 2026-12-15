@@ -2217,7 +2217,7 @@ class KubernetesComputeProvider(ComputeProvider):
             if logs is not None:
                 return logs
 
-        cloud_logs = await asyncio.to_thread(self._read_cloud_logging, job_id, namespace)
+        cloud_logs = await self._cloud_logging(job_id, namespace, job_uid)
         if cloud_logs:
             return cloud_logs
 
@@ -2307,7 +2307,24 @@ class KubernetesComputeProvider(ComputeProvider):
         report = await self._read_retained(report_key, job_id)
         return report.text if report.usable and report.text is not None else ""
 
-    def _read_cloud_logging(self, job_id: str, namespace: str = "bioaf-pipelines") -> str | None:
+    async def _cloud_logging(self, job_id: str, namespace: str, job_uid: str | None) -> str | None:
+        """The Cloud Logging read, bounded as a whole: past the deadline the run page falls back.
+
+        The blocking client runs in a worker thread; the wait for it (every page, including the
+        first) is bounded here. A thread still waiting on the provider is abandoned, not trusted.
+        """
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._read_cloud_logging, job_id, namespace, job_uid),
+                timeout=CLOUD_LOGGING_DEADLINE_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Cloud Logging for job %s did not answer in time; not used", job_id)
+            return None
+
+    def _read_cloud_logging(
+        self, job_id: str, namespace: str = "bioaf-pipelines", job_uid: str | None = None
+    ) -> str | None:
         """Read the head pod's log from GKE Cloud Logging (GKE only; blocking, run off the loop).
 
         Selected by the resolved cluster backend, never by the presence of a project ID. The query
@@ -2345,7 +2362,16 @@ class KubernetesComputeProvider(ComputeProvider):
                 f'resource.labels.container_name="pipeline" '
                 f'resource.labels.namespace_name="{namespace}" '
                 f'labels."k8s-pod/job-name"="{job_id}" '
-                f'timestamp>="{since.strftime("%Y-%m-%dT%H:%M:%SZ")}"'
+                # A run with a recorded Job UID reads only its own launch's pods (the Job controller
+                # labels them with its UID); a run from before UIDs were recorded keeps the
+                # name-scoped query (owner decision, 2026-12-14).
+                + (
+                    f'(labels."k8s-pod/controller-uid"="{job_uid}" OR '
+                    f'labels."k8s-pod/batch_kubernetes_io/controller-uid"="{job_uid}") '
+                    if job_uid
+                    else ""
+                )
+                + f'timestamp>="{since.strftime("%Y-%m-%dT%H:%M:%SZ")}"'
             )
 
             entries = log_client.list_entries(
