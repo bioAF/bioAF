@@ -282,15 +282,19 @@ async def test_a_destination_changed_after_a_proven_move_stays_unready(
     assert (await _retry(session, trace)).ready_at is None
 
 
-async def test_reusing_a_copy_left_by_an_interrupted_move_is_rechecked(
-    client, admin_token, session, run, cloud, monkeypatch, admin_user
+@pytest.mark.parametrize("leftover", ["other-bytes", "same-bytes-no-md5"])
+async def test_an_interrupted_moves_copy_never_costs_the_original(
+    client, admin_token, session, run, cloud, monkeypatch, admin_user, leftover
 ):
-    """A destination already holding this File's copy (an earlier, interrupted move) is reused only as
-    a proven copy when its bytes match the source (native MD5); a different same-size object is not."""
+    """Eighth review, finding 2. A destination already holding this File's tagged copy (an earlier,
+    interrupted move) is adopted only when its bytes provably match the source (native MD5).
+    Otherwise exactly that leftover is removed and a fresh copy pinned to the source is made, so the
+    original is never cleaned up in favour of an unproven copy and the File keeps correct bytes."""
     from app.services.file_organization import FileOrganizationService
 
     adapter, fake = cloud
     trace = await _unready_trace(session, run, cloud, monkeypatch, _timed_out)
+    source_uri = trace.storage_uri
     other = Experiment(organization_id=admin_user.organization_id, name="Interrupted", status="processing")
     session.add(other)
     await session.commit()
@@ -299,10 +303,34 @@ async def test_reusing_a_copy_left_by_an_interrupted_move_is_rechecked(
     )
     bucket, key = adapter.parse_uri(destination)
     owner = FileOrganizationService._owner_metadata(trace.uuid, trace.organization_id)
-    fake.put(bucket, key, b"task_id\tname\tstatus\n1\tA\tFAILED___\n", metadata=owner)  # same size, other bytes
+    data = TRACE_ORIGINAL if leftover == "same-bytes-no-md5" else b"task_id\tname\tstatus\n1\tA\tFAILED___\n"
+    fake.put(bucket, key, data, metadata=owner)
+    if leftover == "same-bytes-no-md5":
+        # A composite (GCS) or multipart (S3) object has no trustworthy native MD5.
+        original_identity = adapter.object_identity
+
+        async def no_md5(uri):
+            ident = await original_identity(uri)
+            return ident.model_copy(update={"native_md5": None}) if uri == destination else ident
+
+        monkeypatch.setattr(adapter, "object_identity", no_md5)
+        original_inspect = adapter.inspect_object
+
+        async def inspect_no_md5(uri):
+            obs = await original_inspect(uri)
+            if uri == destination:
+                obs = obs.model_copy(update={"identity": obs.identity.model_copy(update={"native_md5": None})})
+            return obs
+
+        monkeypatch.setattr(adapter, "inspect_object", inspect_no_md5)
     resp = await client.post(
         f"/api/files/{trace.id}/link", json={"experiment_id": other.id}, headers=_auth(admin_token)
     )
     assert resp.status_code == 200, resp.text
     await session.refresh(trace)
-    assert (await _retry(session, trace)).ready_at is None
+    assert trace.storage_uri == destination
+    assert fake.objects.get((bucket, key)).data == TRACE_ORIGINAL  # a fresh, proven copy of the source
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    assert content.content == TRACE_ORIGINAL
+    assert (await _retry(session, trace)).ready_at is not None
+    assert source_uri != destination
