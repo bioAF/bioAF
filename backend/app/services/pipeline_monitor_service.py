@@ -611,7 +611,7 @@ class PipelineMonitorService:
             return
         try:
             progress = await compute_adapter.get_job_progress(
-                job.job, **({"expected": choice.exact} if choice.exact is not None else {})
+                job.job, **job.artifact_keys(), **({"expected": choice.exact} if choice.exact is not None else {})
             )
         except Exception as e:
             logger.warning("Failed to get job progress for run %d (error_type=%s)", run.id, type(e).__name__)
@@ -1033,7 +1033,7 @@ class PipelineMonitorService:
         try:
             compute_adapter = get_compute_adapter()
             report = await compute_adapter.get_job_report(
-                job.job, **({"expected": choice.exact} if choice.exact is not None else {})
+                job.job, **job.artifact_keys(), **({"expected": choice.exact} if choice.exact is not None else {})
             )
             return _prepare_report_for_iframe(report)
         except Exception as e:

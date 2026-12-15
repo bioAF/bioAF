@@ -9,13 +9,19 @@ and need no new permissions.
 ## What is kept, and where
 
 `<job>` is the run's recorded Kubernetes Job name, for example `bioaf-pipeline-42-1765700000`
-(runs launched before the timestamp suffix existed have names like `bioaf-pipeline-42`).
+(runs launched before the timestamp suffix existed have names like `bioaf-pipeline-42`). Every
+launch from this release also gets its own launch id (`<launch>`, 32 hexadecimal characters,
+recorded with the run as `launch_id`), and its objects are kept under it, so no two launches ever
+share an object, even one that reuses a run number after a database restore. Runs launched earlier
+keep their objects where they are, without the launch id.
 
 | Object in the RAW bucket | Written by | Shown as |
 | --- | --- | --- |
-| `nextflow-traces/<job>/pipeline.log` | bioAF, from the head pod's `pipeline` container, when the run ends or is cancelled | System Logs, once the pod is gone |
-| `nextflow-reports/<job>/report.html` | Nextflow (`-with-report`) | Report tab; registered as the run's `report.html` File |
-| `nextflow-traces/<job>/trace.tsv` | Nextflow (`-with-trace`) | Process progress; registered as the run's `trace.tsv` File |
+| `nextflow-traces/<job>/<launch>/pipeline.log` | bioAF, from the head pod's `pipeline` container, when the run ends or is cancelled | System Logs, once the pod is gone |
+| `nextflow-reports/<job>/<launch>/report.html` | Nextflow (`-with-report`) | Report tab; registered as the run's `report.html` File |
+| `nextflow-traces/<job>/<launch>/trace.tsv` | Nextflow (`-with-trace`) | Process progress; registered as the run's `trace.tsv` File |
+
+For runs launched before launch ids, the same objects sit directly under `<job>/`.
 
 Custom Pipeline reports (`report/report.html` or `report/report.md`) and configured log files are
 saved by the run itself into its own output folder in the results bucket, as before.

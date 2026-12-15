@@ -116,7 +116,13 @@ class ComputeProvider(ABC):
 
     @abstractmethod
     async def cancel_job(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> JobStatus:
         """Cancel a running or queued job. Returns the resulting JobStatus.
 
@@ -125,7 +131,13 @@ class ComputeProvider(ABC):
 
     @abstractmethod
     async def get_job_status(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> JobStatus:
         """Get normalized job status: queued, running, completed, failed, cancelled.
 
@@ -138,7 +150,13 @@ class ComputeProvider(ABC):
 
     @abstractmethod
     async def get_job_logs(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> str:
         """Retrieve stdout/stderr for a job.
 
@@ -192,7 +210,9 @@ class ComputeProvider(ABC):
         """Estimate cost for a job spec."""
 
     @abstractmethod
-    async def get_job_progress(self, job_id: str, *, expected: ObjectIdentity | None = None) -> JobProgress:
+    async def get_job_progress(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> JobProgress:
         """Get normalized progress for a running job (percent_complete + processes).
 
         ``expected`` names the exact retained trace version this launch recorded; a backend then
@@ -227,7 +247,13 @@ class ComputeProvider(ABC):
         raise CapabilityNotSupported("ssh_exec")
 
     async def persist_job_logs(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> bool:
         """Persist job logs to durable storage before the pod is cleaned up.
 
@@ -236,7 +262,9 @@ class ComputeProvider(ABC):
         """
         return False
 
-    async def get_job_report(self, job_id: str, *, expected: ObjectIdentity | None = None) -> str:
+    async def get_job_report(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> str:
         """Return an HTML run report for a job, or '' if the backend has none.
 
         Gated by the ``job_report`` capability. Backends that produce a report

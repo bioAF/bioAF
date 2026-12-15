@@ -565,3 +565,48 @@ async def test_the_adapter_serves_exactly_the_recorded_version(cloud, mode_adapt
     assert await adapter.get_job_report(JOB, expected=recorded) in (REPORT, "")
     other = ObjectIdentity(uri=uri, size_bytes=recorded.size_bytes, version="generation:1")
     assert await adapter.get_job_report(JOB, expected=other) == ""
+
+
+# -- every launch has its own file mappings (owner decision, 2026-12-14) -------------------------
+
+LAUNCH_A = "a" * 32
+LAUNCH_B = "b" * 32
+
+
+async def test_the_launch_records_a_launch_id_and_names_its_destinations_with_it(
+    cloud, mode_adapter_factory, monkeypatch
+):
+    adapter = _adapter(
+        mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud) | {"results_bucket_name": "r"}
+    )
+    from app.adapters.job_specs import NextflowJobSpec
+
+    spec = NextflowJobSpec(
+        run_id=RUN_ID,
+        pipeline_key="nf-core/rnaseq",
+        pipeline_source="nf-core/rnaseq",
+        pipeline_version="3.14.0",
+        parameters={},
+        sample_sheet="sample\n",
+        experiment_id=3,
+    )
+    launch = adapter._resolve_nextflow_launch(spec, JOB, False, False, cloud.storage, launch_id=LAUNCH_A)
+    assert cloud.storage.build_uri(RAW, report_key(JOB, LAUNCH_A)) in launch.command[2]
+    assert cloud.storage.build_uri(RAW, trace_key(JOB, LAUNCH_A)) in launch.command[2]
+
+
+async def test_two_launches_under_one_job_name_never_share_an_object(cloud, mode_adapter_factory, monkeypatch):
+    first_cluster = _Cluster(job=_job(uid="uid-a"), pods=[_pod(f"{JOB}-a", owner_uid="uid-a")], logs=b"launch a")
+    first = _adapter(mode_adapter_factory, monkeypatch, first_cluster, _stale_google(cloud))
+    assert await first.persist_job_logs(JOB, run_id=RUN_ID, job_uid="uid-a", launch_id=LAUNCH_A) is True
+    second_cluster = _Cluster(job=_job(uid="uid-b"), pods=[_pod(f"{JOB}-b", owner_uid="uid-b")], logs=b"launch b")
+    second = _adapter(mode_adapter_factory, monkeypatch, second_cluster, _stale_google(cloud))
+    assert await second.persist_job_logs(JOB, run_id=RUN_ID, job_uid="uid-b", launch_id=LAUNCH_B) is True
+    assert _stored(cloud, pipeline_log_key(JOB, LAUNCH_A)) == b"launch a"
+    assert _stored(cloud, pipeline_log_key(JOB, LAUNCH_B)) == b"launch b"
+    _seed(cloud, report_key(JOB, LAUNCH_A), b"<html>a</html>")
+    _seed(cloud, report_key(JOB, LAUNCH_B), b"<html>b</html>")
+    first_cluster.pods, first_cluster.job = [], None
+    assert await first.get_job_logs(JOB, run_id=RUN_ID, job_uid="uid-a", launch_id=LAUNCH_A) == "launch a"
+    assert await first.get_job_report(JOB, launch_id=LAUNCH_A) == "<html>a</html>"
+    assert await second.get_job_report(JOB, launch_id=LAUNCH_B) == "<html>b</html>"

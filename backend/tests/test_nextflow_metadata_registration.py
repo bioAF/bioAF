@@ -330,3 +330,39 @@ async def test_no_evidence_and_no_collision_shows_the_current_report(session, ru
     fake.put(RAW, report_key(JOB), b"<html>current</html>")
     files = await PipelineOutputService.register_nextflow_metadata(session, run)
     assert [f.filename for f in files] == ["report.html"]
+
+
+# -- launches with their own launch id (owner decision, 2026-12-14) ------------------------------
+
+LAUNCH = "c" * 32
+
+
+async def test_a_launch_registers_only_its_own_launch_keyed_objects(session, run, cloud, admin_user):
+    adapter, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine", "launch_id": LAUNCH}
+    # Another run records the same Job name (a reused run number): no collision for a launch id.
+    session.add(
+        PipelineRun(
+            organization_id=admin_user.organization_id,
+            experiment_id=run.experiment_id,
+            pipeline_name="nf-core/rnaseq",
+            status="completed",
+            compute_job_ref=JOB,
+            k8s_job_name=JOB,
+        )
+    )
+    await session.commit()
+    fake.put(RAW, report_key(JOB), b"<html>the older launch's, name-keyed</html>")
+    fake.put(RAW, report_key(JOB, LAUNCH), b"<html>mine</html>")
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    assert [(f.filename, f.storage_uri) for f in files] == [
+        ("report.html", adapter.build_uri(RAW, report_key(JOB, LAUNCH)))
+    ]
+
+
+async def test_a_malformed_launch_id_reads_and_registers_nothing(session, run, cloud):
+    _, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "launch_id": "../escape"}
+    await session.commit()
+    fake.put(RAW, report_key(JOB), b"<html></html>")
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []

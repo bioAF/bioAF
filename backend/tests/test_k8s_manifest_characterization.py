@@ -11,6 +11,7 @@ Regenerate (only for an intended manifest change): BIOAF_REGEN_K8S_GOLDENS=1 pyt
 
 import copy
 import json
+import uuid
 import os
 from typing import Any
 from pathlib import Path
@@ -25,6 +26,7 @@ from app.adapters.storage.s3 import S3StorageProvider
 from app.settings_contract import ComputeMode
 
 GOLDENS = Path(__file__).parent / "fixtures" / "k8s_manifests"
+FROZEN_LAUNCH_UUID = uuid.UUID("0123456789abcdef0123456789abcdef")
 FROZEN_EPOCH = 1_790_000_000
 
 GCP_CONFIG = {
@@ -202,6 +204,8 @@ async def submit(build, name: str, spec: dict, config: dict, creds: tuple[str, s
         patch.object(provider, "_get_k8s_core_client", return_value=core),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage_adapter),
         patch("app.adapters.compute.kubernetes.time.time", return_value=FROZEN_EPOCH),
+        # Each launch's own id keys its retained diagnostics; frozen here like the launch second.
+        patch("app.adapters.compute.kubernetes.uuid.uuid4", return_value=FROZEN_LAUNCH_UUID),
     ):
         result = await provider._k8s_submit_job(copy.deepcopy(spec))
 

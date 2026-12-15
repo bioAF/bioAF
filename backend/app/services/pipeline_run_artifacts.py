@@ -28,6 +28,7 @@ from app.adapters.registry import get_storage_adapter
 from app.adapters.storage.retained_text import RetainedOutcome, RetainedText, read_retained_text
 from app.exceptions import ConnectionTargetInvalidError
 from app.models.pipeline_run import PipelineRun
+from app.platform.run_diagnostics_layout import valid_launch_id
 from app.platform.run_output_layout import uri_within
 
 logger = logging.getLogger("bioaf.pipeline_run_artifacts")
@@ -40,13 +41,21 @@ class RecordedJob:
     run_id: int
     # The UID Kubernetes gave the Job at launch (recorded by launches from this release on).
     job_uid: str | None = None
+    # This launch's own id, keying its retained diagnostics (launches from this release on).
+    launch_id: str | None = None
 
     def adapter_identity(self) -> dict:
         """The keyword identity the compute adapter verifies the live workload and saved log against."""
         identity: dict = {"run_id": self.run_id, "namespace": self.namespace}
         if self.job_uid:
             identity["job_uid"] = self.job_uid
+        if self.launch_id:
+            identity["launch_id"] = self.launch_id
         return identity
+
+    def artifact_keys(self) -> dict:
+        """The keyword the compute adapter's report and progress reads need for this launch's keys."""
+        return {"launch_id": self.launch_id} if self.launch_id else {}
 
 
 _UID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
@@ -63,11 +72,16 @@ def recorded_job(run: PipelineRun) -> RecordedJob | None:
         return None
     if job is None:
         return None
-    uid = (run.provider_metadata or {}).get("job_uid")
+    meta = run.provider_metadata or {}
+    uid = meta.get("job_uid")
     if uid is not None and (not isinstance(uid, str) or not _UID.match(uid)):
         logger.warning("Run %s has an unusable recorded Job UID; no diagnostic is read", run.id)
         return None
-    return RecordedJob(job=job, namespace=namespace, run_id=run.id, job_uid=uid)
+    launch_id = meta.get("launch_id")
+    if launch_id is not None and not valid_launch_id(launch_id):
+        logger.warning("Run %s has an unusable recorded launch id; no diagnostic is read", run.id)
+        return None
+    return RecordedJob(job=job, namespace=namespace, run_id=run.id, job_uid=uid, launch_id=launch_id)
 
 
 @dataclass(frozen=True)
@@ -142,19 +156,25 @@ async def artifact_evidence(session: AsyncSession, run: PipelineRun, job: Record
     )
 
     refused = ArtifactEvidence(_REFUSED, _REFUSED)
-    others = await session.execute(
-        select(func.count())
-        .select_from(PipelineRun)
-        .where(
-            PipelineRun.id != run.id,
-            or_(
-                PipelineRun.compute_job_ref == job.job,
-                PipelineRun.k8s_job_name == job.job,
-                PipelineRun.provider_metadata["job_name"].astext == job.job,
-            ),
+    # A launch with its own launch id has keys no other launch can share, so another run recording
+    # the same Job name is no collision for it; older launches keep the name-based check.
+    others = (
+        None
+        if job.launch_id
+        else await session.execute(
+            select(func.count())
+            .select_from(PipelineRun)
+            .where(
+                PipelineRun.id != run.id,
+                or_(
+                    PipelineRun.compute_job_ref == job.job,
+                    PipelineRun.k8s_job_name == job.job,
+                    PipelineRun.provider_metadata["job_name"].astext == job.job,
+                ),
+            )
         )
     )
-    if others.scalar_one():
+    if others is not None and others.scalar_one():
         logger.warning(
             "Job name %s is recorded by another run as well as run %s; report and trace refused", job.job, run.id
         )
@@ -164,7 +184,7 @@ async def artifact_evidence(session: AsyncSession, run: PipelineRun, job: Record
     if raw_bucket is None:
         return ArtifactEvidence(_CURRENT, _CURRENT)
     storage = get_storage_adapter()
-    saved_log_uri = storage.build_uri(raw_bucket, pipeline_log_key(job.job))
+    saved_log_uri = storage.build_uri(raw_bucket, pipeline_log_key(job.job, job.launch_id))
     try:
         observed = await storage.inspect_object(saved_log_uri)
     except StorageObjectNotFound:
@@ -183,8 +203,8 @@ async def artifact_evidence(session: AsyncSession, run: PipelineRun, job: Record
         logger.warning("Job name %s was used by another launch than run %s; report and trace refused", job.job, run.id)
         return refused
     return ArtifactEvidence(
-        report=_choice_from(metadata, "report", storage.build_uri(raw_bucket, report_key(job.job))),
-        trace=_choice_from(metadata, "trace", storage.build_uri(raw_bucket, trace_key(job.job))),
+        report=_choice_from(metadata, "report", storage.build_uri(raw_bucket, report_key(job.job, job.launch_id))),
+        trace=_choice_from(metadata, "trace", storage.build_uri(raw_bucket, trace_key(job.job, job.launch_id))),
     )
 
 

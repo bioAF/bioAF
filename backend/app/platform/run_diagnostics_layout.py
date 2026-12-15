@@ -10,7 +10,9 @@ the backend capture of the head pod's log, the run page reads and File registrat
 | ``nextflow-reports/{job}/report.html`` | Nextflow ``-with-report`` |
 | ``nextflow-traces/{job}/trace.tsv`` | Nextflow ``-with-trace`` |
 
-``job`` is the full recorded Job name, including any timestamp suffix. Keys only: minting and
+``job`` is the full recorded Job name, including any timestamp suffix. Launches from the release
+that introduced launch ids add the launch's own id below it (``{job}/{launch_id}/...``), so every
+launch has keys no other launch can share (owner decision, 2026-12-14). Keys only: minting and
 parsing URIs stays the storage adapter's job.
 """
 
@@ -29,16 +31,37 @@ def _job(job: str | None) -> str:
     return job
 
 
-def pipeline_log_key(job: str) -> str:
-    return f"nextflow-traces/{_job(job)}/pipeline.log"
+# A launch id: ``uuid.uuid4().hex``, as environment build attempts use.
+_LAUNCH_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
-def report_key(job: str) -> str:
-    return f"nextflow-reports/{_job(job)}/report.html"
+def _dir(job: str, launch_id: str | None) -> str:
+    """``{job}`` for launches before launch ids, ``{job}/{launch_id}`` from then on.
+
+    Every launch since then has its own launch id, so no two launches share a key, even one that
+    reuses a run number and launch second after a database restore.
+    """
+    if launch_id is None:
+        return _job(job)
+    if not isinstance(launch_id, str) or not _LAUNCH_ID.match(launch_id):
+        raise ValueError("A launch id is 32 lowercase hexadecimal characters")
+    return f"{_job(job)}/{launch_id}"
 
 
-def trace_key(job: str) -> str:
-    return f"nextflow-traces/{_job(job)}/trace.tsv"
+def pipeline_log_key(job: str, launch_id: str | None = None) -> str:
+    return f"nextflow-traces/{_dir(job, launch_id)}/pipeline.log"
+
+
+def report_key(job: str, launch_id: str | None = None) -> str:
+    return f"nextflow-reports/{_dir(job, launch_id)}/report.html"
+
+
+def trace_key(job: str, launch_id: str | None = None) -> str:
+    return f"nextflow-traces/{_dir(job, launch_id)}/trace.tsv"
+
+
+def valid_launch_id(value) -> bool:
+    return isinstance(value, str) and bool(_LAUNCH_ID.match(value))
 
 
 def raw_bucket_from_config(cfg: Mapping[str, str | None] | None) -> str | None:

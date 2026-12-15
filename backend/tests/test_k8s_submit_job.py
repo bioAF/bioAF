@@ -190,10 +190,11 @@ class TestSubmitJobUniqueJobName:
         shell_cmd = body["spec"]["template"]["spec"]["containers"][0]["command"][-1]
 
         # Both report and trace paths must include the unique job_name (not
-        # just the run_id), so two runs with the same run_id can never share
-        # output paths.
-        assert f"nextflow-reports/{job_name}/report.html" in shell_cmd
-        assert f"nextflow-traces/{job_name}/trace.tsv" in shell_cmd
+        # just the run_id) and this launch's own id, so two runs with the same
+        # run_id can never share output paths.
+        launch_id = result["launch_id"]
+        assert f"nextflow-reports/{job_name}/{launch_id}/report.html" in shell_cmd
+        assert f"nextflow-traces/{job_name}/{launch_id}/trace.tsv" in shell_cmd
 
 
 class TestSubmitJobHeadPoolTargeting:

@@ -356,7 +356,13 @@ class KubernetesComputeProvider(ComputeProvider):
         return _job_submit_result_from_dict(d)
 
     async def cancel_job(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> JobStatus:
         if self.is_local:
             d = await self._local_cancel_job(job_id)
@@ -365,7 +371,13 @@ class KubernetesComputeProvider(ComputeProvider):
         return _job_status_from_dict(d)
 
     async def get_job_status(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> JobStatus:
         if self.is_local:
             d = await self._local_get_job_status(job_id)
@@ -378,11 +390,19 @@ class KubernetesComputeProvider(ComputeProvider):
         return [_job_status_from_dict(d) for d in items]
 
     async def get_job_logs(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> str:
         if self.is_local:
             return f"[local mode] No logs available for job {job_id}"
-        return await self._k8s_get_job_logs(job_id, run_id=run_id, namespace=namespace, job_uid=job_uid)
+        return await self._k8s_get_job_logs(
+            job_id, run_id=run_id, namespace=namespace, job_uid=job_uid, launch_id=launch_id
+        )
 
     async def get_cluster_status(self) -> ClusterStatus:
         d = self._local_cluster_status() if self.is_local else await self._k8s_get_cluster_status()
@@ -489,28 +509,40 @@ class KubernetesComputeProvider(ComputeProvider):
     async def get_cost_estimate(self, job_spec: dict) -> CostEstimate:
         return CostEstimate(**self._cost_estimate_dict(job_spec))
 
-    async def get_job_report(self, job_id: str, *, expected: ObjectIdentity | None = None) -> str:
+    async def get_job_report(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> str:
         """Read the Nextflow HTML report from the RAW store (exactly ``expected`` when given)."""
         if self.is_local:
             return ""
         if expected is not None:
             exact = await self._read_exact(expected)
             return exact if exact is not None else ""
-        return await self._read_gcs_report(job_id)
+        return await self._read_gcs_report(job_id, launch_id)
 
     async def persist_job_logs(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> bool:
         """Save the head pod's log to the RAW store before the pod is cleaned up."""
         if self.is_local:
             return False
-        return await self._k8s_persist_job_logs(job_id, run_id=run_id, namespace=namespace, job_uid=job_uid)
+        return await self._k8s_persist_job_logs(
+            job_id, run_id=run_id, namespace=namespace, job_uid=job_uid, launch_id=launch_id
+        )
 
-    async def get_job_progress(self, job_id: str, *, expected: ObjectIdentity | None = None) -> JobProgress:
+    async def get_job_progress(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> JobProgress:
         if self.is_local:
             d = await self._local_get_job_progress(job_id)
         else:
-            d = await self._k8s_get_job_progress(job_id, expected=expected)
+            d = await self._k8s_get_job_progress(job_id, expected=expected, launch_id=launch_id)
         return _job_progress_from_dict(d)
 
     async def get_connection_command(self, job_id: str) -> str:
@@ -1854,9 +1886,16 @@ class KubernetesComputeProvider(ComputeProvider):
 
         from app.adapters.registry import get_storage_adapter
 
+        # This launch's own id (``uuid4().hex``, as environment build attempts use). The launch's
+        # report, trace and saved log are keyed by it, so no other launch can ever share them, not
+        # even one that reuses a run number and launch second (owner decision, 2026-12-14).
+        launch_id = uuid.uuid4().hex
+
         nextflow: NextflowLaunch | None = None
         if isinstance(spec, NextflowJobSpec) and builds_nextflow(spec):
-            nextflow = self._resolve_nextflow_launch(spec, job_name, has_gcs_secret, on_aws, get_storage_adapter())
+            nextflow = self._resolve_nextflow_launch(
+                spec, job_name, has_gcs_secret, on_aws, get_storage_adapter(), launch_id=launch_id
+            )
 
         # Custom pipeline: SSH key secret for its init steps (e.g., git clone).
         # Created before the Job; a Job the API then rejects leaves it behind.
@@ -1887,6 +1926,7 @@ class KubernetesComputeProvider(ComputeProvider):
             "namespace": namespace,
             "status": "queued",
             "estimated_cost": cost_estimate,
+            "launch_id": launch_id,
         }
         # The UID Kubernetes gave this Job: durable evidence of this launch, recorded with the run,
         # so a later Job under the same name is never taken for it.
@@ -1896,7 +1936,14 @@ class KubernetesComputeProvider(ComputeProvider):
         return result
 
     def _resolve_nextflow_launch(
-        self, spec: NextflowJobSpec, job_name: str, has_gcs_secret: bool, on_aws: bool, storage
+        self,
+        spec: NextflowJobSpec,
+        job_name: str,
+        has_gcs_secret: bool,
+        on_aws: bool,
+        storage,
+        *,
+        launch_id: str | None = None,
     ) -> NextflowLaunch:
         """The command, image and executor config for a catalog Nextflow run on this cluster."""
         nf_cfg = self._cluster_config or {}
@@ -1906,8 +1953,8 @@ class KubernetesComputeProvider(ComputeProvider):
         # Write the Nextflow HTML report and execution trace directly to the
         # object store (gs:// on GCS, s3:// on S3, via the storage seam) so they
         # persist after the head pod is cleaned up. The keys are the shared layout's.
-        report_gcs_path = storage.build_uri(raw_bucket, report_key(job_name)) if raw_bucket else ""
-        trace_gcs_path = storage.build_uri(raw_bucket, trace_key(job_name)) if raw_bucket else ""
+        report_gcs_path = storage.build_uri(raw_bucket, report_key(job_name, launch_id)) if raw_bucket else ""
+        trace_gcs_path = storage.build_uri(raw_bucket, trace_key(job_name, launch_id)) if raw_bucket else ""
 
         # --outdir is the run's authorized output location in the results bucket,
         # the one the monitor collects from. It fails closed if no results bucket
@@ -1961,7 +2008,13 @@ class KubernetesComputeProvider(ComputeProvider):
         return uid
 
     async def _k8s_cancel_job(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> dict:
         """Delete a Kubernetes Job with background propagation.
 
@@ -2003,7 +2056,13 @@ class KubernetesComputeProvider(ComputeProvider):
         }
 
     async def _k8s_get_job_status(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> dict:
         """Query the K8s API for Job status and translate to normalized model.
 
@@ -2123,12 +2182,14 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.warning("Cluster settings could not be refreshed (error_type=%s)", type(exc).__name__)
             return False
 
-    async def _read_retained(self, key_for, job_id: str, *, strict: bool = False) -> RetainedText:
+    async def _read_retained(
+        self, key_for, job_id: str, *, strict: bool = False, launch_id: str | None = None
+    ) -> RetainedText:
         # The same freshly loaded setting the launch and the capture use (one RAW source).
         if not await self._fresh_settings():
             return RetainedText(RetainedOutcome.UNAVAILABLE)
         try:
-            uri = self._raw_uri(key_for(job_id))
+            uri = self._raw_uri(key_for(job_id, launch_id))
         except ValueError:
             return RetainedText(RetainedOutcome.UNAVAILABLE)
         if uri is None:
@@ -2204,7 +2265,13 @@ class KubernetesComputeProvider(ComputeProvider):
             return None
 
     async def _k8s_get_job_logs(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> str:
         """The head pod's log, else the workload log service, else the saved log, else pod status.
 
@@ -2229,7 +2296,7 @@ class KubernetesComputeProvider(ComputeProvider):
         if cloud_logs:
             return cloud_logs
 
-        saved = await self._read_saved_log(job_id, run_id, job_uid)
+        saved = await self._read_saved_log(job_id, run_id, job_uid, launch_id)
         if saved is not None:
             return saved
 
@@ -2239,7 +2306,13 @@ class KubernetesComputeProvider(ComputeProvider):
         return _no_logs_message(job_id)
 
     async def _k8s_persist_job_logs(
-        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
     ) -> bool:
         """Save the head pod's log to the RAW store while the pod exists. True when it is retained.
 
@@ -2254,7 +2327,7 @@ class KubernetesComputeProvider(ComputeProvider):
         if not await self._fresh_settings():
             return False
         try:
-            pipeline_log_key(job_id)
+            pipeline_log_key(job_id, launch_id)
         except ValueError:
             return False
         if self._raw_bucket() is None:
@@ -2271,7 +2344,7 @@ class KubernetesComputeProvider(ComputeProvider):
             return False
         if not await self._fresh_settings():
             return False
-        uri = self._raw_uri(pipeline_log_key(job_id))
+        uri = self._raw_uri(pipeline_log_key(job_id, launch_id))
         if uri is None:
             return False
 
@@ -2284,12 +2357,12 @@ class KubernetesComputeProvider(ComputeProvider):
         if metadata is not None:
             # The report and trace Nextflow wrote for this launch (it wrote them before the pod
             # ended), so later reads serve exactly those versions or refuse (follow-up finding 1).
-            metadata.update(await self._artifact_versions(job_id))
+            metadata.update(await self._artifact_versions(job_id, launch_id))
         outcome = await save_retained_text(get_storage_adapter(), uri, logs.encode("utf-8"), metadata=metadata)
         logger.info("Pipeline log capture for job %s: %s", job_id, outcome.value)
         return outcome.retained
 
-    async def _artifact_versions(self, job_id: str) -> dict[str, str]:
+    async def _artifact_versions(self, job_id: str, launch_id: str | None = None) -> dict[str, str]:
         """``bioaf-{report,trace}-version`` / ``-size`` for the objects now at this Job's keys;
         ``absent`` when there is none. An object that cannot be checked records nothing for it."""
         from app.adapters.registry import get_storage_adapter
@@ -2297,7 +2370,7 @@ class KubernetesComputeProvider(ComputeProvider):
         storage = get_storage_adapter()
         recorded: dict[str, str] = {}
         for name, key_for in (("report", report_key), ("trace", trace_key)):
-            uri = self._raw_uri(key_for(job_id))
+            uri = self._raw_uri(key_for(job_id, launch_id))
             if uri is None:
                 continue
             try:
@@ -2312,7 +2385,9 @@ class KubernetesComputeProvider(ComputeProvider):
             recorded[f"bioaf-{name}-size"] = str(identity.size_bytes)
         return recorded
 
-    async def _read_saved_log(self, job_id: str, run_id: int | None, job_uid: str | None) -> str | None:
+    async def _read_saved_log(
+        self, job_id: str, run_id: int | None, job_uid: str | None, launch_id: str | None = None
+    ) -> str | None:
         """The saved head pod log when it is readable and belongs to this launch, else None.
 
         A log saved by this release records its launch (``bioaf-job-uid``, ``bioaf-run-id``). A run
@@ -2322,7 +2397,7 @@ class KubernetesComputeProvider(ComputeProvider):
         if not await self._fresh_settings():
             return None
         try:
-            uri = self._raw_uri(pipeline_log_key(job_id))
+            uri = self._raw_uri(pipeline_log_key(job_id, launch_id))
         except ValueError:
             return None
         if uri is None:
@@ -2337,9 +2412,9 @@ class KubernetesComputeProvider(ComputeProvider):
             return None
         return saved.text
 
-    async def _read_gcs_report(self, job_id: str) -> str:
+    async def _read_gcs_report(self, job_id: str, launch_id: str | None = None) -> str:
         """The Nextflow HTML report from the RAW store, or '' when it is not readable in full."""
-        report = await self._read_retained(report_key, job_id)
+        report = await self._read_retained(report_key, job_id, launch_id=launch_id)
         return report.text if report.usable and report.text is not None else ""
 
     async def _cloud_logging(self, job_id: str, namespace: str, job_uid: str | None) -> str | None:
@@ -2445,7 +2520,9 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.warning("Could not read Cloud Logging for job %s (error_type=%s)", job_id, type(exc).__name__)
             return None
 
-    async def _k8s_get_job_progress(self, job_id: str, *, expected: ObjectIdentity | None = None) -> dict:
+    async def _k8s_get_job_progress(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> dict:
         """Read the Nextflow trace from the RAW store and return normalized progress.
 
         Nextflow writes the trace when the run ends, so this only has data after completion or
@@ -2457,7 +2534,7 @@ class KubernetesComputeProvider(ComputeProvider):
             if not text:
                 return {"percent_complete": 0.0, "processes": []}
             return self._parse_trace_to_progress(text)
-        trace = await self._read_retained(trace_key, job_id, strict=True)
+        trace = await self._read_retained(trace_key, job_id, strict=True, launch_id=launch_id)
         if trace.outcome is not RetainedOutcome.FOUND or trace.text is None:
             return {"percent_complete": 0.0, "processes": []}
         return self._parse_trace_to_progress(trace.text)

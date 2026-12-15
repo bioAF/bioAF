@@ -359,8 +359,8 @@ class PipelineOutputService:
         if raw_bucket is None:
             return []
         adapter = get_storage_adapter()
-        report_uri = adapter.build_uri(raw_bucket, report_key(job.job))
-        trace_uri = adapter.build_uri(raw_bucket, trace_key(job.job))
+        report_uri = adapter.build_uri(raw_bucket, report_key(job.job, job.launch_id))
+        trace_uri = adapter.build_uri(raw_bucket, trace_key(job.job, job.launch_id))
 
         candidates = [
             (
