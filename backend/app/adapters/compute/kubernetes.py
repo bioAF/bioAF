@@ -133,6 +133,8 @@ CLOUD_LOGGING_LOOKBACK_DAYS = 30
 CLOUD_LOGGING_PAGE_SIZE = 1000
 CLOUD_LOGGING_MAX_ENTRIES = 200_000
 CLOUD_LOGGING_MAX_BYTES = 64 * 1024 * 1024
+# The whole read, every page included; the run page falls back to the saved log when it is exceeded.
+CLOUD_LOGGING_DEADLINE_SECONDS = 30.0
 
 
 def _no_logs_message(job_id: str) -> str:
@@ -2203,6 +2205,12 @@ class KubernetesComputeProvider(ComputeProvider):
         project_id = cfg.get("gcp_project_id", "")
         if not project_id or project_id == "null":
             return None
+        # A Job label alone does not tell same-named Jobs in two clusters of one project apart: the
+        # query names this installation's cluster and location, and is skipped when either is unknown.
+        cluster = (cfg.get("gke_cluster_name") or "").strip()
+        location = (cfg.get("gke_cluster_location") or "").strip()
+        if not cluster or cluster == "null" or not location or location == "null":
+            return None
 
         try:
             import google.cloud.logging
@@ -2216,6 +2224,8 @@ class KubernetesComputeProvider(ComputeProvider):
             since = datetime.now(timezone.utc) - timedelta(days=CLOUD_LOGGING_LOOKBACK_DAYS)
             log_filter = (
                 'resource.type="k8s_container" '
+                f'resource.labels.cluster_name="{cluster}" '
+                f'resource.labels.location="{location}" '
                 f'resource.labels.container_name="pipeline" '
                 f'resource.labels.namespace_name="{namespace}" '
                 f'labels."k8s-pod/job-name"="{job_id}" '
@@ -2230,7 +2240,11 @@ class KubernetesComputeProvider(ComputeProvider):
             )
             lines: list[str] = []
             total = 0
+            deadline = time.monotonic() + CLOUD_LOGGING_DEADLINE_SECONDS
             for count, entry in enumerate(entries, start=1):
+                if time.monotonic() >= deadline:
+                    logger.warning("Cloud Logging for job %s did not finish in time; not used", job_id)
+                    return None
                 if count > CLOUD_LOGGING_MAX_ENTRIES:
                     logger.warning(
                         "Cloud Logging for job %s exceeds %d entries; not used", job_id, CLOUD_LOGGING_MAX_ENTRIES
@@ -2243,7 +2257,7 @@ class KubernetesComputeProvider(ComputeProvider):
                     line = str(payload.get("message", payload))
                 else:
                     continue
-                total += len(line) + 1
+                total += len(line.encode("utf-8")) + 1
                 if total > CLOUD_LOGGING_MAX_BYTES:
                     logger.warning("Cloud Logging for job %s exceeds the byte budget; not used", job_id)
                     return None

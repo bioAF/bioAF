@@ -217,6 +217,8 @@ class TestCloudLoggingFallback:
         provider._cluster_config = {
             "gcp_project_id": "my-project",
             "gcp_service_account_key": '{"type": "service_account"}',
+            "gke_cluster_name": "bioaf-cluster",
+            "gke_cluster_location": "us-east1",
         }
 
         mock_entry_1 = MagicMock()
@@ -261,6 +263,8 @@ class TestCloudLoggingFallback:
         provider._cluster_config = {
             "gcp_project_id": "my-project",
             "gcp_service_account_key": '{"type": "service_account"}',
+            "gke_cluster_name": "bioaf-cluster",
+            "gke_cluster_location": "us-east1",
         }
 
         mock_client = MagicMock()
@@ -287,6 +291,8 @@ class TestCloudLoggingFallback:
         provider._cluster_config = {
             "gcp_project_id": "my-project",
             "gcp_service_account_key": '{"type": "service_account"}',
+            "gke_cluster_name": "bioaf-cluster",
+            "gke_cluster_location": "us-east1",
         }
 
         mock_client = MagicMock()
