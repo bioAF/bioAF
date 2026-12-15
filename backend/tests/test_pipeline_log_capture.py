@@ -1,0 +1,227 @@
+"""The head pod's log is captured once, bounded, by the owners that already end a run.
+
+One capture operation serves completion, user cancellation and the unschedulable failure. It is
+admitted as a background storage write (honoring paused writes), passes the run's recorded identity,
+checks both a False answer and an exception, and is bounded so a slow or broken save cannot strand
+compute, delay cancellation indefinitely or hide the run's outcome.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+
+from app.models.audit_log import AuditLog
+from app.models.experiment import Experiment
+from app.models.pipeline_run import PipelineRun
+from app.services import pipeline_log_capture
+from app.services.pipeline_monitor_service import UNSCHEDULABLE_GRACE_SECONDS, PipelineMonitorService
+from app.services.pipeline_run_service import PipelineRunService
+
+pytestmark = pytest.mark.asyncio
+
+JOB = "bioaf-pipeline-61-1765700000"
+
+
+@pytest_asyncio.fixture
+async def run(session, admin_user):
+    exp = Experiment(organization_id=admin_user.organization_id, name="Capture Exp", status="processing")
+    session.add(exp)
+    await session.flush()
+    r = PipelineRun(
+        organization_id=admin_user.organization_id,
+        experiment_id=exp.id,
+        submitted_by_user_id=admin_user.id,
+        pipeline_name="nf-core/rnaseq",
+        status="running",
+        compute_job_ref=JOB,
+        k8s_job_name=JOB,
+        k8s_namespace="bioaf-pipelines",
+        provider_metadata={"job_name": JOB, "namespace": "bioaf-pipelines"},
+    )
+    session.add(r)
+    await session.flush()
+    await session.commit()
+    return r
+
+
+class _Compute:
+    """Records the order of capture and cancellation; each can be made to fail or hang."""
+
+    def __init__(self, *, persist=True, persist_error=None, persist_hangs=False, cancel_error=None):
+        self.events: list[tuple] = []
+        self._persist = persist
+        self._persist_error = persist_error
+        self._persist_hangs = persist_hangs
+        self._cancel_error = cancel_error
+        self.get_job_status = AsyncMock()
+        self.get_task_scheduling = AsyncMock(return_value=None)
+        self.get_task_terminations = AsyncMock(return_value=None)
+        self.get_job_progress = AsyncMock(return_value=MagicMock(processes=[], percent_complete=0.0))
+        self.get_job_logs = AsyncMock(return_value="")
+
+    async def persist_job_logs(self, job_id, **identity):
+        self.events.append(("persist", job_id, identity))
+        if self._persist_hangs:
+            await asyncio.sleep(30)
+        if self._persist_error is not None:
+            raise self._persist_error
+        return self._persist
+
+    async def cancel_job(self, job_id):
+        self.events.append(("cancel", job_id))
+        if self._cancel_error is not None:
+            raise self._cancel_error
+
+
+async def _audit_actions(session, run_id) -> list[str]:
+    rows = await session.execute(
+        select(AuditLog.action).where(AuditLog.entity_type == "pipeline_run", AuditLog.entity_id == run_id)
+    )
+    return list(rows.scalars().all())
+
+
+# -- the capture operation itself ----------------------------------------------------------------
+
+
+async def test_capture_passes_the_recorded_identity(run):
+    compute = _Compute()
+    assert await pipeline_log_capture.capture_run_log(run, compute) is True
+    assert compute.events == [("persist", JOB, {"run_id": run.id, "namespace": "bioaf-pipelines"})]
+
+
+@pytest.mark.parametrize(
+    "compute",
+    [_Compute(persist=False), _Compute(persist_error=RuntimeError("storage said no"))],
+    ids=["false", "exception"],
+)
+async def test_an_unsaved_log_is_reported_not_raised(run, compute, caplog):
+    assert await pipeline_log_capture.capture_run_log(run, compute) is False
+    assert any("was not saved" in r.getMessage() for r in caplog.records)
+    assert not any("storage said no" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_hanging_save_is_bounded(run, monkeypatch):
+    monkeypatch.setattr(pipeline_log_capture, "CAPTURE_TIMEOUT_SECONDS", 0.05)
+    started = asyncio.get_running_loop().time()
+    assert await pipeline_log_capture.capture_run_log(run, _Compute(persist_hangs=True)) is False
+    assert asyncio.get_running_loop().time() - started < 5
+
+
+async def test_paused_storage_writes_skip_the_capture(run, monkeypatch):
+    from app.services import storage_write_admission
+
+    async def paused():
+        return True
+
+    monkeypatch.setattr(storage_write_admission, "_paused_now", paused)
+    compute = _Compute()
+    assert await pipeline_log_capture.capture_run_log(run, compute) is False
+    assert compute.events == []
+
+
+async def test_conflicting_identity_captures_nothing(run):
+    run.k8s_job_name = "bioaf-pipeline-62-1765700000"
+    compute = _Compute()
+    assert await pipeline_log_capture.capture_run_log(run, compute) is False
+    assert compute.events == []
+
+
+# -- user cancellation ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "compute",
+    [_Compute(), _Compute(persist=False), _Compute(persist_error=RuntimeError("x")), _Compute(persist_hangs=True)],
+    ids=["saved", "false", "exception", "hangs"],
+)
+async def test_cancel_captures_first_then_cancels_whatever_the_capture_did(
+    session, admin_user, run, compute, monkeypatch
+):
+    monkeypatch.setattr(pipeline_log_capture, "CAPTURE_TIMEOUT_SECONDS", 0.05)
+    with patch("app.services.pipeline_run_service.get_compute_adapter", return_value=compute):
+        cancelled = await PipelineRunService.cancel_run(session, run.id, admin_user.id)
+    assert [e[0] for e in compute.events] == ["persist", "cancel"]
+    assert cancelled.status == "cancelled"
+    assert "cancel" in await _audit_actions(session, run.id)
+
+
+async def test_cancel_does_not_run_completion_or_register_outputs(session, admin_user, run):
+    compute = _Compute()
+    with (
+        patch("app.services.pipeline_run_service.get_compute_adapter", return_value=compute),
+        patch.object(PipelineMonitorService, "_handle_completion", AsyncMock()) as completion,
+        patch("app.services.pipeline_output_service.PipelineOutputService.register_outputs", AsyncMock()) as register,
+    ):
+        await PipelineRunService.cancel_run(session, run.id, admin_user.id)
+    completion.assert_not_awaited()
+    register.assert_not_awaited()
+
+
+# -- normal completion ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "compute",
+    [_Compute(), _Compute(persist=False), _Compute(persist_error=RuntimeError("x")), _Compute(persist_hangs=True)],
+    ids=["saved", "false", "exception", "hangs"],
+)
+async def test_completion_effects_happen_whatever_the_capture_did(session, run, compute, monkeypatch):
+    monkeypatch.setattr(pipeline_log_capture, "CAPTURE_TIMEOUT_SECONDS", 0.05)
+    run.status = "completed"
+    storage = MagicMock()
+    storage.collect_outputs = AsyncMock(return_value=[])
+    with (
+        patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute),
+        patch("app.services.pipeline_monitor_service.get_storage_adapter", return_value=storage),
+        patch("app.services.experiment_service.ExperimentService.update_status", AsyncMock()) as advance,
+        patch(
+            "app.services.pipeline_output_service.PipelineOutputService.register_nextflow_metadata", AsyncMock()
+        ) as metadata,
+        patch(
+            "app.services.pipeline_monitor_service.RunOutputLocationService.authorized_uri",
+            AsyncMock(return_value="gs://bioaf-results-t/experiments/1/pipeline-runs/61"),
+        ),
+    ):
+        await PipelineMonitorService._handle_completion(session, run)
+    assert [e[0] for e in compute.events] == ["persist"]
+    advance.assert_awaited_once()
+    storage.collect_outputs.assert_awaited_once()
+    metadata.assert_awaited_once()
+    assert "complete" in await _audit_actions(session, run.id)
+
+
+# -- continuously unschedulable ------------------------------------------------------------------
+
+
+def _unschedulable_compute(**kw) -> _Compute:
+    compute = _Compute(**kw)
+    compute.get_job_status = AsyncMock(return_value=MagicMock(status="running", provider_details={}))
+    compute.get_task_scheduling = AsyncMock(
+        return_value={"tasks": 3, "scheduled": 0, "unschedulable": 3, "reason": "quota_exceeded", "message": "quota"}
+    )
+    return compute
+
+
+@pytest.mark.parametrize("cancel_error", [None, RuntimeError("cluster unreachable")], ids=["cancelled", "cancel-fails"])
+async def test_unschedulable_captures_once_before_deleting_and_still_completes(session, run, cancel_error):
+    started = datetime.now(timezone.utc) - timedelta(seconds=UNSCHEDULABLE_GRACE_SECONDS + 60)
+    run.provider_metadata = {**run.provider_metadata, "unschedulable_since": started.isoformat()}
+    compute = _unschedulable_compute(cancel_error=cancel_error)
+    storage = MagicMock()
+    storage.collect_outputs = AsyncMock(return_value=[])
+    with (
+        patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute),
+        patch("app.services.pipeline_monitor_service.get_storage_adapter", return_value=storage),
+        patch("app.services.experiment_service.ExperimentService.update_status", AsyncMock()),
+    ):
+        await PipelineMonitorService._sync_k8s_run(session, run, JOB)
+    assert [e[0] for e in compute.events] == ["persist", "cancel"]
+    assert run.status == "failed"
+    assert run.failure_reason == "quota_exceeded"
+    assert "complete" in await _audit_actions(session, run.id)

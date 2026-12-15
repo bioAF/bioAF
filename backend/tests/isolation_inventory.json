@@ -4325,6 +4325,14 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_pipeline_log_capture.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_pipeline_mapper.py": {
    "category": "no_database",
    "evidence": [],

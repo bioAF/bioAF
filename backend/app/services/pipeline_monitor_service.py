@@ -13,6 +13,7 @@ from app.models.pipeline_process import PipelineProcess
 from app.models.pipeline_run import PipelineRun
 from app.services.audit_service import log_action
 from app.services.run_output_location_service import RunOutputLocationService
+from app.services.pipeline_log_capture import capture_run_log
 from app.services.pipeline_run_artifacts import (
     ArtifactRole,
     RecordedJob,
@@ -350,14 +351,18 @@ class PipelineMonitorService:
         # A cancel that fails must not undo the verdict. The run is dead either way,
         # and recording that matters more than the cleanup succeeding; the operator
         # can see a stuck job, but not a run that silently never ended.
+        #
+        # The head pod's log is saved once, before the cancel deletes it; completion then does not
+        # try again on a pod that is going away.
         job_ref = run.compute_job_ref
         if job_ref:
+            await capture_run_log(run, compute_adapter)
             try:
                 await compute_adapter.cancel_job(job_ref)
             except Exception as exc:
                 logger.warning("Could not cancel job %s for unschedulable run %d: %s", job_ref, run.id, exc)
 
-        await PipelineMonitorService._handle_completion(session, run)
+        await PipelineMonitorService._handle_completion(session, run, log_captured=True)
         return True
 
     @staticmethod
@@ -436,7 +441,10 @@ class PipelineMonitorService:
 
             # Try to get error info from logs
             try:
-                log_content = await compute_adapter.get_job_logs(job_id)
+                job = recorded_job(run)
+                if job is None:
+                    raise LookupError("no usable recorded job")
+                log_content = await compute_adapter.get_job_logs(job.job, **job.adapter_identity())
                 if log_content:
                     run.error_message = PipelineMonitorService._failure_excerpt(log_content)
                 else:
@@ -636,8 +644,12 @@ class PipelineMonitorService:
         run.progress_json = progress_payload
 
     @staticmethod
-    async def _handle_completion(session: AsyncSession, run: PipelineRun) -> None:
-        """Handle pipeline completion: update experiment status, index outputs."""
+    async def _handle_completion(session: AsyncSession, run: PipelineRun, *, log_captured: bool = False) -> None:
+        """Handle pipeline completion: update experiment status, index outputs.
+
+        ``log_captured`` is set by a caller that already attempted the head pod log capture (the
+        unschedulable failure captures before its cancel), so it is attempted once.
+        """
         # Check if any other active runs for this experiment
         if run.experiment_id:
             other_active = await session.execute(
@@ -663,14 +675,12 @@ class PipelineMonitorService:
                 except Exception as e:
                     logger.warning("Could not advance experiment status: %s", e)
 
-        # Persist pipeline logs to GCS while the pod is still alive
-        job_ref = run.compute_job_ref
-        if job_ref:
+        # Save the head pod's log while the pod still exists (the Job's TTL removes it later).
+        if run.compute_job_ref and not log_captured:
             try:
-                compute_adapter = get_compute_adapter()
-                await compute_adapter.persist_job_logs(job_ref)
+                await capture_run_log(run, get_compute_adapter())
             except Exception as e:
-                logger.warning("Failed to persist logs for run %d: %s", run.id, e)
+                logger.warning("Log capture for run %d did not run (error_type=%s)", run.id, type(e).__name__)
 
         is_custom = run.custom_pipeline_version_id is not None
 
