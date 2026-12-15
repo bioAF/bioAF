@@ -155,17 +155,22 @@ origin; opening it without signing in gets 401.
   so on AWS installations it shows no saved log, report or progress once the pod is gone (the
   objects are still in S3); rolling forward shows them again.
 - **Rollback and File cleanup.** This release's storage cleanup job (run in the backend every
-  minute, starting at startup) removes a moved File's old object only after confirming the File's
-  current object is present at the version the move recorded. Earlier backends skip that check and
-  can remove the last good copy when the current object is missing or was replaced. Before rolling
-  back to a revision without it, check for cleanup records it could act on:
+  minute, starting at startup) removes a File's old object only after confirming the File's
+  current object is present (and, for moves, at the version the move recorded). Earlier backends
+  skip that check and can remove the last good copy when the current object is missing or was
+  replaced. This applies to every pending record: moves, uploads, ingest, and records written
+  before this release. Before rolling back to a revision without it:
 
-  ```sql
-  SELECT count(*) FROM files WHERE pending_storage_cleanup ? 'destination_uri';
-  ```
+  1. Stop the current backend, so no new records are written during the check.
+  2. Count every pending record, including those out of automatic attempts:
 
-  If the count is not zero, do not roll back; fix forward. See
-  [File moves and cleanup](#file-moves-and-cleanup) for recovering those records.
+     ```sql
+     SELECT count(*) FROM files
+     WHERE jsonb_typeof(pending_storage_cleanup) = 'object';
+     ```
+
+  3. If the count is not zero, do not start the earlier backend; fix forward. A zero count is
+     necessary but not sufficient: the other rollback requirements above still apply.
 - **Cancelling a finished run** through the API leaves it as it is: no status change, no audit
   entry and no cluster call.
 
@@ -184,12 +189,20 @@ File.
   administrator.
 - **Deleting such a File returns 502** ("The file's storage could not be reached, so nothing was
   deleted"), because the old object is then the File's only copy. When both objects are confirmed
-  gone (for example, a delete whose reply was lost), the next delete finishes normally.
-- **Recovering a kept copy.** The record's `uri` names the old object, which holds the File's
-  bytes. Do not delete it. Check the File's current location (`storage_uri`): if the object there
-  is missing or holds other bytes, copy the old object back to that location, then let cleanup run
-  again (or retry the delete). Escalate to engineering if the two cannot be reconciled.
-- **Records from before this release** name no destination version. For them, cleanup confirms
+  gone (for example, a delete whose reply was lost), the next delete finishes normally. A File's
+  object at a different version than the move recorded is not "gone": the record is kept.
+- **While storage writes are paused**, cleanup settles and deletes nothing, and deleting a File with
+  a pending record returns 409 and changes nothing. Retry after writes reopen.
+- **Recovering a kept copy.** Keep both objects: the record's `uri` (the old object, at the
+  record's `version`) and whatever is at the File's `storage_uri`. Do not copy bytes over either
+  one. A copy is a new object with a new identity on GCS and on versioned S3, so it does not match
+  the version the record names: cleanup, first readiness and deletion stay blocked. A location
+  alone does not say which bytes to trust. Escalate to engineering with the File ID, the pending
+  record (`uri`, `version`, `destination_uri`, `destination_version`, `attempts`) and the version
+  now at each location. Once `attempts` reaches 5 the worker no longer selects the record, so
+  waiting does not restart it.
+- **Records from before this release, and upload and ingest records,** name no destination
+  version. For them, cleanup confirms
   only that the File's current object exists, so a replaced object there is not detected.
 - **A move that cannot prove which copy is right** returns 409 ("This file's earlier copy could
   not be checked, so it was not moved. Try again.") and changes nothing. Retry the move; if it keeps
