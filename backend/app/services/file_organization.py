@@ -211,6 +211,15 @@ class FileOrganizationService:
                                 live = await adapter.object_identity(destination_uri)
                             except StorageObjectNotFound:
                                 live = None
+                            except Exception as exc:
+                                # A read that cannot finish is inconclusive, as a failed digest is.
+                                logger.warning(
+                                    "A leftover copy could not be read again (error_type=%s); kept",
+                                    type(exc).__name__,
+                                )
+                                raise ConflictError(
+                                    "This file's earlier copy could not be checked, so it was not moved. Try again."
+                                ) from exc
                             if live is None or live.version != observed.identity.version:
                                 raise ConflictError(
                                     "This file's earlier copy changed while it was being moved. Try again."
