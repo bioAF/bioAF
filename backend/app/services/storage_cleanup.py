@@ -180,6 +180,16 @@ async def _confirm_destination(adapter, file: File, slot: dict) -> None:
         raise DestinationUnconfirmed()
 
 
+async def _confirmed_absent(adapter, uri: str) -> bool:
+    from app.adapters.models import StorageObjectNotFound
+
+    try:
+        await adapter.object_identity(uri)
+    except StorageObjectNotFound:
+        return True
+    return False
+
+
 async def clean_pending(session: AsyncSession, file: File) -> str:
     """Try ``file``'s pending cleanup now, on the caller's session (the caller commits).
 
@@ -205,7 +215,16 @@ async def clean_pending(session: AsyncSession, file: File) -> str:
     adapter = get_storage_adapter()
     try:
         if not (file.deleted_at or file.storage_deleted):
-            await _confirm_destination(adapter, file, slot)
+            try:
+                await _confirm_destination(adapter, file, slot)
+            except DestinationUnconfirmed:
+                # Nothing is left to protect when the superseded object is confirmed gone too (a
+                # lost reply after a delete removed both, eleventh review): settle the record.
+                # Only a definite "not found" counts; a timeout or refusal keeps it.
+                if await _confirmed_absent(adapter, identity.uri):
+                    file.pending_storage_cleanup = None
+                    return "absent"
+                raise
         async with admitted(session, error=StorageWritesPaused):
             deleted = await adapter.delete_if_unchanged(identity)
     except StorageWritesPaused:

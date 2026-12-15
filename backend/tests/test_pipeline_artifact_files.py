@@ -719,3 +719,133 @@ async def test_a_copy_replaced_during_its_comparison_is_never_adopted(
     assert _live(fake, source_uri, adapter) == TRACE_ORIGINAL
     await session.refresh(trace)
     assert trace.storage_uri == source_uri
+
+
+# -- eleventh review ----------------------------------------------------------------------------
+
+
+async def _moved_with_pending_source(client, token, session, trace, store, monkeypatch, admin_user):
+    """Move ``trace`` with the first removal of its source timing out: the source stays pending."""
+    adapter, _ = store
+    source_uri = trace.storage_uri
+    other = await _experiment(session, admin_user, f"Pending {trace.id}")
+    original_delete = adapter.delete_if_unchanged
+    timeouts = {"left": 1}
+
+    async def delete_if_unchanged(identity):
+        if identity.uri == source_uri and timeouts["left"]:
+            timeouts["left"] -= 1
+            raise TimeoutError("storage timed out")
+        return await original_delete(identity)
+
+    monkeypatch.setattr(adapter, "delete_if_unchanged", delete_if_unchanged)
+    assert (await _link(client, token, trace.id, other.id)).status_code == 200
+    await session.refresh(trace)
+    assert trace.pending_storage_cleanup["uri"] == source_uri
+    return source_uri, trace.storage_uri
+
+
+@pytest.mark.parametrize("worker_pass", [False, True], ids=["retried-at-once", "after-a-worker-pass"])
+async def test_a_delete_whose_reply_was_lost_finishes_on_retry(
+    client, admin_token, session, run, store, monkeypatch, admin_user, worker_pass
+):
+    """Finding 1: the delete removed the source and then the File's object, but the reply was lost,
+    so the transaction rolled back and the pending record returned. Both objects are confirmed
+    absent, so a retried delete settles the record and finishes."""
+    from datetime import timedelta
+
+    from app.services import storage_cleanup
+
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri, destination = await _moved_with_pending_source(
+        client, admin_token, session, trace, store, monkeypatch, admin_user
+    )
+    original = adapter.delete
+    lost = {"left": 1}
+
+    async def delete(uri):
+        await original(uri)
+        if uri == destination and lost["left"]:
+            lost["left"] -= 1
+            raise ConnectionError("reply lost")
+
+    monkeypatch.setattr(adapter, "delete", delete)
+    first = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+    assert first.status_code == 502
+    assert _live(fake, source_uri, adapter) is None and _live(fake, destination, adapter) is None
+    if worker_pass:
+        later = storage_cleanup._now() + timedelta(hours=2)
+        monkeypatch.setattr(storage_cleanup, "_now", lambda: later)
+        await storage_cleanup.reconcile_due()
+
+    again = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+
+    assert again.status_code == 200, again.text
+    session.expire_all()
+    await session.refresh(trace)
+    assert trace.deleted_at is not None
+    assert trace.pending_storage_cleanup is None
+
+
+async def test_a_delete_keeps_a_live_source_whose_destination_is_gone(
+    client, admin_token, session, run, store, monkeypatch, admin_user
+):
+    """Finding 1, the protected case: the source is still live and the destination is gone. The
+    source is the last copy, so the delete refuses (502) and keeps it and its record."""
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri, destination = await _moved_with_pending_source(
+        client, admin_token, session, trace, store, monkeypatch, admin_user
+    )
+    await adapter.delete(destination)
+
+    resp = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+
+    assert resp.status_code == 502
+    assert _live(fake, source_uri, adapter) == TRACE_ORIGINAL
+    session.expire_all()
+    await session.refresh(trace)
+    assert trace.deleted_at is None
+    assert trace.pending_storage_cleanup["uri"] == source_uri
+
+
+async def test_a_timeout_on_the_final_destination_read_is_the_inconclusive_409(
+    client, admin_token, session, run, store, monkeypatch, admin_user
+):
+    """Finding 3: the digests matched, then the live destination read timed out. That is an
+    inconclusive comparison (the approved 409), not a server error; both copies stay and a later
+    link succeeds."""
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri = trace.storage_uri
+    other = await _experiment(session, admin_user, "Final Read")
+    destination = await _interrupted_copy(session, store, trace, other.id)
+    _without_native_md5(monkeypatch, adapter, destination)
+    patched_identity = adapter.object_identity
+    original_md5 = adapter.stream_md5
+    state = {"digested": False, "timeouts": 1}
+
+    async def stream_md5(identity, **kw):
+        digest = await original_md5(identity, **kw)
+        if identity.uri == destination:
+            state["digested"] = True
+        return digest
+
+    async def object_identity(uri):
+        if uri == destination and state["digested"] and state["timeouts"]:
+            state["timeouts"] -= 1
+            raise TimeoutError("storage timed out")
+        return await patched_identity(uri)
+
+    monkeypatch.setattr(adapter, "stream_md5", stream_md5)
+    monkeypatch.setattr(adapter, "object_identity", object_identity)
+
+    resp = await _link(client, admin_token, trace.id, other.id)
+
+    assert resp.status_code == 409, resp.text
+    assert "could not be checked" in resp.json()["detail"]
+    assert _live(fake, source_uri, adapter) == TRACE_ORIGINAL
+    assert _live(fake, destination, adapter) == TRACE_ORIGINAL
+    retried = await _link(client, admin_token, trace.id, other.id)
+    assert retried.status_code == 200, retried.text
