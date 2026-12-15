@@ -339,3 +339,36 @@ async def test_task_evidence_is_read_for_this_launch_only(session, run):
     scope = {"namespace": "bioaf-pipelines", "launch_id": launch}
     assert compute.get_task_scheduling.await_args.kwargs == scope
     assert compute.get_task_terminations.await_args.kwargs == scope
+
+
+@pytest.mark.parametrize(
+    "fields,scope",
+    [
+        ({"k8s_job_name": "bioaf-pipeline-62-1765700000"}, None),  # disagreeing names, no launch id
+        ({"provider_metadata": {"job_name": JOB, "launch_id": "not-a-launch-id"}}, None),  # malformed launch id
+        (
+            {
+                "k8s_job_name": "bioaf-pipeline-62-1765700000",
+                "provider_metadata": {"job_name": JOB, "launch_id": "f" * 32},
+            },
+            {"launch_id": "f" * 32, "namespace": "bioaf-pipelines"},
+        ),  # disagreeing names, but an independently valid launch id
+    ],
+    ids=["conflict", "malformed-launch", "conflict-with-launch"],
+)
+async def test_an_ambiguous_record_never_widens_task_queries(session, run, fields, scope):
+    """Fifth review, finding 2: an unusable record skips task evidence instead of querying by run number."""
+    for key, value in fields.items():
+        setattr(run, key, value)
+    await session.commit()
+    compute = _Compute()
+    compute.get_job_status = AsyncMock(return_value=MagicMock(status="running", provider_details={}))
+    with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
+        await PipelineMonitorService._sync_k8s_run(session, run, JOB)
+    if scope is None:
+        compute.get_task_scheduling.assert_not_awaited()
+        compute.get_task_terminations.assert_not_awaited()
+    else:
+        assert compute.get_task_scheduling.await_args.kwargs == scope
+        assert compute.get_task_terminations.await_args.kwargs == scope
+    assert run.status == "running"

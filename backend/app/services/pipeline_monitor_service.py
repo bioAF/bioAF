@@ -252,7 +252,10 @@ class PipelineMonitorService:
         for many cycles.
         """
         try:
-            terminations = await compute_adapter.get_task_terminations(run.id, **_task_scope(run))
+            scope = _task_scope(run)
+            if scope is None:
+                return
+            terminations = await compute_adapter.get_task_terminations(run.id, **scope)
         except Exception as exc:
             logger.debug("Task terminations unavailable for run %d (error_type=%s)", run.id, type(exc).__name__)
             return
@@ -307,7 +310,10 @@ class PipelineMonitorService:
           cannot be attributed to it would be worse than the blindness it replaces.
         """
         try:
-            scheduling = await compute_adapter.get_task_scheduling(run.id, **_task_scope(run))
+            scope = _task_scope(run)
+            if scope is None:
+                return False
+            scheduling = await compute_adapter.get_task_scheduling(run.id, **scope)
         except Exception as exc:
             logger.debug("Task scheduling unavailable for run %d (error_type=%s)", run.id, type(exc).__name__)
             return False
@@ -1169,20 +1175,33 @@ def _storable_process(proc: ProcessInfo) -> ProcessInfo | None:
     )
 
 
-def _task_scope(run: PipelineRun) -> dict:
+def _task_scope(run: PipelineRun) -> dict | None:
     """The launch's own task pods: its recorded namespace and launch id when it has them.
 
-    A run from before launch ids keeps the run-id selector in the default namespace, as before.
+    A valid run from before launch ids keeps the run-id selector, as before. A record bioAF cannot
+    use (disagreeing Job names, a malformed launch id) is scoped only by an independently valid
+    launch id and namespace; otherwise None, and no task evidence is read for it, rather than
+    widening the query to its bare run number (fifth review, finding 2).
     """
     job = recorded_job(run)
-    if job is None:
-        return {}
-    scope: dict = {}
-    if job.namespace:
-        scope["namespace"] = job.namespace
-    if job.launch_id:
-        scope["launch_id"] = job.launch_id
-    return scope
+    if job is not None:
+        scope: dict = {}
+        if job.namespace:
+            scope["namespace"] = job.namespace
+        if job.launch_id:
+            scope["launch_id"] = job.launch_id
+        return scope
+    from app.platform.run_diagnostics_layout import valid_launch_id
+    from app.services.connection_access import recorded_namespace
+
+    launch_id = (run.provider_metadata or {}).get("launch_id")
+    if not valid_launch_id(launch_id):
+        return None
+    try:
+        namespace = recorded_namespace(run)
+    except Exception:
+        return None
+    return {"launch_id": launch_id, **({"namespace": namespace} if namespace else {})}
 
 
 # The failure messages bioAF writes itself when no workload log text is available.

@@ -679,16 +679,22 @@ def test_task_pods_carry_the_launch_id_as_well_as_the_run_id():
     assert f"[label: 'bioaf.io/launch-id', value: '{LAUNCH_A}']" in config
 
 
-def _task_pod(name, *, launch, pending=True):
+def _task_pod(name, *, launch, pending=True, killed=None):
     labels = {"bioaf.io/run-id": str(RUN_ID)}
     if launch:
         labels["bioaf.io/launch-id"] = launch
     condition = SimpleNamespace(type="PodScheduled", status="False", reason="Unschedulable", message="0/3 nodes")
+    statuses = []
+    if killed:  # a task container that ended, e.g. OOMKilled
+        terminated = SimpleNamespace(exit_code=137, reason=killed, finished_at=None)
+        statuses = [SimpleNamespace(name="nf-task", state=SimpleNamespace(terminated=terminated))]
     return SimpleNamespace(
         metadata=SimpleNamespace(name=name, labels=labels),
         spec=SimpleNamespace(node_name=None if pending else "n1"),
         status=SimpleNamespace(
-            phase="Pending" if pending else "Running", conditions=[condition] if pending else [], container_statuses=[]
+            phase="Pending" if pending else "Running",
+            conditions=[condition] if pending else [],
+            container_statuses=statuses,
         ),
     )
 
@@ -713,7 +719,13 @@ class _TaskCluster:
     [
         ([_task_pod("stale", launch=None)], 0),  # a day-old task of an earlier launch with this run number
         ([_task_pod("current", launch=LAUNCH_A)], 1),
-        ([_task_pod("stale", launch=LAUNCH_B), _task_pod("current", launch=LAUNCH_A, pending=False)], 0),
+        (
+            [
+                _task_pod("stale", launch=LAUNCH_B, killed="OOMKilled"),
+                _task_pod("current", launch=LAUNCH_A, pending=False),
+            ],
+            0,
+        ),
     ],
     ids=["stale", "current", "mixed"],
 )
@@ -725,7 +737,15 @@ async def test_scheduling_counts_only_this_launchs_tasks(cloud, mode_adapter_fac
     assert result["unschedulable"] == unschedulable
     assert tasks.selectors == [f"bioaf.io/run-id={RUN_ID},bioaf.io/launch-id={LAUNCH_A}"]
     terminations = await adapter.get_task_terminations(RUN_ID, "bioaf-pipelines", launch_id=LAUNCH_A)
-    assert terminations == [] or all(t.get("pod") != "stale" for t in terminations)
+    assert all(t["pod"] != "stale" for t in terminations)  # another launch's OOMKilled is never this run's
+
+
+async def test_this_launchs_own_termination_is_reported(cloud, mode_adapter_factory, monkeypatch):
+    tasks = _TaskCluster([_task_pod("mine", launch=LAUNCH_A, pending=False, killed="OOMKilled")])
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: tasks.core)
+    terminations = await adapter.get_task_terminations(RUN_ID, "bioaf-pipelines", launch_id=LAUNCH_A)
+    assert [(t["pod"], t["reason"]) for t in terminations] == [("mine", "OOMKilled")]
 
 
 async def test_a_run_from_before_launch_ids_keeps_the_run_id_selector(cloud, mode_adapter_factory, monkeypatch):
