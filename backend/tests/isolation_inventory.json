@@ -4293,6 +4293,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_pipeline_diagnostics_disclosure.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_pipeline_environment_context.py": {
    "category": "no_database",
    "evidence": [],
