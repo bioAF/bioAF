@@ -50,14 +50,20 @@ def _factory():
     return database.async_session_factory
 
 
-def cleanup_slot(identity: ObjectIdentity) -> dict:
-    return {
+def cleanup_slot(identity: ObjectIdentity, *, destination: ObjectIdentity | None = None) -> dict:
+    """The superseded object to remove; with ``destination``, also the committed object whose
+    presence at that exact version must be confirmed first (``clean_pending``)."""
+    slot = {
         "uri": identity.uri,
         "version": identity.version,
         "size_bytes": identity.size_bytes,
         "attempts": 0,
         "next_attempt_at": None,
     }
+    if destination is not None:
+        slot["destination_uri"] = destination.uri
+        slot["destination_version"] = destination.version
+    return slot
 
 
 def _live(query):
@@ -116,7 +122,9 @@ async def record_relocation(
             raise StateError("An earlier move of this file is still being tidied up. Try again shortly.")
     file.storage_uri = destination.uri
     file.pending_storage_cleanup = (
-        cleanup_slot(previous) if previous is not None and previous.uri != destination.uri else None
+        cleanup_slot(previous, destination=destination)
+        if previous is not None and previous.uri != destination.uri
+        else None
     )
     await session.flush()
     await FileVerificationService.relocate(session, file, destination, source=previous, proven_copy=proven_copy)
@@ -149,12 +157,36 @@ async def _other_claims(session: AsyncSession, file: File, uri: str) -> bool:
     return bool(upload)
 
 
+class DestinationUnconfirmed(Exception):
+    """The File's committed object is absent or is no longer the version the move published."""
+
+
+async def _confirm_destination(adapter, file: File, slot: dict) -> None:
+    """Before the superseded object goes, the File's current object must be there, at the exact
+    version its move recorded when it recorded one (tenth review, finding 2). Otherwise the source
+    and this record are kept and retried on the bounded schedule, then left for an administrator."""
+    from app.adapters.models import StorageObjectNotFound
+
+    current_uri = file.storage_uri or file.gcs_uri
+    expected_uri = slot.get("destination_uri")
+    if not current_uri or (expected_uri and expected_uri != current_uri):
+        raise DestinationUnconfirmed()
+    try:
+        live = await adapter.object_identity(current_uri)
+    except StorageObjectNotFound as e:
+        raise DestinationUnconfirmed() from e
+    expected_version = slot.get("destination_version")
+    if expected_version and live.version != expected_version:
+        raise DestinationUnconfirmed()
+
+
 async def clean_pending(session: AsyncSession, file: File) -> str:
     """Try ``file``'s pending cleanup now, on the caller's session (the caller commits).
 
     ``file`` must be locked. Returns ``none``, ``deleted``, ``absent`` (already gone), ``current``
     (the record names the File's own object; never deleted), ``referenced`` or ``changed`` (kept,
-    record cleared), ``paused`` or ``retry`` (record kept).
+    record cleared), ``paused`` or ``retry`` (record kept; also when the File's committed object
+    cannot be confirmed, so the source is never retired in favour of a missing or replaced copy).
     """
     from app.adapters.registry import get_storage_adapter
     from app.services.storage_write_admission import StorageWritesPaused, admitted
@@ -170,9 +202,12 @@ async def clean_pending(session: AsyncSession, file: File) -> str:
         logger.warning("File %s: superseded object is still referenced; kept", file.id)
         file.pending_storage_cleanup = None
         return "referenced"
+    adapter = get_storage_adapter()
     try:
+        if not (file.deleted_at or file.storage_deleted):
+            await _confirm_destination(adapter, file, slot)
         async with admitted(session, error=StorageWritesPaused):
-            deleted = await get_storage_adapter().delete_if_unchanged(identity)
+            deleted = await adapter.delete_if_unchanged(identity)
     except StorageWritesPaused:
         return "paused"
     except ObjectChanged:

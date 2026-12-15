@@ -153,6 +153,24 @@ def _carry_resolved_identity(record, destination, *, source, proven_copy: bool) 
     record.discovery_context = {**context, _RESOLVED_IDENTITY: carried}
 
 
+async def recorded_bytes_evidence(session: AsyncSession, file: File, identity: "ObjectIdentity") -> bool | None:
+    """Whether ``identity`` is provably the File's recorded bytes: True or False on positive
+    evidence (the resolved identity, a verified observation of that object, or a trustworthy native
+    MD5 against the expected checksum), None when nothing on record says either way. A destructive
+    decision may rely only on True."""
+    record = await current_record(session, file.id)
+    if record is None:
+        return None
+    resolved = (record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}
+    if resolved.get("uri") == identity.uri and resolved.get("version"):
+        return resolved["version"] == identity.version
+    if record.status == VERIFIED and record.observed_uri == identity.uri and record.observed_object_version:
+        return record.observed_object_version == identity.version
+    if record.expected_checksum and identity.native_md5:
+        return record.expected_checksum == identity.native_md5
+    return None
+
+
 class FileVerificationService:
     @staticmethod
     async def record_expectation(

@@ -615,3 +615,107 @@ async def test_a_destination_replaced_during_publication_is_never_adopted(
     assert trace.storage_uri == source_uri
     content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
     assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+
+
+# -- deletion needs positive evidence (tenth review) ----------------------------------------------
+
+
+@pytest.mark.parametrize("readiness", ["ready", "awaiting"])
+async def test_a_retry_after_the_source_changed_keeps_the_good_copy(
+    client, admin_token, session, run, store, monkeypatch, admin_user, readiness
+):
+    """Finding 1: an interrupted move left a good copy, then only the source was replaced with
+    equal-size data. A difference does not say which side is right, so the copy is kept unless the
+    source is proven to be the File's recorded bytes. Nothing is deleted or moved."""
+    adapter, fake = store
+    if readiness == "ready":
+        trace = await _ready_trace(session, run, store)
+    else:
+        trace = await _unready_trace(session, run, store, monkeypatch, _timed_out)
+    source_uri = trace.storage_uri
+    other = await _experiment(session, admin_user, "Source Changed")
+    destination = await _interrupted_copy(session, store, trace, other.id)
+    bucket, key = adapter.parse_uri(source_uri)
+    fake.put(bucket, key, b"task_id\tname\tstatus\n1\tA\tFAILED___\n")  # same size
+
+    resp = await _link(client, admin_token, trace.id, other.id)
+
+    assert resp.status_code == 409, resp.text
+    assert _live(fake, destination, adapter) == TRACE_ORIGINAL
+    await session.refresh(trace)
+    assert trace.storage_uri == source_uri
+
+
+@pytest.mark.parametrize("damage", ["removed", "replaced"])
+async def test_delayed_cleanup_keeps_the_source_when_the_destination_is_not_confirmed(
+    client, admin_token, session, run, store, monkeypatch, admin_user, damage
+):
+    """Finding 2: removing the source timed out after a successful move; the destination was then
+    removed or replaced. The cleanup worker (and the startup pass) confirms the committed
+    destination before retiring the source, and keeps the source and its record when it cannot."""
+    from datetime import timedelta
+
+    from app.services import storage_cleanup
+
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri = trace.storage_uri
+    other = await _experiment(session, admin_user, "Cleanup Later")
+    original_delete = adapter.delete_if_unchanged
+    timeouts = {"left": 1}
+
+    async def delete_if_unchanged(identity):
+        if identity.uri == source_uri and timeouts["left"]:
+            timeouts["left"] -= 1
+            raise TimeoutError("storage timed out")
+        return await original_delete(identity)
+
+    monkeypatch.setattr(adapter, "delete_if_unchanged", delete_if_unchanged)
+    assert (await _link(client, admin_token, trace.id, other.id)).status_code == 200
+    await session.refresh(trace)
+    destination = trace.storage_uri
+    assert trace.pending_storage_cleanup["uri"] == source_uri
+    if damage == "removed":
+        await adapter.delete(destination)
+    else:
+        bucket, key = adapter.parse_uri(destination)
+        fake.put(bucket, key, b"task_id\tname\tstatus\n1\tA\tFAILED___\n")
+    later = storage_cleanup._now() + timedelta(hours=2)
+    monkeypatch.setattr(storage_cleanup, "_now", lambda: later)
+
+    await storage_cleanup.reconcile_due()
+
+    assert _live(fake, source_uri, adapter) == TRACE_ORIGINAL
+    session.expire_all()
+    await session.refresh(trace)
+    assert trace.pending_storage_cleanup["uri"] == source_uri
+
+
+async def test_a_copy_replaced_during_its_comparison_is_never_adopted(
+    client, admin_token, session, run, store, monkeypatch, admin_user
+):
+    """Finding 3: the reused copy has no native checksum; it is replaced after its pinned digest was
+    computed. The live destination is checked again before adoption, as for a fresh copy."""
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri = trace.storage_uri
+    other = await _experiment(session, admin_user, "Replaced While Compared")
+    destination = await _interrupted_copy(session, store, trace, other.id)
+    _without_native_md5(monkeypatch, adapter, destination)
+    bucket, key = adapter.parse_uri(destination)
+    original_md5 = adapter.stream_md5
+
+    async def stream_md5(identity, **kw):
+        digest = await original_md5(identity, **kw)
+        if identity.uri == destination:
+            fake.put(bucket, key, b"task_id\tname\tstatus\n1\tA\tFAILED___\n")
+        return digest
+
+    monkeypatch.setattr(adapter, "stream_md5", stream_md5)
+
+    resp = await _link(client, admin_token, trace.id, other.id)
+
+    assert resp.status_code == 409, resp.text
+    assert _live(fake, source_uri, adapter) == TRACE_ORIGINAL
+    await session.refresh(trace)
+    assert trace.storage_uri == source_uri

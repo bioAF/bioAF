@@ -135,6 +135,7 @@ class FileOrganizationService:
         from app.models.file import File
         from app.services import storage_cleanup
         from app.services.entity_references import verify_association_targets
+        from app.services.file_verification_service import recorded_bytes_evidence
         from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused, admitted
         from sqlalchemy import func, or_, select
 
@@ -204,16 +205,28 @@ class FileOrganizationService:
                             break
                         verdict = await FileOrganizationService._compare_copy(adapter, previous, observed.identity)
                         if verdict == "same":
+                            # The digests describe the versions compared; the name must still hold
+                            # that version, as a fresh copy is checked (tenth review, finding 3).
+                            try:
+                                live = await adapter.object_identity(destination_uri)
+                            except StorageObjectNotFound:
+                                live = None
+                            if live is None or live.version != observed.identity.version:
+                                raise ConflictError(
+                                    "This file's earlier copy changed while it was being moved. Try again."
+                                )
                             destination = observed.identity
                             proven_copy = True
                             break
-                        if verdict == "unknown":
-                            # Not a proven mismatch: keep both and change nothing.
+                        # A difference alone does not say which side is right (tenth review,
+                        # finding 1): the copy is removed only when the source is proven to be the
+                        # File's recorded bytes. Otherwise keep both and change nothing.
+                        if verdict == "unknown" or await recorded_bytes_evidence(session, file, previous) is not True:
                             raise ConflictError(
                                 "This file's earlier copy could not be checked, so it was not moved. Try again."
                             )
-                        # Proven to differ from a source that is still there: remove exactly that
-                        # leftover and copy again from the pinned source on the next attempt.
+                        # Proven wrong against a source proven right: remove exactly that leftover
+                        # and copy again from the pinned source on the next attempt.
                         try:
                             await adapter.delete_if_unchanged(observed.identity)
                         except ObjectChanged:
