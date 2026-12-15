@@ -142,7 +142,7 @@ class TestGetJobProgress:
             async def list_jobs(self, filters: dict | None = None) -> list[dict]:  # type: ignore[override]
                 return []
 
-            async def get_job_logs(self, job_id: str) -> str:
+            async def get_job_logs(self, job_id: str) -> str:  # type: ignore[override]
                 return ""
 
             async def get_cluster_status(self) -> dict:  # type: ignore[override]

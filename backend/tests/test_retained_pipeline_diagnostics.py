@@ -329,3 +329,17 @@ async def test_eks_never_queries_cloud_logging_even_with_a_project_id(cloud, mod
     adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
     await adapter.get_job_logs(JOB, run_id=RUN_ID)
     assert cloud.logging_trap.calls == 0
+
+
+NO_LOGS = f"No logs available for job {JOB} (the pod is gone and no saved log was found)"
+
+
+async def test_the_no_log_message_is_the_same_neutral_text_on_both_clouds(cloud, mode_adapter_factory, monkeypatch):
+    """Owner-approved wording (2026-12-14): it names no provider-specific source."""
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(pods=[], job=None), _stale_google(cloud))
+    assert await adapter.get_job_logs(JOB, run_id=RUN_ID) == NO_LOGS
+
+
+async def test_a_job_of_another_run_gets_the_same_neutral_text(cloud, mode_adapter_factory, monkeypatch):
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(job=_job(run_label="99")), _stale_google(cloud))
+    assert await adapter.get_job_logs(JOB, run_id=RUN_ID) == NO_LOGS

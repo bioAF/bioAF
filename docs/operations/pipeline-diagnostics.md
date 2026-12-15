@@ -34,17 +34,16 @@ The run page asks for the system log and bioAF tries, in order, stopping at the 
 3. **The saved copy** in the RAW bucket (above).
 4. **The pod's termination details** (exit code, reason), if the pod still exists.
 
-Otherwise the page says no logs are available. On AWS installations step 2 does not exist yet:
+Otherwise the page says "No logs available for job `<job>` (the pod is gone and no saved log was
+found)", on both clouds. On AWS installations step 2 does not exist yet:
 workload log collection on AWS is not configured (EKS control-plane logging is not a workload log).
 
 bioAF reads a live pod only when it can prove the pod is this run's: the Job must carry the run's
 `bioaf.io/pipeline-run` label and the pod must be owned by that Job. If two pods claim the Job,
 neither is read. If the Job found under the recorded name belongs to a different run (a reused run
-number launched in the same second), no source is read for that run: the page shows the usual "No
+number launched in the same second), no source is read for that run: the page shows the same "No
 logs available" message and the backend log records `Job <job> does not belong to run <id>`. A run
 whose recorded Job fields disagree with each other shows empty logs and no report.
-
-The "No logs available" message still names Cloud Logging and GCS on every installation.
 
 ## When the log is saved, and what can be missing
 

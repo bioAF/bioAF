@@ -135,6 +135,12 @@ CLOUD_LOGGING_MAX_ENTRIES = 200_000
 CLOUD_LOGGING_MAX_BYTES = 64 * 1024 * 1024
 
 
+def _no_logs_message(job_id: str) -> str:
+    """What System Logs shows when no source answered. The same on both clouds and names no
+    provider-specific source (owner-approved wording, 2026-12-14)."""
+    return f"No logs available for job {job_id} (the pod is gone and no saved log was found)"
+
+
 class _JobIdentityMismatch(Exception):
     """The Job under a run's recorded name belongs to another run."""
 
@@ -2120,7 +2126,7 @@ class KubernetesComputeProvider(ComputeProvider):
             head = await self._head_pod(job_id, namespace, run_id)
         except _JobIdentityMismatch:
             logger.warning("Job %s does not belong to run %s; no log source is read", job_id, run_id)
-            return f"No logs available for job {job_id} (pod cleaned up, no Cloud Logging or GCS log found)"
+            return _no_logs_message(job_id)
 
         if head is not None:
             logs = await self._read_head_log(head[0], head[1], namespace)
@@ -2138,7 +2144,7 @@ class KubernetesComputeProvider(ComputeProvider):
         if head is not None:
             return self._extract_pod_termination_info(head[1])
 
-        return f"No logs available for job {job_id} (pod cleaned up, no Cloud Logging or GCS log found)"
+        return _no_logs_message(job_id)
 
     async def _k8s_persist_job_logs(
         self, job_id: str, *, run_id: int | None = None, namespace: str | None = None
