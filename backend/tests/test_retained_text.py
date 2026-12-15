@@ -187,3 +187,17 @@ async def test_a_failed_write_is_unconfirmed(cloud, monkeypatch):
     monkeypatch.setattr(adapter, "write_bytes_create_only", broken)
     assert await save_retained_text(adapter, _uri(adapter), b"x") is SaveOutcome.UNCONFIRMED
     assert (BUCKET, KEY) not in fake.objects
+
+
+async def test_concurrent_captures_of_the_same_log_both_count_as_saved(cloud):
+    """Completion and a cancellation racing on one run: one publishes, the other reconciles."""
+    import asyncio
+
+    adapter, fake = cloud
+    outcomes = await asyncio.gather(
+        save_retained_text(adapter, _uri(adapter), b"one head pod log"),
+        save_retained_text(adapter, _uri(adapter), b"one head pod log"),
+    )
+    assert sorted(o.value for o in outcomes) == ["already_saved", "saved"]
+    assert all(o.retained for o in outcomes)
+    assert fake.objects[(BUCKET, KEY)].data == b"one head pod log"
