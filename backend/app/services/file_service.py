@@ -168,8 +168,12 @@ class FileService:
         org_id: int,
         *,
         expected_size: int | None = None,
+        expected_version: str | None = None,
     ) -> str:
         """Set ``ready_at`` once the final stored bytes are verified available; the single owner.
+
+        ``expected_version`` (an ``ObjectIdentity`` version the caller resolved) must be the object's
+        current version: an object replaced since, even by one of the same size, is not made ready.
 
         Returns ``ready`` (this call made the transition and deferred ``file.ready``),
         ``already_ready``, ``pending`` (a required checksum or expectation is not yet verified for
@@ -237,6 +241,8 @@ class FileService:
             return await _fail("size_unavailable", True)
         if expected_size is not None and size != expected_size:
             return await _fail("size_mismatch", False)
+        if expected_version is not None and observed.version != expected_version:
+            return await _fail("object_changed", False)
         if record is not None and record.status == "verified":
             stale = record.observed_bytes not in (None, size) or (
                 record.observed_object_version is not None and observed.version != record.observed_object_version

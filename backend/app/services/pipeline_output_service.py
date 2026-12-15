@@ -405,7 +405,7 @@ class PipelineOutputService:
                 if current.version != choice.exact.version:
                     logger.warning("Run %d %s is another launch's version; not registered", run.id, meta["filename"])
                     continue
-                meta = {**meta, "exact_size": choice.exact.size_bytes}
+                meta = {**meta, "exact_size": choice.exact.size_bytes, "exact_version": choice.exact.version}
             metadata_files.append(meta)
         if not metadata_files:
             return []
@@ -450,7 +450,11 @@ class PipelineOutputService:
             # A resolved version's size is what readiness checks the object against, so an object
             # replaced after the version check is never marked ready (fourth review, finding 4).
             await FileVerificationService.begin(
-                session, file_record, Expectation.none("pipeline_output"), expected_size=meta.get("exact_size")
+                session,
+                file_record,
+                Expectation.none("pipeline_output"),
+                expected_size=meta.get("exact_size"),
+                expected_version=meta.get("exact_version"),
             )
             created.append(file_record)
 

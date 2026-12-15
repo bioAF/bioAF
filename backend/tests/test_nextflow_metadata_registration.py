@@ -470,3 +470,30 @@ async def test_a_replacement_after_the_version_check_is_never_marked_ready(sessi
     assert report.size_bytes == recorded_size
     await session.refresh(report)
     assert report.ready_at is None  # the object at the name is no longer the resolved version
+
+
+async def test_an_equal_size_replacement_after_the_version_check_is_never_marked_ready(
+    session, run, cloud, monkeypatch
+):
+    """Fifth review, finding 3: readiness compares the resolved version, not only its size."""
+    adapter, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    original_trace = b"task_id\tname\tstatus\n1\tA\tCOMPLETED\n"
+    replacement = b"task_id\tname\tstatus\n1\tA\tFAILED___\n"
+    assert len(original_trace) == len(replacement)
+    await _capture_evidence(cloud, run.id, report=None, trace=original_trace)
+    original = adapter.object_identity
+
+    async def check_then_replace(uri):
+        identity = await original(uri)
+        if uri.endswith("trace.tsv"):
+            fake.put(RAW, trace_key(JOB), replacement)
+        return identity
+
+    monkeypatch.setattr(adapter, "object_identity", check_then_replace)
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    await session.commit()
+    trace = next(f for f in files if f.filename == "trace.tsv")
+    await session.refresh(trace)
+    assert trace.ready_at is None

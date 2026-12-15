@@ -203,7 +203,12 @@ class FileVerificationService:
 
     @staticmethod
     async def begin(
-        session: AsyncSession, file: File, expectation: Expectation, *, expected_size: int | None = None
+        session: AsyncSession,
+        file: File,
+        expectation: Expectation,
+        *,
+        expected_size: int | None = None,
+        expected_version: str | None = None,
     ) -> str:
         """Start a registered file on its way to readiness, in the registering transaction.
 
@@ -224,7 +229,9 @@ class FileVerificationService:
             record = await FileVerificationService.record_not_required(session, file, source=expectation.source)
             if record.status != NOT_REQUIRED:
                 return "pending"  # an earlier expectation still applies
-            return await FileService.mark_ready(session, file.id, file.organization_id, expected_size=expected_size)
+            return await FileService.mark_ready(
+                session, file.id, file.organization_id, expected_size=expected_size, expected_version=expected_version
+            )
 
         record = await FileVerificationService.record_expectation(
             session, file, source=expectation.source, md5=expectation.value or ""
