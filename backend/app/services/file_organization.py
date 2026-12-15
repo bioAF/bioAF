@@ -129,6 +129,7 @@ class FileOrganizationService:
             session, old_uri, file_uuid=file.uuid, experiment_id=experiment_id, filename=file.filename
         )
         previous = destination = None
+        proven_copy = False
         if destination_uri != old_uri:
             shared = await session.scalar(
                 select(func.count(File.id)).where(
@@ -167,16 +168,26 @@ class FileOrganizationService:
                             continue
                         except ObjectChanged:
                             raise ConflictError("This file's stored copy changed while it was being moved. Try again.")
+                        # Published from exactly the pinned source version.
+                        proven_copy = True
                         break
                     tags = observed.metadata or {}
                     same_size = previous is None or observed.identity.size_bytes == previous.size_bytes
                     if all(tags.get(k) == v for k, v in owner.items()) and same_size:
                         destination = observed.identity
+                        # An earlier, interrupted move's copy proves itself only by matching bytes.
+                        proven_copy = bool(
+                            previous is not None
+                            and previous.native_md5
+                            and observed.identity.native_md5 == previous.native_md5
+                        )
                         break
                     raise ConflictError("Something else is already stored where this file would go. Nothing was moved.")
                 if destination is None:
                     raise ConflictError("Something else is already stored where this file would go. Nothing was moved.")
-            await storage_cleanup.record_relocation(session, file, destination=destination, previous=previous)
+            await storage_cleanup.record_relocation(
+                session, file, destination=destination, previous=previous, proven_copy=proven_copy
+            )
 
         exp_project_id = None
         if experiment_id is not None:

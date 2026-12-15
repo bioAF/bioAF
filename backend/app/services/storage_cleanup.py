@@ -88,7 +88,12 @@ async def lock_file_for_storage_change(
 
 
 async def record_relocation(
-    session: AsyncSession, file: File, *, destination: ObjectIdentity, previous: ObjectIdentity | None
+    session: AsyncSession,
+    file: File,
+    *,
+    destination: ObjectIdentity,
+    previous: ObjectIdentity | None,
+    proven_copy: bool = False,
 ) -> None:
     """Point ``file`` at ``destination`` and record ``previous`` for cleanup after the caller commits.
 
@@ -107,7 +112,7 @@ async def record_relocation(
         cleanup_slot(previous) if previous is not None and previous.uri != destination.uri else None
     )
     await session.flush()
-    await FileVerificationService.relocate(session, file, destination)
+    await FileVerificationService.relocate(session, file, destination, source=previous, proven_copy=proven_copy)
 
 
 async def _other_claims(session: AsyncSession, file: File, uri: str) -> bool:

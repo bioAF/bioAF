@@ -149,11 +149,15 @@ async def test_a_moved_report_file_leaves_the_run_report_empty_as_on_gcp(
     keeps ordinary File access at its new location."""
     _install_compute(mode_adapter_factory, monkeypatch)
     await _captured_report(cloud, run)
-    report = next(f for f in await PipelineOutputService.register_nextflow_metadata(session, run) if f.filename == "report.html")
+    report = next(
+        f for f in await PipelineOutputService.register_nextflow_metadata(session, run) if f.filename == "report.html"
+    )
     other = Experiment(organization_id=admin_user.organization_id, name="Moved To", status="processing")
     session.add(other)
     await session.commit()
-    linked = await client.post(f"/api/files/{report.id}/link", json={"experiment_id": other.id}, headers=_auth(admin_token))
+    linked = await client.post(
+        f"/api/files/{report.id}/link", json={"experiment_id": other.id}, headers=_auth(admin_token)
+    )
     assert linked.status_code == 200, linked.text
     assert await _run_report(client, admin_token, run) == ""
     content = await client.get(f"/api/files/{report.id}/content", headers=_auth(admin_token))
@@ -169,3 +173,136 @@ async def test_a_never_registered_report_shows_only_while_its_current_object_is_
     assert "mine" in await _run_report(client, admin_token, run)
     await adapter.delete(adapter.build_uri(RAW, report_key(JOB, LAUNCH)))  # an older version stays readable
     assert await _run_report(client, admin_token, run) == ""
+
+
+# -- a move keeps the resolved identity only for a proven copy (seventh review, finding 1) -------
+
+TRACE_ORIGINAL = b"task_id\tname\tstatus\n1\tA\tCOMPLETED\n"
+
+
+async def _unready_trace(session, run, cloud, monkeypatch, first_attempt):
+    """Register the trace against its captured version, the first readiness read doing ``first_attempt``."""
+    from app.platform.run_diagnostics_layout import pipeline_log_key
+
+    adapter, fake = cloud
+    fake.put(RAW, trace_key(JOB, LAUNCH), TRACE_ORIGINAL)
+    ident = await adapter.object_identity(adapter.build_uri(RAW, trace_key(JOB, LAUNCH)))
+    meta = {
+        "bioaf-job-uid": "uid-mine",
+        "bioaf-run-id": str(run.id),
+        "bioaf-trace-version": ident.version,
+        "bioaf-trace-size": str(ident.size_bytes),
+        "bioaf-report-version": "absent",
+    }
+    fake.put(RAW, pipeline_log_key(JOB, LAUNCH), b"log", metadata=meta)
+    original = adapter.object_identity
+    calls = {"n": 0}
+
+    async def identity(uri):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the readiness read inside the first attempt
+            return await first_attempt(uri, original)
+        return await original(uri)
+
+    monkeypatch.setattr(adapter, "object_identity", identity)
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    await session.commit()
+    monkeypatch.setattr(adapter, "object_identity", original)
+    trace = next(f for f in files if f.filename == "trace.tsv")
+    await session.refresh(trace)
+    assert trace.ready_at is None
+    return trace
+
+
+async def _move(client, token, session, trace, admin_user):
+    other = Experiment(organization_id=admin_user.organization_id, name=f"Dest {trace.id}", status="processing")
+    session.add(other)
+    await session.commit()
+    resp = await client.post(f"/api/files/{trace.id}/link", json={"experiment_id": other.id}, headers=_auth(token))
+    assert resp.status_code == 200, resp.text
+    await session.refresh(trace)
+    return trace
+
+
+async def _retry(session, trace):
+    from app.services.file_verification_service import FileVerificationService
+
+    await FileVerificationService.retry(session, trace.id, trace.organization_id)
+    await session.commit()
+    await session.refresh(trace)
+    return trace
+
+
+async def _timed_out(uri, original):
+    raise TimeoutError("storage timed out")
+
+
+async def test_a_refused_replacement_stays_unready_after_a_move_and_retry(
+    client, admin_token, session, run, cloud, monkeypatch, admin_user
+):
+    _, fake = cloud
+
+    async def replaced(uri, original):
+        fake.put(RAW, trace_key(JOB, LAUNCH), b"task_id\tname\tstatus\n1\tA\tFAILED___\n")  # same size
+        return await original(uri)
+
+    trace = await _unready_trace(session, run, cloud, monkeypatch, replaced)
+    trace = await _move(client, admin_token, session, trace, admin_user)
+    assert (await _retry(session, trace)).ready_at is None
+
+
+async def test_a_replacement_after_a_timeout_stays_unready_after_a_move_and_retry(
+    client, admin_token, session, run, cloud, monkeypatch, admin_user
+):
+    _, fake = cloud
+    trace = await _unready_trace(session, run, cloud, monkeypatch, _timed_out)
+    fake.put(RAW, trace_key(JOB, LAUNCH), b"task_id\tname\tstatus\n9\tB\tFAILED\n")  # replaced before the move
+    trace = await _move(client, admin_token, session, trace, admin_user)
+    assert (await _retry(session, trace)).ready_at is None
+
+
+async def test_an_unchanged_original_recovers_after_a_move_and_retry(
+    client, admin_token, session, run, cloud, monkeypatch, admin_user
+):
+    trace = await _unready_trace(session, run, cloud, monkeypatch, _timed_out)
+    trace = await _move(client, admin_token, session, trace, admin_user)
+    assert (await _retry(session, trace)).ready_at is not None
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    assert content.content == TRACE_ORIGINAL
+
+
+async def test_a_destination_changed_after_a_proven_move_stays_unready(
+    client, admin_token, session, run, cloud, monkeypatch, admin_user
+):
+    adapter, fake = cloud
+    trace = await _unready_trace(session, run, cloud, monkeypatch, _timed_out)
+    trace = await _move(client, admin_token, session, trace, admin_user)
+    bucket, key = adapter.parse_uri(trace.storage_uri)
+    fake.put(bucket, key, b"task_id\tname\tstatus\n1\tA\tFAILED___\n")  # same size, at the destination
+    assert (await _retry(session, trace)).ready_at is None
+
+
+async def test_reusing_a_copy_left_by_an_interrupted_move_is_rechecked(
+    client, admin_token, session, run, cloud, monkeypatch, admin_user
+):
+    """A destination already holding this File's copy (an earlier, interrupted move) is reused only as
+    a proven copy when its bytes match the source (native MD5); a different same-size object is not."""
+    from app.services.file_organization import FileOrganizationService
+
+    adapter, fake = cloud
+    trace = await _unready_trace(session, run, cloud, monkeypatch, _timed_out)
+    other = Experiment(organization_id=admin_user.organization_id, name="Interrupted", status="processing")
+    session.add(other)
+    await session.commit()
+    destination = await FileOrganizationService.planned_location(
+        session, trace.storage_uri, file_uuid=trace.uuid, experiment_id=other.id, filename=trace.filename
+    )
+    bucket, key = adapter.parse_uri(destination)
+    owner = FileOrganizationService._owner_metadata(trace.uuid, trace.organization_id)
+    fake.put(bucket, key, b"task_id\tname\tstatus\n1\tA\tFAILED___\n", metadata=owner)  # same size, other bytes
+    resp = await client.post(
+        f"/api/files/{trace.id}/link", json={"experiment_id": other.id}, headers=_auth(admin_token)
+    )
+    assert resp.status_code == 200, resp.text
+    await session.refresh(trace)
+    assert (await _retry(session, trace)).ready_at is None
