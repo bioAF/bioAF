@@ -268,3 +268,60 @@ async def test_a_status_of_another_launch_changes_nothing(session, run):
         await PipelineMonitorService._sync_k8s_run(session, run, JOB)
     assert run.status == "running"
     assert compute.events == []
+
+
+# -- disagreeing handles are still polled under the run's identity (third review, finding 1) -----
+
+
+def _real_adapter(mode_adapter_factory, monkeypatch, job_label: str, job_uid: str):
+    from types import SimpleNamespace
+
+    from app.adapters.compute.kubernetes import KubernetesComputeProvider
+    from app.settings_contract import ComputeMode
+
+    job = SimpleNamespace(
+        metadata=SimpleNamespace(name=JOB, uid=job_uid, labels={"bioaf.io/pipeline-run": job_label}),
+        status=SimpleNamespace(conditions=[SimpleNamespace(type="Complete", status="True")], active=None),
+    )
+    batch, core = MagicMock(), MagicMock()
+    batch.read_namespaced_job.return_value = job
+    core.list_namespaced_pod.return_value = SimpleNamespace(items=[])
+    adapter = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    adapter._cluster_config = {}
+    monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda: batch)
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
+    monkeypatch.setattr(adapter, "get_task_scheduling", AsyncMock(return_value=None))
+    monkeypatch.setattr(adapter, "get_task_terminations", AsyncMock(return_value=None))
+    return adapter
+
+
+@pytest.mark.parametrize(
+    "job_label,job_uid,completes",
+    [
+        ("self", "uid-61", True),  # the run's own launch: polled and finished
+        ("self", "uid-other", False),  # another launch's UID
+        ("99", "uid-61", False),  # another run's label
+    ],
+)
+async def test_disagreeing_handles_are_polled_only_under_the_runs_identity(
+    session, run, mode_adapter_factory, monkeypatch, job_label, job_uid, completes
+):
+    run.k8s_job_name = "bioaf-pipeline-62-1765700000"  # disagrees with compute_job_ref
+    run.provider_metadata = {**run.provider_metadata, "job_uid": "uid-61"}
+    await session.commit()
+    adapter = _real_adapter(
+        mode_adapter_factory, monkeypatch, str(run.id) if job_label == "self" else job_label, job_uid
+    )
+    collect = AsyncMock(return_value=[])
+    storage = MagicMock()
+    storage.collect_outputs = collect
+    with (
+        patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=adapter),
+        patch("app.services.pipeline_monitor_service.get_storage_adapter", return_value=storage),
+        patch("app.services.experiment_service.ExperimentService.update_status", AsyncMock()),
+    ):
+        await PipelineMonitorService._sync_k8s_run(session, run, JOB)
+    assert (run.status == "completed") is completes
+    assert ("complete" in await _audit_actions(session, run.id)) is completes
+    if not completes:
+        collect.assert_not_awaited()

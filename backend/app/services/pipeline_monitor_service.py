@@ -21,6 +21,7 @@ from app.services.pipeline_run_artifacts import (
     ArtifactRole,
     RecordedJob,
     custom_log_relative,
+    polling_identity,
     artifact_evidence,
     read_custom_artifact,
     recorded_job,
@@ -390,13 +391,17 @@ class PipelineMonitorService:
         """
         # Polled under the run's recorded identity: a Job of another launch under the same name is
         # refused by the adapter and changes nothing here.
-        # A run whose recorded Job fields disagree is still polled by its compute_job_ref, as before,
-        # so it cannot stay running forever; every diagnostic read for it stays refused.
+        # A run whose recorded Job fields disagree is still polled by its compute_job_ref, so it can
+        # finish, but under the same identity checks: the Job must carry this run's label (and the
+        # recorded UID, when valid). A Job of another launch is refused before any state change.
+        # Every diagnostic read for such a run stays refused.
         job = recorded_job(run)
         try:
             compute_adapter = get_compute_adapter()
             if job is None:
-                status_result = await compute_adapter.get_job_status(job_id)
+                status_result = await compute_adapter.get_job_status(
+                    run.compute_job_ref or job_id, **polling_identity(run)
+                )
             else:
                 status_result = await compute_adapter.get_job_status(job.job, **job.adapter_identity())
         except Exception as e:

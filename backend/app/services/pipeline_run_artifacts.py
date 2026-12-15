@@ -102,6 +102,24 @@ def _choice_from(metadata: dict, name: str, uri: str) -> ArtifactChoice:
     return ArtifactChoice(allowed=True, exact=ObjectIdentity(uri=uri, size_bytes=int(size), version=version))
 
 
+def polling_identity(run: PipelineRun) -> dict:
+    """The identity a run whose recorded Job fields disagree is still polled under: its own id, its
+    recorded namespace when that is unambiguous, and its recorded UID when it is well formed."""
+    identity: dict = {"run_id": run.id}
+    uid = (run.provider_metadata or {}).get("job_uid")
+    if isinstance(uid, str) and _UID.match(uid):
+        identity["job_uid"] = uid
+    from app.services.connection_access import recorded_namespace
+
+    try:
+        namespace = recorded_namespace(run)
+    except ConnectionTargetInvalidError:
+        namespace = None
+    if namespace:
+        identity["namespace"] = namespace
+    return identity
+
+
 async def artifact_evidence(session: AsyncSession, run: PipelineRun, job: RecordedJob) -> ArtifactEvidence:
     """What the run's Nextflow report and trace reads (and their registration) may use.
 
