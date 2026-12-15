@@ -353,3 +353,15 @@ async def test_the_no_log_message_is_the_same_neutral_text_on_both_clouds(cloud,
 async def test_a_job_of_another_run_gets_the_same_neutral_text(cloud, mode_adapter_factory, monkeypatch):
     adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(job=_job(run_label="99")), _stale_google(cloud))
     assert await adapter.get_job_logs(JOB, run_id=RUN_ID) == NO_LOGS
+
+
+async def test_reads_use_the_freshly_loaded_raw_setting(cloud, mode_adapter_factory, monkeypatch):
+    """A changed RAW setting is read before each retained read, as the launch reads it."""
+    _seed(cloud, report_key(JOB), REPORT.encode())
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), {"raw_bucket_name": "bioaf-raw-old"})
+
+    async def refreshed():
+        adapter._cluster_config = {"raw_bucket_name": RAW}
+
+    monkeypatch.setattr(adapter, "_ensure_cluster_config_fresh", refreshed)
+    assert await adapter.get_job_report(JOB) == REPORT

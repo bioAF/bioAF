@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.adapters import registry
 from app.adapters.storage.gcs import GcsStorageProvider
@@ -18,6 +18,7 @@ from app.adapters.storage.s3 import S3StorageProvider
 from app.models.experiment import Experiment
 from app.models.file import File
 from app.models.pipeline_run import PipelineRun
+from app.platform.platform_config_service import PlatformConfigService
 from app.platform.run_diagnostics_layout import report_key, trace_key
 from app.services.pipeline_output_service import PipelineOutputService
 from app.settings_contract import ComputeMode
@@ -45,9 +46,17 @@ def cloud(request, mode_adapter_factory, monkeypatch):
         fake = FakeGcs(versioning=True)
         monkeypatch.setattr(adapter, "_get_gcs_client", lambda credentials=None: FakeClient(fake))
     monkeypatch.setattr(adapter, "_get_credentials", creds)
-    adapter._bucket_config = {"raw_bucket_name": RAW}
+    # A stale cached store setting: registration must not use it (one RAW source, review finding 7).
+    adapter._bucket_config = {"raw_bucket_name": "bioaf-raw-stale"}
     monkeypatch.setattr(registry, "_storage_adapter", adapter)
     return adapter, fake
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def raw_configured(session):
+    """The installation's RAW setting, as the launch's freshly loaded cluster settings read it."""
+    await PlatformConfigService.set(session, "raw_bucket_name", RAW)
+    await session.commit()
 
 
 @pytest_asyncio.fixture
@@ -79,8 +88,13 @@ async def _file_count(session, run_id: int) -> int:
 
 @pytest.mark.parametrize("raw", [None, "", "null"])
 async def test_unconfigured_raw_registers_nothing_on_the_real_adapters(session, run, cloud, raw):
-    adapter, _ = cloud
-    adapter._bucket_config = {} if raw is None else {"raw_bucket_name": raw}
+    _, fake = cloud
+    fake.put(RAW, report_key(JOB), b"<html></html>")
+    if raw is None:
+        await session.execute(text("DELETE FROM platform_config WHERE key = 'raw_bucket_name'"))
+    else:
+        await PlatformConfigService.set(session, "raw_bucket_name", raw)
+    await session.commit()
     assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
 
 
@@ -113,10 +127,10 @@ async def test_a_conflicting_recorded_job_registers_nothing(session, run, cloud)
 async def test_an_unrelated_storage_error_is_not_swallowed(session, run, cloud, monkeypatch):
     adapter, _ = cloud
 
-    async def broken(store, key):
-        raise RuntimeError("config store unreachable")
+    def broken(bucket, key):
+        raise RuntimeError("storage adapter broken")
 
-    monkeypatch.setattr(adapter, "resolve_uri", broken)
+    monkeypatch.setattr(adapter, "build_uri", broken)
     with pytest.raises(RuntimeError):
         await PipelineOutputService.register_nextflow_metadata(session, run)
 

@@ -2039,6 +2039,8 @@ class KubernetesComputeProvider(ComputeProvider):
         return get_storage_adapter().build_uri(bucket, key)
 
     async def _read_retained(self, key_for, job_id: str, *, strict: bool = False) -> RetainedText:
+        # The same freshly loaded setting the launch and the capture use (one RAW source).
+        await self._ensure_cluster_config_fresh()
         try:
             uri = self._raw_uri(key_for(job_id))
         except ValueError:

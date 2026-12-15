@@ -338,10 +338,9 @@ class PipelineOutputService:
         if not run.compute_job_ref:
             return []
 
-        from app.adapters.models import StorageStore
         from app.adapters.registry import get_storage_adapter
-        from app.exceptions import ValidationError
-        from app.platform.run_diagnostics_layout import report_key, trace_key
+        from app.platform.platform_config_service import PlatformConfigService
+        from app.platform.run_diagnostics_layout import raw_bucket_from_config, report_key, trace_key
         from app.services.pipeline_run_artifacts import recorded_job
 
         # The keys Nextflow was told to write, under the run's agreeing recorded Job; a conflicting
@@ -350,13 +349,15 @@ class PipelineOutputService:
         if job is None:
             return []
 
-        adapter = get_storage_adapter()
-        try:
-            report_uri = await adapter.resolve_uri(StorageStore.RAW, report_key(job.job))
-            trace_uri = await adapter.resolve_uri(StorageStore.RAW, trace_key(job.job))
-        except (ValidationError, ValueError):
-            # No RAW store configured for this install: the real adapters raise ValidationError.
+        # One RAW source for launch, capture, reads and registration: the installation's setting,
+        # read fresh (the launch reads it through the freshly loaded cluster settings). Missing,
+        # empty or "null" means no diagnostic destination, so nothing is registered.
+        raw_bucket = raw_bucket_from_config(await PlatformConfigService.get_many(session, ["raw_bucket_name"]))
+        if raw_bucket is None:
             return []
+        adapter = get_storage_adapter()
+        report_uri = adapter.build_uri(raw_bucket, report_key(job.job))
+        trace_uri = adapter.build_uri(raw_bucket, trace_key(job.job))
 
         metadata_files = [
             {
