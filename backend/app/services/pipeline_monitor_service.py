@@ -17,11 +17,13 @@ from app.services.run_output_location_service import RunOutputLocationService
 from app.services.pipeline_log_capture import capture_run_log
 from app.services.run_transitions import claim_terminal
 from app.services.pipeline_run_artifacts import (
+    REPORT_RELATIVE,
     ArtifactRole,
     RecordedJob,
-    custom_log_suffix,
+    custom_log_relative,
     read_custom_artifact,
     recorded_job,
+    relative_key,
 )
 from app.services.post_commit_events import defer_event
 from app.services.event_types import PIPELINE_COMPLETED, PIPELINE_FAILED, PIPELINE_OOM
@@ -729,7 +731,7 @@ class PipelineMonitorService:
                 output_meta: dict = {"files": [f.filename for f in collected]}
 
                 if is_custom:
-                    report_uri, report_format = _find_custom_report(collected)
+                    report_uri, report_format = _find_custom_report(collected, outdir)
                     if report_uri:
                         output_meta["report_path"] = report_uri
                         output_meta["report_format"] = report_format
@@ -737,7 +739,7 @@ class PipelineMonitorService:
                     version = run.custom_pipeline_version
                     log_path_setting = version.log_file_path if version else None
                     if log_path_setting:
-                        log_uri = _find_custom_log(collected, log_path_setting)
+                        log_uri = _find_custom_log(collected, log_path_setting, outdir)
                         if log_uri:
                             output_meta["custom_log_path"] = log_uri
 
@@ -990,39 +992,34 @@ class PipelineMonitorService:
             return ""
 
 
-def _find_custom_report(collected: list[StoredObject]) -> tuple[str | None, str | None]:
-    """Detect a `report/report.html` or `report/report.md` artifact in collected outputs.
+def _find_custom_report(collected: list[StoredObject], outdir: str) -> tuple[str | None, str | None]:
+    """The run report: exactly `report/report.html` or `report/report.md` under the run's outputs.
 
-    HTML is preferred when both are present.
+    HTML is preferred when both are present. A nested `.../report/report.html` is not the report.
     """
-    html_uri: str | None = None
-    md_uri: str | None = None
-    for f in collected:
-        uri = f.storage_uri or ""
-        if uri.endswith("/report/report.html"):
-            html_uri = uri
-        elif uri.endswith("/report/report.md"):
-            md_uri = uri
-    if html_uri:
-        return html_uri, "html"
-    if md_uri:
-        return md_uri, "md"
+    storage = get_storage_adapter()
+    found = {relative_key(storage, f.storage_uri, outdir): f.storage_uri for f in collected}
+    for fmt in ("html", "md"):
+        uri = found.get(REPORT_RELATIVE[fmt])
+        if uri:
+            return uri, fmt
     return None, None
 
 
-def _find_custom_log(collected: list[StoredObject], log_file_path: str) -> str | None:
-    """Find a custom log artifact whose storage URI ends with the configured log path.
+def _find_custom_log(collected: list[StoredObject], log_file_path: str, outdir: str) -> str | None:
+    """The custom log: exactly the configured path under the run's outputs.
 
-    `log_file_path` is the path inside the pod (e.g. `/outputs/analysis.log`);
-    collected URIs end with the same suffix relative to the outputs root.
+    `log_file_path` is the path inside the pod (e.g. `/outputs/logs/analysis.log`); the saved
+    object's key relative to the run's output directory must equal it (`logs/analysis.log`), so
+    `archive/logs/analysis.log` is not the log.
     """
-    needle = custom_log_suffix(log_file_path)
-    if needle is None:
+    expected = custom_log_relative(log_file_path)
+    if expected is None:
         return None
+    storage = get_storage_adapter()
     for f in collected:
-        uri = f.storage_uri or ""
-        if uri.endswith(needle):
-            return uri
+        if relative_key(storage, f.storage_uri, outdir) == expected:
+            return f.storage_uri
     return None
 
 

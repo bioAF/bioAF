@@ -61,24 +61,35 @@ class ArtifactRole(str, Enum):
     LOG = "log"
 
 
-def custom_log_suffix(log_file_path: str | None) -> str | None:
-    """The configured log path as a suffix of its saved URI (``/outputs/x.log`` -> ``/x.log``)."""
+# The run report's place relative to the outputs root (docs/guides/custom-pipelines.md).
+REPORT_RELATIVE = {"html": "report/report.html", "md": "report/report.md"}
+
+
+def custom_log_relative(log_file_path: str | None) -> str | None:
+    """The configured log path relative to the outputs root (``/outputs/logs/x.log`` -> ``logs/x.log``)."""
     relative = log_file_path or ""
     if relative.startswith("/outputs/"):
         relative = relative[len("/outputs/") :]
     relative = relative.lstrip("/")
-    if not relative:
+    return relative or None
+
+
+def relative_key(storage, uri: str | None, outdir: str) -> str | None:
+    """``uri``'s key relative to the run's output directory, or None when it is not inside it."""
+    if not uri_within(storage, uri, outdir):
         return None
-    return "/" + relative
+    _, key = storage.parse_uri(uri)
+    _, directory = storage.parse_uri(outdir)
+    return key[len(directory.rstrip("/")) + 1 :]
 
 
-def _role_matches(run: PipelineRun, uri: str, role: ArtifactRole, report_format: str | None) -> bool:
+def _role_matches(run: PipelineRun, relative: str, role: ArtifactRole, report_format: str | None) -> bool:
+    """The whole relative path must be the role's own: a lookalike nested path is not it."""
     if role is ArtifactRole.REPORT:
-        expected = "/report/report.md" if report_format == "md" else "/report/report.html"
-        return uri.endswith(expected)
+        return relative == REPORT_RELATIVE["md" if report_format == "md" else "html"]
     version = run.custom_pipeline_version
-    suffix = custom_log_suffix(version.log_file_path if version else None)
-    return suffix is not None and uri.endswith(suffix)
+    expected = custom_log_relative(version.log_file_path if version else None)
+    return expected is not None and relative == expected
 
 
 async def authorized_artifact_uri(
@@ -97,7 +108,8 @@ async def authorized_artifact_uri(
             "Run %s output location not authorized (error_type=%s); nothing is read", run.id, type(exc).__name__
         )
         return None
-    if not uri_within(storage, uri, outdir) or not _role_matches(run, uri, role, report_format):
+    relative = relative_key(storage, uri, outdir)
+    if relative is None or not _role_matches(run, relative, role, report_format):
         logger.warning("Run %s %s reference is outside its own output location or role; refused", run.id, role.value)
         return None
     return uri

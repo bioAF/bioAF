@@ -116,6 +116,21 @@ async def _make_custom_run(
     return run, version
 
 
+async def _uri_aware_storage(session):
+    """A storage double that builds and parses URIs as GCS does, with the results bucket these
+    tests' output URIs name, so the run's output folder is real."""
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.platform.platform_config_service import PlatformConfigService
+
+    await PlatformConfigService.set(session, "results_bucket_name", "results")
+    await session.commit()
+    uris = GcsStorageProvider()
+    storage = AsyncMock()
+    storage.build_uri = uris.build_uri
+    storage.parse_uri = uris.parse_uri
+    return storage
+
+
 async def _loaded(session, run):
     """The run as a route loads it, with its Custom Pipeline version."""
     return (await session.execute(select(PipelineRun).where(PipelineRun.id == run.id))).scalar_one()
@@ -134,6 +149,9 @@ async def _in_run_folder(session, run, relative: str) -> str:
 
 # --- Helper unit tests ---
 
+# The run's output folder the helper URIs below sit in.
+_HELPER_OUTDIR = "gs://b/exp/1/runs/2"
+
 
 def test_find_custom_report_prefers_html():
     collected = [
@@ -141,7 +159,7 @@ def test_find_custom_report_prefers_html():
         StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/report/report.html"),
         StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/data.csv"),
     ]
-    uri, fmt = _find_custom_report(collected)
+    uri, fmt = _find_custom_report(collected, _HELPER_OUTDIR)
     assert fmt == "html"
     assert uri.endswith("/report/report.html")
 
@@ -151,14 +169,14 @@ def test_find_custom_report_falls_back_to_md():
         StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/report/report.md"),
         StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/data.csv"),
     ]
-    uri, fmt = _find_custom_report(collected)
+    uri, fmt = _find_custom_report(collected, _HELPER_OUTDIR)
     assert fmt == "md"
     assert uri.endswith("/report/report.md")
 
 
 def test_find_custom_report_none_when_missing():
     collected = [StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/data.csv")]
-    assert _find_custom_report(collected) == (None, None)
+    assert _find_custom_report(collected, _HELPER_OUTDIR) == (None, None)
 
 
 def test_find_custom_log_matches_outputs_relative_path():
@@ -166,19 +184,19 @@ def test_find_custom_log_matches_outputs_relative_path():
         StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/analysis.log"),
         StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/data.csv"),
     ]
-    assert _find_custom_log(collected, "/outputs/analysis.log") == ("gs://b/exp/1/runs/2/analysis.log")
+    assert _find_custom_log(collected, "/outputs/analysis.log", _HELPER_OUTDIR) == ("gs://b/exp/1/runs/2/analysis.log")
 
 
 def test_find_custom_log_supports_nested_path():
     collected = [
         StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/logs/run.log"),
     ]
-    assert _find_custom_log(collected, "/outputs/logs/run.log") == ("gs://b/exp/1/runs/2/logs/run.log")
+    assert _find_custom_log(collected, "/outputs/logs/run.log", _HELPER_OUTDIR) == ("gs://b/exp/1/runs/2/logs/run.log")
 
 
 def test_find_custom_log_returns_none_when_missing():
     collected = [StoredObject(filename="f", storage_uri="gs://b/exp/1/runs/2/data.csv")]
-    assert _find_custom_log(collected, "/outputs/analysis.log") is None
+    assert _find_custom_log(collected, "/outputs/analysis.log", _HELPER_OUTDIR) is None
 
 
 # --- Completion behavior tests ---
@@ -289,7 +307,7 @@ async def test_custom_completion_detects_html_report(session, admin_user, env_ve
 
     mock_compute = AsyncMock()
     mock_compute.get_job_status.return_value = _job_status_from_dict({"status": "completed", "pod_name": "pod"})
-    mock_storage = AsyncMock()
+    mock_storage = await _uri_aware_storage(session)
     mock_storage.collect_outputs.return_value = [
         StoredObject(
             filename="report.html",
@@ -324,7 +342,7 @@ async def test_custom_completion_detects_md_report_when_no_html(session, admin_u
 
     mock_compute = AsyncMock()
     mock_compute.get_job_status.return_value = _job_status_from_dict({"status": "completed", "pod_name": "pod"})
-    mock_storage = AsyncMock()
+    mock_storage = await _uri_aware_storage(session)
     mock_storage.collect_outputs.return_value = [
         StoredObject(
             filename="report.md",
@@ -382,7 +400,7 @@ async def test_custom_completion_records_custom_log_path(session, admin_user, en
 
     mock_compute = AsyncMock()
     mock_compute.get_job_status.return_value = _job_status_from_dict({"status": "completed", "pod_name": "pod"})
-    mock_storage = AsyncMock()
+    mock_storage = await _uri_aware_storage(session)
     mock_storage.collect_outputs.return_value = [
         StoredObject(
             filename="analysis.log",

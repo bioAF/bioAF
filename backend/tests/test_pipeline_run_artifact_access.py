@@ -407,3 +407,53 @@ async def test_legacy_process_logs_use_the_recorded_job_never_the_run_number(ses
     compute.get_job_logs.reset_mock()
     assert await PipelineMonitorService.logs_for_run(session, bare, "ALIGN") == {"stdout": "", "stderr": ""}
     compute.get_job_logs.assert_not_awaited()
+
+
+# -- exact relative paths ------------------------------------------------------------------------
+
+
+def _objects(*uris):
+    from app.adapters.models import StoredObject
+
+    return [StoredObject(filename=u.rsplit("/", 1)[1], storage_uri=u) for u in uris]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_discovery_matches_the_whole_path_under_the_run_folder(reverse):
+    from app.services.pipeline_monitor_service import _find_custom_log, _find_custom_report
+
+    outdir = "gs://bioaf-results-t/experiments/1/pipeline-runs/2"
+    uris = [
+        f"{outdir}/archive/logs/analysis.log",
+        f"{outdir}/logs/analysis.log",
+        f"{outdir}/subdir/report/report.html",
+        f"{outdir}/report/report.html",
+    ]
+    collected = _objects(*(reversed(uris) if reverse else uris))
+    assert _find_custom_log(collected, "/outputs/logs/analysis.log", outdir) == f"{outdir}/logs/analysis.log"
+    assert _find_custom_report(collected, outdir) == (f"{outdir}/report/report.html", "html")
+
+
+def test_a_nested_report_alone_is_not_the_run_report():
+    from app.services.pipeline_monitor_service import _find_custom_report
+
+    outdir = "gs://bioaf-results-t/experiments/1/pipeline-runs/2"
+    assert _find_custom_report(_objects(f"{outdir}/subdir/report/report.html"), outdir) == (None, None)
+
+
+async def test_reads_refuse_a_lookalike_path_inside_the_run_folder(
+    session, admin_user, env_version, compute, store, results_bucket
+):
+    run = await _custom_run(session, admin_user, env_version, log_file_path="/outputs/logs/analysis.log")
+    for report, log in [
+        (f"{_outdir(run)}/subdir/report/report.html", f"{_outdir(run)}/archive/logs/analysis.log"),
+    ]:
+        store.objects[report] = b"<html>nested</html>"
+        store.objects[log] = b"archived log"
+        run.output_files_json = {"report_path": report, "report_format": "html", "custom_log_path": log}
+        await session.commit()
+        run = await _fresh(session, run)
+        assert await PipelineMonitorService.report_for_run(session, run) == ""
+        logs = await PipelineMonitorService.logs_for_run(session, run, "")
+        assert logs["custom_log_missing"] is True
+    assert store.reads == []
