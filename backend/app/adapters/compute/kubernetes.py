@@ -1312,8 +1312,18 @@ class KubernetesComputeProvider(ComputeProvider):
             return None
 
     _RUN_ID_LABEL = "bioaf.io/run-id"
+    # Every task pod of a launch with a launch id also carries it, so a task left by an earlier
+    # launch that reused the run number is never this launch's evidence (fourth review, finding 5).
+    _LAUNCH_ID_LABEL = "bioaf.io/launch-id"
 
-    def _read_task_scheduling(self, run_id: int, namespace: str) -> dict:
+    def _task_selector(self, run_id: int, launch_id: str | None) -> str:
+        """The launch's task pods when it has a launch id; a run from before launch ids by run id."""
+        selector = f"{self._RUN_ID_LABEL}={run_id}"
+        if launch_id:
+            selector += f",{self._LAUNCH_ID_LABEL}={launch_id}"
+        return selector
+
+    def _read_task_scheduling(self, run_id: int, namespace: str, launch_id: str | None = None) -> dict:
         """Blocking read of a run's task pods and whether they can be placed."""
         from app.adapters.failure_classification import (
             FAILURE_REASON_RESOURCE_EXHAUSTED,
@@ -1324,7 +1334,7 @@ class KubernetesComputeProvider(ComputeProvider):
         core_client = self._get_k8s_core_client()
         pods = core_client.list_namespaced_pod(
             namespace=namespace,
-            label_selector=f"{self._RUN_ID_LABEL}={run_id}",
+            label_selector=self._task_selector(run_id, launch_id),
         )
 
         scheduled = 0
@@ -1374,12 +1384,12 @@ class KubernetesComputeProvider(ComputeProvider):
             "message": message,
         }
 
-    def _read_task_terminations(self, run_id: int, namespace: str) -> list[dict]:
+    def _read_task_terminations(self, run_id: int, namespace: str, launch_id: str | None = None) -> list[dict]:
         """Blocking read of how this run's task containers died. Called off-loop."""
         core_client = self._get_k8s_core_client()
         pods = core_client.list_namespaced_pod(
             namespace=namespace,
-            label_selector=f"{self._RUN_ID_LABEL}={run_id}",
+            label_selector=self._task_selector(run_id, launch_id),
         )
 
         terminations = []
@@ -1400,7 +1410,9 @@ class KubernetesComputeProvider(ComputeProvider):
                 )
         return terminations
 
-    async def get_task_terminations(self, run_id: int, namespace: str = "bioaf-pipelines") -> list | None:
+    async def get_task_terminations(
+        self, run_id: int, namespace: str = "bioaf-pipelines", *, launch_id: str | None = None
+    ) -> list | None:
         """How this run's task containers died, or None if unknowable.
 
         Exit 137 is SIGKILL, which OOM, disk eviction and Spot preemption all
@@ -1414,12 +1426,14 @@ class KubernetesComputeProvider(ComputeProvider):
         distinction.
         """
         try:
-            return await asyncio.to_thread(self._read_task_terminations, run_id, namespace)
+            return await asyncio.to_thread(self._read_task_terminations, run_id, namespace, launch_id)
         except Exception as exc:
             logger.debug("Task termination read failed for run %s: %s", run_id, exc)
             return None
 
-    async def get_task_scheduling(self, run_id: int, namespace: str = "bioaf-pipelines") -> dict | None:
+    async def get_task_scheduling(
+        self, run_id: int, namespace: str = "bioaf-pipelines", *, launch_id: str | None = None
+    ) -> dict | None:
         """Whether this run's task pods can be placed, or None if unknowable.
 
         None means the cluster could not be asked. It must not be read as "nothing
@@ -1427,7 +1441,7 @@ class KubernetesComputeProvider(ComputeProvider):
         because a monitoring failure must never itself fail a healthy run.
         """
         try:
-            return await asyncio.to_thread(self._read_task_scheduling, run_id, namespace)
+            return await asyncio.to_thread(self._read_task_scheduling, run_id, namespace, launch_id)
         except Exception as exc:
             logger.debug("Task scheduling read failed for run %s: %s", run_id, exc)
             return None
@@ -1581,6 +1595,7 @@ class KubernetesComputeProvider(ComputeProvider):
         pipeline_disk_gb: int | None = None,
         run_id: int | None = None,
         pipeline_pool: PipelinePoolCapacity | None = None,
+        launch_id: str | None = None,
     ) -> str:
         """Build a nextflow.config for K8s executor mode.
 
@@ -1610,7 +1625,12 @@ class KubernetesComputeProvider(ComputeProvider):
         # Pending pod cannot be attributed and `_k8s_get_job_status` sees only the
         # HEAD pod (it selects on `job-name`). That is why run 44 reported `running`
         # for 35 minutes while eleven tasks sat unschedulable.
-        if run_id is not None:
+        if run_id is not None and launch_id:
+            lines.append(
+                f"process.pod = [[label: 'bioaf.io/run-id', value: '{run_id}'], "
+                f"[label: 'bioaf.io/launch-id', value: '{launch_id}']]"
+            )
+        elif run_id is not None:
             lines.append(f"process.pod = [[label: 'bioaf.io/run-id', value: '{run_id}']]")
 
         # Skip nf-schema's live S3 validation of the public igenomes_base default
@@ -2015,6 +2035,7 @@ class KubernetesComputeProvider(ComputeProvider):
             pipeline_disk_gb=int(pipeline_disk_raw) if pipeline_disk_raw.isdigit() else None,
             run_id=spec.run_id or None,
             pipeline_pool=spec.pipeline_pool,
+            launch_id=launch_id,
         )
         return NextflowLaunch(image=self.NEXTFLOW_IMAGE, command=tuple(command), config=config)
 

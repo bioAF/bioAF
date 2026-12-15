@@ -94,7 +94,9 @@ class ComputeProvider(ABC):
         """
         return None
 
-    async def get_task_terminations(self, run_id: int, namespace: str = "") -> list | None:
+    async def get_task_terminations(
+        self, run_id: int, namespace: str = "", *, launch_id: str | None = None
+    ) -> list | None:
         """How a run's task containers died, or None when unknowable.
 
         None means the backend could not be asked, which is distinct from "nothing
@@ -102,7 +104,9 @@ class ComputeProvider(ABC):
         """
         return None
 
-    async def get_task_scheduling(self, run_id: int, namespace: str = "") -> dict | None:
+    async def get_task_scheduling(
+        self, run_id: int, namespace: str = "", *, launch_id: str | None = None
+    ) -> dict | None:
         """Whether a run's task pods can be placed, or None when unknowable.
 
         None is not "fine": it means the backend could not be asked, and callers

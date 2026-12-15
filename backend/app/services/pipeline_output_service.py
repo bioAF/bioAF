@@ -387,7 +387,7 @@ class PipelineOutputService:
         ]
         # Only this launch's objects: refused ones are skipped, and where the capture recorded an
         # exact version the object at the key must still be that version.
-        metadata_files = []
+        metadata_files: list[dict] = []
         for choice, meta in candidates:
             if not choice.allowed:
                 continue

@@ -666,3 +666,72 @@ async def test_a_failed_version_lookup_at_capture_is_recorded_as_unchecked(cloud
     meta = cloud.fake.objects[(RAW, pipeline_log_key(JOB))].metadata
     assert meta["bioaf-trace-version"] == "unchecked"
     assert meta["bioaf-report-version"] == "unchecked"
+
+
+# -- task evidence belongs to the launch (fourth review, finding 5) ------------------------------
+
+
+def test_task_pods_carry_the_launch_id_as_well_as_the_run_id():
+    config = KubernetesComputeProvider._build_nextflow_k8s_config(
+        namespace="bioaf-pipelines", has_gcs_secret=False, run_id=RUN_ID, launch_id=LAUNCH_A
+    )
+    assert f"[label: 'bioaf.io/run-id', value: '{RUN_ID}']" in config
+    assert f"[label: 'bioaf.io/launch-id', value: '{LAUNCH_A}']" in config
+
+
+def _task_pod(name, *, launch, pending=True):
+    labels = {"bioaf.io/run-id": str(RUN_ID)}
+    if launch:
+        labels["bioaf.io/launch-id"] = launch
+    condition = SimpleNamespace(type="PodScheduled", status="False", reason="Unschedulable", message="0/3 nodes")
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name, labels=labels),
+        spec=SimpleNamespace(node_name=None if pending else "n1"),
+        status=SimpleNamespace(
+            phase="Pending" if pending else "Running", conditions=[condition] if pending else [], container_statuses=[]
+        ),
+    )
+
+
+class _TaskCluster:
+    def __init__(self, pods):
+        self.pods = pods
+        self.selectors = []
+        self.core = MagicMock()
+        self.core.list_namespaced_pod.side_effect = self._list
+
+    def _list(self, namespace, label_selector, **_kw):
+        self.selectors.append(label_selector)
+        wanted = dict(part.split("=", 1) for part in label_selector.split(","))
+        return SimpleNamespace(
+            items=[p for p in self.pods if all(p.metadata.labels.get(k) == v for k, v in wanted.items())]
+        )
+
+
+@pytest.mark.parametrize(
+    "pods,unschedulable",
+    [
+        ([_task_pod("stale", launch=None)], 0),  # a day-old task of an earlier launch with this run number
+        ([_task_pod("current", launch=LAUNCH_A)], 1),
+        ([_task_pod("stale", launch=LAUNCH_B), _task_pod("current", launch=LAUNCH_A, pending=False)], 0),
+    ],
+    ids=["stale", "current", "mixed"],
+)
+async def test_scheduling_counts_only_this_launchs_tasks(cloud, mode_adapter_factory, monkeypatch, pods, unschedulable):
+    tasks = _TaskCluster(pods)
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: tasks.core)
+    result = await adapter.get_task_scheduling(RUN_ID, "bioaf-pipelines", launch_id=LAUNCH_A)
+    assert result["unschedulable"] == unschedulable
+    assert tasks.selectors == [f"bioaf.io/run-id={RUN_ID},bioaf.io/launch-id={LAUNCH_A}"]
+    terminations = await adapter.get_task_terminations(RUN_ID, "bioaf-pipelines", launch_id=LAUNCH_A)
+    assert terminations == [] or all(t.get("pod") != "stale" for t in terminations)
+
+
+async def test_a_run_from_before_launch_ids_keeps_the_run_id_selector(cloud, mode_adapter_factory, monkeypatch):
+    tasks = _TaskCluster([_task_pod("old", launch=None)])
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: tasks.core)
+    result = await adapter.get_task_scheduling(RUN_ID, "bioaf-pipelines")
+    assert result["unschedulable"] == 1
+    assert tasks.selectors == [f"bioaf.io/run-id={RUN_ID}"]

@@ -325,3 +325,17 @@ async def test_disagreeing_handles_are_polled_only_under_the_runs_identity(
     assert ("complete" in await _audit_actions(session, run.id)) is completes
     if not completes:
         collect.assert_not_awaited()
+
+
+async def test_task_evidence_is_read_for_this_launch_only(session, run):
+    """Fourth review, finding 5: a stale task of an earlier launch with this run number never counts."""
+    launch = "e" * 32
+    run.provider_metadata = {**run.provider_metadata, "launch_id": launch}
+    await session.commit()
+    compute = _Compute()
+    compute.get_job_status = AsyncMock(return_value=MagicMock(status="running", provider_details={}))
+    with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
+        await PipelineMonitorService._sync_k8s_run(session, run, JOB)
+    scope = {"namespace": "bioaf-pipelines", "launch_id": launch}
+    assert compute.get_task_scheduling.await_args.kwargs == scope
+    assert compute.get_task_terminations.await_args.kwargs == scope

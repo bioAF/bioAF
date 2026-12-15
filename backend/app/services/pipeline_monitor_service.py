@@ -252,7 +252,7 @@ class PipelineMonitorService:
         for many cycles.
         """
         try:
-            terminations = await compute_adapter.get_task_terminations(run.id)
+            terminations = await compute_adapter.get_task_terminations(run.id, **_task_scope(run))
         except Exception as exc:
             logger.debug("Task terminations unavailable for run %d (error_type=%s)", run.id, type(exc).__name__)
             return
@@ -307,7 +307,7 @@ class PipelineMonitorService:
           cannot be attributed to it would be worse than the blindness it replaces.
         """
         try:
-            scheduling = await compute_adapter.get_task_scheduling(run.id)
+            scheduling = await compute_adapter.get_task_scheduling(run.id, **_task_scope(run))
         except Exception as exc:
             logger.debug("Task scheduling unavailable for run %d (error_type=%s)", run.id, type(exc).__name__)
             return False
@@ -1167,6 +1167,22 @@ def _storable_process(proc: ProcessInfo) -> ProcessInfo | None:
             "exit_code": proc.exit_code if proc.exit_code is None or abs(proc.exit_code) <= _INT32_MAX else None,
         }
     )
+
+
+def _task_scope(run: PipelineRun) -> dict:
+    """The launch's own task pods: its recorded namespace and launch id when it has them.
+
+    A run from before launch ids keeps the run-id selector in the default namespace, as before.
+    """
+    job = recorded_job(run)
+    if job is None:
+        return {}
+    scope: dict = {}
+    if job.namespace:
+        scope["namespace"] = job.namespace
+    if job.launch_id:
+        scope["launch_id"] = job.launch_id
+    return scope
 
 
 # The failure messages bioAF writes itself when no workload log text is available.
