@@ -152,8 +152,12 @@ class FakeS3:
             self.before_publish()
         if IfNoneMatch == "*" and (Bucket, Key) in self.objects:
             raise _error("PreconditionFailed", 412, "CopyObject")
-        self.put(Bucket, Key, src.data, kw.get("Metadata", src.metadata), kw.get("ContentType", src.content_type))
-        return {}
+        obj = self.put(Bucket, Key, src.data, kw.get("Metadata", src.metadata), kw.get("ContentType", src.content_type))
+        # What S3 answers: the published version (when versioned) and its ETag.
+        resp: dict = {"CopyObjectResult": {"ETag": obj.etag}}
+        if obj.version_id:
+            resp["VersionId"] = obj.version_id
+        return resp
 
     def put_object(self, Bucket, Key, Body, ContentType=None, Metadata=None, IfNoneMatch=None, **kw):
         self.calls.append(("put_object", {"Key": Key, "IfNoneMatch": IfNoneMatch, **kw}))
@@ -279,9 +283,13 @@ class FakeS3:
         if IfNoneMatch == "*" and (Bucket, Key) in self.objects:
             raise _error("PreconditionFailed", 412, "CompleteMultipartUpload")
         data = b"".join(upload["parts"][p["PartNumber"]] for p in MultipartUpload["Parts"])
-        self.put(Bucket, Key, data, upload["metadata"], upload["ct"], multipart=True)
+        obj = self.put(Bucket, Key, data, upload["metadata"], upload["ct"], multipart=True)
         del self.uploads[UploadId]
-        return {}
+        # What S3 answers: the published version (when versioned) and its ETag.
+        resp: dict = {"ETag": obj.etag, "Bucket": Bucket, "Key": Key}
+        if obj.version_id:
+            resp["VersionId"] = obj.version_id
+        return resp
 
     def abort_multipart_upload(self, Bucket, Key, UploadId):
         self.aborted.append(UploadId)

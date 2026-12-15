@@ -1546,9 +1546,10 @@ class S3StorageProvider(StorageProvider):
                 return RuntimeError("Concurrent write to the storage destination")
             return e
 
+        response: dict = {}
         if size <= _SINGLE_COPY_MAX:
             try:
-                client.copy_object(
+                response = client.copy_object(
                     Bucket=dst_bucket,
                     Key=dst_key,
                     CopySource=copy_source,
@@ -1579,7 +1580,7 @@ class S3StorageProvider(StorageProvider):
                         CopySourceRange=f"bytes={start}-{end}",
                     )
                     parts.append({"PartNumber": number, "ETag": resp["CopyPartResult"]["ETag"]})
-                client.complete_multipart_upload(
+                response = client.complete_multipart_upload(
                     Bucket=dst_bucket,
                     Key=dst_key,
                     UploadId=upload_id,
@@ -1594,10 +1595,24 @@ class S3StorageProvider(StorageProvider):
                 if isinstance(e, ClientError):
                     raise refused(e) from e
                 raise
-        published = self._identity_from_head(dest_uri, client.head_object(Bucket=dst_bucket, Key=dst_key))
-        if published.size_bytes != size:
+        # The identity this copy published, from its own response: the version id on a versioned
+        # bucket, otherwise the returned ETag (a condition naming that object, never a checksum). A
+        # later lookup by name could see a replacement, so the name is only checked against it.
+        response = response or {}
+        version_id = response.get("VersionId")
+        published_etag = (response.get("CopyObjectResult") or {}).get("ETag") or response.get("ETag")
+        if version_id and version_id != "null":
+            published_version = f"versionid:{version_id}"
+        elif published_etag:
+            published_version = f"etag:{published_etag}"
+        else:
+            raise StorageOutcomeUnknown(dest_uri, "the copy did not report what it published")
+        current = self._identity_from_head(dest_uri, client.head_object(Bucket=dst_bucket, Key=dst_key))
+        if current.version != published_version:
+            raise ObjectChanged(dest_uri)
+        if current.size_bytes != size:
             raise RuntimeError("Storage copy verification failed: size differs")
-        return published
+        return current
 
     def _s3_delete_if_unchanged(self, identity: ObjectIdentity, creds) -> bool:
         """Delete the observed version only: by ``VersionId`` once the current version is confirmed to

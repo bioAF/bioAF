@@ -5464,6 +5464,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_s3_copy_identity.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_s3_storage_adapter.py": {
    "category": "no_database",
    "evidence": [],
