@@ -5298,6 +5298,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_retained_pipeline_diagnostics.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_retained_text.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_role_service.py": {
    "category": "real_commit",
    "evidence": [
@@ -5333,6 +5343,11 @@
    "route": "committed_reset_candidate"
   },
   "test_route_permission_contract.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_run_diagnostics_layout.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"

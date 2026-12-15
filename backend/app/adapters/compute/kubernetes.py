@@ -16,9 +16,10 @@ import os
 import shlex
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from kubernetes import client
+from kubernetes.client.rest import ApiException
 
 from app.config import compute_mode_for
 from app.settings_contract import ComputeMode, is_simulated
@@ -35,6 +36,13 @@ from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ConnectionTargetInvalidError, ValidationError
 from app.platform.nextflow_params import INTERNAL_PARAMS, parameter_argument, refuse_malformed_parameter_names
 from app.platform.run_output_layout import directory_prefix, results_bucket_from_config, run_output_key
+from app.platform.run_diagnostics_layout import pipeline_log_key, raw_bucket_from_config, report_key, trace_key
+from app.adapters.storage.retained_text import (
+    RetainedOutcome,
+    RetainedText,
+    read_retained_text,
+    save_retained_text,
+)
 from app.platform.node_capacity import (
     GKE_ALLOCATABLE_FALLBACK,
     GKE_DISK_ALLOCATABLE_FRACTION,
@@ -115,6 +123,20 @@ def _on_eks() -> bool:
     from app.platform.cloud_provider import backend_for
 
     return backend_for("cluster_auth") == "eks"
+
+
+# Every pipeline Job carries its run's id under this label (k8s_manifest).
+PIPELINE_RUN_LABEL = "bioaf.io/pipeline-run"
+
+# Bounds on the optional GKE Cloud Logging read: Cloud Logging keeps container logs 30 days.
+CLOUD_LOGGING_LOOKBACK_DAYS = 30
+CLOUD_LOGGING_PAGE_SIZE = 1000
+CLOUD_LOGGING_MAX_ENTRIES = 200_000
+CLOUD_LOGGING_MAX_BYTES = 64 * 1024 * 1024
+
+
+class _JobIdentityMismatch(Exception):
+    """The Job under a run's recorded name belongs to another run."""
 
 
 # The Kubernetes service account every pipeline Job runs as; its annotation binds it to the cloud identity.
@@ -333,10 +355,10 @@ class KubernetesComputeProvider(ComputeProvider):
         items = await self._local_list_jobs(filters) if self.is_local else await self._k8s_list_jobs(filters)
         return [_job_status_from_dict(d) for d in items]
 
-    async def get_job_logs(self, job_id: str) -> str:
+    async def get_job_logs(self, job_id: str, *, run_id: int | None = None, namespace: str | None = None) -> str:
         if self.is_local:
             return f"[local mode] No logs available for job {job_id}"
-        return await self._k8s_get_job_logs(job_id)
+        return await self._k8s_get_job_logs(job_id, run_id=run_id, namespace=namespace)
 
     async def get_cluster_status(self) -> ClusterStatus:
         d = self._local_cluster_status() if self.is_local else await self._k8s_get_cluster_status()
@@ -444,16 +466,16 @@ class KubernetesComputeProvider(ComputeProvider):
         return CostEstimate(**self._cost_estimate_dict(job_spec))
 
     async def get_job_report(self, job_id: str) -> str:
-        """Read the Nextflow HTML report from GCS."""
+        """Read the Nextflow HTML report from the RAW store."""
         if self.is_local:
             return ""
         return await self._read_gcs_report(job_id)
 
-    async def persist_job_logs(self, job_id: str) -> bool:
-        """Read pod logs and persist to GCS before pod cleanup."""
+    async def persist_job_logs(self, job_id: str, *, run_id: int | None = None, namespace: str | None = None) -> bool:
+        """Save the head pod's log to the RAW store before the pod is cleaned up."""
         if self.is_local:
             return False
-        return await self._k8s_persist_job_logs(job_id)
+        return await self._k8s_persist_job_logs(job_id, run_id=run_id, namespace=namespace)
 
     async def get_job_progress(self, job_id: str) -> JobProgress:
         d = await self._local_get_job_progress(job_id) if self.is_local else await self._k8s_get_job_progress(job_id)
@@ -1840,15 +1862,14 @@ class KubernetesComputeProvider(ComputeProvider):
     ) -> NextflowLaunch:
         """The command, image and executor config for a catalog Nextflow run on this cluster."""
         nf_cfg = self._cluster_config or {}
-        raw_bucket = nf_cfg.get("raw_bucket_name", "")
+        # Missing, empty or the literal "null": no diagnostic destination, never a guessed bucket.
+        raw_bucket = raw_bucket_from_config(nf_cfg)
 
         # Write the Nextflow HTML report and execution trace directly to the
         # object store (gs:// on GCS, s3:// on S3, via the storage seam) so they
-        # persist after the head pod is cleaned up.
-        report_gcs_path = (
-            storage.build_uri(raw_bucket, f"nextflow-reports/{job_name}/report.html") if raw_bucket else ""
-        )
-        trace_gcs_path = storage.build_uri(raw_bucket, f"nextflow-traces/{job_name}/trace.tsv") if raw_bucket else ""
+        # persist after the head pod is cleaned up. The keys are the shared layout's.
+        report_gcs_path = storage.build_uri(raw_bucket, report_key(job_name)) if raw_bucket else ""
+        trace_gcs_path = storage.build_uri(raw_bucket, trace_key(job_name)) if raw_bucket else ""
 
         # --outdir is the run's authorized output location in the results bucket,
         # the one the monitor collects from. It fails closed if no results bucket
@@ -1990,181 +2011,191 @@ class KubernetesComputeProvider(ComputeProvider):
             )
         return jobs
 
-    async def _k8s_get_job_logs(self, job_id: str) -> str:
-        """Retrieve logs from the pipeline pod, falling back to GCS.
+    # -- Retained diagnostics ------------------------------------------------------------------
+    #
+    # A Pipeline Run's system log, report and trace outlive its head pod (the finished Job's TTL
+    # removes it after an hour). The log is saved by the backend from the head pod; Nextflow writes
+    # the report and trace itself. All three live in the RAW store at the keys in
+    # ``run_diagnostics_layout`` and are read and written through the selected storage adapter,
+    # so GKE and EKS share one path and no Google client is built on EKS.
 
-        Tries the live pod first, then the persisted log in GCS (uploaded
-        at pipeline exit), then pod termination status as a last resort.
-        """
-        await self._ensure_cluster_config_fresh()
-        core_client = await k8s_call(self._get_k8s_core_client)
-        namespace = "bioaf-pipelines"
+    def _raw_bucket(self) -> str | None:
+        return raw_bucket_from_config(self._cluster_config or {})
 
-        pod_list = await k8s_call(
-            core_client.list_namespaced_pod,
-            namespace=namespace,
-            label_selector=f"job-name={job_id}",
-        )
+    def _raw_uri(self, key: str) -> str | None:
+        bucket = self._raw_bucket()
+        if bucket is None:
+            return None
+        from app.adapters.registry import get_storage_adapter
 
-        # Try live pod logs first
-        if pod_list.items:
-            pod = pod_list.items[0]
-            pod_name = pod.metadata.name
-            try:
-                logs = await k8s_call(
-                    core_client.read_namespaced_pod_log,
-                    name=pod_name,
-                    namespace=namespace,
-                    container="pipeline",
-                )
-                return _pod_log_to_text(logs)
-            except Exception:
-                logger.warning("Could not read logs from %s, trying GCS fallback", pod_name)
+        return get_storage_adapter().build_uri(bucket, key)
 
-        # Fall back to Cloud Logging (GKE ships all pod stdout/stderr here)
-        cloud_logs = self._read_cloud_logging(job_id)
-        if cloud_logs:
-            return cloud_logs
-
-        # Fall back to persisted log in GCS
-        gcs_logs = await self._read_gcs_log(job_id)
-        if gcs_logs:
-            return gcs_logs
-
-        # Last resort: pod termination info
-        if pod_list.items:
-            return self._extract_pod_termination_info(pod_list.items[0])
-
-        return f"No logs available for job {job_id} (pod cleaned up, no Cloud Logging or GCS log found)"
-
-    async def _k8s_persist_job_logs(self, job_id: str) -> bool:
-        """Read pod logs and persist them to GCS before the pod is cleaned up.
-
-        Called by the completion handler while the pod still exists
-        (ttlSecondsAfterFinished gives a 1-hour window). Returns True
-        if the log was successfully persisted.
-        """
-        await self._ensure_cluster_config_fresh()
-        cfg = self._cluster_config or {}
-        raw_bucket = cfg.get("raw_bucket_name", "")
-        if not raw_bucket:
-            return False
-
-        core_client = await k8s_call(self._get_k8s_core_client)
-        namespace = "bioaf-pipelines"
-
-        pod_list = await k8s_call(
-            core_client.list_namespaced_pod,
-            namespace=namespace,
-            label_selector=f"job-name={job_id}",
-        )
-        if not pod_list.items:
-            return False
-
-        pod_name = pod_list.items[0].metadata.name
+    async def _read_retained(self, key_for, job_id: str, *, strict: bool = False) -> RetainedText:
         try:
-            logs = _pod_log_to_text(
+            uri = self._raw_uri(key_for(job_id))
+        except ValueError:
+            return RetainedText(RetainedOutcome.UNAVAILABLE)
+        if uri is None:
+            return RetainedText(RetainedOutcome.UNAVAILABLE)
+        from app.adapters.registry import get_storage_adapter
+        from app.adapters.storage import retained_text
+
+        return await read_retained_text(
+            get_storage_adapter(), uri, max_bytes=retained_text.DIAGNOSTIC_MAX_BYTES, strict=strict
+        )
+
+    async def _head_pod(self, job_id: str, namespace: str, run_id: int | None):
+        """The run's head pod and the core client to read it with, or None.
+
+        With ``run_id`` the Job must carry that run's label and the pod must be owned by that Job's
+        UID; a Job of another run under the recorded name raises ``_JobIdentityMismatch`` so no
+        source keyed by the name is consulted. Without it (legacy callers) only an unambiguous single
+        pod of the Job is used. Two candidate pods are ambiguous: neither is picked. A terminated
+        pod is allowed: its log is the diagnostic. Cluster failures return None so retained storage
+        can still answer.
+        """
+        try:
+            await self._ensure_cluster_config_fresh()
+            core_client = await k8s_call(self._get_k8s_core_client)
+            uid = None
+            if run_id is not None:
+                batch_client = await k8s_call(self._get_k8s_batch_client)
+                try:
+                    job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
+                except ApiException as exc:
+                    if exc.status == 404:
+                        return None
+                    raise
+                labels = getattr(job.metadata, "labels", None) or {}
+                uid = getattr(job.metadata, "uid", None)
+                if labels.get(PIPELINE_RUN_LABEL) != str(run_id) or not uid:
+                    raise _JobIdentityMismatch(job_id)
+            pod_list = await k8s_call(
+                core_client.list_namespaced_pod, namespace=namespace, label_selector=f"job-name={job_id}"
+            )
+        except _JobIdentityMismatch:
+            raise
+        except Exception as exc:
+            logger.warning("Could not look up the head pod of %s (error_type=%s)", job_id, type(exc).__name__)
+            return None
+        pods = list(pod_list.items or [])
+        if uid is not None:
+            pods = [
+                p for p in pods if any(r.kind == "Job" and r.uid == uid for r in (p.metadata.owner_references or []))
+            ]
+        if len(pods) != 1:
+            if len(pods) > 1:
+                logger.warning("More than one pod claims job %s; none is read", job_id)
+            return None
+        return core_client, pods[0]
+
+    async def _read_head_log(self, core_client, pod, namespace: str) -> str | None:
+        try:
+            return _pod_log_to_text(
                 await k8s_call(
                     core_client.read_namespaced_pod_log,
-                    name=pod_name,
+                    name=pod.metadata.name,
                     namespace=namespace,
                     container="pipeline",
                 )
             )
-        except Exception:
-            logger.warning("Could not read logs from %s for persistence", pod_name)
-            return False
+        except Exception as exc:
+            logger.warning(
+                "Could not read logs from %s (error_type=%s); trying retained sources",
+                pod.metadata.name,
+                type(exc).__name__,
+            )
+            return None
 
+    async def _k8s_get_job_logs(self, job_id: str, *, run_id: int | None = None, namespace: str | None = None) -> str:
+        """The head pod's log, else the workload log service, else the saved log, else pod status.
+
+        Live pod first (a successful empty answer is the answer), then GKE Cloud Logging (GKE only,
+        selected by the resolved cluster backend), then the copy saved to the RAW store, then the
+        pod's termination details. A failure in any step falls through to the next; a Job that
+        belongs to another run stops the search.
+        """
+        namespace = namespace or "bioaf-pipelines"
+        try:
+            head = await self._head_pod(job_id, namespace, run_id)
+        except _JobIdentityMismatch:
+            logger.warning("Job %s does not belong to run %s; no log source is read", job_id, run_id)
+            return f"No logs available for job {job_id} (the cluster's job does not match this run's record)"
+
+        if head is not None:
+            logs = await self._read_head_log(head[0], head[1], namespace)
+            if logs is not None:
+                return logs
+
+        cloud_logs = await asyncio.to_thread(self._read_cloud_logging, job_id, namespace)
+        if cloud_logs:
+            return cloud_logs
+
+        saved = await self._read_retained(pipeline_log_key, job_id)
+        if saved.outcome is RetainedOutcome.FOUND:
+            return saved.text
+
+        if head is not None:
+            return self._extract_pod_termination_info(head[1])
+
+        return f"No logs available for job {job_id} (pod cleaned up, no Cloud Logging or GCS log found)"
+
+    async def _k8s_persist_job_logs(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None
+    ) -> bool:
+        """Save the head pod's log to the RAW store while the pod exists. True when it is retained.
+
+        Only a log read from the verified head pod is saved (never fallback text). The save is
+        create-only: a destination already holding exactly these bytes is the same save; any other
+        object there is preserved and the save reports False.
+        """
+        namespace = namespace or "bioaf-pipelines"
+        try:
+            uri = self._raw_uri(pipeline_log_key(job_id))
+        except ValueError:
+            return False
+        if uri is None:
+            return False
+        try:
+            head = await self._head_pod(job_id, namespace, run_id)
+        except _JobIdentityMismatch:
+            logger.warning("Job %s does not belong to run %s; its log is not saved", job_id, run_id)
+            return False
+        if head is None:
+            return False
+        logs = await self._read_head_log(head[0], head[1], namespace)
         if not logs:
             return False
 
-        log_path = f"nextflow-traces/{job_id}/pipeline.log"
-        try:
-            from google.cloud import storage as gcs_storage
+        from app.adapters.registry import get_storage_adapter
 
-            try:
-                credentials = _load_gcp_credentials(cfg)
-                storage_client = gcs_storage.Client(credentials=credentials)
-            except Exception:
-                storage_client = gcs_storage.Client()
-
-            bucket = storage_client.bucket(raw_bucket)
-            blob = bucket.blob(log_path)
-            blob.upload_from_string(logs, content_type="text/plain")
-            logger.info("Persisted pipeline log to gs://%s/%s", raw_bucket, log_path)
-            return True
-        except Exception:
-            logger.warning("Failed to persist log to gs://%s/%s", raw_bucket, log_path)
-            return False
+        outcome = await save_retained_text(get_storage_adapter(), uri, logs.encode("utf-8"))
+        logger.info("Pipeline log capture for job %s: %s", job_id, outcome.value)
+        return outcome.retained
 
     async def _read_gcs_log(self, job_id: str) -> str | None:
-        """Read persisted pipeline.log from GCS. Returns None if unavailable."""
-        cfg = self._cluster_config or {}
-        raw_bucket = cfg.get("raw_bucket_name", "")
-        if not raw_bucket:
-            return None
-
-        log_path = f"nextflow-traces/{job_id}/pipeline.log"
-
-        try:
-            from google.cloud import storage as gcs_storage
-
-            try:
-                credentials = _load_gcp_credentials(cfg)
-                storage_client = gcs_storage.Client(credentials=credentials)
-            except Exception:
-                storage_client = gcs_storage.Client()
-
-            bucket = storage_client.bucket(raw_bucket)
-            blob = bucket.blob(log_path)
-
-            if not blob.exists():
-                return None
-
-            return blob.download_as_text()
-        except Exception:
-            logger.warning("Could not read log file gs://%s/%s", raw_bucket, log_path)
-            return None
+        """The saved head pod log, or None when it is not readable."""
+        saved = await self._read_retained(pipeline_log_key, job_id)
+        return saved.text if saved.outcome is RetainedOutcome.FOUND else None
 
     async def _read_gcs_report(self, job_id: str) -> str:
-        """Read the Nextflow HTML report from GCS. Returns empty string if unavailable."""
-        cfg = self._cluster_config or {}
-        raw_bucket = cfg.get("raw_bucket_name", "")
-        if not raw_bucket:
-            return ""
+        """The Nextflow HTML report from the RAW store, or '' when it is not readable in full."""
+        report = await self._read_retained(report_key, job_id)
+        return report.text if report.usable and report.text is not None else ""
 
-        report_path = f"nextflow-reports/{job_id}/report.html"
+    def _read_cloud_logging(self, job_id: str, namespace: str = "bioaf-pipelines") -> str | None:
+        """Read the head pod's log from GKE Cloud Logging (GKE only; blocking, run off the loop).
 
-        try:
-            from google.cloud import storage as gcs_storage
-
-            try:
-                credentials = _load_gcp_credentials(cfg)
-                storage_client = gcs_storage.Client(credentials=credentials)
-            except Exception:
-                storage_client = gcs_storage.Client()
-
-            bucket = storage_client.bucket(raw_bucket)
-            blob = bucket.blob(report_path)
-
-            if not blob.exists():
-                return ""
-
-            return blob.download_as_text()
-        except Exception:
-            logger.warning("Could not read report gs://%s/%s", raw_bucket, report_path)
-            return ""
-
-    def _read_cloud_logging(self, job_id: str) -> str | None:
-        """Read pipeline logs from GKE Cloud Logging.
-
-        GKE automatically ships all container stdout/stderr to Cloud Logging.
-        Logs persist for 30 days even after pods are cleaned up.
-        Returns None if unavailable or no entries found.
+        Selected by the resolved cluster backend, never by the presence of a project ID. The query
+        names the container, namespace and the Job's own pod label exactly (no substring match on
+        pod names), is bounded in time, entries and bytes, and returns entries oldest first. A
+        result over a bound is incomplete and is not returned. Returns None if unavailable or empty.
         """
+        if _on_eks():
+            return None
         cfg = self._cluster_config or {}
         project_id = cfg.get("gcp_project_id", "")
-        if not project_id:
+        if not project_id or project_id == "null":
             return None
 
         try:
@@ -2176,64 +2207,61 @@ class KubernetesComputeProvider(ComputeProvider):
             except Exception:
                 log_client = google.cloud.logging.Client(project=project_id)
 
+            since = datetime.now(timezone.utc) - timedelta(days=CLOUD_LOGGING_LOOKBACK_DAYS)
             log_filter = (
                 'resource.type="k8s_container" '
                 f'resource.labels.container_name="pipeline" '
-                f'resource.labels.pod_name:("{job_id}")'
+                f'resource.labels.namespace_name="{namespace}" '
+                f'labels."k8s-pod/job-name"="{job_id}" '
+                f'timestamp>="{since.strftime("%Y-%m-%dT%H:%M:%SZ")}"'
             )
 
-            entries = list(log_client.list_entries(filter_=log_filter, order_by="timestamp asc"))
-
-            if not entries:
-                return None
-
-            lines = []
-            for entry in entries:
+            entries = log_client.list_entries(
+                filter_=log_filter,
+                order_by="timestamp asc",
+                page_size=CLOUD_LOGGING_PAGE_SIZE,
+                max_results=CLOUD_LOGGING_MAX_ENTRIES + 1,
+            )
+            lines: list[str] = []
+            total = 0
+            for count, entry in enumerate(entries, start=1):
+                if count > CLOUD_LOGGING_MAX_ENTRIES:
+                    logger.warning(
+                        "Cloud Logging for job %s exceeds %d entries; not used", job_id, CLOUD_LOGGING_MAX_ENTRIES
+                    )
+                    return None
                 payload = entry.payload
                 if isinstance(payload, str) and payload.strip():
-                    lines.append(payload)
+                    line = payload
                 elif isinstance(payload, dict):
-                    lines.append(str(payload.get("message", payload)))
+                    line = str(payload.get("message", payload))
+                else:
+                    continue
+                total += len(line) + 1
+                if total > CLOUD_LOGGING_MAX_BYTES:
+                    logger.warning("Cloud Logging for job %s exceeds the byte budget; not used", job_id)
+                    return None
+                lines.append(line)
             return "\n".join(lines) if lines else None
 
-        except Exception:
-            logger.warning("Could not read Cloud Logging for job %s", job_id)
+        except Exception as exc:
+            logger.warning("Could not read Cloud Logging for job %s (error_type=%s)", job_id, type(exc).__name__)
             return None
 
     async def _k8s_get_job_progress(self, job_id: str) -> dict:
-        """Read Nextflow trace.tsv from GCS and return normalized progress.
+        """Read the Nextflow trace from the RAW store and return normalized progress.
 
-        The trace file is uploaded to GCS as a one-shot copy when the pipeline
-        container exits, so this only returns data after completion/failure.
+        Nextflow writes the trace when the run ends, so this only has data after completion or
+        failure. Only a complete, decodable trace within the bounds is parsed; anything else is
+        no progress, never a partial one.
         """
-        cfg = self._cluster_config or {}
-        raw_bucket = cfg.get("raw_bucket_name", "")
-        if not raw_bucket:
+        trace = await self._read_retained(trace_key, job_id, strict=True)
+        if trace.outcome is not RetainedOutcome.FOUND or trace.text is None:
             return {"percent_complete": 0.0, "processes": []}
-
-        trace_path = f"nextflow-traces/{job_id}/trace.tsv"
-
-        try:
-            from google.cloud import storage as gcs_storage
-
-            try:
-                credentials = _load_gcp_credentials(cfg)
-                storage_client = gcs_storage.Client(credentials=credentials)
-            except Exception:
-                storage_client = gcs_storage.Client()
-
-            bucket = storage_client.bucket(raw_bucket)
-            blob = bucket.blob(trace_path)
-
-            if not blob.exists():
-                return {"percent_complete": 0.0, "processes": []}
-
-            content = blob.download_as_text()
-        except Exception:
-            logger.warning("Could not read trace file gs://%s/%s", raw_bucket, trace_path)
+        if trace.text.count("\n") > nextflow_trace.MAX_TRACE_ROWS + 1:
+            logger.warning("Trace for job %s has more than %d rows; not parsed", job_id, nextflow_trace.MAX_TRACE_ROWS)
             return {"percent_complete": 0.0, "processes": []}
-
-        return self._parse_trace_to_progress(content)
+        return self._parse_trace_to_progress(trace.text)
 
     @staticmethod
     def _parse_trace_to_progress(content: str) -> dict:

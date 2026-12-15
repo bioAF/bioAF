@@ -22,6 +22,10 @@ from __future__ import annotations
 import csv
 import io
 
+# The most trace rows (task attempts) one run's trace is parsed with. A larger trace is not parsed
+# (no partial progress). Unmeasured against live runs; generous on purpose.
+MAX_TRACE_ROWS = 200_000
+
 # Nextflow task status -> normalized BAL status.
 _NF_STATUS_MAP = {
     "COMPLETED": "completed",

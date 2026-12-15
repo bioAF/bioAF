@@ -127,8 +127,12 @@ class ComputeProvider(ABC):
         """List jobs with optional filtering."""
 
     @abstractmethod
-    async def get_job_logs(self, job_id: str) -> str:
-        """Retrieve stdout/stderr for a job."""
+    async def get_job_logs(self, job_id: str, *, run_id: int | None = None, namespace: str | None = None) -> str:
+        """Retrieve stdout/stderr for a job.
+
+        ``run_id`` and ``namespace`` are the run's recorded identity: when given, a backend reads
+        only a workload it can prove belongs to that run.
+        """
 
     @abstractmethod
     async def get_cluster_status(self) -> ClusterStatus:
@@ -206,7 +210,7 @@ class ComputeProvider(ABC):
         """
         raise CapabilityNotSupported("ssh_exec")
 
-    async def persist_job_logs(self, job_id: str) -> bool:
+    async def persist_job_logs(self, job_id: str, *, run_id: int | None = None, namespace: str | None = None) -> bool:
         """Persist job logs to durable storage before the pod is cleaned up.
 
         Returns True if logs were successfully persisted. Default
