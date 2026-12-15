@@ -17,11 +17,7 @@ import itertools
 from urllib.parse import parse_qs, urlparse
 
 from app.adapters.models import (
-    DIGEST_CHUNK_BYTES,
-    ObjectChanged,
-    ObjectDigest,
     ObjectIdentity,
-    StorageObjectNotFound,
     UploadSessionGrant,
     UploadSessionState,
     UploadSessionStatus,
@@ -71,20 +67,6 @@ class GcsSessionStore(MemoryObjectStore):
                 session["state"] = UploadSessionState.ENDED
             return UploadSessionStatus(state=UploadSessionState.ENDED)
         return UploadSessionStatus(state=session["state"])
-
-    async def stream_md5(self, identity: ObjectIdentity, *, chunk_size=DIGEST_CHUNK_BYTES, on_progress=None):
-        obj = self.objects.get(identity.uri)
-        if obj is None:
-            raise StorageObjectNotFound(identity.uri)
-        if obj.version != identity.version or len(obj.data) != identity.size_bytes:
-            raise ObjectChanged(identity.uri)
-        return ObjectDigest(
-            uri=identity.uri,
-            hex=hashlib.md5(obj.data).hexdigest(),
-            size_bytes=len(obj.data),
-            version=obj.version,
-            method="streamed",
-        )
 
     async def write_bytes(self, uri, data, *, content_type=None) -> None:
         self.put(uri, data)
