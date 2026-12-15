@@ -154,71 +154,33 @@ async def resolved_artifact_evidence(session: AsyncSession, run: PipelineRun, jo
     )
 
 
-@dataclass(frozen=True)
-class ReportSource:
-    """Where the run page reads a Nextflow report from, given the run's report File (if any)."""
+async def report_shown(session: AsyncSession, run: PipelineRun, job: RecordedJob, choice: ArtifactChoice) -> bool:
+    """Whether the run page shows the Nextflow report: read at the run's own key, as on GCP.
 
-    show: bool
-    # A live report File that moved: read its current location like any File read.
-    moved_uri: str | None = None
-
-
-async def report_source(
-    session: AsyncSession, run: PipelineRun, job: RecordedJob, choice: ArtifactChoice
-) -> ReportSource:
-    """The run page follows the run's report File, and never shows an archived version.
-
-    - A report File deleted through bioAF (deleted or storage deleted, matched by its durable source
-      identity in this run and Organization) empties the run report, as the File routes answer 404.
-    - A live report File that moved is read from where its bytes are now.
-    - Otherwise the run's own key is read; a recorded exact version only while it is still the
-      current object there (the GCP behavior read the current object), never an older version
-      after the current one is gone (fifth review, finding 1).
+    A recorded exact version is shown only while it is still the current object there, so a
+    report removed from that key (its File deleted through bioAF, or moved elsewhere by File
+    organization) gives the existing empty report, never an older archived version (fifth and
+    sixth reviews). The moved File itself keeps ordinary File access at its new location.
     """
-    from sqlalchemy import or_, select
-
-    from app.models.file import File
     from app.platform.platform_config_service import PlatformConfigService
     from app.platform.run_diagnostics_layout import raw_bucket_from_config, report_key
 
     if not choice.allowed:
-        return ReportSource(show=False)
+        return False
+    if choice.exact is None:
+        return True  # the current object is read, as before
     raw_bucket = raw_bucket_from_config(await PlatformConfigService.get_many(session, ["raw_bucket_name"]))
     if raw_bucket is None:
-        return ReportSource(show=True)
+        return True
     storage = registry.get_storage_adapter()
-    raw_uri = storage.build_uri(raw_bucket, report_key(job.job, job.launch_id))
-    files = (
-        (
-            await session.execute(
-                select(File).where(
-                    File.organization_id == run.organization_id,
-                    File.source_pipeline_run_id == run.id,
-                    File.artifact_type == "pipeline_report",
-                    or_(File.source_storage_uri == raw_uri, File.storage_uri == raw_uri),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    live = [f for f in files if f.deleted_at is None and not f.storage_deleted]
-    if files and not live:
-        return ReportSource(show=False)
-    moved = next((f.storage_uri for f in live if f.storage_uri and f.storage_uri != raw_uri), None)
-    if moved is not None:
-        return ReportSource(show=True, moved_uri=moved)
-    if choice.exact is not None:
-        try:
-            current = await storage.object_identity(raw_uri)
-        except StorageObjectNotFound:
-            return ReportSource(show=False)
-        except Exception as exc:
-            logger.warning("Run %s report not checked (error_type=%s); not shown", run.id, type(exc).__name__)
-            return ReportSource(show=False)
-        if current.version != choice.exact.version:
-            return ReportSource(show=False)
-    return ReportSource(show=True)
+    try:
+        current = await storage.object_identity(storage.build_uri(raw_bucket, report_key(job.job, job.launch_id)))
+    except StorageObjectNotFound:
+        return False
+    except Exception as exc:
+        logger.warning("Run %s report not checked (error_type=%s); not shown", run.id, type(exc).__name__)
+        return False
+    return current.version == choice.exact.version
 
 
 def polling_identity(run: PipelineRun) -> dict:
