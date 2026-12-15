@@ -23,6 +23,11 @@ keep their objects where they are, without the launch id.
 
 For runs launched before launch ids, the same objects sit directly under `<job>/`.
 
+The registered `report.html` and `trace.tsv` Files are served, downloaded, moved and exported like
+any other File. For launches with a launch id no other launch can write their objects. For runs
+launched earlier, a later run that reused the same run number and launch second (only possible
+after a database restore) could have replaced them; that residual risk is accepted for those runs.
+
 Custom Pipeline reports (`report/report.html` or `report/report.md`) and configured log files are
 saved by the run itself into its own output folder in the results bucket, as before.
 
@@ -120,16 +125,6 @@ failure notification and activity-feed entry no longer carry that log text: they
 and point to the run page, because a workload can print anything, including a signed URL.
 Messages bioAF writes itself (out of memory, Spot interruptions, tasks that could not be scheduled)
 are unchanged. A NUL character in a failure log is stored as U+FFFD.
-
-## The report and trace Files
-
-A run's registered `report.html` and `trace.tsv` Files follow the same launch record as the run page.
-File content serves exactly the version this launch wrote, and a download link is pinned to that
-version (a GCS generation or an S3 version id), so a later object under the same name is never served
-through them. When that cannot be guaranteed (the version no longer exists, the bucket is not versioned
-so a link cannot be pinned, or the object is not this launch's), both answer 409: "This file was replaced
-in storage by another run, so bioAF can no longer serve its original contents." Launches with their own
-launch id cannot be replaced by another launch in the first place. Other Files are unchanged.
 
 ## Access
 

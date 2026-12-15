@@ -25,7 +25,6 @@ from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
 from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_word
 from app.adapters.models import (
-    ConditionalStorageUnsupported,
     DIGEST_CHUNK_BYTES,
     CurrentObject,
     IncompleteObjectRead,
@@ -767,12 +766,9 @@ class GcsStorageProvider(StorageProvider):
         method: str = "GET",
         expiry_seconds: int = 3600,
         content_type: str | None = None,
-        version: str | None = None,
     ) -> str:
         creds = await self._get_credentials()
-        return await asyncio.to_thread(
-            self._gcs_generate_signed_url, uri, method, expiry_seconds, content_type, creds, version
-        )
+        return await asyncio.to_thread(self._gcs_generate_signed_url, uri, method, expiry_seconds, content_type, creds)
 
     async def sign_download(self, uri: str, *, max_ttl_seconds: int, min_ttl_seconds: int) -> SignedDownload:
         # A V4 link's lifetime is its own X-Goog-Expires, not the signing token's. The clock is
@@ -1300,17 +1296,10 @@ class GcsStorageProvider(StorageProvider):
 
         return read, lambda: None
 
-    def _gcs_generate_signed_url(
-        self, uri: str, method: str, expiry_seconds: int, content_type, creds, version: str | None = None
-    ) -> str:
+    def _gcs_generate_signed_url(self, uri: str, method: str, expiry_seconds: int, content_type, creds) -> str:
         bucket, key = self._parse_uri(uri)
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
         kwargs: dict = {"version": "v4", "expiration": expiry_seconds, "method": method}
-        if version is not None:
-            kind, _, value = version.partition(":")
-            if kind != "generation" or not value.isdigit():
-                raise ConditionalStorageUnsupported("pinned signed URL")
-            kwargs["generation"] = int(value)
         if content_type is not None:
             kwargs["content_type"] = content_type
         return blob.generate_signed_url(**kwargs)
