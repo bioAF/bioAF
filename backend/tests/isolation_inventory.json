@@ -4416,6 +4416,16 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_pipeline_report_response.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_pipeline_reproduction.py": {
    "category": "real_commit",
    "evidence": [

@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_session
+from app.middleware.security_headers import SANDBOXED_DOCUMENT_CSP
 from app.api.dependencies import has_effective_permission, require_permission
 from app.models.pipeline_run_review import PipelineRunReview
 from app.schemas.pipeline_run import (
@@ -319,7 +320,10 @@ async def get_run_report(
 ):
     run = await PipelineRunService.get_run(session, run_id, int(current_user["org_id"]))
     report = "" if run is None else await PipelineMonitorService.report_for_run(session, run)
-    return PlainTextResponse(report, media_type="text/html")
+    # The report is untrusted HTML: contained on its own response (see SANDBOXED_DOCUMENT_CSP).
+    return PlainTextResponse(
+        report, media_type="text/html", headers={"Content-Security-Policy": SANDBOXED_DOCUMENT_CSP}
+    )
 
 
 @router.post("/compare", response_model=PipelineRunCompareResponse)
