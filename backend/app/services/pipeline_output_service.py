@@ -405,6 +405,7 @@ class PipelineOutputService:
                 if current.version != choice.exact.version:
                     logger.warning("Run %d %s is another launch's version; not registered", run.id, meta["filename"])
                     continue
+                meta = {**meta, "exact_size": choice.exact.size_bytes}
             metadata_files.append(meta)
         if not metadata_files:
             return []
@@ -417,8 +418,9 @@ class PipelineOutputService:
         )
         existing_uris = set(existing_by_uri) | ambiguous
 
-        # Check which blobs exist in GCS
-        existing_blobs = await _check_gcs_blobs(metadata_files)
+        # Check which blobs exist in GCS (a resolved version is already known to exist, with its size)
+        existing_blobs = await _check_gcs_blobs([m for m in metadata_files if "exact_size" not in m])
+        existing_blobs.update({m["gcs_uri"]: m["exact_size"] for m in metadata_files if "exact_size" in m})
 
         created: list[File] = []
         for meta in metadata_files:
@@ -445,7 +447,11 @@ class PipelineOutputService:
                 artifact_type=meta["artifact_type"],
             )
             await FileService.finalize_registration(session, file_record)
-            await FileVerificationService.begin(session, file_record, Expectation.none("pipeline_output"))
+            # A resolved version's size is what readiness checks the object against, so an object
+            # replaced after the version check is never marked ready (fourth review, finding 4).
+            await FileVerificationService.begin(
+                session, file_record, Expectation.none("pipeline_output"), expected_size=meta.get("exact_size")
+            )
             created.append(file_record)
 
         if created:

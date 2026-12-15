@@ -446,3 +446,27 @@ async def test_terminal_progress_and_registration_use_one_trace_version(session,
 
     names = (await session.execute(select(File.filename).where(File.source_pipeline_run_id == run.id))).scalars().all()
     assert "trace.tsv" not in names
+
+
+async def test_a_replacement_after_the_version_check_is_never_marked_ready(session, run, cloud, monkeypatch):
+    """Fourth review, finding 4: size and readiness come from the resolved version."""
+    adapter, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    await _capture_evidence(cloud, run.id, report=b"<html>mine, 21 b</html>", trace=None)
+    recorded_size = len(b"<html>mine, 21 b</html>")
+    original = adapter.object_identity
+
+    async def check_then_replace(uri):
+        identity = await original(uri)
+        if uri.endswith("report.html"):
+            fake.put(RAW, report_key(JOB), b"<html>a much longer replacement report</html>")
+        return identity
+
+    monkeypatch.setattr(adapter, "object_identity", check_then_replace)
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    await session.commit()
+    report = next(f for f in files if f.filename == "report.html")
+    assert report.size_bytes == recorded_size
+    await session.refresh(report)
+    assert report.ready_at is None  # the object at the name is no longer the resolved version
