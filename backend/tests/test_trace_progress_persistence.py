@@ -188,3 +188,71 @@ async def test_gcp_behavior_pinned_a_143_task_exit_is_not_carried_into_the_proce
     status = MagicMock(termination_reasons=[])
     await PipelineMonitorService._classify_failure(session, run, status)
     assert run.failure_reason == "task_error"
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        _row("1", "FAST\x00QC (s1)", "COMPLETED"),  # PostgreSQL text cannot hold NUL
+        _row("1", "FASTQC (s1)", "COMPLETED", cpu="99999999.999%"),  # rounds to 10^8 in Numeric(10,2)
+        _row("1", "FASTQC (s1)", "COMPLETED", rss="99999999.996 GB"),
+    ],
+)
+async def test_values_that_pass_python_checks_but_not_postgres_never_abort_the_session(session, run, bad_row):
+    run.progress_json = {"total_processes": 1, "completed": 0, "running": 1, "failed": 0, "cached": 0, "percent_complete": 0.0}
+    await session.commit()
+    run = await _load(session, run.id)
+    trace = HEADER + bad_row + _row("2", "STAR (s1)", "COMPLETED")
+    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+    await session.commit()  # the session is still usable
+    rows = await _rows(session, run.id)
+    assert "STAR (s1)" in [r.process_name for r in rows]
+    assert all("\x00" not in r.process_name for r in rows)
+
+
+async def test_a_failed_progress_write_keeps_the_last_valid_progress_and_the_session(session, run, monkeypatch):
+    """Whatever slips past validation, the progress write is isolated: prior progress survives."""
+    prior = {"total_processes": 2, "completed": 1, "running": 1, "failed": 0, "cached": 0, "percent_complete": 50.0}
+    run.progress_json = prior
+    await session.commit()
+    run = await _load(session, run.id)
+    from app.services import pipeline_monitor_service
+
+    monkeypatch.setattr(pipeline_monitor_service, "_storable_process", lambda p: p)  # validation bypassed
+    trace = HEADER + _row("1", "X" * 300, "COMPLETED")
+    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+    await session.commit()
+    run = await _load(session, run.id)
+    assert run.progress_json == prior
+    assert await _rows(session, run.id) == []
+
+
+async def test_one_runs_database_failure_does_not_stop_the_other_runs_committing(session, admin_user, run):
+    """The monitor shares one transaction across runs; each run's work is isolated from the others."""
+    from sqlalchemy import text
+
+    other = PipelineRun(
+        organization_id=admin_user.organization_id,
+        experiment_id=run.experiment_id,
+        pipeline_name="nf-core/rnaseq",
+        status="running",
+        compute_job_ref="bioaf-pipeline-92-1765700000",
+        k8s_job_name="bioaf-pipeline-92-1765700000",
+    )
+    session.add(other)
+    await session.commit()
+    other_id, broken_id = other.id, run.id
+
+    async def sync(sess, r):
+        if r.id == broken_id:
+            await sess.execute(text("SELECT 1/0"))  # a database error inside one run's work
+        r.error_message = "synced"
+
+    from unittest.mock import patch
+
+    with patch.object(PipelineMonitorService, "_sync_single_run", staticmethod(sync)):
+        await PipelineMonitorService.sync_run_statuses(session)
+
+    refreshed = (await session.execute(select(PipelineRun).where(PipelineRun.id == other_id))).scalar_one()
+    await session.refresh(refreshed)
+    assert refreshed.error_message == "synced"

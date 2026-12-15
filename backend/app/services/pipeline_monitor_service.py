@@ -139,10 +139,14 @@ class PipelineMonitorService:
             active_runs = list(result.scalars().all())
 
             for run in active_runs:
+                run_id = run.id
+                # Each run's work is its own savepoint: a database error in one run rolls back only
+                # that run's changes (and its deferred events), and the others still commit.
                 try:
-                    await PipelineMonitorService._sync_single_run(session, run)
+                    async with session.begin_nested():
+                        await PipelineMonitorService._sync_single_run(session, run)
                 except Exception as e:
-                    logger.warning("Failed to sync run %d: %s", run.id, e)
+                    logger.warning("Failed to sync run %d (error_type=%s)", run_id, type(e).__name__)
 
             await session.flush()
             await session.commit()
@@ -559,7 +563,7 @@ class PipelineMonitorService:
         try:
             progress = await compute_adapter.get_job_progress(job_id)
         except Exception as e:
-            logger.warning("Failed to get job progress for run %d: %s", run.id, e)
+            logger.warning("Failed to get job progress for run %d (error_type=%s)", run.id, type(e).__name__)
             return
 
         # Rows that cannot be stored are left out; an empty result is not an observed zero, so the
@@ -568,6 +572,21 @@ class PipelineMonitorService:
         if not adapter_processes:
             return
 
+        # Isolated in a savepoint: whatever a trace holds, a failed write leaves the run's last valid
+        # progress, the session and the monitor's shared transaction usable.
+        run_id = run.id
+        try:
+            async with session.begin_nested():
+                PipelineMonitorService._apply_progress(session, run, adapter_processes)
+                await session.flush()
+        except Exception as exc:
+            logger.warning("Progress for run %d was not stored (error_type=%s)", run_id, type(exc).__name__)
+            # The rollback expired the run; reload it so later synchronous reads see the prior values.
+            await session.refresh(run)
+
+    @staticmethod
+    def _apply_progress(session: AsyncSession, run: PipelineRun, adapter_processes: list[ProcessInfo]) -> None:
+        """Write validated task rows and the run's progress summary (no I/O until flushed)."""
         existing_by_task = {p.task_id: p for p in run.processes if p.task_id}
         existing_by_name = {p.process_name: p for p in run.processes if not p.task_id}
 
@@ -1021,17 +1040,29 @@ _NUMERIC_10_2_LIMIT = 10**8
 _INT32_MAX = 2**31 - 1
 
 
-def _bounded_metric(value, limit: float):
-    """A finite, non-negative metric below ``limit``; anything else is unknown (None)."""
+def _bounded_metric(value, limit: float, *, scale: int | None = None):
+    """A finite, non-negative metric that stays below ``limit`` once stored; else unknown (None).
+
+    ``scale`` is the column's decimal places: PostgreSQL rounds to it before checking precision, so
+    99999999.999 does not fit Numeric(10, 2).
+    """
     if value is None:
         return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(number) or number < 0 or number >= limit:
+    if not math.isfinite(number) or number < 0:
+        return None
+    stored = round(number, scale) if scale is not None else number
+    if stored >= limit:
         return None
     return value
+
+
+def _storable_text(value: str) -> bool:
+    """PostgreSQL text cannot hold NUL."""
+    return "\x00" not in value
 
 
 def _storable_process(proc: ProcessInfo) -> ProcessInfo | None:
@@ -1041,12 +1072,12 @@ def _storable_process(proc: ProcessInfo) -> ProcessInfo | None:
     status = proc.status or ""
     if not (name or task_id) or len(name) > _PROCESS_NAME_MAX or len(task_id) > _TASK_ID_MAX:
         return None
-    if len(status) > _STATUS_MAX:
+    if len(status) > _STATUS_MAX or not all(_storable_text(v) for v in (name, task_id, status)):
         return None
     return proc.model_copy(
         update={
-            "cpu": _bounded_metric(proc.cpu, _NUMERIC_10_2_LIMIT),
-            "memory_gb": _bounded_metric(proc.memory_gb, _NUMERIC_10_2_LIMIT),
+            "cpu": _bounded_metric(proc.cpu, _NUMERIC_10_2_LIMIT, scale=2),
+            "memory_gb": _bounded_metric(proc.memory_gb, _NUMERIC_10_2_LIMIT, scale=2),
             "duration_s": _bounded_metric(proc.duration_s, _INT32_MAX + 1),
             "exit_code": proc.exit_code if proc.exit_code is None or abs(proc.exit_code) <= _INT32_MAX else None,
         }
