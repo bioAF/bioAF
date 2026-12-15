@@ -154,5 +154,43 @@ origin; opening it without signing in gets 401.
   fix forward instead. Any earlier backend reads the RAW bucket through Google's storage client only,
   so on AWS installations it shows no saved log, report or progress once the pod is gone (the
   objects are still in S3); rolling forward shows them again.
+- **Rollback and File cleanup.** This release's storage cleanup job (run in the backend every
+  minute, starting at startup) removes a moved File's old object only after confirming the File's
+  current object is present at the version the move recorded. Earlier backends skip that check and
+  can remove the last good copy when the current object is missing or was replaced. Before rolling
+  back to a revision without it, check for cleanup records it could act on:
+
+  ```sql
+  SELECT count(*) FROM files WHERE pending_storage_cleanup ? 'destination_uri';
+  ```
+
+  If the count is not zero, do not roll back; fix forward. See
+  [File moves and cleanup](#file-moves-and-cleanup) for recovering those records.
 - **Cancelling a finished run** through the API leaves it as it is: no status change, no audit
   entry and no cluster call.
+
+## File moves and cleanup
+
+Moving a File (linking it to another experiment, or unlinking it) copies its bytes, commits the
+new location, then removes the old object. The removal waits in the File's
+`pending_storage_cleanup` record until it succeeds. Report and trace Files move like any other
+File.
+
+- **The old object is kept whenever the new one cannot be confirmed.** If the File's current object
+  is missing or is no longer the version the move recorded, cleanup keeps the old object and its
+  record. The backend log shows
+  `File <id>: superseded object could not be removed (attempt <n>, error_type=DestinationUnconfirmed)`.
+  Cleanup retries after 1, 5, 15 and 60 minutes, then stops and leaves the record for an
+  administrator.
+- **Deleting such a File returns 502** ("The file's storage could not be reached, so nothing was
+  deleted"), because the old object is then the File's only copy. When both objects are confirmed
+  gone (for example, a delete whose reply was lost), the next delete finishes normally.
+- **Recovering a kept copy.** The record's `uri` names the old object, which holds the File's
+  bytes. Do not delete it. Check the File's current location (`storage_uri`): if the object there
+  is missing or holds other bytes, copy the old object back to that location, then let cleanup run
+  again (or retry the delete). Escalate to engineering if the two cannot be reconciled.
+- **Records from before this release** name no destination version. For them, cleanup confirms
+  only that the File's current object exists, so a replaced object there is not detected.
+- **A move that cannot prove which copy is right** returns 409 ("This file's earlier copy could
+  not be checked, so it was not moved. Try again.") and changes nothing. Retry the move; if it keeps
+  failing, compare the File's current object with the copy at the destination.
