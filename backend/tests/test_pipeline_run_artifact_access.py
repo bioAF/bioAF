@@ -366,9 +366,7 @@ async def test_an_unauthorizable_output_location_refuses_the_read(session, admin
 async def test_conflicting_handles_start_no_progress_or_failure_log_read(session, admin_user, store):
     from app.adapters.compute.kubernetes import _job_status_from_dict
 
-    run = await _nextflow_run(
-        session, admin_user, compute_job_ref=JOB, k8s_job_name="bioaf-pipeline-6-1765700000"
-    )
+    run = await _nextflow_run(session, admin_user, compute_job_ref=JOB, k8s_job_name="bioaf-pipeline-6-1765700000")
     run.status = "running"
     await session.commit()
     compute = MagicMock()

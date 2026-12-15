@@ -15,6 +15,7 @@ from app.models.pipeline_run import PipelineRun
 from app.services.audit_service import log_action
 from app.services.run_output_location_service import RunOutputLocationService
 from app.services.pipeline_log_capture import capture_run_log
+from app.services.run_transitions import claim_terminal
 from app.services.pipeline_run_artifacts import (
     ArtifactRole,
     RecordedJob,
@@ -222,12 +223,11 @@ class PipelineMonitorService:
 
         # Detect completion
         if total > 0 and running == 0 and (completed + cached + failed) == total:
+            # Only the owner that wins the transition out of running/pending acts on it.
+            if not await claim_terminal(session, run, "failed" if failed > 0 else "completed"):
+                return
             if failed > 0:
-                run.status = "failed"
                 run.error_message = f"{failed} process(es) failed"
-            else:
-                run.status = "completed"
-            run.completed_at = datetime.now(timezone.utc)
 
             await PipelineMonitorService._handle_completion(session, run)
 
@@ -339,8 +339,9 @@ class PipelineMonitorService:
         if (now - since).total_seconds() < UNSCHEDULABLE_GRACE_SECONDS:
             return False
 
-        run.status = "failed"
-        run.completed_at = now
+        # A run another owner already ended (a user cancellation) is left as that owner left it.
+        if not await claim_terminal(session, run, "failed"):
+            return True
         run.failure_reason = scheduling.get("reason") or "resource_exhausted"
         minutes = int(UNSCHEDULABLE_GRACE_SECONDS // 60)
         detail = scheduling.get("message") or "the scheduler could not place them"
@@ -402,8 +403,10 @@ class PipelineMonitorService:
         is_custom = run.custom_pipeline_version_id is not None
 
         if k8s_status == "completed" and run.status != "completed":
-            run.status = "completed"
-            run.completed_at = datetime.now(timezone.utc)
+            # Only the owner that wins the transition out of running/pending acts on it; a run a
+            # user cancelled meanwhile stays cancelled and gets no completion effects.
+            if not await claim_terminal(session, run, "completed"):
+                return
 
             if is_custom:
                 # Custom pipelines have no Nextflow trace file
@@ -429,8 +432,8 @@ class PipelineMonitorService:
             await PipelineMonitorService._handle_completion(session, run)
 
         elif k8s_status == "failed" and run.status != "failed":
-            run.status = "failed"
-            run.completed_at = datetime.now(timezone.utc)
+            if not await claim_terminal(session, run, "failed"):
+                return
 
             if is_custom:
                 run.progress_json = {

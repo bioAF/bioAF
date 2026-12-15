@@ -3,7 +3,6 @@ import logging
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1372,6 +1371,14 @@ class PipelineRunService:
 
         old_status = run.status
 
+        # The cancellation is claimed first, atomically, against the monitor: a run that has already
+        # finished (or that the monitor finishes concurrently) is left exactly as it is, with no
+        # cluster call and no audit entry (owner decision, 2026-12-14).
+        from app.services.run_transitions import claim_terminal
+
+        if not await claim_terminal(session, run, "cancelled"):
+            return run
+
         # Save the head pod's log before the Job is deleted (once deleted it is gone). A snapshot
         # may lack shutdown output. The cancel is attempted whatever the capture did.
         job_id = run.compute_job_ref or run.slurm_job_id
@@ -1384,10 +1391,8 @@ class PipelineRunService:
             try:
                 await compute_adapter.cancel_job(job_id)
             except Exception as e:
-                logger.warning("Failed to cancel run %d: %s", run_id, e)
+                logger.warning("Failed to cancel run %d (error_type=%s)", run_id, type(e).__name__)
 
-        run.status = "cancelled"
-        run.completed_at = datetime.now(timezone.utc)
         await session.flush()
 
         await log_action(

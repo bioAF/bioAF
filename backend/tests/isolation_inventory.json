@@ -803,6 +803,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cloud_logging_scope.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cloud_provider_policy.py": {
    "category": "no_database",
    "evidence": [],
@@ -6323,6 +6328,17 @@
     "fixture:db_engine",
     "fixture:session",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_terminal_transition_race.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
   },

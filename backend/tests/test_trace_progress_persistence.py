@@ -199,7 +199,14 @@ async def test_gcp_behavior_pinned_a_143_task_exit_is_not_carried_into_the_proce
     ],
 )
 async def test_values_that_pass_python_checks_but_not_postgres_never_abort_the_session(session, run, bad_row):
-    run.progress_json = {"total_processes": 1, "completed": 0, "running": 1, "failed": 0, "cached": 0, "percent_complete": 0.0}
+    run.progress_json = {
+        "total_processes": 1,
+        "completed": 0,
+        "running": 1,
+        "failed": 0,
+        "cached": 0,
+        "percent_complete": 0.0,
+    }
     await session.commit()
     run = await _load(session, run.id)
     trace = HEADER + bad_row + _row("2", "STAR (s1)", "COMPLETED")
