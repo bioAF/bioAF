@@ -24,7 +24,7 @@ from enum import Enum
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.models import ObjectIdentity, StorageObjectNotFound
-from app.adapters.registry import get_storage_adapter
+from app.adapters import registry
 from app.adapters.storage.retained_text import RetainedOutcome, RetainedText, read_retained_text
 from app.exceptions import ConnectionTargetInvalidError
 from app.models.pipeline_run import PipelineRun
@@ -126,7 +126,7 @@ async def resolved_artifact_evidence(session: AsyncSession, run: PipelineRun, jo
     lookup that cannot answer refuses.
     """
     evidence = await artifact_evidence(session, run, job)
-    storage = get_storage_adapter()
+    storage = registry.get_storage_adapter()
 
     async def pin(choice: ArtifactChoice, key: str) -> ArtifactChoice:
         if not choice.allowed or choice.exact is not None:
@@ -186,7 +186,7 @@ async def report_source(
     raw_bucket = raw_bucket_from_config(await PlatformConfigService.get_many(session, ["raw_bucket_name"]))
     if raw_bucket is None:
         return ReportSource(show=True)
-    storage = get_storage_adapter()
+    storage = registry.get_storage_adapter()
     raw_uri = storage.build_uri(raw_bucket, report_key(job.job, job.launch_id))
     files = (
         (
@@ -288,7 +288,7 @@ async def artifact_evidence(session: AsyncSession, run: PipelineRun, job: Record
     raw_bucket = raw_bucket_from_config(await PlatformConfigService.get_many(session, ["raw_bucket_name"]))
     if raw_bucket is None:
         return ArtifactEvidence(_CURRENT, _CURRENT)
-    storage = get_storage_adapter()
+    storage = registry.get_storage_adapter()
     saved_log_uri = storage.build_uri(raw_bucket, pipeline_log_key(job.job, job.launch_id))
     try:
         observed = await storage.inspect_object(saved_log_uri)
@@ -357,7 +357,7 @@ async def authorized_artifact_uri(
 
     if not uri:
         return None
-    storage = get_storage_adapter()
+    storage = registry.get_storage_adapter()
     try:
         outdir = await RunOutputLocationService.authorized_uri(session, run, storage)
     except Exception as exc:
@@ -379,4 +379,4 @@ async def read_custom_artifact(
     authorized = await authorized_artifact_uri(session, run, uri, role, report_format=report_format)
     if authorized is None:
         return RetainedText(RetainedOutcome.UNAVAILABLE)
-    return await read_retained_text(get_storage_adapter(), authorized)
+    return await read_retained_text(registry.get_storage_adapter(), authorized)

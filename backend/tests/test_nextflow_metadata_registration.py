@@ -498,3 +498,71 @@ async def test_an_equal_size_replacement_after_the_version_check_is_never_marked
     trace = next(f for f in files if f.filename == "trace.tsv")
     await session.refresh(trace)
     assert trace.ready_at is None
+
+
+# -- a verification retry keeps the resolved identity (sixth review, finding 1) ------------------
+
+
+async def _register_with_first_attempt(session, run, cloud, monkeypatch, first_attempt):
+    """Register the trace with a captured version, making the first readiness read do ``first_attempt``."""
+
+    adapter, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    await _capture_evidence(cloud, run.id, report=None, trace=b"task_id\tname\tstatus\n1\tA\tCOMPLETED\n")
+    original = adapter.object_identity
+    calls = {"n": 0}
+
+    async def identity(uri):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the readiness read inside the first attempt
+            return await first_attempt(uri, original)
+        return await original(uri)
+
+    monkeypatch.setattr(adapter, "object_identity", identity)
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    await session.commit()
+    monkeypatch.setattr(adapter, "object_identity", original)
+    trace = next(f for f in files if f.filename == "trace.tsv")
+    await session.refresh(trace)
+    assert trace.ready_at is None
+    return trace
+
+
+async def _retry(session, trace):
+    from app.services.file_verification_service import FileVerificationService
+
+    await FileVerificationService.retry(session, trace.id, trace.organization_id)
+    await session.commit()
+    await session.refresh(trace)
+    return trace
+
+
+async def test_a_retry_after_a_refused_replacement_stays_unready(session, run, cloud, monkeypatch):
+    _, fake = cloud
+
+    async def replaced(uri, original):
+        fake.put(RAW, trace_key(JOB), b"task_id\tname\tstatus\n1\tA\tFAILED___\n")  # same size
+        return await original(uri)
+
+    trace = await _register_with_first_attempt(session, run, cloud, monkeypatch, replaced)
+    assert (await _retry(session, trace)).ready_at is None
+
+
+async def test_a_retry_after_a_timeout_refuses_a_different_version(session, run, cloud, monkeypatch):
+    _, fake = cloud
+
+    async def timed_out(uri, original):
+        raise TimeoutError("storage timed out")
+
+    trace = await _register_with_first_attempt(session, run, cloud, monkeypatch, timed_out)
+    fake.put(RAW, trace_key(JOB), b"task_id\tname\tstatus\n9\tB\tFAILED\n")
+    assert (await _retry(session, trace)).ready_at is None
+
+
+async def test_a_retry_after_a_timeout_recovers_the_unchanged_original(session, run, cloud, monkeypatch):
+    async def timed_out(uri, original):
+        raise TimeoutError("storage timed out")
+
+    trace = await _register_with_first_attempt(session, run, cloud, monkeypatch, timed_out)
+    assert (await _retry(session, trace)).ready_at is not None

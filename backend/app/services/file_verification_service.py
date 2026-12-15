@@ -122,6 +122,10 @@ async def records_for(session: AsyncSession, file_ids: list[int]) -> dict[int, F
     return {r.file_id: r for r in rows}
 
 
+# The object a registering caller resolved, kept in ``discovery_context`` until first readiness.
+_RESOLVED_IDENTITY = "resolved_identity"
+
+
 class FileVerificationService:
     @staticmethod
     async def record_expectation(
@@ -229,6 +233,18 @@ class FileVerificationService:
             record = await FileVerificationService.record_not_required(session, file, source=expectation.source)
             if record.status != NOT_REQUIRED:
                 return "pending"  # an earlier expectation still applies
+            if expected_version is not None:
+                # The object the registering caller resolved, kept with the record so a later retry
+                # of first readiness rechecks the same object (sixth review, finding 1).
+                record.discovery_context = {
+                    **(record.discovery_context or {}),
+                    _RESOLVED_IDENTITY: {
+                        "uri": file.storage_uri or file.gcs_uri,
+                        "version": expected_version,
+                        "size_bytes": expected_size,
+                    },
+                }
+                await session.flush()
             return await FileService.mark_ready(
                 session, file.id, file.organization_id, expected_size=expected_size, expected_version=expected_version
             )
@@ -350,8 +366,17 @@ class FileVerificationService:
         record.status = NOT_REQUIRED
         record.next_attempt_at = None
         await session.flush()
+        # A file registered against a resolved object is made ready only as that object: same
+        # location, version and size, however the first attempt failed (a refused replacement or a
+        # storage timeout followed by a change).
+        resolved = (record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}
+        constraint: dict = {}
+        if resolved:
+            file = await session.get(File, record.file_id)
+            if file is not None and (file.storage_uri or file.gcs_uri) == resolved.get("uri"):
+                constraint = {"expected_size": resolved.get("size_bytes"), "expected_version": resolved.get("version")}
         try:
-            await FileService.mark_ready(session, record.file_id, record.organization_id)
+            await FileService.mark_ready(session, record.file_id, record.organization_id, **constraint)
         except ReadinessRefused as exc:
             raise StateError(f"This file cannot be made ready ({exc})") from exc
         await session.refresh(record)

@@ -454,6 +454,8 @@ def _mock_storage_adapter_metadata(*, exists: bool = True, size: int = 1000):
 
     adapter = AsyncMock()
     adapter.build_uri = MagicMock(side_effect=lambda bucket, key: f"gs://{bucket}/{key}")
+    # No saved head pod log for the run: no capture evidence, so the current objects are used.
+    adapter.inspect_object.side_effect = StorageObjectNotFound("no saved log")
     if exists:
         adapter.get_object_metadata.side_effect = lambda uri: ObjectMetadata(uri=uri, size_bytes=size)
     else:
