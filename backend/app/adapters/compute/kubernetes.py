@@ -2050,9 +2050,19 @@ class KubernetesComputeProvider(ComputeProvider):
 
         return get_storage_adapter().build_uri(bucket, key)
 
+    async def _fresh_settings(self) -> bool:
+        """Reload the cluster settings (the one RAW source). False when they cannot be read."""
+        try:
+            await self._ensure_cluster_config_fresh()
+            return True
+        except Exception as exc:
+            logger.warning("Cluster settings could not be refreshed (error_type=%s)", type(exc).__name__)
+            return False
+
     async def _read_retained(self, key_for, job_id: str, *, strict: bool = False) -> RetainedText:
         # The same freshly loaded setting the launch and the capture use (one RAW source).
-        await self._ensure_cluster_config_fresh()
+        if not await self._fresh_settings():
+            return RetainedText(RetainedOutcome.UNAVAILABLE)
         try:
             uri = self._raw_uri(key_for(job_id))
         except ValueError:
@@ -2174,11 +2184,16 @@ class KubernetesComputeProvider(ComputeProvider):
         object there is preserved and the save reports False.
         """
         namespace = namespace or "bioaf-pipelines"
+        # The destination comes from the settings as they are now: refreshed first, and resolved
+        # again right before the write, so a changed RAW setting is never written to the old bucket
+        # (follow-up review finding 4). Settings that cannot be read write nothing.
+        if not await self._fresh_settings():
+            return False
         try:
-            uri = self._raw_uri(pipeline_log_key(job_id))
+            pipeline_log_key(job_id)
         except ValueError:
             return False
-        if uri is None:
+        if self._raw_bucket() is None:
             return False
         try:
             head = await self._head_pod(job_id, namespace, run_id, job_uid)
@@ -2189,6 +2204,11 @@ class KubernetesComputeProvider(ComputeProvider):
             return False
         logs = await self._read_head_log(head[0], head[1], namespace)
         if not logs:
+            return False
+        if not await self._fresh_settings():
+            return False
+        uri = self._raw_uri(pipeline_log_key(job_id))
+        if uri is None:
             return False
 
         from app.adapters.registry import get_storage_adapter
@@ -2208,7 +2228,8 @@ class KubernetesComputeProvider(ComputeProvider):
         with a recorded Job UID reads only a log of that UID. A run launched before UIDs were
         recorded reads a log of its own run id, or a log saved before launches were recorded.
         """
-        await self._ensure_cluster_config_fresh()
+        if not await self._fresh_settings():
+            return None
         try:
             uri = self._raw_uri(pipeline_log_key(job_id))
         except ValueError:

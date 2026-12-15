@@ -428,3 +428,43 @@ async def test_a_run_with_a_recorded_uid_does_not_read_an_unattributed_object(cl
     _seed(cloud, pipeline_log_key(JOB), b"no recorded launch")
     adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(pods=[], job=None), _stale_google(cloud))
     assert await adapter.get_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) == NO_LOGS
+
+
+# -- capture uses the current settings (follow-up review finding 4) ------------------------------
+
+
+def _refreshing(adapter, monkeypatch, cfg_after=None, error=None):
+    async def refresh():
+        if error is not None:
+            raise error
+        adapter._cluster_config = cfg_after
+
+    monkeypatch.setattr(adapter, "_ensure_cluster_config_fresh", refresh)
+
+
+async def test_capture_writes_to_the_refreshed_bucket_and_reads_it_back(cloud, mode_adapter_factory, monkeypatch):
+    cluster = _Cluster()
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, {"raw_bucket_name": "bioaf-raw-old"})
+    _refreshing(adapter, monkeypatch, {"raw_bucket_name": RAW})
+    assert await adapter.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) is True
+    assert _stored(cloud, pipeline_log_key(JOB)) == POD_LOG
+    assert cloud.fake.objects.get(("bioaf-raw-old", pipeline_log_key(JOB))) is None
+    cluster.pods, cluster.job = [], None
+    assert await adapter.get_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) == POD_LOG.decode()
+
+
+async def test_removed_raw_settings_write_nothing(cloud, mode_adapter_factory, monkeypatch):
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), {"raw_bucket_name": RAW})
+    _refreshing(adapter, monkeypatch, {"raw_bucket_name": ""})
+    assert await adapter.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) is False
+    assert cloud.fake.objects == {}
+
+
+async def test_a_failed_settings_refresh_writes_nothing_and_reads_do_not_fail(cloud, mode_adapter_factory, monkeypatch):
+    _seed(cloud, report_key(JOB), REPORT.encode())
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(pods=[], job=None), {"raw_bucket_name": RAW})
+    _refreshing(adapter, monkeypatch, error=ConnectionError("database unavailable"))
+    assert await adapter.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) is False
+    assert _stored(cloud, pipeline_log_key(JOB)) is None
+    assert await adapter.get_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) == NO_LOGS
+    assert await adapter.get_job_report(JOB) == ""
