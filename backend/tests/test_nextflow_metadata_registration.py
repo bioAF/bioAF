@@ -119,3 +119,29 @@ async def test_an_unrelated_storage_error_is_not_swallowed(session, run, cloud, 
     monkeypatch.setattr(adapter, "resolve_uri", broken)
     with pytest.raises(RuntimeError):
         await PipelineOutputService.register_nextflow_metadata(session, run)
+
+
+async def test_launch_and_registration_name_the_same_objects(session, run, cloud, mode_adapter_factory):
+    """The launch mints URIs from the cluster settings' RAW bucket; registration resolves the RAW
+    store through the storage adapter. Both read the same configured bucket and the same keys."""
+    from app.adapters.compute.kubernetes import KubernetesComputeProvider
+    from app.adapters.job_specs import NextflowJobSpec
+
+    adapter, fake = cloud
+    compute = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    compute._cluster_config = {"raw_bucket_name": RAW, "results_bucket_name": "bioaf-results-reg"}
+    spec = NextflowJobSpec(
+        run_id=run.id,
+        pipeline_key="nf-core/rnaseq",
+        pipeline_source="nf-core/rnaseq",
+        pipeline_version="3.14.0",
+        parameters={},
+        sample_sheet="sample\n",
+        experiment_id=run.experiment_id,
+    )
+    command = compute._resolve_nextflow_launch(spec, JOB, False, False, adapter).command[2]
+
+    fake.put(RAW, report_key(JOB), b"<html></html>")
+    fake.put(RAW, trace_key(JOB), b"task_id\tstatus\n")
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    assert files and all(f.storage_uri in command for f in files)
