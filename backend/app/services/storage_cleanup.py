@@ -99,11 +99,18 @@ async def record_relocation(
 
     ``file`` must be locked (``lock_file_for_storage_change``). A pending cleanup from an earlier
     relocation is settled first so work never accumulates; one that cannot be settled now refuses
-    this relocation (StateError) rather than forgetting it. Verification follows the bytes.
+    this relocation (StateError) rather than forgetting it. A pending cleanup of ``destination``
+    itself is cancelled instead: the object being adopted is never removed. Verification follows
+    the bytes.
     """
     from app.services.file_verification_service import FileVerificationService
 
-    if file.pending_storage_cleanup:
+    slot = file.pending_storage_cleanup
+    if slot and slot.get("uri") == destination.uri:
+        # Returning to an object an earlier move left for removal (ninth review, finding 2): it is
+        # being adopted, so its removal is cancelled, never carried out.
+        file.pending_storage_cleanup = None
+    elif slot:
         outcome = await clean_pending(session, file)
         if outcome in ("retry", "paused"):
             raise StateError("An earlier move of this file is still being tidied up. Try again shortly.")
