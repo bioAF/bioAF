@@ -468,3 +468,67 @@ async def test_a_failed_settings_refresh_writes_nothing_and_reads_do_not_fail(cl
     assert _stored(cloud, pipeline_log_key(JOB)) is None
     assert await adapter.get_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) == NO_LOGS
     assert await adapter.get_job_report(JOB) == ""
+
+
+# -- cancellation deletes only this launch's Job (follow-up review finding 2) --------------------
+
+
+def _deletes(cluster) -> list[dict]:
+    return [c.kwargs for c in cluster.batch.delete_namespaced_job.call_args_list]
+
+
+async def test_cancel_deletes_the_verified_job_with_a_uid_precondition(cloud, mode_adapter_factory, monkeypatch):
+    cluster = _Cluster()
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    await adapter.cancel_job(JOB, run_id=RUN_ID, job_uid=JOB_UID)
+    [delete] = _deletes(cluster)
+    assert delete["name"] == JOB and delete["propagation_policy"] == "Background"
+    assert delete["body"].preconditions.uid == JOB_UID
+
+
+@pytest.mark.parametrize(
+    "job",
+    [_job(uid="uid-replacement"), _job(run_label="99")],
+    ids=["replacement-launch", "another-run"],
+)
+async def test_cancel_never_deletes_a_job_of_another_launch(cloud, mode_adapter_factory, monkeypatch, job):
+    cluster = _Cluster(job=job)
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    with pytest.raises(Exception):
+        await adapter.cancel_job(JOB, run_id=RUN_ID, job_uid=JOB_UID)
+    assert _deletes(cluster) == []
+
+
+async def test_cancel_of_a_job_already_gone_deletes_nothing(cloud, mode_adapter_factory, monkeypatch):
+    cluster = _Cluster()
+    cluster.job = None  # the Job is already gone
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    status = await adapter.cancel_job(JOB, run_id=RUN_ID, job_uid=JOB_UID)
+    assert "cancelled" in str(status.status).lower()
+    assert _deletes(cluster) == []
+
+
+async def test_a_historical_runs_cancel_pins_the_uid_it_verified(cloud, mode_adapter_factory, monkeypatch):
+    cluster = _Cluster()
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    await adapter.cancel_job(JOB, run_id=RUN_ID)  # no recorded UID: the run label is checked
+    [delete] = _deletes(cluster)
+    assert delete["body"].preconditions.uid == JOB_UID
+
+
+async def test_status_of_a_replacement_job_is_not_this_runs_status(cloud, mode_adapter_factory, monkeypatch):
+    cluster = _Cluster(job=_job(uid="uid-replacement"))
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    with pytest.raises(Exception):
+        await adapter.get_job_status(JOB, run_id=RUN_ID, job_uid=JOB_UID)
+
+
+async def test_status_reports_the_verified_uid_for_a_run_that_has_none_recorded(
+    cloud, mode_adapter_factory, monkeypatch
+):
+    cluster = _Cluster()
+    cluster.job.status = SimpleNamespace(conditions=None, active=1)
+    cluster.pods[0].spec = SimpleNamespace(node_name="node-1")
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    status = await adapter.get_job_status(JOB, run_id=RUN_ID)
+    assert status.provider_details["job_uid"] == JOB_UID

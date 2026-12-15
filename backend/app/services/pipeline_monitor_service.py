@@ -364,10 +364,11 @@ class PipelineMonitorService:
         # The head pod's log is saved once, before the cancel deletes it; completion then does not
         # try again on a pod that is going away.
         job_ref = run.compute_job_ref
-        if job_ref:
+        recorded = recorded_job(run)
+        if job_ref and recorded is not None:
             await capture_run_log(run, compute_adapter)
             try:
-                await compute_adapter.cancel_job(job_ref)
+                await compute_adapter.cancel_job(recorded.job, **recorded.adapter_identity())
             except Exception as exc:
                 logger.warning(
                     "Could not cancel job %s for unschedulable run %d (error_type=%s)",
@@ -387,12 +388,24 @@ class PipelineMonitorService:
         container exits, so we fetch it on completion/failure transitions
         rather than on every sync cycle.
         """
+        # Polled under the run's recorded identity: a Job of another launch under the same name is
+        # refused by the adapter and changes nothing here.
+        job = recorded_job(run)
+        if job is None:
+            logger.warning("Run %d has no usable recorded Job; its status is not polled", run.id)
+            return
         try:
             compute_adapter = get_compute_adapter()
-            status_result = await compute_adapter.get_job_status(job_id)
+            status_result = await compute_adapter.get_job_status(job.job, **job.adapter_identity())
         except Exception as e:
             logger.warning("Failed to get K8s job status for run %d (error_type=%s)", run.id, type(e).__name__)
             return
+
+        # A run launched before Job UIDs were recorded records the UID of the Job the adapter
+        # verified against its run label, so later reads and the cancel are pinned to this launch.
+        verified_uid = (status_result.provider_details or {}).get("job_uid")
+        if isinstance(verified_uid, str) and verified_uid and not (run.provider_metadata or {}).get("job_uid"):
+            run.provider_metadata = {**(run.provider_metadata or {}), "job_uid": verified_uid}
 
         k8s_status = status_result.status
         pod_name = status_result.provider_details.get("pod_name")

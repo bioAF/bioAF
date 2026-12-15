@@ -1381,17 +1381,29 @@ class PipelineRunService:
 
         # Save the head pod's log before the Job is deleted (once deleted it is gone). A snapshot
         # may lack shutdown output. The cancel is attempted whatever the capture did.
+        #
+        # The Job is cancelled under the run's recorded identity, so only this launch's Job is ever
+        # deleted. A run whose recorded Job fields disagree is cancelled in bioAF, but no Job is
+        # deleted: which one is this run's cannot be told.
         job_id = run.compute_job_ref or run.slurm_job_id
         if job_id:
-            compute_adapter = get_compute_adapter()
             from app.services.pipeline_log_capture import capture_run_log
+            from app.services.pipeline_run_artifacts import recorded_job
 
-            await capture_run_log(run, compute_adapter)
-
-            try:
-                await compute_adapter.cancel_job(job_id)
-            except Exception as e:
-                logger.warning("Failed to cancel run %d (error_type=%s)", run_id, type(e).__name__)
+            job = recorded_job(run)
+            if job is None:
+                logger.warning(
+                    "Run %d was cancelled but its Job was not deleted: its recorded Job is ambiguous. "
+                    "Delete it by hand after checking its bioaf.io/pipeline-run label.",
+                    run_id,
+                )
+            else:
+                compute_adapter = get_compute_adapter()
+                await capture_run_log(run, compute_adapter)
+                try:
+                    await compute_adapter.cancel_job(job.job, **job.adapter_identity())
+                except Exception as e:
+                    logger.warning("Failed to cancel run %d (error_type=%s)", run_id, type(e).__name__)
 
         await session.flush()
 

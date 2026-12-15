@@ -73,8 +73,9 @@ class _Compute:
             raise self._persist_error
         return self._persist
 
-    async def cancel_job(self, job_id):
+    async def cancel_job(self, job_id, **identity):
         self.events.append(("cancel", job_id))
+        self.cancel_identity = identity
         if self._cancel_error is not None:
             raise self._cancel_error
 
@@ -225,3 +226,45 @@ async def test_unschedulable_captures_once_before_deleting_and_still_completes(s
     assert run.status == "failed"
     assert run.failure_reason == "quota_exceeded"
     assert "complete" in await _audit_actions(session, run.id)
+
+
+# -- the recorded identity reaches cancellation and status (follow-up review finding 2) ----------
+
+
+async def test_cancel_passes_the_recorded_identity(session, admin_user, run):
+    run.provider_metadata = {**run.provider_metadata, "job_uid": "uid-61"}
+    await session.commit()
+    compute = _Compute()
+    with patch("app.services.pipeline_run_service.get_compute_adapter", return_value=compute):
+        await PipelineRunService.cancel_run(session, run.id, admin_user.id)
+    assert compute.cancel_identity == {"run_id": run.id, "namespace": "bioaf-pipelines", "job_uid": "uid-61"}
+
+
+async def test_cancel_with_a_conflicting_record_deletes_nothing_but_still_cancels(session, admin_user, run):
+    run.k8s_job_name = "bioaf-pipeline-62-1765700000"
+    await session.commit()
+    compute = _Compute()
+    with patch("app.services.pipeline_run_service.get_compute_adapter", return_value=compute):
+        cancelled = await PipelineRunService.cancel_run(session, run.id, admin_user.id)
+    assert compute.events == []
+    assert cancelled.status == "cancelled"
+
+
+async def test_status_polling_records_the_verified_uid_of_an_in_flight_run(session, run):
+    compute = _Compute()
+    compute.get_job_status = AsyncMock(
+        return_value=MagicMock(status="running", provider_details={"job_uid": "uid-verified"})
+    )
+    with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
+        await PipelineMonitorService._sync_k8s_run(session, run, JOB)
+    assert run.provider_metadata["job_uid"] == "uid-verified"
+    assert compute.get_job_status.await_args.kwargs == {"run_id": run.id, "namespace": "bioaf-pipelines"}
+
+
+async def test_a_status_of_another_launch_changes_nothing(session, run):
+    compute = _Compute()
+    compute.get_job_status = AsyncMock(side_effect=RuntimeError("job belongs to another launch"))
+    with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
+        await PipelineMonitorService._sync_k8s_run(session, run, JOB)
+    assert run.status == "running"
+    assert compute.events == []

@@ -115,12 +115,22 @@ class ComputeProvider(ABC):
         """Submit a pipeline job: a catalog Nextflow run or a custom container command."""
 
     @abstractmethod
-    async def cancel_job(self, job_id: str) -> JobStatus:
-        """Cancel a running or queued job. Returns the resulting JobStatus."""
+    async def cancel_job(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+    ) -> JobStatus:
+        """Cancel a running or queued job. Returns the resulting JobStatus.
+
+        With the run's identity, only a job proven to be that launch's is cancelled.
+        """
 
     @abstractmethod
-    async def get_job_status(self, job_id: str) -> JobStatus:
-        """Get normalized job status: queued, running, completed, failed, cancelled."""
+    async def get_job_status(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+    ) -> JobStatus:
+        """Get normalized job status: queued, running, completed, failed, cancelled.
+
+        With the run's identity, a job of another launch under the same name is refused.
+        """
 
     @abstractmethod
     async def list_jobs(self, filters: dict | None = None) -> list[JobStatus]:

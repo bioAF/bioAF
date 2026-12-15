@@ -353,12 +353,22 @@ class KubernetesComputeProvider(ComputeProvider):
         d = await self._local_submit_job(job_spec) if self.is_local else await self._k8s_submit_job(job_spec)
         return _job_submit_result_from_dict(d)
 
-    async def cancel_job(self, job_id: str) -> JobStatus:
-        d = await self._local_cancel_job(job_id) if self.is_local else await self._k8s_cancel_job(job_id)
+    async def cancel_job(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+    ) -> JobStatus:
+        if self.is_local:
+            d = await self._local_cancel_job(job_id)
+        else:
+            d = await self._k8s_cancel_job(job_id, run_id=run_id, namespace=namespace, job_uid=job_uid)
         return _job_status_from_dict(d)
 
-    async def get_job_status(self, job_id: str) -> JobStatus:
-        d = await self._local_get_job_status(job_id) if self.is_local else await self._k8s_get_job_status(job_id)
+    async def get_job_status(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+    ) -> JobStatus:
+        if self.is_local:
+            d = await self._local_get_job_status(job_id)
+        else:
+            d = await self._k8s_get_job_status(job_id, run_id=run_id, namespace=namespace, job_uid=job_uid)
         return _job_status_from_dict(d)
 
     async def list_jobs(self, filters: dict | None = None) -> list[JobStatus]:
@@ -1933,31 +1943,75 @@ class KubernetesComputeProvider(ComputeProvider):
         )
         return NextflowLaunch(image=self.NEXTFLOW_IMAGE, command=tuple(command), config=config)
 
-    async def _k8s_cancel_job(self, job_id: str) -> dict:
-        """Delete a Kubernetes Job with background propagation."""
+    @staticmethod
+    def _verified_uid(job, job_id: str, run_id: int | None, job_uid: str | None) -> str:
+        """The Job's UID when it is this run's launch (run label, and the recorded UID if any)."""
+        labels = getattr(job.metadata, "labels", None) or {}
+        uid = getattr(job.metadata, "uid", None)
+        if labels.get(PIPELINE_RUN_LABEL) != str(run_id) or not uid or (job_uid and uid != job_uid):
+            raise _JobIdentityMismatch(job_id)
+        return uid
+
+    async def _k8s_cancel_job(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+    ) -> dict:
+        """Delete a Kubernetes Job with background propagation.
+
+        With the run's identity, only this launch's Job is deleted: the Job must carry the run's
+        label (and the recorded UID when there is one), and the delete carries that UID as a
+        precondition, so a replacement Job under the same name is never deleted, even one created
+        between the check and the delete. A Job already gone is nothing to delete.
+        """
         await self._ensure_cluster_config_fresh()
         batch_client = await k8s_call(self._get_k8s_batch_client)
-        namespace = "bioaf-pipelines"
-        await k8s_call(
-            batch_client.delete_namespaced_job,
-            name=job_id,
-            namespace=namespace,
-            propagation_policy="Background",
-        )
+        namespace = namespace or "bioaf-pipelines"
+        if run_id is None and job_uid is None:
+            await k8s_call(
+                batch_client.delete_namespaced_job,
+                name=job_id,
+                namespace=namespace,
+                propagation_policy="Background",
+            )
+        else:
+            try:
+                job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                job = None
+            if job is not None:
+                uid = self._verified_uid(job, job_id, run_id, job_uid)
+                await k8s_call(
+                    batch_client.delete_namespaced_job,
+                    name=job_id,
+                    namespace=namespace,
+                    propagation_policy="Background",
+                    body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid)),
+                )
         return {
             "job_id": job_id,
             "status": "cancelled",
             "cancelled_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    async def _k8s_get_job_status(self, job_id: str) -> dict:
-        """Query the K8s API for Job status and translate to normalized model."""
+    async def _k8s_get_job_status(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+    ) -> dict:
+        """Query the K8s API for Job status and translate to normalized model.
+
+        With the run's identity, a Job of another launch under the same name is not this run's: its
+        status is refused (``_JobIdentityMismatch``) rather than reported. The verified UID is
+        returned so a run launched before UIDs were recorded can record it.
+        """
         await self._ensure_cluster_config_fresh()
         batch_client = await k8s_call(self._get_k8s_batch_client)
         core_client = await k8s_call(self._get_k8s_core_client)
-        namespace = "bioaf-pipelines"
+        namespace = namespace or "bioaf-pipelines"
 
         job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
+        verified_uid = (
+            self._verified_uid(job, job_id, run_id, job_uid) if run_id is not None or job_uid is not None else None
+        )
 
         # Get pod info
         pod_list = await k8s_call(
@@ -1987,6 +2041,8 @@ class KubernetesComputeProvider(ComputeProvider):
             "pod_name": pod_name,
             "node_name": node_name,
         }
+        if verified_uid:
+            result["job_uid"] = verified_uid
 
         # Include container termination details when job has failed
         if status == "failed" and pod_list.items:

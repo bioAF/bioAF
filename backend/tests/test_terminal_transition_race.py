@@ -65,7 +65,7 @@ class _Compute:
         self.get_job_progress = AsyncMock(return_value=MagicMock(processes=[], percent_complete=0.0))
         self.get_job_logs = AsyncMock(return_value="log")
 
-    async def get_job_status(self, job_id):
+    async def get_job_status(self, job_id, **identity):
         if self._gate is not None:
             await self._gate.wait()
         return _job_status_from_dict({"status": self._status})
@@ -74,7 +74,7 @@ class _Compute:
         self.persist_calls += 1
         return True
 
-    async def cancel_job(self, job_id):
+    async def cancel_job(self, job_id, **identity):
         self.cancel_calls += 1
 
 
