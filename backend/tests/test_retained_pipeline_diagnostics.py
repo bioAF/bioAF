@@ -303,16 +303,26 @@ async def test_no_source_at_all_keeps_the_existing_no_log_outcome(cloud, mode_ad
     assert logs.startswith(f"No logs available for job {JOB}")
 
 
-async def test_an_oversized_report_or_trace_is_not_returned_in_part(cloud, mode_adapter_factory, monkeypatch):
-    from app.adapters.storage import retained_text
+async def test_a_log_above_64_mib_is_saved_and_shown_whole(cloud, mode_adapter_factory, monkeypatch):
+    """No cutoff until real GCP sizes are measured (owner decision, 2026-12-14): what is saved is
+    what the run page shows after cleanup, whatever its size."""
+    big = b"x" * (64 * 1024 * 1024) + b"\n"
+    cluster = _Cluster(logs=big)
+    live = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    assert await live.persist_job_logs(JOB, run_id=RUN_ID) is True
+    cluster.pods, cluster.job = [], None
+    after = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    shown = await after.get_job_logs(JOB, run_id=RUN_ID)
+    assert len(shown) == len(big)
 
-    monkeypatch.setattr(retained_text, "DIAGNOSTIC_MAX_BYTES", 32)
-    _seed(cloud, report_key(JOB), REPORT.encode())
-    _seed(cloud, trace_key(JOB), TRACE.encode())
+
+async def test_a_trace_above_200000_rows_still_gives_progress(cloud, mode_adapter_factory, monkeypatch):
+    header = TRACE.splitlines(keepends=True)[0]
+    rows = "".join(f"{i}\tab/cd\tnf-{i}\tT ({i})\tCOMPLETED\t0\t-\t-\t1s\t1%\t1 MB\t1\n" for i in range(200_001))
+    _seed(cloud, trace_key(JOB), (header + rows).encode())
     adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
-    assert await adapter.get_job_report(JOB) == ""
     progress = await adapter.get_job_progress(JOB)
-    assert progress.processes == []
+    assert len(progress.processes) == 200_001
 
 
 async def test_a_trace_that_is_not_text_gives_no_progress(cloud, mode_adapter_factory, monkeypatch):

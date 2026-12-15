@@ -18,6 +18,7 @@ error class only (a provider message can carry a signed URL or a credential).
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
 from enum import Enum
 
@@ -30,11 +31,11 @@ from app.adapters.models import (
 
 logger = logging.getLogger("bioaf.adapters.storage.retained_text")
 
-# The shared byte budget for one retained diagnostic (log, report, trace, Custom Pipeline file).
-# Unmeasured on a live installation (no live access in this step yet): generous on purpose so no
-# valid artifact is refused, and recorded as a live measurement to take. Above it nothing is
-# returned rather than a partial document.
-DIAGNOSTIC_MAX_BYTES = 64 * 1024 * 1024
+# No cutoff until real GCP sizes are measured (owner decision, 2026-12-14): a retained artifact is
+# read whole, as GCP always read it, so nothing the run page showed before is hidden. Callers may
+# still pass a smaller ``max_bytes``; a bounded read never returns part of an object. Bounding these
+# reads is a stage 6 measurement followed by an owner decision.
+DIAGNOSTIC_MAX_BYTES = sys.maxsize - 1
 
 _SCHEMES = ("gs://", "s3://")
 

@@ -27,6 +27,7 @@ from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
     CurrentObject,
+    IncompleteObjectRead,
     ObjectTooLarge,
     StorageAccessDenied,
     StorageOutcomeUnknown,
@@ -1155,6 +1156,8 @@ class GcsStorageProvider(StorageProvider):
                 continue
             if len(data) > max_bytes:
                 raise ObjectTooLarge(uri)
+            if blob.size is not None and len(data) != blob.size:
+                raise IncompleteObjectRead(uri)
             return CurrentObject(uri=uri, data=data, condition=f"generation:{generation}")
         raise ObjectChanged(uri)
 

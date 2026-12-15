@@ -2272,14 +2272,11 @@ class KubernetesComputeProvider(ComputeProvider):
         """Read the Nextflow trace from the RAW store and return normalized progress.
 
         Nextflow writes the trace when the run ends, so this only has data after completion or
-        failure. Only a complete, decodable trace within the bounds is parsed; anything else is
-        no progress, never a partial one.
+        failure. Only a complete, decodable trace is parsed; anything else is no progress, never a
+        partial one.
         """
         trace = await self._read_retained(trace_key, job_id, strict=True)
         if trace.outcome is not RetainedOutcome.FOUND or trace.text is None:
-            return {"percent_complete": 0.0, "processes": []}
-        if trace.text.count("\n") > nextflow_trace.MAX_TRACE_ROWS + 1:
-            logger.warning("Trace for job %s has more than %d rows; not parsed", job_id, nextflow_trace.MAX_TRACE_ROWS)
             return {"percent_complete": 0.0, "processes": []}
         return self._parse_trace_to_progress(trace.text)
 

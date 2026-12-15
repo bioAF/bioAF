@@ -201,3 +201,47 @@ async def test_concurrent_captures_of_the_same_log_both_count_as_saved(cloud):
     assert sorted(o.value for o in outcomes) == ["already_saved", "saved"]
     assert all(o.retained for o in outcomes)
     assert fake.objects[(BUCKET, KEY)].data == b"one head pod log"
+
+
+async def test_a_short_object_body_is_never_found(mode_adapter_factory, monkeypatch):
+    """A body that ends before its advertised length is incomplete, not the object."""
+    import io
+
+    adapter, fake = _s3(mode_adapter_factory, monkeypatch)
+    _put(fake, b"twelve bytes")
+
+    def short_get_object(Bucket, Key, **kw):
+        return {"ContentLength": 12, "ETag": '"e"', "Body": io.BytesIO(b"twelv")}
+
+    monkeypatch.setattr(fake, "get_object", short_get_object)
+    result = await read_retained_text(adapter, _uri(adapter))
+    assert (result.outcome, result.text) == (RetainedOutcome.UNAVAILABLE, None)
+
+
+async def test_a_short_gcs_download_is_never_found(mode_adapter_factory, monkeypatch):
+    adapter, fake = _gcs(mode_adapter_factory, monkeypatch)
+    _put(fake, b"twelve bytes")
+    from tests.support import fake_gcs
+
+    original = fake_gcs.FakeBlob.download_as_bytes
+
+    def short(self, *a, **kw):
+        return original(self, *a, **kw)[:5]
+
+    monkeypatch.setattr(fake_gcs.FakeBlob, "download_as_bytes", short)
+    result = await read_retained_text(adapter, _uri(adapter))
+    assert (result.outcome, result.text) == (RetainedOutcome.UNAVAILABLE, None)
+
+
+async def test_a_failed_read_back_after_a_lost_reply_is_unconfirmed(cloud, monkeypatch):
+    adapter, fake = cloud
+
+    async def lost(uri, data, *, content_type="application/octet-stream"):
+        raise ConnectionError("lost reply")
+
+    async def unreadable(uri, *, max_bytes):
+        raise ConnectionError("read back failed")
+
+    monkeypatch.setattr(adapter, "write_bytes_create_only", lost)
+    monkeypatch.setattr(adapter, "read_current", unreadable)
+    assert await save_retained_text(adapter, _uri(adapter), b"x") is SaveOutcome.UNCONFIRMED

@@ -79,12 +79,11 @@ tells them apart (outcome names are the same for reports, traces and saved logs)
 | --- | --- |
 | no message | The object does not exist (for example, Nextflow failed before writing its report). |
 | `outcome=denied` | The bucket refused the read: check the backend identity's access to the RAW bucket. |
-| `outcome=over_limit` | The object is larger than bioAF reads (64 MiB). Nothing partial is shown. |
-| `outcome=unavailable` | The bucket did not answer or failed. Try again. |
+| `outcome=unavailable` | The bucket did not answer, failed, or returned fewer bytes than the object holds. Nothing partial is shown. Try again. |
 | `outside its own output location or role; refused` | A Custom Pipeline run's stored report or log reference points outside its own output folder. It is never read. |
 
-A trace with more than 200,000 rows, or that is not valid text, produces no progress; the last valid
-progress stays.
+Saved logs, reports and traces are read whole, whatever their size. A trace that is not valid text
+produces no progress; the last valid progress stays.
 
 ## Access
 

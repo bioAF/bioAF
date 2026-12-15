@@ -16,7 +16,6 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import selectinload
 
 from app.adapters.compute.kubernetes import _job_status_from_dict
 from app.models.audit_log import AuditLog

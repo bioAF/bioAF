@@ -41,6 +41,7 @@ from app.platform.shell_args import ShellExpr, absolute_path, shell_join
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
     CurrentObject,
+    IncompleteObjectRead,
     ObjectTooLarge,
     StorageAccessDenied,
     StorageOutcomeUnknown,
@@ -89,6 +90,8 @@ VERSION_CALL_READ_TIMEOUT_SECONDS = 30
 VERSION_CALL_MAX_ATTEMPTS = 3
 
 _MIB = 1024 * 1024
+# One read of a current object's body; the body is read to its end in pieces this size.
+_READ_CHUNK_BYTES = 8 * _MIB
 _MIN_PART = 8 * _MIB  # S3's floor is 5 MiB; 8 MiB keeps requests few for small files
 _DEFAULT_PART = 64 * _MIB  # when the size is not declared
 _MAX_PARTS = 10_000
@@ -1632,14 +1635,26 @@ class S3StorageProvider(StorageProvider):
                 raise StorageAccessDenied(uri, code or "403") from e
             raise
         body = resp["Body"]
+        expected = resp.get("ContentLength")
         try:
-            if (resp.get("ContentLength") or 0) > max_bytes:
+            if (expected or 0) > max_bytes:
                 raise ObjectTooLarge(uri)
-            data = body.read(max_bytes + 1)
+            # Read to the end of the body: one read call may return less than the object holds.
+            chunks: list[bytes] = []
+            received = 0
+            while True:
+                chunk = body.read(min(max_bytes + 1 - received, _READ_CHUNK_BYTES))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+                if received > max_bytes:
+                    raise ObjectTooLarge(uri)
+            data = b"".join(chunks)
         finally:
             body.close()
-        if len(data) > max_bytes:
-            raise ObjectTooLarge(uri)
+        if expected is not None and len(data) != expected:
+            raise IncompleteObjectRead(uri)
         return CurrentObject(uri=uri, data=data, condition=f"etag:{resp.get('ETag')}")
 
     def _s3_delete_current(self, uri: str, condition: str, creds) -> bool:
