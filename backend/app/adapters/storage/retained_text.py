@@ -121,6 +121,39 @@ async def read_retained_text(
     return RetainedText(outcome, text=text, size=len(data))
 
 
+async def read_retained_version(storage, identity, *, strict: bool = False) -> RetainedText:
+    """Exactly the recorded version ``identity`` names, as text, with the shared outcomes.
+
+    A replaced version (``ObjectChanged``) is unavailable, never another version's bytes.
+    """
+    from app.adapters.models import ObjectChanged
+
+    if identity is None or not _object_uri(getattr(identity, "uri", None)):
+        return RetainedText(RetainedOutcome.UNAVAILABLE)
+    try:
+        data = await storage.read_version(identity, max_bytes=DIAGNOSTIC_MAX_BYTES)
+    except StorageObjectNotFound:
+        return RetainedText(RetainedOutcome.ABSENT)
+    except StorageAccessDenied:
+        logger.warning("Retained diagnostic read refused by storage (outcome=denied)")
+        return RetainedText(RetainedOutcome.DENIED)
+    except ObjectChanged:
+        logger.warning("Recorded diagnostic version is no longer readable (outcome=unavailable)")
+        return RetainedText(RetainedOutcome.UNAVAILABLE)
+    except (ObjectTooLarge, ValueError):
+        logger.warning("Retained diagnostic version was not read (outcome=over_limit)")
+        return RetainedText(RetainedOutcome.OVER_LIMIT)
+    except Exception as exc:
+        logger.warning("Retained diagnostic read failed (outcome=unavailable, error_type=%s)", type(exc).__name__)
+        return RetainedText(RetainedOutcome.UNAVAILABLE)
+    try:
+        text = data.decode("utf-8", errors="strict" if strict else "replace")
+    except UnicodeDecodeError:
+        return RetainedText(RetainedOutcome.MALFORMED, size=len(data))
+    outcome = RetainedOutcome.EMPTY if not data else RetainedOutcome.FOUND
+    return RetainedText(outcome, text=text, size=len(data))
+
+
 async def _read_object(
     storage, uri: str, max_bytes: int
 ) -> tuple[RetainedOutcome, bytes | None, dict[str, str] | None]:

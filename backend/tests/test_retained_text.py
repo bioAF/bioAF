@@ -276,3 +276,38 @@ async def test_a_refused_version_read_is_denied(mode_adapter_factory, monkeypatc
     fake.denied.add("GetObject")
     result = await read_retained_object(adapter, _uri(adapter))
     assert result.outcome is RetainedOutcome.DENIED
+
+
+async def test_a_refused_body_read_after_inspection_is_denied_on_both_providers(cloud, monkeypatch):
+    """Third review, finding 5: the same refusal is the same outcome on GCS and S3."""
+    from google.api_core.exceptions import Forbidden
+
+    from app.adapters.storage.retained_text import read_retained_object, read_retained_version
+    from tests.support import fake_gcs
+
+    adapter, fake = cloud
+    _put(fake, b"log")
+    identity = await adapter.object_identity(_uri(adapter))
+    if isinstance(fake, FakeS3):
+        fake.denied.add("GetObject")
+    else:
+
+        def refused(self, *a, **kw):
+            raise Forbidden("body read refused")
+
+        monkeypatch.setattr(fake_gcs.FakeBlob, "download_as_bytes", refused)
+    assert (await read_retained_object(adapter, _uri(adapter))).outcome is RetainedOutcome.DENIED
+    assert (await read_retained_version(adapter, identity)).outcome is RetainedOutcome.DENIED
+
+
+async def test_an_exact_version_read_reports_changed_and_absent_like_other_reads(cloud):
+    from app.adapters.models import ObjectIdentity
+    from app.adapters.storage.retained_text import read_retained_version
+
+    adapter, fake = cloud
+    _put(fake, b"first")
+    identity = await adapter.object_identity(_uri(adapter))
+    found = await read_retained_version(adapter, identity)
+    assert (found.outcome, found.text) == (RetainedOutcome.FOUND, "first")
+    gone = ObjectIdentity(uri=adapter.build_uri(BUCKET, "missing/key"), size_bytes=5, version=identity.version)
+    assert (await read_retained_version(adapter, gone)).outcome in (RetainedOutcome.ABSENT, RetainedOutcome.UNAVAILABLE)

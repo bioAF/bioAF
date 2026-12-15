@@ -1269,7 +1269,7 @@ class GcsStorageProvider(StorageProvider):
 
     def _gcs_generation_reader(self, identity: ObjectIdentity, creds):
         """Ordered ranged reads of exactly the identified generation; a replaced object is ObjectChanged."""
-        from google.api_core.exceptions import NotFound, PreconditionFailed
+        from google.api_core.exceptions import Forbidden, NotFound, PreconditionFailed
 
         bucket, key = self._parse_uri(identity.uri)
         generation = int(identity.version.partition(":")[2])
@@ -1287,6 +1287,8 @@ class GcsStorageProvider(StorageProvider):
                 chunk = blob.download_as_bytes(start=offset, end=end, checksum=None, raw_download=True)
             except (NotFound, PreconditionFailed) as e:
                 raise ObjectChanged(identity.uri) from e
+            except Forbidden as e:
+                raise StorageAccessDenied(identity.uri, "Forbidden") from e
             if not chunk or len(chunk) > end - offset + 1:
                 raise ObjectChanged(identity.uri)
             offset += len(chunk)

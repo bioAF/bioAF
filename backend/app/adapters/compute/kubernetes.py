@@ -42,6 +42,7 @@ from app.adapters.storage.retained_text import (
     RetainedText,
     read_retained_object,
     read_retained_text,
+    read_retained_version,
     save_retained_text,
 )
 from app.platform.run_diagnostics_layout import saved_log_belongs
@@ -2557,19 +2558,11 @@ class KubernetesComputeProvider(ComputeProvider):
 
     async def _read_exact(self, expected: ObjectIdentity, *, strict: bool = False) -> str | None:
         """Exactly the recorded version of a retained artifact as text, or None (replaced, absent,
-        refused or not text). Never a different version under the same name."""
+        refused or not text), with the shared retained-read outcomes. Never a different version."""
         from app.adapters.registry import get_storage_adapter
-        from app.adapters.storage import retained_text
 
-        try:
-            data = await get_storage_adapter().read_version(expected, max_bytes=retained_text.DIAGNOSTIC_MAX_BYTES)
-        except Exception as exc:
-            logger.warning("Recorded diagnostic version not read (error_type=%s)", type(exc).__name__)
-            return None
-        try:
-            return data.decode("utf-8", errors="strict" if strict else "replace")
-        except UnicodeDecodeError:
-            return None
+        exact = await read_retained_version(get_storage_adapter(), expected, strict=strict)
+        return exact.text if exact.usable else None
 
     @staticmethod
     def _parse_trace_to_progress(content: str) -> dict:
