@@ -14,6 +14,7 @@ from app.models.pipeline_process import PipelineProcess
 from app.models.pipeline_run import PipelineRun
 from app.services.audit_service import log_action
 from app.services.run_output_location_service import RunOutputLocationService
+from app.adapters.storage.retained_text import read_retained_text
 from app.services.pipeline_log_capture import capture_run_log
 from app.services.run_transitions import claim_terminal
 from app.services.pipeline_run_artifacts import (
@@ -27,6 +28,7 @@ from app.services.pipeline_run_artifacts import (
     read_custom_artifact,
     recorded_job,
     relative_key,
+    report_source,
 )
 from app.services.post_commit_events import defer_event
 from app.services.event_types import PIPELINE_COMPLETED, PIPELINE_FAILED, PIPELINE_OOM
@@ -1068,8 +1070,13 @@ class PipelineMonitorService:
             return _prepare_report_for_iframe(content or "")
 
         choice = (await artifact_evidence(session, run, job)).report
-        if not choice.allowed:
+        source = await report_source(session, run, job, choice)
+        if not source.show:
             return ""
+        if source.moved_uri is not None:
+            # The report File moved: read it where its bytes are now, like any File read.
+            moved = await read_retained_text(get_storage_adapter(), source.moved_uri)
+            return _prepare_report_for_iframe(moved.text or "") if moved.usable else ""
         try:
             compute_adapter = get_compute_adapter()
             report = await compute_adapter.get_job_report(

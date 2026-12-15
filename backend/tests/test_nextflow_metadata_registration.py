@@ -288,10 +288,11 @@ async def test_a_report_replaced_after_the_capture_is_not_this_runs(session, run
     compute.get_job_report = AsyncMock(return_value="")
     compute.get_job_progress = AsyncMock()
     with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
-        await PipelineMonitorService.report_for_run(session, run)
+        report = await PipelineMonitorService.report_for_run(session, run)
         await PipelineMonitorService._populate_progress(session, run, compute)
-    expected = compute.get_job_report.await_args.kwargs["expected"]
-    assert expected.version != (await adapter.object_identity(adapter.build_uri(RAW, report_key(JOB)))).version
+    # The current report is no longer the recorded version: the run page shows nothing for it.
+    assert report == ""
+    compute.get_job_report.assert_not_awaited()
     assert compute.get_job_progress.await_args.kwargs["expected"] is not None
     assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
 

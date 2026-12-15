@@ -87,3 +87,86 @@ async def test_a_report_file_linked_to_another_experiment_still_reads(
     assert linked.status_code == 200, linked.text
     content = await client.get(f"/api/files/{report.id}/content", headers=_auth(admin_token))
     assert (content.status_code, content.content) == (200, b"<html>mine</html>")
+
+
+# -- the run page follows the report File (fifth review, finding 1) ------------------------------
+
+
+def _install_compute(mode_adapter_factory, monkeypatch):
+    from app.adapters import registry
+    from app.adapters.compute.kubernetes import KubernetesComputeProvider
+    from app.settings_contract import ComputeMode
+
+    compute = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    compute._cluster_config = {"raw_bucket_name": RAW}
+    monkeypatch.setattr(registry, "_compute_adapter", compute)
+    return compute
+
+
+async def _captured_report(cloud, run, data=b"<html>mine</html>"):
+    """The report Nextflow wrote, recorded by this launch's capture (exact version)."""
+    from app.platform.run_diagnostics_layout import pipeline_log_key
+
+    adapter, fake = cloud
+    fake.put(RAW, report_key(JOB, LAUNCH), data)
+    ident = await adapter.object_identity(adapter.build_uri(RAW, report_key(JOB, LAUNCH)))
+    meta = {
+        "bioaf-job-uid": "uid-mine",
+        "bioaf-run-id": str(run.id),
+        "bioaf-report-version": ident.version,
+        "bioaf-report-size": str(ident.size_bytes),
+        "bioaf-trace-version": "absent",
+    }
+    fake.put(RAW, pipeline_log_key(JOB, LAUNCH), b"log", metadata=meta)
+
+
+async def _run_report(client, token, run) -> str:
+    resp = await client.get(f"/api/pipeline-runs/{run.id}/report", headers=_auth(token))
+    assert resp.status_code == 200
+    return resp.text
+
+
+async def test_deleting_the_report_file_empties_the_run_report(
+    client, admin_token, session, run, cloud, mode_adapter_factory, monkeypatch
+):
+    _install_compute(mode_adapter_factory, monkeypatch)
+    await _captured_report(cloud, run)
+    report = next(
+        f for f in await PipelineOutputService.register_nextflow_metadata(session, run) if f.filename == "report.html"
+    )
+    await session.commit()
+    assert "mine" in await _run_report(client, admin_token, run)
+    deleted = await client.delete(f"/api/files/{report.id}", headers=_auth(admin_token))
+    assert deleted.status_code == 200
+    assert await _run_report(client, admin_token, run) == ""  # the archived version is not shown
+
+
+async def test_a_moved_report_file_still_shows_and_its_deletion_empties_it(
+    client, admin_token, session, run, cloud, mode_adapter_factory, monkeypatch, admin_user
+):
+    _install_compute(mode_adapter_factory, monkeypatch)
+    await _captured_report(cloud, run)
+    report = next(
+        f for f in await PipelineOutputService.register_nextflow_metadata(session, run) if f.filename == "report.html"
+    )
+    other = Experiment(organization_id=admin_user.organization_id, name="Moved To", status="processing")
+    session.add(other)
+    await session.commit()
+    linked = await client.post(
+        f"/api/files/{report.id}/link", json={"experiment_id": other.id}, headers=_auth(admin_token)
+    )
+    assert linked.status_code == 200, linked.text
+    assert "mine" in await _run_report(client, admin_token, run)
+    assert (await client.delete(f"/api/files/{report.id}", headers=_auth(admin_token))).status_code == 200
+    assert await _run_report(client, admin_token, run) == ""
+
+
+async def test_a_never_registered_report_shows_only_while_its_current_object_is_the_recorded_one(
+    client, admin_token, session, run, cloud, mode_adapter_factory, monkeypatch
+):
+    _install_compute(mode_adapter_factory, monkeypatch)
+    adapter, fake = cloud
+    await _captured_report(cloud, run)
+    assert "mine" in await _run_report(client, admin_token, run)
+    await adapter.delete(adapter.build_uri(RAW, report_key(JOB, LAUNCH)))  # an older version stays readable
+    assert await _run_report(client, admin_token, run) == ""

@@ -24,7 +24,10 @@ keep their objects where they are, without the launch id.
 For runs launched before launch ids, the same objects sit directly under `<job>/`.
 
 The registered `report.html` and `trace.tsv` Files are served, downloaded, moved and exported like
-any other File. For launches with a launch id no other launch can write their objects. For runs
+any other File. The run page follows the report File: after a move it shows the report from its new
+location, and after the File is deleted through bioAF it shows no report, even where the bucket keeps
+an older version. A report is also shown only while the object at the run's key is still the version
+the run recorded. For launches with a launch id no other launch can write their objects. For runs
 launched earlier, a later run that reused the same run number and launch second (only possible
 after a database restore) could have replaced them; that residual risk is accepted for those runs.
 
