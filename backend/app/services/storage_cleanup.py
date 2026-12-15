@@ -158,7 +158,14 @@ async def _other_claims(session: AsyncSession, file: File, uri: str) -> bool:
 
 
 class DestinationUnconfirmed(Exception):
-    """The File's committed object is absent or is no longer the version the move published."""
+    """The File's committed object is absent or is no longer the version the move published.
+
+    ``absent`` is True only for a definite "not found" at the File's current location; a different
+    version (or a record naming another location) is a conflict, never taken for absence."""
+
+    def __init__(self, *, absent: bool = False):
+        super().__init__("absent" if absent else "conflict")
+        self.absent = absent
 
 
 async def _confirm_destination(adapter, file: File, slot: dict) -> None:
@@ -174,7 +181,7 @@ async def _confirm_destination(adapter, file: File, slot: dict) -> None:
     try:
         live = await adapter.object_identity(current_uri)
     except StorageObjectNotFound as e:
-        raise DestinationUnconfirmed() from e
+        raise DestinationUnconfirmed(absent=True) from e
     expected_version = slot.get("destination_version")
     if expected_version and live.version != expected_version:
         raise DestinationUnconfirmed()
@@ -214,18 +221,21 @@ async def clean_pending(session: AsyncSession, file: File) -> str:
         return "referenced"
     adapter = get_storage_adapter()
     try:
-        if not (file.deleted_at or file.storage_deleted):
-            try:
-                await _confirm_destination(adapter, file, slot)
-            except DestinationUnconfirmed:
-                # Nothing is left to protect when the superseded object is confirmed gone too (a
-                # lost reply after a delete removed both, eleventh review): settle the record.
-                # Only a definite "not found" counts; a timeout or refusal keeps it.
-                if await _confirmed_absent(adapter, identity.uri):
-                    file.pending_storage_cleanup = None
-                    return "absent"
-                raise
+        # Admitted from the first check through the delete (twelfth review): while storage writes
+        # are paused nothing is settled or deleted and the record is kept.
         async with admitted(session, error=StorageWritesPaused):
+            if not (file.deleted_at or file.storage_deleted):
+                try:
+                    await _confirm_destination(adapter, file, slot)
+                except DestinationUnconfirmed as unconfirmed:
+                    # Nothing is left to protect when the File's object and the superseded one are
+                    # both confirmed gone (a lost reply after a delete removed both): settle the
+                    # record. Only definite "not found" answers count; a conflicting version, a
+                    # timeout or a refusal keeps it.
+                    if unconfirmed.absent and await _confirmed_absent(adapter, identity.uri):
+                        file.pending_storage_cleanup = None
+                        return "absent"
+                    raise
             deleted = await adapter.delete_if_unchanged(identity)
     except StorageWritesPaused:
         return "paused"

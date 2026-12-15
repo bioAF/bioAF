@@ -849,3 +849,105 @@ async def test_a_timeout_on_the_final_destination_read_is_the_inconclusive_409(
     assert _live(fake, destination, adapter) == TRACE_ORIGINAL
     retried = await _link(client, admin_token, trace.id, other.id)
     assert retried.status_code == 200, retried.text
+
+
+# -- twelfth review -----------------------------------------------------------------------------
+
+
+async def _lost_reply_delete(client, token, session, run, store, monkeypatch, admin_user):
+    """A move whose source cleanup timed out, then a delete that removed both objects but lost its
+    reply: the pending record is back and neither object is live."""
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri, destination = await _moved_with_pending_source(
+        client, token, session, trace, store, monkeypatch, admin_user
+    )
+    original = adapter.delete
+    lost = {"left": 1}
+
+    async def delete(uri):
+        await original(uri)
+        if uri == destination and lost["left"]:
+            lost["left"] -= 1
+            raise ConnectionError("reply lost")
+
+    monkeypatch.setattr(adapter, "delete", delete)
+    assert (await client.delete(f"/api/files/{trace.id}", headers=_auth(token))).status_code == 502
+    assert _live(fake, source_uri, adapter) is None and _live(fake, destination, adapter) is None
+    return trace, source_uri, destination
+
+
+def _count_deletes(monkeypatch, adapter):
+    calls = []
+    for name in ("delete", "delete_if_unchanged"):
+        original = getattr(adapter, name)
+
+        async def counted(arg, _original=original, _name=name):
+            calls.append(_name)
+            return await _original(arg)
+
+        monkeypatch.setattr(adapter, name, counted)
+    return calls
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["both-gone", "destination-replaced"])
+@pytest.mark.parametrize("worker_pass", [False, True], ids=["retried-at-once", "after-a-worker-pass"])
+async def test_a_retried_delete_writes_nothing_while_storage_is_paused(
+    client, admin_token, session, run, store, monkeypatch, admin_user, replaced, worker_pass
+):
+    """Finding 1: with storage writes paused, neither the worker nor a retried delete settles the
+    record or deletes anything; a replacement at the destination stays."""
+    from datetime import timedelta
+
+    from app.services import storage_cleanup, storage_write_admission
+
+    adapter, fake = store
+    trace, source_uri, destination = await _lost_reply_delete(
+        client, admin_token, session, run, store, monkeypatch, admin_user
+    )
+    if replaced:
+        bucket, key = adapter.parse_uri(destination)
+        fake.put(bucket, key, b"a new version")
+    await storage_write_admission.pause_writes(session, None)
+    await session.commit()
+    deletes = _count_deletes(monkeypatch, adapter)
+    try:
+        if worker_pass:
+            later = storage_cleanup._now() + timedelta(hours=2)
+            monkeypatch.setattr(storage_cleanup, "_now", lambda: later)
+            await storage_cleanup.reconcile_due()
+
+        resp = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+
+        assert resp.status_code == 409, resp.text
+        assert deletes == []
+        session.expire_all()
+        await session.refresh(trace)
+        assert trace.deleted_at is None
+        assert trace.pending_storage_cleanup["uri"] == source_uri
+        if replaced:
+            assert _live(fake, destination, adapter) == b"a new version"
+    finally:
+        await storage_write_admission.allow_writes(session)
+        await session.commit()
+
+
+async def test_a_conflicting_destination_is_not_taken_for_an_absent_one(
+    client, admin_token, session, run, store, monkeypatch, admin_user
+):
+    """Finding 1: the source is gone but the destination holds a different version than the move
+    recorded. That is not "both confirmed absent": the record and the new object are kept."""
+    adapter, fake = store
+    trace, source_uri, destination = await _lost_reply_delete(
+        client, admin_token, session, run, store, monkeypatch, admin_user
+    )
+    bucket, key = adapter.parse_uri(destination)
+    fake.put(bucket, key, b"a new version")
+
+    resp = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+
+    assert resp.status_code == 502
+    assert _live(fake, destination, adapter) == b"a new version"
+    session.expire_all()
+    await session.refresh(trace)
+    assert trace.pending_storage_cleanup["uri"] == source_uri
