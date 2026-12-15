@@ -245,3 +245,34 @@ async def test_a_failed_read_back_after_a_lost_reply_is_unconfirmed(cloud, monke
     monkeypatch.setattr(adapter, "write_bytes_create_only", lost)
     monkeypatch.setattr(adapter, "read_current", unreadable)
     assert await save_retained_text(adapter, _uri(adapter), b"x") is SaveOutcome.UNCONFIRMED
+
+
+# -- a refused read is reported as refused (follow-up review finding 5) --------------------------
+
+
+async def test_a_refused_metadata_read_is_denied(cloud, monkeypatch):
+    from app.adapters.storage.retained_text import read_retained_object
+    from tests.support.fake_s3 import _error
+
+    adapter, fake = cloud
+    _put(fake, b"log")
+    if isinstance(fake, FakeS3):
+
+        def refused(**kw):
+            raise _error("403", 403, "HeadObject")
+
+        monkeypatch.setattr(fake, "head_object", refused)
+    else:
+        fake.denied.add("read")
+    result = await read_retained_object(adapter, _uri(adapter))
+    assert result.outcome is RetainedOutcome.DENIED
+
+
+async def test_a_refused_version_read_is_denied(mode_adapter_factory, monkeypatch):
+    from app.adapters.storage.retained_text import read_retained_object
+
+    adapter, fake = _s3(mode_adapter_factory, monkeypatch)
+    _put(fake, b"log")
+    fake.denied.add("GetObject")
+    result = await read_retained_object(adapter, _uri(adapter))
+    assert result.outcome is RetainedOutcome.DENIED

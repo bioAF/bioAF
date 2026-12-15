@@ -1195,7 +1195,7 @@ class GcsStorageProvider(StorageProvider):
 
     def _gcs_inspect_object(self, uri: str, creds) -> ObjectObservation:
         """One metadata read: the generation, size, MD5 and custom metadata all describe one version."""
-        from google.api_core.exceptions import NotFound
+        from google.api_core.exceptions import Forbidden, NotFound
 
         from app.adapters.storage.digest import normalize_md5
 
@@ -1205,6 +1205,8 @@ class GcsStorageProvider(StorageProvider):
             blob.reload()
         except NotFound as e:
             raise StorageObjectNotFound(uri) from e
+        except Forbidden as e:
+            raise StorageAccessDenied(uri, "Forbidden") from e
         native = None
         if blob.md5_hash:
             try:

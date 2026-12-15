@@ -1707,6 +1707,9 @@ class S3StorageProvider(StorageProvider):
         except ClientError as e:
             if _is_not_found(e):
                 raise StorageObjectNotFound(uri) from e
+            code, status = self._error_code(e)
+            if code in {"AccessDenied", "403"} or status == 403:
+                raise StorageAccessDenied(uri, code or "403") from e
             raise
         return ObjectObservation(
             identity=self._identity_from_head(uri, resp), metadata=dict(resp.get("Metadata") or {})
@@ -1777,6 +1780,8 @@ class S3StorageProvider(StorageProvider):
             code = str(e.response.get("Error", {}).get("Code", ""))
             if code in {"PreconditionFailed", "412", "NoSuchVersion", "NoSuchKey", "404", "InvalidArgument"}:
                 raise ObjectChanged(identity.uri) from e
+            if code in {"AccessDenied", "403"} or e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 403:
+                raise StorageAccessDenied(identity.uri, code or "403") from e
             raise
         return resp["Body"]
 
