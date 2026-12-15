@@ -462,16 +462,25 @@ class PipelineMonitorService:
                     raise LookupError("no usable recorded job")
                 log_content = await compute_adapter.get_job_logs(job.job, **job.adapter_identity())
                 if log_content:
-                    run.error_message = PipelineMonitorService._failure_excerpt(log_content)
+                    # The workload's own text, made storable (PostgreSQL text cannot hold NUL).
+                    run.error_message = storable_text(PipelineMonitorService._failure_excerpt(log_content))
                 else:
                     run.error_message = "Job failed (no logs available)"
             except Exception:
                 run.error_message = "Job failed (could not retrieve logs)"
+            workload_excerpt = run.error_message
 
             # Classify failure reason from K8s termination info and trace data
             await PipelineMonitorService._classify_failure(session, run, status_result)
 
-            await PipelineMonitorService._handle_completion(session, run)
+            # Notifications and the activity feed point to the run page rather than carrying the
+            # workload's own log text (owner decision, 2026-12-14); bioAF's own messages stay.
+            event_message = (
+                f"Run {run.id} failed. Open the run page to see its log."
+                if run.error_message == workload_excerpt and run.error_message not in _BIOAF_LOG_MESSAGES
+                else None
+            )
+            await PipelineMonitorService._handle_completion(session, run, event_message=event_message)
 
     @staticmethod
     async def _classify_failure(session: AsyncSession, run: PipelineRun, status_result: dict) -> None:
@@ -683,7 +692,9 @@ class PipelineMonitorService:
         run.progress_json = progress_payload
 
     @staticmethod
-    async def _handle_completion(session: AsyncSession, run: PipelineRun, *, log_captured: bool = False) -> None:
+    async def _handle_completion(
+        session: AsyncSession, run: PipelineRun, *, log_captured: bool = False, event_message: str | None = None
+    ) -> None:
         """Handle pipeline completion: update experiment status, index outputs.
 
         ``log_captured`` is set by a caller that already attempted the head pod log capture (the
@@ -834,7 +845,7 @@ class PipelineMonitorService:
                     "entity_type": "pipeline_run",
                     "entity_id": run.id,
                     "title": f"Pipeline '{run.pipeline_name}' failed",
-                    "message": run.error_message or "Run failed",
+                    "message": event_message or run.error_message or "Run failed",
                     "severity": "critical",
                     "summary": f"Pipeline '{run.pipeline_name}' run {run.id} failed",
                 },
@@ -1094,6 +1105,15 @@ def _storable_process(proc: ProcessInfo) -> ProcessInfo | None:
             "exit_code": proc.exit_code if proc.exit_code is None or abs(proc.exit_code) <= _INT32_MAX else None,
         }
     )
+
+
+# The failure messages bioAF writes itself when no workload log text is available.
+_BIOAF_LOG_MESSAGES = frozenset({"Job failed (no logs available)", "Job failed (could not retrieve logs)"})
+
+
+def storable_text(value: str) -> str:
+    """Workload text as PostgreSQL can store it: NUL, which text cannot hold, becomes U+FFFD."""
+    return value.replace("\x00", "\ufffd")
 
 
 # Trace-field normalizers. These are thin aliases of the shared

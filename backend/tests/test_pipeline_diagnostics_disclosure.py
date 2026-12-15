@@ -164,3 +164,103 @@ async def test_a_signed_url_in_a_metadata_check_failure_is_not_logged(session, a
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "SYNTHETIC-SIG" not in text
     assert "error_type=ConnectionError" in text
+
+
+# -- the failure path (follow-up review findings 3 and 6) ----------------------------------------
+
+
+async def _failing_run(session, admin_user, log_text: str):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.adapters.compute.kubernetes import _job_status_from_dict
+    from app.models.experiment import Experiment
+    from app.models.pipeline_run import PipelineRun
+    from app.services import post_commit_events
+    from app.services.pipeline_monitor_service import PipelineMonitorService
+
+    exp = Experiment(organization_id=admin_user.organization_id, name="Fail Exp", status="processing")
+    session.add(exp)
+    await session.flush()
+    run = PipelineRun(
+        organization_id=admin_user.organization_id,
+        experiment_id=exp.id,
+        submitted_by_user_id=admin_user.id,
+        pipeline_name="nf-core/rnaseq",
+        status="running",
+        compute_job_ref="bioaf-pipeline-8-1765700000",
+        k8s_job_name="bioaf-pipeline-8-1765700000",
+        progress_json={
+            "total_processes": 2,
+            "completed": 1,
+            "running": 1,
+            "failed": 0,
+            "cached": 0,
+            "percent_complete": 50.0,
+        },
+    )
+    session.add(run)
+    await session.commit()
+    compute = MagicMock()
+    compute.get_job_status = AsyncMock(return_value=_job_status_from_dict({"status": "failed"}))
+    compute.get_task_scheduling = AsyncMock(return_value=None)
+    compute.get_task_terminations = AsyncMock(return_value=None)
+    compute.get_job_progress = AsyncMock(return_value=MagicMock(processes=[], percent_complete=0.0))
+    compute.get_job_logs = AsyncMock(return_value=log_text)
+    compute.persist_job_logs = AsyncMock(return_value=True)
+    storage = MagicMock()
+    storage.collect_outputs = AsyncMock(return_value=[])
+    events: list[dict] = []
+    with (
+        patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute),
+        patch("app.services.pipeline_monitor_service.get_storage_adapter", return_value=storage),
+        patch("app.services.experiment_service.ExperimentService.update_status", AsyncMock()),
+        patch("app.services.pipeline_monitor_service.defer_event", lambda s, t, p: events.append(p)),
+        patch.object(post_commit_events, "defer_event", lambda s, t, p: events.append(p)),
+        patch(
+            "app.services.pipeline_monitor_service.RunOutputLocationService.authorized_uri",
+            AsyncMock(return_value="gs://bioaf-results-t/experiments/1/pipeline-runs/8"),
+        ),
+    ):
+        await PipelineMonitorService.sync_run_statuses(session)
+    return run.id, events
+
+
+@pytest.mark.asyncio
+async def test_a_failure_log_with_a_nul_still_fails_the_run(session, admin_user):
+    from sqlalchemy import select
+
+    from app.models.audit_log import AuditLog
+    from app.models.pipeline_run import PipelineRun
+
+    run_id, _ = await _failing_run(session, admin_user, "ERROR ~ Error executing process\x00 > 'STAR'\nexit 1\n")
+    run = (await session.execute(select(PipelineRun).where(PipelineRun.id == run_id))).scalar_one()
+    await session.refresh(run)
+    assert run.status == "failed"
+    assert "\x00" not in run.error_message
+    assert run.error_message.startswith("ERROR ~ Error executing process")
+    actions = (
+        (
+            await session.execute(
+                select(AuditLog.action).where(AuditLog.entity_type == "pipeline_run", AuditLog.entity_id == run_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert "complete" in actions
+
+
+@pytest.mark.asyncio
+async def test_the_failure_event_carries_no_workload_excerpt(session, admin_user):
+    """Owner decision (2026-12-14): notifications point to the run page; the run page keeps the excerpt."""
+    from sqlalchemy import select
+
+    from app.models.pipeline_run import PipelineRun
+
+    run_id, events = await _failing_run(session, admin_user, f"ERROR ~ upload to {MARKER_URL} failed\n")
+    failed = [e for e in events if e.get("event_type") == "pipeline.failed" or "failed" in str(e.get("title", ""))]
+    assert failed
+    assert all("SYNTHETIC-SIG" not in str(e) for e in events)
+    run = (await session.execute(select(PipelineRun).where(PipelineRun.id == run_id))).scalar_one()
+    await session.refresh(run)
+    assert "SYNTHETIC-SIG" in run.error_message  # the run page still shows the workload's own text

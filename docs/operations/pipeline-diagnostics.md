@@ -97,6 +97,14 @@ tells them apart (outcome names are the same for reports, traces and saved logs)
 Saved logs, reports and traces are read whole, whatever their size. A trace that is not valid text
 produces no progress; the last valid progress stays.
 
+## Failure messages
+
+A failed run's page shows the end of its log (from the last `ERROR ~` banner) as before. The
+failure notification and activity-feed entry no longer carry that log text: they say the run failed
+and point to the run page, because a workload can print anything, including a signed URL.
+Messages bioAF writes itself (out of memory, Spot interruptions, tasks that could not be scheduled)
+are unchanged. A NUL character in a failure log is stored as U+FFFD.
+
 ## Access
 
 Logs, reports, provenance, references and run comparisons need `pipelines:view` and answer only for
