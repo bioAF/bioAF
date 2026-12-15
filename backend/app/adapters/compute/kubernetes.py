@@ -141,6 +141,25 @@ CLOUD_LOGGING_MAX_BYTES = 64 * 1024 * 1024
 CLOUD_LOGGING_DEADLINE_SECONDS = 30.0
 
 
+def _select_head_pod(pods, job_uid: str | None, job_id: str):
+    """The one head pod a diagnostic may attribute to the Job, or None.
+
+    With the verified Job UID, only pods that Job owns count; two candidate pods are ambiguous
+    and neither is used (shared by the live log read, the capture and status polling).
+    """
+    candidates = list(pods)
+    if job_uid is not None:
+        candidates = [
+            p
+            for p in candidates
+            if any(r.kind == "Job" and r.uid == job_uid for r in (p.metadata.owner_references or []))
+        ]
+    if len(candidates) > 1:
+        logger.warning("More than one pod claims job %s; none is attributed", job_id)
+        return None
+    return candidates[0] if candidates else None
+
+
 def _no_logs_message(job_id: str) -> str:
     """What System Logs shows when no source answered. The same on both clouds and names no
     provider-specific source (owner-approved wording, 2026-12-14)."""
@@ -2086,8 +2105,11 @@ class KubernetesComputeProvider(ComputeProvider):
             namespace=namespace,
             label_selector=f"job-name={job_id}",
         )
-        pod_name = pod_list.items[0].metadata.name if pod_list.items else None
-        node_name = pod_list.items[0].spec.node_name if pod_list.items else None
+        # The same rule as the live log read: only an unambiguous pod of this launch's Job gives
+        # pod evidence (name, node, termination reasons); the Job's own state is kept either way.
+        head_pod = _select_head_pod(pod_list.items or [], verified_uid, job_id)
+        pod_name = head_pod.metadata.name if head_pod is not None else None
+        node_name = head_pod.spec.node_name if head_pod is not None else None
 
         # Determine status from Job conditions
         status = "queued"
@@ -2112,9 +2134,9 @@ class KubernetesComputeProvider(ComputeProvider):
             result["job_uid"] = verified_uid
 
         # Include container termination details when job has failed
-        if status == "failed" and pod_list.items:
+        if status == "failed" and head_pod is not None:
             termination_reasons = []
-            pod = pod_list.items[0]
+            pod = head_pod
             for cs in pod.status.container_statuses or []:
                 terminated = getattr(cs.state, "terminated", None)
                 if terminated:
@@ -2235,16 +2257,10 @@ class KubernetesComputeProvider(ComputeProvider):
         except Exception as exc:
             logger.warning("Could not look up the head pod of %s (error_type=%s)", job_id, type(exc).__name__)
             return None
-        pods = list(pod_list.items or [])
-        if uid is not None:
-            pods = [
-                p for p in pods if any(r.kind == "Job" and r.uid == uid for r in (p.metadata.owner_references or []))
-            ]
-        if len(pods) != 1:
-            if len(pods) > 1:
-                logger.warning("More than one pod claims job %s; none is read", job_id)
+        pod = _select_head_pod(pod_list.items or [], uid, job_id)
+        if pod is None:
             return None
-        return core_client, pods[0], uid
+        return core_client, pod, uid
 
     async def _read_head_log(self, core_client, pod, namespace: str) -> str | None:
         try:

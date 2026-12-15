@@ -610,3 +610,44 @@ async def test_two_launches_under_one_job_name_never_share_an_object(cloud, mode
     assert await first.get_job_logs(JOB, run_id=RUN_ID, job_uid="uid-a", launch_id=LAUNCH_A) == "launch a"
     assert await first.get_job_report(JOB, launch_id=LAUNCH_A) == "<html>a</html>"
     assert await second.get_job_report(JOB, launch_id=LAUNCH_B) == "<html>b</html>"
+
+
+# -- status uses the same pod selection as the live log read (third review, finding 4) -----------
+
+
+def _failed_pod(name, owner_uid, reason):
+    pod = _pod(name, owner_uid=owner_uid)
+    pod.spec = SimpleNamespace(node_name=f"node-{name}")
+    pod.status.container_statuses = [
+        SimpleNamespace(
+            name="pipeline",
+            state=SimpleNamespace(
+                terminated=SimpleNamespace(exit_code=137 if reason == "OOMKilled" else 1, reason=reason)
+            ),
+        )
+    ]
+    return pod
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_status_evidence_comes_from_the_verified_jobs_own_pod(cloud, mode_adapter_factory, monkeypatch, reverse):
+    stale = _failed_pod(f"{JOB}-stale", "uid-stale", "OOMKilled")
+    mine = _failed_pod(f"{JOB}-mine", JOB_UID, "Error")
+    cluster = _Cluster(pods=[mine, stale][::-1] if reverse else [mine, stale])
+    cluster.job.status = SimpleNamespace(conditions=[SimpleNamespace(type="Failed", status="True")], active=None)
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    status = await adapter.get_job_status(JOB, run_id=RUN_ID, job_uid=JOB_UID)
+    assert status.provider_details["pod_name"] == f"{JOB}-mine"
+    assert [r.reason for r in status.termination_reasons] == ["Error"]
+
+
+async def test_two_owned_pods_keep_the_job_state_but_attribute_no_pod_evidence(
+    cloud, mode_adapter_factory, monkeypatch
+):
+    cluster = _Cluster(pods=[_failed_pod(f"{JOB}-a", JOB_UID, "OOMKilled"), _failed_pod(f"{JOB}-b", JOB_UID, "Error")])
+    cluster.job.status = SimpleNamespace(conditions=[SimpleNamespace(type="Failed", status="True")], active=None)
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    status = await adapter.get_job_status(JOB, run_id=RUN_ID, job_uid=JOB_UID)
+    assert "failed" in str(status.status).lower()
+    assert status.provider_details.get("pod_name") is None
+    assert status.termination_reasons == []
