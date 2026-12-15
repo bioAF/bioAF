@@ -5,7 +5,8 @@ replacement written between publication and that HEAD was reported as the publis
 File move then carried the replacement's version into first readiness). The identity now comes
 from the CopyObject / CompleteMultipartUpload response: the version id on a versioned bucket, the
 returned ETag (a condition, not a checksum) otherwise. A destination that no longer matches is
-refused before the caller can discard its source. GCS already returns the rewrite's generation.
+refused before the caller can discard its source. GCS returns the rewrite's generation and, since
+the ninth review (finding 3), refuses the same replacement in the same way.
 """
 
 from __future__ import annotations
@@ -72,3 +73,37 @@ async def test_a_replacement_right_after_publication_is_refused(s3, copy_path, m
     monkeypatch.setattr(fake, "head_object", head)
     with pytest.raises(ObjectChanged):
         await adapter.copy_create_only(SRC, DST, source_identity=source)
+
+
+@pytest.fixture(params=[True, False], ids=["versioned", "unversioned"])
+def gcs(request, mode_adapter_factory, monkeypatch):
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from tests.support.fake_gcs import FakeClient, FakeGcs
+
+    adapter = mode_adapter_factory(GcsStorageProvider, mode=ComputeMode.KUBERNETES)
+    fake = FakeGcs(versioning=request.param)
+
+    async def creds():
+        return None
+
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(adapter, "_get_gcs_client", lambda credentials=None: FakeClient(fake))
+    fake.put("bk", "src/report.html", b"<html>original report</html>")
+    return adapter, fake
+
+
+async def test_gcs_returns_the_published_generation(gcs):
+    adapter, fake = gcs
+    source = await adapter.object_identity("gs://bk/src/report.html")
+    published = await adapter.copy_create_only(
+        "gs://bk/src/report.html", "gs://bk/dst/report.html", source_identity=source
+    )
+    assert published.version == f"generation:{fake.get('bk', 'dst/report.html').generation}"
+
+
+async def test_gcs_refuses_a_replacement_right_after_publication(gcs):
+    adapter, fake = gcs
+    source = await adapter.object_identity("gs://bk/src/report.html")
+    fake.after_publish = lambda: fake.put("bk", "dst/report.html", b"<html>replaced, same size</html>"[:28])
+    with pytest.raises(ObjectChanged):
+        await adapter.copy_create_only("gs://bk/src/report.html", "gs://bk/dst/report.html", source_identity=source)

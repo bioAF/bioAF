@@ -40,6 +40,8 @@ class FakeGcs:
     rewrite_steps: int = 2
     # Called inside rewrite before the destination precondition is checked (a racing writer).
     before_publish: object = None
+    # Called inside rewrite right after the destination was stored (a writer racing the reply).
+    after_publish: object = None
     # Object versioning: a replaced or deleted live object is kept as a noncurrent generation.
     versioning: bool = False
     noncurrent: list[tuple[str, str, StoredBlob]] = field(default_factory=list)
@@ -284,6 +286,8 @@ class FakeBlob:
                 content_type=self.content_type if self.content_type is not None else src.content_type,
             )
         self.generation, self.size = stored.generation, len(stored.data)
+        if callable(self.gcs.after_publish):
+            self.gcs.after_publish()
         return None, len(src.data), len(src.data)
 
 

@@ -1126,6 +1126,15 @@ class GcsStorageProvider(StorageProvider):
         size = dest.size if dest.size is not None else source.size
         if source.size is not None and size != source.size:
             raise RuntimeError("Storage copy verification failed: size differs")
+        # The name must still hold the generation this rewrite published, as on S3: a replacement
+        # written in between is refused before the caller can retire its source.
+        current = client.bucket(dst_bucket).blob(dst_key)
+        try:
+            current.reload()
+        except NotFound as e:
+            raise ObjectChanged(dest_uri) from e
+        if current.generation != dest.generation:
+            raise ObjectChanged(dest_uri)
         return ObjectIdentity(uri=dest_uri, size_bytes=size or 0, version=f"generation:{dest.generation}")
 
     def _gcs_delete_if_unchanged(self, identity: ObjectIdentity, creds) -> bool:
