@@ -366,3 +366,83 @@ async def test_a_malformed_launch_id_reads_and_registers_nothing(session, run, c
     await session.commit()
     fake.put(RAW, report_key(JOB), b"<html></html>")
     assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+async def test_an_unchecked_version_refuses_that_artifact(session, run, cloud):
+    from app.platform.run_diagnostics_layout import pipeline_log_key
+
+    _, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    fake.put(RAW, report_key(JOB), b"<html>maybe</html>")
+    fake.put(
+        RAW,
+        pipeline_log_key(JOB),
+        b"log",
+        metadata={"bioaf-job-uid": "uid-mine", "bioaf-run-id": str(run.id), "bioaf-report-version": "unchecked"},
+    )
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+async def test_terminal_progress_and_registration_use_one_trace_version(session, run, cloud):
+    """Third review, finding 3: a trace replaced after progress was read is not registered, so the
+    stored progress and the registered trace never disagree."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.services.pipeline_monitor_service import PipelineMonitorService
+
+    adapter, fake = cloud
+    run.status = "running"
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    fake.put(RAW, trace_key(JOB), b"task_id\tname\tstatus\n1\tA\tCOMPLETED\n")
+    first = await adapter.object_identity(adapter.build_uri(RAW, trace_key(JOB)))
+
+    seen = {}
+
+    async def progress(job_id, **kw):
+        seen.update(kw)
+        fake.put(RAW, trace_key(JOB), b"task_id\tname\tstatus\n1\tA\tFAILED\n")  # replaced meanwhile
+        return MagicMock(
+            percent_complete=100.0,
+            processes=[
+                MagicMock(
+                    task_id="1",
+                    name="A",
+                    status="completed",
+                    attempt=1,
+                    cpu=None,
+                    memory_gb=None,
+                    duration_s=None,
+                    exit_code=None,
+                )
+            ],
+        )
+
+    from app.adapters.compute.kubernetes import _job_status_from_dict
+
+    compute = MagicMock()
+    compute.get_job_status = AsyncMock(return_value=_job_status_from_dict({"status": "completed"}))
+    compute.get_task_scheduling = AsyncMock(return_value=None)
+    compute.get_task_terminations = AsyncMock(return_value=None)
+    compute.get_job_progress = progress
+    compute.persist_job_logs = AsyncMock(return_value=False)  # no capture evidence: resolved at the transition
+    storage = MagicMock()
+    storage.collect_outputs = AsyncMock(return_value=[])
+    with (
+        patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute),
+        patch("app.services.pipeline_monitor_service.get_storage_adapter", return_value=storage),
+        patch("app.services.experiment_service.ExperimentService.update_status", AsyncMock()),
+        patch(
+            "app.services.pipeline_monitor_service.RunOutputLocationService.authorized_uri",
+            AsyncMock(return_value="gs://bioaf-results-t/experiments/1/pipeline-runs/1"),
+        ),
+    ):
+        await PipelineMonitorService._sync_k8s_run(session, run, JOB)
+    assert seen["expected"].version == first.version
+    from sqlalchemy import select
+
+    from app.models.file import File
+
+    names = (await session.execute(select(File.filename).where(File.source_pipeline_run_id == run.id))).scalars().all()
+    assert "trace.tsv" not in names

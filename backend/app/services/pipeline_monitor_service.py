@@ -22,6 +22,7 @@ from app.services.pipeline_run_artifacts import (
     RecordedJob,
     custom_log_relative,
     polling_identity,
+    resolved_artifact_evidence,
     artifact_evidence,
     read_custom_artifact,
     recorded_job,
@@ -435,6 +436,9 @@ class PipelineMonitorService:
             # user cancelled meanwhile stays cancelled and gets no completion effects.
             if not await claim_terminal(session, run, "completed"):
                 return
+            # One version of the report and trace for this transition: the capture records what
+            # this launch wrote, then progress and registration use exactly that (finding 3).
+            evidence = await PipelineMonitorService._capture_and_resolve(session, run, compute_adapter)
 
             if is_custom:
                 # Custom pipelines have no Nextflow trace file
@@ -447,7 +451,7 @@ class PipelineMonitorService:
                     "percent_complete": 100.0,
                 }
             else:
-                await PipelineMonitorService._populate_progress(session, run, compute_adapter)
+                await PipelineMonitorService._populate_progress(session, run, compute_adapter, evidence)
                 if not run.progress_json:
                     run.progress_json = {
                         "total_processes": 1,
@@ -457,11 +461,12 @@ class PipelineMonitorService:
                         "cached": 0,
                         "percent_complete": 100.0,
                     }
-            await PipelineMonitorService._handle_completion(session, run)
+            await PipelineMonitorService._handle_completion(session, run, log_captured=True, evidence=evidence)
 
         elif k8s_status == "failed" and run.status != "failed":
             if not await claim_terminal(session, run, "failed"):
                 return
+            evidence = await PipelineMonitorService._capture_and_resolve(session, run, compute_adapter)
 
             if is_custom:
                 run.progress_json = {
@@ -473,7 +478,7 @@ class PipelineMonitorService:
                     "percent_complete": 0.0,
                 }
             else:
-                await PipelineMonitorService._populate_progress(session, run, compute_adapter)
+                await PipelineMonitorService._populate_progress(session, run, compute_adapter, evidence)
 
             # Try to get error info from logs
             try:
@@ -500,7 +505,9 @@ class PipelineMonitorService:
                 if run.error_message == workload_excerpt and run.error_message not in _BIOAF_LOG_MESSAGES
                 else None
             )
-            await PipelineMonitorService._handle_completion(session, run, event_message=event_message)
+            await PipelineMonitorService._handle_completion(
+                session, run, log_captured=True, event_message=event_message, evidence=evidence
+            )
 
     @staticmethod
     async def _classify_failure(session: AsyncSession, run: PipelineRun, status_result: dict) -> None:
@@ -597,16 +604,20 @@ class PipelineMonitorService:
         session: AsyncSession,
         run: PipelineRun,
         compute_adapter: ComputeProvider,
+        evidence=None,
     ) -> None:
         """Fetch progress from the adapter and update run + PipelineProcess records.
 
         Read under the run's agreeing recorded Job, like every other diagnostic read: a conflicting
-        or invalid record reads no trace.
+        or invalid record reads no trace. A terminal transition passes the versions it resolved
+        once, so progress and the registered trace are the same version.
         """
         job = recorded_job(run)
         if job is None:
             return
-        choice = (await artifact_evidence(session, run, job)).trace
+        if evidence is None:
+            evidence = await artifact_evidence(session, run, job)
+        choice = evidence.trace
         if not choice.allowed:
             return
         try:
@@ -717,8 +728,31 @@ class PipelineMonitorService:
         run.progress_json = progress_payload
 
     @staticmethod
+    async def _capture_and_resolve(session: AsyncSession, run: PipelineRun, compute_adapter):
+        """Capture the head pod's log (recording this launch's report and trace versions), then
+        resolve the one version of each that progress and registration will use."""
+        if run.compute_job_ref:
+            try:
+                await capture_run_log(run, compute_adapter)
+            except Exception as e:
+                logger.warning("Log capture for run %d did not run (error_type=%s)", run.id, type(e).__name__)
+        job = recorded_job(run)
+        if job is None or run.custom_pipeline_version_id is not None:
+            return None
+        try:
+            return await resolved_artifact_evidence(session, run, job)
+        except Exception as e:
+            logger.warning("Run %d diagnostic versions not resolved (error_type=%s)", run.id, type(e).__name__)
+            return None
+
+    @staticmethod
     async def _handle_completion(
-        session: AsyncSession, run: PipelineRun, *, log_captured: bool = False, event_message: str | None = None
+        session: AsyncSession,
+        run: PipelineRun,
+        *,
+        log_captured: bool = False,
+        event_message: str | None = None,
+        evidence=None,
     ) -> None:
         """Handle pipeline completion: update experiment status, index outputs.
 
@@ -826,7 +860,7 @@ class PipelineMonitorService:
             try:
                 from app.services.pipeline_output_service import PipelineOutputService
 
-                await PipelineOutputService.register_nextflow_metadata(session, run)
+                await PipelineOutputService.register_nextflow_metadata(session, run, evidence)
             except Exception as e:
                 logger.warning("Failed to register NF metadata for run %d (error_type=%s)", run.id, type(e).__name__)
 

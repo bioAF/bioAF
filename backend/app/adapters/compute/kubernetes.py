@@ -2396,7 +2396,10 @@ class KubernetesComputeProvider(ComputeProvider):
                 recorded[f"bioaf-{name}-version"] = "absent"
                 continue
             except Exception as exc:
+                # Recorded as unchecked, not left out: a lookup that failed is refused later, unlike
+                # a capture from before versions were recorded (third review, finding 3).
                 logger.warning("The %s for job %s was not checked (error_type=%s)", name, job_id, type(exc).__name__)
+                recorded[f"bioaf-{name}-version"] = "unchecked"
                 continue
             recorded[f"bioaf-{name}-version"] = identity.version
             recorded[f"bioaf-{name}-size"] = str(identity.size_bytes)

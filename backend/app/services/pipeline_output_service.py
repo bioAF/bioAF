@@ -327,6 +327,7 @@ class PipelineOutputService:
     async def register_nextflow_metadata(
         session: AsyncSession,
         run: PipelineRun,
+        evidence=None,
     ) -> list[File]:
         """Register Nextflow report.html and trace.tsv as File records.
 
@@ -348,7 +349,9 @@ class PipelineOutputService:
         job = recorded_job(run)
         if job is None:
             return []
-        evidence = await artifact_evidence(session, run, job)
+        # The terminal transition passes the versions it resolved once (shared with progress).
+        if evidence is None:
+            evidence = await artifact_evidence(session, run, job)
         if not (evidence.report.allowed or evidence.trace.allowed):
             return []
 

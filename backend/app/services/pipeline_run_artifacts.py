@@ -108,12 +108,50 @@ def _choice_from(metadata: dict, name: str, uri: str) -> ArtifactChoice:
     version = metadata.get(f"bioaf-{name}-version")
     if version is None:
         return _CURRENT  # captured before versions were recorded
-    if version == "absent":
-        return _REFUSED  # nothing was there for this launch: anything there now is another's
+    if version in ("absent", "unchecked"):
+        # absent: nothing was there for this launch, so anything there now is another's.
+        # unchecked: the capture could not tell, so nothing can be attributed (fail closed).
+        return _REFUSED
     size = metadata.get(f"bioaf-{name}-size", "")
     if not size.isdigit():
         return _REFUSED
     return ArtifactChoice(allowed=True, exact=ObjectIdentity(uri=uri, size_bytes=int(size), version=version))
+
+
+async def resolved_artifact_evidence(session: AsyncSession, run: PipelineRun, job: RecordedJob) -> ArtifactEvidence:
+    """``artifact_evidence`` with "the current object" pinned to its version now.
+
+    Used once for a terminal transition, so progress and File registration refer to the same
+    report and trace version (third review, finding 3). A missing object is nothing to use; a
+    lookup that cannot answer refuses.
+    """
+    evidence = await artifact_evidence(session, run, job)
+    storage = get_storage_adapter()
+
+    async def pin(choice: ArtifactChoice, key: str) -> ArtifactChoice:
+        if not choice.allowed or choice.exact is not None:
+            return choice
+        from app.platform.platform_config_service import PlatformConfigService
+        from app.platform.run_diagnostics_layout import raw_bucket_from_config
+
+        raw_bucket = raw_bucket_from_config(await PlatformConfigService.get_many(session, ["raw_bucket_name"]))
+        if raw_bucket is None:
+            return choice  # no retained store to pin against: reads behave as before
+        try:
+            identity = await storage.object_identity(storage.build_uri(raw_bucket, key))
+        except StorageObjectNotFound:
+            return _REFUSED
+        except Exception as exc:
+            logger.warning("Run %s diagnostic version not pinned (error_type=%s); refused", run.id, type(exc).__name__)
+            return _REFUSED
+        return ArtifactChoice(allowed=True, exact=identity)
+
+    from app.platform.run_diagnostics_layout import report_key, trace_key
+
+    return ArtifactEvidence(
+        report=await pin(evidence.report, report_key(job.job, job.launch_id)),
+        trace=await pin(evidence.trace, trace_key(job.job, job.launch_id)),
+    )
 
 
 def polling_identity(run: PipelineRun) -> dict:

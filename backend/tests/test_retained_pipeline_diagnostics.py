@@ -651,3 +651,18 @@ async def test_two_owned_pods_keep_the_job_state_but_attribute_no_pod_evidence(
     assert "failed" in str(status.status).lower()
     assert status.provider_details.get("pod_name") is None
     assert status.termination_reasons == []
+
+
+async def test_a_failed_version_lookup_at_capture_is_recorded_as_unchecked(cloud, mode_adapter_factory, monkeypatch):
+    """Third review, finding 3: a lookup that failed is not the historical 'no record' case."""
+    _seed(cloud, trace_key(JOB), TRACE.encode())
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
+
+    async def timed_out(uri):
+        raise TimeoutError("metadata read timed out")
+
+    monkeypatch.setattr(cloud.storage, "object_identity", timed_out)
+    assert await adapter.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) is True
+    meta = cloud.fake.objects[(RAW, pipeline_log_key(JOB))].metadata
+    assert meta["bioaf-trace-version"] == "unchecked"
+    assert meta["bioaf-report-version"] == "unchecked"

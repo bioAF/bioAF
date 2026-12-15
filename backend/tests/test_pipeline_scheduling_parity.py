@@ -99,7 +99,9 @@ async def test_continuous_unschedulability_fails_the_run_and_cancels_its_job(ses
     assert running_k8s_run.status == "failed"
     assert running_k8s_run.failure_reason == "resource_exhausted"
     assert "Insufficient cpu" in (running_k8s_run.error_message or "")
-    provider.cancel_job.assert_awaited_once_with(running_k8s_run.compute_job_ref)
+    provider.cancel_job.assert_awaited_once_with(
+        running_k8s_run.compute_job_ref, run_id=running_k8s_run.id, namespace=running_k8s_run.k8s_namespace
+    )
 
 
 @pytest.mark.asyncio
