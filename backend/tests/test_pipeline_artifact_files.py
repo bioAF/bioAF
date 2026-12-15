@@ -334,3 +334,284 @@ async def test_an_interrupted_moves_copy_never_costs_the_original(
     assert content.content == TRACE_ORIGINAL
     assert (await _retry(session, trace)).ready_at is not None
     assert source_uri != destination
+
+
+# -- the last recoverable copy is never deleted (ninth review) ------------------------------------
+#
+# One rule for accepting a destination and retiring a source, on both clouds and with or without
+# object versioning: a leftover is deleted only when it is proven to differ from a source that is
+# still there; missing or inconclusive evidence keeps every copy; a pending cleanup never deletes
+# the object being adopted; a destination replaced during publication is never adopted.
+
+
+@pytest.fixture(
+    params=[("gcs", True), ("gcs", False), ("s3", True), ("s3", False)],
+    ids=["gcs-versioned", "gcs-unversioned", "s3-versioned", "s3-unversioned"],
+)
+def store(request, mode_adapter_factory, monkeypatch):
+    from app.adapters import registry
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+    from tests.support.fake_gcs import FakeClient, FakeGcs
+    from tests.support.fake_s3 import FakeS3
+
+    provider, versioning = request.param
+
+    async def creds():
+        return None
+
+    if provider == "s3":
+        adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+        adapter._region = "us-east-1"
+        fake = FakeS3(versioning=versioning)
+        monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None, **_: fake)
+    else:
+        adapter = mode_adapter_factory(GcsStorageProvider, mode=ComputeMode.KUBERNETES)
+        fake = FakeGcs(versioning=versioning)
+        monkeypatch.setattr(adapter, "_get_gcs_client", lambda credentials=None: FakeClient(fake))
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    monkeypatch.setattr(registry, "_storage_adapter", adapter)
+    return adapter, fake
+
+
+def _live(fake, uri, adapter):
+    bucket, key = adapter.parse_uri(uri)
+    stored = fake.objects.get((bucket, key))
+    return None if stored is None else stored.data
+
+
+async def _ready_trace(session, run, store):
+    from app.platform.run_diagnostics_layout import pipeline_log_key
+
+    adapter, fake = store
+    fake.put(RAW, trace_key(JOB, LAUNCH), TRACE_ORIGINAL)
+    ident = await adapter.object_identity(adapter.build_uri(RAW, trace_key(JOB, LAUNCH)))
+    meta = {
+        "bioaf-job-uid": "uid-mine",
+        "bioaf-run-id": str(run.id),
+        "bioaf-trace-version": ident.version,
+        "bioaf-trace-size": str(ident.size_bytes),
+        "bioaf-report-version": "absent",
+    }
+    fake.put(RAW, pipeline_log_key(JOB, LAUNCH), b"log", metadata=meta)
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    await session.commit()
+    trace = next(f for f in files if f.filename == "trace.tsv")
+    await session.refresh(trace)
+    assert trace.ready_at is not None
+    return trace
+
+
+async def _experiment(session, admin_user, name):
+    exp = Experiment(organization_id=admin_user.organization_id, name=name, status="processing")
+    session.add(exp)
+    await session.commit()
+    return exp
+
+
+async def _destination(session, trace, experiment_id):
+    from app.services.file_organization import FileOrganizationService
+
+    return await FileOrganizationService.planned_location(
+        session, trace.storage_uri, file_uuid=trace.uuid, experiment_id=experiment_id, filename=trace.filename
+    )
+
+
+async def _interrupted_copy(session, store, trace, experiment_id):
+    """What an earlier move left when its transaction rolled back after the copy: this File's tagged
+    copy at the destination, the File still naming its source."""
+    from app.services.file_organization import FileOrganizationService
+
+    adapter, _ = store
+    destination = await _destination(session, trace, experiment_id)
+    source = await adapter.object_identity(trace.storage_uri)
+    owner = FileOrganizationService._owner_metadata(trace.uuid, trace.organization_id)
+    await adapter.copy_create_only(trace.storage_uri, destination, source_identity=source, metadata=owner)
+    return destination
+
+
+def _without_native_md5(monkeypatch, adapter, uri):
+    """The object at ``uri`` reports no trustworthy native MD5 (a composite or multipart object)."""
+    original_identity = adapter.object_identity
+    original_inspect = adapter.inspect_object
+
+    async def identity(u):
+        ident = await original_identity(u)
+        return ident.model_copy(update={"native_md5": None}) if u == uri else ident
+
+    async def inspect(u):
+        obs = await original_inspect(u)
+        if u == uri:
+            obs = obs.model_copy(update={"identity": obs.identity.model_copy(update={"native_md5": None})})
+        return obs
+
+    monkeypatch.setattr(adapter, "object_identity", identity)
+    monkeypatch.setattr(adapter, "inspect_object", inspect)
+
+
+async def _link(client, token, file_id, experiment_id):
+    return await client.post(f"/api/files/{file_id}/link", json={"experiment_id": experiment_id}, headers=_auth(token))
+
+
+@pytest.mark.parametrize("readiness", ["ready", "awaiting"])
+async def test_a_retried_move_whose_source_is_gone_keeps_the_remaining_copy(
+    client, admin_token, session, run, store, monkeypatch, admin_user, readiness
+):
+    """Finding 1: the source vanished after an interrupted move's copy. The tagged copy is now the
+    only live copy: it is kept and the File points at it (as on main), never deleted. Its bytes are
+    not proven, so a File awaiting first readiness is not made ready from them."""
+    adapter, fake = store
+    if readiness == "ready":
+        trace = await _ready_trace(session, run, store)
+    else:
+        trace = await _unready_trace(session, run, store, monkeypatch, _timed_out)
+    source_uri = trace.storage_uri
+    other = await _experiment(session, admin_user, "Retry Target")
+    destination = await _interrupted_copy(session, store, trace, other.id)
+    await adapter.delete(source_uri)
+
+    resp = await _link(client, admin_token, trace.id, other.id)
+
+    assert resp.status_code == 200, resp.text
+    assert _live(fake, destination, adapter) == TRACE_ORIGINAL
+    await session.refresh(trace)
+    assert trace.storage_uri == destination
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+    if readiness == "awaiting":
+        assert (await _retry(session, trace)).ready_at is None
+
+
+@pytest.mark.parametrize("fault", ["timeout", "source-vanishes"])
+async def test_an_inconclusive_comparison_keeps_every_copy(
+    client, admin_token, session, run, store, monkeypatch, admin_user, fault
+):
+    """Finding 1: a comparison that cannot finish (a timeout, or the source disappearing during the
+    check, its read failing) is not a proven mismatch. Nothing is deleted and nothing moves; a later retry recovers."""
+    from app.adapters.models import StorageObjectNotFound
+
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri = trace.storage_uri
+    other = await _experiment(session, admin_user, "Inconclusive")
+    destination = await _interrupted_copy(session, store, trace, other.id)
+    _without_native_md5(monkeypatch, adapter, destination)
+    original_md5 = adapter.stream_md5
+    faults = {"left": 1}
+
+    async def stream_md5(identity, **kw):
+        if faults["left"]:
+            faults["left"] -= 1
+            if fault == "timeout":
+                raise TimeoutError("storage timed out")
+            await adapter.delete(source_uri)
+            raise StorageObjectNotFound(identity.uri)
+        return await original_md5(identity, **kw)
+
+    monkeypatch.setattr(adapter, "stream_md5", stream_md5)
+
+    resp = await _link(client, admin_token, trace.id, other.id)
+
+    assert resp.status_code == 409, resp.text
+    assert _live(fake, destination, adapter) == TRACE_ORIGINAL
+    if fault == "timeout":
+        assert _live(fake, source_uri, adapter) == TRACE_ORIGINAL
+    await session.refresh(trace)
+    assert trace.storage_uri == source_uri
+
+    retried = await _link(client, admin_token, trace.id, other.id)
+    assert retried.status_code == 200, retried.text
+    await session.refresh(trace)
+    assert trace.storage_uri == destination
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+
+
+@pytest.mark.parametrize("when", ["before-the-worker-retries", "after-a-restart"])
+async def test_returning_to_an_earlier_experiment_keeps_the_file_readable(
+    client, admin_token, session, run, store, monkeypatch, admin_user, when
+):
+    """Finding 2: A, then B with removing A timing out, then back to A. The pending removal of A is
+    never carried out against the copy being adopted, and B is removed only once A is current."""
+    from datetime import timedelta
+
+    from app.services import storage_cleanup
+
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    a = await _experiment(session, admin_user, "Earlier A")
+    b = await _experiment(session, admin_user, "Then B")
+    assert (await _link(client, admin_token, trace.id, a.id)).status_code == 200
+    await session.refresh(trace)
+    a_uri = trace.storage_uri
+    original_delete = adapter.delete_if_unchanged
+    timeouts = {"left": 1}
+
+    async def delete_if_unchanged(identity):
+        if identity.uri == a_uri and timeouts["left"]:
+            timeouts["left"] -= 1
+            raise TimeoutError("storage timed out")
+        return await original_delete(identity)
+
+    monkeypatch.setattr(adapter, "delete_if_unchanged", delete_if_unchanged)
+    assert (await _link(client, admin_token, trace.id, b.id)).status_code == 200
+    await session.refresh(trace)
+    b_uri = trace.storage_uri
+    assert trace.pending_storage_cleanup["uri"] == a_uri
+    if when == "after-a-restart":
+        later = storage_cleanup._now() + timedelta(hours=2)
+        monkeypatch.setattr(storage_cleanup, "_now", lambda: later)
+        await storage_cleanup.reconcile_due()
+
+    resp = await _link(client, admin_token, trace.id, a.id)
+
+    assert resp.status_code == 200, resp.text
+    await storage_cleanup.reconcile_due()
+    session.expire_all()
+    await session.refresh(trace)
+    assert trace.storage_uri == a_uri
+    assert trace.pending_storage_cleanup is None
+    assert _live(fake, a_uri, adapter) == TRACE_ORIGINAL
+    assert _live(fake, b_uri, adapter) is None
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)
+
+
+async def test_a_destination_replaced_during_publication_is_never_adopted(
+    client, admin_token, session, run, store, monkeypatch, admin_user
+):
+    """Finding 3: equal-size data replaces the copy after the provider stored it and before the
+    adapter returned. Both clouds refuse the move and keep the source and the File unchanged."""
+    from tests.support.fake_gcs import FakeGcs
+
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri = trace.storage_uri
+    other = await _experiment(session, admin_user, "Replaced")
+    destination = await _destination(session, trace, other.id)
+    bucket, key = adapter.parse_uri(destination)
+    replacement = b"task_id\tname\tstatus\n1\tA\tFAILED___\n"
+    assert len(replacement) == len(TRACE_ORIGINAL)
+    if isinstance(fake, FakeGcs):
+        fake.after_publish = lambda: fake.put(bucket, key, replacement)
+    else:
+        original_head = fake.head_object
+        done = {"replaced": False}
+
+        def head(Bucket, Key, **kw):
+            if Key == key and not done["replaced"]:
+                done["replaced"] = True
+                fake.put(Bucket, Key, replacement)
+            return original_head(Bucket=Bucket, Key=Key, **kw)
+
+        monkeypatch.setattr(fake, "head_object", head)
+
+    resp = await _link(client, admin_token, trace.id, other.id)
+
+    assert resp.status_code == 409, resp.text
+    assert _live(fake, source_uri, adapter) == TRACE_ORIGINAL
+    await session.refresh(trace)
+    assert trace.storage_uri == source_uri
+    content = await client.get(f"/api/files/{trace.id}/content", headers=_auth(admin_token))
+    assert (content.status_code, content.content) == (200, TRACE_ORIGINAL)

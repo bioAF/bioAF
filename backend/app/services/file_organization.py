@@ -84,20 +84,24 @@ class FileOrganizationService:
         return adapter.build_uri(dest_bucket, organized_key(file_uuid, experiment_id, filename))
 
     @staticmethod
-    async def _same_bytes(adapter, source, copy) -> bool:
-        """Whether ``copy`` provably holds ``source``'s bytes: equal trusted native MD5s, otherwise
-        version-bound streamed digests of both exact versions. Any doubt is "not proven"."""
-        if source is None or copy is None or source.size_bytes != copy.size_bytes:
-            return False
+    async def _compare_copy(adapter, source, copy) -> str:
+        """Whether ``copy`` holds ``source``'s bytes: ``same`` (equal trusted native MD5s, otherwise
+        equal version-bound streamed digests of both exact versions), ``different`` (proven: unequal
+        sizes or digests of a source that is still there), or ``unknown`` (a missing source, or a
+        comparison that could not finish). Only ``different`` lets a leftover be removed."""
+        if source is None or copy is None:
+            return "unknown"
+        if source.size_bytes != copy.size_bytes:
+            return "different"
         if source.native_md5 and copy.native_md5:
-            return source.native_md5 == copy.native_md5
+            return "same" if source.native_md5 == copy.native_md5 else "different"
         try:
             ours = await adapter.stream_md5(source)
             theirs = await adapter.stream_md5(copy)
         except Exception as exc:
-            logger.warning("A leftover copy could not be compared (error_type=%s); copying again", type(exc).__name__)
-            return False
-        return ours.hex == theirs.hex
+            logger.warning("A leftover copy could not be compared (error_type=%s); kept", type(exc).__name__)
+            return "unknown"
+        return "same" if ours.hex == theirs.hex else "different"
 
     @staticmethod
     def _owner_metadata(file_uuid: uuid_pkg.UUID, org_id: int) -> dict[str, str]:
@@ -190,15 +194,26 @@ class FileOrganizationService:
                     tags = observed.metadata or {}
                     same_size = previous is None or observed.identity.size_bytes == previous.size_bytes
                     if all(tags.get(k) == v for k, v in owner.items()) and same_size:
-                        # An earlier, interrupted move's copy is adopted only when its bytes provably
-                        # match the source (native MD5); the source is never cleaned up in favour
-                        # of an unproven copy (eighth review, finding 2).
-                        if await FileOrganizationService._same_bytes(adapter, previous, observed.identity):
+                        # This File's own tagged copy from an earlier, interrupted move. One rule
+                        # (ninth review): the last recoverable copy is never deleted.
+                        if previous is None:
+                            # The source is gone, so this copy is the only one left: keep it and
+                            # point the File at it, as before. Its bytes are not proven, so
+                            # readiness never accepts them on the copy's say-so.
+                            destination = observed.identity
+                            break
+                        verdict = await FileOrganizationService._compare_copy(adapter, previous, observed.identity)
+                        if verdict == "same":
                             destination = observed.identity
                             proven_copy = True
                             break
-                        # Otherwise remove exactly that leftover (it carries this File's own owner
-                        # tags) and copy again from the pinned source on the next attempt.
+                        if verdict == "unknown":
+                            # Not a proven mismatch: keep both and change nothing.
+                            raise ConflictError(
+                                "This file's earlier copy could not be checked, so it was not moved. Try again."
+                            )
+                        # Proven to differ from a source that is still there: remove exactly that
+                        # leftover and copy again from the pinned source on the next attempt.
                         try:
                             await adapter.delete_if_unchanged(observed.identity)
                         except ObjectChanged:
