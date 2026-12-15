@@ -295,6 +295,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_pipeline_monitor_oom.py",
         "test_pipeline_report_response.py",
         "test_pipeline_run_jobspec.py",
+        "test_pipeline_artifact_files.py",
         "test_pipeline_run_org_access.py",
         "test_retained_diagnostics_api.py",
         "test_terminal_transition_race.py",

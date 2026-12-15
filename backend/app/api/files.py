@@ -698,11 +698,26 @@ async def download_file(
     if file.storage_deleted:
         raise HTTPException(410, "File storage has been deleted")
 
+    # A run's report and trace Files are served only as this launch's own version.
+    from app.services.pipeline_run_artifacts import FILE_REPLACED, file_artifact_choice
+
+    choice = await file_artifact_choice(session, file)
+    if choice is not None and not choice.allowed:
+        raise HTTPException(409, FILE_REPLACED)
+    pinned = {"version": choice.exact.version} if choice is not None and choice.exact is not None else {}
+
     # Generate signed download URL
+    from app.adapters.models import ConditionalStorageUnsupported
+
     try:
         from app.adapters.registry import get_storage_adapter
 
-        url = await get_storage_adapter().generate_signed_url(file.storage_uri, method="GET", expiry_seconds=3600)
+        url = await get_storage_adapter().generate_signed_url(
+            file.storage_uri, method="GET", expiry_seconds=3600, **pinned
+        )
+    except ConditionalStorageUnsupported:
+        # The link cannot be pinned to this launch's version (an unversioned bucket).
+        raise HTTPException(409, FILE_REPLACED)
     except Exception:
         raise HTTPException(502, "Could not generate download URL")
 
@@ -743,10 +758,26 @@ async def file_content(
     if file.storage_deleted:
         raise HTTPException(410, "File storage has been deleted")
 
-    try:
-        from app.adapters.registry import get_storage_adapter
+    # A run's report and trace Files are served only as this launch's own version.
+    from app.adapters.models import ObjectChanged, StorageObjectNotFound
+    from app.adapters.registry import get_storage_adapter
+    from app.adapters.storage.retained_text import DIAGNOSTIC_MAX_BYTES
+    from app.services.pipeline_run_artifacts import FILE_REPLACED, file_artifact_choice
 
-        data = await get_storage_adapter().read_bytes(file.storage_uri)
+    choice = await file_artifact_choice(session, file)
+    if choice is not None and not choice.allowed:
+        raise HTTPException(409, FILE_REPLACED)
+    exact: bytes | None = None
+    if choice is not None and choice.exact is not None:
+        try:
+            exact = await get_storage_adapter().read_version(choice.exact, max_bytes=DIAGNOSTIC_MAX_BYTES)
+        except (ObjectChanged, StorageObjectNotFound):
+            raise HTTPException(409, FILE_REPLACED)
+        except Exception:
+            raise HTTPException(502, "Could not fetch file content")
+
+    try:
+        data = exact if exact is not None else await get_storage_adapter().read_bytes(file.storage_uri)
 
         content_type = "application/octet-stream"
         if file.filename.endswith(".png"):

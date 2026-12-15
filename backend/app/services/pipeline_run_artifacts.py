@@ -154,6 +154,50 @@ async def resolved_artifact_evidence(session: AsyncSession, run: PipelineRun, jo
     )
 
 
+# The run's own diagnostic Files, by artifact type.
+_DIAGNOSTIC_FILES = {"pipeline_report": "report", "pipeline_trace": "trace"}
+
+FILE_REPLACED = "This file was replaced in storage by another run, so bioAF can no longer serve its original contents."
+
+
+async def file_artifact_choice(session: AsyncSession, file) -> ArtifactChoice | None:
+    """What File content and download may serve for a run's report.html or trace.tsv File.
+
+    None for any other File (served as before). For these two, the same launch evidence as the run
+    page: the recorded exact version, the current object when there is no record and no collision,
+    or refused (third review, finding 2). The File must name this launch's own key.
+    """
+    from sqlalchemy import select
+
+    from app.platform.run_diagnostics_layout import report_key, trace_key
+
+    which = _DIAGNOSTIC_FILES.get(getattr(file, "artifact_type", None) or "")
+    if which is None or file.source_pipeline_run_id is None:
+        return None
+    run = (
+        await session.execute(
+            select(PipelineRun).where(
+                PipelineRun.id == file.source_pipeline_run_id, PipelineRun.organization_id == file.organization_id
+            )
+        )
+    ).scalar_one_or_none()
+    job = recorded_job(run) if run is not None else None
+    if job is None:
+        return _REFUSED
+    storage = get_storage_adapter()
+    try:
+        _, key = storage.parse_uri(file.storage_uri)
+    except Exception:
+        return _REFUSED
+    expected_key = (report_key if which == "report" else trace_key)(job.job, job.launch_id)
+    if key != expected_key:
+        return _REFUSED
+    choice = getattr(await artifact_evidence(session, run, job), which)
+    if choice.exact is not None and choice.exact.uri != file.storage_uri:
+        return _REFUSED
+    return choice
+
+
 def polling_identity(run: PipelineRun) -> dict:
     """The identity a run whose recorded Job fields disagree is still polled under: its own id, its
     recorded namespace when that is unambiguous, and its recorded UID when it is well formed."""

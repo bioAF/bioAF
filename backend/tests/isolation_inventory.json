@@ -4280,6 +4280,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_pipeline_artifact_files.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_pipeline_assay_fallback.py": {
    "category": "single_connection",
    "evidence": [

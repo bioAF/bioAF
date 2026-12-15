@@ -39,6 +39,7 @@ from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
 from app.platform.shell_args import ShellExpr, absolute_path, shell_join
 from app.adapters.models import (
+    ConditionalStorageUnsupported,
     DIGEST_CHUNK_BYTES,
     CurrentObject,
     IncompleteObjectRead,
@@ -826,9 +827,12 @@ class S3StorageProvider(StorageProvider):
         method: str = "GET",
         expiry_seconds: int = 3600,
         content_type: str | None = None,
+        version: str | None = None,
     ) -> str:
         creds = await self._get_credentials()
-        return await asyncio.to_thread(self._s3_generate_signed_url, uri, method, expiry_seconds, content_type, creds)
+        return await asyncio.to_thread(
+            self._s3_generate_signed_url, uri, method, expiry_seconds, content_type, creds, version
+        )
 
     async def sign_download(self, uri: str, *, max_ttl_seconds: int, min_ttl_seconds: int) -> SignedDownload:
         await self._get_credentials()  # resolves the region the client factory signs for
@@ -1842,12 +1846,20 @@ class S3StorageProvider(StorageProvider):
         resp = self._get_s3_client(creds).get_bucket_versioning(Bucket=bucket_name)
         return {"versioning_enabled": resp.get("Status") == "Enabled"}
 
-    def _s3_generate_signed_url(self, uri: str, method: str, expiry_seconds: int, content_type, creds) -> str:
+    def _s3_generate_signed_url(
+        self, uri: str, method: str, expiry_seconds: int, content_type, creds, version: str | None = None
+    ) -> str:
         bucket, key = self._parse_uri(uri)
         client_method = _S3_PRESIGN_METHODS.get(method.upper())
         if client_method is None:
             raise ValidationError(f"Unsupported signed-URL method: {method!r}")
         params: dict = {"Bucket": bucket, "Key": key}
+        if version is not None:
+            # Only a version id names one stored version; an ETag (unversioned bucket) cannot pin a link.
+            kind, _, value = version.partition(":")
+            if kind != "versionid" or not value:
+                raise ConditionalStorageUnsupported("pinned signed URL")
+            params["VersionId"] = value
         if content_type is not None:
             params["ContentType"] = content_type
         return self._get_s3_client(creds).generate_presigned_url(client_method, Params=params, ExpiresIn=expiry_seconds)

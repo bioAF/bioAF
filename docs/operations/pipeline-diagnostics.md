@@ -121,6 +121,16 @@ and point to the run page, because a workload can print anything, including a si
 Messages bioAF writes itself (out of memory, Spot interruptions, tasks that could not be scheduled)
 are unchanged. A NUL character in a failure log is stored as U+FFFD.
 
+## The report and trace Files
+
+A run's registered `report.html` and `trace.tsv` Files follow the same launch record as the run page.
+File content serves exactly the version this launch wrote, and a download link is pinned to that
+version (a GCS generation or an S3 version id), so a later object under the same name is never served
+through them. When that cannot be guaranteed (the version no longer exists, the bucket is not versioned
+so a link cannot be pinned, or the object is not this launch's), both answer 409: "This file was replaced
+in storage by another run, so bioAF can no longer serve its original contents." Launches with their own
+launch id cannot be replaced by another launch in the first place. Other Files are unchanged.
+
 ## Access
 
 Logs, reports, provenance, references and run comparisons need `pipelines:view` and answer only for

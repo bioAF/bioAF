@@ -749,11 +749,14 @@ class StorageProvider(ABC):
         method: str = "GET",
         expiry_seconds: int = 3600,
         content_type: str | None = None,
+        version: str | None = None,
     ) -> str:
         """Mint a time-limited signed URL for direct client access to an object.
 
         Backends without this ability declare ``signed_url_upload=False``
-        and raise CapabilityNotSupported. GCS/S3 support it.
+        and raise CapabilityNotSupported. GCS/S3 support it. ``version`` (an ``ObjectIdentity``
+        version) pins a GET to exactly that stored version; a version the backend cannot pin a
+        link to raises ConditionalStorageUnsupported, never an unpinned link.
         """
         raise NotImplementedError
 

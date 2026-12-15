@@ -149,6 +149,11 @@ class FakeBlob:
         self.updated = None
         self._rewrite_progress = 0
 
+    def generate_signed_url(self, version="v4", expiration=None, method="GET", generation=None, **_kw) -> str:
+        """A link that names exactly what was signed (bucket, key, method and any pinned generation)."""
+        pinned = f"&generation={generation}" if generation is not None else ""
+        return f"https://fake-gcs.test/{self.bucket_name}/{self.name}?method={method}{pinned}"
+
     def _current(self) -> StoredBlob | None:
         stored = self.gcs.get(self.bucket_name, self.name)
         if stored is None or (self._pinned is not None and stored.generation != self._pinned):
