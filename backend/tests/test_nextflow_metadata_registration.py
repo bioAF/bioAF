@@ -1,0 +1,121 @@
+"""Registering a Nextflow run's report and trace as Files, through the real storage adapters.
+
+An unconfigured RAW store is what the real GCS and S3 adapters say it is (``ValidationError``), and
+registration treats that as "no metadata" rather than letting it escape. The report and trace are
+checked independently, only objects actually present are registered, a repeated pass registers
+nothing twice, and a run whose recorded Job is conflicting registers nothing.
+"""
+
+from __future__ import annotations
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import func, select
+
+from app.adapters import registry
+from app.adapters.storage.gcs import GcsStorageProvider
+from app.adapters.storage.s3 import S3StorageProvider
+from app.models.experiment import Experiment
+from app.models.file import File
+from app.models.pipeline_run import PipelineRun
+from app.platform.run_diagnostics_layout import report_key, trace_key
+from app.services.pipeline_output_service import PipelineOutputService
+from app.settings_contract import ComputeMode
+from tests.support.fake_gcs import FakeClient, FakeGcs
+from tests.support.fake_s3 import FakeS3
+
+pytestmark = pytest.mark.asyncio
+
+RAW = "bioaf-raw-reg"
+JOB = "bioaf-pipeline-81-1765700000"
+
+
+@pytest.fixture(params=["gcs", "s3"])
+def cloud(request, mode_adapter_factory, monkeypatch):
+    async def creds():
+        return None
+
+    if request.param == "s3":
+        adapter = mode_adapter_factory(S3StorageProvider, org_slug="t", mode=ComputeMode.KUBERNETES)
+        adapter._region = "us-east-1"
+        fake = FakeS3(versioning=True)
+        monkeypatch.setattr(adapter, "_get_s3_client", lambda credentials=None, **_: fake)
+    else:
+        adapter = mode_adapter_factory(GcsStorageProvider, mode=ComputeMode.KUBERNETES)
+        fake = FakeGcs(versioning=True)
+        monkeypatch.setattr(adapter, "_get_gcs_client", lambda credentials=None: FakeClient(fake))
+    monkeypatch.setattr(adapter, "_get_credentials", creds)
+    adapter._bucket_config = {"raw_bucket_name": RAW}
+    monkeypatch.setattr(registry, "_storage_adapter", adapter)
+    return adapter, fake
+
+
+@pytest_asyncio.fixture
+async def run(session, admin_user):
+    exp = Experiment(organization_id=admin_user.organization_id, name="Reg Exp", status="processing")
+    session.add(exp)
+    await session.flush()
+    r = PipelineRun(
+        organization_id=admin_user.organization_id,
+        experiment_id=exp.id,
+        submitted_by_user_id=admin_user.id,
+        pipeline_name="nf-core/rnaseq",
+        status="failed",
+        compute_job_ref=JOB,
+        k8s_job_name=JOB,
+        provider_metadata={"job_name": JOB},
+    )
+    session.add(r)
+    await session.flush()
+    await session.commit()
+    return r
+
+
+async def _file_count(session, run_id: int) -> int:
+    return (
+        await session.execute(select(func.count()).select_from(File).where(File.source_pipeline_run_id == run_id))
+    ).scalar_one()
+
+
+@pytest.mark.parametrize("raw", [None, "", "null"])
+async def test_unconfigured_raw_registers_nothing_on_the_real_adapters(session, run, cloud, raw):
+    adapter, _ = cloud
+    adapter._bucket_config = {} if raw is None else {"raw_bucket_name": raw}
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+async def test_report_and_trace_are_checked_independently(session, run, cloud):
+    adapter, fake = cloud
+    # An early failure: Nextflow wrote its trace but no report.
+    fake.put(RAW, trace_key(JOB), b"task_id\tstatus\n1\tFAILED\n")
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    await session.commit()
+    assert [(f.filename, f.artifact_type, f.storage_uri) for f in files] == [
+        ("trace.tsv", "pipeline_trace", adapter.build_uri(RAW, trace_key(JOB)))
+    ]
+
+    # The report appears later (a repeated pass): only it is added, nothing is duplicated.
+    fake.put(RAW, report_key(JOB), b"<html></html>")
+    again = await PipelineOutputService.register_nextflow_metadata(session, run)
+    await session.commit()
+    assert [f.filename for f in again] == ["report.html"]
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+    assert await _file_count(session, run.id) == 2
+
+
+async def test_a_conflicting_recorded_job_registers_nothing(session, run, cloud):
+    _, fake = cloud
+    fake.put(RAW, report_key(JOB), b"<html></html>")
+    run.k8s_job_name = "bioaf-pipeline-82-1765700000"
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+async def test_an_unrelated_storage_error_is_not_swallowed(session, run, cloud, monkeypatch):
+    adapter, _ = cloud
+
+    async def broken(store, key):
+        raise RuntimeError("config store unreachable")
+
+    monkeypatch.setattr(adapter, "resolve_uri", broken)
+    with pytest.raises(RuntimeError):
+        await PipelineOutputService.register_nextflow_metadata(session, run)

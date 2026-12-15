@@ -3754,6 +3754,14 @@
    "evidence": [],
    "route": "none"
   },
+  "test_nextflow_metadata_registration.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
   "test_nextflow_pool_sizing.py": {
    "category": "single_connection",
    "evidence": [
@@ -6451,6 +6459,14 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_trace_progress_persistence.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_transport_acceptance.py": {
    "category": "no_database",

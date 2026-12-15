@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
@@ -561,7 +562,9 @@ class PipelineMonitorService:
             logger.warning("Failed to get job progress for run %d: %s", run.id, e)
             return
 
-        adapter_processes = progress.processes
+        # Rows that cannot be stored are left out; an empty result is not an observed zero, so the
+        # last valid progress stays.
+        adapter_processes = [p for p in (_storable_process(p) for p in progress.processes) if p is not None]
         if not adapter_processes:
             return
 
@@ -1007,6 +1010,47 @@ async def _safe_pod_logs(job: RecordedJob) -> str:
     except Exception as e:
         logger.warning("Failed to read K8s logs for run %d (error_type=%s)", job.run_id, type(e).__name__)
         return ""
+
+
+# Pipeline Process column limits (app.models.pipeline_process): String(255), String(100), String(30),
+# Numeric(10, 2) and a 32-bit Integer. A trace value outside them would abort the transaction.
+_PROCESS_NAME_MAX = 255
+_TASK_ID_MAX = 100
+_STATUS_MAX = 30
+_NUMERIC_10_2_LIMIT = 10**8
+_INT32_MAX = 2**31 - 1
+
+
+def _bounded_metric(value, limit: float):
+    """A finite, non-negative metric below ``limit``; anything else is unknown (None)."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0 or number >= limit:
+        return None
+    return value
+
+
+def _storable_process(proc: ProcessInfo) -> ProcessInfo | None:
+    """``proc`` with unstorable metrics made unknown, or None when its identity cannot be stored."""
+    name = proc.name or ""
+    task_id = proc.task_id or ""
+    status = proc.status or ""
+    if not (name or task_id) or len(name) > _PROCESS_NAME_MAX or len(task_id) > _TASK_ID_MAX:
+        return None
+    if len(status) > _STATUS_MAX:
+        return None
+    return proc.model_copy(
+        update={
+            "cpu": _bounded_metric(proc.cpu, _NUMERIC_10_2_LIMIT),
+            "memory_gb": _bounded_metric(proc.memory_gb, _NUMERIC_10_2_LIMIT),
+            "duration_s": _bounded_metric(proc.duration_s, _INT32_MAX + 1),
+            "exit_code": proc.exit_code if proc.exit_code is None or abs(proc.exit_code) <= _INT32_MAX else None,
+        }
+    )
 
 
 # Trace-field normalizers. These are thin aliases of the shared

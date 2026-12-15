@@ -340,15 +340,22 @@ class PipelineOutputService:
 
         from app.adapters.models import StorageStore
         from app.adapters.registry import get_storage_adapter
+        from app.exceptions import ValidationError
+        from app.platform.run_diagnostics_layout import report_key, trace_key
+        from app.services.pipeline_run_artifacts import recorded_job
+
+        # The keys Nextflow was told to write, under the run's agreeing recorded Job; a conflicting
+        # or invalid record registers nothing.
+        job = recorded_job(run)
+        if job is None:
+            return []
 
         adapter = get_storage_adapter()
         try:
-            report_uri = await adapter.resolve_uri(
-                StorageStore.RAW, f"nextflow-reports/{run.compute_job_ref}/report.html"
-            )
-            trace_uri = await adapter.resolve_uri(StorageStore.RAW, f"nextflow-traces/{run.compute_job_ref}/trace.tsv")
-        except ValueError:
-            # No RAW store configured for this install.
+            report_uri = await adapter.resolve_uri(StorageStore.RAW, report_key(job.job))
+            trace_uri = await adapter.resolve_uri(StorageStore.RAW, trace_key(job.job))
+        except (ValidationError, ValueError):
+            # No RAW store configured for this install: the real adapters raise ValidationError.
             return []
 
         metadata_files = [
