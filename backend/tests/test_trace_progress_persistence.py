@@ -91,7 +91,7 @@ async def test_a_real_trace_is_grouped_by_task_into_rows_and_progress(session, r
             _row("5", "MULTIQC", "FAILED", exit_code="1"),
         ]
     )
-    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace))
     await session.commit()
 
     assert run.progress_json == {
@@ -118,7 +118,7 @@ async def test_repeated_processing_does_not_duplicate_rows(session, run):
     trace = HEADER + _row("1", "FASTQC (s1)", "COMPLETED") + _row("2", "STAR (s1)", "COMPLETED")
     for _ in range(2):
         run = await _load(session, run.id)
-        await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+        await PipelineMonitorService._populate_progress(session, run, _compute_for(trace))
         await session.commit()
     assert len(await _rows(session, run.id)) == 2
 
@@ -136,7 +136,7 @@ async def test_repeated_processing_does_not_duplicate_rows(session, run):
 )
 async def test_a_metric_that_cannot_be_stored_is_recorded_as_unknown(session, run, fields):
     trace = HEADER + _row("1", "FASTQC (s1)", "COMPLETED", **fields) + _row("2", "STAR (s1)", "COMPLETED")
-    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace))
     await session.commit()  # the completion transaction is still usable
     rows = await _rows(session, run.id)
     assert [r.task_id for r in rows] == ["1", "2"]
@@ -154,7 +154,7 @@ async def test_a_metric_that_cannot_be_stored_is_recorded_as_unknown(session, ru
 )
 async def test_a_row_that_cannot_be_stored_is_left_out(session, run, bad_row):
     trace = HEADER + bad_row + _row("2", "STAR (s1)", "COMPLETED")
-    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace))
     await session.commit()
     rows = await _rows(session, run.id)
     assert [(r.task_id, r.process_name) for r in rows] == [("2", "STAR (s1)")]
@@ -171,7 +171,7 @@ async def test_a_trace_with_no_usable_rows_keeps_the_last_valid_progress(session
         "percent_complete": 50.0,
     }
     trace = HEADER + _row("1", "X" * 300, "COMPLETED")
-    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace))
     await session.commit()
     assert run.progress_json["percent_complete"] == 50.0
     assert await _rows(session, run.id) == []
@@ -183,7 +183,7 @@ async def test_gcp_behavior_pinned_a_143_task_exit_is_not_carried_into_the_proce
     progress = await compute.get_job_progress(JOB)
     assert progress.processes[0].exit_code is None
 
-    await PipelineMonitorService._populate_progress(session, run, compute, JOB)
+    await PipelineMonitorService._populate_progress(session, run, compute)
     await session.flush()
     status = MagicMock(termination_reasons=[])
     await PipelineMonitorService._classify_failure(session, run, status)
@@ -203,7 +203,7 @@ async def test_values_that_pass_python_checks_but_not_postgres_never_abort_the_s
     await session.commit()
     run = await _load(session, run.id)
     trace = HEADER + bad_row + _row("2", "STAR (s1)", "COMPLETED")
-    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace))
     await session.commit()  # the session is still usable
     rows = await _rows(session, run.id)
     assert "STAR (s1)" in [r.process_name for r in rows]
@@ -220,7 +220,7 @@ async def test_a_failed_progress_write_keeps_the_last_valid_progress_and_the_ses
 
     monkeypatch.setattr(pipeline_monitor_service, "_storable_process", lambda p: p)  # validation bypassed
     trace = HEADER + _row("1", "X" * 300, "COMPLETED")
-    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace), JOB)
+    await PipelineMonitorService._populate_progress(session, run, _compute_for(trace))
     await session.commit()
     run = await _load(session, run.id)
     assert run.progress_json == prior

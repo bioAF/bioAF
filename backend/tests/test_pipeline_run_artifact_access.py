@@ -358,3 +358,54 @@ async def test_an_unauthorizable_output_location_refuses_the_read(session, admin
     with patch.object(store, "resolve_uri", AsyncMock(side_effect=ValidationError("no store"))):
         assert await PipelineMonitorService.report_for_run(session, run) == ""
     assert store.reads == []
+
+
+# -- every diagnostic read uses the recorded identity --------------------------------------------
+
+
+async def test_conflicting_handles_start_no_progress_or_failure_log_read(session, admin_user, store):
+    from app.adapters.compute.kubernetes import _job_status_from_dict
+
+    run = await _nextflow_run(
+        session, admin_user, compute_job_ref=JOB, k8s_job_name="bioaf-pipeline-6-1765700000"
+    )
+    run.status = "running"
+    await session.commit()
+    compute = MagicMock()
+    compute.get_job_status = AsyncMock(return_value=_job_status_from_dict({"status": "failed"}))
+    compute.get_task_scheduling = AsyncMock(return_value=None)
+    compute.get_task_terminations = AsyncMock(return_value=None)
+    compute.get_job_progress = AsyncMock()
+    compute.get_job_logs = AsyncMock(return_value="someone else's log")
+    compute.persist_job_logs = AsyncMock(return_value=True)
+    storage = MagicMock()
+    storage.collect_outputs = AsyncMock(return_value=[])
+    with (
+        patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute),
+        patch("app.services.pipeline_monitor_service.get_storage_adapter", return_value=storage),
+        patch("app.services.experiment_service.ExperimentService.update_status", AsyncMock()),
+    ):
+        await PipelineMonitorService._sync_k8s_run(session, run, JOB)
+    assert run.status == "failed"
+    compute.get_job_progress.assert_not_awaited()
+    compute.get_job_logs.assert_not_awaited()
+    compute.persist_job_logs.assert_not_awaited()
+    assert "someone else" not in (run.error_message or "")
+
+
+async def test_legacy_process_logs_use_the_recorded_job_never_the_run_number(session, admin_user, compute, store):
+    from app.models.pipeline_process import PipelineProcess
+
+    legacy = await _nextflow_run(session, admin_user, slurm_job_id="12345")
+    bare = await _nextflow_run(session, admin_user)
+    for r in (legacy, bare):
+        session.add(PipelineProcess(pipeline_run_id=r.id, process_name="ALIGN", status="completed"))
+    await session.commit()
+
+    logs = await PipelineMonitorService.logs_for_run(session, legacy, "ALIGN")
+    assert logs == {"stdout": "pod stdout", "stderr": ""}
+    compute.get_job_logs.assert_awaited_once_with("12345", run_id=legacy.id, namespace=None)
+
+    compute.get_job_logs.reset_mock()
+    assert await PipelineMonitorService.logs_for_run(session, bare, "ALIGN") == {"stdout": "", "stderr": ""}
+    compute.get_job_logs.assert_not_awaited()

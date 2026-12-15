@@ -416,7 +416,7 @@ class PipelineMonitorService:
                     "percent_complete": 100.0,
                 }
             else:
-                await PipelineMonitorService._populate_progress(session, run, compute_adapter, job_id)
+                await PipelineMonitorService._populate_progress(session, run, compute_adapter)
                 if not run.progress_json:
                     run.progress_json = {
                         "total_processes": 1,
@@ -442,7 +442,7 @@ class PipelineMonitorService:
                     "percent_complete": 0.0,
                 }
             else:
-                await PipelineMonitorService._populate_progress(session, run, compute_adapter, job_id)
+                await PipelineMonitorService._populate_progress(session, run, compute_adapter)
 
             # Try to get error info from logs
             try:
@@ -557,11 +557,17 @@ class PipelineMonitorService:
         session: AsyncSession,
         run: PipelineRun,
         compute_adapter: ComputeProvider,
-        job_id: str,
     ) -> None:
-        """Fetch progress from the adapter and update run + PipelineProcess records."""
+        """Fetch progress from the adapter and update run + PipelineProcess records.
+
+        Read under the run's agreeing recorded Job, like every other diagnostic read: a conflicting
+        or invalid record reads no trace.
+        """
+        job = recorded_job(run)
+        if job is None:
+            return
         try:
-            progress = await compute_adapter.get_job_progress(job_id)
+            progress = await compute_adapter.get_job_progress(job.job)
         except Exception as e:
             logger.warning("Failed to get job progress for run %d (error_type=%s)", run.id, type(e).__name__)
             return
@@ -880,16 +886,12 @@ class PipelineMonitorService:
         if not process:
             return {"stdout": "", "stderr": ""}
 
-        stdout = ""
-        stderr = ""
-        try:
-            compute_adapter = get_compute_adapter()
-            logs = await compute_adapter.get_job_logs(str(process.pipeline_run_id))
-            stdout = logs
-        except Exception as e:
-            logger.warning("Failed to read logs for process %s: %s", process_name, e)
-
-        return {"stdout": stdout, "stderr": stderr}
+        # The legacy process path reads the run's recorded Job (a SLURM run's job id), never a Job
+        # name rebuilt from the run number.
+        job = recorded_job(run)
+        if job is None:
+            return {"stdout": "", "stderr": ""}
+        return {"stdout": await _safe_pod_logs(job), "stderr": ""}
 
     @staticmethod
     async def _get_custom_run_logs(
