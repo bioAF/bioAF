@@ -13,9 +13,16 @@ from app.models.pipeline_process import PipelineProcess
 from app.models.pipeline_run import PipelineRun
 from app.services.audit_service import log_action
 from app.services.run_output_location_service import RunOutputLocationService
+from app.services.pipeline_run_artifacts import (
+    ArtifactRole,
+    RecordedJob,
+    custom_log_suffix,
+    read_custom_artifact,
+    recorded_job,
+)
 from app.services.post_commit_events import defer_event
 from app.services.event_types import PIPELINE_COMPLETED, PIPELINE_FAILED, PIPELINE_OOM
-from app.adapters.models import ProcessInfo, StorageObjectNotFound, StoredObject
+from app.adapters.models import ProcessInfo, StoredObject
 from app.adapters.registry import get_compute_adapter, get_storage_adapter
 from app.pipeline import nextflow_trace
 
@@ -808,43 +815,27 @@ class PipelineMonitorService:
         return nextflow_trace.map_nf_status(nf_status)
 
     @staticmethod
-    async def get_run_logs(
-        session: AsyncSession,
-        run_id: int,
-        process_name: str,
-        force_pod_logs: bool = False,
-    ) -> dict:
-        """Get stdout/stderr for a run looked up by ID alone.
-
-        Callers that answer a user must first authorize the run in the caller's
-        Organization and use ``logs_for_run``; this lookup does not check ownership.
-        """
-        run_result = await session.execute(select(PipelineRun).where(PipelineRun.id == run_id))
-        run = run_result.scalar_one_or_none()
-        if run is None:
-            return {"stdout": "", "stderr": ""}
-        return await PipelineMonitorService.logs_for_run(session, run, process_name, force_pod_logs=force_pod_logs)
-
-    @staticmethod
     async def logs_for_run(
         session: AsyncSession,
         run: PipelineRun,
         process_name: str,
         force_pod_logs: bool = False,
     ) -> dict:
-        """Get stdout/stderr for a specific process or K8s job of an authorized run."""
+        """Get stdout/stderr for a specific process or K8s job of a run the caller may see.
+
+        The caller authorizes the run in its Organization first. A run whose recorded Job is
+        conflicting or invalid gets the empty answer, with no cluster or storage call.
+        """
         run_id = run.id
         if run.compute_job_ref:
+            job = recorded_job(run)
+            if job is None:
+                return {"stdout": "", "stderr": ""}
             if run.custom_pipeline_version_id is not None:
-                return await PipelineMonitorService._get_custom_run_logs(run, force_pod_logs=force_pod_logs)
-
-            stdout = ""
-            try:
-                compute_adapter = get_compute_adapter()
-                stdout = await compute_adapter.get_job_logs(run.compute_job_ref)
-            except Exception as e:
-                logger.warning("Failed to read K8s logs for run %d: %s", run_id, e)
-            return {"stdout": stdout, "stderr": ""}
+                return await PipelineMonitorService._get_custom_run_logs(
+                    session, run, job, force_pod_logs=force_pod_logs
+                )
+            return {"stdout": await _safe_pod_logs(job), "stderr": ""}
 
         # Nextflow process-based log retrieval
         result = await session.execute(
@@ -869,31 +860,34 @@ class PipelineMonitorService:
         return {"stdout": stdout, "stderr": stderr}
 
     @staticmethod
-    async def _get_custom_run_logs(run: PipelineRun, force_pod_logs: bool = False) -> dict:
+    async def _get_custom_run_logs(
+        session: AsyncSession, run: PipelineRun, job: RecordedJob, force_pod_logs: bool = False
+    ) -> dict:
         """Log retrieval for custom pipeline runs.
 
         Returns pod logs when no log_file_path is configured. Otherwise returns
         pod logs with a `custom_log_pending` flag while running, and the custom
         log file (with `pod_logs_available` flag) once the run has completed.
         `force_pod_logs=True` overrides the custom file selection so callers can
-        explicitly request the system pod logs.
+        explicitly request the system pod logs. The saved file is read only when
+        it is this run's own, at the version's configured log path.
         """
         version = run.custom_pipeline_version
         log_file_path = version.log_file_path if version else None
 
         if not log_file_path:
-            return {"stdout": await _safe_pod_logs(run.compute_job_ref, run.id), "stderr": ""}
+            return {"stdout": await _safe_pod_logs(job), "stderr": ""}
 
         if force_pod_logs:
             return {
-                "stdout": await _safe_pod_logs(run.compute_job_ref, run.id),
+                "stdout": await _safe_pod_logs(job),
                 "stderr": "",
                 "log_source": "pod",
             }
 
         if run.status in ("running", "pending"):
             return {
-                "stdout": await _safe_pod_logs(run.compute_job_ref, run.id),
+                "stdout": await _safe_pod_logs(job),
                 "stderr": "",
                 "log_source": "pod",
                 "custom_log_pending": True,
@@ -901,43 +895,36 @@ class PipelineMonitorService:
 
         custom_log_uri = (run.output_files_json or {}).get("custom_log_path")
         if custom_log_uri:
-            content = await _read_gcs_text(custom_log_uri)
-            if content is not None:
+            saved = await read_custom_artifact(session, run, custom_log_uri, ArtifactRole.LOG)
+            if saved.usable:
                 return {
-                    "stdout": content,
+                    "stdout": saved.text or "",
                     "stderr": "",
                     "log_source": "custom_file",
                     "pod_logs_available": True,
                 }
 
         return {
-            "stdout": await _safe_pod_logs(run.compute_job_ref, run.id),
+            "stdout": await _safe_pod_logs(job),
             "stderr": "",
             "log_source": "pod",
             "custom_log_missing": True,
         }
 
     @staticmethod
-    async def get_run_report(session: AsyncSession, run_id: int) -> str:
-        """Read the report of a run looked up by ID alone (no ownership check).
-
-        Callers that answer a user authorize the run first and use ``report_for_run``.
+    async def report_for_run(session: AsyncSession, run: PipelineRun) -> str:
+        """Read the report of a run the caller may see.
 
         For Nextflow runs this returns the HTML report from the compute
         adapter. For custom pipeline runs this returns the report artifact
-        (HTML or markdown) registered during output collection.
+        (HTML or markdown) registered during output collection, read only when
+        it is this run's own.
         """
-        run_result = await session.execute(select(PipelineRun).where(PipelineRun.id == run_id))
-        run = run_result.scalar_one_or_none()
-        if run is None:
-            return ""
-        return await PipelineMonitorService.report_for_run(run)
-
-    @staticmethod
-    async def report_for_run(run: PipelineRun) -> str:
-        """Read the report of a run the caller is already authorized to see."""
         run_id = run.id
         if not run.compute_job_ref:
+            return ""
+        job = recorded_job(run)
+        if job is None:
             return ""
 
         if run.custom_pipeline_version_id is not None:
@@ -945,20 +932,24 @@ class PipelineMonitorService:
             report_uri = output_meta.get("report_path")
             if not report_uri:
                 return ""
-            content = await _read_gcs_text(report_uri)
+            report_format = output_meta.get("report_format")
+            saved = await read_custom_artifact(
+                session, run, report_uri, ArtifactRole.REPORT, report_format=report_format
+            )
+            content = saved.text if saved.usable else ""
             # Markdown is rendered as Markdown, not inside the iframe, so the
             # HTML transforms would only add visible script source. A missing
             # format is a legacy HTML report, matching the frontend.
-            if output_meta.get("report_format") == "md":
+            if report_format == "md":
                 return content or ""
             return _prepare_report_for_iframe(content or "")
 
         try:
             compute_adapter = get_compute_adapter()
-            report = await compute_adapter.get_job_report(run.compute_job_ref)
+            report = await compute_adapter.get_job_report(job.job)
             return _prepare_report_for_iframe(report)
         except Exception as e:
-            logger.warning("Failed to read report for run %d: %s", run_id, e)
+            logger.warning("Failed to read report for run %d (error_type=%s)", run_id, type(e).__name__)
             return ""
 
 
@@ -983,18 +974,14 @@ def _find_custom_report(collected: list[StoredObject]) -> tuple[str | None, str 
 
 
 def _find_custom_log(collected: list[StoredObject], log_file_path: str) -> str | None:
-    """Find a custom log artifact whose GCS URI ends with the configured log path.
+    """Find a custom log artifact whose storage URI ends with the configured log path.
 
     `log_file_path` is the path inside the pod (e.g. `/outputs/analysis.log`);
-    collected GCS URIs end with the same suffix relative to the outputs root.
+    collected URIs end with the same suffix relative to the outputs root.
     """
-    relative = log_file_path
-    if relative.startswith("/outputs/"):
-        relative = relative[len("/outputs/") :]
-    relative = relative.lstrip("/")
-    if not relative:
+    needle = custom_log_suffix(log_file_path)
+    if needle is None:
         return None
-    needle = "/" + relative
     for f in collected:
         uri = f.storage_uri or ""
         if uri.endswith(needle):
@@ -1002,33 +989,13 @@ def _find_custom_log(collected: list[StoredObject], log_file_path: str) -> str |
     return None
 
 
-async def _read_gcs_text(gcs_uri: str) -> str | None:
-    """Download a storage object as text via the storage adapter.
-
-    Returns None if the object is missing or unreadable. Routing through the
-    adapter offloads the blocking SDK call to a worker thread (fixing the
-    event-loop stall the inline ``download_as_text`` previously caused).
-    """
-    if "://" not in gcs_uri:
-        return None
-    try:
-        return await get_storage_adapter().read_text(gcs_uri)
-    except StorageObjectNotFound:
-        return None
-    except Exception as e:
-        logger.warning("Failed to read storage object %s: %s", gcs_uri, e)
-        return None
-
-
-async def _safe_pod_logs(job_ref: str | None, run_id: int) -> str:
+async def _safe_pod_logs(job: RecordedJob) -> str:
     """Fetch job logs via the compute adapter, returning empty string on error."""
-    if not job_ref:
-        return ""
     try:
         compute_adapter = get_compute_adapter()
-        return await compute_adapter.get_job_logs(job_ref)
+        return await compute_adapter.get_job_logs(job.job, **job.adapter_identity())
     except Exception as e:
-        logger.warning("Failed to read K8s logs for run %d: %s", run_id, e)
+        logger.warning("Failed to read K8s logs for run %d (error_type=%s)", job.run_id, type(e).__name__)
         return ""
 
 

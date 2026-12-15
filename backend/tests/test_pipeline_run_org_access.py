@@ -74,13 +74,13 @@ async def world(session, admin_user):
     await session.flush()
 
     run = await _run(
-        session, org_id, mine, compute_job_ref="default/bioaf-rnaseq-1-1700000000", parameters_json={"genome": "GRCh38"}
+        session, org_id, mine, compute_job_ref="bioaf-pipeline-1-1700000000", parameters_json={"genome": "GRCh38"}
     )
     foreign_run = await _run(
         session,
         other_org.id,
         theirs,
-        compute_job_ref="default/bioaf-rnaseq-2-1700000001",
+        compute_job_ref="bioaf-pipeline-2-1700000001",
         parameters_json={"genome": "foreign-secret-genome"},
         output_files_json={"report_path": "gs://foreign/report.html"},
     )

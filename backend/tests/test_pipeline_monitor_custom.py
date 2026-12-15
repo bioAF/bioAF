@@ -16,6 +16,7 @@ import pytest_asyncio
 from sqlalchemy import select
 
 from app.adapters.models import StoredObject
+from app.adapters.storage.retained_text import RetainedOutcome, RetainedText
 from app.models.custom_pipeline import CustomPipeline
 from app.models.custom_pipeline_version import CustomPipelineVersion
 from app.models.environment import Environment
@@ -113,6 +114,22 @@ async def _make_custom_run(
     await session.flush()
     await session.commit()
     return run, version
+
+
+async def _loaded(session, run):
+    """The run as a route loads it, with its Custom Pipeline version."""
+    return (await session.execute(select(PipelineRun).where(PipelineRun.id == run.id))).scalar_one()
+
+
+async def _in_run_folder(session, run, relative: str) -> str:
+    """A URI inside the run's own output folder (the results bucket is configured for the test)."""
+    from app.adapters.registry import get_storage_adapter
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.services.run_output_location_service import RunOutputLocationService
+
+    await PlatformConfigService.set(session, "results_bucket_name", "bioaf-results-monitor")
+    outdir = await RunOutputLocationService.authorized_uri(session, run, get_storage_adapter())
+    return f"{outdir}/{relative}"
 
 
 # --- Helper unit tests ---
@@ -423,7 +440,7 @@ async def test_get_run_logs_no_log_file_returns_pod_logs(session, admin_user, en
     mock_compute.get_job_logs.return_value = "pod stdout content"
 
     with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=mock_compute):
-        result = await PipelineMonitorService.get_run_logs(session, run.id, "")
+        result = await PipelineMonitorService.logs_for_run(session, await _loaded(session, run), "")
 
     assert result["stdout"] == "pod stdout content"
     assert result["stderr"] == ""
@@ -442,7 +459,7 @@ async def test_get_run_logs_running_returns_pod_with_pending_flag(session, admin
     mock_compute.get_job_logs.return_value = "live pod stdout"
 
     with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=mock_compute):
-        result = await PipelineMonitorService.get_run_logs(session, run.id, "")
+        result = await PipelineMonitorService.logs_for_run(session, await _loaded(session, run), "")
 
     assert result["stdout"] == "live pod stdout"
     assert result["log_source"] == "pod"
@@ -457,15 +474,15 @@ async def test_get_run_logs_completed_returns_custom_log_file(session, admin_use
     run.completed_at = datetime.now(timezone.utc)
     run.output_files_json = {
         "files": ["analysis.log"],
-        "custom_log_path": "gs://results/exp/1/runs/2/analysis.log",
+        "custom_log_path": await _in_run_folder(session, run, "analysis.log"),
     }
     await session.commit()
 
     with patch(
-        "app.services.pipeline_monitor_service._read_gcs_text",
-        new=AsyncMock(return_value="custom log file body"),
+        "app.services.pipeline_run_artifacts.read_retained_text",
+        new=AsyncMock(return_value=RetainedText(RetainedOutcome.FOUND, text="custom log file body")),
     ):
-        result = await PipelineMonitorService.get_run_logs(session, run.id, "")
+        result = await PipelineMonitorService.logs_for_run(session, await _loaded(session, run), "")
 
     assert result["stdout"] == "custom log file body"
     assert result["log_source"] == "custom_file"
@@ -488,7 +505,7 @@ async def test_get_run_logs_completed_missing_custom_log_falls_back(session, adm
     with (
         patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=mock_compute),
     ):
-        result = await PipelineMonitorService.get_run_logs(session, run.id, "")
+        result = await PipelineMonitorService.logs_for_run(session, await _loaded(session, run), "")
 
     assert result["stdout"] == "pod fallback stdout"
     assert result["log_source"] == "pod"
@@ -503,7 +520,7 @@ async def test_get_run_logs_completed_gcs_read_failure_falls_back(session, admin
     run.completed_at = datetime.now(timezone.utc)
     run.output_files_json = {
         "files": ["analysis.log"],
-        "custom_log_path": "gs://results/exp/1/runs/2/analysis.log",
+        "custom_log_path": await _in_run_folder(session, run, "analysis.log"),
     }
     await session.commit()
 
@@ -512,12 +529,12 @@ async def test_get_run_logs_completed_gcs_read_failure_falls_back(session, admin
 
     with (
         patch(
-            "app.services.pipeline_monitor_service._read_gcs_text",
-            new=AsyncMock(return_value=None),
+            "app.services.pipeline_run_artifacts.read_retained_text",
+            new=AsyncMock(return_value=RetainedText(RetainedOutcome.UNAVAILABLE)),
         ),
         patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=mock_compute),
     ):
-        result = await PipelineMonitorService.get_run_logs(session, run.id, "")
+        result = await PipelineMonitorService.logs_for_run(session, await _loaded(session, run), "")
 
     assert result["stdout"] == "pod fallback stdout"
     assert result["log_source"] == "pod"
@@ -535,13 +552,15 @@ _HTML_REPORT = (
 
 async def _deliver_custom_report(session, admin_user, env_version, output_files: dict, content: str) -> str:
     run, _ = await _make_custom_run(session, admin_user, env_version)
-    run.output_files_json = output_files
+    # The stored report path is the run's own: its output folder plus the name given here.
+    relative = output_files["report_path"].split("/r/", 1)[1]
+    run.output_files_json = {**output_files, "report_path": await _in_run_folder(session, run, relative)}
     await session.commit()
     with patch(
-        "app.services.pipeline_monitor_service._read_gcs_text",
-        AsyncMock(return_value=content),
+        "app.services.pipeline_run_artifacts.read_retained_text",
+        AsyncMock(return_value=RetainedText(RetainedOutcome.FOUND, text=content)),
     ):
-        return await PipelineMonitorService.get_run_report(session, run.id)
+        return await PipelineMonitorService.report_for_run(session, await _loaded(session, run))
 
 
 @pytest.mark.asyncio

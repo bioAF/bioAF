@@ -1,48 +1,50 @@
-"""Parity tests for pipeline_monitor_service._read_gcs_text after it was routed
-through the storage adapter (Phase 3).
+"""Parity tests for the Custom Pipeline file read the monitor serves logs and reports from.
 
-Behavior contract preserved: returns the object text on success, None for a
-non-gs URI, None when the object is missing, and None on any other error.
+The read goes through the storage adapter, bounded (``read_current`` with a byte limit) rather than
+an unbounded ``read_text``. Behavior contract preserved: the object's text on success, nothing for a
+URI that is not a storage object (without calling the adapter), nothing when the object is missing,
+and nothing on any other error. Ownership of the URI is checked before this read
+(test_pipeline_run_artifact_access.py).
 """
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
-from app.adapters.models import StorageObjectNotFound
-from app.services import pipeline_monitor_service
-from app.services.pipeline_monitor_service import _read_gcs_text
+from app.adapters.models import CurrentObject, StorageObjectNotFound
+from app.adapters.storage.retained_text import DIAGNOSTIC_MAX_BYTES, RetainedOutcome, read_retained_text
 
 
 @pytest.mark.asyncio
 async def test_returns_text_via_adapter():
     adapter = AsyncMock()
-    adapter.read_text.return_value = "log contents"
-    with patch.object(pipeline_monitor_service, "get_storage_adapter", return_value=adapter):
-        result = await _read_gcs_text("gs://bucket/path/log.txt")
-    assert result == "log contents"
-    adapter.read_text.assert_awaited_once_with("gs://bucket/path/log.txt")
+    adapter.read_current.return_value = CurrentObject(
+        uri="gs://bucket/path/log.txt", data=b"log contents", condition="generation:1"
+    )
+    result = await read_retained_text(adapter, "gs://bucket/path/log.txt")
+    assert (result.outcome, result.text) == (RetainedOutcome.FOUND, "log contents")
+    adapter.read_current.assert_awaited_once_with("gs://bucket/path/log.txt", max_bytes=DIAGNOSTIC_MAX_BYTES)
 
 
 @pytest.mark.asyncio
-async def test_non_gs_uri_returns_none_without_calling_adapter():
+async def test_non_object_uri_returns_nothing_without_calling_adapter():
     adapter = AsyncMock()
-    with patch.object(pipeline_monitor_service, "get_storage_adapter", return_value=adapter):
-        assert await _read_gcs_text("/local/path") is None
-    adapter.read_text.assert_not_called()
+    result = await read_retained_text(adapter, "/local/path")
+    assert result.text is None
+    adapter.read_current.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_missing_object_returns_none():
+async def test_missing_object_returns_nothing():
     adapter = AsyncMock()
-    adapter.read_text.side_effect = StorageObjectNotFound("gs://b/x")
-    with patch.object(pipeline_monitor_service, "get_storage_adapter", return_value=adapter):
-        assert await _read_gcs_text("gs://b/x") is None
+    adapter.read_current.side_effect = StorageObjectNotFound("gs://b/x")
+    result = await read_retained_text(adapter, "gs://b/x")
+    assert (result.outcome, result.text) == (RetainedOutcome.ABSENT, None)
 
 
 @pytest.mark.asyncio
-async def test_other_error_returns_none():
+async def test_other_error_returns_nothing():
     adapter = AsyncMock()
-    adapter.read_text.side_effect = RuntimeError("boom")
-    with patch.object(pipeline_monitor_service, "get_storage_adapter", return_value=adapter):
-        assert await _read_gcs_text("gs://b/x") is None
+    adapter.read_current.side_effect = RuntimeError("boom")
+    result = await read_retained_text(adapter, "gs://b/x")
+    assert (result.outcome, result.text) == (RetainedOutcome.UNAVAILABLE, None)

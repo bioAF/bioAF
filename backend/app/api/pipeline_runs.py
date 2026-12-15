@@ -318,7 +318,7 @@ async def get_run_report(
     session: AsyncSession = Depends(get_session),
 ):
     run = await PipelineRunService.get_run(session, run_id, int(current_user["org_id"]))
-    report = "" if run is None else await PipelineMonitorService.report_for_run(run)
+    report = "" if run is None else await PipelineMonitorService.report_for_run(session, run)
     return PlainTextResponse(report, media_type="text/html")
 
 
