@@ -341,12 +341,15 @@ class PipelineOutputService:
         from app.adapters.registry import get_storage_adapter
         from app.platform.platform_config_service import PlatformConfigService
         from app.platform.run_diagnostics_layout import raw_bucket_from_config, report_key, trace_key
-        from app.services.pipeline_run_artifacts import diagnostics_attributable, recorded_job
+        from app.services.pipeline_run_artifacts import artifact_evidence, recorded_job
 
         # The keys Nextflow was told to write, under the run's agreeing recorded Job; a conflicting
         # or invalid record registers nothing.
         job = recorded_job(run)
-        if job is None or not await diagnostics_attributable(session, run, job):
+        if job is None:
+            return []
+        evidence = await artifact_evidence(session, run, job)
+        if not (evidence.report.allowed or evidence.trace.allowed):
             return []
 
         # One RAW source for launch, capture, reads and registration: the installation's setting,
@@ -359,20 +362,49 @@ class PipelineOutputService:
         report_uri = adapter.build_uri(raw_bucket, report_key(job.job))
         trace_uri = adapter.build_uri(raw_bucket, trace_key(job.job))
 
-        metadata_files = [
-            {
-                "filename": "report.html",
-                "gcs_uri": report_uri,
-                "artifact_type": "pipeline_report",
-                "file_type": "report",
-            },
-            {
-                "filename": "trace.tsv",
-                "gcs_uri": trace_uri,
-                "artifact_type": "pipeline_trace",
-                "file_type": "count_matrix",
-            },
+        candidates = [
+            (
+                evidence.report,
+                {
+                    "filename": "report.html",
+                    "gcs_uri": report_uri,
+                    "artifact_type": "pipeline_report",
+                    "file_type": "report",
+                },
+            ),
+            (
+                evidence.trace,
+                {
+                    "filename": "trace.tsv",
+                    "gcs_uri": trace_uri,
+                    "artifact_type": "pipeline_trace",
+                    "file_type": "count_matrix",
+                },
+            ),
         ]
+        # Only this launch's objects: refused ones are skipped, and where the capture recorded an
+        # exact version the object at the key must still be that version.
+        metadata_files = []
+        for choice, meta in candidates:
+            if not choice.allowed:
+                continue
+            if choice.exact is not None:
+                try:
+                    current = await adapter.object_identity(meta["gcs_uri"])
+                except Exception as exc:
+                    logger.warning(
+                        "Run %d %s not registered: its version was not checked (error_type=%s)",
+                        run.id,
+                        meta["filename"],
+                        type(exc).__name__,
+                    )
+                    continue
+                if current.version != choice.exact.version:
+                    logger.warning("Run %d %s is another launch's version; not registered", run.id, meta["filename"])
+                    continue
+            metadata_files.append(meta)
+        if not metadata_files:
+            return []
 
         # Already registered for this run (by source or canonical URI); ambiguous legacy rows are left alone.
         uris = [f["gcs_uri"] for f in metadata_files]

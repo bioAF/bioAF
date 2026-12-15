@@ -21,7 +21,7 @@ from app.services.pipeline_run_artifacts import (
     ArtifactRole,
     RecordedJob,
     custom_log_relative,
-    diagnostics_attributable,
+    artifact_evidence,
     read_custom_artifact,
     recorded_job,
     relative_key,
@@ -390,13 +390,15 @@ class PipelineMonitorService:
         """
         # Polled under the run's recorded identity: a Job of another launch under the same name is
         # refused by the adapter and changes nothing here.
+        # A run whose recorded Job fields disagree is still polled by its compute_job_ref, as before,
+        # so it cannot stay running forever; every diagnostic read for it stays refused.
         job = recorded_job(run)
-        if job is None:
-            logger.warning("Run %d has no usable recorded Job; its status is not polled", run.id)
-            return
         try:
             compute_adapter = get_compute_adapter()
-            status_result = await compute_adapter.get_job_status(job.job, **job.adapter_identity())
+            if job is None:
+                status_result = await compute_adapter.get_job_status(job_id)
+            else:
+                status_result = await compute_adapter.get_job_status(job.job, **job.adapter_identity())
         except Exception as e:
             logger.warning("Failed to get K8s job status for run %d (error_type=%s)", run.id, type(e).__name__)
             return
@@ -597,10 +599,15 @@ class PipelineMonitorService:
         or invalid record reads no trace.
         """
         job = recorded_job(run)
-        if job is None or not await diagnostics_attributable(session, run, job):
+        if job is None:
+            return
+        choice = (await artifact_evidence(session, run, job)).trace
+        if not choice.allowed:
             return
         try:
-            progress = await compute_adapter.get_job_progress(job.job)
+            progress = await compute_adapter.get_job_progress(
+                job.job, **({"expected": choice.exact} if choice.exact is not None else {})
+            )
         except Exception as e:
             logger.warning("Failed to get job progress for run %d (error_type=%s)", run.id, type(e).__name__)
             return
@@ -1015,11 +1022,14 @@ class PipelineMonitorService:
                 return content or ""
             return _prepare_report_for_iframe(content or "")
 
-        if not await diagnostics_attributable(session, run, job):
+        choice = (await artifact_evidence(session, run, job)).report
+        if not choice.allowed:
             return ""
         try:
             compute_adapter = get_compute_adapter()
-            report = await compute_adapter.get_job_report(job.job)
+            report = await compute_adapter.get_job_report(
+                job.job, **({"expected": choice.exact} if choice.exact is not None else {})
+            )
             return _prepare_report_for_iframe(report)
         except Exception as e:
             logger.warning("Failed to read report for run %d (error_type=%s)", run_id, type(e).__name__)

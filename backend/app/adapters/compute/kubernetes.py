@@ -75,7 +75,9 @@ from app.adapters.models import (
     JobSubmitResult,
     NodePoolMetrics,
     NodePoolStatus,
+    ObjectIdentity,
     ProcessInfo,
+    StorageObjectNotFound,
     TerminationReason,
     to_job_state,
     QuotaMetric,
@@ -487,10 +489,13 @@ class KubernetesComputeProvider(ComputeProvider):
     async def get_cost_estimate(self, job_spec: dict) -> CostEstimate:
         return CostEstimate(**self._cost_estimate_dict(job_spec))
 
-    async def get_job_report(self, job_id: str) -> str:
-        """Read the Nextflow HTML report from the RAW store."""
+    async def get_job_report(self, job_id: str, *, expected: ObjectIdentity | None = None) -> str:
+        """Read the Nextflow HTML report from the RAW store (exactly ``expected`` when given)."""
         if self.is_local:
             return ""
+        if expected is not None:
+            exact = await self._read_exact(expected)
+            return exact if exact is not None else ""
         return await self._read_gcs_report(job_id)
 
     async def persist_job_logs(
@@ -501,8 +506,11 @@ class KubernetesComputeProvider(ComputeProvider):
             return False
         return await self._k8s_persist_job_logs(job_id, run_id=run_id, namespace=namespace, job_uid=job_uid)
 
-    async def get_job_progress(self, job_id: str) -> JobProgress:
-        d = await self._local_get_job_progress(job_id) if self.is_local else await self._k8s_get_job_progress(job_id)
+    async def get_job_progress(self, job_id: str, *, expected: ObjectIdentity | None = None) -> JobProgress:
+        if self.is_local:
+            d = await self._local_get_job_progress(job_id)
+        else:
+            d = await self._k8s_get_job_progress(job_id, expected=expected)
         return _job_progress_from_dict(d)
 
     async def get_connection_command(self, job_id: str) -> str:
@@ -2273,9 +2281,36 @@ class KubernetesComputeProvider(ComputeProvider):
         # Job name can never be shown it (review finding 1).
         live_uid = head[2]
         metadata = {"bioaf-job-uid": live_uid, "bioaf-run-id": str(run_id)} if run_id is not None and live_uid else None
+        if metadata is not None:
+            # The report and trace Nextflow wrote for this launch (it wrote them before the pod
+            # ended), so later reads serve exactly those versions or refuse (follow-up finding 1).
+            metadata.update(await self._artifact_versions(job_id))
         outcome = await save_retained_text(get_storage_adapter(), uri, logs.encode("utf-8"), metadata=metadata)
         logger.info("Pipeline log capture for job %s: %s", job_id, outcome.value)
         return outcome.retained
+
+    async def _artifact_versions(self, job_id: str) -> dict[str, str]:
+        """``bioaf-{report,trace}-version`` / ``-size`` for the objects now at this Job's keys;
+        ``absent`` when there is none. An object that cannot be checked records nothing for it."""
+        from app.adapters.registry import get_storage_adapter
+
+        storage = get_storage_adapter()
+        recorded: dict[str, str] = {}
+        for name, key_for in (("report", report_key), ("trace", trace_key)):
+            uri = self._raw_uri(key_for(job_id))
+            if uri is None:
+                continue
+            try:
+                identity = await storage.object_identity(uri)
+            except StorageObjectNotFound:
+                recorded[f"bioaf-{name}-version"] = "absent"
+                continue
+            except Exception as exc:
+                logger.warning("The %s for job %s was not checked (error_type=%s)", name, job_id, type(exc).__name__)
+                continue
+            recorded[f"bioaf-{name}-version"] = identity.version
+            recorded[f"bioaf-{name}-size"] = str(identity.size_bytes)
+        return recorded
 
     async def _read_saved_log(self, job_id: str, run_id: int | None, job_uid: str | None) -> str | None:
         """The saved head pod log when it is readable and belongs to this launch, else None.
@@ -2410,17 +2445,38 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.warning("Could not read Cloud Logging for job %s (error_type=%s)", job_id, type(exc).__name__)
             return None
 
-    async def _k8s_get_job_progress(self, job_id: str) -> dict:
+    async def _k8s_get_job_progress(self, job_id: str, *, expected: ObjectIdentity | None = None) -> dict:
         """Read the Nextflow trace from the RAW store and return normalized progress.
 
         Nextflow writes the trace when the run ends, so this only has data after completion or
-        failure. Only a complete, decodable trace is parsed; anything else is no progress, never a
-        partial one.
+        failure. Only a complete, decodable trace is parsed (exactly ``expected`` when given);
+        anything else is no progress, never a partial one.
         """
+        if expected is not None:
+            text = await self._read_exact(expected, strict=True)
+            if not text:
+                return {"percent_complete": 0.0, "processes": []}
+            return self._parse_trace_to_progress(text)
         trace = await self._read_retained(trace_key, job_id, strict=True)
         if trace.outcome is not RetainedOutcome.FOUND or trace.text is None:
             return {"percent_complete": 0.0, "processes": []}
         return self._parse_trace_to_progress(trace.text)
+
+    async def _read_exact(self, expected: ObjectIdentity, *, strict: bool = False) -> str | None:
+        """Exactly the recorded version of a retained artifact as text, or None (replaced, absent,
+        refused or not text). Never a different version under the same name."""
+        from app.adapters.registry import get_storage_adapter
+        from app.adapters.storage import retained_text
+
+        try:
+            data = await get_storage_adapter().read_version(expected, max_bytes=retained_text.DIAGNOSTIC_MAX_BYTES)
+        except Exception as exc:
+            logger.warning("Recorded diagnostic version not read (error_type=%s)", type(exc).__name__)
+            return None
+        try:
+            return data.decode("utf-8", errors="strict" if strict else "replace")
+        except UnicodeDecodeError:
+            return None
 
     @staticmethod
     def _parse_trace_to_progress(content: str) -> dict:

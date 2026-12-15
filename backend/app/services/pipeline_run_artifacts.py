@@ -23,7 +23,7 @@ from enum import Enum
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.models import StorageObjectNotFound
+from app.adapters.models import ObjectIdentity, StorageObjectNotFound
 from app.adapters.registry import get_storage_adapter
 from app.adapters.storage.retained_text import RetainedOutcome, RetainedText, read_retained_text
 from app.exceptions import ConnectionTargetInvalidError
@@ -70,19 +70,60 @@ def recorded_job(run: PipelineRun) -> RecordedJob | None:
     return RecordedJob(job=job, namespace=namespace, run_id=run.id, job_uid=uid)
 
 
-async def diagnostics_attributable(session: AsyncSession, run: PipelineRun, job: RecordedJob) -> bool:
-    """Whether the Nextflow report and trace at ``job``'s keys can be attributed to this run.
+@dataclass(frozen=True)
+class ArtifactChoice:
+    """Which object a Nextflow report or trace read may use for this run."""
 
-    Nextflow writes them under the Job name alone, so they are refused when there is evidence that
-    another launch used the same name: another run records it, or the saved head pod log at that
-    name belongs to another launch (``saved_log_belongs``). That evidence is durable (database and
-    storage), so the refusal holds after a restart. No evidence of a collision reads as before.
+    allowed: bool
+    # The exact version this launch's capture recorded; None means "the current object" (no
+    # recorded evidence, and no collision evident: owner decision, 2026-12-14).
+    exact: ObjectIdentity | None = None
+
+
+@dataclass(frozen=True)
+class ArtifactEvidence:
+    report: ArtifactChoice
+    trace: ArtifactChoice
+
+
+_REFUSED = ArtifactChoice(allowed=False)
+_CURRENT = ArtifactChoice(allowed=True)
+
+
+def _choice_from(metadata: dict, name: str, uri: str) -> ArtifactChoice:
+    version = metadata.get(f"bioaf-{name}-version")
+    if version is None:
+        return _CURRENT  # captured before versions were recorded
+    if version == "absent":
+        return _REFUSED  # nothing was there for this launch: anything there now is another's
+    size = metadata.get(f"bioaf-{name}-size", "")
+    if not size.isdigit():
+        return _REFUSED
+    return ArtifactChoice(allowed=True, exact=ObjectIdentity(uri=uri, size_bytes=int(size), version=version))
+
+
+async def artifact_evidence(session: AsyncSession, run: PipelineRun, job: RecordedJob) -> ArtifactEvidence:
+    """What the run's Nextflow report and trace reads (and their registration) may use.
+
+    Nextflow writes them under the Job name alone. The capture at the end of this launch records the
+    exact versions it saw in the saved log's metadata; when that record exists, exactly those
+    versions are used (``absent`` means none is this run's). Without a record, the current objects
+    are used unless a collision is evident: another run records the same Job name, or the saved log
+    at that name belongs to another launch. A lookup that cannot answer refuses (fail closed). The
+    evidence is durable (database and storage), so the decision holds after a restart.
     """
     from sqlalchemy import func, or_, select
 
     from app.platform.platform_config_service import PlatformConfigService
-    from app.platform.run_diagnostics_layout import pipeline_log_key, raw_bucket_from_config, saved_log_belongs
+    from app.platform.run_diagnostics_layout import (
+        pipeline_log_key,
+        raw_bucket_from_config,
+        report_key,
+        saved_log_belongs,
+        trace_key,
+    )
 
+    refused = ArtifactEvidence(_REFUSED, _REFUSED)
     others = await session.execute(
         select(func.count())
         .select_from(PipelineRun)
@@ -99,17 +140,17 @@ async def diagnostics_attributable(session: AsyncSession, run: PipelineRun, job:
         logger.warning(
             "Job name %s is recorded by another run as well as run %s; report and trace refused", job.job, run.id
         )
-        return False
+        return refused
 
     raw_bucket = raw_bucket_from_config(await PlatformConfigService.get_many(session, ["raw_bucket_name"]))
     if raw_bucket is None:
-        return True
+        return ArtifactEvidence(_CURRENT, _CURRENT)
     storage = get_storage_adapter()
     saved_log_uri = storage.build_uri(raw_bucket, pipeline_log_key(job.job))
     try:
         observed = await storage.inspect_object(saved_log_uri)
     except StorageObjectNotFound:
-        return True
+        return ArtifactEvidence(_CURRENT, _CURRENT)
     except Exception as exc:
         # Unknown is not "no collision": a lookup that cannot answer refuses, so a transient error
         # never permits a read that would otherwise be refused (follow-up review finding 1).
@@ -118,11 +159,15 @@ async def diagnostics_attributable(session: AsyncSession, run: PipelineRun, job:
             run.id,
             type(exc).__name__,
         )
-        return False
-    if not saved_log_belongs(observed.metadata, run.id, job.job_uid):
+        return refused
+    metadata = dict(observed.metadata or {})
+    if not saved_log_belongs(metadata, run.id, job.job_uid):
         logger.warning("Job name %s was used by another launch than run %s; report and trace refused", job.job, run.id)
-        return False
-    return True
+        return refused
+    return ArtifactEvidence(
+        report=_choice_from(metadata, "report", storage.build_uri(raw_bucket, report_key(job.job))),
+        trace=_choice_from(metadata, "trace", storage.build_uri(raw_bucket, trace_key(job.job))),
+    )
 
 
 class ArtifactRole(str, Enum):

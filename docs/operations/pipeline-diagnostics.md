@@ -52,10 +52,20 @@ Launches from this release also record the Job's Kubernetes UID with the run, an
 records the UID and run it came from. A run with a recorded UID reads only its own launch's saved log,
 so a later run that reuses an earlier run's number and Job name never shows the earlier log (the
 earlier object is kept). Runs launched before this release read a saved log of their own run number,
-or one saved before launches were recorded. The Nextflow report and trace carry no launch record, so
-they (and their registration as Files) are refused when another run records the same Job name or the
-saved log at that name belongs to another launch; the backend log says `Job name <job> ...; report
-and trace refused`.
+or one saved before launches were recorded.
+
+The Nextflow report and trace carry no launch record of their own. When the log is saved at the end
+of a run, bioAF also records the exact versions of the report and trace it finds (or that there were
+none) with the saved log. From then on the run page, progress and File registration use exactly
+those versions; a report or trace that appears or changes later is another launch's and is not
+shown. A run with no such record shows the current report and trace unless a collision is evident:
+another run records the same Job name, or the saved log at that name belongs to another launch, or
+that check cannot be completed. The backend log then says `... report and trace refused`.
+
+Status polling and cancellation also use the recorded launch: a Job of another launch under the same
+name is never reported as this run's or deleted (the delete carries the Job's UID as a
+precondition). A run whose recorded Job fields disagree is still polled by its Job name so it can
+finish, but it is cancelled in bioAF without deleting any Job, and none of its diagnostics are read.
 
 ## When the log is saved, and what can be missing
 

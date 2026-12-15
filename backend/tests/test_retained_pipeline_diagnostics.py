@@ -405,7 +405,12 @@ async def test_the_saved_log_records_its_launch(cloud, mode_adapter_factory, mon
     adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
     assert await adapter.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) is True
     stored = cloud.fake.objects[(RAW, pipeline_log_key(JOB))]
-    assert stored.metadata == {"bioaf-job-uid": JOB_UID, "bioaf-run-id": str(RUN_ID)}
+    assert stored.metadata == {
+        "bioaf-job-uid": JOB_UID,
+        "bioaf-run-id": str(RUN_ID),
+        "bioaf-report-version": "absent",
+        "bioaf-trace-version": "absent",
+    }
 
 
 @pytest.mark.parametrize(
@@ -532,3 +537,31 @@ async def test_status_reports_the_verified_uid_for_a_run_that_has_none_recorded(
     adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
     status = await adapter.get_job_status(JOB, run_id=RUN_ID)
     assert status.provider_details["job_uid"] == JOB_UID
+
+
+# -- the capture records which report and trace are this launch's (follow-up review finding 1) ---
+
+
+async def test_the_capture_records_the_exact_report_and_trace_versions(cloud, mode_adapter_factory, monkeypatch):
+    _seed(cloud, report_key(JOB), REPORT.encode())
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
+    assert await adapter.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) is True
+    meta = cloud.fake.objects[(RAW, pipeline_log_key(JOB))].metadata
+    report = await cloud.storage.object_identity(cloud.storage.build_uri(RAW, report_key(JOB)))
+    assert (meta["bioaf-report-version"], meta["bioaf-report-size"]) == (report.version, str(report.size_bytes))
+    assert meta["bioaf-trace-version"] == "absent"  # Nextflow wrote no trace before this capture
+
+
+async def test_the_adapter_serves_exactly_the_recorded_version(cloud, mode_adapter_factory, monkeypatch):
+    from app.adapters.models import ObjectIdentity
+
+    _seed(cloud, report_key(JOB), REPORT.encode())
+    uri = cloud.storage.build_uri(RAW, report_key(JOB))
+    recorded = await cloud.storage.object_identity(uri)
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
+    assert await adapter.get_job_report(JOB, expected=recorded) == REPORT
+    _seed(cloud, report_key(JOB), b"<html>another launch's report</html>")  # replaced afterwards
+    # A versioned store may still hold the recorded version: exactly it, or nothing; never the new one.
+    assert await adapter.get_job_report(JOB, expected=recorded) in (REPORT, "")
+    other = ObjectIdentity(uri=uri, size_bytes=recorded.size_bytes, version="generation:1")
+    assert await adapter.get_job_report(JOB, expected=other) == ""

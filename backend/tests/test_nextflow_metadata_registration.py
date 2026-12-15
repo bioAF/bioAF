@@ -251,3 +251,82 @@ async def test_a_failed_owner_lookup_refuses_report_trace_and_registration(sessi
         await PipelineMonitorService._populate_progress(session, run, compute)
     compute.get_job_progress.assert_not_awaited()
     assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+# -- reads use the versions the capture recorded (owner decision, 2026-12-14) --------------------
+
+
+async def _capture_evidence(cloud, run_id, report=None, trace=None):
+    """A saved log of this launch recording the report and trace versions it saw."""
+    from app.platform.run_diagnostics_layout import pipeline_log_key
+
+    adapter, fake = cloud
+    meta = {"bioaf-job-uid": "uid-mine", "bioaf-run-id": str(run_id)}
+    for name, key, data in (("report", report_key(JOB), report), ("trace", trace_key(JOB), trace)):
+        if data is None:
+            meta[f"bioaf-{name}-version"] = "absent"
+        else:
+            fake.put(RAW, key, data)
+            ident = await adapter.object_identity(adapter.build_uri(RAW, key))
+            meta[f"bioaf-{name}-version"], meta[f"bioaf-{name}-size"] = ident.version, str(ident.size_bytes)
+    fake.put(RAW, pipeline_log_key(JOB), b"my log", metadata=meta)
+
+
+async def test_a_report_replaced_after_the_capture_is_not_this_runs(session, run, cloud):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.services.pipeline_monitor_service import PipelineMonitorService
+
+    adapter, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    await _capture_evidence(cloud, run.id, report=b"<html>mine</html>", trace=b"task_id\tstatus\n1\tCOMPLETED\n")
+    fake.put(RAW, report_key(JOB), b"<html>another launch</html>")
+    fake.put(RAW, trace_key(JOB), b"task_id\tstatus\n9\tFAILED\n")
+
+    compute = MagicMock()
+    compute.get_job_report = AsyncMock(return_value="")
+    compute.get_job_progress = AsyncMock()
+    with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
+        await PipelineMonitorService.report_for_run(session, run)
+        await PipelineMonitorService._populate_progress(session, run, compute)
+    expected = compute.get_job_report.await_args.kwargs["expected"]
+    assert expected.version != (await adapter.object_identity(adapter.build_uri(RAW, report_key(JOB)))).version
+    assert compute.get_job_progress.await_args.kwargs["expected"] is not None
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+async def test_a_report_absent_at_capture_is_never_this_runs(session, run, cloud):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.services.pipeline_monitor_service import PipelineMonitorService
+
+    _, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    await _capture_evidence(cloud, run.id)
+    fake.put(RAW, report_key(JOB), b"<html>written later by another launch</html>")
+    compute = MagicMock()
+    compute.get_job_report = AsyncMock(return_value="<html>written later</html>")
+    with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
+        assert await PipelineMonitorService.report_for_run(session, run) == ""
+    compute.get_job_report.assert_not_awaited()
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+async def test_the_recorded_versions_are_registered(session, run, cloud):
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    await _capture_evidence(cloud, run.id, report=b"<html>mine</html>", trace=b"task_id\tstatus\n1\tCOMPLETED\n")
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    assert sorted(f.filename for f in files) == ["report.html", "trace.tsv"]
+
+
+async def test_no_evidence_and_no_collision_shows_the_current_report(session, run, cloud):
+    """Owner decision: without recorded versions, the report shows unless a collision is evident."""
+    _, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    fake.put(RAW, report_key(JOB), b"<html>current</html>")
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    assert [f.filename for f in files] == ["report.html"]

@@ -69,10 +69,11 @@ async def test_logs_and_report_are_served_after_cleanup_and_restart(
     monkeypatch,
 ):
     cluster = _Cluster(job=_job(run_label=str(run.id)), pods=[_pod(f"{JOB}-abcde")])
-    live = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
-    assert await capture_run_log(run, live) is True
+    # Nextflow wrote its report and trace before the head pod ended; the capture then records them.
     _seed(cloud, report_key(JOB), REPORT.encode())
     _seed(cloud, trace_key(JOB), TRACE.encode())
+    live = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    assert await capture_run_log(run, live) is True
 
     cluster.pods, cluster.job = [], None  # the Job's TTL removed it
     restarted = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))

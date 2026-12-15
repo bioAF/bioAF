@@ -192,8 +192,12 @@ class ComputeProvider(ABC):
         """Estimate cost for a job spec."""
 
     @abstractmethod
-    async def get_job_progress(self, job_id: str) -> JobProgress:
-        """Get normalized progress for a running job (percent_complete + processes)."""
+    async def get_job_progress(self, job_id: str, *, expected: ObjectIdentity | None = None) -> JobProgress:
+        """Get normalized progress for a running job (percent_complete + processes).
+
+        ``expected`` names the exact retained trace version this launch recorded; a backend then
+        reads exactly that version or reports no progress.
+        """
 
     @abstractmethod
     async def get_connection_command(self, job_id: str) -> str:
@@ -232,7 +236,7 @@ class ComputeProvider(ABC):
         """
         return False
 
-    async def get_job_report(self, job_id: str) -> str:
+    async def get_job_report(self, job_id: str, *, expected: ObjectIdentity | None = None) -> str:
         """Return an HTML run report for a job, or '' if the backend has none.
 
         Gated by the ``job_report`` capability. Backends that produce a report
