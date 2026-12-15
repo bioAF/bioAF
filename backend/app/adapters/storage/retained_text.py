@@ -55,6 +55,8 @@ class RetainedText:
     outcome: RetainedOutcome
     text: str | None = None
     size: int | None = None
+    # The object's custom metadata, from the same version as the text (``read_retained_object``).
+    metadata: dict[str, str] | None = None
 
     @property
     def usable(self) -> bool:
@@ -119,24 +121,88 @@ async def read_retained_text(
     return RetainedText(outcome, text=text, size=len(data))
 
 
-async def save_retained_text(storage, uri: str, data: bytes, *, max_bytes: int = DIAGNOSTIC_MAX_BYTES) -> SaveOutcome:
-    """Publish ``data`` at ``uri`` create-only as ``text/plain``; reconcile an occupied destination.
+async def _read_object(
+    storage, uri: str, max_bytes: int
+) -> tuple[RetainedOutcome, bytes | None, dict[str, str] | None]:
+    """One exact version's bytes and custom metadata (``inspect_object`` then ``read_version``)."""
+    from app.adapters.models import ObjectChanged
 
-    Retried nowhere here: an unconfirmed save is reported, and the caller's existing owner decides
-    whether a later pass may try again.
+    try:
+        observed = await storage.inspect_object(uri)
+        data = await storage.read_version(observed.identity, max_bytes=max_bytes)
+    except StorageObjectNotFound:
+        return RetainedOutcome.ABSENT, None, None
+    except StorageAccessDenied:
+        logger.warning("Retained diagnostic read refused by storage (outcome=denied)")
+        return RetainedOutcome.DENIED, None, None
+    except (ObjectTooLarge, ValueError):
+        logger.warning("Retained diagnostic larger than %d bytes was not read (outcome=over_limit)", max_bytes)
+        return RetainedOutcome.OVER_LIMIT, None, None
+    except ObjectChanged:
+        logger.warning("Retained diagnostic changed while it was read (outcome=unavailable)")
+        return RetainedOutcome.UNAVAILABLE, None, None
+    except Exception as exc:
+        logger.warning("Retained diagnostic read failed (outcome=unavailable, error_type=%s)", type(exc).__name__)
+        return RetainedOutcome.UNAVAILABLE, None, None
+    outcome = RetainedOutcome.EMPTY if not data else RetainedOutcome.FOUND
+    return outcome, data, dict(observed.metadata or {})
+
+
+async def read_retained_object(
+    storage, uri: str | None, *, max_bytes: int = DIAGNOSTIC_MAX_BYTES, strict: bool = False
+) -> RetainedText:
+    """``read_retained_text`` plus the object's custom metadata, both from one exact version.
+
+    The metadata and the version are read together (``inspect_object``); the bytes of exactly that
+    version follow (``read_version``), so the text is never another version's than the metadata.
+    """
+    if not _object_uri(uri):
+        return RetainedText(RetainedOutcome.UNAVAILABLE)
+    outcome, data, metadata = await _read_object(storage, uri, max_bytes)
+    if data is None:
+        return RetainedText(outcome)
+    try:
+        text = data.decode("utf-8", errors="strict" if strict else "replace")
+    except UnicodeDecodeError:
+        return RetainedText(RetainedOutcome.MALFORMED, size=len(data), metadata=metadata)
+    return RetainedText(outcome, text=text, size=len(data), metadata=metadata)
+
+
+async def save_retained_text(
+    storage,
+    uri: str,
+    data: bytes,
+    *,
+    metadata: dict[str, str] | None = None,
+    max_bytes: int = DIAGNOSTIC_MAX_BYTES,
+) -> SaveOutcome:
+    """Publish ``data`` (and ``metadata``) at ``uri`` create-only as ``text/plain``; reconcile an
+    occupied destination.
+
+    The destination is the same save only when it holds exactly these bytes and this metadata; any
+    other object is a conflict and is left untouched. Retried nowhere here: an unconfirmed save is
+    reported, and the caller's existing owner decides whether a later pass may try again.
     """
     if not data:
         return SaveOutcome.NOTHING_TO_SAVE
     try:
-        await storage.write_bytes_create_only(uri, data, content_type="text/plain")
+        if metadata:
+            await storage.write_bytes_create_only(uri, data, content_type="text/plain", metadata=metadata)
+        else:
+            await storage.write_bytes_create_only(uri, data, content_type="text/plain")
         return SaveOutcome.SAVED
     except DestinationExists:
         pass
     except Exception as exc:
         # The write may or may not have applied (a lost reply): only the destination can say.
         logger.warning("Retained diagnostic save did not confirm (error_type=%s); reading it back", type(exc).__name__)
-    outcome, existing = await _read_bytes(storage, uri, max(max_bytes, len(data)))
-    if existing is not None and existing == data:
+    if metadata:
+        outcome, existing, existing_metadata = await _read_object(storage, uri, max(max_bytes, len(data)))
+        same = existing is not None and existing == data and existing_metadata == metadata
+    else:
+        outcome, existing = await _read_bytes(storage, uri, max(max_bytes, len(data)))
+        same = existing is not None and existing == data
+    if same:
         return SaveOutcome.ALREADY_SAVED
     if outcome in (RetainedOutcome.FOUND, RetainedOutcome.EMPTY, RetainedOutcome.OVER_LIMIT):
         logger.warning("Retained diagnostic destination holds a different object; it was left untouched")

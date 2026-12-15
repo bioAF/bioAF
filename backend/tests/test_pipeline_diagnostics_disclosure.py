@@ -84,3 +84,83 @@ def test_workload_text_is_preserved_as_written():
 
     log = "sample token=AAAA-not-a-secret\nERROR ~ Error executing process > 'STAR (s1)'\nexit 1\n"
     assert PipelineMonitorService._failure_excerpt(log) == "ERROR ~ Error executing process > 'STAR (s1)'\nexit 1\n"
+
+
+# -- provider messages at the monitor, registration and cancellation boundaries (review finding 8)
+
+
+@pytest.mark.asyncio
+async def test_provider_error_text_reaches_no_log_message_or_event(session, admin_user, caplog):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.adapters.compute.kubernetes import _job_status_from_dict
+    from app.models.experiment import Experiment
+    from app.models.pipeline_run import PipelineRun
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.services import post_commit_events
+    from app.services.pipeline_monitor_service import PipelineMonitorService
+
+    caplog.set_level(logging.DEBUG)
+    await PlatformConfigService.set(session, "raw_bucket_name", "bioaf-raw-x")
+    exp = Experiment(organization_id=admin_user.organization_id, name="Leak Exp", status="processing")
+    session.add(exp)
+    await session.flush()
+    run = PipelineRun(
+        organization_id=admin_user.organization_id,
+        experiment_id=exp.id,
+        pipeline_name="nf-core/rnaseq",
+        status="running",
+        compute_job_ref="bioaf-pipeline-5-1765700000",
+        k8s_job_name="bioaf-pipeline-5-1765700000",
+    )
+    session.add(run)
+    await session.commit()
+
+    leak = ConnectionError(f"provider said {MARKER_URL}")
+    compute = MagicMock()
+    compute.get_job_status = AsyncMock(return_value=_job_status_from_dict({"status": "completed"}))
+    compute.get_task_scheduling = AsyncMock(side_effect=leak)
+    compute.get_task_terminations = AsyncMock(side_effect=leak)
+    compute.get_job_progress = AsyncMock(side_effect=leak)
+    compute.persist_job_logs = AsyncMock(side_effect=leak)
+    compute.cancel_job = AsyncMock(side_effect=leak)
+    storage = MagicMock()
+    storage.build_uri = lambda b, k: f"gs://{b}/{k}"
+    storage.parse_uri = lambda u: (u.split("/")[2], u.split("/", 3)[3])
+    storage.collect_outputs = AsyncMock(side_effect=leak)
+    storage.inspect_object = AsyncMock(side_effect=leak)
+    storage.get_object_metadata = AsyncMock(side_effect=leak)
+    events = []
+    with (
+        patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute),
+        patch("app.services.pipeline_monitor_service.get_storage_adapter", return_value=storage),
+        patch("app.adapters.registry.get_storage_adapter", return_value=storage),
+        patch("app.services.experiment_service.ExperimentService.update_status", AsyncMock(side_effect=leak)),
+        patch.object(post_commit_events, "defer_event", lambda s, t, p: events.append(p)),
+        patch("app.services.pipeline_monitor_service.defer_event", lambda s, t, p: events.append(p)),
+    ):
+        await PipelineMonitorService.sync_run_statuses(session)
+
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SYNTHETIC-SIG" not in text
+    assert all("SYNTHETIC-SIG" not in str(e) for e in events)
+    refreshed = (
+        await session.execute(__import__("sqlalchemy").select(PipelineRun).where(PipelineRun.id == run.id))
+    ).scalar_one()
+    assert "SYNTHETIC-SIG" not in (refreshed.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_a_signed_url_in_a_metadata_check_failure_is_not_logged(session, admin_user, caplog):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.services.pipeline_output_service import _check_gcs_blobs
+
+    caplog.set_level(logging.DEBUG)
+    storage = MagicMock()
+    storage.get_object_metadata = AsyncMock(side_effect=ConnectionError(f"HEAD {MARKER_URL} failed"))
+    with patch("app.adapters.registry.get_storage_adapter", return_value=storage):
+        assert await _check_gcs_blobs([{"gcs_uri": "gs://b/nextflow-reports/j/report.html"}]) == {}
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SYNTHETIC-SIG" not in text
+    assert "error_type=ConnectionError" in text

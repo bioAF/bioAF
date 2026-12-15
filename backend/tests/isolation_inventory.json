@@ -4299,9 +4299,12 @@
    "route": "committed_reset_candidate"
   },
   "test_pipeline_diagnostics_disclosure.py": {
-   "category": "no_database",
-   "evidence": [],
-   "route": "none"
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_pipeline_environment_context.py": {
    "category": "no_database",
@@ -5341,6 +5344,16 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_retained_diagnostics_api.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_retained_pipeline_diagnostics.py": {
    "category": "no_database",

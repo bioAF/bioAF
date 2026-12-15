@@ -542,16 +542,22 @@ class S3StorageProvider(StorageProvider):
         await storage_workers.run("storage write", self._s3_write_bytes, uri, data, content_type, creds)
 
     async def write_bytes_create_only(
-        self, uri: str, data: bytes, *, content_type: str = "application/octet-stream"
+        self,
+        uri: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
     ) -> ObjectIdentity:
+        metadata = validate_object_metadata(metadata)
         if self.is_local:
             size, version = await storage_workers.run(
-                "storage write", self._local_fs().write_bytes_create_only, uri, data
+                "storage write", self._local_fs().write_bytes_create_only, uri, data, metadata
             )
             return ObjectIdentity(uri=uri, size_bytes=size, version=version)
         creds = await self._get_credentials()
         return await storage_workers.run(
-            "storage write", self._s3_write_bytes_create_only, uri, data, content_type, creds
+            "storage write", self._s3_write_bytes_create_only, uri, data, content_type, creds, metadata
         )
 
     async def upload_file(
@@ -1111,14 +1117,17 @@ class S3StorageProvider(StorageProvider):
         bucket, key = self._parse_uri(uri)
         self._get_s3_client(creds).put_object(Bucket=bucket, Key=key, Body=data, ContentType=content_type)
 
-    def _s3_write_bytes_create_only(self, uri: str, data: bytes, content_type: str, creds) -> ObjectIdentity:
+    def _s3_write_bytes_create_only(
+        self, uri: str, data: bytes, content_type: str, creds, metadata: dict[str, str] | None = None
+    ) -> ObjectIdentity:
         """``IfNoneMatch="*"`` on PutObject: S3 refuses the write if any object exists at the key."""
         from botocore.exceptions import ClientError
 
         bucket, key = self._parse_uri(uri)
+        extra = {"Metadata": metadata} if metadata else {}
         try:
             resp = self._get_s3_client(creds).put_object(
-                Bucket=bucket, Key=key, Body=data, ContentType=content_type, IfNoneMatch="*"
+                Bucket=bucket, Key=key, Body=data, ContentType=content_type, IfNoneMatch="*", **extra
             )
         except ClientError as e:
             code, status = self._error_code(e)

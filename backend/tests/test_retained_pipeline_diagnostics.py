@@ -365,3 +365,66 @@ async def test_reads_use_the_freshly_loaded_raw_setting(cloud, mode_adapter_fact
 
     monkeypatch.setattr(adapter, "_ensure_cluster_config_fresh", refreshed)
     assert await adapter.get_job_report(JOB) == REPORT
+
+
+# -- attribution of the saved log to one launch (review finding 1) -------------------------------
+
+
+async def test_a_reused_run_id_and_job_name_never_shows_the_earlier_launchs_log(
+    cloud, mode_adapter_factory, monkeypatch
+):
+    """Same run id and full Job name, a different Job UID (a recycled id launched in the same second)."""
+    earlier = _Cluster(
+        job=_job(uid="uid-earlier"), pods=[_pod(f"{JOB}-old", owner_uid="uid-earlier")], logs=b"earlier log"
+    )
+    first = _adapter(mode_adapter_factory, monkeypatch, earlier, _stale_google(cloud))
+    assert await first.persist_job_logs(JOB, run_id=RUN_ID, job_uid="uid-earlier") is True
+
+    later = _Cluster(job=_job(uid="uid-later"), pods=[_pod(f"{JOB}-new", owner_uid="uid-later")], logs=b"later log")
+    second = _adapter(mode_adapter_factory, monkeypatch, later, _stale_google(cloud))
+    assert await second.get_job_logs(JOB, run_id=RUN_ID, job_uid="uid-later") == "later log"
+    assert await second.persist_job_logs(JOB, run_id=RUN_ID, job_uid="uid-later") is False  # earlier bytes kept
+    assert _stored(cloud, pipeline_log_key(JOB)) == b"earlier log"
+
+    later.pods, later.job = [], None  # cleanup, then a restart
+    after = _adapter(mode_adapter_factory, monkeypatch, later, _stale_google(cloud))
+    assert await after.get_job_logs(JOB, run_id=RUN_ID, job_uid="uid-later") == NO_LOGS
+    # The earlier launch still reads its own log.
+    assert await after.get_job_logs(JOB, run_id=RUN_ID, job_uid="uid-earlier") == "earlier log"
+
+
+async def test_a_live_job_with_another_uid_than_recorded_is_not_read(cloud, mode_adapter_factory, monkeypatch):
+    cluster = _Cluster(job=_job(uid="uid-other"), pods=[_pod(f"{JOB}-x", owner_uid="uid-other")])
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    assert await adapter.get_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) == NO_LOGS
+    assert cluster.log_reads == []
+    assert await adapter.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) is False
+
+
+async def test_the_saved_log_records_its_launch(cloud, mode_adapter_factory, monkeypatch):
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(), _stale_google(cloud))
+    assert await adapter.persist_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) is True
+    stored = cloud.fake.objects[(RAW, pipeline_log_key(JOB))]
+    assert stored.metadata == {"bioaf-job-uid": JOB_UID, "bioaf-run-id": str(RUN_ID)}
+
+
+@pytest.mark.parametrize(
+    "metadata,readable",
+    [
+        (None, True),  # saved before launches were recorded: a historical run keeps reading it
+        ({"bioaf-run-id": str(RUN_ID), "bioaf-job-uid": "uid-captured"}, True),  # captured after upgrade
+        ({"bioaf-run-id": "99", "bioaf-job-uid": "uid-captured"}, False),  # another run's
+    ],
+)
+async def test_a_historical_run_without_a_recorded_uid(cloud, mode_adapter_factory, monkeypatch, metadata, readable):
+    cloud.fake.put(RAW, pipeline_log_key(JOB), b"historical log", metadata=metadata)
+    cluster = _Cluster(pods=[], job=None)
+    adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
+    logs = await adapter.get_job_logs(JOB, run_id=RUN_ID)
+    assert (logs == "historical log") is readable
+
+
+async def test_a_run_with_a_recorded_uid_does_not_read_an_unattributed_object(cloud, mode_adapter_factory, monkeypatch):
+    _seed(cloud, pipeline_log_key(JOB), b"no recorded launch")
+    adapter = _adapter(mode_adapter_factory, monkeypatch, _Cluster(pods=[], job=None), _stale_google(cloud))
+    assert await adapter.get_job_logs(JOB, run_id=RUN_ID, job_uid=JOB_UID) == NO_LOGS

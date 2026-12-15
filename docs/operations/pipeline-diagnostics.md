@@ -29,8 +29,11 @@ The run page asks for the system log and bioAF tries, in order, stopping at the 
 
 1. **The live head pod** (its `pipeline` container), while it exists. An empty log from a running pod
    is shown as empty.
-2. **GKE Cloud Logging**, on GCP installations only, for the last 30 days. Used only when it returns
-   the complete log within bioAF's limits.
+2. **GKE Cloud Logging**, on GCP installations only, for the last 30 days. The query names this
+   installation's cluster and location, the namespace, the `pipeline` container and the Job's own pod
+   label; it is skipped when the cluster name or location setting is missing. Used only when it
+   returns the complete log within 30 seconds and bioAF's entry and byte limits; otherwise the saved
+   copy answers.
 3. **The saved copy** in the RAW bucket (above).
 4. **The pod's termination details** (exit code, reason), if the pod still exists.
 
@@ -43,7 +46,16 @@ bioAF reads a live pod only when it can prove the pod is this run's: the Job mus
 neither is read. If the Job found under the recorded name belongs to a different run (a reused run
 number launched in the same second), no source is read for that run: the page shows the same "No
 logs available" message and the backend log records `Job <job> does not belong to run <id>`. A run
-whose recorded Job fields disagree with each other shows empty logs and no report.
+whose recorded Job fields disagree with each other shows empty logs, no report and no progress.
+
+Launches from this release also record the Job's Kubernetes UID with the run, and the saved log
+records the UID and run it came from. A run with a recorded UID reads only its own launch's saved log,
+so a later run that reuses an earlier run's number and Job name never shows the earlier log (the
+earlier object is kept). Runs launched before this release read a saved log of their own run number,
+or one saved before launches were recorded. The Nextflow report and trace carry no launch record, so
+they (and their registration as Files) are refused when another run records the same Job name or the
+saved log at that name belongs to another launch; the backend log says `Job name <job> ...; report
+and trace refused`.
 
 ## When the log is saved, and what can be missing
 
@@ -102,8 +114,12 @@ origin; opening it without signing in gets 401.
   versions keep their keys and stay readable. AWS installations start showing retained logs,
   reports and progress for runs whose objects exist; nothing is backfilled for runs whose pod was
   already gone.
-- **Rollback** to an earlier backend keeps every object and File record. An earlier backend reads the
-  RAW bucket through Google's storage client only, so on AWS installations it again shows no saved
-  log, report or progress once the pod is gone (the objects are still in S3). Rolling forward shows
-  them again. An earlier backend also lacks this release's Organization checks on these reads; do
-  not roll back past it except to recover from a failed upgrade.
+- **Rollback** keeps every object and File record, but roll back only to a revision that keeps this
+  release's access controls: the Organization checks on logs, reports, provenance, references and
+  comparisons, the report response's sandbox policy, and the run-ownership checks. Earlier revisions
+  lack them, so they are not safe rollback targets even during recovery; if no such revision exists,
+  fix forward instead. Any earlier backend reads the RAW bucket through Google's storage client only,
+  so on AWS installations it shows no saved log, report or progress once the pod is gone (the
+  objects are still in S3); rolling forward shows them again.
+- **Cancelling a finished run** through the API leaves it as it is: no status change, no audit
+  entry and no cluster call.

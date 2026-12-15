@@ -51,3 +51,19 @@ def raw_bucket_from_config(cfg: Mapping[str, str | None] | None) -> str | None:
     if not value or value == "null":
         return None
     return value
+
+
+def saved_log_belongs(metadata: Mapping[str, str] | None, run_id: int | None, job_uid: str | None) -> bool:
+    """Whether a saved head pod log, by the launch it records, is this run's.
+
+    A run with a recorded Job UID owns only a log of that UID. A run launched before UIDs were
+    recorded owns a log of its own run id, or one saved before launches were recorded at all.
+    """
+    meta = metadata or {}
+    saved_uid = meta.get("bioaf-job-uid")
+    saved_run = meta.get("bioaf-run-id")
+    if job_uid:
+        return saved_uid == job_uid
+    if saved_uid or saved_run:
+        return run_id is not None and saved_run == str(run_id)
+    return True

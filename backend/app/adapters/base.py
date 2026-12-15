@@ -127,11 +127,13 @@ class ComputeProvider(ABC):
         """List jobs with optional filtering."""
 
     @abstractmethod
-    async def get_job_logs(self, job_id: str, *, run_id: int | None = None, namespace: str | None = None) -> str:
+    async def get_job_logs(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+    ) -> str:
         """Retrieve stdout/stderr for a job.
 
-        ``run_id`` and ``namespace`` are the run's recorded identity: when given, a backend reads
-        only a workload it can prove belongs to that run.
+        ``run_id``, ``namespace`` and ``job_uid`` are the run's recorded identity: when given, a
+        backend reads only a workload and a saved log it can prove belong to that launch.
         """
 
     @abstractmethod
@@ -210,7 +212,9 @@ class ComputeProvider(ABC):
         """
         raise CapabilityNotSupported("ssh_exec")
 
-    async def persist_job_logs(self, job_id: str, *, run_id: int | None = None, namespace: str | None = None) -> bool:
+    async def persist_job_logs(
+        self, job_id: str, *, run_id: int | None = None, namespace: str | None = None, job_uid: str | None = None
+    ) -> bool:
         """Persist job logs to durable storage before the pod is cleaned up.
 
         Returns True if logs were successfully persisted. Default
@@ -448,12 +452,18 @@ class StorageProvider(ABC):
         raise NotImplementedError
 
     async def write_bytes_create_only(
-        self, uri: str, data: bytes, *, content_type: str = "application/octet-stream"
+        self,
+        uri: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
     ) -> ObjectIdentity:
         """Publish ``data`` at ``uri`` only if nothing exists there; return the published identity.
 
         Atomic against concurrent writers: an occupied key (before or during the write) raises
         DestinationExists and is left untouched. A failed write never leaves a partial object.
+        ``metadata`` (``validate_object_metadata``) is published with the object in the same write.
         """
         raise ConditionalStorageUnsupported("create-only write")
 

@@ -30,6 +30,12 @@ class TestRunReport:
         mock_run.k8s_namespace = None
         mock_run.provider_metadata = {"job_name": "bioaf-pipeline-11"}
         mock_run.custom_pipeline_version_id = None
+        # A realistic database answer: no other run records this Job name, and no RAW bucket is
+        # configured (so there is no saved log to check the launch against).
+        empty = MagicMock()
+        empty.scalar_one.return_value = 0
+        empty.fetchall.return_value = []
+        mock_session.execute.return_value = empty
 
         mock_adapter = MagicMock()
         mock_adapter.get_job_report = AsyncMock(return_value="<html>report</html>")

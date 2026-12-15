@@ -17,11 +17,13 @@ may read:
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from enum import Enum
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.models import StorageObjectNotFound
 from app.adapters.registry import get_storage_adapter
 from app.adapters.storage.retained_text import RetainedOutcome, RetainedText, read_retained_text
 from app.exceptions import ConnectionTargetInvalidError
@@ -36,10 +38,18 @@ class RecordedJob:
     job: str
     namespace: str | None
     run_id: int
+    # The UID Kubernetes gave the Job at launch (recorded by launches from this release on).
+    job_uid: str | None = None
 
     def adapter_identity(self) -> dict:
-        """The keyword identity the compute adapter verifies the live workload against."""
-        return {"run_id": self.run_id, "namespace": self.namespace}
+        """The keyword identity the compute adapter verifies the live workload and saved log against."""
+        identity: dict = {"run_id": self.run_id, "namespace": self.namespace}
+        if self.job_uid:
+            identity["job_uid"] = self.job_uid
+        return identity
+
+
+_UID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
 
 def recorded_job(run: PipelineRun) -> RecordedJob | None:
@@ -53,7 +63,66 @@ def recorded_job(run: PipelineRun) -> RecordedJob | None:
         return None
     if job is None:
         return None
-    return RecordedJob(job=job, namespace=namespace, run_id=run.id)
+    uid = (run.provider_metadata or {}).get("job_uid")
+    if uid is not None and (not isinstance(uid, str) or not _UID.match(uid)):
+        logger.warning("Run %s has an unusable recorded Job UID; no diagnostic is read", run.id)
+        return None
+    return RecordedJob(job=job, namespace=namespace, run_id=run.id, job_uid=uid)
+
+
+async def diagnostics_attributable(session: AsyncSession, run: PipelineRun, job: RecordedJob) -> bool:
+    """Whether the Nextflow report and trace at ``job``'s keys can be attributed to this run.
+
+    Nextflow writes them under the Job name alone, so they are refused when there is evidence that
+    another launch used the same name: another run records it, or the saved head pod log at that
+    name belongs to another launch (``saved_log_belongs``). That evidence is durable (database and
+    storage), so the refusal holds after a restart. No evidence of a collision reads as before.
+    """
+    from sqlalchemy import func, or_, select
+
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.platform.run_diagnostics_layout import pipeline_log_key, raw_bucket_from_config, saved_log_belongs
+
+    others = await session.execute(
+        select(func.count())
+        .select_from(PipelineRun)
+        .where(
+            PipelineRun.id != run.id,
+            or_(
+                PipelineRun.compute_job_ref == job.job,
+                PipelineRun.k8s_job_name == job.job,
+                PipelineRun.provider_metadata["job_name"].astext == job.job,
+            ),
+        )
+    )
+    if others.scalar_one():
+        logger.warning(
+            "Job name %s is recorded by another run as well as run %s; report and trace refused", job.job, run.id
+        )
+        return False
+
+    raw_bucket = raw_bucket_from_config(await PlatformConfigService.get_many(session, ["raw_bucket_name"]))
+    if raw_bucket is None:
+        return True
+    storage = get_storage_adapter()
+    saved_log_uri = storage.build_uri(raw_bucket, pipeline_log_key(job.job))
+    try:
+        observed = await storage.inspect_object(saved_log_uri)
+    except StorageObjectNotFound:
+        return True
+    except Exception as exc:
+        # Unknown is not "no collision": a lookup that cannot answer refuses, so a transient error
+        # never permits a read that would otherwise be refused (follow-up review finding 1).
+        logger.warning(
+            "Saved log owner for run %s could not be checked (error_type=%s); report and trace refused",
+            run.id,
+            type(exc).__name__,
+        )
+        return False
+    if not saved_log_belongs(observed.metadata, run.id, job.job_uid):
+        logger.warning("Job name %s was used by another launch than run %s; report and trace refused", job.job, run.id)
+        return False
+    return True
 
 
 class ArtifactRole(str, Enum):

@@ -502,16 +502,22 @@ class GcsStorageProvider(StorageProvider):
         await storage_workers.run("storage write", self._gcs_write_bytes, uri, data, content_type, creds)
 
     async def write_bytes_create_only(
-        self, uri: str, data: bytes, *, content_type: str = "application/octet-stream"
+        self,
+        uri: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
     ) -> ObjectIdentity:
+        metadata = validate_object_metadata(metadata)
         if self.is_local:
             size, version = await storage_workers.run(
-                "storage write", self._local_fs().write_bytes_create_only, uri, data
+                "storage write", self._local_fs().write_bytes_create_only, uri, data, metadata
             )
             return ObjectIdentity(uri=uri, size_bytes=size, version=version)
         creds = await self._get_credentials()
         return await storage_workers.run(
-            "storage write", self._gcs_write_bytes_create_only, uri, data, content_type, creds
+            "storage write", self._gcs_write_bytes_create_only, uri, data, content_type, creds, metadata
         )
 
     async def upload_file(
@@ -879,12 +885,15 @@ class GcsStorageProvider(StorageProvider):
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
         blob.upload_from_string(data, content_type=content_type)
 
-    def _gcs_write_bytes_create_only(self, uri: str, data: bytes, content_type: str, creds) -> ObjectIdentity:
+    def _gcs_write_bytes_create_only(
+        self, uri: str, data: bytes, content_type: str, creds, metadata: dict[str, str] | None = None
+    ) -> ObjectIdentity:
         """``ifGenerationMatch=0``: the service refuses the upload if any generation exists."""
         from google.api_core.exceptions import PreconditionFailed
 
         bucket, key = self._parse_uri(uri)
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
+        blob.metadata = metadata  # custom metadata travels with the upload request itself
         try:
             blob.upload_from_string(data, content_type=content_type, if_generation_match=0)
         except PreconditionFailed as e:

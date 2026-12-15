@@ -159,3 +159,95 @@ async def test_launch_and_registration_name_the_same_objects(session, run, cloud
     fake.put(RAW, trace_key(JOB), b"task_id\tstatus\n")
     files = await PipelineOutputService.register_nextflow_metadata(session, run)
     assert files and all(f.storage_uri in command for f in files)
+
+
+# -- a Job name another launch also used (review finding 1) --------------------------------------
+
+
+async def test_a_saved_log_of_another_launch_blocks_report_trace_and_registration(session, run, cloud):
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.platform.run_diagnostics_layout import pipeline_log_key
+    from app.services.pipeline_monitor_service import PipelineMonitorService
+
+    _, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-later"}
+    await session.commit()
+    fake.put(
+        RAW,
+        pipeline_log_key(JOB),
+        b"earlier log",
+        metadata={"bioaf-job-uid": "uid-earlier", "bioaf-run-id": str(run.id)},
+    )
+    fake.put(RAW, report_key(JOB), b"<html>whose?</html>")
+    fake.put(RAW, trace_key(JOB), b"task_id\tstatus\n1\tCOMPLETED\n")
+
+    compute = MagicMock()
+    compute.get_job_report = AsyncMock(return_value="<html>whose?</html>")
+    compute.get_job_progress = AsyncMock()
+    with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
+        assert await PipelineMonitorService.report_for_run(session, run) == ""
+        await PipelineMonitorService._populate_progress(session, run, compute)
+    compute.get_job_report.assert_not_awaited()
+    compute.get_job_progress.assert_not_awaited()
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+async def test_another_run_recording_the_same_job_name_blocks_registration(session, run, cloud, admin_user):
+    _, fake = cloud
+    fake.put(RAW, report_key(JOB), b"<html></html>")
+    session.add(
+        PipelineRun(
+            organization_id=admin_user.organization_id,
+            experiment_id=run.experiment_id,
+            pipeline_name="nf-core/rnaseq",
+            status="completed",
+            compute_job_ref=JOB,
+            k8s_job_name=JOB,
+        )
+    )
+    await session.commit()
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []
+
+
+async def test_this_launchs_own_saved_log_does_not_block(session, run, cloud):
+    from app.platform.run_diagnostics_layout import pipeline_log_key
+
+    _, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-mine"}
+    await session.commit()
+    fake.put(RAW, pipeline_log_key(JOB), b"my log", metadata={"bioaf-job-uid": "uid-mine", "bioaf-run-id": str(run.id)})
+    fake.put(RAW, report_key(JOB), b"<html></html>")
+    files = await PipelineOutputService.register_nextflow_metadata(session, run)
+    assert [f.filename for f in files] == ["report.html"]
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("owner lookup timed out"), ConnectionError("reset")])
+async def test_a_failed_owner_lookup_refuses_report_trace_and_registration(session, run, cloud, monkeypatch, failure):
+    """Follow-up finding 1: an owner check that cannot answer must not permit a refused read."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from app.platform.run_diagnostics_layout import pipeline_log_key
+    from app.services.pipeline_monitor_service import PipelineMonitorService
+
+    adapter, fake = cloud
+    run.provider_metadata = {"job_name": JOB, "job_uid": "uid-later"}
+    await session.commit()
+    fake.put(
+        RAW, pipeline_log_key(JOB), b"earlier", metadata={"bioaf-job-uid": "uid-earlier", "bioaf-run-id": str(run.id)}
+    )
+    fake.put(RAW, report_key(JOB), b"<html>earlier</html>")
+    fake.put(RAW, trace_key(JOB), b"task_id\tstatus\n1\tCOMPLETED\n")
+
+    async def broken(uri):
+        raise failure
+
+    monkeypatch.setattr(adapter, "inspect_object", broken)
+    compute = MagicMock()
+    compute.get_job_report = AsyncMock(return_value="<html>earlier</html>")
+    compute.get_job_progress = AsyncMock()
+    with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
+        assert await PipelineMonitorService.report_for_run(session, run) == ""
+        await PipelineMonitorService._populate_progress(session, run, compute)
+    compute.get_job_progress.assert_not_awaited()
+    assert await PipelineOutputService.register_nextflow_metadata(session, run) == []

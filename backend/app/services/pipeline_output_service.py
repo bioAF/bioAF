@@ -341,12 +341,12 @@ class PipelineOutputService:
         from app.adapters.registry import get_storage_adapter
         from app.platform.platform_config_service import PlatformConfigService
         from app.platform.run_diagnostics_layout import raw_bucket_from_config, report_key, trace_key
-        from app.services.pipeline_run_artifacts import recorded_job
+        from app.services.pipeline_run_artifacts import diagnostics_attributable, recorded_job
 
         # The keys Nextflow was told to write, under the run's agreeing recorded Job; a conflicting
         # or invalid record registers nothing.
         job = recorded_job(run)
-        if job is None:
+        if job is None or not await diagnostics_attributable(session, run, job):
             return []
 
         # One RAW source for launch, capture, reads and registration: the installation's setting,
@@ -436,7 +436,7 @@ async def _check_gcs_blobs(metadata_files: list[dict]) -> dict[str, int | None]:
         except StorageObjectNotFound:
             continue
         except Exception as e:
-            logger.warning("Could not check storage object %s: %s", gcs_uri, e)
+            logger.warning("Could not check storage object %s (error_type=%s)", gcs_uri, type(e).__name__)
             continue
         result[gcs_uri] = metadata.size_bytes
     return result

@@ -41,7 +41,7 @@ class RecordingCompute:
     async def persist_job_logs(self, job_id, **identity):
         await self._record("persist_job_logs", job_id)
 
-    async def cancel_job(self, job_id):
+    async def cancel_job(self, job_id, **identity):
         await self._record("cancel_job", job_id)
 
     async def get_job_logs(self, job_id, **identity):

@@ -21,6 +21,7 @@ from app.services.pipeline_run_artifacts import (
     ArtifactRole,
     RecordedJob,
     custom_log_relative,
+    diagnostics_attributable,
     read_custom_artifact,
     recorded_job,
     relative_key,
@@ -157,7 +158,7 @@ class PipelineMonitorService:
                 logger.info("Pipeline monitor synced %d active runs", len(active_runs))
 
         except Exception as e:
-            logger.error("Pipeline monitor sync failed: %s", e)
+            logger.error("Pipeline monitor sync failed (error_type=%s)", type(e).__name__)
 
     @staticmethod
     async def _sync_single_run(session: AsyncSession, run: PipelineRun) -> None:
@@ -251,7 +252,7 @@ class PipelineMonitorService:
         try:
             terminations = await compute_adapter.get_task_terminations(run.id)
         except Exception as exc:
-            logger.debug("Task terminations unavailable for run %d: %s", run.id, exc)
+            logger.debug("Task terminations unavailable for run %d (error_type=%s)", run.id, type(exc).__name__)
             return
 
         if not isinstance(terminations, list) or not terminations:
@@ -306,7 +307,7 @@ class PipelineMonitorService:
         try:
             scheduling = await compute_adapter.get_task_scheduling(run.id)
         except Exception as exc:
-            logger.debug("Task scheduling unavailable for run %d: %s", run.id, exc)
+            logger.debug("Task scheduling unavailable for run %d (error_type=%s)", run.id, type(exc).__name__)
             return False
 
         # Only a genuine answer is acted on. A backend that does not implement this,
@@ -368,7 +369,12 @@ class PipelineMonitorService:
             try:
                 await compute_adapter.cancel_job(job_ref)
             except Exception as exc:
-                logger.warning("Could not cancel job %s for unschedulable run %d: %s", job_ref, run.id, exc)
+                logger.warning(
+                    "Could not cancel job %s for unschedulable run %d (error_type=%s)",
+                    job_ref,
+                    run.id,
+                    type(exc).__name__,
+                )
 
         await PipelineMonitorService._handle_completion(session, run, log_captured=True)
         return True
@@ -385,7 +391,7 @@ class PipelineMonitorService:
             compute_adapter = get_compute_adapter()
             status_result = await compute_adapter.get_job_status(job_id)
         except Exception as e:
-            logger.warning("Failed to get K8s job status for run %d: %s", run.id, e)
+            logger.warning("Failed to get K8s job status for run %d (error_type=%s)", run.id, type(e).__name__)
             return
 
         k8s_status = status_result.status
@@ -569,7 +575,7 @@ class PipelineMonitorService:
         or invalid record reads no trace.
         """
         job = recorded_job(run)
-        if job is None:
+        if job is None or not await diagnostics_attributable(session, run, job):
             return
         try:
             progress = await compute_adapter.get_job_progress(job.job)
@@ -706,7 +712,7 @@ class PipelineMonitorService:
                         "pipeline_complete",
                     )
                 except Exception as e:
-                    logger.warning("Could not advance experiment status: %s", e)
+                    logger.warning("Could not advance experiment status (error_type=%s)", type(e).__name__)
 
         # Save the head pod's log while the pod still exists (the Job's TTL removes it later).
         if run.compute_job_ref and not log_captured:
@@ -762,7 +768,9 @@ class PipelineMonitorService:
                     )
                     logger.info("Registered %d output files for run %d", len(collected), run.id)
                 except Exception as reg_err:
-                    logger.warning("Failed to register output files for run %d: %s", run.id, reg_err)
+                    logger.warning(
+                        "Failed to register output files for run %d (error_type=%s)", run.id, type(reg_err).__name__
+                    )
 
             # Post-fetch ingest (ai_pipeline_run Phase 2): a completed nf-core/fetchngs run has just
             # written a samplesheet mapping each fetched accession to its metadata, under the same
@@ -774,7 +782,7 @@ class PipelineMonitorService:
 
                 await FetchngsIngestService.ingest_for_run(session, run, outdir=outdir, storage_adapter=storage_adapter)
         except Exception as e:
-            logger.warning("Failed to collect output files for run %d: %s", run.id, e)
+            logger.warning("Failed to collect output files for run %d (error_type=%s)", run.id, type(e).__name__)
 
         # Register Nextflow report and trace from the RAW store (Nextflow only).
         # register_nextflow_metadata resolves the URIs via the storage adapter.
@@ -784,7 +792,7 @@ class PipelineMonitorService:
 
                 await PipelineOutputService.register_nextflow_metadata(session, run)
             except Exception as e:
-                logger.warning("Failed to register NF metadata for run %d: %s", run.id, e)
+                logger.warning("Failed to register NF metadata for run %d (error_type=%s)", run.id, type(e).__name__)
 
         # Audit log
         await log_action(
@@ -843,7 +851,7 @@ class PipelineMonitorService:
                     await QCDashboardService.generate_qc_dashboard(session, run.organization_id, run.id)
                     logger.info("QC dashboard generated for run %d", run.id)
             except Exception as e:
-                logger.warning("Failed to generate QC dashboard for run %d: %s", run.id, e)
+                logger.warning("Failed to generate QC dashboard for run %d (error_type=%s)", run.id, type(e).__name__)
 
     @staticmethod
     def parse_trace_tsv(content: str) -> list[dict]:
@@ -983,6 +991,8 @@ class PipelineMonitorService:
                 return content or ""
             return _prepare_report_for_iframe(content or "")
 
+        if not await diagnostics_attributable(session, run, job):
+            return ""
         try:
             compute_adapter = get_compute_adapter()
             report = await compute_adapter.get_job_report(job.job)
