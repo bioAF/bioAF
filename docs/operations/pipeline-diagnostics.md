@@ -1,0 +1,111 @@
+# Pipeline Run diagnostics: logs, reports and progress after the pod is gone (GCP and AWS)
+
+A finished Pipeline Run's Kubernetes Job and head pod are removed by Kubernetes one hour after the
+Job ends (`ttlSecondsAfterFinished: 3600`). The run page keeps showing its logs, report and progress
+after that because bioAF keeps copies in the installation's RAW bucket. GCP and AWS installations
+follow the same rules, read and write through the installation's own storage (Cloud Storage or S3),
+and need no new permissions.
+
+## What is kept, and where
+
+`<job>` is the run's recorded Kubernetes Job name, for example `bioaf-pipeline-42-1765700000`
+(runs launched before the timestamp suffix existed have names like `bioaf-pipeline-42`).
+
+| Object in the RAW bucket | Written by | Shown as |
+| --- | --- | --- |
+| `nextflow-traces/<job>/pipeline.log` | bioAF, from the head pod's `pipeline` container, when the run ends or is cancelled | System Logs, once the pod is gone |
+| `nextflow-reports/<job>/report.html` | Nextflow (`-with-report`) | Report tab; registered as the run's `report.html` File |
+| `nextflow-traces/<job>/trace.tsv` | Nextflow (`-with-trace`) | Process progress; registered as the run's `trace.tsv` File |
+
+Custom Pipeline reports (`report/report.html` or `report/report.md`) and configured log files are
+saved by the run itself into its own output folder in the results bucket, as before.
+
+If the RAW bucket setting is missing, empty or `null`, nothing is written or read there: a launch
+still runs, and the run page shows only what the live pod or Cloud Logging can provide.
+
+## Where System Logs come from
+
+The run page asks for the system log and bioAF tries, in order, stopping at the first answer:
+
+1. **The live head pod** (its `pipeline` container), while it exists. An empty log from a running pod
+   is shown as empty.
+2. **GKE Cloud Logging**, on GCP installations only, for the last 30 days. Used only when it returns
+   the complete log within bioAF's limits.
+3. **The saved copy** in the RAW bucket (above).
+4. **The pod's termination details** (exit code, reason), if the pod still exists.
+
+Otherwise the page says no logs are available. On AWS installations step 2 does not exist yet:
+workload log collection on AWS is not configured (EKS control-plane logging is not a workload log).
+
+bioAF reads a live pod only when it can prove the pod is this run's: the Job must carry the run's
+`bioaf.io/pipeline-run` label and the pod must be owned by that Job. If two pods claim the Job,
+neither is read. If the Job found under the recorded name belongs to a different run (a reused run
+number launched in the same second), no source is read for that run: the page shows the usual "No
+logs available" message and the backend log records `Job <job> does not belong to run <id>`. A run
+whose recorded Job fields disagree with each other shows empty logs and no report.
+
+The "No logs available" message still names Cloud Logging and GCS on every installation.
+
+## When the log is saved, and what can be missing
+
+- **Normal completion or failure:** saved while the pod still exists, before outputs are collected.
+- **Cancellation:** saved before the Job is deleted, then the Job is deleted whatever happened to the
+  save. A cancellation snapshot can lack the last lines the pipeline printed while shutting down.
+- **A run failed because its tasks could never be scheduled:** saved once, before its Job is deleted.
+
+Each save waits at most 60 seconds, so a slow cluster or bucket cannot hold up cancellation or the
+monitor. A save never replaces an object: if `pipeline.log` already holds exactly the same bytes (a
+repeated attempt) that is success; if it holds anything else, bioAF keeps the existing object and logs
+a conflict. While an administrator has paused storage writes, no log is saved.
+
+A log that was not saved is recorded in the backend log as
+`Pipeline log was not saved (run_id=<id> job=<job> outcome=<outcome>)`. Outcomes:
+
+| Outcome | Meaning | What to do |
+| --- | --- | --- |
+| `not_saved` | The pod was already gone, its log could not be read, or the destination held a different object | Nothing to recover from the cluster. Check the bucket object if a conflict was logged. |
+| `timed_out` | The save did not finish within 60 seconds | Check the bucket: the write may have completed after the wait ended. |
+| `storage_writes_paused` | Storage writes were paused | Expected during storage changes. |
+| `error_type=<class>` | The cluster or bucket refused or failed | Check the backend's cluster and bucket access. |
+
+There is no later retry: bioAF does not recover a log after the pod is gone. While the Job still
+exists (up to an hour after it ended), the live log is still shown on the run page.
+
+## Missing versus denied
+
+The run page shows "No report available." or no log for several different reasons. The backend log
+tells them apart (outcome names are the same for reports, traces and saved logs):
+
+| Backend log | Meaning |
+| --- | --- |
+| no message | The object does not exist (for example, Nextflow failed before writing its report). |
+| `outcome=denied` | The bucket refused the read: check the backend identity's access to the RAW bucket. |
+| `outcome=over_limit` | The object is larger than bioAF reads (64 MiB). Nothing partial is shown. |
+| `outcome=unavailable` | The bucket did not answer or failed. Try again. |
+| `outside its own output location or role; refused` | A Custom Pipeline run's stored report or log reference points outside its own output folder. It is never read. |
+
+A trace with more than 200,000 rows, or that is not valid text, produces no progress; the last valid
+progress stays.
+
+## Access
+
+Logs, reports, provenance, references and run comparisons need `pipelines:view` and answer only for
+runs of the caller's own Organization: a run of another Organization gets the same answer as a run
+that does not exist. File downloads and `/provenance/report` keep their own `files:view` and
+`files:download` rules.
+
+The report is shown inside a sandboxed frame on the run page. The report response itself carries a
+`sandbox` Content Security Policy, so opening it directly cannot run its scripts with bioAF's
+origin; opening it without signing in gets 401.
+
+## Upgrade and rollback
+
+- **Upgrade** moves no objects and rewrites no records. Logs, reports and traces saved by earlier
+  versions keep their keys and stay readable. AWS installations start showing retained logs,
+  reports and progress for runs whose objects exist; nothing is backfilled for runs whose pod was
+  already gone.
+- **Rollback** to an earlier backend keeps every object and File record. An earlier backend reads the
+  RAW bucket through Google's storage client only, so on AWS installations it again shows no saved
+  log, report or progress once the pod is gone (the objects are still in S3). Rolling forward shows
+  them again. An earlier backend also lacks this release's Organization checks on these reads; do
+  not roll back past it except to recover from a failed upgrade.

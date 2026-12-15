@@ -2120,7 +2120,7 @@ class KubernetesComputeProvider(ComputeProvider):
             head = await self._head_pod(job_id, namespace, run_id)
         except _JobIdentityMismatch:
             logger.warning("Job %s does not belong to run %s; no log source is read", job_id, run_id)
-            return f"No logs available for job {job_id} (the cluster's job does not match this run's record)"
+            return f"No logs available for job {job_id} (pod cleaned up, no Cloud Logging or GCS log found)"
 
         if head is not None:
             logs = await self._read_head_log(head[0], head[1], namespace)
