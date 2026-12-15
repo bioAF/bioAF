@@ -413,15 +413,25 @@ class ReferenceDataService:
     async def get_pipeline_run_references(
         session: AsyncSession,
         pipeline_run_id: int,
+        org_id: int,
     ) -> list[ReferenceDataset]:
-        """Return reference datasets used by a specific pipeline run."""
+        """Return the reference datasets a run of the caller's Organization used.
+
+        Both the run and each dataset must belong to ``org_id``; a link to another
+        Organization's dataset is not disclosed.
+        """
         result = await session.execute(
             select(ReferenceDataset)
             .join(
                 pipeline_run_references,
                 pipeline_run_references.c.reference_dataset_id == ReferenceDataset.id,
             )
-            .where(pipeline_run_references.c.pipeline_run_id == pipeline_run_id)
+            .join(PipelineRun, PipelineRun.id == pipeline_run_references.c.pipeline_run_id)
+            .where(
+                pipeline_run_references.c.pipeline_run_id == pipeline_run_id,
+                PipelineRun.organization_id == org_id,
+                ReferenceDataset.organization_id == org_id,
+            )
             .order_by(ReferenceDataset.name)
         )
         return list(result.scalars().all())

@@ -1659,10 +1659,12 @@
   "test_environment_build_isolation.py": {
    "category": "real_commit",
    "evidence": [
+    "fixture:client",
     "fixture:db_engine",
     "fixture:session",
     "async_sessionmaker",
     "create_task",
+    "http requests use their own sessions",
     "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
@@ -4446,6 +4448,16 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_pipeline_run_org_access.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_pipeline_run_preflight.py": {
    "category": "real_commit",

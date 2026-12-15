@@ -1502,12 +1502,15 @@ class PipelineRunService:
         return runs, total
 
     @staticmethod
-    async def compare_runs(session: AsyncSession, run_ids: list[int]) -> dict:
-        """Compare parameters across multiple runs."""
+    async def compare_runs(session: AsyncSession, run_ids: list[int], org_id: int) -> dict:
+        """Compare parameters across the caller's Organization's runs.
+
+        A run of another Organization is treated as missing before any diff is built.
+        """
         result = await session.execute(
             select(PipelineRun)
             .options(selectinload(PipelineRun.experiment), selectinload(PipelineRun.submitted_by))
-            .where(PipelineRun.id.in_(run_ids))
+            .where(PipelineRun.id.in_(run_ids), PipelineRun.organization_id == org_id)
         )
         runs = list(result.scalars().all())
 
@@ -1970,9 +1973,9 @@ class PipelineRunService:
         return ordered
 
     @staticmethod
-    async def export_provenance(session: AsyncSession, run_id: int) -> dict:
-        """Export complete provenance for a run."""
-        run = await PipelineRunService.get_run_model(session, run_id)
+    async def export_provenance(session: AsyncSession, run_id: int, org_id: int) -> dict:
+        """Export complete provenance for a run of the caller's Organization."""
+        run = await PipelineRunService.get_run(session, run_id, org_id)
         if not run:
             raise NotFoundError("Run not found")
 

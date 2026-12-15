@@ -814,11 +814,27 @@ class PipelineMonitorService:
         process_name: str,
         force_pod_logs: bool = False,
     ) -> dict:
-        """Get stdout/stderr for a specific process or K8s job."""
+        """Get stdout/stderr for a run looked up by ID alone.
+
+        Callers that answer a user must first authorize the run in the caller's
+        Organization and use ``logs_for_run``; this lookup does not check ownership.
+        """
         run_result = await session.execute(select(PipelineRun).where(PipelineRun.id == run_id))
         run = run_result.scalar_one_or_none()
+        if run is None:
+            return {"stdout": "", "stderr": ""}
+        return await PipelineMonitorService.logs_for_run(session, run, process_name, force_pod_logs=force_pod_logs)
 
-        if run is not None and run.compute_job_ref:
+    @staticmethod
+    async def logs_for_run(
+        session: AsyncSession,
+        run: PipelineRun,
+        process_name: str,
+        force_pod_logs: bool = False,
+    ) -> dict:
+        """Get stdout/stderr for a specific process or K8s job of an authorized run."""
+        run_id = run.id
+        if run.compute_job_ref:
             if run.custom_pipeline_version_id is not None:
                 return await PipelineMonitorService._get_custom_run_logs(run, force_pod_logs=force_pod_logs)
 
@@ -903,7 +919,9 @@ class PipelineMonitorService:
 
     @staticmethod
     async def get_run_report(session: AsyncSession, run_id: int) -> str:
-        """Read the report from GCS.
+        """Read the report of a run looked up by ID alone (no ownership check).
+
+        Callers that answer a user authorize the run first and use ``report_for_run``.
 
         For Nextflow runs this returns the HTML report from the compute
         adapter. For custom pipeline runs this returns the report artifact
@@ -911,8 +929,15 @@ class PipelineMonitorService:
         """
         run_result = await session.execute(select(PipelineRun).where(PipelineRun.id == run_id))
         run = run_result.scalar_one_or_none()
+        if run is None:
+            return ""
+        return await PipelineMonitorService.report_for_run(run)
 
-        if run is None or not run.compute_job_ref:
+    @staticmethod
+    async def report_for_run(run: PipelineRun) -> str:
+        """Read the report of a run the caller is already authorized to see."""
+        run_id = run.id
+        if not run.compute_job_ref:
             return ""
 
         if run.custom_pipeline_version_id is not None:
