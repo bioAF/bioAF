@@ -29,9 +29,15 @@ JOB_UID = "11111111-2222-3333-4444-555555555555"
 NS = "bioaf-pipelines"
 
 
-def _pod(name, *, labels, uid=None, phase="Pending", owner_uid=None, deleting=False, terminated=False):
+def _pod(
+    name, *, labels, uid=None, phase="Pending", owner_uid=None, deleting=False, terminated=False, running_containers=()
+):
     owners = [SimpleNamespace(kind="Job", uid=owner_uid)] if owner_uid else []
-    statuses = [SimpleNamespace(state=SimpleNamespace(terminated=SimpleNamespace(exit_code=137)))] if terminated else []
+    ended = [terminated] if isinstance(terminated, str) else (["task"] if terminated else [])
+    statuses = [
+        SimpleNamespace(name=c, state=SimpleNamespace(terminated=SimpleNamespace(exit_code=137))) for c in ended
+    ]
+    statuses += [SimpleNamespace(name=c, state=SimpleNamespace(terminated=None)) for c in running_containers]
     return SimpleNamespace(
         metadata=SimpleNamespace(
             name=name,
@@ -286,9 +292,52 @@ async def test_a_terminated_pod_is_kept_until_its_termination_is_recorded(adapte
     first = await _clean(adapter, core, monkeypatch)
     assert core.deletes == [("nf-pending", "uid-nf-pending")]
     assert (first.kept_for_evidence, first.outcome) == (1, TaskCleanupOutcome.PENDING)
-    second = await _clean(adapter, core, monkeypatch, evidence_recorded=frozenset({"nf-oom"}))
+    second = await _clean(adapter, core, monkeypatch, evidence_recorded=frozenset({"uid-nf-oom/task"}))
     assert ("nf-oom", "uid-nf-oom") in core.deletes
     assert second.kept_for_evidence == 0
+
+
+async def test_evidence_for_a_pod_does_not_cover_its_replacement_under_the_same_name(adapter, monkeypatch):
+    """Review of 1048be28, finding 3: a new pod (new UID) with the old pod's name and labels."""
+    core = FakeCore([_task("nf-a", uid="uid-replacement", phase="Failed", terminated=True)])
+    result = await _clean(adapter, core, monkeypatch, evidence_recorded=frozenset({"uid-nf-a/task"}))
+    assert core.deletes == [] and result.kept_for_evidence == 1
+
+
+async def test_a_container_that_ended_after_the_evidence_read_keeps_its_pod(adapter, monkeypatch):
+    core = FakeCore([_task("nf-a", phase="Running", terminated="sidecar", running_containers=("task",))])
+    # Only the main container's earlier termination was recorded; the sidecar ended since.
+    pod = core.pods["nf-a"]
+    pod.status.container_statuses.append(
+        SimpleNamespace(name="task", state=SimpleNamespace(terminated=SimpleNamespace(exit_code=1)))
+    )
+    result = await _clean(adapter, core, monkeypatch, evidence_recorded=frozenset({"uid-nf-a/task"}))
+    assert core.deletes == [] and result.kept_for_evidence == 1
+    await _clean(adapter, core, monkeypatch, evidence_recorded=frozenset({"uid-nf-a/task", "uid-nf-a/sidecar"}))
+    assert core.deletes == [("nf-a", "uid-nf-a")]
+
+
+async def test_without_evidence_nothing_is_deleted_but_the_job_is_still_reported(adapter, monkeypatch):
+    core = FakeCore([_task("nf-a")])
+    result = await _clean(adapter, core, monkeypatch, batch=FakeBatch(_job()), delete_tasks=False)
+    assert core.deletes == []
+    assert (result.found, result.job_running) == (1, True)
+
+
+async def test_the_job_is_reported_even_when_task_pods_cannot_be_listed(adapter, monkeypatch):
+    core = FakeCore([], fail_list=True)
+    core.list_namespaced_pod = _fail_task_lists(core)  # type: ignore[method-assign]
+    result = await _clean(adapter, core, monkeypatch, batch=FakeBatch(_job()))
+    assert (result.outcome, result.job_running) == (TaskCleanupOutcome.UNKNOWN, True)
+
+
+def _fail_task_lists(core):
+    def list_pods(namespace, label_selector=""):
+        if "launch-id" in label_selector:
+            raise ApiException(status=503)
+        return SimpleNamespace(items=[])
+
+    return list_pods
 
 
 async def test_deletes_per_call_are_bounded_in_count_and_time(adapter, monkeypatch):
@@ -297,9 +346,33 @@ async def test_deletes_per_call_are_bounded_in_count_and_time(adapter, monkeypat
     assert len(core.deletes) == 3
     assert (result.found, result.deleted, result.outcome) == (7, 3, TaskCleanupOutcome.PENDING)
 
+    # The time limit starts with the call: a spent budget starts no list and no delete.
     core = FakeCore([_task(f"nf-{i}") for i in range(4)])
     result = await _clean(adapter, core, monkeypatch, deadline_seconds=0.0)
-    assert core.deletes == [] and result.found == 4
+    assert core.deletes == [] and result.outcome is TaskCleanupOutcome.UNKNOWN
+
+
+async def test_a_slow_read_uses_up_the_time_for_deletes(adapter, monkeypatch):
+    import time as real_time
+
+    core = FakeCore([_task("nf-a")])
+
+    class SlowBatch(FakeBatch):
+        def read_namespaced_job(self, name, namespace):
+            real_time.sleep(0.15)
+            return super().read_namespaced_job(name, namespace)
+
+    result = await _clean(adapter, core, monkeypatch, batch=SlowBatch(), deadline_seconds=0.1)
+    assert core.deletes == [] and result.outcome is TaskCleanupOutcome.UNKNOWN
+
+
+async def test_pods_that_keep_failing_do_not_starve_the_rest(adapter, monkeypatch):
+    """Review of 1048be28, finding 4: 51 pods in a stable order, the first 50 always fail."""
+    pods = [_task(f"nf-{i:02d}") for i in range(51)]
+    core = FakeCore(pods, fail_delete={f"nf-{i:02d}" for i in range(50)})
+    for attempt in range(2):
+        await _clean(adapter, core, monkeypatch, start_at=attempt)
+    assert ("nf-50", "uid-nf-50") in core.deletes
 
 
 async def test_a_lost_delete_reply_is_retried_safely(adapter, monkeypatch):

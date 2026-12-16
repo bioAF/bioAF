@@ -39,7 +39,14 @@ pytestmark = pytest.mark.asyncio
 JOB = "bioaf-pipeline-81-1797388011"
 LAUNCH = "2747b41b5d014d51a4cca4af2d99240c"
 JOB_UID = "11111111-2222-3333-4444-555555555555"
-OOM = {"pod": "nf-a", "container": "nf-a", "exit_code": 137, "reason": "OOMKilled", "finished_at": None}
+OOM = {
+    "pod": "nf-a",
+    "pod_uid": "uid-a",
+    "container": "nf-a",
+    "exit_code": 137,
+    "reason": "OOMKilled",
+    "finished_at": None,
+}
 
 
 @pytest_asyncio.fixture
@@ -207,7 +214,7 @@ async def test_a_cancellation_cleans_up_until_the_job_is_proven_ended(factory, r
     assert cancelling.events == ["capture", "cancel", "terminations", "cleanup"]
     call = cancelling.cleanups[0]
     assert (call["namespace"], call["launch_id"], call["job_id"], call["job_uid"]) == (None, LAUNCH, JOB, JOB_UID)
-    assert call["evidence_recorded"] == frozenset({"nf-a"})
+    assert call["evidence_recorded"] == frozenset({"uid-a/nf-a"}) and call["delete_tasks"] is True
     assert await _state(factory, run_id) == "pending"
 
     # A restart later: a new adapter, the state from the database.
@@ -392,16 +399,20 @@ async def test_an_unschedulable_failure_records_its_cleanup_before_the_stop(fact
 
 
 async def test_nothing_is_deleted_while_the_evidence_cannot_be_read(factory, run_id, admin_user):
-    compute = Cluster(terminations=[RuntimeError("503"), [OOM]], answers=[_result()])
+    compute = Cluster(terminations=[RuntimeError("503"), [OOM]], answers=[_result(TaskCleanupOutcome.PENDING, found=1)])
     await _cancel(factory, run_id, admin_user.id, compute)
-    assert compute.cleanups == [] and await _state(factory, run_id) == "pending"
+    assert [c["delete_tasks"] for c in compute.cleanups] == [False]
+    assert await _state(factory, run_id) == "pending"
     restarted = Cluster(terminations=[[OOM]], answers=[_result()])
     await _monitor_pass(factory, restarted)
-    assert restarted.cleanups[0]["evidence_recorded"] == frozenset({"nf-a"})
+    assert restarted.cleanups[0]["evidence_recorded"] == frozenset({"uid-a/nf-a"})
+    assert restarted.cleanups[0]["delete_tasks"] is True
     assert await _state(factory, run_id) == "done"
     run = await _run(factory, run_id)
     assert run.provider_metadata is not None
-    assert [t["reason"] for t in run.provider_metadata["task_terminations"]] == ["OOMKilled"]
+    history = run.provider_metadata["task_terminations"]
+    assert [t["reason"] for t in history] == ["OOMKilled"]
+    assert "pod_uid" not in history[0]  # the public history keeps its shape
 
 
 async def test_the_evidence_is_committed_before_the_delete(factory, run_id, admin_user):
@@ -538,3 +549,255 @@ async def test_cleanup_state_never_appears_in_run_responses(client, admin_token,
             assert "task_cleanup" not in body and "last_attempt_at" not in body
         detail = (await client.get(f"/api/pipeline-runs/{run_id}", headers=headers)).json()
         assert detail["status"] == "cancelled"
+
+
+# --- review of 1048be28 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("first_stop", ["503", "interrupted during capture"])
+async def test_a_job_still_running_is_stopped_even_while_task_evidence_is_unavailable(
+    factory, run_id, admin_user, first_stop, caplog
+):
+    """Finding 1: the stop no longer waits on task evidence, and support is told if it never takes."""
+    cancelling = Cluster(
+        terminations=[RuntimeError("503")], answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)]
+    )
+    if first_stop == "503":
+        cancelling.cancel_failures = [RuntimeError("503")]
+        await _cancel(factory, run_id, admin_user.id, cancelling)
+        assert cancelling.events.count("cancel") == 2  # stopped again without any task evidence
+    else:
+
+        class InterruptedCapture(Cluster):
+            async def persist_job_logs(self, job_id, **identity):
+                raise asyncio.CancelledError()
+
+        interrupted = InterruptedCapture()
+        with pytest.raises(asyncio.CancelledError):
+            await _cancel(factory, run_id, admin_user.id, interrupted)
+        assert "cancel" not in interrupted.events
+        later = Cluster(
+            terminations=[RuntimeError("503")], answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)]
+        )
+        await _monitor_pass(factory, later)
+        assert later.events.count("cancel") == 1
+        assert [c["delete_tasks"] for c in later.cleanups] == [False]
+    row = await _cleanup(factory, run_id)
+    assert row is not None and (row.state, row.job_may_run) == ("pending", True)
+
+    # The Job never stops and listings never return: after a day support is told the Job may run.
+    stuck = Cluster(terminations=[RuntimeError("503")], answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)])
+    stuck.cancel_failures = [RuntimeError("503")] * 5
+    await _age(factory, run_id, TASK_CLEANUP_GIVE_UP_SECONDS + 60)
+    with caplog.at_level(logging.WARNING, logger="bioaf.pipeline_task_cleanup"):
+        await _monitor_pass(factory, stuck)
+    assert await _state(factory, run_id) == "abandoned"
+    errors = [
+        r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR and r.name == "bioaf.pipeline_task_cleanup"
+    ]
+    assert errors and JOB in errors[0] and "may still be running" in errors[0]
+
+
+async def _events_and_audits(factory, run_id):
+    async with factory() as s:
+        audits = (
+            await s.execute(
+                select(AuditLog.action).where(AuditLog.entity_type == "pipeline_run", AuditLog.entity_id == run_id)
+            )
+        ).scalars()
+        return list(audits)
+
+
+@pytest.mark.parametrize("interrupted", [True, False], ids=["interrupted during the stop", "control"])
+async def test_an_unschedulable_failure_finishes_its_completion_work_exactly_once(
+    factory, run_id, interrupted, monkeypatch
+):
+    """Finding 2: experiment, outputs, audit and notification survive an interruption, once each."""
+    deferred: list[str] = []
+    import app.services.pipeline_monitor_service as monitor_module
+
+    real_defer = monitor_module.defer_event
+
+    def record(session, event_type, payload):
+        deferred.append(event_type)
+        real_defer(session, event_type, payload)
+
+    monkeypatch.setattr(monitor_module, "defer_event", record)
+    advance = AsyncMock()
+    monkeypatch.setattr("app.services.experiment_service.ExperimentService.update_status", advance)
+
+    async with factory() as s:
+        run = (await s.execute(select(PipelineRun).where(PipelineRun.id == run_id))).scalar_one()
+        since = datetime.now(timezone.utc) - timedelta(seconds=UNSCHEDULABLE_GRACE_SECONDS + 60)
+        run.provider_metadata = {**run.provider_metadata, "unschedulable_since": since.isoformat()}
+        await s.commit()
+    scheduling = {"tasks": 4, "scheduled": 0, "unschedulable": 4, "reason": "", "message": "Insufficient storage"}
+    compute = Cluster(scheduling=scheduling, answers=[_result(TaskCleanupOutcome.PENDING, found=4)])
+
+    async def monitor_pass(cluster) -> None:
+        # Every patch but the experiment one: this test counts the real call.
+        p = _patches(cluster)
+        async with factory() as s:
+            with p[0], p[1], p[2], p[3], p[5], p[6]:
+                await PipelineMonitorService.sync_run_statuses(s)
+
+    if interrupted:
+        compute.cancel_failures = [asyncio.CancelledError()]
+        with pytest.raises(asyncio.CancelledError):
+            await monitor_pass(compute)
+        assert (await _events_and_audits(factory, run_id)).count("complete") == 0
+        assert advance.await_count == 0
+        row = await _cleanup(factory, run_id)
+        assert row is not None and row.completion_pending is True
+    else:
+        await monitor_pass(compute)
+
+    for _ in range(2):  # two fresh passes: the work happens once, not twice
+        await monitor_pass(Cluster(answers=[_result()]))
+    assert (await _run(factory, run_id)).status == "failed"
+    assert (await _events_and_audits(factory, run_id)).count("complete") == 1
+    assert deferred.count("pipeline.failed") == 1
+    assert advance.await_count == 1
+    row = await _cleanup(factory, run_id)
+    assert row is not None and row.completion_pending is False and row.state == "done"
+
+
+async def test_a_user_cancellation_does_not_run_failure_completion(factory, run_id, admin_user, monkeypatch):
+    advance = AsyncMock()
+    monkeypatch.setattr("app.services.experiment_service.ExperimentService.update_status", advance)
+    await _cancel(factory, run_id, admin_user.id, Cluster(answers=[_result(TaskCleanupOutcome.PENDING, found=1)]))
+    p = _patches(Cluster(answers=[_result()]))
+    async with factory() as s:
+        with p[0], p[1], p[2], p[3], p[5], p[6]:
+            await PipelineMonitorService.sync_run_statuses(s)
+    assert advance.await_count == 0
+    assert (await _events_and_audits(factory, run_id)).count("complete") == 0
+
+
+async def test_more_than_fifty_terminations_are_all_evidence_while_the_history_keeps_fifty(factory, run_id, admin_user):
+    """Finding 3: the 51st (an OOM) is evidence for its pod even though the public history drops one."""
+    many = [
+        {
+            "pod": f"nf-{i}",
+            "pod_uid": f"uid-{i}",
+            "container": "task",
+            "exit_code": 1,
+            "reason": "Error",
+            "finished_at": None,
+        }
+        for i in range(50)
+    ] + [
+        {
+            "pod": "nf-oom",
+            "pod_uid": "uid-oom",
+            "container": "task",
+            "exit_code": 137,
+            "reason": "OOMKilled",
+            "finished_at": None,
+        }
+    ]
+    compute = Cluster(terminations=[many], answers=[_result(TaskCleanupOutcome.PENDING, found=51)])
+    await _cancel(factory, run_id, admin_user.id, compute)
+    evidence = compute.cleanups[0]["evidence_recorded"]
+    assert len(evidence) == 51 and "uid-oom/task" in evidence
+    row = await _cleanup(factory, run_id)
+    assert row is not None and "uid-oom/task" in (row.evidence_keys or [])
+    run = await _run(factory, run_id)
+    assert run.provider_metadata is not None and len(run.provider_metadata["task_terminations"]) == 50
+
+
+async def test_a_slow_evidence_read_spends_the_attempt_and_starts_no_delete(factory, run_id, admin_user):
+    """Finding 5: the time limit covers the reads, not only the deletes."""
+
+    class Slow(Cluster):
+        async def get_task_terminations(self, run_id, namespace="", *, launch_id=None):
+            await asyncio.sleep(0.5)
+            return [OOM]
+
+    compute = Slow()
+    started = asyncio.get_running_loop().time()
+    async with factory() as s:
+        await pipeline_task_cleanup.request(s, await s.get(PipelineRun, run_id), stop_job=True)  # type: ignore[arg-type]
+    p = _patches(compute)
+    async with factory() as s:
+        run = await s.get(PipelineRun, run_id)
+        assert run is not None
+        run.status = "cancelled"
+        await pipeline_task_cleanup.request(s, run, stop_job=True)
+        await s.commit()
+        with p[0], p[1], p[2], p[3], p[4], p[5], p[6]:
+            await pipeline_task_cleanup.attempt(s, run_id, compute, deadline_seconds=0.1)
+    assert asyncio.get_running_loop().time() - started < 0.45
+    assert compute.cleanups == []
+    assert await _state(factory, run_id) == "pending"
+
+
+async def test_a_launch_with_no_recorded_namespace_lets_the_adapter_choose(factory, run_id, admin_user):
+    """Finding 6: no empty namespace reaches the adapter; its own default applies."""
+    seen: list[dict] = []
+
+    class Recording(Cluster):
+        async def get_task_terminations(self, run_id, namespace=None, *, launch_id=None, **kw):
+            seen.append({"namespace": namespace, **kw})
+            return [OOM]
+
+    compute = Recording(answers=[_result()])
+    await _cancel(factory, run_id, admin_user.id, compute)
+    assert seen == [{"namespace": None}]
+    assert compute.cleanups[0]["namespace"] is None
+
+
+async def test_the_real_adapter_uses_its_default_namespace_for_evidence(mode_adapter_factory, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.adapters.compute.kubernetes import KubernetesComputeProvider
+    from app.settings_contract import ComputeMode
+
+    provider = mode_adapter_factory(KubernetesComputeProvider, mode=ComputeMode.KUBERNETES)
+    paths: list[str] = []
+
+    class Core:
+        def list_namespaced_pod(self, namespace, label_selector=""):
+            paths.append(namespace)
+            return SimpleNamespace(items=[])
+
+    monkeypatch.setattr(provider, "_get_k8s_core_client", lambda: Core())
+    assert await provider.get_task_terminations(81, launch_id=LAUNCH) == []
+    assert await provider.get_task_terminations(81, "", launch_id=LAUNCH) == []
+    assert paths == ["bioaf-pipelines", "bioaf-pipelines"]
+
+
+async def test_a_concurrent_pass_skips_a_run_in_progress_and_other_runs_still_commit(factory, session, admin_user):
+    busy = await _make_run(session, admin_user, status="cancelled")
+    other = await _make_run(session, admin_user, status="cancelled")
+    async with factory() as s:
+        for rid in (busy, other):
+            s.add(
+                PipelineTaskCleanup(run_id=rid, state="pending", stop_job=True, requested_at=datetime.now(timezone.utc))
+            )
+        await s.commit()
+    gate, inside = asyncio.Event(), asyncio.Event()
+
+    class Slow(Cluster):
+        async def clean_up_task_pods(self, run_id, **kw):
+            if run_id == busy:
+                inside.set()
+                await gate.wait()
+            return await super().clean_up_task_pods(run_id, **kw)
+
+    slow = Slow()
+
+    async def attempt(rid, compute):
+        async with factory() as s:
+            return await pipeline_task_cleanup.attempt(s, rid, compute)
+
+    first = asyncio.create_task(attempt(busy, slow))
+    await asyncio.wait_for(inside.wait(), timeout=10)
+    concurrent = Cluster()
+    assert await asyncio.wait_for(attempt(busy, concurrent), timeout=5) == "pending"
+    assert concurrent.cleanups == []
+    assert await asyncio.wait_for(attempt(other, Cluster()), timeout=5) == "done"
+    gate.set()
+    assert await asyncio.wait_for(first, timeout=10) == "done"
+    row = await _cleanup(factory, busy)
+    assert row is not None and row.lease_until is None

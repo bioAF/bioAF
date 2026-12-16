@@ -121,15 +121,25 @@ How it stays safe and finishes:
 
 - **Recorded first.** The cancellation (or failure) and the pending cleanup are committed before the
   Job is deleted. A backend interrupted after the delete leaves a cancelled run whose task pods the
-  monitor still removes; the cancellation is not recorded twice.
-- **Evidence first.** Each pass records how the tasks ended (on the run, as before) and commits it
-  before deleting anything. A pass that cannot read that evidence deletes nothing, and a pod that ended
-  after the read is kept until a later pass records it.
+  monitor still removes; the cancellation is not recorded twice. A run failed because its tasks could
+  never be scheduled also records that its completion work (experiment status, outputs, audit entry,
+  notification) is still owed; if the backend stops before that work, the monitor does it once.
+- **Evidence first.** Each pass reads how the tasks ended and commits it before deleting anything: on
+  the run as before (the most recent 50), and privately by exact pod and container. A pod is deleted
+  only when every container of it that ended has its termination committed; a pod that ended after the
+  read, or a new pod that took an old pod's name, is kept until a later pass records it. A pass that
+  cannot read the evidence deletes no task pod.
+- **The Job is stopped regardless.** A cancelled run's Job that is still running (its first delete
+  failed or was interrupted) is deleted again under the run's recorded identity on the next pass,
+  whether or not the task evidence could be read.
 - **Proof of the end.** Cleanup finishes (`done`) only when the launch's Job is gone, replaced by
-  another launch's, or has ended, and none of its pods remain. A Job whose delete failed is still
-  running, so the next pass deletes it again under the run's recorded identity.
+  another launch's, or has ended, and none of its pods remain.
 - **Bounded.** The monitor retries every 30 seconds, also after a restart, least recently tried first:
-  up to 50 runs and 60 seconds a pass, up to 50 deletes and 20 seconds a run.
+  up to 50 runs a pass, and a pass starts no new run after 60 seconds. One run's attempt covers the
+  evidence read, the Job and pod reads, up to 50 deletes (rotating, so pods that keep failing do not
+  starve the rest) and any repeated stop, and starts nothing new after 20 seconds. A single cluster
+  call that has already started can run to its own request timeout, so an attempt or a pass can end
+  somewhat later than these limits. A second monitor pass skips a run another attempt is working on.
 - **Simulated compute** never contacts a cluster; pending cleanups wait for a real one and are never
   given up on.
 
@@ -138,14 +148,17 @@ The state is private (`pipeline_task_cleanups`), never part of a run's API respo
 | Backend log (`bioaf.pipeline_task_cleanup`) | Meaning | What to do |
 | --- | --- | --- |
 | `Run <id>: no task pods are left` | Cleanup finished | Nothing. |
-| `Run <id>: its Job was still running and was stopped again` | A cancellation's first Job delete had failed | Nothing; cleanup continues. |
-| `Task evidence for run <id> could not be read` | The cluster did not answer; nothing was deleted | Nothing unless it persists: check the backend's cluster access. |
+| `Run <id>: its Job was still running and was stopped again` | A cancellation's first Job delete had failed or was interrupted | Nothing; cleanup continues. |
+| `Run <id>: its Job <job> may still be running and could not be stopped` (warning) | The repeated stop failed this pass | Nothing unless it persists: check the backend's cluster access. |
+| `Task evidence for run <id> could not be read` | The cluster did not answer; no task pod was deleted | Nothing unless it persists: check the backend's cluster access. |
+| `Run <id>: its interrupted failure handling was finished` | Owed completion work was done after a restart | Nothing. |
 | `Run <id>: its task pods were not all removed within 24 hours; cleanup stopped` | State `abandoned` | Delete the pods with the labels the message names, in the namespace it names. |
+| `Run <id>: its Job <job> may still be running ... Check it and delete it by hand` (error) | Abandoned while the Job could still run (it can still start task pods and nodes) | Check the Job's `bioaf.io/pipeline-run` label, then `kubectl delete job <job>` in the namespace named. |
 | `Run <id> was launched before launch IDs, so its task pods are not cleaned up automatically` | A run from an earlier release; bioAF never deletes by run ID alone | Check the pods labelled `bioaf.io/run-id=<id>` belong to it, then delete them. |
 | `Run <id>: its recorded Job is ambiguous` | The run's Job record disagrees with itself | Check the pods' labels by hand before deleting any. |
 
-To see a run's cleanup state: `SELECT state, attempts, last_outcome, last_attempt_at FROM
-pipeline_task_cleanups WHERE run_id = <id>;`
+To see a run's cleanup state: `SELECT state, attempts, last_outcome, last_attempt_at, job_may_run,
+completion_pending FROM pipeline_task_cleanups WHERE run_id = <id>;`
 
 Completed runs are not cleaned up this way: Nextflow removes the task pods of a run that finishes.
 
@@ -222,6 +235,24 @@ origin; opening it without signing in gets 401.
 
   3. If the count is not zero, do not start the earlier backend; fix forward. A zero count is
      necessary but not sufficient: the other rollback requirements above still apply.
+- **Rollback and task cleanup.** Earlier backends do not retry task cleanup or finish owed failure
+  handling, and database migration 160's downgrade refuses while any of that work is unfinished.
+  Before rolling back below this release:
+
+  1. Stop the current backend.
+  2. Count unfinished work:
+
+     ```sql
+     SELECT run_id, state, completion_pending, job_may_run FROM pipeline_task_cleanups
+     WHERE state = 'pending' OR completion_pending;
+     ```
+
+  3. If any rows remain, start the current backend again and let the monitor finish them (it retries
+     every 30 seconds), or fix forward. To roll back anyway, for each row remove the run's task pods by
+     hand (`bioaf.io/run-id=<run_id>` and its `launch_id` from the run), delete its Job if
+     `job_may_run` is true, and treat a `completion_pending` run's experiment status and outputs as
+     not updated; then set `state = 'abandoned', completion_pending = false` on those rows before the
+     downgrade.
 - **Cancelling a finished run** through the API leaves it as it is: no status change, no audit
   entry and no cluster call.
 

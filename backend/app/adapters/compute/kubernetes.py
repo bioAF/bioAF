@@ -162,12 +162,13 @@ def _select_head_pod(pods, job_uid: str | None, job_id: str):
     return candidates[0] if candidates else None
 
 
-def _has_terminated_container(pod) -> bool:
-    """Whether any container of ``pod`` has a termination record (its exit evidence)."""
-    return any(
-        getattr(getattr(cs, "state", None), "terminated", None)
+def _ended_containers(pod) -> list[str]:
+    """The names of ``pod``'s containers that have a termination record (their exit evidence)."""
+    return [
+        cs.name
         for cs in (getattr(getattr(pod, "status", None), "container_statuses", None) or [])
-    )
+        if getattr(getattr(cs, "state", None), "terminated", None)
+    ]
 
 
 def _no_logs_message(job_id: str) -> str:
@@ -1411,6 +1412,8 @@ class KubernetesComputeProvider(ComputeProvider):
                 terminations.append(
                     {
                         "pod": pod.metadata.name,
+                        # Private to cleanup (which pod exactly); dropped before the run's public history.
+                        "pod_uid": getattr(pod.metadata, "uid", None),
                         "container": cs.name,
                         "exit_code": terminated.exit_code,
                         "reason": terminated.reason or "",
@@ -1438,7 +1441,9 @@ class KubernetesComputeProvider(ComputeProvider):
             # Simulated compute has no cluster: never build a client (review of 1e1ae20f, finding 1).
             return None
         try:
-            return await asyncio.to_thread(self._read_task_terminations, run_id, namespace, launch_id)
+            return await asyncio.to_thread(
+                self._read_task_terminations, run_id, namespace or DEFAULT_PIPELINE_NAMESPACE, launch_id
+            )
         except Exception as exc:
             logger.debug("Task termination read failed for run %s: %s", run_id, exc)
             return None
@@ -1456,7 +1461,9 @@ class KubernetesComputeProvider(ComputeProvider):
             # Simulated compute has no cluster: never build a client (review of 1e1ae20f, finding 1).
             return None
         try:
-            return await asyncio.to_thread(self._read_task_scheduling, run_id, namespace, launch_id)
+            return await asyncio.to_thread(
+                self._read_task_scheduling, run_id, namespace or DEFAULT_PIPELINE_NAMESPACE, launch_id
+            )
         except Exception as exc:
             logger.debug("Task scheduling read failed for run %s: %s", run_id, exc)
             return None
@@ -1474,6 +1481,8 @@ class KubernetesComputeProvider(ComputeProvider):
         job_id: str,
         job_uid: str | None,
         evidence_recorded: frozenset[str] = frozenset(),
+        delete_tasks: bool = True,
+        start_at: int = 0,
         max_deletes: int = 50,
         deadline_seconds: float = 20.0,
     ) -> TaskCleanupResult:
@@ -1482,22 +1491,31 @@ class KubernetesComputeProvider(ComputeProvider):
         Nextflow creates task pods itself, so deleting the head Job leaves them behind. A pod is
         deleted only when it carries this run's ID and this launch's own ID (re-checked on every
         listed pod), is not a pod of a Job (the head), and still has the UID it was listed with (a
-        precondition on the delete). A terminated pod whose termination is not in
-        ``evidence_recorded`` is kept, so its only evidence is never removed first. At most
-        ``max_deletes`` deletes, within ``deadline_seconds``; the rest wait for the next call.
+        precondition on the delete). A terminated pod is deleted only when every ended container of
+        it is in ``evidence_recorded`` (``"<pod uid>/<container>"``), so its only evidence is never
+        removed first, and a replacement under the same name (a new UID) is never covered by an
+        older record. ``delete_tasks=False`` deletes nothing (the caller has no evidence this pass)
+        but still reports the Job and the pods.
 
-        CLEAR needs proof that the launch's Job can create no more tasks: the Job is gone, replaced
-        by another launch's, or has ended, and none of its pods is still running. An empty pod list
-        alone is not that proof: a Job whose delete failed may not have started its head yet.
+        Work is bounded: at most ``max_deletes`` deletes, nothing started after ``deadline_seconds``
+        from the call (reads included). Candidates are tried from ``start_at`` (rotating), so pods that
+        keep failing to delete cannot starve the rest.
+
+        CLEAR needs proof that the launch's Job can create no more tasks: the Job is gone, replaced by
+        another launch's, or has ended, and none of its pods is still running. An empty pod list alone
+        is not that proof. ``job_running`` is None when the Job could not be read.
         """
         from app.adapters.task_cleanup import TaskCleanupOutcome as Outcome
         from app.platform.run_diagnostics_layout import valid_launch_id
 
+        deadline = time.monotonic() + deadline_seconds
         namespace = namespace or DEFAULT_PIPELINE_NAMESPACE
         if self.is_local:
             return TaskCleanupResult(Outcome.UNSUPPORTED, namespace=namespace)
         if not valid_launch_id(launch_id) or not job_id:
             return TaskCleanupResult(Outcome.UNKNOWN, namespace=namespace)
+        job_running: bool | None = None
+        head_running: bool | None = None
         try:
             await self._ensure_cluster_config_fresh()
             core_client = await k8s_call(self._get_k8s_core_client)
@@ -1505,6 +1523,8 @@ class KubernetesComputeProvider(ComputeProvider):
             job_running, head_running = await self._launch_can_create_tasks(
                 batch_client, core_client, namespace, run_id, job_id, job_uid
             )
+            if time.monotonic() >= deadline:
+                return TaskCleanupResult(Outcome.UNKNOWN, job_running=job_running, namespace=namespace)
             pods = await k8s_call(
                 core_client.list_namespaced_pod,
                 namespace=namespace,
@@ -1512,11 +1532,10 @@ class KubernetesComputeProvider(ComputeProvider):
             )
         except Exception as exc:
             logger.warning("Task pods of run %s could not be checked (error_type=%s)", run_id, type(exc).__name__)
-            return TaskCleanupResult(Outcome.UNKNOWN, namespace=namespace)
+            return TaskCleanupResult(Outcome.UNKNOWN, job_running=job_running, namespace=namespace)
 
         found = deleted = failed = kept = 0
-        deadline = time.monotonic() + deadline_seconds
-        attempted = 0
+        candidates = []
         for pod in pods.items or []:
             meta = pod.metadata
             labels = getattr(meta, "labels", None) or {}
@@ -1527,11 +1546,19 @@ class KubernetesComputeProvider(ComputeProvider):
             found += 1
             if getattr(meta, "deletion_timestamp", None) or not getattr(meta, "uid", None):
                 continue
-            if _has_terminated_container(pod) and meta.name not in evidence_recorded:
+            ended = _ended_containers(pod)
+            if ended and not all(f"{meta.uid}/{name}" in evidence_recorded for name in ended):
                 kept += 1
                 continue
+            candidates.append(pod)
+        if candidates and delete_tasks:
+            offset = start_at % len(candidates)
+            candidates = candidates[offset:] + candidates[:offset]
+        attempted = 0
+        for pod in candidates if delete_tasks else []:
+            meta = pod.metadata
             if attempted >= max_deletes or time.monotonic() >= deadline:
-                continue
+                break
             attempted += 1
             try:
                 await k8s_call(
@@ -1552,7 +1579,7 @@ class KubernetesComputeProvider(ComputeProvider):
                 logger.warning(
                     "Task pod %s of run %s was not deleted (error_type=%s)", meta.name, run_id, type(exc).__name__
                 )
-        clear = found == 0 and not job_running and not head_running
+        clear = found == 0 and job_running is False and head_running is False
         return TaskCleanupResult(
             Outcome.CLEAR if clear else Outcome.PENDING,
             found=found,

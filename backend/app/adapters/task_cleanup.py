@@ -28,6 +28,7 @@ class TaskCleanupResult:
     # Terminated pods not deleted because their termination was not recorded first.
     kept_for_evidence: int = 0
     # This launch's Job exists and has not ended: whoever needed it stopped must stop it again.
-    job_running: bool = False
+    # None: the Job could not be read.
+    job_running: bool | None = False
     # The namespace the adapter looked in (for operator messages).
     namespace: str | None = None

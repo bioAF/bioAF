@@ -8,6 +8,7 @@ run (a monitor pass that loaded it before a cancellation committed) cannot erase
 from datetime import datetime
 
 from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, false, func
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -27,6 +28,16 @@ class PipelineTaskCleanup(Base):
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The failure's completion work (experiment, outputs, audit, notification) is still owed: set in
+    # the commit that recorded the failure, cleared in the commit that did the work.
+    completion_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    # Terminations committed as evidence, by pod UID and container ("<uid>/<container>"). A terminated
+    # pod is deleted only when each of its ended containers is listed here.
+    evidence_keys: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # An attempt in progress holds the run until this time (its own deadline); a concurrent pass skips it.
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The last pass saw the launch's Job still able to run (or could not tell).
+    job_may_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (
         CheckConstraint("state IN ('pending', 'done', 'abandoned')", name="ck_pipeline_task_cleanups_state"),

@@ -5,11 +5,13 @@ Revises: 159
 Create Date: 2026-12-16
 
 Additive only: one new table, one row per cancelled or failed run that still needs its task pods
-removed. Nothing is backfilled; no released version recorded this state.
+removed (or its failure's completion work done). Nothing is backfilled; no released version recorded
+this state. The downgrade refuses while any row is unfinished.
 """
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
 revision = "160"
 down_revision = "159"
@@ -33,11 +35,27 @@ def upgrade() -> None:
         sa.Column("attempts", sa.Integer, nullable=False, server_default="0"),
         sa.Column("last_outcome", sa.String(16), nullable=True),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("completion_pending", sa.Boolean, nullable=False, server_default=sa.false()),
+        sa.Column("evidence_keys", postgresql.JSONB, nullable=True),
+        sa.Column("job_may_run", sa.Boolean, nullable=False, server_default=sa.false()),
+        sa.Column("lease_until", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint("state IN ('pending', 'done', 'abandoned')", name="ck_pipeline_task_cleanups_state"),
     )
     op.create_index("ix_pipeline_task_cleanups_due", "pipeline_task_cleanups", ["state", "last_attempt_at"])
 
 
 def downgrade() -> None:
+    # An earlier release neither retries these nor knows the completion work they hold: refuse while
+    # any is unfinished rather than lose it (docs/operations/pipeline-diagnostics.md, rollback).
+    unfinished = (
+        op.get_bind()
+        .execute(sa.text("SELECT count(*) FROM pipeline_task_cleanups WHERE state = 'pending' OR completion_pending"))
+        .scalar()
+    )
+    if unfinished:
+        raise RuntimeError(
+            f"{unfinished} pipeline task cleanup(s) are unfinished. Let the monitor finish them, or follow "
+            "the rollback steps in docs/operations/pipeline-diagnostics.md, before downgrading below 160."
+        )
     op.drop_index("ix_pipeline_task_cleanups_due", table_name="pipeline_task_cleanups")
     op.drop_table("pipeline_task_cleanups")

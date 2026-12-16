@@ -3674,6 +3674,15 @@
    ],
    "route": "dedicated_schema"
   },
+  "test_migration_160_task_cleanups.py": {
+   "category": "schema",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "alembic"
+   ],
+   "route": "dedicated_schema"
+  },
   "test_migrations_apply.py": {
    "category": "schema",
    "evidence": [
@@ -6354,6 +6363,7 @@
     "fixture:session",
     "async_sessionmaker",
     "create_task",
+    "defer_event",
     "http requests use their own sessions",
     "uses db_engine directly"
    ],

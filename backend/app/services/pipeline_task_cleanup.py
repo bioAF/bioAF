@@ -25,11 +25,12 @@ A run without a launch ID is never cleaned by its run ID alone (owner decision, 
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import nulls_first, select
+from sqlalchemy import nulls_first, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.registry import get_compute_adapter
@@ -47,6 +48,8 @@ TASK_CLEANUP_PASS_SECONDS = 60.0
 # Deletes per attempt, and the time one attempt may spend on them.
 MAX_DELETES_PER_ATTEMPT = 50
 ATTEMPT_DEADLINE_SECONDS = 20.0
+# Added to an attempt's deadline for its lease (commits and the last step after the deadline).
+LEASE_MARGIN_SECONDS = 10.0
 _CLEANED_STATES = ("cancelled", "failed")
 
 
@@ -54,11 +57,13 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def request(session: AsyncSession, run: PipelineRun, *, stop_job: bool) -> bool:
+async def request(session: AsyncSession, run: PipelineRun, *, stop_job: bool, completion_pending: bool = False) -> bool:
     """Record that a cancelled or failed run's task pods must be removed. True when one is recorded.
 
-    Only for a run with a recorded Job and launch ID; the others are logged for the operator. Recording
-    twice keeps the first record. The caller commits (before any irreversible cluster action).
+    Only for a run with a recorded Job and launch ID; the others are logged for the operator.
+    ``completion_pending`` also records that the failure's completion work is still owed (it is done
+    by whoever clears it, exactly once). Recording twice keeps the first record. The caller commits
+    (before any irreversible cluster action).
     """
     if run.status not in _CLEANED_STATES or not run.compute_job_ref:
         return False
@@ -80,20 +85,71 @@ async def request(session: AsyncSession, run: PipelineRun, *, stop_job: bool) ->
             f" ({job.namespace})" if job.namespace else "",
         )
         return False
-    session.add(PipelineTaskCleanup(run_id=run.id, state="pending", stop_job=stop_job, requested_at=_now()))
+    session.add(
+        PipelineTaskCleanup(
+            run_id=run.id,
+            state="pending",
+            stop_job=stop_job,
+            completion_pending=completion_pending,
+            requested_at=_now(),
+        )
+    )
     return True
+
+
+async def completion_done(session: AsyncSession, run_id: int) -> None:
+    """Clear owed completion work, in the transaction that did it."""
+    cleanup = await session.get(PipelineTaskCleanup, run_id)
+    if cleanup is not None and cleanup.completion_pending:
+        cleanup.completion_pending = False
 
 
 async def attempt(
     session: AsyncSession, run_id: int, compute_adapter=None, *, deadline_seconds: float | None = None
 ) -> str | None:
-    """One cleanup pass for a run, committed. Returns its state afterwards. Never raises."""
+    """One pass for a run, committed: owed completion work, then a bounded cleanup. Never raises."""
+    budget = ATTEMPT_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+    deadline = time.monotonic() + max(0.0, budget)
     try:
-        return await _attempt(session, run_id, compute_adapter, deadline_seconds)
+        await _complete_if_owed(session, run_id)
+    except Exception as exc:
+        await session.rollback()
+        logger.warning("Completion work for run %d did not run (error_type=%s)", run_id, type(exc).__name__)
+    try:
+        return await _attempt(session, run_id, compute_adapter, deadline)
     except Exception as exc:
         await session.rollback()
         logger.warning("Task cleanup for run %d did not run (error_type=%s)", run_id, type(exc).__name__)
         return None
+
+
+async def _complete_if_owed(session: AsyncSession, run_id: int) -> None:
+    """Finish a failure whose completion work was interrupted (experiment, outputs, audit,
+    notification), exactly once: the work and clearing the flag commit together."""
+    cleanup = await session.get(PipelineTaskCleanup, run_id, with_for_update=True, populate_existing=True)
+    if cleanup is None or not cleanup.completion_pending:
+        await session.commit()
+        return
+    from sqlalchemy.orm import selectinload
+
+    from app.services.pipeline_monitor_service import PipelineMonitorService
+
+    run = (
+        await session.execute(
+            select(PipelineRun)
+            .options(selectinload(PipelineRun.processes))
+            .where(PipelineRun.id == run_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if run is None or run.status != "failed":
+        cleanup.completion_pending = False
+        await session.commit()
+        return
+    await PipelineMonitorService._handle_completion(session, run, log_captured=True)
+    cleanup.completion_pending = False
+    await session.commit()
+    logger.info("Run %d: its interrupted failure handling was finished", run_id)
 
 
 async def _pending(session: AsyncSession, run_id: int) -> PipelineTaskCleanup | None:
@@ -101,7 +157,11 @@ async def _pending(session: AsyncSession, run_id: int) -> PipelineTaskCleanup | 
     return cleanup if cleanup is not None and cleanup.state == "pending" else None
 
 
-async def _attempt(session: AsyncSession, run_id: int, compute_adapter, deadline_seconds: float | None) -> str | None:
+def _left(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
+async def _attempt(session: AsyncSession, run_id: int, compute_adapter, deadline: float) -> str | None:
     cleanup = await _pending(session, run_id)
     if cleanup is None:
         await session.commit()
@@ -111,6 +171,13 @@ async def _attempt(session: AsyncSession, run_id: int, compute_adapter, deadline
         # Kept for a backend that can do it; not an attempt, never escalated.
         await session.commit()
         return "pending"
+    now = _now()
+    lease = cleanup.lease_until
+    if lease is not None and (lease if lease.tzinfo else lease.replace(tzinfo=timezone.utc)) > now:
+        # Another pass is working on this run; it holds it until its own deadline.
+        await session.commit()
+        return "pending"
+    cleanup.lease_until = now + timedelta(seconds=max(0.0, _left(deadline)) + LEASE_MARGIN_SECONDS)
     run = await session.get(PipelineRun, run_id, populate_existing=True)
     job = recorded_job(run) if run is not None else None
     if run is None or job is None or not job.launch_id:
@@ -118,29 +185,36 @@ async def _attempt(session: AsyncSession, run_id: int, compute_adapter, deadline
         await session.commit()
         return cleanup.state
 
-    # 1. Evidence: how the tasks ended, committed before any pod is deleted.
-    terminations = await _read_terminations(compute_adapter, run, job)
-    if terminations is None:
-        _record(cleanup, run_id, TaskCleanupOutcome.UNKNOWN.value, None, job)
-        await session.commit()
-        return cleanup.state
-    from app.services.pipeline_monitor_service import merge_task_terminations
+    # 1. Evidence: how the tasks ended, committed (privately by exact pod and container) before any
+    #    pod is deleted. Without it this pass deletes no task pod; it still checks and stops the Job.
+    terminations = await _read_terminations(compute_adapter, run, job, _left(deadline))
+    if terminations is not None:
+        from app.services.pipeline_monitor_service import merge_task_terminations
 
-    merge_task_terminations(run, terminations)
+        merge_task_terminations(run, terminations)
+        keys = set(cleanup.evidence_keys or [])
+        keys.update(f"{t['pod_uid']}/{t['container']}" for t in terminations if t.get("pod_uid") and t.get("container"))
+        cleanup.evidence_keys = sorted(keys)
+    evidence = frozenset(cleanup.evidence_keys or [])
+    starting_at = cleanup.attempts or 0
     await session.commit()
-    recorded = frozenset(str(t.get("pod")) for t in terminations if t.get("pod"))
 
-    # 2. Delete, bounded, with proof of the end.
-    result = await _clean(compute_adapter, run, job, recorded, deadline_seconds)
+    # 2. Delete (only with evidence), bounded, with proof of the end.
+    result = await _clean(compute_adapter, run, job, evidence, terminations is not None, starting_at, deadline)
     cleanup = await _pending(session, run_id)
     if cleanup is None:
         await session.commit()
         return None
 
-    # 3. A Job that had to be stopped and still runs is stopped again, under the run's identity.
-    if result is not None and result.job_running and cleanup.stop_job:
-        await _stop_again(run, job, compute_adapter)
-    _record(cleanup, run_id, result.outcome.value if result else TaskCleanupOutcome.UNKNOWN.value, result, job)
+    # 3. A Job that had to be stopped and still runs is stopped again under the run's identity, whether
+    #    or not the task evidence could be read.
+    if result is not None and result.job_running and cleanup.stop_job and _left(deadline) > 0:
+        await _stop_again(run, job, compute_adapter, _left(deadline))
+    outcome = result.outcome.value if result else TaskCleanupOutcome.UNKNOWN.value
+    if terminations is None and outcome == TaskCleanupOutcome.PENDING.value:
+        outcome = TaskCleanupOutcome.UNKNOWN.value
+    cleanup.job_may_run = result is None or result.job_running is not False
+    _record(cleanup, run_id, outcome, result, job)
     await session.commit()
     return cleanup.state
 
@@ -155,9 +229,18 @@ def _supported(compute_adapter) -> bool | None:
         return None
 
 
-async def _read_terminations(compute_adapter, run: PipelineRun, job: RecordedJob) -> list | None:
+def _scope(job: RecordedJob) -> dict:
+    """The launch's namespace when recorded; otherwise the adapter applies its own default."""
+    return {"namespace": job.namespace} if job.namespace else {}
+
+
+async def _read_terminations(compute_adapter, run: PipelineRun, job: RecordedJob, seconds: float) -> list | None:
+    if seconds <= 0:
+        return None
     try:
-        found = await compute_adapter.get_task_terminations(run.id, job.namespace or "", launch_id=job.launch_id)
+        found = await asyncio.wait_for(
+            compute_adapter.get_task_terminations(run.id, launch_id=job.launch_id, **_scope(job)), timeout=seconds
+        )
     except Exception as exc:
         logger.warning("Task evidence for run %d could not be read (error_type=%s)", run.id, type(exc).__name__)
         return None
@@ -165,18 +248,32 @@ async def _read_terminations(compute_adapter, run: PipelineRun, job: RecordedJob
 
 
 async def _clean(
-    compute_adapter, run: PipelineRun, job: RecordedJob, recorded: frozenset[str], deadline_seconds: float | None
+    compute_adapter,
+    run: PipelineRun,
+    job: RecordedJob,
+    evidence: frozenset[str],
+    delete_tasks: bool,
+    start_at: int,
+    deadline: float,
 ) -> TaskCleanupResult | None:
+    seconds = _left(deadline)
+    if seconds <= 0:
+        return None
     try:
-        result = await compute_adapter.clean_up_task_pods(
-            run.id,
-            namespace=job.namespace,
-            launch_id=job.launch_id,
-            job_id=job.job,
-            job_uid=job.job_uid,
-            evidence_recorded=recorded,
-            max_deletes=MAX_DELETES_PER_ATTEMPT,
-            deadline_seconds=ATTEMPT_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds,
+        result = await asyncio.wait_for(
+            compute_adapter.clean_up_task_pods(
+                run.id,
+                namespace=job.namespace,
+                launch_id=job.launch_id,
+                job_id=job.job,
+                job_uid=job.job_uid,
+                evidence_recorded=evidence,
+                delete_tasks=delete_tasks,
+                start_at=start_at,
+                max_deletes=MAX_DELETES_PER_ATTEMPT,
+                deadline_seconds=seconds,
+            ),
+            timeout=seconds,
         )
     except Exception as exc:
         logger.warning("Task cleanup for run %d failed (error_type=%s)", run.id, type(exc).__name__)
@@ -184,15 +281,26 @@ async def _clean(
     return result if isinstance(result, TaskCleanupResult) else None
 
 
-async def _stop_again(run: PipelineRun, job: RecordedJob, compute_adapter) -> None:
+async def _stop_again(run: PipelineRun, job: RecordedJob, compute_adapter, seconds: float) -> None:
     from app.services.pipeline_log_capture import capture_run_log
 
-    await capture_run_log(run, compute_adapter)
     try:
-        await compute_adapter.cancel_job(job.job, **job.adapter_identity())
+        # The log first, if time allows; the stop matters more than the log.
+        await asyncio.wait_for(capture_run_log(run, compute_adapter), timeout=seconds / 2)
+    except Exception:
+        logger.info("Run %d: its log was not saved before the Job was stopped again", run.id)
+    try:
+        await asyncio.wait_for(
+            compute_adapter.cancel_job(job.job, **job.adapter_identity()), timeout=max(0.1, seconds / 2)
+        )
         logger.info("Run %d: its Job was still running and was stopped again", run.id)
     except Exception as exc:
-        logger.warning("Run %d: its Job could not be stopped (error_type=%s)", run.id, type(exc).__name__)
+        logger.warning(
+            "Run %d: its Job %s may still be running and could not be stopped (error_type=%s)",
+            run.id,
+            job.job,
+            type(exc).__name__,
+        )
 
 
 def _record(
@@ -203,11 +311,12 @@ def _record(
     job: RecordedJob | None,
 ) -> None:
     now = _now()
+    cleanup.lease_until = None
     cleanup.attempts = (cleanup.attempts or 0) + 1
     cleanup.last_attempt_at = now
     cleanup.last_outcome = outcome
     if outcome == TaskCleanupOutcome.CLEAR.value:
-        cleanup.state, cleanup.finished_at = "done", now
+        cleanup.state, cleanup.finished_at, cleanup.job_may_run = "done", now, False
         logger.info("Run %d: no task pods are left (after %d passes)", run_id, cleanup.attempts)
         return
     requested = cleanup.requested_at
@@ -217,6 +326,7 @@ def _record(
         return
     cleanup.state, cleanup.finished_at = "abandoned", now
     namespace = (result.namespace if result else None) or (job.namespace if job else None)
+    where = f"namespace {namespace}" if namespace else "its pipeline namespace"
     logger.warning(
         "Run %d: its task pods were not all removed within %d hours; cleanup stopped. Delete the pods "
         "labelled bioaf.io/run-id=%d,bioaf.io/launch-id=%s in %s by hand.",
@@ -224,8 +334,17 @@ def _record(
         TASK_CLEANUP_GIVE_UP_SECONDS // 3600,
         run_id,
         (job.launch_id if job else None) or "<its launch ID>",
-        f"namespace {namespace}" if namespace else "its pipeline namespace",
+        where,
     )
+    if cleanup.job_may_run:
+        logger.error(
+            "Run %d: its Job %s may still be running in %s and can still start task pods and nodes. "
+            "Check it and delete it by hand (kubectl delete job %s), after checking its bioaf.io/pipeline-run label.",
+            run_id,
+            job.job if job else "<its Job>",
+            where,
+            job.job if job else "<its Job>",
+        )
 
 
 async def sweep(session: AsyncSession, compute_adapter=None) -> int:
@@ -234,7 +353,7 @@ async def sweep(session: AsyncSession, compute_adapter=None) -> int:
         (
             await session.execute(
                 select(PipelineTaskCleanup.run_id)
-                .where(PipelineTaskCleanup.state == "pending")
+                .where(or_(PipelineTaskCleanup.state == "pending", PipelineTaskCleanup.completion_pending))
                 .order_by(nulls_first(PipelineTaskCleanup.last_attempt_at.asc()), PipelineTaskCleanup.requested_at)
                 .limit(TASK_CLEANUP_BATCH)
             )

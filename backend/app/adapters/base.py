@@ -128,13 +128,16 @@ class ComputeProvider(ABC):
         job_id: str,
         job_uid: str | None,
         evidence_recorded: frozenset[str] = frozenset(),
+        delete_tasks: bool = True,
+        start_at: int = 0,
         max_deletes: int = 50,
         deadline_seconds: float = 20.0,
     ) -> TaskCleanupResult:
         """Remove a finished launch's leftover task workloads, bounded per call.
 
-        ``evidence_recorded`` names the task workloads whose termination is already recorded: a
-        terminated one not named is kept, so its only evidence is never removed first.
+        ``evidence_recorded`` holds ``"<workload uid>/<container>"`` for each recorded termination: a
+        terminated workload with an ended container not listed is kept, so its only evidence is never
+        removed first. ``delete_tasks=False`` only reports. ``start_at`` rotates the order of tries.
         """
         return TaskCleanupResult(TaskCleanupOutcome.UNSUPPORTED)
 

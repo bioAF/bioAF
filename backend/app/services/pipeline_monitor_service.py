@@ -366,10 +366,12 @@ class PipelineMonitorService:
         run.error_message = f"No node could run this pipeline's tasks for over {minutes} minutes: {detail}"
         metadata.pop("unschedulable_since", None)
         run.provider_metadata = metadata
-        # The failure and the cleanup it needs are durable before the Job is deleted: an interruption
-        # after the delete leaves a failed run whose task pods the monitor still removes.
-        await pipeline_task_cleanup.request(session, run, stop_job=True)
-        await session.commit()
+        # The failure, the cleanup it needs and the completion work it still owes are durable before
+        # the Job is deleted: an interruption after the delete leaves a failed run whose task pods the
+        # monitor still removes and whose completion it finishes once. A run without a cleanup record
+        # (launched before launch IDs) keeps the single transaction it always had.
+        if await pipeline_task_cleanup.request(session, run, stop_job=True, completion_pending=True):
+            await session.commit()
 
         # Marking the row terminates NOTHING. Run 45 was flagged failed and its
         # Kubernetes Job kept running for 23 hours: the head pod held a node, its
@@ -809,9 +811,11 @@ class PipelineMonitorService:
                 logger.warning("Log capture for run %d did not run (error_type=%s)", run.id, type(e).__name__)
 
         # A failed run's task pods outlive its head (Nextflow created them, not the Job): record that
-        # this launch's must be removed. The cleanup runs after this transition commits.
+        # this launch's must be removed. The cleanup runs after this transition commits. Completion work
+        # owed by an interrupted failure is settled here, in the same transaction as the work.
         if run.status == "failed" and run.compute_job_ref:
             await pipeline_task_cleanup.request(session, run, stop_job=False)
+        await pipeline_task_cleanup.completion_done(session, run.id)
 
         is_custom = run.custom_pipeline_version_id is not None
 
@@ -1207,7 +1211,8 @@ def merge_task_terminations(run: PipelineRun, terminations: list) -> bool:
         if key in seen:
             continue
         seen.add(key)
-        existing.append(t)
+        # The pod UID identifies the exact pod for cleanup only; the public history keeps its shape.
+        existing.append({k: v for k, v in t.items() if k != "pod_uid"})
         added = True
         logger.info(
             "Run %d task %s terminated: exit=%s reason=%s",

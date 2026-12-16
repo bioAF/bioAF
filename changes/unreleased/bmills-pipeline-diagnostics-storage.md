@@ -18,10 +18,13 @@
   (the default) schedules tasks again; pools of 300 GB and larger keep the 120 GB request for
   genome-scale steps.
 - When a Pipeline Run launched by this release is cancelled or fails, bioAF removes the task pods
-  Nextflow left behind (only that launch's, after recording how they ended), retrying until the
-  launch's Job has ended and none are left, also after a restart or an interrupted cancellation.
-  Runs launched earlier are not cleaned up automatically; the backend log names them. Database
-  migration 160 adds the private table that tracks this.
+  Nextflow left behind: only that launch's, each only after recording how it ended, retrying until
+  the launch's Job has ended and none are left. A cancelled run's Job that is still running is
+  stopped again. This continues after a restart or an interrupted cancellation, and a failure
+  interrupted before its completion work (experiment status, outputs, audit, notification) gets that
+  work done once. Runs launched earlier are not cleaned up automatically; the backend log names them.
+  Database migration 160 adds the private table that tracks this; its downgrade refuses while any of
+  it is unfinished (see the operator guide's rollback steps).
 - Failure notifications and activity-feed entries no longer include workload log text. The run page
   still shows the end of the log.
 
@@ -37,11 +40,12 @@
 
 ### Operations
 
-- Applying a reviewed Terraform plan (and the other streamed infrastructure actions) no longer hangs
-  after Terraform finishes, and a reviewed plan is applied once even when it is submitted twice. The
-  operation used to wait on the request's own open transaction, so it stayed "running" and kept every
-  other infrastructure action blocked until the backend restarted. Database migration 159 changes how
-  the one-operation-at-a-time rule is enforced; the rule itself is unchanged, and the migration can be
+- Applying a reviewed Terraform plan no longer hangs after Terraform finishes, and a reviewed plan is
+  applied at most once: a second submission is refused, and once Terraform may have acted the plan
+  can never be applied again, even if bioAF then fails to record the result (that operation instead
+  waits for an administrator to mark it recovered). A request that ends before Terraform starts
+  releases its operation and leaves the plan ready to apply. Database migration 159 changes how the
+  one-operation-at-a-time rule is enforced; the rule itself is unchanged, and the migration can be
   downgraded.
 - New operator guide: `docs/operations/pipeline-diagnostics.md` (what is kept and where, missing
   versus denied, access, upgrade and rollback, File moves and cleanup).
