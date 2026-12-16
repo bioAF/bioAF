@@ -22,8 +22,8 @@ from app.adapters.compute import ec2_quota
 from app.services.cluster_quota import PoolPlan, QuotaDemand, gce_demand
 from app.platform.node_capacity import (
     GKE_ALLOCATABLE_FALLBACK,
-    GKE_DISK_ALLOCATABLE_FRACTION,
     GKE_MACHINE_ALLOCATABLE,
+    gke_disk_allocatable_gb,
 )
 from app.services.machine_types import MACHINE_TYPES, machine_type_capacity
 
@@ -150,7 +150,7 @@ _GCP = ClusterCatalog(
     defaults=ClusterDefaults("n2-highmem-16", 20, True, 100, "pd-standard", "e2-standard-8", 5),
     _shape=machine_type_capacity,
     _allocatable=_gke_allocatable,
-    _disk_allocatable=lambda size: int(size * GKE_DISK_ALLOCATABLE_FRACTION),
+    _disk_allocatable=gke_disk_allocatable_gb,
     _aliases={},
     _quota_demand=lambda _catalog, plan, quotas: gce_demand(plan, quotas),
 )

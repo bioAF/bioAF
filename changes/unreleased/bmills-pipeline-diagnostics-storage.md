@@ -13,6 +13,10 @@
   own Organization. Opening a report directly cannot run its scripts with bioAF's origin.
 - On GCP, a run's System Logs read from Cloud Logging now keep their blank lines and final line
   ending, so they match the log shown while the pod was running and the saved copy.
+- On GCP, nf-core task pods no longer ask for more disk than a pipelines node can grant. bioAF now
+  sizes each task's disk request from GKE's own storage reservation, so a 100 GB pipelines pool
+  (the default) schedules tasks again; pools of 300 GB and larger keep the 120 GB request for
+  genome-scale steps.
 - Failure notifications and activity-feed entries no longer include workload log text. The run page
   still shows the end of the log.
 

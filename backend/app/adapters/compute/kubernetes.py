@@ -48,8 +48,8 @@ from app.adapters.storage.retained_text import (
 from app.platform.run_diagnostics_layout import saved_log_belongs
 from app.platform.node_capacity import (
     GKE_ALLOCATABLE_FALLBACK,
-    GKE_DISK_ALLOCATABLE_FRACTION,
     GKE_MACHINE_ALLOCATABLE,
+    gke_disk_allocatable_gb,
 )
 from app.platform.work_dir_layout import work_dir_key
 from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
@@ -1582,7 +1582,6 @@ class KubernetesComputeProvider(ComputeProvider):
     _STEP_DISK_REQUEST_GB = 120
 
     # Measured GKE allocatable capacity (app.platform.node_capacity), for specs without a resolved pool.
-    _ALLOCATABLE_DISK_FRACTION = GKE_DISK_ALLOCATABLE_FRACTION
     _MACHINE_ALLOCATABLE = GKE_MACHINE_ALLOCATABLE
 
     @staticmethod
@@ -1681,7 +1680,7 @@ class KubernetesComputeProvider(ComputeProvider):
             allocatable_gb = pipeline_pool.disk_allocatable_gb
         else:
             raw_disk_gb = pipeline_disk_gb or 100
-            allocatable_gb = int(raw_disk_gb * KubernetesComputeProvider._ALLOCATABLE_DISK_FRACTION)
+            allocatable_gb = gke_disk_allocatable_gb(raw_disk_gb)
         disk_request_gb = max(10, min(KubernetesComputeProvider._STEP_DISK_REQUEST_GB, allocatable_gb))
         lines.append(f'process.disk = {{ "{disk_request_gb}.GB" }}')
 

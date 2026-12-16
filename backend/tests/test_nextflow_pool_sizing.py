@@ -82,5 +82,5 @@ async def test_the_job_capacity_on_gcp_is_its_measured_sizing(session):
     await _set_config(session, "k8s_pipeline_disk_size_gb", "500")
     await session.flush()
     assert await cs.pipeline_job_capacity(session) == PipelinePoolCapacity(
-        cpus=14, memory_gb=110, disk_allocatable_gb=300
+        cpus=14, memory_gb=110, disk_allocatable_gb=334
     )

@@ -85,8 +85,8 @@ def test_gcp_allocatable_capacity_is_the_measured_table(name, allocatable):
 
 
 def test_gcp_disk_allocatable_keeps_its_measured_ratio():
-    assert catalog_for("gcp").disk_allocatable_gb(500) == 300
-    assert catalog_for("gcp").disk_allocatable_gb(100) == 60
+    assert catalog_for("gcp").disk_allocatable_gb(500) == 334
+    assert catalog_for("gcp").disk_allocatable_gb(100) == 41
 
 
 # --- AWS: native identifiers with real shapes ----------------------------------------------------
