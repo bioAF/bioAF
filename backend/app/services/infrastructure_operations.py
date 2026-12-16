@@ -1031,6 +1031,19 @@ async def owned(operation_id: int) -> AsyncIterator[OperationHandle]:
         _reset(token)
 
 
+class OutcomeNotSaved(DomainError):
+    """The work finished (Terraform may have acted) but its outcome could not be recorded."""
+
+    code = "outcome_not_saved"
+
+
+OUTCOME_NOT_SAVED_MESSAGE = (
+    "Terraform finished, but bioAF could not record the result. The run is kept from being applied "
+    "again; check the infrastructure, then mark this operation recovered."
+)
+_HELD_TERMINAL = ("apply_complete", "apply_error")
+
+
 async def operation_stream(
     operation_id: int,
     events: AsyncIterator,
@@ -1046,8 +1059,10 @@ async def operation_stream(
 
     ``settle`` lets the request make its own outcome durable before exclusion ends: it is called
     with ``"outcome"`` (commit), ``"interrupted"`` (commit what the stopped executor recorded) or
-    ``"error"`` (roll back) before the operation finishes. Without it, a second request for the same
-    work could be admitted while the first request's outcome was still uncommitted.
+    ``"error"`` (roll back) before the operation finishes. With it, the terminal event is sent only
+    after the outcome is committed, so the client sees one result. When the work finished but its
+    outcome cannot be committed, the operation requires recovery (it keeps exclusion) and
+    ``OutcomeNotSaved`` is raised in place of the terminal event.
     """
     handle = OperationHandle(operation_id)
     tracker = StackTracker(handle, terminal=terminal)
@@ -1059,20 +1074,47 @@ async def operation_stream(
             with _shielded():
                 await settle(kind)
 
+    async def unsaved(exc: BaseException) -> None:
+        with _shielded():
+            try:
+                await request_settles("error")
+            except Exception:
+                logger.warning("Operation %s: the request did not roll back cleanly", operation_id, exc_info=True)
+            await finish(
+                operation_id, OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code)
+            )
+        logger.error(
+            "Operation %s: its work finished but the outcome was not recorded (error_type=%s)",
+            operation_id,
+            type(exc).__name__,
+        )
+
+    held = None
+    first = True
     try:
         await _start(handle)
         await handle.step("prerequisites", "Checking prerequisites", "running")
-        first = True
         async for event in events:
             if first:
                 await handle.step("prerequisites", state="done")
                 first = False
             await tracker.observe(event)
+            if settle is not None and getattr(event, "event_type", None) in _HELD_TERMINAL:
+                held = event
+                continue
             yield event
         result = tracker.result()
         if result.status == "succeeded":
             await handle.step("cleanup", "Final cleanup", "done")
-        await request_settles("outcome")
+        if held is not None:
+            try:
+                await request_settles("outcome")
+            except Exception as exc:
+                await unsaved(exc)
+                raise OutcomeNotSaved(OUTCOME_NOT_SAVED_MESSAGE) from exc
+            yield held
+        else:
+            await request_settles("outcome")
         await finish(operation_id, result)
     except (asyncio.CancelledError, GeneratorExit):
         with _shielded():
@@ -1091,6 +1133,8 @@ async def operation_stream(
                 or OperationResult("interrupted", "The connection closed while this was running.", "interrupted"),
             )
         raise
+    except OutcomeNotSaved:
+        raise
     except ProcessNotSettled:
         with _shielded():
             await request_settles("interrupted")
@@ -1102,10 +1146,18 @@ async def operation_stream(
             )
         raise
     except DomainError as exc:
+        if settle is not None and tracker.outcome is not None:
+            await unsaved(exc)
+            raise OutcomeNotSaved(OUTCOME_NOT_SAVED_MESSAGE) from exc
         await request_settles("error")
         await finish(operation_id, failed(str(exc) or "The operation failed.", exc.code))
         raise
-    except Exception:
+    except Exception as exc:
+        if settle is not None and tracker.outcome is not None:
+            # Terraform reported its result, then recording it failed: never a plain failure that
+            # would let the same approval be applied again.
+            await unsaved(exc)
+            raise OutcomeNotSaved(OUTCOME_NOT_SAVED_MESSAGE) from exc
         await request_settles("error")
         await finish(
             operation_id,

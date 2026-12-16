@@ -18,6 +18,7 @@ from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
+from app.services import terraform_executor
 from app.services.terraform_executor import TerraformExecutor, TerraformProgressEvent
 
 pytestmark = pytest.mark.asyncio
@@ -120,6 +121,7 @@ def _scripted_apply(calls: list[int], outcomes: list[str], gate: asyncio.Event |
         await TerraformExecutor._join_operation(session, row)
         row.status = "applying"
         await session.flush()
+        terraform_executor._applies_launched.add(run_id)  # where the real executor launches Terraform
         yield TerraformProgressEvent(event_type="progress", message="applying")
         if gate is not None:
             await gate.wait()
@@ -211,8 +213,13 @@ async def test_a_request_that_read_the_plan_before_the_first_settled_is_refused_
         if accepted:  # the second request: it has read the run already; let the first finish first
             second_read.set()
             await first_done.wait()
+            op_id = await real_accept(current_user, action, key, inputs)
+            accepted.append(op_id)
+            return op_id
         op_id = await real_accept(current_user, action, key, inputs)
         accepted.append(op_id)
+        # The first request holds exclusion but has not claimed the plan yet when the second reads it.
+        await second_read.wait()
         return op_id
 
     monkeypatch.setattr(route, "_accept", accept)
@@ -272,3 +279,191 @@ async def test_an_interrupted_stream_settles_terraform_and_the_request_before_th
         assert (await stream.__anext__()).event_type == "progress"
         await stream.aclose()
     assert order == ["executor settled", "request interrupted", "operation interrupted"]
+
+
+# --- Recovery when an apply fails part way (review of 1048be28) -----------------------------------
+
+
+async def _op_rows(db_engine):
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as other:
+        return (
+            await other.execute(
+                text(
+                    "SELECT id, status, exclusive_slot, error_category FROM infrastructure_operations "
+                    "WHERE action = 'terraform_apply' ORDER BY id"
+                )
+            )
+        ).all()
+
+
+def _after_success(calls: list[int], fault):
+    """Terraform succeeds; then recording the result fails as ``fault`` makes it."""
+    from app.models.component import TerraformRun
+
+    async def apply(session, run_id, user_id):
+        calls.append(run_id)
+        row = await session.get(TerraformRun, run_id)
+        await TerraformExecutor._join_operation(session, row)
+        row.status = "applying"
+        await session.flush()
+        terraform_executor._applies_launched.add(run_id)  # where the real executor launches Terraform
+        yield TerraformProgressEvent(event_type="progress", message="applying")
+        row.status = "completed"
+        await session.flush()
+        yield TerraformProgressEvent(event_type="apply_complete", message="Apply complete")
+        await fault(session)
+
+    return apply
+
+
+async def _audit_fails(session):
+    # The executor's audit entry after the terminal event, failing in PostgreSQL.
+    await session.execute(text("SELECT 1/0"))
+
+
+async def _commit_fails(session):
+    # A row that only fails when the request commits (a deferred foreign key).
+    await session.execute(text("SET CONSTRAINTS ALL DEFERRED"))
+    await session.execute(
+        text(
+            "INSERT INTO audit_log (user_id, entity_type, entity_id, action, details) "
+            "VALUES (2147483000, 'terraform', 1, 'apply', '{}')"
+        )
+    )
+
+
+@pytest.mark.parametrize("fault", [_audit_fails, _commit_fails], ids=["audit write", "request commit"])
+async def test_an_apply_whose_result_cannot_be_recorded_is_never_applied_again(
+    client, admin_token, admin_user, session, db_engine, monkeypatch, fault
+):
+    run_id = await _plan(session, admin_user)
+    calls: list[int] = []
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(_after_success(calls, fault)))
+
+    first = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    events = _events(first.text)
+    # One consistent result: never "complete" followed by an error.
+    assert events.count("apply_complete") == 0
+    assert events[-1] == "apply_error"
+    assert "could not record the result" in first.text
+
+    status, link = await _run_and_link(db_engine, run_id)
+    ops_rows = await _op_rows(db_engine)
+    assert status == "applying" and link == ops_rows[0].id
+    assert (ops_rows[0].status, ops_rows[0].exclusive_slot, ops_rows[0].error_category) == (
+        "recovery_required",
+        1,
+        "outcome_not_saved",
+    )
+
+    again = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert again.status_code == 409
+    assert calls == [run_id]
+
+
+async def test_a_deferred_violation_really_fails_only_at_commit(session, admin_user):
+    """Control for the fault above: the insert itself succeeds, the commit does not."""
+    from sqlalchemy.exc import DBAPIError
+
+    _ = admin_user
+    with pytest.raises(DBAPIError):
+        await _commit_fails(session)
+        await session.commit()
+    await session.rollback()
+
+
+@pytest.mark.parametrize("fault", ["database error", "cancelled"])
+async def test_a_request_stopped_at_its_claim_releases_exclusion_and_the_plan(
+    client, admin_token, admin_user, session, db_engine, monkeypatch, fault
+):
+    import app.api.terraform_executor as route
+
+    run_id = await _plan(session, admin_user)
+    calls: list[int] = []
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(_scripted_apply(calls, ["apply_complete"])))
+    real_update = route.update
+
+    def broken_update(table):
+        if fault == "cancelled":
+            raise asyncio.CancelledError()
+        # A claim PostgreSQL rejects (NOT NULL), as a real database error at that statement.
+        return real_update(table).values(triggered_by_user_id=None)
+
+    monkeypatch.setattr(route, "update", broken_update)
+    with pytest.raises(BaseException):
+        response = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+        if response.status_code >= 500:
+            raise RuntimeError("500")
+    monkeypatch.setattr(route, "update", real_update)
+
+    ops_rows = await _op_rows(db_engine)
+    assert [(row.status, row.exclusive_slot) for row in ops_rows] == [("interrupted", None)]
+    assert (await _run_and_link(db_engine, run_id)) == ("awaiting_confirmation", None)
+
+    retry = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert retry.status_code == 200 and _events(retry.text)[-1] == "apply_complete"
+    assert calls == [run_id]
+
+
+async def test_a_disconnect_while_the_headers_are_sent_releases_exclusion_and_the_plan(
+    client, admin_token, admin_user, session, db_engine, monkeypatch
+):
+    import app.main as main_module
+
+    run_id = await _plan(session, admin_user)
+    calls: list[int] = []
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(_scripted_apply(calls, ["apply_complete"])))
+    path = f"/api/v1/infrastructure/terraform/apply/{run_id}"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test"), (b"authorization", f"Bearer {admin_token}".encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 80),
+        "state": {},
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            raise OSError("client went away")
+
+    with pytest.raises(OSError):
+        await main_module.app(scope, receive, send)
+
+    assert calls == []
+    ops_rows = await _op_rows(db_engine)
+    assert [(row.status, row.exclusive_slot) for row in ops_rows] == [("interrupted", None)]
+    assert (await _run_and_link(db_engine, run_id)) == ("awaiting_confirmation", None)
+
+    retry = await client.post(path, headers=_auth(admin_token))
+    assert retry.status_code == 200 and calls == [run_id]
+
+
+async def test_a_refusal_before_the_first_event_restores_the_plan(
+    client, admin_token, admin_user, session, db_engine, monkeypatch
+):
+    from app.exceptions import StateError
+
+    run_id = await _plan(session, admin_user)
+
+    async def refuses(session, run_id, user_id):
+        raise StateError("refused before Terraform ran")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(refuses))
+    response = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert _events(response.text)[-1] == "apply_error"
+    assert (await _run_and_link(db_engine, run_id)) == ("awaiting_confirmation", None)
+    ops_rows = await _op_rows(db_engine)
+    assert [(row.status, row.exclusive_slot) for row in ops_rows] == [("failed", None)]
