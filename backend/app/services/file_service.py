@@ -643,7 +643,14 @@ class FileService:
             # their own is never stuck undeletable.
             await get_storage_adapter().delete(uri)
         except Exception as exc:
-            logger.exception("Could not delete object %s for file %s", uri, file.id)
+            # The operation, File and error type only: the object path, traceback and provider text
+            # can carry signed URLs or credentials.
+            logger.error(
+                "File %s: stored object could not be deleted (operation=file_delete, error_type=%s); "
+                "nothing was deleted, retry the delete once storage is reachable",
+                file.id,
+                type(exc).__name__,
+            )
             raise StorageUnavailableError(
                 "The file's storage could not be reached, so nothing was deleted. Try again."
             ) from exc

@@ -11,7 +11,8 @@ may read:
   the run's own output location (``RunOutputLocationService.authorized_uri`` and ``uri_within``)
   and matches its role: the report file in its recorded format, or the version's configured log
   path. Anything else is refused without a storage read.
-- Reads are bounded (``retained_text``) and never return part of an object.
+- Reads go through ``retained_text``: whole objects by default (``DIAGNOSTIC_MAX_BYTES``), and a
+  caller's smaller limit never returns part of an object.
 """
 
 from __future__ import annotations
@@ -204,7 +205,8 @@ def polling_identity(run: PipelineRun) -> dict:
 async def artifact_evidence(session: AsyncSession, run: PipelineRun, job: RecordedJob) -> ArtifactEvidence:
     """What the run's Nextflow report and trace reads (and their registration) may use.
 
-    Nextflow writes them under the Job name alone. The capture at the end of this launch records the
+    New launches write them under the Job name and the launch ID (``run_diagnostics_layout``); runs
+    launched before that wrote them under the Job name alone. The capture at the end of this launch records the
     exact versions it saw in the saved log's metadata; when that record exists, exactly those
     versions are used (``absent`` means none is this run's). Without a record, the current objects
     are used unless a collision is evident: another run records the same Job name, or the saved log
@@ -337,7 +339,7 @@ async def authorized_artifact_uri(
 async def read_custom_artifact(
     session: AsyncSession, run: PipelineRun, uri: str | None, role: ArtifactRole, *, report_format: str | None = None
 ) -> RetainedText:
-    """The run's own Custom Pipeline report or log, bounded; refused references are UNAVAILABLE."""
+    """The run's own Custom Pipeline report or log, read whole; refused references are UNAVAILABLE."""
     authorized = await authorized_artifact_uri(session, run, uri, role, report_format=report_format)
     if authorized is None:
         return RetainedText(RetainedOutcome.UNAVAILABLE)

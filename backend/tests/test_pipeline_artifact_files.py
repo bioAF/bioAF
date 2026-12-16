@@ -1119,3 +1119,88 @@ async def test_concurrent_deletes_of_one_file_act_once(session, run, store, monk
         )
     )
     assert audits == 1
+
+
+# -- review of b2245708 ---------------------------------------------------------------------------
+
+_SIGNED = "https://storage.example/bk/obj?X-Signature=SECRETMARKER123"
+
+
+def _fail_current_delete(monkeypatch, store, uri):
+    """The provider client's delete of ``uri`` fails with text carrying a synthetic signed URL."""
+    from tests.support.fake_gcs import FakeBlob
+
+    adapter, fake = store
+    bucket, key = adapter.parse_uri(uri)
+    state = {"failing": True}
+    if hasattr(fake, "delete_object"):
+        original = fake.delete_object
+
+        def delete_object(Bucket, Key, **kwargs):
+            if state["failing"] and (Bucket, Key) == (bucket, key):
+                raise ConnectionError(f"connection reset fetching {_SIGNED}")
+            return original(Bucket=Bucket, Key=Key, **kwargs)
+
+        monkeypatch.setattr(fake, "delete_object", delete_object)
+    else:
+        original_blob_delete = FakeBlob.delete
+
+        def blob_delete(self, *args, **kwargs):
+            if state["failing"] and (self.bucket_name, self.name) == (bucket, key):
+                raise ConnectionError(f"connection reset fetching {_SIGNED}")
+            return original_blob_delete(self, *args, **kwargs)
+
+        monkeypatch.setattr(FakeBlob, "delete", blob_delete)
+    return state
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["not-moved", "moved-with-pending-source"])
+async def test_a_failed_file_delete_logs_no_object_path_or_provider_text(
+    client, admin_token, session, run, store, monkeypatch, admin_user, caplog, pending
+):
+    """The shared delete failure is logged with the operation, File ID, error type and retry
+    guidance only: never the object path, the traceback or the provider's text. The response stays
+    the safe 502 and a retry after storage recovers deletes once."""
+    import logging
+
+    from sqlalchemy import func, select
+
+    from app.logging_config import JsonFormatter, RedactSecretsFilter
+    from app.models.audit_log import AuditLog
+
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    if pending:
+        await _moved_with_pending_source(client, admin_token, session, trace, store, monkeypatch, admin_user)
+    current = trace.storage_uri
+    _, key = adapter.parse_uri(current)
+    state = _fail_current_delete(monkeypatch, store, current)
+
+    with caplog.at_level(logging.DEBUG):
+        resp = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+
+    assert resp.status_code == 502
+    assert "SECRETMARKER123" not in resp.text and key not in resp.text
+    records = [r for r in caplog.records if r.name.startswith("bioaf")]
+    for record in records:
+        RedactSecretsFilter().filter(record)
+        line = JsonFormatter().format(record)
+        assert "SECRETMARKER123" not in line
+        assert key not in line and current not in line
+        assert "Traceback" not in line and '"exception"' not in line
+    failure = next(r for r in records if r.name == "bioaf.file_service" and r.levelno == logging.ERROR)
+    message = failure.getMessage()
+    assert str(trace.id) in message and "error_type=ConnectionError" in message
+    assert "delete" in message and "retry" in message.lower()
+
+    state["failing"] = False
+    again = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+
+    assert again.status_code == 200, again.text
+    assert _live(fake, current, adapter) is None
+    audits = await session.scalar(
+        select(func.count(AuditLog.id)).where(
+            AuditLog.entity_type == "file", AuditLog.entity_id == trace.id, AuditLog.action == "delete"
+        )
+    )
+    assert audits == 1
