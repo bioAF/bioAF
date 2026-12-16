@@ -31,7 +31,7 @@ from app.models.component import TerraformRun
 from app.platform.cloud_provider import get_cloud_provider
 from app.platform.platform_config_service import PlatformConfigService
 from app.services.terraform_cloud import get_terraform_cloud
-from app.services.terraform_executor import TerraformExecutor, TerraformProgressEvent, apply_launched
+from app.services.terraform_executor import TerraformExecutor, TerraformProgressEvent
 from app.services import infrastructure_operations as ops
 from app.services.terraform_stream import INTERRUPTED_EVENT, commit_interruption, owned_event_stream
 
@@ -285,6 +285,8 @@ async def apply_plan(
                 status_code=409,
                 detail=f"Run {run_id} is not awaiting confirmation (status: {current})",
             )
+        # The run is this operation's child from the claim on, so recovery and process checks see it.
+        await ops.OperationHandle(op_id).attach_run(run_id)
         await session.commit()
         await session.refresh(run)
     except HTTPException:
@@ -298,7 +300,7 @@ async def apply_plan(
         # This request's outcome becomes durable before the operation releases exclusion. Until the
         # executor launched Terraform's apply nothing can have changed, so an error or interruption
         # before then returns the plan to "awaiting_confirmation"; after it, the claim stands.
-        launched = apply_launched(run_id)
+        launched = ops.apply_launched(op_id)
         if kind == "outcome":
             await session.commit()
         elif not launched:

@@ -18,6 +18,7 @@ from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
+from app.services import infrastructure_operations as ops_module
 from app.services import terraform_executor
 from app.services.terraform_executor import TerraformExecutor, TerraformProgressEvent
 
@@ -121,7 +122,7 @@ def _scripted_apply(calls: list[int], outcomes: list[str], gate: asyncio.Event |
         await TerraformExecutor._join_operation(session, row)
         row.status = "applying"
         await session.flush()
-        terraform_executor._applies_launched.add(run_id)  # where the real executor launches Terraform
+        ops_module.mark_apply_launched()  # where the real executor launches Terraform
         yield TerraformProgressEvent(event_type="progress", message="applying")
         if gate is not None:
             await gate.wait()
@@ -307,7 +308,7 @@ def _after_success(calls: list[int], fault):
         await TerraformExecutor._join_operation(session, row)
         row.status = "applying"
         await session.flush()
-        terraform_executor._applies_launched.add(run_id)  # where the real executor launches Terraform
+        ops_module.mark_apply_launched()  # where the real executor launches Terraform
         yield TerraformProgressEvent(event_type="progress", message="applying")
         row.status = "completed"
         await session.flush()
@@ -323,14 +324,16 @@ async def _audit_fails(session):
 
 
 async def _commit_fails(session):
-    # A row that only fails when the request commits (a deferred foreign key).
-    await session.execute(text("SET CONSTRAINTS ALL DEFERRED"))
+    """A violation PostgreSQL only reports at commit: a deferred unique constraint on a temporary table."""
     await session.execute(
         text(
-            "INSERT INTO audit_log (user_id, entity_type, entity_id, action, details) "
-            "VALUES (2147483000, 'terraform', 1, 'apply', '{}')"
+            "CREATE TEMP TABLE IF NOT EXISTS commit_probe (v int, "
+            "CONSTRAINT commit_probe_v UNIQUE (v) DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP"
         )
     )
+    await session.execute(text("INSERT INTO commit_probe (v) VALUES (1), (1)"))
+    # The insert itself succeeded: only the commit can fail now.
+    assert (await session.execute(text("SELECT count(*) FROM commit_probe"))).scalar_one() == 2
 
 
 @pytest.mark.parametrize("fault", [_audit_fails, _commit_fails], ids=["audit write", "request commit"])
@@ -362,13 +365,13 @@ async def test_an_apply_whose_result_cannot_be_recorded_is_never_applied_again(
     assert calls == [run_id]
 
 
-async def test_a_deferred_violation_really_fails_only_at_commit(session, admin_user):
-    """Control for the fault above: the insert itself succeeds, the commit does not."""
+async def test_the_deferred_violation_fails_at_commit_and_not_before(session, admin_user):
+    """Control for the fault above: the insert succeeds; the commit is what fails."""
     from sqlalchemy.exc import DBAPIError
 
     _ = admin_user
+    await _commit_fails(session)  # raises nothing: the violation is deferred
     with pytest.raises(DBAPIError):
-        await _commit_fails(session)
         await session.commit()
     await session.rollback()
 
@@ -467,3 +470,128 @@ async def test_a_refusal_before_the_first_event_restores_the_plan(
     assert (await _run_and_link(db_engine, run_id)) == ("awaiting_confirmation", None)
     ops_rows = await _op_rows(db_engine)
     assert [(row.status, row.exclusive_slot) for row in ops_rows] == [("failed", None)]
+
+
+# --- Operation ownership and administrator recovery (review of c57317f8) ---------------------------
+
+
+async def _recover(client, admin_token, op_id):
+    return await client.post(
+        f"/api/v1/infrastructure/operations/{op_id}/recover",
+        headers=_auth(admin_token),
+        json={"confirm": True, "reason": "checked the infrastructure", "release_locks": []},
+    )
+
+
+@pytest.mark.parametrize("fault", [_audit_fails, _commit_fails], ids=["audit write", "request commit"])
+async def test_after_recovery_the_same_plan_is_still_refused(
+    client, admin_token, admin_user, session, db_engine, monkeypatch, fault
+):
+    """The launch decision holds through every settlement callback, and recovery settles the run."""
+    run_id = await _plan(session, admin_user)
+    calls: list[int] = []
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(_after_success(calls, fault)))
+    first = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert _events(first.text)[-1] == "apply_error"
+    status, link = await _run_and_link(db_engine, run_id)
+    op_id = (await _op_rows(db_engine))[0].id
+    assert (status, link) == ("applying", op_id)
+
+    during = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert during.status_code == 409
+    recovered = await _recover(client, admin_token, op_id)
+    assert recovered.status_code == 200, recovered.text
+    status, link = await _run_and_link(db_engine, run_id)
+    assert (status, link) == ("failed", op_id)  # settled together with its operation, never "applying"
+
+    after = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert after.status_code == 409
+    assert calls == [run_id]
+
+
+async def test_recovery_is_refused_while_the_runs_terraform_process_is_tracked(
+    client, admin_token, admin_user, session, db_engine, monkeypatch
+):
+    import os
+    from types import SimpleNamespace
+
+    run_id = await _plan(session, admin_user)
+    calls: list[int] = []
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(_after_success(calls, _audit_fails)))
+    await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    op_id = (await _op_rows(db_engine))[0].id
+
+    # A process for the run is still alive as far as this server can tell.
+    monkeypatch.setitem(terraform_executor._active_processes, run_id, SimpleNamespace(pid=os.getpid(), returncode=None))
+    refused = await _recover(client, admin_token, op_id)
+    assert refused.status_code == 409
+    row = (await _op_rows(db_engine))[0]
+    assert (row.status, row.exclusive_slot) == ("recovery_required", 1)
+
+    terraform_executor._active_processes.pop(run_id)
+    assert (await _recover(client, admin_token, op_id)).status_code == 200
+    row = (await _op_rows(db_engine))[0]
+    assert row.exclusive_slot is None
+
+
+async def test_the_claimed_run_is_listed_on_its_operation_while_it_applies(
+    client, admin_token, admin_user, session, db_engine, monkeypatch
+):
+    run_id = await _plan(session, admin_user)
+    calls: list[int] = []
+    gate = asyncio.Event()
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(_scripted_apply(calls, ["apply_complete"], gate)))
+    applying = asyncio.create_task(
+        client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    )
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    children: list = []
+    for _ in range(200):
+        async with factory() as other:
+            children = (
+                (
+                    await other.execute(
+                        text("SELECT child_run_ids FROM infrastructure_operations WHERE action = 'terraform_apply'")
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if calls and children:
+            break
+        await asyncio.sleep(0.02)
+    assert children and run_id in (children[0] or [])
+    gate.set()
+    await asyncio.wait_for(applying, timeout=20)
+
+
+async def test_a_crash_after_the_claim_and_before_the_stream_is_reconciled_at_startup(
+    admin_user, session, db_engine, monkeypatch
+):
+    """No cleanup runs in a crash: startup must settle the operation and its claimed run together."""
+    from sqlalchemy import update
+
+    from app.models.component import TerraformRun
+    from app.services import infrastructure_operations as ops
+
+    run_id = await _plan(session, admin_user)
+    op_id, _ = await ops.accept(
+        action="terraform_apply",
+        principal=ops.Principal(user_id=admin_user.id),
+        idempotency_key=None,
+        inputs={"run_id": run_id},
+    )
+    await session.execute(
+        update(TerraformRun).where(TerraformRun.id == run_id).values(status="applying", operation_id=op_id)
+    )
+    await ops.OperationHandle(op_id).attach_run(run_id)
+    await session.commit()
+
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as fresh:
+        await ops.reconcile_on_startup(fresh)
+        await fresh.commit()
+    # The operation never started (no runner), so Terraform never ran: the plan is ready again.
+    assert await _run_and_link(db_engine, run_id) == ("awaiting_confirmation", None)
+    row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
+    assert (row.status, row.exclusive_slot) == ("interrupted", None)

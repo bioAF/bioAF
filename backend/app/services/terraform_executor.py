@@ -83,18 +83,6 @@ REMOTE_STATE_KEY = "remote_state"
 RUN_INTERRUPTED_MESSAGE = "Operation cancelled (client disconnected)"
 
 
-# Runs whose saved-plan apply process this container launched (consulted once by the apply route).
-_applies_launched: set[int] = set()
-
-
-def apply_launched(run_id: int) -> bool:
-    """Whether this container launched the apply process for ``run_id``; forgets it once asked."""
-    if run_id in _applies_launched:
-        _applies_launched.discard(run_id)
-        return True
-    return False
-
-
 def live_child_pids(operation_id: int | None, run_ids: list[int]) -> list[int]:
     """PIDs of Terraform processes this container still tracks for an operation or its runs."""
     pids = [p.pid for p in _captured_children.get(operation_id, set()) if p.returncode is None]
@@ -379,8 +367,10 @@ class TerraformExecutor:
             TerraformExecutor._require_planned_state(run.plan_json, receipt)
             apply_args = TerraformExecutor._saved_plan_apply_args()
 
-            # From here Terraform can act: a caller must never treat this approval as unused again.
-            _applies_launched.add(run_id)
+            # From here Terraform can act: the operation must never treat this approval as unused again.
+            from app.services.infrastructure_operations import mark_apply_launched
+
+            mark_apply_launched()
             process = await asyncio.create_subprocess_exec(
                 *apply_args,
                 cwd=str(work_dir),
@@ -1739,10 +1729,13 @@ class TerraformExecutor:
         from app.services.infrastructure_operations import OperationHandle, current_operation_id
 
         operation_id = current_operation_id()
-        if operation_id is None or run.operation_id == operation_id:
+        if operation_id is None:
             return
-        run.operation_id = operation_id
-        await session.flush()
+        if run.operation_id != operation_id:
+            run.operation_id = operation_id
+            await session.flush()
+        # Listed on the operation even when the caller linked the run already (the apply route's
+        # claim): recovery, process checks and progress read the operation's children.
         await OperationHandle(operation_id).attach_run(run.id)
 
     @staticmethod
