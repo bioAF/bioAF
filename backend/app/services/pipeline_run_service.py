@@ -1404,6 +1404,11 @@ class PipelineRunService:
                     await compute_adapter.cancel_job(job.job, **job.adapter_identity())
                 except Exception as e:
                     logger.warning("Failed to cancel run %d (error_type=%s)", run_id, type(e).__name__)
+                # Deleting the Job leaves the task pods Nextflow created: remove this launch's, now
+                # and on later monitor passes until the head is gone and none are left.
+                from app.services import pipeline_task_cleanup
+
+                await pipeline_task_cleanup.request_and_attempt(session, run, compute_adapter)
 
         await session.flush()
 

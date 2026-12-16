@@ -17,6 +17,9 @@
   sizes each task's disk request from GKE's own storage reservation, so a 100 GB pipelines pool
   (the default) schedules tasks again; pools of 300 GB and larger keep the 120 GB request for
   genome-scale steps.
+- When a Pipeline Run launched by this release is cancelled or fails, bioAF removes the task pods
+  Nextflow left behind (only that launch's, after recording how they ended), retrying until none
+  are left. Runs launched earlier are not cleaned up automatically; the backend log names them.
 - Failure notifications and activity-feed entries no longer include workload log text. The run page
   still shows the end of the log.
 

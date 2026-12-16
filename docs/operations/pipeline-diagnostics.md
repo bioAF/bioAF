@@ -48,7 +48,9 @@ The run page asks for the system log and bioAF tries, in order, stopping at the 
    installation's cluster and location, the namespace, the `pipeline` container and the Job's own pod
    label; it is skipped when the cluster name or location setting is missing. Used only when it
    returns the complete log within 30 seconds and bioAF's entry and byte limits; otherwise the saved
-   copy answers.
+   copy answers. Cloud Logging stores one entry per line, blank lines included; bioAF rebuilds the
+   text with every line and its line ending, so it matches the pod's own log and the saved copy
+   (and also has any lines the pod printed after the copy was saved).
 3. **The saved copy** in the RAW bucket (above).
 4. **The pod's termination details** (exit code, reason), if the pod still exists.
 
@@ -106,6 +108,38 @@ A log that was not saved is recorded in the backend log as
 
 There is no later retry: bioAF does not recover a log after the pod is gone. While the Job still
 exists (up to an hour after it ended), the live log is still shown on the run page.
+
+## Leftover task pods
+
+Nextflow creates each task as its own pod, and deleting a run's head Job does not remove them. When a
+run launched by this release is cancelled or fails, bioAF first records how its tasks ended (on the
+run, as before), then deletes that launch's task pods: only pods carrying both its
+`bioaf.io/run-id` and its own `bioaf.io/launch-id` label, never the head pod, each deleted under its
+Kubernetes UID so a different pod that later takes the same name is untouched. The same rule applies
+on GKE and EKS.
+
+The cleanup is recorded on the run (`provider_metadata.task_cleanup`) and the monitor repeats it every
+30 seconds, also after a backend restart, until the head pod can create no more tasks and none are
+left (state `done`). Tasks the head creates while it shuts down are removed on a later pass. A delete
+that fails is retried on the next pass.
+
+| Backend log (`bioaf.pipeline_task_cleanup`) | Meaning | What to do |
+| --- | --- | --- |
+| `Run <id>: no task pods are left` | Cleanup finished | Nothing. |
+| `Run <id>: its task pods were not all removed within 24 hours; cleanup stopped` | State `abandoned` | Delete the pods with the labels the message names, in the namespace it names. |
+| `Run <id> was launched before launch IDs, so its task pods are not cleaned up automatically` | A run from an earlier release; bioAF never deletes by run ID alone | Check the pods labelled `bioaf.io/run-id=<id>` belong to it, then delete them. |
+| `Run <id>: its recorded Job is ambiguous` | The run's Job record disagrees with itself | Check the pods' labels by hand before deleting any. |
+
+Completed runs are not cleaned up this way: Nextflow removes the task pods of a run that finishes.
+
+## Task disk requests on GKE
+
+Each nf-core task asks Kubernetes for ephemeral storage, so two genome-scale steps cannot share one
+node's disk. The request is the smaller of 120 GB and what one pipelines node can grant. On GKE that
+is the disk size less GKE's own reservation (10% for eviction plus the smaller of 50%, 6 GiB + 35% and
+100 GiB) and filesystem overhead: about 41 GB on the default 100 GB disk, 94 GB on 200 GB, and the
+full 120 GB from 300 GB up. A larger pipelines disk is needed for genome-scale steps that write more
+than the smaller request.
 
 ## Missing versus denied
 

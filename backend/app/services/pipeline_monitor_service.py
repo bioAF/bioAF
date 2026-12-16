@@ -15,6 +15,7 @@ from app.models.pipeline_run import PipelineRun
 from app.services.audit_service import log_action
 from app.services.run_output_location_service import RunOutputLocationService
 from app.services.pipeline_log_capture import capture_run_log
+from app.services import pipeline_task_cleanup
 from app.services.run_transitions import claim_terminal
 from app.services.pipeline_run_artifacts import (
     REPORT_RELATIVE,
@@ -144,6 +145,7 @@ class PipelineMonitorService:
                 .where(PipelineRun.status.in_(["running", "pending"]))
             )
             active_runs = list(result.scalars().all())
+            handled = {run.id for run in active_runs}
 
             for run in active_runs:
                 run_id = run.id
@@ -154,6 +156,15 @@ class PipelineMonitorService:
                         await PipelineMonitorService._sync_single_run(session, run)
                 except Exception as e:
                     logger.warning("Failed to sync run %d (error_type=%s)", run_id, type(e).__name__)
+
+            # Cancelled and failed runs whose leftover task pods are not all removed yet.
+            for run in await pipeline_task_cleanup.pending_runs(session, skip=handled):
+                run_id = run.id
+                try:
+                    async with session.begin_nested():
+                        await pipeline_task_cleanup.attempt(session, run, get_compute_adapter())
+                except Exception as e:
+                    logger.warning("Task cleanup for run %d failed (error_type=%s)", run_id, type(e).__name__)
 
             await session.flush()
             await session.commit()
@@ -797,6 +808,11 @@ class PipelineMonitorService:
                 await capture_run_log(run, get_compute_adapter())
             except Exception as e:
                 logger.warning("Log capture for run %d did not run (error_type=%s)", run.id, type(e).__name__)
+
+        # A failed run's task pods outlive its head (Nextflow created them, not the Job): remove this
+        # launch's, after the log capture, and keep trying on later passes until none are left.
+        if run.status == "failed" and run.compute_job_ref:
+            await pipeline_task_cleanup.request_and_attempt(session, run, get_compute_adapter())
 
         is_custom = run.custom_pipeline_version_id is not None
 

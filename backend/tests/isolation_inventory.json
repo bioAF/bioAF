@@ -2361,6 +2361,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_gke_disk_allocatable.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_gke_pool_observed_nodes.py": {
    "category": "no_database",
    "evidence": [],
@@ -4286,6 +4291,8 @@
     "fixture:client",
     "fixture:db_engine",
     "fixture:session",
+    "async_session_factory",
+    "create_task",
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
@@ -6338,6 +6345,21 @@
     "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_task_pod_cleanup.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_task_pod_cleanup_adapter.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_template_notebooks.py": {
    "category": "real_commit",
