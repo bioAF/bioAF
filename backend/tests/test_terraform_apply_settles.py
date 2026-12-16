@@ -595,3 +595,190 @@ async def test_a_crash_after_the_claim_and_before_the_stream_is_reconciled_at_st
     assert await _run_and_link(db_engine, run_id) == ("awaiting_confirmation", None)
     row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
     assert (row.status, row.exclusive_slot) == ("interrupted", None)
+
+
+# --- Every executor caller keeps a used plan used (review of 892fa032) ------------------------------
+
+
+async def _real_plan(session):
+    """A reviewed compute plan from the real executor, committed as the stack caller commits it."""
+    from tests.test_terraform_executor import (
+        _make_plan_output,
+        _make_show_json_output,
+        _mock_subprocess_run,
+        _patch_work_dir,
+        _seed_gcp_config,
+        _seed_user,
+    )
+    from tests.support.terraform_cli import terraform_cli
+
+    user_id = await _seed_user(session)
+    await _seed_gcp_config(session, configured=True, initialized=True)
+    show_stdout = _make_show_json_output(1)
+
+    def mock_plan(cmd, **kwargs):
+        if "show" in cmd:
+            return _mock_subprocess_run(show_stdout)
+        return _mock_subprocess_run(_make_plan_output(1))
+
+    with terraform_cli(side_effect=mock_plan):
+        with _patch_work_dir():
+            run = await TerraformExecutor.run_plan(session=session, user_id=user_id, module_name="compute")
+    await session.commit()
+    return run.id, user_id
+
+
+def _real_apply_patches(launches: list):
+    from unittest.mock import patch
+
+    from tests.test_terraform_executor import _mock_async_process, _mock_subprocess_run, _patch_work_dir
+    from tests.support.terraform_cli import terraform_cli
+
+    def launch(*args, **kwargs):
+        launches.append(args)
+        return _mock_async_process('{"@level":"info","type":"apply_complete"}\n', returncode=0)
+
+    return (
+        patch("asyncio.create_subprocess_exec", side_effect=launch),
+        terraform_cli(return_value=_mock_subprocess_run("{}")),
+        _patch_work_dir(),
+    )
+
+
+async def test_a_stack_style_caller_whose_transaction_rolls_back_cannot_reuse_the_plan(
+    client, admin_token, session, db_engine
+):
+    """The executor claims the plan in a committed transaction of its own before Terraform runs."""
+    run_id, user_id = await _real_plan(session)
+    launches: list = []
+    p = _real_apply_patches(launches)
+    with p[0], p[1], p[2]:
+        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
+            pass
+    assert len(launches) == 1
+    # The caller then fails to record anything (a failed hook, audit or commit): its work is rolled back.
+    await session.rollback()
+
+    status, _ = await _run_and_link(db_engine, run_id)
+    assert status == "applying"
+    again = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert again.status_code == 409
+    assert len(launches) == 1
+
+
+async def test_an_interruption_before_terraform_launches_gives_the_plan_back_whatever_the_caller_does(
+    session, db_engine
+):
+    run_id, user_id = await _real_plan(session)
+    launches: list = []
+    p = _real_apply_patches(launches)
+    with p[0], p[1], p[2]:
+        events = TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id)
+        first = await events.__anext__()
+        assert first.event_type == "planned_resources"  # before the apply subprocess
+        await events.aclose()
+    await session.rollback()
+    assert launches == []
+    assert await _run_and_link(db_engine, run_id) == ("awaiting_confirmation", None)
+
+
+async def test_a_plan_another_operation_holds_is_refused_by_the_executor(session, db_engine):
+    from sqlalchemy import update
+
+    from app.exceptions import StateError
+    from app.models.component import TerraformRun
+
+    run_id, user_id = await _real_plan(session)
+    await session.execute(update(TerraformRun).where(TerraformRun.id == run_id).values(status="applying"))
+    await session.commit()
+    launches: list = []
+    p = _real_apply_patches(launches)
+    with p[0], p[1], p[2], pytest.raises(StateError):
+        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
+            pass
+    assert launches == []
+
+
+async def _stream_with(settle, events_list, terminal):
+    from unittest.mock import patch
+
+    from app.services import infrastructure_operations as ops
+
+    finished: list = []
+
+    async def events():
+        for e in events_list:
+            yield e
+
+    async def finish(operation_id, result):
+        finished.append((result.status, result.category))
+
+    async def noop(*_a, **_k):
+        return None
+
+    with (
+        patch.object(ops, "finish", finish),
+        patch.object(ops, "_start", noop),
+        patch.object(ops.OperationHandle, "step", noop),
+    ):
+        stream = ops.operation_stream(1, events(), terminal=terminal, settle=settle)
+        seen = []
+        try:
+            async for e in stream:
+                seen.append(e.event_type)
+        except ops.OutcomeNotSaved:
+            seen.append("outcome not saved")
+    return seen, finished
+
+
+async def test_a_stack_that_cannot_record_its_outcome_reports_no_success():
+    """The stack route's final commit failing must not leave a succeeded operation (finding 1)."""
+
+    async def settle(kind):
+        if kind == "outcome":
+            raise RuntimeError("commit failed")
+
+    seen, finished = await _stream_with(
+        settle,
+        [
+            TerraformProgressEvent(event_type="apply_complete", message="module"),
+            TerraformProgressEvent(event_type="stack_complete", message="done"),
+        ],
+        "stack",
+    )
+    # A module's apply_complete still passes through; the stack's own result is withheld.
+    assert seen == ["apply_complete", "outcome not saved"]
+    assert finished == [("recovery_required", "outcome_not_saved")]
+
+
+async def test_an_interruption_that_cannot_be_recorded_requires_recovery():
+    """Finding 2: a failed interruption write never releases exclusion."""
+    from unittest.mock import patch
+
+    from app.services import infrastructure_operations as ops
+
+    finished: list = []
+
+    async def executor():
+        yield TerraformProgressEvent(event_type="progress")
+        await asyncio.sleep(3600)
+
+    async def settle(kind):
+        if kind == "interrupted":
+            raise RuntimeError("could not record the interruption")
+
+    async def finish(operation_id, result):
+        finished.append((result.status, result.category))
+
+    async def noop(*_a, **_k):
+        return None
+
+    with (
+        patch.object(ops, "finish", finish),
+        patch.object(ops, "_start", noop),
+        patch.object(ops.OperationHandle, "step", noop),
+    ):
+        stream = ops.operation_stream(1, executor(), terminal="terraform", settle=settle)
+        await stream.__anext__()
+        await stream.aclose()
+    assert finished == [("recovery_required", "outcome_not_saved")]

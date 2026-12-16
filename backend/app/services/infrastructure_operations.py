@@ -1060,7 +1060,8 @@ OUTCOME_NOT_SAVED_MESSAGE = (
     "Terraform finished, but bioAF could not record the result. The run is kept from being applied "
     "again; check the infrastructure, then mark this operation recovered."
 )
-_HELD_TERMINAL = ("apply_complete", "apply_error")
+# The events a request holds back until its outcome is committed, by stream kind.
+_HELD_TERMINAL = {"terraform": ("apply_complete", "apply_error"), "stack": ("stack_complete", "stack_error")}
 
 
 async def operation_stream(
@@ -1118,7 +1119,7 @@ async def operation_stream(
                 await handle.step("prerequisites", state="done")
                 first = False
             await tracker.observe(event)
-            if settle is not None and getattr(event, "event_type", None) in _HELD_TERMINAL:
+            if settle is not None and getattr(event, "event_type", None) in _HELD_TERMINAL.get(terminal, ()):
                 held = event
                 continue
             yield event
@@ -1145,12 +1146,26 @@ async def operation_stream(
                     await closer()
                 except Exception:
                     logger.warning("Operation %s: its stream did not close cleanly", operation_id, exc_info=True)
-            await request_settles("interrupted")
-            await finish(
-                operation_id,
-                tracker.outcome
-                or OperationResult("interrupted", "The connection closed while this was running.", "interrupted"),
-            )
+            try:
+                await request_settles("interrupted")
+            except Exception as exc:
+                # What happened could not be recorded: never release exclusion over it. Recovery
+                # settles the run and the operation together.
+                logger.error(
+                    "Operation %s: its interruption could not be recorded (error_type=%s)",
+                    operation_id,
+                    type(exc).__name__,
+                )
+                await finish(
+                    operation_id,
+                    OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code),
+                )
+            else:
+                await finish(
+                    operation_id,
+                    tracker.outcome
+                    or OperationResult("interrupted", "The connection closed while this was running.", "interrupted"),
+                )
         raise
     except OutcomeNotSaved:
         raise

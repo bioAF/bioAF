@@ -33,7 +33,7 @@ from app.platform.platform_config_service import PlatformConfigService
 from app.services.terraform_cloud import get_terraform_cloud
 from app.services.terraform_executor import TerraformExecutor, TerraformProgressEvent
 from app.services import infrastructure_operations as ops
-from app.services.terraform_stream import INTERRUPTED_EVENT, commit_interruption, owned_event_stream
+from app.services.terraform_stream import INTERRUPTED_EVENT, owned_event_stream
 
 logger = logging.getLogger("bioaf.terraform_api")
 
@@ -307,7 +307,12 @@ async def apply_plan(
             await session.rollback()
             await _restore_claim(run_id, op_id)
         elif kind == "interrupted":
-            await commit_interruption(session)
+            # Raises when the interruption cannot be recorded: the operation then requires recovery.
+            try:
+                await session.commit()
+            except BaseException:
+                await session.rollback()
+                raise
         else:
             await session.rollback()
 
