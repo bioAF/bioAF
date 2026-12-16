@@ -212,18 +212,19 @@ async def clean_pending(session: AsyncSession, file: File) -> str:
     if not slot:
         return "none"
     identity = ObjectIdentity(uri=slot["uri"], size_bytes=int(slot.get("size_bytes") or 0), version=slot["version"])
-    if identity.uri in (file.storage_uri, file.gcs_uri) and not (file.deleted_at or file.storage_deleted):
-        file.pending_storage_cleanup = None
-        return "current"
-    if await _other_claims(session, file, identity.uri):
-        logger.warning("File %s: superseded object is still referenced; kept", file.id)
-        file.pending_storage_cleanup = None
-        return "referenced"
     adapter = get_storage_adapter()
     try:
-        # Admitted from the first check through the delete (twelfth review): while storage writes
-        # are paused nothing is settled or deleted and the record is kept.
+        # Admitted from the first check through the delete (twelfth and thirteenth reviews): while
+        # storage writes are paused nothing is settled, not even a record whose object is the
+        # File's own or is still referenced, and nothing is deleted; the record is kept.
         async with admitted(session, error=StorageWritesPaused):
+            if identity.uri in (file.storage_uri, file.gcs_uri) and not (file.deleted_at or file.storage_deleted):
+                file.pending_storage_cleanup = None
+                return "current"
+            if await _other_claims(session, file, identity.uri):
+                logger.warning("File %s: superseded object is still referenced; kept", file.id)
+                file.pending_storage_cleanup = None
+                return "referenced"
             if not (file.deleted_at or file.storage_deleted):
                 try:
                     await _confirm_destination(adapter, file, slot)

@@ -951,3 +951,171 @@ async def test_a_conflicting_destination_is_not_taken_for_an_absent_one(
     session.expire_all()
     await session.refresh(trace)
     assert trace.pending_storage_cleanup["uri"] == source_uri
+
+
+# -- thirteenth review --------------------------------------------------------------------------
+
+
+def _later(monkeypatch, hours=2):
+    from datetime import timedelta
+
+    from app.services import storage_cleanup
+
+    later = storage_cleanup._now() + timedelta(hours=hours)
+    monkeypatch.setattr(storage_cleanup, "_now", lambda: later)
+
+
+@pytest.mark.parametrize("worker_pass", [False, True], ids=["deleted-at-once", "after-a-worker-pass"])
+async def test_a_shared_source_record_survives_a_paused_worker_and_a_paused_delete(
+    client, admin_token, session, run, store, monkeypatch, admin_user, worker_pass
+):
+    """Finding 1: another File names the moved File's old object. While storage writes are paused
+    the worker settles nothing (not even "still referenced"), so a delete still sees the pending
+    record and refuses with 409, deleting nothing. Once writes reopen the worker settles the record
+    and the shared object stays."""
+    from app.models.file import File
+    from app.services import storage_cleanup, storage_write_admission
+
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri, destination = await _moved_with_pending_source(
+        client, admin_token, session, trace, store, monkeypatch, admin_user
+    )
+    session.add(
+        File(
+            organization_id=admin_user.organization_id,
+            gcs_uri=source_uri,
+            storage_uri=source_uri,
+            filename="shared.tsv",
+            file_type="tsv",
+            size_bytes=len(TRACE_ORIGINAL),
+        )
+    )
+    await storage_write_admission.pause_writes(session, None)
+    await session.commit()
+    deletes = _count_deletes(monkeypatch, adapter)
+    try:
+        if worker_pass:
+            _later(monkeypatch)
+            await storage_cleanup.reconcile_due()
+            session.expire_all()
+            await session.refresh(trace)
+            assert trace.pending_storage_cleanup["uri"] == source_uri
+
+        resp = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+
+        assert resp.status_code == 409, resp.text
+        assert deletes == []
+        assert _live(fake, destination, adapter) == TRACE_ORIGINAL
+        session.expire_all()
+        await session.refresh(trace)
+        assert trace.deleted_at is None
+        assert trace.pending_storage_cleanup["uri"] == source_uri
+    finally:
+        await storage_write_admission.allow_writes(session)
+        await session.commit()
+
+    _later(monkeypatch, hours=3)
+    await storage_cleanup.reconcile_due()
+    session.expire_all()
+    await session.refresh(trace)
+    assert trace.pending_storage_cleanup is None
+    assert _live(fake, source_uri, adapter) == TRACE_ORIGINAL
+    assert _live(fake, destination, adapter) == TRACE_ORIGINAL
+
+
+@pytest.mark.parametrize("provider", ["reachable", "retired"])
+async def test_deleting_a_file_whose_storage_was_torn_down_needs_no_storage(
+    client, admin_token, session, run, store, monkeypatch, admin_user, provider
+):
+    """Finding 2: a move left its source pending, then a storage teardown removed both objects and
+    marked the File ``storage_deleted``. Deleting the catalogue entry needs no storage (as on main):
+    it succeeds without a storage call even when the provider is retired, and the pending record is
+    left to its cleanup owner."""
+    from sqlalchemy import text
+
+    adapter, fake = store
+    trace = await _ready_trace(session, run, store)
+    source_uri, destination = await _moved_with_pending_source(
+        client, admin_token, session, trace, store, monkeypatch, admin_user
+    )
+    await adapter.delete(source_uri)
+    await adapter.delete(destination)
+    await session.execute(text("UPDATE files SET storage_deleted = true WHERE id = :f").bindparams(f=trace.id))
+    await session.commit()
+    calls = []
+    for name in ("delete", "delete_if_unchanged", "object_identity", "inspect_object"):
+        original = getattr(adapter, name)
+
+        async def watched(*args, _original=original, _name=name, **kwargs):
+            calls.append(_name)
+            if provider == "retired":
+                raise ConnectionError("the provider is gone")
+            return await _original(*args, **kwargs)
+
+        monkeypatch.setattr(adapter, name, watched)
+
+    resp = await client.delete(f"/api/files/{trace.id}", headers=_auth(admin_token))
+
+    assert resp.status_code == 200, resp.text
+    assert calls == []
+    session.expire_all()
+    await session.refresh(trace)
+    assert trace.deleted_at is not None
+    assert trace.pending_storage_cleanup["uri"] == source_uri
+
+
+async def test_concurrent_deletes_of_one_file_act_once(session, run, store, monkeypatch, admin_user):
+    """Finding 3: two deletes of one File wait on its lock. The one that goes second decides from
+    the locked row, finds the File already deleted, and reports it missing: one storage delete and
+    one audit entry."""
+    import asyncio
+
+    from sqlalchemy import func, select, text
+
+    from app import database
+    from app.models.audit_log import AuditLog
+    from app.services.file_service import FileService
+
+    adapter, _ = store
+    trace = await _ready_trace(session, run, store)
+    deletes = _count_deletes(monkeypatch, adapter)
+    org_id, file_id = admin_user.organization_id, trace.id
+
+    async def delete():
+        async with database.async_session_factory() as s:
+            deleted = await FileService.delete_file_record(s, file_id, org_id, admin_user.id)
+            await s.commit()
+            return deleted
+
+    async with database.async_session_factory() as holder:
+        await holder.execute(
+            text("SELECT id FROM file_verifications WHERE file_id = :f FOR UPDATE").bindparams(f=file_id)
+        )
+        await holder.execute(text("SELECT id FROM files WHERE id = :f FOR UPDATE").bindparams(f=file_id))
+        tasks = [asyncio.create_task(delete()), asyncio.create_task(delete())]
+        for _ in range(200):
+            # The activity view is a snapshot per transaction; refresh it for each look.
+            await holder.execute(text("SELECT pg_stat_clear_snapshot()"))
+            waiting = await holder.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                    "AND pid <> pg_backend_pid() AND datname = current_database() "
+                    "AND (query ILIKE '%file_verifications%' OR query ILIKE '%FROM files%')"
+                )
+            )
+            if waiting >= 2:
+                break
+            await asyncio.sleep(0.05)
+        assert waiting >= 2
+        await holder.rollback()
+    results = await asyncio.gather(*tasks)
+
+    assert sorted(results) == [False, True]
+    assert deletes == ["delete"]
+    audits = await session.scalar(
+        select(func.count(AuditLog.id)).where(
+            AuditLog.entity_type == "file", AuditLog.entity_id == file_id, AuditLog.action == "delete"
+        )
+    )
+    assert audits == 1

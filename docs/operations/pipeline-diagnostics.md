@@ -192,7 +192,11 @@ File.
   gone (for example, a delete whose reply was lost), the next delete finishes normally. A File's
   object at a different version than the move recorded is not "gone": the record is kept.
 - **While storage writes are paused**, cleanup settles and deletes nothing, and deleting a File with
-  a pending record returns 409 and changes nothing. Retry after writes reopen.
+  a pending record returns 409 and changes nothing. This includes a record whose old object another
+  File still uses: it is settled only after writes reopen, and that object is kept. Retry after
+  writes reopen.
+- **After a storage teardown** marks a File's storage removed, deleting the File needs no storage
+  and succeeds even when the provider is gone. Any pending record stays for the background pass.
 - **Recovering a kept copy.** Keep both objects: the record's `uri` (the old object, at the
   record's `version`) and whatever is at the File's `storage_uri`. Do not copy bytes over either
   one. A copy is a new object with a new identity on GCS and on versioned S3, so it does not match

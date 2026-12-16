@@ -663,7 +663,10 @@ class FileService:
         from app.services import storage_cleanup
         from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused, admitted
 
-        if file.deleted_at is not None or not file.pending_storage_cleanup:
+        if file.deleted_at is not None or file.storage_deleted or not file.pending_storage_cleanup:
+            # A File whose storage was already removed (a stack teardown) frees nothing and needs no
+            # storage, as before (thirteenth review): any pending record stays with its cleanup
+            # owner, the background pass.
             return await FileService._free_storage(session, file)
         async with admitted(session, error=StorageWritesPaused, message=STORAGE_PAUSED):
             outcome = await storage_cleanup.clean_pending(session, file)
@@ -677,17 +680,15 @@ class FileService:
 
     @staticmethod
     async def delete_file_record(session: AsyncSession, file_id: int, org_id: int, user_id: int) -> bool:
-        file = await FileService.get_file(session, file_id, org_id)
-        if not file:
-            return False
-        if file.deleted_at is None:
-            # The same lock a move takes, so a delete never erases a source while a move publishes
-            # its replacement (and the verifier's lock order, verification first).
-            from app.services import storage_cleanup
+        # The same lock a move takes, so a delete never erases a source while a move publishes its
+        # replacement (and the verifier's lock order, verification first). Everything is decided
+        # from the locked row (thirteenth review): a delete that waited behind another finds the
+        # File already deleted and reports it missing, so storage and the audit see one delete.
+        from app.services import storage_cleanup
 
-            locked = await storage_cleanup.lock_file_for_storage_change(session, file_id, org_id)
-            if locked is not None:
-                file = locked
+        file = await storage_cleanup.lock_file_for_storage_change(session, file_id, org_id, include_deleted=True)
+        if file is None or file.deleted_at is not None:
+            return False
         storage_freed = await FileService._free_pending_then_current(session, file)
 
         await log_action(
