@@ -123,15 +123,19 @@ How it stays safe and finishes:
   Job is deleted. A backend interrupted after the delete leaves a cancelled run whose task pods the
   monitor still removes; the cancellation is not recorded twice. A run failed because its tasks could
   never be scheduled also records that its completion work (experiment status, outputs, audit entry,
-  notification) is still owed; if the backend stops before that work, the monitor does it once.
+  notification) is still owed; if the backend stops before that work, the monitor does it once, and
+  two workers never both do it.
 - **Evidence first.** Each pass reads how the tasks ended and commits it before deleting anything: on
-  the run as before (the most recent 50), and privately by exact pod and container. A pod is deleted
+  the run as before (the most recent 50), and privately in full (exit code, reason and finish time by
+  exact pod and container), so how every removed pod ended stays on record. A pod is deleted
   only when every container of it that ended has its termination committed; a pod that ended after the
   read, or a new pod that took an old pod's name, is kept until a later pass records it. A pass that
   cannot read the evidence deletes no task pod.
-- **The Job is stopped regardless.** A cancelled run's Job that is still running (its first delete
-  failed or was interrupted) is deleted again under the run's recorded identity on the next pass,
-  whether or not the task evidence could be read.
+- **The Job is stopped regardless.** Each pass first reads the launch's Job on its own (never through
+  a pod list), with a share of the time kept for it. A cancelled run's Job that is still running (its
+  first delete failed or was interrupted) is deleted again under the run's recorded identity, whether
+  or not the pods or the task evidence could be read. After cleanup stops, a Job that may still run
+  keeps being checked (and stopped) until it is gone.
 - **Proof of the end.** Cleanup finishes (`done`) only when the launch's Job is gone, replaced by
   another launch's, or has ended, and none of its pods remain.
 - **Bounded.** The monitor retries every 30 seconds, also after a restart, least recently tried first:
@@ -158,7 +162,8 @@ The state is private (`pipeline_task_cleanups`), never part of a run's API respo
 | `Run <id>: its recorded Job is ambiguous` | The run's Job record disagrees with itself | Check the pods' labels by hand before deleting any. |
 
 To see a run's cleanup state: `SELECT state, attempts, last_outcome, last_attempt_at, job_may_run,
-completion_pending FROM pipeline_task_cleanups WHERE run_id = <id>;`
+completion_pending FROM pipeline_task_cleanups WHERE run_id = <id>;` and how its removed pods ended:
+`SELECT evidence FROM pipeline_task_cleanups WHERE run_id = <id>;`
 
 Completed runs are not cleaned up this way: Nextflow removes the task pods of a run that finishes.
 
@@ -235,24 +240,25 @@ origin; opening it without signing in gets 401.
 
   3. If the count is not zero, do not start the earlier backend; fix forward. A zero count is
      necessary but not sufficient: the other rollback requirements above still apply.
-- **Rollback and task cleanup.** Earlier backends do not retry task cleanup or finish owed failure
-  handling, and database migration 160's downgrade refuses while any of that work is unfinished.
-  Before rolling back below this release:
+- **Rollback and task cleanup.** Earlier backends do not retry task cleanup, finish owed failure
+  handling or watch a Job that may still be running, and database migration 160's downgrade refuses
+  while any of that is unresolved. Before rolling back below this release:
 
-  1. Stop the current backend.
-  2. Count unfinished work:
+  1. With the current backend running, list unresolved work:
 
      ```sql
      SELECT run_id, state, completion_pending, job_may_run FROM pipeline_task_cleanups
-     WHERE state = 'pending' OR completion_pending;
+     WHERE state = 'pending' OR completion_pending OR job_may_run;
      ```
 
-  3. If any rows remain, start the current backend again and let the monitor finish them (it retries
-     every 30 seconds), or fix forward. To roll back anyway, for each row remove the run's task pods by
-     hand (`bioaf.io/run-id=<run_id>` and its `launch_id` from the run), delete its Job if
-     `job_may_run` is true, and treat a `completion_pending` run's experiment status and outputs as
-     not updated; then set `state = 'abandoned', completion_pending = false` on those rows before the
-     downgrade.
+  2. If rows remain, leave the current backend running: the monitor retries them every 30 seconds,
+     finishes owed failure handling, and keeps checking (and stopping) a Job that may still run until
+     the Job is gone. For a Job it cannot stop, check the Job's `bioaf.io/pipeline-run` label and
+     delete it by hand (`kubectl delete job <job>` in the run's namespace); the next check sees it gone.
+     Task pods it cannot remove are listed with the run's `bioaf.io/run-id` and `bioaf.io/launch-id`
+     labels.
+  3. Roll back only when the query returns no rows. Do not edit these rows to get past the check:
+     they are what the downgrade protects. If the work cannot be resolved, fix forward instead.
 - **Cancelling a finished run** through the API leaves it as it is: no status change, no audit
   entry and no cluster call.
 

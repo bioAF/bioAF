@@ -1520,9 +1520,9 @@ class KubernetesComputeProvider(ComputeProvider):
             await self._ensure_cluster_config_fresh()
             core_client = await k8s_call(self._get_k8s_core_client)
             batch_client = await k8s_call(self._get_k8s_batch_client)
-            job_running, head_running = await self._launch_can_create_tasks(
-                batch_client, core_client, namespace, run_id, job_id, job_uid
-            )
+            job_running, uid = await self._launch_job(batch_client, namespace, run_id, job_id, job_uid)
+            # The Job's state is known from here on, whatever the pod lists do.
+            head_running = await self._head_running(core_client, namespace, job_id, uid)
             if time.monotonic() >= deadline:
                 return TaskCleanupResult(Outcome.UNKNOWN, job_running=job_running, namespace=namespace)
             pods = await k8s_call(
@@ -1590,37 +1590,35 @@ class KubernetesComputeProvider(ComputeProvider):
             namespace=namespace,
         )
 
-    async def _launch_can_create_tasks(
-        self, batch_client, core_client, namespace: str, run_id: int, job_id: str, job_uid: str | None
-    ) -> tuple[bool, bool]:
-        """(this launch's Job exists and has not ended, one of its pods is still running).
+    async def _launch_job(
+        self, batch_client, namespace: str, run_id: int, job_id: str, job_uid: str | None
+    ) -> tuple[bool, str | None]:
+        """(this launch's Job exists and has not ended, the UID its pods are owned by).
 
         A Job under the name that is another run's, or another launch's (a different UID), is not
         this launch's: this launch's Job is gone. Without a recorded UID, a Job carrying the run's
-        label counts as this launch's, and any unfinished pod of the Job name counts as running
-        (unsure is running: it only delays the end of cleanup). Read failures raise.
+        label counts as this launch's. Read failures raise.
         """
         try:
             job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
         except ApiException as exc:
             if exc.status != 404:
                 raise
-            job = None
-        uid = job_uid
-        job_running = False
-        if job is not None:
-            labels = getattr(job.metadata, "labels", None) or {}
-            live_uid = getattr(job.metadata, "uid", None)
-            ours = labels.get(PIPELINE_RUN_LABEL) == str(run_id) and (not job_uid or live_uid == job_uid)
-            if ours:
-                uid = live_uid
-                ended = any(
-                    c.type in ("Complete", "Failed") and c.status == "True"
-                    for c in (getattr(job.status, "conditions", None) or [])
-                )
-                job_running = not ended and not getattr(job.metadata, "deletion_timestamp", None)
+            return False, job_uid
+        labels = getattr(job.metadata, "labels", None) or {}
+        live_uid = getattr(job.metadata, "uid", None)
+        if labels.get(PIPELINE_RUN_LABEL) != str(run_id) or (job_uid and live_uid != job_uid):
+            return False, job_uid
+        ended = any(
+            c.type in ("Complete", "Failed") and c.status == "True"
+            for c in (getattr(job.status, "conditions", None) or [])
+        )
+        return (not ended and not getattr(job.metadata, "deletion_timestamp", None)), live_uid
+
+    async def _head_running(self, core_client, namespace: str, job_id: str, uid: str | None) -> bool:
+        """Whether a pod of the launch's Job is still running. Without a UID, any unfinished pod of
+        the Job name counts (unsure is running: it only delays the end of cleanup). Read failures raise."""
         pods = await k8s_call(core_client.list_namespaced_pod, namespace=namespace, label_selector=f"job-name={job_id}")
-        head_running = False
         for pod in pods.items or []:
             meta = pod.metadata
             if uid:
@@ -1633,8 +1631,28 @@ class KubernetesComputeProvider(ComputeProvider):
                 if not owned:
                     continue
             if getattr(pod.status, "phase", None) not in ("Succeeded", "Failed"):
-                head_running = True
-        return job_running, head_running
+                return True
+        return False
+
+    async def launch_job_running(
+        self, run_id: int, *, namespace: str | None, job_id: str, job_uid: str | None
+    ) -> bool | None:
+        """Whether this launch's Job exists and has not ended; None when it cannot be read.
+
+        Reads only the Job, so a failed pod listing never hides a Job that still has to be stopped.
+        """
+        if self.is_local or not job_id:
+            return None
+        try:
+            await self._ensure_cluster_config_fresh()
+            batch_client = await k8s_call(self._get_k8s_batch_client)
+            running, _ = await self._launch_job(
+                batch_client, namespace or DEFAULT_PIPELINE_NAMESPACE, run_id, job_id, job_uid
+            )
+            return running
+        except Exception as exc:
+            logger.warning("The Job of run %s could not be read (error_type=%s)", run_id, type(exc).__name__)
+            return None
 
     NEXTFLOW_IMAGE = "nextflow/nextflow:25.10.4"
 

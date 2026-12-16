@@ -24,7 +24,8 @@
   interrupted before its completion work (experiment status, outputs, audit, notification) gets that
   work done once. Runs launched earlier are not cleaned up automatically; the backend log names them.
   Database migration 160 adds the private table that tracks this; its downgrade refuses while any of
-  it is unfinished (see the operator guide's rollback steps).
+  it is unresolved, including a Job that may still be running (see the operator guide's rollback
+  steps).
 - Failure notifications and activity-feed entries no longer include workload log text. The run page
   still shows the end of the log.
 

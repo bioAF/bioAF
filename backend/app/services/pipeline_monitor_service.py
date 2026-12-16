@@ -398,6 +398,10 @@ class PipelineMonitorService:
                     type(exc).__name__,
                 )
 
+        # The completion work is claimed first: a recovery pass in another worker may have done it while
+        # this owner was capturing the log or stopping the Job, and it is done once.
+        if not await pipeline_task_cleanup.claim_completion(session, run.id):
+            return True
         await PipelineMonitorService._handle_completion(session, run, log_captured=True)
         return True
 
@@ -1204,10 +1208,12 @@ def merge_task_terminations(run: PipelineRun, terminations: list) -> bool:
         return False
     metadata = dict(run.provider_metadata or {})
     existing = list(metadata.get("task_terminations") or [])
-    seen = {(t.get("pod"), t.get("container")) for t in existing}
+    # A pod and container that ended at another time is another termination (a replacement pod that
+    # took the same name), not the same one seen again on a later poll.
+    seen = {(t.get("pod"), t.get("container"), t.get("finished_at")) for t in existing}
     added = False
     for t in terminations:
-        key = (t.get("pod"), t.get("container"))
+        key = (t.get("pod"), t.get("container"), t.get("finished_at"))
         if key in seen:
             continue
         seen.add(key)

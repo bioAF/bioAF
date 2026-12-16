@@ -398,3 +398,20 @@ async def test_the_default_namespace_stays_inside_the_adapter(adapter, monkeypat
     core = FakeCore([])
     result = await _clean(adapter, core, monkeypatch, namespace=None)
     assert result.namespace == NS
+
+
+async def test_a_failed_head_listing_still_reports_the_job_and_the_job_check_needs_no_lists(adapter, monkeypatch):
+    """Review of c57317f8, finding 1: the Job's state never depends on a pod list."""
+
+    class NoLists(FakeCore):
+        def list_namespaced_pod(self, namespace, label_selector=""):
+            raise ApiException(status=503)
+
+    core = NoLists([])
+    result = await _clean(adapter, core, monkeypatch, batch=FakeBatch(_job()))
+    assert (result.outcome, result.job_running) == (TaskCleanupOutcome.UNKNOWN, True)
+    for job, expected in ((_job(), True), (_job(ended="Failed"), False), (None, False), (_job(uid="other"), False)):
+        monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda job=job: FakeBatch(job))
+        assert await adapter.launch_job_running(RUN, namespace=None, job_id=JOB, job_uid=JOB_UID) is expected
+    monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda: FakeBatch(fail=True))
+    assert await adapter.launch_job_running(RUN, namespace=None, job_id=JOB, job_uid=JOB_UID) is None

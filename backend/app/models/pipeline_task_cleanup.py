@@ -31,9 +31,10 @@ class PipelineTaskCleanup(Base):
     # The failure's completion work (experiment, outputs, audit, notification) is still owed: set in
     # the commit that recorded the failure, cleared in the commit that did the work.
     completion_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-    # Terminations committed as evidence, by pod UID and container ("<uid>/<container>"). A terminated
-    # pod is deleted only when each of its ended containers is listed here.
-    evidence_keys: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    # Terminations committed as evidence, keyed "<pod uid>/<container>": each the full record (pod,
+    # container, exit code, reason, finish time), never truncated. A terminated pod is deleted only
+    # when each of its ended containers has a record here.
+    evidence: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # An attempt in progress holds the run until this time (its own deadline); a concurrent pass skips it.
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # The last pass saw the launch's Job still able to run (or could not tell).

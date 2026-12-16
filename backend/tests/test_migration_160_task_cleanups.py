@@ -36,13 +36,20 @@ async def _run_row(session, admin_user, status="cancelled") -> int:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state, completion", [("pending", False), ("done", True)])
-async def test_a_downgrade_refuses_while_cleanup_work_is_unfinished(session, admin_user, state, completion):
+@pytest.mark.parametrize(
+    "state, completion, job_may_run",
+    [("pending", False, False), ("done", True, False), ("abandoned", False, True)],
+    ids=["pending", "completion owed", "abandoned with a Job that may run"],
+)
+async def test_a_downgrade_refuses_while_cleanup_work_is_unfinished(
+    session, admin_user, state, completion, job_may_run
+):
     run_id = await _run_row(session, admin_user)
     await session.execute(
         text(
-            "INSERT INTO pipeline_task_cleanups (run_id, state, stop_job, completion_pending) VALUES (:r, :s, true, :c)"
-        ).bindparams(r=run_id, s=state, c=completion)
+            "INSERT INTO pipeline_task_cleanups (run_id, state, stop_job, completion_pending, job_may_run) "
+            "VALUES (:r, :s, true, :c, :j)"
+        ).bindparams(r=run_id, s=state, c=completion, j=job_may_run)
     )
     await session.flush()
     conn = await session.connection()
@@ -73,4 +80,4 @@ async def test_a_downgrade_with_only_finished_records_succeeds_and_the_upgrade_r
             )
         )
     }
-    assert {"completion_pending", "evidence_keys", "job_may_run", "state", "stop_job"} <= columns
+    assert {"completion_pending", "evidence", "job_may_run", "lease_until", "state", "stop_job"} <= columns

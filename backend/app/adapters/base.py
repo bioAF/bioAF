@@ -115,6 +115,12 @@ class ComputeProvider(ABC):
         """
         return None
 
+    async def launch_job_running(
+        self, run_id: int, *, namespace: str | None, job_id: str, job_uid: str | None
+    ) -> bool | None:
+        """Whether a launch's Job exists and has not ended; None when unknown or not applicable."""
+        return None
+
     def task_cleanup_supported(self) -> bool:
         """Whether this backend removes a finished launch's leftover task workloads here."""
         return False

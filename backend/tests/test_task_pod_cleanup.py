@@ -89,8 +89,11 @@ def _result(outcome=TaskCleanupOutcome.CLEAR, found=0, job_running=False):
 class Cluster:
     """A compute adapter with scripted answers that records the order of calls."""
 
-    def __init__(self, status="running", answers=(), scheduling=None, terminations=None, supported=True):
+    def __init__(
+        self, status="running", answers=(), scheduling=None, terminations=None, supported=True, job_running=False
+    ):
         self._status = status
+        self.job_running = job_running
         self.answers = list(answers)
         self.terminations = list(terminations) if terminations is not None else [[OOM]]
         self.supported = supported
@@ -105,6 +108,12 @@ class Cluster:
 
     def task_cleanup_supported(self):
         return self.supported
+
+    async def launch_job_running(self, run_id, **kw):
+        self.events.append("job check")
+        if isinstance(self.job_running, BaseException):
+            raise self.job_running
+        return self.job_running
 
     async def get_job_status(self, job_id, **identity):
         if self.status_gate is not None:
@@ -211,7 +220,7 @@ async def _age(factory, run_id, seconds) -> None:
 async def test_a_cancellation_cleans_up_until_the_job_is_proven_ended(factory, run_id, admin_user):
     cancelling = Cluster(answers=[_result(TaskCleanupOutcome.PENDING, found=2)])
     await _cancel(factory, run_id, admin_user.id, cancelling)
-    assert cancelling.events == ["capture", "cancel", "terminations", "cleanup"]
+    assert cancelling.events == ["capture", "cancel", "job check", "terminations", "cleanup"]
     call = cancelling.cleanups[0]
     assert (call["namespace"], call["launch_id"], call["job_id"], call["job_uid"]) == (None, LAUNCH, JOB, JOB_UID)
     assert call["evidence_recorded"] == frozenset({"uid-a/nf-a"}) and call["delete_tasks"] is True
@@ -338,7 +347,7 @@ async def test_a_monitor_pass_that_loaded_the_run_before_a_cancellation_changes_
 
 
 async def test_a_failed_job_delete_is_retried_under_the_runs_identity(factory, run_id, admin_user):
-    cancelling = Cluster(answers=[_result(TaskCleanupOutcome.PENDING, job_running=True)])
+    cancelling = Cluster(answers=[_result(TaskCleanupOutcome.PENDING, job_running=True)], job_running=True)
     cancelling.cancel_failures = [RuntimeError("503")]
     await _cancel(factory, run_id, admin_user.id, cancelling)
     assert cancelling.events.count("cancel") == 2  # the first delete failed; the pass stopped it again
@@ -353,7 +362,9 @@ async def test_a_failed_job_delete_is_retried_under_the_runs_identity(factory, r
 
 
 async def test_a_failed_run_whose_job_still_runs_is_not_stopped_by_cleanup(factory, run_id):
-    compute = Cluster(status="failed", answers=[_result(TaskCleanupOutcome.PENDING, job_running=True)])
+    compute = Cluster(
+        status="failed", answers=[_result(TaskCleanupOutcome.PENDING, job_running=True)], job_running=True
+    )
     await _monitor_pass(factory, compute)
     assert "cancel" not in compute.events
     assert await _state(factory, run_id) == "pending"
@@ -560,7 +571,9 @@ async def test_a_job_still_running_is_stopped_even_while_task_evidence_is_unavai
 ):
     """Finding 1: the stop no longer waits on task evidence, and support is told if it never takes."""
     cancelling = Cluster(
-        terminations=[RuntimeError("503")], answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)]
+        terminations=[RuntimeError("503")],
+        answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)],
+        job_running=True,
     )
     if first_stop == "503":
         cancelling.cancel_failures = [RuntimeError("503")]
@@ -577,7 +590,9 @@ async def test_a_job_still_running_is_stopped_even_while_task_evidence_is_unavai
             await _cancel(factory, run_id, admin_user.id, interrupted)
         assert "cancel" not in interrupted.events
         later = Cluster(
-            terminations=[RuntimeError("503")], answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)]
+            terminations=[RuntimeError("503")],
+            answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)],
+            job_running=True,
         )
         await _monitor_pass(factory, later)
         assert later.events.count("cancel") == 1
@@ -586,7 +601,11 @@ async def test_a_job_still_running_is_stopped_even_while_task_evidence_is_unavai
     assert row is not None and (row.state, row.job_may_run) == ("pending", True)
 
     # The Job never stops and listings never return: after a day support is told the Job may run.
-    stuck = Cluster(terminations=[RuntimeError("503")], answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)])
+    stuck = Cluster(
+        terminations=[RuntimeError("503")],
+        answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=True)],
+        job_running=True,
+    )
     stuck.cancel_failures = [RuntimeError("503")] * 5
     await _age(factory, run_id, TASK_CLEANUP_GIVE_UP_SECONDS + 60)
     with caplog.at_level(logging.WARNING, logger="bioaf.pipeline_task_cleanup"):
@@ -701,7 +720,7 @@ async def test_more_than_fifty_terminations_are_all_evidence_while_the_history_k
     evidence = compute.cleanups[0]["evidence_recorded"]
     assert len(evidence) == 51 and "uid-oom/task" in evidence
     row = await _cleanup(factory, run_id)
-    assert row is not None and "uid-oom/task" in (row.evidence_keys or [])
+    assert row is not None and (row.evidence or {})["uid-oom/task"]["reason"] == "OOMKilled"
     run = await _run(factory, run_id)
     assert run.provider_metadata is not None and len(run.provider_metadata["task_terminations"]) == 50
 
@@ -801,3 +820,157 @@ async def test_a_concurrent_pass_skips_a_run_in_progress_and_other_runs_still_co
     assert await asyncio.wait_for(first, timeout=10) == "done"
     row = await _cleanup(factory, busy)
     assert row is not None and row.lease_until is None
+
+
+# --- review of c57317f8 ---------------------------------------------------------------------------
+
+
+async def test_the_job_is_checked_and_stopped_even_when_every_pod_list_fails(factory, run_id, admin_user):
+    """Finding 1: the Job check reads only the Job, and runs first with its own share of the time."""
+
+    class NoLists(Cluster):
+        async def get_task_terminations(self, run_id, namespace="", *, launch_id=None):
+            self.events.append("terminations")
+            await asyncio.sleep(5)  # would use the whole attempt
+            return []
+
+    cancelling = NoLists(answers=[_result(TaskCleanupOutcome.UNKNOWN, job_running=None)], job_running=True)
+    cancelling.cancel_failures = [RuntimeError("503")]
+    p = _patches(cancelling)
+    async with factory() as s:
+        with p[0], p[1], p[2], p[3], p[4], p[5], p[6]:
+            await PipelineRunService.cancel_run(s, run_id, admin_user.id)
+        await s.commit()
+    # The stop came before the slow evidence read and was retried there.
+    assert cancelling.events[:4] == ["capture", "cancel", "job check", "capture"]
+    assert cancelling.events.count("cancel") == 2
+    row = await _cleanup(factory, run_id)
+    assert row is not None and row.job_may_run is True
+
+
+async def test_an_abandoned_cleanup_keeps_checking_a_job_that_may_still_run(factory, run_id, admin_user):
+    await _cancel(
+        factory,
+        run_id,
+        admin_user.id,
+        Cluster(answers=[_result(TaskCleanupOutcome.PENDING, found=1, job_running=True)], job_running=True),
+    )
+    await _age(factory, run_id, TASK_CLEANUP_GIVE_UP_SECONDS + 60)
+    await _monitor_pass(
+        factory, Cluster(answers=[_result(TaskCleanupOutcome.PENDING, found=1, job_running=True)], job_running=True)
+    )
+    row = await _cleanup(factory, run_id)
+    assert row is not None and (row.state, row.job_may_run) == ("abandoned", True)
+
+    still = Cluster(job_running=True)
+    await _monitor_pass(factory, still)
+    assert still.events.count("cancel") == 1  # it is stopped again
+    ended = Cluster(job_running=False)
+    await _monitor_pass(factory, ended)
+    row = await _cleanup(factory, run_id)
+    assert row is not None and (row.state, row.job_may_run) == ("abandoned", False)
+    quiet = Cluster()
+    await _monitor_pass(factory, quiet)
+    assert quiet.events == []
+
+
+@pytest.mark.parametrize("oom_position", ["first", "last"])
+async def test_the_actual_exit_of_every_removed_pod_stays_on_record(factory, run_id, admin_user, oom_position):
+    """Finding 2: after all pods are gone, the exit code and reason for the exact pod and container remain."""
+    others = [
+        {
+            "pod": f"nf-{i}",
+            "pod_uid": f"uid-{i}",
+            "container": "task",
+            "exit_code": 1,
+            "reason": "Error",
+            "finished_at": f"t{i}",
+        }
+        for i in range(50)
+    ]
+    oom = {
+        "pod": "nf-oom",
+        "pod_uid": "uid-oom",
+        "container": "task",
+        "exit_code": 137,
+        "reason": "OOMKilled",
+        "finished_at": "t-oom",
+    }
+    many = [oom, *others] if oom_position == "first" else [*others, oom]
+    await _cancel(factory, run_id, admin_user.id, Cluster(terminations=[many], answers=[_result()]))
+    assert await _state(factory, run_id) == "done"
+    row = await _cleanup(factory, run_id)
+    assert row is not None and row.evidence is not None and len(row.evidence) == 51
+    assert row.evidence["uid-oom/task"] == {k: v for k, v in oom.items() if k != "pod_uid"}
+    run = await _run(factory, run_id)
+    assert run.provider_metadata is not None and len(run.provider_metadata["task_terminations"]) == 50
+
+
+async def test_a_replacement_that_failed_after_the_old_pod_succeeded_keeps_both_exits(factory, run_id, admin_user):
+    old = {
+        "pod": "nf-a",
+        "pod_uid": "uid-old",
+        "container": "task",
+        "exit_code": 0,
+        "reason": "Completed",
+        "finished_at": "t1",
+    }
+    new = {
+        "pod": "nf-a",
+        "pod_uid": "uid-new",
+        "container": "task",
+        "exit_code": 137,
+        "reason": "OOMKilled",
+        "finished_at": "t2",
+    }
+    compute = Cluster(terminations=[[old], [new]], answers=[_result(TaskCleanupOutcome.PENDING, found=1), _result()])
+    await _cancel(factory, run_id, admin_user.id, compute)
+    await _monitor_pass(factory, compute)
+    row = await _cleanup(factory, run_id)
+    assert row is not None and row.evidence is not None
+    assert row.evidence["uid-old/task"]["reason"] == "Completed"
+    assert row.evidence["uid-new/task"]["reason"] == "OOMKilled"
+    run = await _run(factory, run_id)
+    assert run.provider_metadata is not None
+    assert [t["reason"] for t in run.provider_metadata["task_terminations"]] == ["Completed", "OOMKilled"]
+
+
+async def test_overlapping_owners_complete_an_unschedulable_failure_once(factory, run_id, monkeypatch):
+    """Finding 3: the original owner pauses in its stop while a recovery pass in another worker runs."""
+    deferred: list[str] = []
+    import app.services.pipeline_monitor_service as monitor_module
+
+    real_defer = monitor_module.defer_event
+
+    def record(session, event_type, payload):
+        deferred.append(event_type)
+        real_defer(session, event_type, payload)
+
+    monkeypatch.setattr(monitor_module, "defer_event", record)
+    async with factory() as s:
+        run = (await s.execute(select(PipelineRun).where(PipelineRun.id == run_id))).scalar_one()
+        since = datetime.now(timezone.utc) - timedelta(seconds=UNSCHEDULABLE_GRACE_SECONDS + 60)
+        run.provider_metadata = {**run.provider_metadata, "unschedulable_since": since.isoformat()}
+        await s.commit()
+
+    paused, resume = asyncio.Event(), asyncio.Event()
+    scheduling = {"tasks": 4, "scheduled": 0, "unschedulable": 4, "reason": "", "message": "Insufficient storage"}
+
+    class PausingStop(Cluster):
+        async def cancel_job(self, job_id, **identity):
+            self.events.append("cancel")
+            paused.set()
+            await resume.wait()
+
+    owner = PausingStop(scheduling=scheduling, answers=[_result(TaskCleanupOutcome.PENDING, found=4)])
+    owning = asyncio.create_task(_monitor_pass(factory, owner))
+    await asyncio.wait_for(paused.wait(), timeout=20)
+    # Another worker's recovery pass finds the owed completion and does it.
+    async with factory() as s:
+        p = _patches(Cluster(answers=[_result()]))
+        with p[0], p[1], p[2], p[3], p[4], p[5], p[6]:
+            await pipeline_task_cleanup.attempt(s, run_id, Cluster(answers=[_result()]))
+    resume.set()
+    await asyncio.wait_for(owning, timeout=20)
+    assert (await _events_and_audits(factory, run_id)).count("complete") == 1
+    assert deferred.count("pipeline.failed") == 1
