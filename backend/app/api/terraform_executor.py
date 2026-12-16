@@ -32,7 +32,7 @@ from app.platform.platform_config_service import PlatformConfigService
 from app.services.terraform_cloud import get_terraform_cloud
 from app.services.terraform_executor import TerraformExecutor, TerraformProgressEvent
 from app.services import infrastructure_operations as ops
-from app.services.terraform_stream import INTERRUPTED_EVENT, owned_event_stream
+from app.services.terraform_stream import INTERRUPTED_EVENT, commit_interruption, owned_event_stream
 
 logger = logging.getLogger("bioaf.terraform_api")
 
@@ -260,8 +260,36 @@ async def apply_plan(
         )
 
     op_id = await _accept(current_user, "terraform_apply", inputs={"run_id": run_id})
+    # Read again now that this request holds exclusion: another request for the same plan may have
+    # applied it and committed its outcome since the check above. Exclusion is released only after an
+    # apply's outcome is committed, so this read cannot miss one.
+    current = (
+        await session.execute(
+            select(TerraformRun.status).where(TerraformRun.id == run_id).execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    if current != "awaiting_confirmation":
+        await session.rollback()
+        await ops.finish(op_id, ops.failed("This plan was already applied or is no longer waiting.", "conflict"))
+        raise HTTPException(
+            status_code=409,
+            detail=f"Run {run_id} is not awaiting confirmation (status: {current})",
+        )
+
+    async def settle(kind: str) -> None:
+        # This request's outcome becomes durable before the operation releases exclusion.
+        if kind == "error":
+            await session.rollback()
+        elif kind == "interrupted":
+            await commit_interruption(session)
+        else:
+            await session.commit()
+
     gen = ops.operation_stream(
-        op_id, TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id), terminal="terraform"
+        op_id,
+        TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id),
+        terminal="terraform",
+        settle=settle,
     )
 
     async def event_generator():

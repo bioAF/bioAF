@@ -1032,18 +1032,33 @@ async def owned(operation_id: int) -> AsyncIterator[OperationHandle]:
 
 
 async def operation_stream(
-    operation_id: int, events: AsyncIterator, *, terminal: str = "stack"
+    operation_id: int,
+    events: AsyncIterator,
+    *,
+    terminal: str = "stack",
+    settle: Callable[[str], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[Any, None]:
     """Pass a stack generator's events through to an SSE response while the operation owns them.
 
     The stream's outcome becomes the operation's: a terminal event settles it, a client
     disconnect records it interrupted (the executor settles Terraform first), and progress
     without a terminal event is never recorded as success.
+
+    ``settle`` lets the request make its own outcome durable before exclusion ends: it is called
+    with ``"outcome"`` (commit), ``"interrupted"`` (commit what the stopped executor recorded) or
+    ``"error"`` (roll back) before the operation finishes. Without it, a second request for the same
+    work could be admitted while the first request's outcome was still uncommitted.
     """
     handle = OperationHandle(operation_id)
     tracker = StackTracker(handle, terminal=terminal)
     token = _current.set(operation_id)
     _register_task(operation_id)
+
+    async def request_settles(kind: str) -> None:
+        if settle is not None:
+            with _shielded():
+                await settle(kind)
+
     try:
         await _start(handle)
         await handle.step("prerequisites", "Checking prerequisites", "running")
@@ -1057,9 +1072,19 @@ async def operation_stream(
         result = tracker.result()
         if result.status == "succeeded":
             await handle.step("cleanup", "Final cleanup", "done")
+        await request_settles("outcome")
         await finish(operation_id, result)
     except (asyncio.CancelledError, GeneratorExit):
         with _shielded():
+            # Terraform stops (and the executor records the interruption) before the request
+            # commits it, and both before exclusion ends.
+            closer = getattr(events, "aclose", None)
+            if settle is not None and closer is not None:
+                try:
+                    await closer()
+                except Exception:
+                    logger.warning("Operation %s: its stream did not close cleanly", operation_id, exc_info=True)
+            await request_settles("interrupted")
             await finish(
                 operation_id,
                 tracker.outcome
@@ -1068,6 +1093,7 @@ async def operation_stream(
         raise
     except ProcessNotSettled:
         with _shielded():
+            await request_settles("interrupted")
             await finish(
                 operation_id,
                 OperationResult(
@@ -1076,9 +1102,11 @@ async def operation_stream(
             )
         raise
     except DomainError as exc:
+        await request_settles("error")
         await finish(operation_id, failed(str(exc) or "The operation failed.", exc.code))
         raise
     except Exception:
+        await request_settles("error")
         await finish(
             operation_id,
             failed("The operation failed unexpectedly. The technical detail is in the server log.", "unexpected"),
