@@ -1446,6 +1446,103 @@ class KubernetesComputeProvider(ComputeProvider):
             logger.debug("Task scheduling read failed for run %s: %s", run_id, exc)
             return None
 
+    async def clean_up_task_pods(
+        self,
+        run_id: int,
+        namespace: str = "bioaf-pipelines",
+        *,
+        launch_id: str | None = None,
+        job_id: str | None = None,
+        job_uid: str | None = None,
+    ) -> dict | None:
+        """Delete this launch's leftover task pods; report what is left and whether the head can add more.
+
+        Nextflow creates task pods itself, so deleting the head Job leaves them behind. A pod is
+        deleted only when it carries this run's ID and this launch's own ID (re-checked on every
+        listed pod), is not a pod of a Job (the head), and still has the UID it was listed with (a
+        precondition on the delete). A run without a launch ID is never cleaned by its run ID alone.
+
+        Returns ``found`` (this launch's task pods listed, including ones already terminating),
+        ``deleted``, ``failed`` and ``head_active`` (this launch's head pod can still create tasks;
+        unsure counts as active). The caller is done when nothing is found and the head is not
+        active. None when the cluster could not be asked or no launch ID is recorded.
+        """
+        from app.platform.run_diagnostics_layout import valid_launch_id
+
+        if not valid_launch_id(launch_id):
+            return None
+        namespace = namespace or "bioaf-pipelines"
+        try:
+            await self._ensure_cluster_config_fresh()
+            core_client = await k8s_call(self._get_k8s_core_client)
+            head_active = await self._head_can_create_tasks(core_client, namespace, job_id, job_uid)
+            pods = await k8s_call(
+                core_client.list_namespaced_pod,
+                namespace=namespace,
+                label_selector=self._task_selector(run_id, launch_id),
+            )
+        except Exception as exc:
+            logger.warning("Task pods of run %s could not be listed (error_type=%s)", run_id, type(exc).__name__)
+            return None
+
+        found = deleted = failed = 0
+        for pod in pods.items or []:
+            meta = pod.metadata
+            labels = getattr(meta, "labels", None) or {}
+            if labels.get(self._RUN_ID_LABEL) != str(run_id) or labels.get(self._LAUNCH_ID_LABEL) != launch_id:
+                continue
+            if "job-name" in labels or any(r.kind == "Job" for r in (getattr(meta, "owner_references", None) or [])):
+                continue
+            found += 1
+            if getattr(meta, "deletion_timestamp", None) or not getattr(meta, "uid", None):
+                continue
+            try:
+                await k8s_call(
+                    core_client.delete_namespaced_pod,
+                    name=meta.name,
+                    namespace=namespace,
+                    body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=meta.uid)),
+                )
+                deleted += 1
+            except ApiException as exc:
+                if exc.status in (404, 409):
+                    # Gone already, or the name now belongs to another pod: nothing of this launch's.
+                    continue
+                failed += 1
+                logger.warning("Task pod %s of run %s was not deleted (status=%s)", meta.name, run_id, exc.status)
+            except Exception as exc:
+                failed += 1
+                logger.warning(
+                    "Task pod %s of run %s was not deleted (error_type=%s)", meta.name, run_id, type(exc).__name__
+                )
+        return {"found": found, "deleted": deleted, "failed": failed, "head_active": head_active}
+
+    async def _head_can_create_tasks(
+        self, core_client, namespace: str, job_id: str | None, job_uid: str | None
+    ) -> bool:
+        """Whether this launch's head pod may still create task pods: it exists and has not ended.
+
+        Only pods of the recorded Job UID count; without one, any unfinished pod of the Job name
+        counts (unsure is active). A terminating head is still active: it may run its shutdown.
+        """
+        if not job_id:
+            return True
+        pods = await k8s_call(core_client.list_namespaced_pod, namespace=namespace, label_selector=f"job-name={job_id}")
+        for pod in pods.items or []:
+            meta = pod.metadata
+            if job_uid:
+                owners = getattr(meta, "owner_references", None) or []
+                labels = getattr(meta, "labels", None) or {}
+                owned = any(r.kind == "Job" and r.uid == job_uid for r in owners) or job_uid in (
+                    labels.get("controller-uid"),
+                    labels.get("batch.kubernetes.io/controller-uid"),
+                )
+                if not owned:
+                    continue
+            if getattr(pod.status, "phase", None) not in ("Succeeded", "Failed"):
+                return True
+        return False
+
     NEXTFLOW_IMAGE = "nextflow/nextflow:25.10.4"
 
     @staticmethod

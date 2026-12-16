@@ -114,6 +114,21 @@ class ComputeProvider(ABC):
         """
         return None
 
+    async def clean_up_task_pods(
+        self,
+        run_id: int,
+        namespace: str = "",
+        *,
+        launch_id: str | None = None,
+        job_id: str | None = None,
+        job_uid: str | None = None,
+    ) -> dict | None:
+        """Remove a finished launch's leftover task workloads, or None when the backend cannot.
+
+        Backends whose tasks end with their Job have nothing to clean and return None.
+        """
+        return None
+
     @abstractmethod
     async def submit_job(self, job_spec: JobSpec) -> JobSubmitResult:
         """Submit a pipeline job: a catalog Nextflow run or a custom container command."""
