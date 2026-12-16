@@ -35,5 +35,11 @@
 
 ### Operations
 
+- Applying a reviewed Terraform plan (and the other streamed infrastructure actions) no longer hangs
+  after Terraform finishes. The operation used to wait on the request's own open transaction, so
+  it stayed "running" and kept every other infrastructure action blocked until the backend
+  restarted. Database migration 159 changes how the one-operation-at-a-time rule is enforced; the
+  rule itself is unchanged, and the migration can be downgraded.
+
 - New operator guide: `docs/operations/pipeline-diagnostics.md` (what is kept and where, missing
   versus denied, access, upgrade and rollback, File moves and cleanup).

@@ -22,7 +22,6 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
-    UniqueConstraint,
     func,
     text,
 )
@@ -85,7 +84,14 @@ class InfrastructureOperation(Base):
     outcome_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
-        UniqueConstraint("exclusive_slot", name="uq_infrastructure_operations_exclusive_slot"),
+        # One holder at a time. Partial, so the slot is not a key column: clearing it must not wait for
+        # open transactions that reference the operation (migration 159).
+        Index(
+            "uq_infrastructure_operations_exclusive_slot_held",
+            "exclusive_slot",
+            unique=True,
+            postgresql_where=text("exclusive_slot IS NOT NULL"),
+        ),
         CheckConstraint("exclusive_slot IS NULL OR exclusive_slot = 1", name="ck_infrastructure_operations_slot"),
         CheckConstraint(
             "status IN ('accepted', 'running', 'stopping', 'succeeded', 'failed', 'cancelled', "

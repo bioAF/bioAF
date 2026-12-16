@@ -6402,6 +6402,18 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_terraform_apply_settles.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "http requests use their own sessions",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_terraform_cloud.py": {
    "category": "no_database",
    "evidence": [],

@@ -398,6 +398,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_terraform_lock_providers.py",
         "test_terraform_lock_recovery.py",
         "test_terraform_routes_interruption.py",
+        "test_terraform_apply_settles.py",
         "test_terraform_stream.py",
         "test_upgrades.py",
         "test_upload_digests.py",
