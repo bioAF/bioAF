@@ -11,6 +11,8 @@
   are served, downloaded, moved and exported like any other File.
 - Run logs, reports, provenance, references and comparisons answer only for runs of the caller's
   own Organization. Opening a report directly cannot run its scripts with bioAF's origin.
+- On GCP, a run's System Logs read from Cloud Logging now keep their blank lines and final line
+  ending, so they match the log shown while the pod was running and the saved copy.
 - Failure notifications and activity-feed entries no longer include workload log text. The run page
   still shows the end of the log.
 

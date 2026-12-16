@@ -2543,11 +2543,15 @@ class KubernetesComputeProvider(ComputeProvider):
                         "Cloud Logging for job %s exceeds %d entries; not used", job_id, CLOUD_LOGGING_MAX_ENTRIES
                     )
                     return None
+                # One entry per line, without its line ending. A blank line is an entry too (empty, or
+                # with no payload at all) and is kept, so the text matches the pod's own log.
                 payload = entry.payload
-                if isinstance(payload, str) and payload.strip():
-                    line = payload
-                elif isinstance(payload, dict):
+                if isinstance(payload, dict):
                     line = str(payload.get("message", payload))
+                elif payload is None:
+                    line = ""
+                elif isinstance(payload, str):
+                    line = payload
                 else:
                     continue
                 total += len(line.encode("utf-8")) + 1
@@ -2555,7 +2559,7 @@ class KubernetesComputeProvider(ComputeProvider):
                     logger.warning("Cloud Logging for job %s exceeds the byte budget; not used", job_id)
                     return None
                 lines.append(line)
-            return "\n".join(lines) if lines else None
+            return "".join(f"{line}\n" for line in lines) if lines else None
 
         except Exception as exc:
             logger.warning("Could not read Cloud Logging for job %s (error_type=%s)", job_id, type(exc).__name__)
