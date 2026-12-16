@@ -37,4 +37,13 @@ async def claim_terminal(session: AsyncSession, run: PipelineRun, status: str) -
         return False
     set_committed_value(run, "status", status)
     set_committed_value(run, "completed_at", now)
+    claimed_runs(session).add(run.id)
     return True
+
+
+def claimed_runs(session: AsyncSession) -> set[int]:
+    """The runs whose terminal transition this session won (until the caller clears it)."""
+    return session.sync_session.info.setdefault(_CLAIMED_KEY, set())
+
+
+_CLAIMED_KEY = "bioaf.claimed_terminal_runs"

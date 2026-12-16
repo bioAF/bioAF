@@ -1379,39 +1379,16 @@ class PipelineRunService:
         if not await claim_terminal(session, run, "cancelled"):
             return run
 
-        # Save the head pod's log before the Job is deleted (once deleted it is gone). A snapshot
-        # may lack shutdown output. The cancel is attempted whatever the capture did.
-        #
-        # The Job is cancelled under the run's recorded identity, so only this launch's Job is ever
-        # deleted. A run whose recorded Job fields disagree is cancelled in bioAF, but no Job is
-        # deleted: which one is this run's cannot be told.
+        from app.services import pipeline_task_cleanup
+        from app.services.pipeline_log_capture import capture_run_log
+        from app.services.pipeline_run_artifacts import recorded_job
+
+        # The cancellation, its audit entry and the cleanup its task pods need are committed before
+        # any cluster action. An interruption after the Job is deleted then leaves a cancelled run
+        # whose task pods the monitor still removes, and nothing terminal is done twice.
         job_id = run.compute_job_ref or run.slurm_job_id
-        if job_id:
-            from app.services.pipeline_log_capture import capture_run_log
-            from app.services.pipeline_run_artifacts import recorded_job
-
-            job = recorded_job(run)
-            if job is None:
-                logger.warning(
-                    "Run %d was cancelled but its Job was not deleted: its recorded Job is ambiguous. "
-                    "Delete it by hand after checking its bioaf.io/pipeline-run label.",
-                    run_id,
-                )
-            else:
-                compute_adapter = get_compute_adapter()
-                await capture_run_log(run, compute_adapter)
-                try:
-                    await compute_adapter.cancel_job(job.job, **job.adapter_identity())
-                except Exception as e:
-                    logger.warning("Failed to cancel run %d (error_type=%s)", run_id, type(e).__name__)
-                # Deleting the Job leaves the task pods Nextflow created: remove this launch's, now
-                # and on later monitor passes until the head is gone and none are left.
-                from app.services import pipeline_task_cleanup
-
-                await pipeline_task_cleanup.request_and_attempt(session, run, compute_adapter)
-
-        await session.flush()
-
+        job = recorded_job(run) if job_id else None
+        cleanup_pending = bool(job_id) and await pipeline_task_cleanup.request(session, run, stop_job=True)
         await log_action(
             session,
             user_id=user_id,
@@ -1421,6 +1398,33 @@ class PipelineRunService:
             details={"status": "cancelled"},
             previous_value={"status": old_status},
         )
+        await session.commit()
+
+        # Save the head pod's log before the Job is deleted (once deleted it is gone). A snapshot
+        # may lack shutdown output. The cancel is attempted whatever the capture did.
+        #
+        # The Job is cancelled under the run's recorded identity, so only this launch's Job is ever
+        # deleted. A run whose recorded Job fields disagree is cancelled in bioAF, but no Job is
+        # deleted: which one is this run's cannot be told.
+        if job_id and job is None:
+            logger.warning(
+                "Run %d was cancelled but its Job was not deleted: its recorded Job is ambiguous. "
+                "Delete it by hand after checking its bioaf.io/pipeline-run label.",
+                run_id,
+            )
+        elif job is not None:
+            compute_adapter = get_compute_adapter()
+            await capture_run_log(run, compute_adapter)
+            try:
+                await compute_adapter.cancel_job(job.job, **job.adapter_identity())
+            except Exception as e:
+                logger.warning("Failed to cancel run %d (error_type=%s)", run_id, type(e).__name__)
+            # Deleting the Job leaves the task pods Nextflow created: a first pass now, bounded; the
+            # monitor finishes it until the Job is proven ended and none are left.
+            if cleanup_pending:
+                await pipeline_task_cleanup.attempt(
+                    session, run.id, compute_adapter, deadline_seconds=pipeline_task_cleanup.ATTEMPT_DEADLINE_SECONDS
+                )
         return run
 
     @staticmethod

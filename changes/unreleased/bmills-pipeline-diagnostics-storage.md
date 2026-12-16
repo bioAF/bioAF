@@ -18,8 +18,10 @@
   (the default) schedules tasks again; pools of 300 GB and larger keep the 120 GB request for
   genome-scale steps.
 - When a Pipeline Run launched by this release is cancelled or fails, bioAF removes the task pods
-  Nextflow left behind (only that launch's, after recording how they ended), retrying until none
-  are left. Runs launched earlier are not cleaned up automatically; the backend log names them.
+  Nextflow left behind (only that launch's, after recording how they ended), retrying until the
+  launch's Job has ended and none are left, also after a restart or an interrupted cancellation.
+  Runs launched earlier are not cleaned up automatically; the backend log names them. Database
+  migration 160 adds the private table that tracks this.
 - Failure notifications and activity-feed entries no longer include workload log text. The run page
   still shows the end of the log.
 
@@ -36,10 +38,10 @@
 ### Operations
 
 - Applying a reviewed Terraform plan (and the other streamed infrastructure actions) no longer hangs
-  after Terraform finishes. The operation used to wait on the request's own open transaction, so
-  it stayed "running" and kept every other infrastructure action blocked until the backend
-  restarted. Database migration 159 changes how the one-operation-at-a-time rule is enforced; the
-  rule itself is unchanged, and the migration can be downgraded.
-
+  after Terraform finishes, and a reviewed plan is applied once even when it is submitted twice. The
+  operation used to wait on the request's own open transaction, so it stayed "running" and kept every
+  other infrastructure action blocked until the backend restarted. Database migration 159 changes how
+  the one-operation-at-a-time rule is enforced; the rule itself is unchanged, and the migration can be
+  downgraded.
 - New operator guide: `docs/operations/pipeline-diagnostics.md` (what is kept and where, missing
   versus denied, access, upgrade and rollback, File moves and cleanup).

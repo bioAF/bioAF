@@ -10,6 +10,7 @@ from typing import BinaryIO
 
 from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabilities
 from app.adapters.job_specs import JobSpec
+from app.adapters.task_cleanup import TaskCleanupOutcome, TaskCleanupResult
 from app.adapters.models import (
     ConditionalStorageUnsupported,
     CurrentObject,
@@ -114,20 +115,28 @@ class ComputeProvider(ABC):
         """
         return None
 
+    def task_cleanup_supported(self) -> bool:
+        """Whether this backend removes a finished launch's leftover task workloads here."""
+        return False
+
     async def clean_up_task_pods(
         self,
         run_id: int,
-        namespace: str = "",
         *,
-        launch_id: str | None = None,
-        job_id: str | None = None,
-        job_uid: str | None = None,
-    ) -> dict | None:
-        """Remove a finished launch's leftover task workloads, or None when the backend cannot.
+        namespace: str | None,
+        launch_id: str,
+        job_id: str,
+        job_uid: str | None,
+        evidence_recorded: frozenset[str] = frozenset(),
+        max_deletes: int = 50,
+        deadline_seconds: float = 20.0,
+    ) -> TaskCleanupResult:
+        """Remove a finished launch's leftover task workloads, bounded per call.
 
-        Backends whose tasks end with their Job have nothing to clean and return None.
+        ``evidence_recorded`` names the task workloads whose termination is already recorded: a
+        terminated one not named is kept, so its only evidence is never removed first.
         """
-        return None
+        return TaskCleanupResult(TaskCleanupOutcome.UNSUPPORTED)
 
     @abstractmethod
     async def submit_job(self, job_spec: JobSpec) -> JobSubmitResult:

@@ -112,23 +112,40 @@ exists (up to an hour after it ended), the live log is still shown on the run pa
 ## Leftover task pods
 
 Nextflow creates each task as its own pod, and deleting a run's head Job does not remove them. When a
-run launched by this release is cancelled or fails, bioAF first records how its tasks ended (on the
-run, as before), then deletes that launch's task pods: only pods carrying both its
-`bioaf.io/run-id` and its own `bioaf.io/launch-id` label, never the head pod, each deleted under its
-Kubernetes UID so a different pod that later takes the same name is untouched. The same rule applies
-on GKE and EKS.
+run launched by this release is cancelled or fails, bioAF removes that launch's task pods: only pods
+carrying both its `bioaf.io/run-id` and its own `bioaf.io/launch-id` label, never the head pod, each
+deleted under its Kubernetes UID so a different pod that later takes the same name is untouched. The
+same rule applies on GKE and EKS.
 
-The cleanup is recorded on the run (`provider_metadata.task_cleanup`) and the monitor repeats it every
-30 seconds, also after a backend restart, until the head pod can create no more tasks and none are
-left (state `done`). Tasks the head creates while it shuts down are removed on a later pass. A delete
-that fails is retried on the next pass.
+How it stays safe and finishes:
+
+- **Recorded first.** The cancellation (or failure) and the pending cleanup are committed before the
+  Job is deleted. A backend interrupted after the delete leaves a cancelled run whose task pods the
+  monitor still removes; the cancellation is not recorded twice.
+- **Evidence first.** Each pass records how the tasks ended (on the run, as before) and commits it
+  before deleting anything. A pass that cannot read that evidence deletes nothing, and a pod that ended
+  after the read is kept until a later pass records it.
+- **Proof of the end.** Cleanup finishes (`done`) only when the launch's Job is gone, replaced by
+  another launch's, or has ended, and none of its pods remain. A Job whose delete failed is still
+  running, so the next pass deletes it again under the run's recorded identity.
+- **Bounded.** The monitor retries every 30 seconds, also after a restart, least recently tried first:
+  up to 50 runs and 60 seconds a pass, up to 50 deletes and 20 seconds a run.
+- **Simulated compute** never contacts a cluster; pending cleanups wait for a real one and are never
+  given up on.
+
+The state is private (`pipeline_task_cleanups`), never part of a run's API response or provenance.
 
 | Backend log (`bioaf.pipeline_task_cleanup`) | Meaning | What to do |
 | --- | --- | --- |
 | `Run <id>: no task pods are left` | Cleanup finished | Nothing. |
+| `Run <id>: its Job was still running and was stopped again` | A cancellation's first Job delete had failed | Nothing; cleanup continues. |
+| `Task evidence for run <id> could not be read` | The cluster did not answer; nothing was deleted | Nothing unless it persists: check the backend's cluster access. |
 | `Run <id>: its task pods were not all removed within 24 hours; cleanup stopped` | State `abandoned` | Delete the pods with the labels the message names, in the namespace it names. |
 | `Run <id> was launched before launch IDs, so its task pods are not cleaned up automatically` | A run from an earlier release; bioAF never deletes by run ID alone | Check the pods labelled `bioaf.io/run-id=<id>` belong to it, then delete them. |
 | `Run <id>: its recorded Job is ambiguous` | The run's Job record disagrees with itself | Check the pods' labels by hand before deleting any. |
+
+To see a run's cleanup state: `SELECT state, attempts, last_outcome, last_attempt_at FROM
+pipeline_task_cleanups WHERE run_id = <id>;`
 
 Completed runs are not cleaned up this way: Nextflow removes the task pods of a run that finishes.
 

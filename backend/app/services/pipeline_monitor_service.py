@@ -137,41 +137,63 @@ class PipelineMonitorService:
 
     @staticmethod
     async def sync_run_statuses(session: AsyncSession) -> None:
-        """Background task: sync pipeline run statuses by reading Nextflow trace files."""
-        try:
-            result = await session.execute(
-                select(PipelineRun)
-                .options(selectinload(PipelineRun.processes))
-                .where(PipelineRun.status.in_(["running", "pending"]))
-            )
-            active_runs = list(result.scalars().all())
-            handled = {run.id for run in active_runs}
+        """Background task: sync pipeline run statuses by reading Nextflow trace files.
 
-            for run in active_runs:
-                run_id = run.id
-                # Each run's work is its own savepoint: a database error in one run rolls back only
-                # that run's changes (and its deferred events), and the others still commit.
+        Each active run is synced in its own transaction from a fresh read, and committed only while
+        the run is still this pass's: active, or moved to a terminal state by this pass. A run another
+        owner ended meanwhile (a user cancellation) is rolled back, so a pass that loaded it earlier
+        never overwrites what that owner committed. Then pending task cleanups are retried.
+        """
+        from app.services.run_transitions import ACTIVE_STATES, claimed_runs
+
+        try:
+            run_ids = list(
+                (
+                    await session.execute(
+                        select(PipelineRun.id).where(PipelineRun.status.in_(ACTIVE_STATES)).order_by(PipelineRun.id)
+                    )
+                ).scalars()
+            )
+            # Ends the read; a commit, not a rollback, so objects the caller holds stay loaded.
+            await session.commit()
+
+            for run_id in run_ids:
                 try:
-                    async with session.begin_nested():
-                        await PipelineMonitorService._sync_single_run(session, run)
+                    run = (
+                        await session.execute(
+                            select(PipelineRun)
+                            .options(selectinload(PipelineRun.processes))
+                            .where(PipelineRun.id == run_id)
+                            .execution_options(populate_existing=True)
+                        )
+                    ).scalar_one_or_none()
+                    if run is None or run.status not in ACTIVE_STATES:
+                        await session.commit()
+                        continue
+                    await PipelineMonitorService._sync_single_run(session, run)
+                    current = (
+                        await session.execute(
+                            select(PipelineRun.status).where(PipelineRun.id == run_id).with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if current in ACTIVE_STATES or run_id in claimed_runs(session):
+                        await session.commit()
+                    else:
+                        logger.info("Run %d was ended by another owner during this pass; its sync is discarded", run_id)
+                        await session.rollback()
                 except Exception as e:
+                    await session.rollback()
                     logger.warning("Failed to sync run %d (error_type=%s)", run_id, type(e).__name__)
+                finally:
+                    claimed_runs(session).discard(run_id)
 
             # Cancelled and failed runs whose leftover task pods are not all removed yet.
-            for run in await pipeline_task_cleanup.pending_runs(session, skip=handled):
-                run_id = run.id
-                try:
-                    async with session.begin_nested():
-                        await pipeline_task_cleanup.attempt(session, run, get_compute_adapter())
-                except Exception as e:
-                    logger.warning("Task cleanup for run %d failed (error_type=%s)", run_id, type(e).__name__)
-
-            await session.flush()
-            await session.commit()
-            if active_runs:
-                logger.info("Pipeline monitor synced %d active runs", len(active_runs))
+            await pipeline_task_cleanup.sweep(session, get_compute_adapter())
+            if run_ids:
+                logger.info("Pipeline monitor synced %d active runs", len(run_ids))
 
         except Exception as e:
+            await session.rollback()
             logger.error("Pipeline monitor sync failed (error_type=%s)", type(e).__name__)
 
     @staticmethod
@@ -271,35 +293,8 @@ class PipelineMonitorService:
         except Exception as exc:
             logger.debug("Task terminations unavailable for run %d (error_type=%s)", run.id, type(exc).__name__)
             return
-
-        if not isinstance(terminations, list) or not terminations:
-            return
-
-        metadata = dict(run.provider_metadata or {})
-        existing = list(metadata.get("task_terminations") or [])
-        seen = {(t.get("pod"), t.get("container")) for t in existing}
-
-        added = False
-        for t in terminations:
-            key = (t.get("pod"), t.get("container"))
-            if key in seen:
-                continue
-            seen.add(key)
-            existing.append(t)
-            added = True
-            logger.info(
-                "Run %d task %s terminated: exit=%s reason=%s",
-                run.id,
-                t.get("pod"),
-                t.get("exit_code"),
-                t.get("reason") or "unrecorded",
-            )
-
-        if added:
-            # Bounded: a run with thousands of retries must not grow the row without
-            # limit. The most recent are the ones worth keeping.
-            metadata["task_terminations"] = existing[-50:]
-            run.provider_metadata = metadata
+        if isinstance(terminations, list):
+            merge_task_terminations(run, terminations)
 
     @staticmethod
     async def _fail_if_unschedulable(session: AsyncSession, run: PipelineRun, compute_adapter) -> bool:
@@ -371,6 +366,10 @@ class PipelineMonitorService:
         run.error_message = f"No node could run this pipeline's tasks for over {minutes} minutes: {detail}"
         metadata.pop("unschedulable_since", None)
         run.provider_metadata = metadata
+        # The failure and the cleanup it needs are durable before the Job is deleted: an interruption
+        # after the delete leaves a failed run whose task pods the monitor still removes.
+        await pipeline_task_cleanup.request(session, run, stop_job=True)
+        await session.commit()
 
         # Marking the row terminates NOTHING. Run 45 was flagged failed and its
         # Kubernetes Job kept running for 23 hours: the head pod held a node, its
@@ -809,10 +808,10 @@ class PipelineMonitorService:
             except Exception as e:
                 logger.warning("Log capture for run %d did not run (error_type=%s)", run.id, type(e).__name__)
 
-        # A failed run's task pods outlive its head (Nextflow created them, not the Job): remove this
-        # launch's, after the log capture, and keep trying on later passes until none are left.
+        # A failed run's task pods outlive its head (Nextflow created them, not the Job): record that
+        # this launch's must be removed. The cleanup runs after this transition commits.
         if run.status == "failed" and run.compute_job_ref:
-            await pipeline_task_cleanup.request_and_attempt(session, run, get_compute_adapter())
+            await pipeline_task_cleanup.request(session, run, stop_job=False)
 
         is_custom = run.custom_pipeline_version_id is not None
 
@@ -1190,6 +1189,37 @@ def _storable_process(proc: ProcessInfo) -> ProcessInfo | None:
             "exit_code": proc.exit_code if proc.exit_code is None or abs(proc.exit_code) <= _INT32_MAX else None,
         }
     )
+
+
+def merge_task_terminations(run: PipelineRun, terminations: list) -> bool:
+    """Add task terminations not yet on the run (by pod and container). True when any was added.
+
+    Bounded to the most recent 50: a run with thousands of retries must not grow the row without limit.
+    """
+    if not terminations:
+        return False
+    metadata = dict(run.provider_metadata or {})
+    existing = list(metadata.get("task_terminations") or [])
+    seen = {(t.get("pod"), t.get("container")) for t in existing}
+    added = False
+    for t in terminations:
+        key = (t.get("pod"), t.get("container"))
+        if key in seen:
+            continue
+        seen.add(key)
+        existing.append(t)
+        added = True
+        logger.info(
+            "Run %d task %s terminated: exit=%s reason=%s",
+            run.id,
+            t.get("pod"),
+            t.get("exit_code"),
+            t.get("reason") or "unrecorded",
+        )
+    if added:
+        metadata["task_terminations"] = existing[-50:]
+        run.provider_metadata = metadata
+    return added
 
 
 def _task_scope(run: PipelineRun) -> dict | None:

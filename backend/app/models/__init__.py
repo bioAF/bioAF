@@ -16,6 +16,7 @@ from app.models.notebook_session import ComputeSession, NotebookSession
 from app.models.slurm_job import SlurmJob
 from app.models.user_quota import UserQuota
 from app.models.pipeline_run import PipelineRun, PipelineRunSample
+from app.models.pipeline_task_cleanup import PipelineTaskCleanup
 from app.models.pipeline_catalog_entry import PipelineCatalogEntry
 from app.models.pipeline_process import PipelineProcess
 from app.models.file import File
@@ -162,6 +163,7 @@ __all__ = [
     "NotebookAccessTicket",
     "SlurmJob",
     "UserQuota",
+    "PipelineTaskCleanup",
     "PipelineRun",
     "PipelineRunSample",
     "PipelineCatalogEntry",
