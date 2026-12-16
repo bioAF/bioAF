@@ -122,7 +122,8 @@ async def completion_done(session: AsyncSession, run_id: int) -> None:
 async def attempt(
     session: AsyncSession, run_id: int, compute_adapter=None, *, deadline_seconds: float | None = None
 ) -> str | None:
-    """One pass for a run, committed: owed completion work, then a bounded cleanup. Never raises."""
+    """One pass for a run, committed: owed completion work, then a bounded cleanup (or, once
+    abandoned, a check that nothing of the launch is left). Never raises."""
     budget = ATTEMPT_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
     deadline = time.monotonic() + max(0.0, budget)
     try:
@@ -131,10 +132,10 @@ async def attempt(
         await session.rollback()
         logger.warning("Completion work for run %d did not run (error_type=%s)", run_id, type(exc).__name__)
     try:
-        await _recheck_abandoned_job(session, run_id, compute_adapter, deadline)
+        await _verify_abandoned(session, run_id, compute_adapter, deadline)
     except Exception as exc:
         await session.rollback()
-        logger.warning("The Job check for run %d did not run (error_type=%s)", run_id, type(exc).__name__)
+        logger.warning("The check of abandoned run %d did not run (error_type=%s)", run_id, type(exc).__name__)
     try:
         return await _attempt(session, run_id, compute_adapter, deadline)
     except Exception as exc:
@@ -145,8 +146,11 @@ async def attempt(
 
 async def _complete_if_owed(session: AsyncSession, run_id: int) -> None:
     """Finish a failure whose completion work was interrupted (experiment, outputs, audit,
-    notification), exactly once: the work and clearing the flag commit together."""
-    cleanup = await session.get(PipelineTaskCleanup, run_id, with_for_update=True, populate_existing=True)
+    notification), exactly once: the work and clearing the flag commit together. A record another
+    worker holds is skipped, not waited for."""
+    cleanup = await session.get(
+        PipelineTaskCleanup, run_id, with_for_update={"skip_locked": True}, populate_existing=True
+    )
     if cleanup is None or not cleanup.completion_pending:
         await session.commit()
         return
@@ -172,27 +176,73 @@ async def _complete_if_owed(session: AsyncSession, run_id: int) -> None:
     logger.info("Run %d: its interrupted failure handling was finished", run_id)
 
 
-async def _recheck_abandoned_job(session: AsyncSession, run_id: int, compute_adapter, deadline: float) -> None:
-    """An abandoned cleanup whose Job may still run keeps being checked (and stopped, if it had to
-    be) until the Job is proven ended, so it stays visible and blocks a downgrade until then."""
-    cleanup = await session.get(PipelineTaskCleanup, run_id, with_for_update=True, populate_existing=True)
-    if cleanup is None or cleanup.state != "abandoned" or not cleanup.job_may_run:
+def _leased(cleanup: PipelineTaskCleanup, now: datetime) -> bool:
+    lease = cleanup.lease_until
+    return lease is not None and (lease if lease.tzinfo else lease.replace(tzinfo=timezone.utc)) > now
+
+
+async def _take(session: AsyncSession, run_id: int, state: str, compute_adapter, deadline: float):
+    """Lease a record in ``state`` for this attempt, committed before any cluster call.
+
+    A record another worker holds (row locked, or leased until a later time) is skipped at once, so a
+    worker busy with slow cluster calls never holds up others. Returns (record, outcome): the record
+    when leased, else None and what to report.
+    """
+    cleanup = await session.get(
+        PipelineTaskCleanup, run_id, with_for_update={"skip_locked": True}, populate_existing=True
+    )
+    if cleanup is None or cleanup.state != state:
         await session.commit()
-        return
-    compute_adapter = compute_adapter or get_compute_adapter()
+        return None, (cleanup.state if cleanup is not None else None)
     if _supported(compute_adapter) is not True:
+        # Kept for a backend that can do it; not an attempt, never escalated.
         await session.commit()
+        return None, cleanup.state
+    now = _now()
+    if _leased(cleanup, now):
+        await session.commit()
+        return None, cleanup.state
+    cleanup.lease_until = now + timedelta(seconds=max(0.0, _left(deadline)) + LEASE_MARGIN_SECONDS)
+    await session.commit()
+    return cleanup, cleanup.state
+
+
+async def _locked(session: AsyncSession, run_id: int, state: str) -> PipelineTaskCleanup | None:
+    """The record, locked briefly to write this attempt's results (only while still in ``state``)."""
+    cleanup = await session.get(PipelineTaskCleanup, run_id, with_for_update=True, populate_existing=True)
+    return cleanup if cleanup is not None and cleanup.state == state else None
+
+
+async def _verify_abandoned(session: AsyncSession, run_id: int, compute_adapter, deadline: float) -> None:
+    """After the 24-hour handoff, keep checking the launch without deleting anything: its Job is
+    stopped again if it had to be and still runs, and the record is resolved (``done``) only when the
+    Job has ended and no task pod of the launch remains. Until then it stays visible, and a downgrade
+    refuses."""
+    compute_adapter = compute_adapter or get_compute_adapter()
+    cleanup, _ = await _take(session, run_id, "abandoned", compute_adapter, deadline)
+    if cleanup is None:
         return
     run = await session.get(PipelineRun, run_id, populate_existing=True)
     job = recorded_job(run) if run is not None else None
-    cleanup.last_attempt_at = _now()
-    if run is None or job is None:
+    stop_job = cleanup.stop_job
+    await session.commit()
+    job_state = result = None
+    if run is not None and job is not None and job.launch_id:
+        job_state = await _stop_if_running(compute_adapter, run, job, stop_job, deadline)
+        result = await _clean(compute_adapter, run, job, frozenset(), False, 0, deadline)
+    cleanup = await _locked(session, run_id, "abandoned")
+    if cleanup is None:
         await session.commit()
         return
-    running = await _stop_if_running(compute_adapter, run, job, cleanup.stop_job, deadline)
-    if running is False:
-        cleanup.job_may_run = False
-        logger.info("Run %d: its Job has ended", run_id)
+    cleanup.lease_until = None
+    cleanup.last_attempt_at = _now()
+    if result is not None and result.job_running is not None:
+        cleanup.job_may_run = result.job_running
+    elif job_state is not None:
+        cleanup.job_may_run = job_state
+    if result is not None and result.outcome is TaskCleanupOutcome.CLEAR:
+        cleanup.state, cleanup.finished_at, cleanup.job_may_run = "done", _now(), False
+        logger.info("Run %d: after cleanup stopped, nothing of its launch is left", run_id)
     await session.commit()
 
 
@@ -215,50 +265,43 @@ async def _stop_if_running(compute_adapter, run: PipelineRun, job: RecordedJob, 
     return running if isinstance(running, bool) else None
 
 
-async def _pending(session: AsyncSession, run_id: int) -> PipelineTaskCleanup | None:
-    cleanup = await session.get(PipelineTaskCleanup, run_id, with_for_update=True, populate_existing=True)
-    return cleanup if cleanup is not None and cleanup.state == "pending" else None
-
-
 def _left(deadline: float) -> float:
     return deadline - time.monotonic()
 
 
 async def _attempt(session: AsyncSession, run_id: int, compute_adapter, deadline: float) -> str | None:
-    cleanup = await _pending(session, run_id)
-    if cleanup is None:
-        await session.commit()
-        return None
     compute_adapter = compute_adapter or get_compute_adapter()
-    if _supported(compute_adapter) is not True:
-        # Kept for a backend that can do it; not an attempt, never escalated.
-        await session.commit()
-        return "pending"
-    now = _now()
-    lease = cleanup.lease_until
-    if lease is not None and (lease if lease.tzinfo else lease.replace(tzinfo=timezone.utc)) > now:
-        # Another pass is working on this run; it holds it until its own deadline.
-        await session.commit()
-        return "pending"
-    cleanup.lease_until = now + timedelta(seconds=max(0.0, _left(deadline)) + LEASE_MARGIN_SECONDS)
+    cleanup, outcome_state = await _take(session, run_id, "pending", compute_adapter, deadline)
+    if cleanup is None:
+        return outcome_state
     run = await session.get(PipelineRun, run_id, populate_existing=True)
     job = recorded_job(run) if run is not None else None
     if run is None or job is None or not job.launch_id:
-        _record(cleanup, run_id, "unusable", None, job)
+        cleanup = await _locked(session, run_id, "pending")
+        if cleanup is not None:
+            _record(cleanup, run_id, "unusable", None, job)
         await session.commit()
-        return cleanup.state
+        return cleanup.state if cleanup is not None else None
+    stop_job = cleanup.stop_job
+    await session.commit()
 
     # 1. The Job first, on its own read and with its own share of the time: a Job that had to be
     #    stopped and still runs is stopped again, whatever the pod lists or the evidence read do.
-    job_state = await _stop_if_running(compute_adapter, run, job, cleanup.stop_job, deadline)
-    if job_state is not None:
-        cleanup.job_may_run = job_state
+    #    No database lock is held during cluster calls; the lease keeps other workers away.
+    job_state = await _stop_if_running(compute_adapter, run, job, stop_job, deadline)
 
     # 2. Evidence: how the tasks ended, committed before any pod is deleted. On the run as before
     #    (the most recent 50) and privately in full, by exact pod UID and container. Without it this
     #    pass deletes no task pod.
     terminations = await _read_terminations(compute_adapter, run, job, _left(deadline))
-    if terminations is not None:
+    cleanup = await _locked(session, run_id, "pending")
+    if cleanup is None:
+        await session.commit()
+        return None
+    run = await session.get(PipelineRun, run_id, populate_existing=True)
+    if job_state is not None:
+        cleanup.job_may_run = job_state
+    if terminations is not None and run is not None:
         from app.services.pipeline_monitor_service import merge_task_terminations
 
         merge_task_terminations(run, terminations)
@@ -272,8 +315,9 @@ async def _attempt(session: AsyncSession, run_id: int, compute_adapter, deadline
     await session.commit()
 
     # 3. Delete (only with evidence), bounded, with proof of the end.
+    assert run is not None
     result = await _clean(compute_adapter, run, job, evidence, terminations is not None, starting_at, deadline)
-    cleanup = await _pending(session, run_id)
+    cleanup = await _locked(session, run_id, "pending")
     if cleanup is None:
         await session.commit()
         return None
@@ -426,7 +470,7 @@ async def sweep(session: AsyncSession, compute_adapter=None) -> int:
                 select(PipelineTaskCleanup.run_id)
                 .where(
                     or_(
-                        PipelineTaskCleanup.state == "pending",
+                        PipelineTaskCleanup.state.in_(("pending", "abandoned")),
                         PipelineTaskCleanup.completion_pending,
                         PipelineTaskCleanup.job_may_run,
                     )

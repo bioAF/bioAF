@@ -51,7 +51,8 @@ def downgrade() -> None:
         op.get_bind()
         .execute(
             sa.text(
-                "SELECT count(*) FROM pipeline_task_cleanups WHERE state = 'pending' OR completion_pending OR job_may_run"
+                "SELECT count(*) FROM pipeline_task_cleanups "
+                "WHERE state IN ('pending', 'abandoned') OR completion_pending OR job_may_run"
             )
         )
         .scalar()

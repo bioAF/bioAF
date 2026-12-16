@@ -507,9 +507,14 @@ async def test_cleanup_stops_after_a_day_and_names_what_to_delete(factory, run_i
     warning = " ".join(r.getMessage() for r in caplog.records if r.name == "bioaf.pipeline_task_cleanup")
     assert f"bioaf.io/run-id={run_id}" in warning and f"bioaf.io/launch-id={LAUNCH}" in warning
     assert "namespace bioaf-pipelines" in warning
-    later = Cluster()
+    # After the handoff nothing is deleted any more; the launch is only checked until nothing is left.
+    later = Cluster(answers=[_result(TaskCleanupOutcome.PENDING, found=3)])
     await _monitor_pass(factory, later)
-    assert later.cleanups == []
+    assert [c["delete_tasks"] for c in later.cleanups] == [False]
+    assert await _state(factory, run_id) == "abandoned"
+    gone = Cluster(answers=[_result()])
+    await _monitor_pass(factory, gone)
+    assert await _state(factory, run_id) == "done"
 
 
 async def test_escalation_still_happens_when_the_runs_identity_became_unusable(factory, run_id, admin_user):
@@ -862,13 +867,17 @@ async def test_an_abandoned_cleanup_keeps_checking_a_job_that_may_still_run(fact
     row = await _cleanup(factory, run_id)
     assert row is not None and (row.state, row.job_may_run) == ("abandoned", True)
 
-    still = Cluster(job_running=True)
+    still = Cluster(job_running=True, answers=[_result(TaskCleanupOutcome.PENDING, job_running=True)])
     await _monitor_pass(factory, still)
     assert still.events.count("cancel") == 1  # it is stopped again
-    ended = Cluster(job_running=False)
+    # The Job has ended but a task pod is still there: still abandoned, still checked.
+    ended = Cluster(job_running=False, answers=[_result(TaskCleanupOutcome.PENDING, found=1)])
     await _monitor_pass(factory, ended)
     row = await _cleanup(factory, run_id)
     assert row is not None and (row.state, row.job_may_run) == ("abandoned", False)
+    # Nothing of the launch is left: resolved, and no longer checked.
+    await _monitor_pass(factory, Cluster(answers=[_result()]))
+    assert await _state(factory, run_id) == "done"
     quiet = Cluster()
     await _monitor_pass(factory, quiet)
     assert quiet.events == []
@@ -974,3 +983,51 @@ async def test_overlapping_owners_complete_an_unschedulable_failure_once(factory
     await asyncio.wait_for(owning, timeout=20)
     assert (await _events_and_audits(factory, run_id)).count("complete") == 1
     assert deferred.count("pipeline.failed") == 1
+
+
+@pytest.mark.parametrize("phase", ["job check", "evidence read", "deletes"])
+async def test_a_worker_paused_in_a_cluster_call_never_holds_up_another(factory, session, admin_user, phase):
+    """Review of 892fa032: the lease is committed before any cluster call and locked rows are skipped."""
+    busy = await _make_run(session, admin_user, status="cancelled")
+    other = await _make_run(session, admin_user, status="cancelled")
+    async with factory() as s:
+        for rid in (busy, other):
+            s.add(
+                PipelineTaskCleanup(run_id=rid, state="pending", stop_job=True, requested_at=datetime.now(timezone.utc))
+            )
+        await s.commit()
+    gate, inside = asyncio.Event(), asyncio.Event()
+
+    class Paused(Cluster):
+        async def _pause(self, run_id, where):
+            if run_id == busy and where == phase:
+                inside.set()
+                await gate.wait()
+
+        async def launch_job_running(self, run_id, **kw):
+            await self._pause(run_id, "job check")
+            return await super().launch_job_running(run_id, **kw)
+
+        async def get_task_terminations(self, run_id, namespace="", *, launch_id=None, **kw):
+            await self._pause(run_id, "evidence read")
+            return await super().get_task_terminations(run_id, namespace, launch_id=launch_id)
+
+        async def clean_up_task_pods(self, run_id, **kw):
+            await self._pause(run_id, "deletes")
+            return await super().clean_up_task_pods(run_id, **kw)
+
+    async def first_worker():
+        async with factory() as s:
+            return await pipeline_task_cleanup.attempt(s, busy, Paused())
+
+    first = asyncio.create_task(first_worker())
+    await asyncio.wait_for(inside.wait(), timeout=10)
+    second = Cluster()
+    async with factory() as s:
+        await asyncio.wait_for(pipeline_task_cleanup.sweep(s, second), timeout=5)
+    # The second worker skipped the busy run and finished the other while the first was still paused.
+    assert [c["run_id"] for c in second.cleanups] == [other]
+    assert await _state(factory, other) == "done"
+    assert not first.done()
+    gate.set()
+    assert await asyncio.wait_for(first, timeout=10) == "done"

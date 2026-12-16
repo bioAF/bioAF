@@ -38,8 +38,8 @@ async def _run_row(session, admin_user, status="cancelled") -> int:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "state, completion, job_may_run",
-    [("pending", False, False), ("done", True, False), ("abandoned", False, True)],
-    ids=["pending", "completion owed", "abandoned with a Job that may run"],
+    [("pending", False, False), ("done", True, False), ("abandoned", False, True), ("abandoned", False, False)],
+    ids=["pending", "completion owed", "abandoned with a Job that may run", "abandoned with tasks unverified"],
 )
 async def test_a_downgrade_refuses_while_cleanup_work_is_unfinished(
     session, admin_user, state, completion, job_may_run
@@ -63,7 +63,7 @@ async def test_a_downgrade_refuses_while_cleanup_work_is_unfinished(
 async def test_a_downgrade_with_only_finished_records_succeeds_and_the_upgrade_restores_the_table(session, admin_user):
     run_id = await _run_row(session, admin_user)
     await session.execute(
-        text("INSERT INTO pipeline_task_cleanups (run_id, state) VALUES (:r, 'abandoned')").bindparams(r=run_id)
+        text("INSERT INTO pipeline_task_cleanups (run_id, state) VALUES (:r, 'done')").bindparams(r=run_id)
     )
     await session.flush()
     conn = await session.connection()

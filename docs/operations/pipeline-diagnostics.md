@@ -135,7 +135,8 @@ How it stays safe and finishes:
   a pod list), with a share of the time kept for it. A cancelled run's Job that is still running (its
   first delete failed or was interrupted) is deleted again under the run's recorded identity, whether
   or not the pods or the task evidence could be read. After cleanup stops, a Job that may still run
-  keeps being checked (and stopped) until it is gone.
+  keeps being checked (and stopped) until it is gone, and the launch's task pods are checked (not
+  deleted) until none remain.
 - **Proof of the end.** Cleanup finishes (`done`) only when the launch's Job is gone, replaced by
   another launch's, or has ended, and none of its pods remain.
 - **Bounded.** The monitor retries every 30 seconds, also after a restart, least recently tried first:
@@ -143,7 +144,8 @@ How it stays safe and finishes:
   evidence read, the Job and pod reads, up to 50 deletes (rotating, so pods that keep failing do not
   starve the rest) and any repeated stop, and starts nothing new after 20 seconds. A single cluster
   call that has already started can run to its own request timeout, so an attempt or a pass can end
-  somewhat later than these limits. A second monitor pass skips a run another attempt is working on.
+  somewhat later than these limits. A second monitor pass (another worker) skips a run another
+  attempt is working on without waiting for it, and goes on to the other runs.
 - **Simulated compute** never contacts a cluster; pending cleanups wait for a real one and are never
   given up on.
 
@@ -241,22 +243,28 @@ origin; opening it without signing in gets 401.
   3. If the count is not zero, do not start the earlier backend; fix forward. A zero count is
      necessary but not sufficient: the other rollback requirements above still apply.
 - **Rollback and task cleanup.** Earlier backends do not retry task cleanup, finish owed failure
-  handling or watch a Job that may still be running, and database migration 160's downgrade refuses
+  handling or watch a launch after cleanup stopped, and database migration 160's downgrade refuses
   while any of that is unresolved. Before rolling back below this release:
 
   1. With the current backend running, list unresolved work:
 
      ```sql
-     SELECT run_id, state, completion_pending, job_may_run FROM pipeline_task_cleanups
-     WHERE state = 'pending' OR completion_pending OR job_may_run;
+     SELECT c.run_id, c.state, c.completion_pending, c.job_may_run,
+            r.provider_metadata->>'job_name' AS job, r.provider_metadata->>'job_uid' AS job_uid,
+            r.provider_metadata->>'launch_id' AS launch_id
+     FROM pipeline_task_cleanups c JOIN pipeline_runs r ON r.id = c.run_id
+     WHERE c.state IN ('pending', 'abandoned') OR c.completion_pending OR c.job_may_run;
      ```
 
-  2. If rows remain, leave the current backend running: the monitor retries them every 30 seconds,
-     finishes owed failure handling, and keeps checking (and stopping) a Job that may still run until
-     the Job is gone. For a Job it cannot stop, check the Job's `bioaf.io/pipeline-run` label and
-     delete it by hand (`kubectl delete job <job>` in the run's namespace); the next check sees it gone.
-     Task pods it cannot remove are listed with the run's `bioaf.io/run-id` and `bioaf.io/launch-id`
-     labels.
+  2. If rows remain, leave the current backend running. The monitor retries pending cleanups every
+     30 seconds and finishes owed failure handling. After a cleanup stops (`abandoned`), it deletes
+     nothing more but keeps checking the launch, stopping its Job again if it had to be stopped, and
+     resolves the row only when the Job has ended and no task pod of the launch remains. What it
+     cannot remove, remove by hand, checking identity first:
+     - the Job: its name and its `metadata.uid` must equal `job` and `job_uid` above, and its
+       `bioaf.io/pipeline-run` label the run ID (`kubectl get job <job> -o jsonpath='{.metadata.uid}'`);
+     - task pods: both `bioaf.io/run-id=<run_id>` and `bioaf.io/launch-id=<launch_id>`.
+     The next check sees them gone and resolves the row.
   3. Roll back only when the query returns no rows. Do not edit these rows to get past the check:
      they are what the downgrade protects. If the work cannot be resolved, fix forward instead.
 - **Cancelling a finished run** through the API leaves it as it is: no status change, no audit
