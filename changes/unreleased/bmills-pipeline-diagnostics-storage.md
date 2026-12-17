@@ -32,6 +32,8 @@
 - On AWS, task pods can start again: the pipelines, interactive and pipeline-head node groups tell the
   cluster autoscaler their disk size, so it scales a group up from zero for tasks that request disk.
   Existing installations get the tags with the next compute apply ("Check for Infrastructure Updates").
+  Each task also asks for slightly less disk (105 GB on the default 120 GB pool, was 107), matching
+  what an EKS node grants: the request used to exceed it by a fraction of a GiB, so no task scheduled.
 - Failure notifications and activity-feed entries no longer include workload log text. The run page
   still shows the end of the log.
 

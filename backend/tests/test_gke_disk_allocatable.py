@@ -72,3 +72,22 @@ def test_large_gke_pools_keep_the_genome_scale_request(disk_gb):
     pool = PipelinePoolCapacity(cpus=14, memory_gb=110, disk_allocatable_gb=gke_disk_allocatable_gb(disk_gb))
     assert _disk_request_gb(_config(pipeline_pool=pool)) == 120
     assert _disk_request_gb(_config(pipeline_disk_gb=disk_gb)) == 120
+
+
+# --- EKS (live, AWS throwaway, 2026-12-17) ---------------------------------------------------------
+#
+# A node grants 90% of its root filesystem minus 1 GiB, and the filesystem is a little smaller than the
+# volume (30 GiB volume: 29.93 GiB capacity, 25.93 GiB allocatable). A rule taking 90% of the nominal
+# volume asked for 107 GiB on a 120 GiB pool where about 106.75 GiB exists, so no task ever scheduled.
+EKS_MEASURED_ALLOCATABLE_GIB = {30: 25.93}
+EKS_FILESYSTEM_SHARE = 29.93 / 30
+
+
+@pytest.mark.parametrize("volume_gib", [30, 50, 100, 120, 200, 500, 1000])
+def test_the_eks_request_fits_what_a_node_of_that_volume_allocates(volume_gib):
+    allocatable = volume_gib * EKS_FILESYSTEM_SHARE * 0.9 - 1
+    if volume_gib in EKS_MEASURED_ALLOCATABLE_GIB:
+        allocatable = EKS_MEASURED_ALLOCATABLE_GIB[volume_gib]
+    modelled = catalog_for("aws").disk_allocatable_gb(volume_gib)
+    assert modelled <= allocatable, f"{volume_gib} GiB: modelled {modelled} > {allocatable:.2f} GiB allocatable"
+    assert modelled >= allocatable - 0.02 * volume_gib - 1, f"{volume_gib} GiB: modelled {modelled} wastes too much"

@@ -187,5 +187,5 @@ def test_aws_allocatable_capacity_is_conservative_and_never_the_gce_fallback():
 
 def test_aws_disk_allocatable_follows_the_eks_kubelet_reservations():
     # EKS AMI kubelet defaults: nodefs.available<10% hard eviction plus 1 GiB kube-reserved storage.
-    assert catalog_for("aws").disk_allocatable_gb(100) == 89
-    assert catalog_for("aws").disk_allocatable_gb(500) == 449
+    assert catalog_for("aws").disk_allocatable_gb(100) == 88
+    assert catalog_for("aws").disk_allocatable_gb(500) == 444

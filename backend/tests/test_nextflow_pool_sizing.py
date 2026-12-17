@@ -73,7 +73,7 @@ async def test_the_job_capacity_follows_the_configured_aws_pool(session):
         await _set_config(session, key, value)
     await session.flush()
     pool = await cs.pipeline_job_capacity(session)
-    assert pool == PipelinePoolCapacity(cpus=7, memory_gb=55, disk_allocatable_gb=89)
+    assert pool == PipelinePoolCapacity(cpus=7, memory_gb=55, disk_allocatable_gb=88)
 
 
 @pytest.mark.asyncio
