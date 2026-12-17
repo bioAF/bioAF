@@ -380,7 +380,12 @@ async def _restore_claim(run_id: int, op_id: int) -> None:
         async with database.async_session_factory() as own:
             await own.execute(
                 update(TerraformRun)
-                .where(TerraformRun.id == run_id, TerraformRun.status == "applying", TerraformRun.operation_id == op_id)
+                .where(
+                    TerraformRun.id == run_id,
+                    TerraformRun.status == "applying",
+                    TerraformRun.operation_id == op_id,
+                    TerraformRun.action.in_(("plan", "apply")),
+                )
                 .values(status="awaiting_confirmation", operation_id=None)
                 .execution_options(synchronize_session=False)
             )

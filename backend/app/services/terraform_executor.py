@@ -466,14 +466,17 @@ class TerraformExecutor:
                 await TerraformExecutor._finish_cloud_apply(cloud, session, module_name, config, run.id, False)
         finally:
             with anyio.CancelScope(shield=True):
-                if durable_claim and not launched and not apply_failed:
-                    # Terraform never ran and nothing failed (an interruption, or setup the caller
-                    # handles): the plan is the reviewed one still, whatever the caller commits.
-                    await TerraformExecutor._release_claim(run)
+                if durable_claim and not launched and interrupted:
+                    # Interrupted before Terraform ran: the run is marked failed as it always was, and
+                    # durably, so no caller's rollback leaves it "applying".
+                    await TerraformExecutor._record_unlaunched_failure(run, RUN_INTERRUPTED_MESSAGE)
+                elif durable_claim and not launched and apply_failed:
+                    # A failure this apply recorded before Terraform ran: durable likewise.
+                    await TerraformExecutor._record_unlaunched_failure(run, run.error_message)
                 elif durable_claim and not launched:
-                    # A failure this apply recorded before Terraform ran: durable, so no caller's
-                    # rollback leaves the run "applying".
-                    await TerraformExecutor._record_unlaunched_failure(run)
+                    # Setup the caller handles failed before anything ran: the plan is the reviewed one
+                    # still, whatever the caller commits.
+                    await TerraformExecutor._release_claim(run)
                 exit_confirmed = await TerraformExecutor._settle_run(run, process, progress, interrupted)
                 if cleanup is not None:
                     await cleanup()
@@ -766,15 +769,7 @@ class TerraformExecutor:
         await TerraformExecutor._require_storage_identity(session, module_name)
         await TerraformExecutor._recover_stale_runs(session)
 
-        run = TerraformRun(
-            triggered_by_user_id=user_id,
-            action="destroy",
-            module_name=module_name,
-            status="applying",
-        )
-        session.add(run)
-        await session.flush()
-        await TerraformExecutor._join_operation(session, run)
+        run = await TerraformExecutor._create_destroy_run(session, user_id, module_name)
 
         progress = StreamProgress()
         interrupted = False
@@ -829,6 +824,10 @@ class TerraformExecutor:
             await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True, lock_held=True)
             await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
 
+            # From here Terraform can act: an outcome this operation fails to record requires recovery.
+            from app.services.infrastructure_operations import mark_apply_launched
+
+            mark_apply_launched()
             process = await asyncio.create_subprocess_exec(
                 *TerraformExecutor._saved_plan_apply_args(),
                 cwd=str(work_dir),
@@ -1753,7 +1752,7 @@ class TerraformExecutor:
         from sqlalchemy.orm.attributes import set_committed_value
 
         from app import database
-        from app.services.infrastructure_operations import OperationHandle, current_operation_id
+        from app.services.infrastructure_operations import current_operation_id
 
         operation_id = current_operation_id()
         ours = (
@@ -1800,6 +1799,10 @@ class TerraformExecutor:
                         visible = (
                             await own.execute(select(TerraformRun.status).where(TerraformRun.id == run.id))
                         ).scalar_one_or_none()
+                    elif operation_id is not None:
+                        # Listed on its operation in the same commit as the claim: neither exists without
+                        # the other, so recovery and the operation's settlement always see the run.
+                        await TerraformExecutor._attach_in(own, operation_id, run.id)
                     await own.commit()
                 break
             except DBAPIError as exc:
@@ -1814,8 +1817,62 @@ class TerraformExecutor:
         set_committed_value(run, "action", "apply")
         if operation_id is not None:
             set_committed_value(run, "operation_id", operation_id)
-            await OperationHandle(operation_id).attach_run(run.id)
         return True
+
+    @staticmethod
+    async def _attach_in(own: AsyncSession, operation_id: int, run_id: int) -> None:
+        """Add ``run_id`` to the operation's children inside ``own``'s transaction."""
+        from app.models.infrastructure_operation import InfrastructureOperation
+
+        op = await own.get(InfrastructureOperation, operation_id, with_for_update={"key_share": True})
+        if op is not None and run_id not in (op.child_run_ids or []):
+            op.child_run_ids = [*(op.child_run_ids or []), run_id]
+
+    @staticmethod
+    async def _create_destroy_run(session: AsyncSession, user_id: int, module_name: str) -> TerraformRun:
+        """The destroy's run, created (linked to and listed on its operation) in a committed transaction
+        of its own before Terraform can act, so no caller's rollback can erase the record that recovery
+        and the operation's settlement rely on. When the triggering user is not visible outside the
+        caller's transaction, or the insert cannot proceed, it is created in the caller's as before."""
+        from app import database
+        from app.models.user import User
+        from app.services.infrastructure_operations import current_operation_id
+
+        operation_id = current_operation_id()
+        try:
+            async with database.async_session_factory() as own:
+                if (await own.execute(select(User.id).where(User.id == user_id))).scalar_one_or_none() is not None:
+                    await own.execute(text(f"SET LOCAL lock_timeout = '{TerraformExecutor._CLAIM_LOCK_TIMEOUT}'"))
+                    created = TerraformRun(
+                        triggered_by_user_id=user_id,
+                        action="destroy",
+                        module_name=module_name,
+                        status="applying",
+                        operation_id=operation_id,
+                    )
+                    own.add(created)
+                    await own.flush()
+                    run_id = created.id
+                    if operation_id is not None:
+                        await TerraformExecutor._attach_in(own, operation_id, run_id)
+                    await own.commit()
+                    found = await session.get(TerraformRun, run_id)
+                    if found is not None:
+                        return found
+                else:
+                    await own.commit()
+        except Exception:
+            logger.info("The destroy of %s is recorded in the caller's transaction", module_name, exc_info=True)
+        run = TerraformRun(
+            triggered_by_user_id=user_id,
+            action="destroy",
+            module_name=module_name,
+            status="applying",
+        )
+        session.add(run)
+        await session.flush()
+        await TerraformExecutor._join_operation(session, run)
+        return run
 
     # Attempts at the durable claim when the row is locked elsewhere (each waits up to the lock timeout).
     _CLAIM_ATTEMPTS = 5
@@ -1835,7 +1892,7 @@ class TerraformExecutor:
         return bool(held)
 
     @staticmethod
-    async def _record_unlaunched_failure(run: TerraformRun) -> None:
+    async def _record_unlaunched_failure(run: TerraformRun, message: str | None) -> None:
         """Make a failure recorded before Terraform launched durable, whatever the caller then commits."""
         from sqlalchemy import update
 
@@ -1850,7 +1907,11 @@ class TerraformExecutor:
                 await own.execute(
                     update(TerraformRun)
                     .where(TerraformRun.id == run.id, TerraformRun.status == "applying", condition)
-                    .values(status="failed", error_message=run.error_message, completed_at=run.completed_at)
+                    .values(
+                        status="failed",
+                        error_message=message,
+                        completed_at=run.completed_at or datetime.now(timezone.utc),
+                    )
                     .execution_options(synchronize_session=False)
                 )
                 await own.commit()
