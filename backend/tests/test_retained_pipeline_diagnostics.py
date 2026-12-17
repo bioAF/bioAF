@@ -487,7 +487,9 @@ async def test_cancel_deletes_the_verified_job_with_a_uid_precondition(cloud, mo
     adapter = _adapter(mode_adapter_factory, monkeypatch, cluster, _stale_google(cloud))
     await adapter.cancel_job(JOB, run_id=RUN_ID, job_uid=JOB_UID)
     [delete] = _deletes(cluster)
-    assert delete["name"] == JOB and delete["propagation_policy"] == "Background"
+    assert delete["name"] == JOB
+    # With a body, Kubernetes takes the propagation policy from it: an empty one orphans the Job's pods.
+    assert delete["body"].propagation_policy == "Background"
     assert delete["body"].preconditions.uid == JOB_UID
 
 

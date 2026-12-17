@@ -26,6 +26,12 @@
   Database migration 160 adds the private table that tracks this; its downgrade refuses while any of
   it is unresolved, including a Job that may still be running (see the operator guide's rollback
   steps).
+- Cancelling a Pipeline Run now stops its Nextflow head pod with its Job. The cancel used to leave
+  the head pod running, still creating task pods; a head pod already left behind is removed by the
+  next cancel or cleanup pass.
+- On AWS, task pods can start again: the pipelines, interactive and pipeline-head node groups tell the
+  cluster autoscaler their disk size, so it scales a group up from zero for tasks that request disk.
+  Existing installations get the tags with the next compute apply ("Check for Infrastructure Updates").
 - Failure notifications and activity-feed entries no longer include workload log text. The run page
   still shows the end of the log.
 

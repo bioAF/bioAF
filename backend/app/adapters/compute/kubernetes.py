@@ -1646,9 +1646,12 @@ class KubernetesComputeProvider(ComputeProvider):
         try:
             await self._ensure_cluster_config_fresh()
             batch_client = await k8s_call(self._get_k8s_batch_client)
-            running, _ = await self._launch_job(
-                batch_client, namespace or DEFAULT_PIPELINE_NAMESPACE, run_id, job_id, job_uid
-            )
+            namespace = namespace or DEFAULT_PIPELINE_NAMESPACE
+            running, uid = await self._launch_job(batch_client, namespace, run_id, job_id, job_uid)
+            if not running and uid:
+                # The Job is gone or ended, but a pod of it (an orphaned head) may still be running.
+                core_client = await k8s_call(self._get_k8s_core_client)
+                running = await self._head_running(core_client, namespace, job_id, uid)
             return running
         except Exception as exc:
             logger.warning("The Job of run %s could not be read (error_type=%s)", run_id, type(exc).__name__)
@@ -2288,20 +2291,66 @@ class KubernetesComputeProvider(ComputeProvider):
                 if exc.status != 404:
                     raise
                 job = None
+            uid = job_uid
             if job is not None:
                 uid = self._verified_uid(job, job_id, run_id, job_uid)
                 await k8s_call(
                     batch_client.delete_namespaced_job,
                     name=job_id,
                     namespace=namespace,
-                    propagation_policy="Background",
-                    body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid)),
+                    # In the body: with a body Kubernetes takes the policy from it, and an empty one
+                    # orphans a batch/v1 Job's pods (a head pod left running keeps creating tasks).
+                    body=client.V1DeleteOptions(
+                        propagation_policy="Background", preconditions=client.V1Preconditions(uid=uid)
+                    ),
                 )
+            if uid:
+                await self._delete_orphaned_job_pods(namespace, job_id, uid)
         return {
             "job_id": job_id,
             "status": "cancelled",
             "cancelled_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    async def _delete_orphaned_job_pods(self, namespace: str, job_id: str, uid: str) -> None:
+        """Delete pods of this launch's Job (by Job name and controller UID) that no Job owns any more.
+
+        A Job deleted without propagation, or by an earlier release, leaves its pods running; the head
+        pod then keeps creating task pods. Each is deleted under its own UID; a pod of another launch
+        (another controller UID) is never touched. Failures are logged, not raised: the cancel stands.
+        """
+        try:
+            core_client = await k8s_call(self._get_k8s_core_client)
+            pods = await k8s_call(
+                core_client.list_namespaced_pod, namespace=namespace, label_selector=f"job-name={job_id}"
+            )
+        except Exception as exc:
+            logger.warning("Pods of job %s could not be listed (error_type=%s)", job_id, type(exc).__name__)
+            return
+        for pod in pods.items or []:
+            meta = pod.metadata
+            labels = getattr(meta, "labels", None) or {}
+            if uid not in (labels.get("controller-uid"), labels.get("batch.kubernetes.io/controller-uid")):
+                continue
+            if getattr(meta, "deletion_timestamp", None) or not getattr(meta, "uid", None):
+                continue
+            if any(r.kind == "Job" for r in (getattr(meta, "owner_references", None) or [])):
+                continue  # still owned: the Job's own deletion removes it
+            try:
+                await k8s_call(
+                    core_client.delete_namespaced_pod,
+                    name=meta.name,
+                    namespace=namespace,
+                    body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=meta.uid)),
+                )
+                logger.info("Deleted pod %s left behind by job %s", meta.name, job_id)
+            except ApiException as exc:
+                if exc.status not in (404, 409):
+                    logger.warning("Pod %s of job %s was not deleted (status=%s)", meta.name, job_id, exc.status)
+            except Exception as exc:
+                logger.warning(
+                    "Pod %s of job %s was not deleted (error_type=%s)", meta.name, job_id, type(exc).__name__
+                )
 
     async def _k8s_get_job_status(
         self,

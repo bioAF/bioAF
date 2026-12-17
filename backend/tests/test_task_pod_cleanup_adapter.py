@@ -410,8 +410,72 @@ async def test_a_failed_head_listing_still_reports_the_job_and_the_job_check_nee
     core = NoLists([])
     result = await _clean(adapter, core, monkeypatch, batch=FakeBatch(_job()))
     assert (result.outcome, result.job_running) == (TaskCleanupOutcome.UNKNOWN, True)
-    for job, expected in ((_job(), True), (_job(ended="Failed"), False), (None, False), (_job(uid="other"), False)):
+    # A running Job is known from the Job alone, even while every pod list fails.
+    monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda: FakeBatch(_job()))
+    assert await adapter.launch_job_running(RUN, namespace=None, job_id=JOB, job_uid=JOB_UID) is True
+    # An ended or missing Job also needs the pod list (an orphaned head pod may still run): unknown without it.
+    monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda: FakeBatch(None))
+    assert await adapter.launch_job_running(RUN, namespace=None, job_id=JOB, job_uid=JOB_UID) is None
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: FakeCore([]))
+    for job, expected in ((_job(ended="Failed"), False), (None, False), (_job(uid="other"), False)):
         monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda job=job: FakeBatch(job))
         assert await adapter.launch_job_running(RUN, namespace=None, job_id=JOB, job_uid=JOB_UID) is expected
     monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda: FakeBatch(fail=True))
     assert await adapter.launch_job_running(RUN, namespace=None, job_id=JOB, job_uid=JOB_UID) is None
+
+
+# --- Live finding (AWS run 11, 2026-12-17): a cancelled Job orphaned its head pod ----------------------
+#
+# The Job delete passed propagation_policy as a parameter and the UID precondition in a body; with a body
+# Kubernetes takes the propagation policy from it, and an empty one orphans a batch/v1 Job's pods. The
+# orphaned head pod kept running and recreating task pods after every cleanup pass.
+
+
+def _orphan_head(uid=JOB_UID, phase="Running"):
+    return _pod(
+        f"{JOB}-orphan",
+        labels={"job-name": JOB, "controller-uid": uid, "batch.kubernetes.io/controller-uid": uid},
+        phase=phase,
+        uid=f"pod-of-{uid}",
+    )
+
+
+class RecordingBatch(FakeBatch):
+    def __init__(self, job=None):
+        super().__init__(job)
+        self.job_deletes: list[dict] = []
+
+    def delete_namespaced_job(self, name, namespace, **kw):
+        self.job_deletes.append(kw)
+        self.job = None
+
+
+async def _cancel(adapter, core, batch, monkeypatch):
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
+    monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda: batch)
+    return await adapter.cancel_job(JOB, run_id=RUN, namespace=NS, job_uid=JOB_UID)
+
+
+async def test_the_job_delete_propagates_to_its_pods(adapter, monkeypatch):
+    batch = RecordingBatch(_job())
+    await _cancel(adapter, FakeCore([]), batch, monkeypatch)
+    [delete] = batch.job_deletes
+    assert delete["body"].propagation_policy == "Background"
+    assert delete["body"].preconditions.uid == JOB_UID
+
+
+@pytest.mark.parametrize("job", [None, _job()], ids=["job already gone", "job deleted now"])
+async def test_a_cancel_removes_this_launchs_orphaned_head_pod_only(adapter, monkeypatch, job):
+    other = _pod(f"{JOB}-other", labels={"job-name": JOB, "controller-uid": "another-launch"}, uid="pod-other")
+    core = FakeCore([_orphan_head(), other])
+    await _cancel(adapter, core, RecordingBatch(job), monkeypatch)
+    assert core.deletes == [(f"{JOB}-orphan", f"pod-of-{JOB_UID}")]
+
+
+async def test_an_orphaned_running_head_means_the_job_may_still_run(adapter, monkeypatch):
+    core = FakeCore([_orphan_head()])
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
+    monkeypatch.setattr(adapter, "_get_k8s_batch_client", lambda: FakeBatch(None))
+    assert await adapter.launch_job_running(RUN, namespace=None, job_id=JOB, job_uid=JOB_UID) is True
+    core.pods[f"{JOB}-orphan"].status.phase = "Failed"
+    assert await adapter.launch_job_running(RUN, namespace=None, job_id=JOB, job_uid=JOB_UID) is False

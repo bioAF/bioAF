@@ -777,9 +777,9 @@ resource "aws_iam_role_policy_attachment" "cluster_autoscaler" {
 # unmanaged (min 1, hosts the CA + addons).
 locals {
   autoscaled_node_groups = {
-    pipelines     = { asg = aws_eks_node_group.pipelines.resources[0].autoscaling_groups[0].name, pool = "pipelines", taint = "" }
-    interactive   = { asg = aws_eks_node_group.interactive.resources[0].autoscaling_groups[0].name, pool = "interactive", taint = "interactive" }
-    pipeline_head = { asg = aws_eks_node_group.pipeline_head.resources[0].autoscaling_groups[0].name, pool = "pipeline-head", taint = "pipeline-head" }
+    pipelines     = { asg = aws_eks_node_group.pipelines.resources[0].autoscaling_groups[0].name, pool = "pipelines", taint = "", disk_gib = var.pipeline_disk_size_gb }
+    interactive   = { asg = aws_eks_node_group.interactive.resources[0].autoscaling_groups[0].name, pool = "interactive", taint = "interactive", disk_gib = aws_eks_node_group.interactive.disk_size }
+    pipeline_head = { asg = aws_eks_node_group.pipeline_head.resources[0].autoscaling_groups[0].name, pool = "pipeline-head", taint = "pipeline-head", disk_gib = aws_eks_node_group.pipeline_head.disk_size }
   }
 
   # Flatten {node_group -> {tags}} into a single map keyed by "<group>/<tag>" so
@@ -791,6 +791,9 @@ locals {
         "${ng_key}/enabled" = { asg = ng.asg, key = "k8s.io/cluster-autoscaler/enabled", value = "true" }
         "${ng_key}/owned"   = { asg = ng.asg, key = "k8s.io/cluster-autoscaler/${local.cluster_name}", value = "owned" }
         "${ng_key}/label"   = { asg = ng.asg, key = "k8s.io/cluster-autoscaler/node-template/label/bioaf.io/pool", value = ng.pool }
+        # A group at zero nodes has no node to read capacity from: without this the autoscaler assumes
+        # too little ephemeral storage and never scales up for a task that requests its disk.
+        "${ng_key}/ephemeral" = { asg = ng.asg, key = "k8s.io/cluster-autoscaler/node-template/resources/ephemeral-storage", value = "${ng.disk_gib}Gi" }
       },
       ng.taint == "" ? {} : {
         "${ng_key}/taint" = { asg = ng.asg, key = "k8s.io/cluster-autoscaler/node-template/taint/bioaf.io/pool", value = "${ng.taint}:NoSchedule" }
