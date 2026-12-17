@@ -22,7 +22,7 @@ from pydantic import BaseModel
 import asyncio
 
 import anyio
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import require_permission
@@ -310,7 +310,8 @@ async def apply_plan(
             await session.commit()
         elif not launched:
             await session.rollback()
-            await _restore_claim(run_id, op_id)
+            if not await _restore_claim(run_id, op_id):
+                ops.mark_claim_unreleased(op_id)
         elif kind == "interrupted":
             # Raises when the interruption cannot be recorded: the operation then requires recovery.
             try:
@@ -369,7 +370,8 @@ async def _release_unstarted(session: AsyncSession, run_id: int, op_id: int) -> 
             await session.rollback()
         except BaseException:
             logger.debug("Apply of run %d: the request session could not roll back", run_id, exc_info=True)
-        await _restore_claim(run_id, op_id)
+        if not await _restore_claim(run_id, op_id):
+            ops.mark_claim_unreleased(op_id)
     finally:
         await ops.finish(
             op_id,
@@ -388,6 +390,8 @@ async def _restore_claim(run_id: int, op_id: int) -> bool:
     for attempt in range(_RESTORE_ATTEMPTS):
         try:
             async with database.async_session_factory() as own:
+                # Bounded: a row held elsewhere fails this attempt instead of waiting on it indefinitely.
+                await own.execute(text(f"SET LOCAL lock_timeout = '{_RESTORE_LOCK_TIMEOUT}'"))
                 await own.execute(
                     update(TerraformRun)
                     .where(
@@ -414,6 +418,7 @@ async def _restore_claim(run_id: int, op_id: int) -> bool:
 
 _RESTORE_ATTEMPTS = 3
 _RESTORE_BACKOFF_SECONDS = 0.5
+_RESTORE_LOCK_TIMEOUT = "2s"
 
 
 class _StartGuard:

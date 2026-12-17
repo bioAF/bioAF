@@ -55,6 +55,7 @@ RESET_STATE: tuple[tuple[str, str], ...] = (
     ("app.services.terraform_state_guard", "_binaries"),
     ("app.services.infrastructure_operations", "_op_tasks"),
     ("app.services.infrastructure_operations", "_applies_launched"),
+    ("app.services.infrastructure_operations", "_claims_unreleased"),
     ("app.services.literature.fulltext_service", "_parses_running"),
     ("app.services.pdf_worker", "_running"),
     ("app.services.pdf_worker", "_memory"),

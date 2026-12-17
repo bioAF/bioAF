@@ -1279,3 +1279,200 @@ async def test_a_claim_that_cannot_be_released_requires_recovery(
     assert (await _recover(client, admin_token, op_id)).status_code == 200
     assert (await _run_and_link(db_engine, run_id))[0] == "failed"
     assert (await _op_rows(db_engine))[0].exclusive_slot is None
+
+
+# --- Review of cb417813 -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("caller", ["storage", "billing"])
+async def test_an_interrupted_module_deploy_is_never_reported_as_completed(
+    admin_user, session, db_engine, monkeypatch, caller
+):
+    """Inherited from main: only a confirmed apply_complete is success; billing records no dataset."""
+    from app.api import billing_export, storage_deploy
+    from app.models.component import TerraformRun
+    from app.services import infrastructure_operations as ops
+    from app.services.terraform_stream import INTERRUPTED_EVENT, UNFINISHED_APPLY_MESSAGE
+
+    run_id = await _plan(session, admin_user)
+    await session.execute(
+        text(
+            "INSERT INTO platform_config (key, value) VALUES ('storage_deployed', 'true') "
+            "ON CONFLICT (key) DO UPDATE SET value = 'true'"
+        )
+    )
+    await session.commit()
+
+    async def plan(session, user_id, module_name):
+        return await session.get(TerraformRun, run_id)
+
+    async def interrupted_apply(session, run_id, user_id):
+        row = await session.get(TerraformRun, run_id)
+        await TerraformExecutor._join_operation(session, row)
+        row.status = "applying"
+        await session.flush()
+        await ops.record_terraform_launch(run_id, "apply", caller)
+        row.status, row.error_message = "failed", "interrupted"
+        await session.flush()
+        yield TerraformProgressEvent(event_type=INTERRUPTED_EVENT)
+
+    monkeypatch.setattr(TerraformExecutor, "run_plan", staticmethod(plan))
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(interrupted_apply))
+    op_id, _ = await ops.accept(
+        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
+    )
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as request:
+        async with ops.owned(op_id):
+            deploy = (
+                storage_deploy.deploy_storage_module
+                if caller == "storage"
+                else billing_export.deploy_billing_export_module
+            )
+            result = await deploy(request, admin_user.id)
+    assert result == {"status": "failed", "message": UNFINISHED_APPLY_MESSAGE, "interrupted": True}
+    assert (await _run_and_link(db_engine, run_id))[0] == "failed"
+    async with factory() as other:
+        dataset = (
+            await other.execute(text("SELECT value FROM platform_config WHERE key = 'billing_export_dataset'"))
+        ).scalar_one_or_none()
+    assert dataset is None
+
+
+async def test_a_release_blocked_by_a_lock_held_elsewhere_ends_in_recovery_not_a_wait(
+    client, admin_token, admin_user, session, db_engine, monkeypatch
+):
+    """Review of cb417813, finding 1: each release attempt is bounded by a lock timeout."""
+    import time as _time
+
+    import app.api.terraform_executor as route
+    import app.main as main_module
+    from app.services import infrastructure_operations as ops
+
+    run_id = await _plan(session, admin_user)
+    monkeypatch.setattr(route, "_RESTORE_LOCK_TIMEOUT", "100ms")
+    monkeypatch.setattr(route, "_RESTORE_BACKOFF_SECONDS", 0.0)
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    holding, release = asyncio.Event(), asyncio.Event()
+
+    async def holder():
+        async with factory() as other:
+            # Waits for the claim to commit, then holds the run row.
+            await other.execute(text("SELECT id FROM terraform_runs WHERE id = :i FOR UPDATE"), {"i": run_id})
+            holding.set()
+            await release.wait()
+            await other.rollback()
+
+    real_attach = ops.OperationHandle.attach_run
+    tasks: list = []
+
+    async def attach_and_start_holder(self, child_run_id):
+        await real_attach(self, child_run_id)
+        tasks.append(asyncio.create_task(holder()))
+
+    monkeypatch.setattr(ops.OperationHandle, "attach_run", attach_and_start_holder)
+    path = f"/api/v1/infrastructure/terraform/apply/{run_id}"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test"), (b"authorization", f"Bearer {admin_token}".encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 80),
+        "state": {},
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            await asyncio.wait_for(holding.wait(), timeout=10)
+            raise OSError("client went away")
+
+    started = _time.monotonic()
+    with pytest.raises(OSError):
+        await asyncio.wait_for(main_module.app(scope, receive, send), timeout=20)
+    assert _time.monotonic() - started < 10
+    row = (await _op_rows(db_engine))[0]
+    assert (row.status, row.exclusive_slot, row.error_category) == ("recovery_required", 1, "claim_not_released")
+
+    release.set()
+    await asyncio.wait_for(tasks[0], timeout=10)
+    monkeypatch.setattr(ops.OperationHandle, "attach_run", real_attach)
+    assert (await _recover(client, admin_token, row.id)).status_code == 200
+    assert (await _run_and_link(db_engine, run_id))[0] == "failed"
+
+
+@pytest.mark.parametrize("caller", ["storage", "billing"])
+async def test_a_cancelled_module_deploy_is_recorded_as_cancelled(admin_user, session, db_engine, monkeypatch, caller):
+    """Review of the cancellation status: the operation history says cancelled, not an apply failure."""
+    from unittest.mock import patch
+
+    from app.api import billing_export, storage_deploy
+    from app.models.component import TerraformRun
+    from app.services import infrastructure_operations as ops
+    from app.services.terraform_stream import INTERRUPTED_EVENT
+
+    run_id = await _plan(session, admin_user)
+    await session.execute(
+        text(
+            "INSERT INTO platform_config (key, value) VALUES ('storage_deployed', 'true') "
+            "ON CONFLICT (key) DO UPDATE SET value = 'true'"
+        )
+    )
+    await session.commit()
+    running = asyncio.Event()
+
+    async def plan(session, user_id, module_name):
+        return await session.get(TerraformRun, run_id)
+
+    async def cancellable_apply(session, run_id, user_id):
+        # As the real executor does: a cancellation becomes the interrupted event after Terraform stops.
+        row = await session.get(TerraformRun, run_id)
+        await TerraformExecutor._join_operation(session, row)
+        row.status = "applying"
+        await session.flush()
+        await ops.record_terraform_launch(run_id, "apply", caller)
+        yield TerraformProgressEvent(event_type="progress", message="applying")
+        try:
+            running.set()
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            row.status, row.error_message = "failed", "interrupted"
+            await session.flush()
+            yield TerraformProgressEvent(event_type=INTERRUPTED_EVENT)
+
+    monkeypatch.setattr(TerraformExecutor, "run_plan", staticmethod(plan))
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(cancellable_apply))
+    user = {"sub": str(admin_user.id), "org_id": str(admin_user.organization_id)}
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def run():
+        async with factory() as request:
+            if caller == "storage":
+                with patch("app.services.infrastructure_definitions.capture", AsyncMock()):
+                    return await storage_deploy._storage_operation(request, user, "storage_deploy")
+            return await billing_export._deploy_as_operation(request, user)
+
+    deploying = asyncio.create_task(run())
+    await asyncio.wait_for(running.wait(), timeout=10)
+    async with factory() as s:
+        op_id = (
+            await s.execute(text("SELECT id FROM infrastructure_operations WHERE exclusive_slot = 1"))
+        ).scalar_one()
+    async with factory() as s:
+        with patch.object(ops, "_cancel_watchdog", AsyncMock()):
+            await ops.request_cancel(s, op_id, admin_user.id)
+    result = await asyncio.wait_for(deploying, timeout=10)
+    assert result["status"] == "failed"
+    async with factory() as s:
+        op = await s.get(ops.InfrastructureOperation, op_id)
+        assert op is not None
+        assert (op.status, op.error_category, op.exclusive_slot) == ("cancelled", "cancelled", None)

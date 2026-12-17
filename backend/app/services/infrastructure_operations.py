@@ -126,6 +126,16 @@ async def record_terraform_launch(run_id: int, action: str, module: str) -> None
     _applies_launched.add(operation_id)
 
 
+# Operations whose apply request could not return its unused plan claim (the run still reads "applying"):
+# settled as requiring recovery, which marks the run failed. Set by that request; dropped at finish.
+_claims_unreleased: set[int] = set()
+
+
+def mark_claim_unreleased(operation_id: int) -> None:
+    """Record that this operation's unused plan claim could not be released."""
+    _claims_unreleased.add(operation_id)
+
+
 def apply_launched(operation_id: int) -> bool:
     """Whether this operation launched Terraform in this process (not consumed by reading)."""
     return operation_id in _applies_launched
@@ -228,6 +238,17 @@ def succeeded(message: str | None = None, **effects: Any) -> OperationResult:
 
 def failed(message: str, category: str = "failed", **effects: Any) -> OperationResult:
     return OperationResult("failed", message, category, effects or None)
+
+
+def module_apply_result(result: dict, done: str, failure: str) -> OperationResult:
+    """The operation outcome for a module deploy's result (``status`` and ``interrupted``): an interruption
+    is recorded as one, which ``finish`` makes cancelled when a cancellation was requested, never as an
+    apply failure."""
+    if result.get("status") == "completed":
+        return succeeded(done)
+    if result.get("interrupted"):
+        return OperationResult("interrupted", "The apply was interrupted before it finished.", "interrupted")
+    return failed(failure, "apply_failed")
 
 
 def fingerprint(action: str, inputs: dict | None) -> str:
@@ -656,7 +677,7 @@ async def finish(operation_id: int, result: OperationResult) -> None:
     """
     waiting = False
     live = _live_children(operation_id)
-    if result.status != "recovery_required" and await _claim_unreleased(operation_id):
+    if result.status != "recovery_required" and operation_id in _claims_unreleased:
         # A plan this operation claimed but never launched Terraform for still reads "applying" (its
         # release failed): never release exclusion over it. Recovery settles the run.
         logger.error("Operation %s: an unused plan claim was not released", operation_id)
@@ -667,6 +688,7 @@ async def finish(operation_id: int, result: OperationResult) -> None:
         logger.error("Operation %s: Terraform ran but its outcome was not recorded", operation_id)
         result = OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code)
     _applies_launched.discard(operation_id)
+    _claims_unreleased.discard(operation_id)
 
     def change(op: InfrastructureOperation, lock_pending: bool) -> None:
         nonlocal waiting, result
@@ -1590,28 +1612,6 @@ CLAIM_NOT_RELEASED_MESSAGE = (
     "bioAF could not return the plan to its reviewed state after this stopped before Terraform ran. "
     "Nothing was changed; mark this operation recovered, then plan again."
 )
-
-
-async def _claim_unreleased(operation_id: int) -> bool:
-    """Whether a plan this operation claimed for an apply, with no recorded launch, still reads "applying"."""
-    from app.models.component import TerraformRun
-
-    async with _session_factory()() as session:
-        op = await session.get(InfrastructureOperation, operation_id)
-        if op is None or not op.child_run_ids:
-            return False
-        launched = {launch.get("run_id") for launch in (op.terraform_launches or [])}
-        claimed = (
-            await session.execute(
-                select(TerraformRun.id).where(
-                    TerraformRun.id.in_(op.child_run_ids),
-                    TerraformRun.status == "applying",
-                    TerraformRun.operation_id == operation_id,
-                    TerraformRun.action.in_(("plan", "apply")),
-                )
-            )
-        ).scalars()
-        return any(run_id not in launched for run_id in claimed)
 
 
 async def _launch_outcome_missing(operation_id: int) -> bool:
