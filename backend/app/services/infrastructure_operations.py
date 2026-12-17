@@ -656,6 +656,11 @@ async def finish(operation_id: int, result: OperationResult) -> None:
     """
     waiting = False
     live = _live_children(operation_id)
+    if result.status != "recovery_required" and await _claim_unreleased(operation_id):
+        # A plan this operation claimed but never launched Terraform for still reads "applying" (its
+        # release failed): never release exclusion over it. Recovery settles the run.
+        logger.error("Operation %s: an unused plan claim was not released", operation_id)
+        result = OperationResult("recovery_required", CLAIM_NOT_RELEASED_MESSAGE, "claim_not_released")
     if result.status != "recovery_required" and await _launch_outcome_missing(operation_id):
         # Terraform ran for this operation and the run's outcome was never recorded (a failed hook, audit
         # or commit on any path, or a run record that was rolled back). Recovery settles it.
@@ -1579,6 +1584,34 @@ def _mark(op: InfrastructureOperation, status: str, message: str, category: str)
     op.finished_at = _now()
     op.exclusive_slot = None
     op.phase = None
+
+
+CLAIM_NOT_RELEASED_MESSAGE = (
+    "bioAF could not return the plan to its reviewed state after this stopped before Terraform ran. "
+    "Nothing was changed; mark this operation recovered, then plan again."
+)
+
+
+async def _claim_unreleased(operation_id: int) -> bool:
+    """Whether a plan this operation claimed for an apply, with no recorded launch, still reads "applying"."""
+    from app.models.component import TerraformRun
+
+    async with _session_factory()() as session:
+        op = await session.get(InfrastructureOperation, operation_id)
+        if op is None or not op.child_run_ids:
+            return False
+        launched = {launch.get("run_id") for launch in (op.terraform_launches or [])}
+        claimed = (
+            await session.execute(
+                select(TerraformRun.id).where(
+                    TerraformRun.id.in_(op.child_run_ids),
+                    TerraformRun.status == "applying",
+                    TerraformRun.operation_id == operation_id,
+                    TerraformRun.action.in_(("plan", "apply")),
+                )
+            )
+        ).scalars()
+        return any(run_id not in launched for run_id in claimed)
 
 
 async def _launch_outcome_missing(operation_id: int) -> bool:

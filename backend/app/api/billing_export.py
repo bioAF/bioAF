@@ -123,6 +123,9 @@ async def deploy_billing_export_module(session: AsyncSession, user_id: int) -> d
             dataset_id = event.extra.get("outputs", {}).get("dataset_id", {}).get("value", "billing_export")
 
     if error_message is not None:
+        # The failed run the executor recorded is committed, like a success: an outcome left uncommitted
+        # would read as Terraform having run with no recorded result, which requires recovery.
+        await session.commit()
         return {"status": "failed", "message": error_message}
 
     await PlatformConfigService.set(session, "billing_export_dataset", dataset_id)

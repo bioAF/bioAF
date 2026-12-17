@@ -19,6 +19,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
+import asyncio
+
 import anyio
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -375,26 +377,43 @@ async def _release_unstarted(session: AsyncSession, run_id: int, op_id: int) -> 
         )
 
 
-async def _restore_claim(run_id: int, op_id: int) -> None:
-    """Return this operation's claim on a plan to "awaiting_confirmation" (Terraform never ran)."""
+async def _restore_claim(run_id: int, op_id: int) -> bool:
+    """Return this operation's claim on a plan to "awaiting_confirmation" (Terraform never ran).
+
+    Retried a few times (a lock held elsewhere or a rejected commit is usually brief). Returns whether
+    the claim is gone; if not, the operation's settlement sees the unreleased claim and requires recovery.
+    """
     from app import database
 
-    try:
-        async with database.async_session_factory() as own:
-            await own.execute(
-                update(TerraformRun)
-                .where(
-                    TerraformRun.id == run_id,
-                    TerraformRun.status == "applying",
-                    TerraformRun.operation_id == op_id,
-                    TerraformRun.action.in_(("plan", "apply")),
+    for attempt in range(_RESTORE_ATTEMPTS):
+        try:
+            async with database.async_session_factory() as own:
+                await own.execute(
+                    update(TerraformRun)
+                    .where(
+                        TerraformRun.id == run_id,
+                        TerraformRun.status == "applying",
+                        TerraformRun.operation_id == op_id,
+                        TerraformRun.action.in_(("plan", "apply")),
+                    )
+                    .values(status="awaiting_confirmation", operation_id=None)
+                    .execution_options(synchronize_session=False)
                 )
-                .values(status="awaiting_confirmation", operation_id=None)
-                .execution_options(synchronize_session=False)
+                await own.commit()
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Apply of run %d: the unused claim was not released (attempt %d, error_type=%s)",
+                run_id,
+                attempt + 1,
+                type(exc).__name__,
             )
-            await own.commit()
-    except Exception:
-        logger.warning("Apply of run %d: the unstarted claim was not undone", run_id, exc_info=True)
+            await asyncio.sleep(_RESTORE_BACKOFF_SECONDS * (attempt + 1))
+    return False
+
+
+_RESTORE_ATTEMPTS = 3
+_RESTORE_BACKOFF_SECONDS = 0.5
 
 
 class _StartGuard:

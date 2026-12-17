@@ -1165,3 +1165,117 @@ async def test_an_unused_claim_is_released_even_while_another_session_holds_the_
     assert await _run_and_link(db_engine, run_id) == ("awaiting_confirmation", None)
     row = (await _op_rows(db_engine))[0]
     assert row.exclusive_slot is None
+
+
+# --- Review of 21d367c9 -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("caller", ["storage", "billing"])
+async def test_an_ordinary_terraform_failure_in_a_module_deploy_needs_no_recovery(
+    admin_user, session, db_engine, monkeypatch, caller
+):
+    """Finding 1: the failed result is committed, so settlement sees an outcome and exclusion is released."""
+    from app.api import billing_export, storage_deploy
+    from app.models.component import TerraformRun
+    from app.services import infrastructure_operations as ops
+
+    run_id = await _plan(session, admin_user)
+    await session.execute(
+        text(
+            "INSERT INTO platform_config (key, value) VALUES ('storage_deployed', 'true') "
+            "ON CONFLICT (key) DO UPDATE SET value = 'true'"
+        )
+    )
+    await session.commit()
+
+    async def plan(session, user_id, module_name):
+        return await session.get(TerraformRun, run_id)
+
+    async def failing_apply(session, run_id, user_id):
+        row = await session.get(TerraformRun, run_id)
+        await TerraformExecutor._join_operation(session, row)
+        row.status = "applying"
+        await session.flush()
+        await ops.record_terraform_launch(run_id, "apply", "storage")
+        row.status, row.error_message = "failed", "exit status 1"
+        await session.flush()
+        yield TerraformProgressEvent(event_type="apply_error", message="exit status 1")
+
+    monkeypatch.setattr(TerraformExecutor, "run_plan", staticmethod(plan))
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(failing_apply))
+    op_id, _ = await ops.accept(
+        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
+    )
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as request:
+        async with ops.owned(op_id):
+            deploy = (
+                storage_deploy.deploy_storage_module
+                if caller == "storage"
+                else billing_export.deploy_billing_export_module
+            )
+            result = await deploy(request, admin_user.id)
+        await ops.finish(op_id, ops.failed("Applying failed.", "apply_failed"))
+    assert result["status"] == "failed"
+    assert (await _run_and_link(db_engine, run_id))[0] == "failed"
+    row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
+    assert (row.status, row.exclusive_slot) == ("failed", None)
+
+
+async def test_a_claim_that_cannot_be_released_requires_recovery(
+    client, admin_token, admin_user, session, db_engine, monkeypatch
+):
+    """Finding 2: a failed release never ends the operation with the plan still "applying"."""
+    import app.api.terraform_executor as route
+    import app.main as main_module
+
+    run_id = await _plan(session, admin_user)
+    calls: list[int] = []
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(_scripted_apply(calls, ["apply_complete"])))
+    monkeypatch.setattr(route, "_RESTORE_BACKOFF_SECONDS", 0.0)
+    real_update = route.update
+    seen: list[int] = []
+
+    def update_then_fail(table):
+        seen.append(1)
+        if len(seen) == 1:
+            return real_update(table)  # the claim
+        return real_update(table).values(triggered_by_user_id=None)  # every release attempt is rejected
+
+    monkeypatch.setattr(route, "update", update_then_fail)
+    path = f"/api/v1/infrastructure/terraform/apply/{run_id}"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test"), (b"authorization", f"Bearer {admin_token}".encode())],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 80),
+        "state": {},
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            raise OSError("client went away")
+
+    with pytest.raises(OSError):
+        await main_module.app(scope, receive, send)
+    monkeypatch.setattr(route, "update", real_update)
+
+    assert calls == [] and len(seen) == 1 + route._RESTORE_ATTEMPTS
+    op_id = (await _op_rows(db_engine))[0].id
+    row = (await _op_rows(db_engine))[0]
+    assert (row.status, row.exclusive_slot, row.error_category) == ("recovery_required", 1, "claim_not_released")
+    assert (await _run_and_link(db_engine, run_id))[0] == "applying"
+    assert (await _recover(client, admin_token, op_id)).status_code == 200
+    assert (await _run_and_link(db_engine, run_id))[0] == "failed"
+    assert (await _op_rows(db_engine))[0].exclusive_slot is None

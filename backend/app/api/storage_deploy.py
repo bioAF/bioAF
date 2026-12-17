@@ -97,6 +97,9 @@ async def deploy_storage_module(session: AsyncSession, user_id: int) -> dict:
             error_message = event.message
 
     if error_message is not None:
+        # The failed run the executor recorded is committed, like a success: an outcome left uncommitted
+        # would read as Terraform having run with no recorded result, which requires recovery.
+        await session.commit()
         return {"status": "failed", "message": error_message}
 
     await session.commit()
