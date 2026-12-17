@@ -484,7 +484,7 @@ class LocalObjectFilesystem:
             st = os.stat(dest)
             return st.st_size, self._version(st)
 
-    def write_bytes_create_only(self, uri: str, data: bytes) -> tuple[int, str]:
+    def write_bytes_create_only(self, uri: str, data: bytes, metadata: dict[str, str] | None = None) -> tuple[int, str]:
         """Publish ``data`` at ``uri`` only if nothing is there; return the new (size, version).
 
         Staged privately and linked into place, so a reader never sees a partial object and an
@@ -508,6 +508,7 @@ class LocalObjectFilesystem:
                     pass
                 os.close(staging_fd)
             self._clear_metadata(uri)
+            self._write_metadata(uri, metadata)
             st = os.stat(dest)
             return st.st_size, self._version(st)
 

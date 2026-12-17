@@ -803,6 +803,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cloud_logging_scope.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_cloud_provider_policy.py": {
    "category": "no_database",
    "evidence": [],
@@ -1659,10 +1664,12 @@
   "test_environment_build_isolation.py": {
    "category": "real_commit",
    "evidence": [
+    "fixture:client",
     "fixture:db_engine",
     "fixture:session",
     "async_sessionmaker",
     "create_task",
+    "http requests use their own sessions",
     "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
@@ -2350,6 +2357,11 @@
    "route": "rollback_candidate"
   },
   "test_gke_connection.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_gke_disk_allocatable.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -3662,6 +3674,15 @@
    ],
    "route": "dedicated_schema"
   },
+  "test_migration_160_task_cleanups.py": {
+   "category": "schema",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "alembic"
+   ],
+   "route": "dedicated_schema"
+  },
   "test_migrations_apply.py": {
    "category": "schema",
    "evidence": [
@@ -3751,6 +3772,14 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_nextflow_metadata_registration.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_nextflow_pool_sizing.py": {
    "category": "single_connection",
@@ -4265,6 +4294,18 @@
    "evidence": [],
    "route": "none"
   },
+  "test_pipeline_artifact_files.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "create_task",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_pipeline_assay_fallback.py": {
    "category": "single_connection",
    "evidence": [
@@ -4282,6 +4323,14 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_pipeline_diagnostics_disclosure.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_pipeline_environment_context.py": {
    "category": "no_database",
@@ -4316,6 +4365,14 @@
    "route": "committed_reset_candidate"
   },
   "test_pipeline_launcher.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
+  "test_pipeline_log_capture.py": {
    "category": "single_connection",
    "evidence": [
     "fixture:db_engine",
@@ -4398,6 +4455,16 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_pipeline_report_response.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_pipeline_reproduction.py": {
    "category": "real_commit",
    "evidence": [
@@ -4413,6 +4480,14 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_pipeline_run_artifact_access.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_pipeline_run_jobspec.py": {
    "category": "real_commit",
@@ -4446,6 +4521,16 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_pipeline_run_org_access.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_pipeline_run_preflight.py": {
    "category": "real_commit",
@@ -5286,6 +5371,26 @@
    "evidence": [],
    "route": "none"
   },
+  "test_retained_diagnostics_api.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_retained_pipeline_diagnostics.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_retained_text.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_role_service.py": {
    "category": "real_commit",
    "evidence": [
@@ -5321,6 +5426,11 @@
    "route": "committed_reset_candidate"
   },
   "test_route_permission_contract.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_run_diagnostics_layout.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -5369,6 +5479,11 @@
     "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_s3_copy_identity.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_s3_storage_adapter.py": {
    "category": "no_database",
@@ -6240,6 +6355,25 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_task_pod_cleanup.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "defer_event",
+    "http requests use their own sessions",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_task_pod_cleanup_adapter.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_template_notebooks.py": {
    "category": "real_commit",
    "evidence": [
@@ -6260,6 +6394,17 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_terminal_transition_race.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_terraform_api.py": {
    "category": "real_commit",
    "evidence": [
@@ -6267,6 +6412,19 @@
     "fixture:db_engine",
     "fixture:session",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_terraform_apply_settles.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "http requests use their own sessions",
+    "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
   },
@@ -6408,6 +6566,14 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_trace_progress_persistence.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_transport_acceptance.py": {
    "category": "no_database",

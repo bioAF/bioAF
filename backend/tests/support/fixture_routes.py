@@ -50,7 +50,8 @@ def _trial(filename: str) -> str | None:
 # real_commit files that passed on migrated_reset (trial A, 2026-11-05; plan 9 re-trial, 2026-11-07;
 # test-efficiency branch, 2026-12-11: every remaining eligible file characterized parallel, shuffled,
 # serial and as two concurrent invocations; the step-05 credential and identity files likewise, 2026-12-12;
-# the cluster configuration files, 2026-12-13; the cluster observation files, 2026-12-13).
+# the cluster configuration files, 2026-12-13; the cluster observation files, 2026-12-13; the pipeline
+# diagnostics files, 2026-12-14, parallel, shuffled, serial and two concurrent invocations).
 # test_terraform_lock_providers.py is classified
 # single_connection but its recovery path opens its own sessions, so it takes committed reset.
 MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
@@ -60,7 +61,6 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_adapter_neutral_helpers.py",
         "test_admin_user_management.py",
         "test_agent_review_artifact_builder.py",
-        "test_aws_quota_reader.py",
         "test_agent_review_builder_api.py",
         "test_agent_review_job_service.py",
         "test_agent_review_prompt_service.py",
@@ -80,6 +80,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_auto_run_launch_outcome.py",
         "test_aws_config_api.py",
         "test_aws_credentials_provider.py",
+        "test_aws_quota_reader.py",
         "test_aws_validation_sanitized.py",
         "test_backend_sync_route.py",
         "test_backfill_costs_cli.py",
@@ -292,7 +293,13 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_pipeline_catalog.py",
         "test_pipeline_launch_failure.py",
         "test_pipeline_monitor_oom.py",
+        "test_pipeline_report_response.py",
         "test_pipeline_run_jobspec.py",
+        "test_pipeline_artifact_files.py",
+        "test_pipeline_run_org_access.py",
+        "test_retained_diagnostics_api.py",
+        "test_terminal_transition_race.py",
+        "test_task_pod_cleanup.py",
         "test_pipeline_run_preflight.py",
         "test_pipeline_run_preview_api.py",
         "test_pipeline_run_review_scoping.py",
@@ -391,6 +398,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_terraform_lock_providers.py",
         "test_terraform_lock_recovery.py",
         "test_terraform_routes_interruption.py",
+        "test_terraform_apply_settles.py",
         "test_terraform_stream.py",
         "test_upgrades.py",
         "test_upload_digests.py",
@@ -419,8 +427,8 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
 )
 
 # single_connection files that passed on rollback (trial B, 2026-11-05, the 2026-12-11
-# characterization, the cluster configuration files and the cluster observation files, 2026-12-13) and on
-# migrated_reset.
+# characterization, the cluster configuration files and the cluster observation files, 2026-12-13; the
+# pipeline diagnostics files, 2026-12-14) and on migrated_reset.
 ROLLBACK_PILOT: frozenset[str] = frozenset(
     {
         "test_assess_cascade_qc_cli.py",
@@ -497,6 +505,7 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_migration_081.py",
         "test_migration_093.py",
         "test_migration_101.py",
+        "test_nextflow_metadata_registration.py",
         "test_nextflow_pool_sizing.py",
         "test_notebook_execution.py",
         "test_notebook_exposure_containment.py",
@@ -512,6 +521,8 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_pipeline_assay_fallback.py",
         "test_pipeline_io_lineage.py",
         "test_pipeline_launcher.py",
+        "test_pipeline_diagnostics_disclosure.py",
+        "test_pipeline_log_capture.py",
         "test_pipeline_monitor.py",
         "test_pipeline_monitor_custom.py",
         "test_pipeline_monitor_preemption.py",
@@ -519,6 +530,7 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_pipeline_output_service.py",
         "test_pipeline_output_visibility.py",
         "test_pipeline_reference_linkage.py",
+        "test_pipeline_run_artifact_access.py",
         "test_pipeline_run_missing_files.py",
         "test_pipeline_run_samplesheet_contract.py",
         "test_pipeline_scheduling_parity.py",
@@ -568,6 +580,7 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_terraform_state_guard.py",
         "test_terraform_state_protection.py",
         "test_terraform_transcripts.py",
+        "test_trace_progress_persistence.py",
         "test_upgrade_completion.py",
         "test_upload_credentials_sa_hardening.py",
         "test_validation_c1_gate.py",

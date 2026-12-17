@@ -16,14 +16,16 @@ import os
 import shlex
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from kubernetes import client
+from kubernetes.client.rest import ApiException
 
 from app.config import compute_mode_for
 from app.settings_contract import ComputeMode, is_simulated
 from app.adapters.base import ComputeProvider
 from app.adapters.compute.k8s_manifest import ManifestInputs, NextflowLaunch, build_job_manifest, builds_nextflow
+from app.adapters.task_cleanup import TaskCleanupResult
 from app.adapters.job_specs import (
     CustomCommandJobSpec,
     JobSpec,
@@ -35,10 +37,20 @@ from app.adapters.capabilities import ProviderCapabilities
 from app.exceptions import ConnectionTargetInvalidError, ValidationError
 from app.platform.nextflow_params import INTERNAL_PARAMS, parameter_argument, refuse_malformed_parameter_names
 from app.platform.run_output_layout import directory_prefix, results_bucket_from_config, run_output_key
+from app.platform.run_diagnostics_layout import pipeline_log_key, raw_bucket_from_config, report_key, trace_key
+from app.adapters.storage.retained_text import (
+    RetainedOutcome,
+    RetainedText,
+    read_retained_object,
+    read_retained_text,
+    read_retained_version,
+    save_retained_text,
+)
+from app.platform.run_diagnostics_layout import saved_log_belongs
 from app.platform.node_capacity import (
     GKE_ALLOCATABLE_FALLBACK,
-    GKE_DISK_ALLOCATABLE_FRACTION,
     GKE_MACHINE_ALLOCATABLE,
+    gke_disk_allocatable_gb,
 )
 from app.platform.work_dir_layout import work_dir_key
 from app.adapters.compute.cluster_autoscaler import build_cluster_autoscaler_manifests
@@ -65,7 +77,9 @@ from app.adapters.models import (
     JobSubmitResult,
     NodePoolMetrics,
     NodePoolStatus,
+    ObjectIdentity,
     ProcessInfo,
+    StorageObjectNotFound,
     TerminationReason,
     to_job_state,
     QuotaMetric,
@@ -115,6 +129,56 @@ def _on_eks() -> bool:
     from app.platform.cloud_provider import backend_for
 
     return backend_for("cluster_auth") == "eks"
+
+
+# Every pipeline Job carries its run's id under this label (k8s_manifest).
+PIPELINE_RUN_LABEL = "bioaf.io/pipeline-run"
+
+# Bounds on the optional GKE Cloud Logging read: Cloud Logging keeps container logs 30 days.
+CLOUD_LOGGING_LOOKBACK_DAYS = 30
+CLOUD_LOGGING_PAGE_SIZE = 1000
+CLOUD_LOGGING_MAX_ENTRIES = 200_000
+CLOUD_LOGGING_MAX_BYTES = 64 * 1024 * 1024
+# The whole read, every page included; the run page falls back to the saved log when it is exceeded.
+CLOUD_LOGGING_DEADLINE_SECONDS = 30.0
+
+
+def _select_head_pod(pods, job_uid: str | None, job_id: str):
+    """The one head pod a diagnostic may attribute to the Job, or None.
+
+    With the verified Job UID, only pods that Job owns count; two candidate pods are ambiguous
+    and neither is used (shared by the live log read, the capture and status polling).
+    """
+    candidates = list(pods)
+    if job_uid is not None:
+        candidates = [
+            p
+            for p in candidates
+            if any(r.kind == "Job" and r.uid == job_uid for r in (p.metadata.owner_references or []))
+        ]
+    if len(candidates) > 1:
+        logger.warning("More than one pod claims job %s; none is attributed", job_id)
+        return None
+    return candidates[0] if candidates else None
+
+
+def _ended_containers(pod) -> list[str]:
+    """The names of ``pod``'s containers that have a termination record (their exit evidence)."""
+    return [
+        cs.name
+        for cs in (getattr(getattr(pod, "status", None), "container_statuses", None) or [])
+        if getattr(getattr(cs, "state", None), "terminated", None)
+    ]
+
+
+def _no_logs_message(job_id: str) -> str:
+    """What System Logs shows when no source answered. The same on both clouds and names no
+    provider-specific source (owner-approved wording, 2026-12-14)."""
+    return f"No logs available for job {job_id} (the pod is gone and no saved log was found)"
+
+
+class _JobIdentityMismatch(Exception):
+    """The Job under a run's recorded name belongs to another run."""
 
 
 # The Kubernetes service account every pipeline Job runs as; its annotation binds it to the cloud identity.
@@ -321,22 +385,54 @@ class KubernetesComputeProvider(ComputeProvider):
         d = await self._local_submit_job(job_spec) if self.is_local else await self._k8s_submit_job(job_spec)
         return _job_submit_result_from_dict(d)
 
-    async def cancel_job(self, job_id: str) -> JobStatus:
-        d = await self._local_cancel_job(job_id) if self.is_local else await self._k8s_cancel_job(job_id)
+    async def cancel_job(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> JobStatus:
+        if self.is_local:
+            d = await self._local_cancel_job(job_id)
+        else:
+            d = await self._k8s_cancel_job(job_id, run_id=run_id, namespace=namespace, job_uid=job_uid)
         return _job_status_from_dict(d)
 
-    async def get_job_status(self, job_id: str) -> JobStatus:
-        d = await self._local_get_job_status(job_id) if self.is_local else await self._k8s_get_job_status(job_id)
+    async def get_job_status(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> JobStatus:
+        if self.is_local:
+            d = await self._local_get_job_status(job_id)
+        else:
+            d = await self._k8s_get_job_status(job_id, run_id=run_id, namespace=namespace, job_uid=job_uid)
         return _job_status_from_dict(d)
 
     async def list_jobs(self, filters: dict | None = None) -> list[JobStatus]:
         items = await self._local_list_jobs(filters) if self.is_local else await self._k8s_list_jobs(filters)
         return [_job_status_from_dict(d) for d in items]
 
-    async def get_job_logs(self, job_id: str) -> str:
+    async def get_job_logs(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> str:
         if self.is_local:
             return f"[local mode] No logs available for job {job_id}"
-        return await self._k8s_get_job_logs(job_id)
+        return await self._k8s_get_job_logs(
+            job_id, run_id=run_id, namespace=namespace, job_uid=job_uid, launch_id=launch_id
+        )
 
     async def get_cluster_status(self) -> ClusterStatus:
         d = self._local_cluster_status() if self.is_local else await self._k8s_get_cluster_status()
@@ -443,20 +539,40 @@ class KubernetesComputeProvider(ComputeProvider):
     async def get_cost_estimate(self, job_spec: dict) -> CostEstimate:
         return CostEstimate(**self._cost_estimate_dict(job_spec))
 
-    async def get_job_report(self, job_id: str) -> str:
-        """Read the Nextflow HTML report from GCS."""
+    async def get_job_report(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> str:
+        """Read the Nextflow HTML report from the RAW store (exactly ``expected`` when given)."""
         if self.is_local:
             return ""
-        return await self._read_gcs_report(job_id)
+        if expected is not None:
+            exact = await self._read_exact(expected)
+            return exact if exact is not None else ""
+        return await self._read_gcs_report(job_id, launch_id)
 
-    async def persist_job_logs(self, job_id: str) -> bool:
-        """Read pod logs and persist to GCS before pod cleanup."""
+    async def persist_job_logs(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> bool:
+        """Save the head pod's log to the RAW store before the pod is cleaned up."""
         if self.is_local:
             return False
-        return await self._k8s_persist_job_logs(job_id)
+        return await self._k8s_persist_job_logs(
+            job_id, run_id=run_id, namespace=namespace, job_uid=job_uid, launch_id=launch_id
+        )
 
-    async def get_job_progress(self, job_id: str) -> JobProgress:
-        d = await self._local_get_job_progress(job_id) if self.is_local else await self._k8s_get_job_progress(job_id)
+    async def get_job_progress(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> JobProgress:
+        if self.is_local:
+            d = await self._local_get_job_progress(job_id)
+        else:
+            d = await self._k8s_get_job_progress(job_id, expected=expected, launch_id=launch_id)
         return _job_progress_from_dict(d)
 
     async def get_connection_command(self, job_id: str) -> str:
@@ -1206,8 +1322,18 @@ class KubernetesComputeProvider(ComputeProvider):
             return None
 
     _RUN_ID_LABEL = "bioaf.io/run-id"
+    # Every task pod of a launch with a launch id also carries it, so a task left by an earlier
+    # launch that reused the run number is never this launch's evidence (fourth review, finding 5).
+    _LAUNCH_ID_LABEL = "bioaf.io/launch-id"
 
-    def _read_task_scheduling(self, run_id: int, namespace: str) -> dict:
+    def _task_selector(self, run_id: int, launch_id: str | None) -> str:
+        """The launch's task pods when it has a launch id; a run from before launch ids by run id."""
+        selector = f"{self._RUN_ID_LABEL}={run_id}"
+        if launch_id:
+            selector += f",{self._LAUNCH_ID_LABEL}={launch_id}"
+        return selector
+
+    def _read_task_scheduling(self, run_id: int, namespace: str, launch_id: str | None = None) -> dict:
         """Blocking read of a run's task pods and whether they can be placed."""
         from app.adapters.failure_classification import (
             FAILURE_REASON_RESOURCE_EXHAUSTED,
@@ -1218,7 +1344,7 @@ class KubernetesComputeProvider(ComputeProvider):
         core_client = self._get_k8s_core_client()
         pods = core_client.list_namespaced_pod(
             namespace=namespace,
-            label_selector=f"{self._RUN_ID_LABEL}={run_id}",
+            label_selector=self._task_selector(run_id, launch_id),
         )
 
         scheduled = 0
@@ -1268,12 +1394,12 @@ class KubernetesComputeProvider(ComputeProvider):
             "message": message,
         }
 
-    def _read_task_terminations(self, run_id: int, namespace: str) -> list[dict]:
+    def _read_task_terminations(self, run_id: int, namespace: str, launch_id: str | None = None) -> list[dict]:
         """Blocking read of how this run's task containers died. Called off-loop."""
         core_client = self._get_k8s_core_client()
         pods = core_client.list_namespaced_pod(
             namespace=namespace,
-            label_selector=f"{self._RUN_ID_LABEL}={run_id}",
+            label_selector=self._task_selector(run_id, launch_id),
         )
 
         terminations = []
@@ -1286,6 +1412,8 @@ class KubernetesComputeProvider(ComputeProvider):
                 terminations.append(
                     {
                         "pod": pod.metadata.name,
+                        # Private to cleanup (which pod exactly); dropped before the run's public history.
+                        "pod_uid": getattr(pod.metadata, "uid", None),
                         "container": cs.name,
                         "exit_code": terminated.exit_code,
                         "reason": terminated.reason or "",
@@ -1294,7 +1422,9 @@ class KubernetesComputeProvider(ComputeProvider):
                 )
         return terminations
 
-    async def get_task_terminations(self, run_id: int, namespace: str = "bioaf-pipelines") -> list | None:
+    async def get_task_terminations(
+        self, run_id: int, namespace: str = "bioaf-pipelines", *, launch_id: str | None = None
+    ) -> list | None:
         """How this run's task containers died, or None if unknowable.
 
         Exit 137 is SIGKILL, which OOM, disk eviction and Spot preemption all
@@ -1307,23 +1437,224 @@ class KubernetesComputeProvider(ComputeProvider):
         diagnosing a failure and inferring one. Three runs were lost to that
         distinction.
         """
+        if self.is_local:
+            # Simulated compute has no cluster: never build a client (review of 1e1ae20f, finding 1).
+            return None
         try:
-            return await asyncio.to_thread(self._read_task_terminations, run_id, namespace)
+            return await asyncio.to_thread(
+                self._read_task_terminations, run_id, namespace or DEFAULT_PIPELINE_NAMESPACE, launch_id
+            )
         except Exception as exc:
             logger.debug("Task termination read failed for run %s: %s", run_id, exc)
             return None
 
-    async def get_task_scheduling(self, run_id: int, namespace: str = "bioaf-pipelines") -> dict | None:
+    async def get_task_scheduling(
+        self, run_id: int, namespace: str = "bioaf-pipelines", *, launch_id: str | None = None
+    ) -> dict | None:
         """Whether this run's task pods can be placed, or None if unknowable.
 
         None means the cluster could not be asked. It must not be read as "nothing
         is wrong": the caller distinguishes it from a real answer of zero tasks,
         because a monitoring failure must never itself fail a healthy run.
         """
+        if self.is_local:
+            # Simulated compute has no cluster: never build a client (review of 1e1ae20f, finding 1).
+            return None
         try:
-            return await asyncio.to_thread(self._read_task_scheduling, run_id, namespace)
+            return await asyncio.to_thread(
+                self._read_task_scheduling, run_id, namespace or DEFAULT_PIPELINE_NAMESPACE, launch_id
+            )
         except Exception as exc:
             logger.debug("Task scheduling read failed for run %s: %s", run_id, exc)
+            return None
+
+    def task_cleanup_supported(self) -> bool:
+        """Task pods exist only on a real cluster; simulated compute never builds a client."""
+        return not self.is_local
+
+    async def clean_up_task_pods(
+        self,
+        run_id: int,
+        *,
+        namespace: str | None,
+        launch_id: str,
+        job_id: str,
+        job_uid: str | None,
+        evidence_recorded: frozenset[str] = frozenset(),
+        delete_tasks: bool = True,
+        start_at: int = 0,
+        max_deletes: int = 50,
+        deadline_seconds: float = 20.0,
+    ) -> TaskCleanupResult:
+        """Delete this launch's leftover task pods, bounded; report whether anything can still remain.
+
+        Nextflow creates task pods itself, so deleting the head Job leaves them behind. A pod is
+        deleted only when it carries this run's ID and this launch's own ID (re-checked on every
+        listed pod), is not a pod of a Job (the head), and still has the UID it was listed with (a
+        precondition on the delete). A terminated pod is deleted only when every ended container of
+        it is in ``evidence_recorded`` (``"<pod uid>/<container>"``), so its only evidence is never
+        removed first, and a replacement under the same name (a new UID) is never covered by an
+        older record. ``delete_tasks=False`` deletes nothing (the caller has no evidence this pass)
+        but still reports the Job and the pods.
+
+        Work is bounded: at most ``max_deletes`` deletes, nothing started after ``deadline_seconds``
+        from the call (reads included). Candidates are tried from ``start_at`` (rotating), so pods that
+        keep failing to delete cannot starve the rest.
+
+        CLEAR needs proof that the launch's Job can create no more tasks: the Job is gone, replaced by
+        another launch's, or has ended, and none of its pods is still running. An empty pod list alone
+        is not that proof. ``job_running`` is None when the Job could not be read.
+        """
+        from app.adapters.task_cleanup import TaskCleanupOutcome as Outcome
+        from app.platform.run_diagnostics_layout import valid_launch_id
+
+        deadline = time.monotonic() + deadline_seconds
+        namespace = namespace or DEFAULT_PIPELINE_NAMESPACE
+        if self.is_local:
+            return TaskCleanupResult(Outcome.UNSUPPORTED, namespace=namespace)
+        if not valid_launch_id(launch_id) or not job_id:
+            return TaskCleanupResult(Outcome.UNKNOWN, namespace=namespace)
+        job_running: bool | None = None
+        head_running: bool | None = None
+        try:
+            await self._ensure_cluster_config_fresh()
+            core_client = await k8s_call(self._get_k8s_core_client)
+            batch_client = await k8s_call(self._get_k8s_batch_client)
+            job_running, uid = await self._launch_job(batch_client, namespace, run_id, job_id, job_uid)
+            # The Job's state is known from here on, whatever the pod lists do.
+            head_running = await self._head_running(core_client, namespace, job_id, uid)
+            if time.monotonic() >= deadline:
+                return TaskCleanupResult(Outcome.UNKNOWN, job_running=job_running, namespace=namespace)
+            pods = await k8s_call(
+                core_client.list_namespaced_pod,
+                namespace=namespace,
+                label_selector=self._task_selector(run_id, launch_id),
+            )
+        except Exception as exc:
+            logger.warning("Task pods of run %s could not be checked (error_type=%s)", run_id, type(exc).__name__)
+            return TaskCleanupResult(Outcome.UNKNOWN, job_running=job_running, namespace=namespace)
+
+        found = deleted = failed = kept = 0
+        candidates = []
+        for pod in pods.items or []:
+            meta = pod.metadata
+            labels = getattr(meta, "labels", None) or {}
+            if labels.get(self._RUN_ID_LABEL) != str(run_id) or labels.get(self._LAUNCH_ID_LABEL) != launch_id:
+                continue
+            if "job-name" in labels or any(r.kind == "Job" for r in (getattr(meta, "owner_references", None) or [])):
+                continue
+            found += 1
+            if getattr(meta, "deletion_timestamp", None) or not getattr(meta, "uid", None):
+                continue
+            ended = _ended_containers(pod)
+            if ended and not all(f"{meta.uid}/{name}" in evidence_recorded for name in ended):
+                kept += 1
+                continue
+            candidates.append(pod)
+        if candidates and delete_tasks:
+            offset = start_at % len(candidates)
+            candidates = candidates[offset:] + candidates[:offset]
+        attempted = 0
+        for pod in candidates if delete_tasks else []:
+            meta = pod.metadata
+            if attempted >= max_deletes or time.monotonic() >= deadline:
+                break
+            attempted += 1
+            try:
+                await k8s_call(
+                    core_client.delete_namespaced_pod,
+                    name=meta.name,
+                    namespace=namespace,
+                    body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=meta.uid)),
+                )
+                deleted += 1
+            except ApiException as exc:
+                if exc.status in (404, 409):
+                    # Gone already, or the name now belongs to another pod: nothing of this launch's.
+                    continue
+                failed += 1
+                logger.warning("Task pod %s of run %s was not deleted (status=%s)", meta.name, run_id, exc.status)
+            except Exception as exc:
+                failed += 1
+                logger.warning(
+                    "Task pod %s of run %s was not deleted (error_type=%s)", meta.name, run_id, type(exc).__name__
+                )
+        clear = found == 0 and job_running is False and head_running is False
+        return TaskCleanupResult(
+            Outcome.CLEAR if clear else Outcome.PENDING,
+            found=found,
+            deleted=deleted,
+            failed=failed,
+            kept_for_evidence=kept,
+            job_running=job_running,
+            namespace=namespace,
+        )
+
+    async def _launch_job(
+        self, batch_client, namespace: str, run_id: int, job_id: str, job_uid: str | None
+    ) -> tuple[bool, str | None]:
+        """(this launch's Job exists and has not ended, the UID its pods are owned by).
+
+        A Job under the name that is another run's, or another launch's (a different UID), is not
+        this launch's: this launch's Job is gone. Without a recorded UID, a Job carrying the run's
+        label counts as this launch's. Read failures raise.
+        """
+        try:
+            job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            return False, job_uid
+        labels = getattr(job.metadata, "labels", None) or {}
+        live_uid = getattr(job.metadata, "uid", None)
+        if labels.get(PIPELINE_RUN_LABEL) != str(run_id) or (job_uid and live_uid != job_uid):
+            return False, job_uid
+        ended = any(
+            c.type in ("Complete", "Failed") and c.status == "True"
+            for c in (getattr(job.status, "conditions", None) or [])
+        )
+        return (not ended and not getattr(job.metadata, "deletion_timestamp", None)), live_uid
+
+    async def _head_running(self, core_client, namespace: str, job_id: str, uid: str | None) -> bool:
+        """Whether a pod of the launch's Job is still running. Without a UID, any unfinished pod of
+        the Job name counts (unsure is running: it only delays the end of cleanup). Read failures raise."""
+        pods = await k8s_call(core_client.list_namespaced_pod, namespace=namespace, label_selector=f"job-name={job_id}")
+        for pod in pods.items or []:
+            meta = pod.metadata
+            if uid:
+                owners = getattr(meta, "owner_references", None) or []
+                pod_labels = getattr(meta, "labels", None) or {}
+                owned = any(r.kind == "Job" and r.uid == uid for r in owners) or uid in (
+                    pod_labels.get("controller-uid"),
+                    pod_labels.get("batch.kubernetes.io/controller-uid"),
+                )
+                if not owned:
+                    continue
+            if getattr(pod.status, "phase", None) not in ("Succeeded", "Failed"):
+                return True
+        return False
+
+    async def launch_job_running(
+        self, run_id: int, *, namespace: str | None, job_id: str, job_uid: str | None
+    ) -> bool | None:
+        """Whether this launch's Job exists and has not ended; None when it cannot be read.
+
+        Reads only the Job, so a failed pod listing never hides a Job that still has to be stopped.
+        """
+        if self.is_local or not job_id:
+            return None
+        try:
+            await self._ensure_cluster_config_fresh()
+            batch_client = await k8s_call(self._get_k8s_batch_client)
+            namespace = namespace or DEFAULT_PIPELINE_NAMESPACE
+            running, uid = await self._launch_job(batch_client, namespace, run_id, job_id, job_uid)
+            if not running and uid:
+                # The Job is gone or ended, but a pod of it (an orphaned head) may still be running.
+                core_client = await k8s_call(self._get_k8s_core_client)
+                running = await self._head_running(core_client, namespace, job_id, uid)
+            return running
+        except Exception as exc:
+            logger.warning("The Job of run %s could not be read (error_type=%s)", run_id, type(exc).__name__)
             return None
 
     NEXTFLOW_IMAGE = "nextflow/nextflow:25.10.4"
@@ -1462,7 +1793,6 @@ class KubernetesComputeProvider(ComputeProvider):
     _STEP_DISK_REQUEST_GB = 120
 
     # Measured GKE allocatable capacity (app.platform.node_capacity), for specs without a resolved pool.
-    _ALLOCATABLE_DISK_FRACTION = GKE_DISK_ALLOCATABLE_FRACTION
     _MACHINE_ALLOCATABLE = GKE_MACHINE_ALLOCATABLE
 
     @staticmethod
@@ -1475,6 +1805,7 @@ class KubernetesComputeProvider(ComputeProvider):
         pipeline_disk_gb: int | None = None,
         run_id: int | None = None,
         pipeline_pool: PipelinePoolCapacity | None = None,
+        launch_id: str | None = None,
     ) -> str:
         """Build a nextflow.config for K8s executor mode.
 
@@ -1504,7 +1835,12 @@ class KubernetesComputeProvider(ComputeProvider):
         # Pending pod cannot be attributed and `_k8s_get_job_status` sees only the
         # HEAD pod (it selects on `job-name`). That is why run 44 reported `running`
         # for 35 minutes while eleven tasks sat unschedulable.
-        if run_id is not None:
+        if run_id is not None and launch_id:
+            lines.append(
+                f"process.pod = [[label: 'bioaf.io/run-id', value: '{run_id}'], "
+                f"[label: 'bioaf.io/launch-id', value: '{launch_id}']]"
+            )
+        elif run_id is not None:
             lines.append(f"process.pod = [[label: 'bioaf.io/run-id', value: '{run_id}']]")
 
         # Skip nf-schema's live S3 validation of the public igenomes_base default
@@ -1555,7 +1891,7 @@ class KubernetesComputeProvider(ComputeProvider):
             allocatable_gb = pipeline_pool.disk_allocatable_gb
         else:
             raw_disk_gb = pipeline_disk_gb or 100
-            allocatable_gb = int(raw_disk_gb * KubernetesComputeProvider._ALLOCATABLE_DISK_FRACTION)
+            allocatable_gb = gke_disk_allocatable_gb(raw_disk_gb)
         disk_request_gb = max(10, min(KubernetesComputeProvider._STEP_DISK_REQUEST_GB, allocatable_gb))
         lines.append(f'process.disk = {{ "{disk_request_gb}.GB" }}')
 
@@ -1800,9 +2136,16 @@ class KubernetesComputeProvider(ComputeProvider):
 
         from app.adapters.registry import get_storage_adapter
 
+        # This launch's own id (``uuid4().hex``, as environment build attempts use). The launch's
+        # report, trace and saved log are keyed by it, so no other launch can ever share them, not
+        # even one that reuses a run number and launch second (owner decision, 2026-12-14).
+        launch_id = uuid.uuid4().hex
+
         nextflow: NextflowLaunch | None = None
         if isinstance(spec, NextflowJobSpec) and builds_nextflow(spec):
-            nextflow = self._resolve_nextflow_launch(spec, job_name, has_gcs_secret, on_aws, get_storage_adapter())
+            nextflow = self._resolve_nextflow_launch(
+                spec, job_name, has_gcs_secret, on_aws, get_storage_adapter(), launch_id=launch_id
+            )
 
         # Custom pipeline: SSH key secret for its init steps (e.g., git clone).
         # Created before the Job; a Job the API then rejects leaves it behind.
@@ -1824,31 +2167,44 @@ class KubernetesComputeProvider(ComputeProvider):
         )
 
         batch_client = await k8s_call(self._get_k8s_batch_client)
-        await k8s_call(batch_client.create_namespaced_job, namespace=namespace, body=job_manifest)
+        created = await k8s_call(batch_client.create_namespaced_job, namespace=namespace, body=job_manifest)
 
         cost_estimate = self._cost_estimate_dict(spec)
 
-        return {
+        result = {
             "job_id": job_name,
             "namespace": namespace,
             "status": "queued",
             "estimated_cost": cost_estimate,
+            "launch_id": launch_id,
         }
+        # The UID Kubernetes gave this Job: durable evidence of this launch, recorded with the run,
+        # so a later Job under the same name is never taken for it.
+        job_uid = getattr(getattr(created, "metadata", None), "uid", None)
+        if isinstance(job_uid, str) and job_uid:
+            result["job_uid"] = job_uid
+        return result
 
     def _resolve_nextflow_launch(
-        self, spec: NextflowJobSpec, job_name: str, has_gcs_secret: bool, on_aws: bool, storage
+        self,
+        spec: NextflowJobSpec,
+        job_name: str,
+        has_gcs_secret: bool,
+        on_aws: bool,
+        storage,
+        *,
+        launch_id: str | None = None,
     ) -> NextflowLaunch:
         """The command, image and executor config for a catalog Nextflow run on this cluster."""
         nf_cfg = self._cluster_config or {}
-        raw_bucket = nf_cfg.get("raw_bucket_name", "")
+        # Missing, empty or the literal "null": no diagnostic destination, never a guessed bucket.
+        raw_bucket = raw_bucket_from_config(nf_cfg)
 
         # Write the Nextflow HTML report and execution trace directly to the
         # object store (gs:// on GCS, s3:// on S3, via the storage seam) so they
-        # persist after the head pod is cleaned up.
-        report_gcs_path = (
-            storage.build_uri(raw_bucket, f"nextflow-reports/{job_name}/report.html") if raw_bucket else ""
-        )
-        trace_gcs_path = storage.build_uri(raw_bucket, f"nextflow-traces/{job_name}/trace.tsv") if raw_bucket else ""
+        # persist after the head pod is cleaned up. The keys are the shared layout's.
+        report_gcs_path = storage.build_uri(raw_bucket, report_key(job_name, launch_id)) if raw_bucket else ""
+        trace_gcs_path = storage.build_uri(raw_bucket, trace_key(job_name, launch_id)) if raw_bucket else ""
 
         # --outdir is the run's authorized output location in the results bucket,
         # the one the monitor collects from. It fails closed if no results bucket
@@ -1889,34 +2245,137 @@ class KubernetesComputeProvider(ComputeProvider):
             pipeline_disk_gb=int(pipeline_disk_raw) if pipeline_disk_raw.isdigit() else None,
             run_id=spec.run_id or None,
             pipeline_pool=spec.pipeline_pool,
+            launch_id=launch_id,
         )
         return NextflowLaunch(image=self.NEXTFLOW_IMAGE, command=tuple(command), config=config)
 
-    async def _k8s_cancel_job(self, job_id: str) -> dict:
-        """Delete a Kubernetes Job with background propagation."""
+    @staticmethod
+    def _verified_uid(job, job_id: str, run_id: int | None, job_uid: str | None) -> str:
+        """The Job's UID when it is this run's launch (run label, and the recorded UID if any)."""
+        labels = getattr(job.metadata, "labels", None) or {}
+        uid = getattr(job.metadata, "uid", None)
+        if labels.get(PIPELINE_RUN_LABEL) != str(run_id) or not uid or (job_uid and uid != job_uid):
+            raise _JobIdentityMismatch(job_id)
+        return uid
+
+    async def _k8s_cancel_job(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> dict:
+        """Delete a Kubernetes Job with background propagation.
+
+        With the run's identity, only this launch's Job is deleted: the Job must carry the run's
+        label (and the recorded UID when there is one), and the delete carries that UID as a
+        precondition, so a replacement Job under the same name is never deleted, even one created
+        between the check and the delete. A Job already gone is nothing to delete.
+        """
         await self._ensure_cluster_config_fresh()
         batch_client = await k8s_call(self._get_k8s_batch_client)
-        namespace = "bioaf-pipelines"
-        await k8s_call(
-            batch_client.delete_namespaced_job,
-            name=job_id,
-            namespace=namespace,
-            propagation_policy="Background",
-        )
+        namespace = namespace or "bioaf-pipelines"
+        if run_id is None and job_uid is None:
+            await k8s_call(
+                batch_client.delete_namespaced_job,
+                name=job_id,
+                namespace=namespace,
+                propagation_policy="Background",
+            )
+        else:
+            try:
+                job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
+                job = None
+            uid = job_uid
+            if job is not None:
+                uid = self._verified_uid(job, job_id, run_id, job_uid)
+                await k8s_call(
+                    batch_client.delete_namespaced_job,
+                    name=job_id,
+                    namespace=namespace,
+                    # In the body: with a body Kubernetes takes the policy from it, and an empty one
+                    # orphans a batch/v1 Job's pods (a head pod left running keeps creating tasks).
+                    body=client.V1DeleteOptions(
+                        propagation_policy="Background", preconditions=client.V1Preconditions(uid=uid)
+                    ),
+                )
+            if uid:
+                await self._delete_orphaned_job_pods(namespace, job_id, uid)
         return {
             "job_id": job_id,
             "status": "cancelled",
             "cancelled_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    async def _k8s_get_job_status(self, job_id: str) -> dict:
-        """Query the K8s API for Job status and translate to normalized model."""
+    async def _delete_orphaned_job_pods(self, namespace: str, job_id: str, uid: str) -> None:
+        """Delete pods of this launch's Job (by Job name and controller UID) that no Job owns any more.
+
+        A Job deleted without propagation, or by an earlier release, leaves its pods running; the head
+        pod then keeps creating task pods. Each is deleted under its own UID; a pod of another launch
+        (another controller UID) is never touched. Failures are logged, not raised: the cancel stands.
+        """
+        try:
+            core_client = await k8s_call(self._get_k8s_core_client)
+            pods = await k8s_call(
+                core_client.list_namespaced_pod, namespace=namespace, label_selector=f"job-name={job_id}"
+            )
+        except Exception as exc:
+            logger.warning("Pods of job %s could not be listed (error_type=%s)", job_id, type(exc).__name__)
+            return
+        for pod in pods.items or []:
+            meta = pod.metadata
+            labels = getattr(meta, "labels", None) or {}
+            if uid not in (labels.get("controller-uid"), labels.get("batch.kubernetes.io/controller-uid")):
+                continue
+            if getattr(meta, "deletion_timestamp", None) or not getattr(meta, "uid", None):
+                continue
+            if any(r.kind == "Job" for r in (getattr(meta, "owner_references", None) or [])):
+                continue  # still owned: the Job's own deletion removes it
+            try:
+                await k8s_call(
+                    core_client.delete_namespaced_pod,
+                    name=meta.name,
+                    namespace=namespace,
+                    body=client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=meta.uid)),
+                )
+                logger.info("Deleted pod %s left behind by job %s", meta.name, job_id)
+            except ApiException as exc:
+                if exc.status not in (404, 409):
+                    logger.warning("Pod %s of job %s was not deleted (status=%s)", meta.name, job_id, exc.status)
+            except Exception as exc:
+                logger.warning(
+                    "Pod %s of job %s was not deleted (error_type=%s)", meta.name, job_id, type(exc).__name__
+                )
+
+    async def _k8s_get_job_status(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> dict:
+        """Query the K8s API for Job status and translate to normalized model.
+
+        With the run's identity, a Job of another launch under the same name is not this run's: its
+        status is refused (``_JobIdentityMismatch``) rather than reported. The verified UID is
+        returned so a run launched before UIDs were recorded can record it.
+        """
         await self._ensure_cluster_config_fresh()
         batch_client = await k8s_call(self._get_k8s_batch_client)
         core_client = await k8s_call(self._get_k8s_core_client)
-        namespace = "bioaf-pipelines"
+        namespace = namespace or "bioaf-pipelines"
 
         job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
+        verified_uid = (
+            self._verified_uid(job, job_id, run_id, job_uid) if run_id is not None or job_uid is not None else None
+        )
 
         # Get pod info
         pod_list = await k8s_call(
@@ -1924,8 +2383,11 @@ class KubernetesComputeProvider(ComputeProvider):
             namespace=namespace,
             label_selector=f"job-name={job_id}",
         )
-        pod_name = pod_list.items[0].metadata.name if pod_list.items else None
-        node_name = pod_list.items[0].spec.node_name if pod_list.items else None
+        # The same rule as the live log read: only an unambiguous pod of this launch's Job gives
+        # pod evidence (name, node, termination reasons); the Job's own state is kept either way.
+        head_pod = _select_head_pod(pod_list.items or [], verified_uid, job_id)
+        pod_name = head_pod.metadata.name if head_pod is not None else None
+        node_name = head_pod.spec.node_name if head_pod is not None else None
 
         # Determine status from Job conditions
         status = "queued"
@@ -1946,11 +2408,13 @@ class KubernetesComputeProvider(ComputeProvider):
             "pod_name": pod_name,
             "node_name": node_name,
         }
+        if verified_uid:
+            result["job_uid"] = verified_uid
 
         # Include container termination details when job has failed
-        if status == "failed" and pod_list.items:
+        if status == "failed" and head_pod is not None:
             termination_reasons = []
-            pod = pod_list.items[0]
+            pod = head_pod
             for cs in pod.status.container_statuses or []:
                 terminated = getattr(cs.state, "terminated", None)
                 if terminated:
@@ -1990,181 +2454,302 @@ class KubernetesComputeProvider(ComputeProvider):
             )
         return jobs
 
-    async def _k8s_get_job_logs(self, job_id: str) -> str:
-        """Retrieve logs from the pipeline pod, falling back to GCS.
+    # -- Retained diagnostics ------------------------------------------------------------------
+    #
+    # A Pipeline Run's system log, report and trace outlive its head pod (the finished Job's TTL
+    # removes it after an hour). The log is saved by the backend from the head pod; Nextflow writes
+    # the report and trace itself. All three live in the RAW store at the keys in
+    # ``run_diagnostics_layout`` and are read and written through the selected storage adapter,
+    # so GKE and EKS share one path and no Google client is built on EKS.
 
-        Tries the live pod first, then the persisted log in GCS (uploaded
-        at pipeline exit), then pod termination status as a last resort.
-        """
-        await self._ensure_cluster_config_fresh()
-        core_client = await k8s_call(self._get_k8s_core_client)
-        namespace = "bioaf-pipelines"
+    def _raw_bucket(self) -> str | None:
+        return raw_bucket_from_config(self._cluster_config or {})
 
-        pod_list = await k8s_call(
-            core_client.list_namespaced_pod,
-            namespace=namespace,
-            label_selector=f"job-name={job_id}",
-        )
+    def _raw_uri(self, key: str) -> str | None:
+        bucket = self._raw_bucket()
+        if bucket is None:
+            return None
+        from app.adapters.registry import get_storage_adapter
 
-        # Try live pod logs first
-        if pod_list.items:
-            pod = pod_list.items[0]
-            pod_name = pod.metadata.name
-            try:
-                logs = await k8s_call(
-                    core_client.read_namespaced_pod_log,
-                    name=pod_name,
-                    namespace=namespace,
-                    container="pipeline",
-                )
-                return _pod_log_to_text(logs)
-            except Exception:
-                logger.warning("Could not read logs from %s, trying GCS fallback", pod_name)
+        return get_storage_adapter().build_uri(bucket, key)
 
-        # Fall back to Cloud Logging (GKE ships all pod stdout/stderr here)
-        cloud_logs = self._read_cloud_logging(job_id)
-        if cloud_logs:
-            return cloud_logs
-
-        # Fall back to persisted log in GCS
-        gcs_logs = await self._read_gcs_log(job_id)
-        if gcs_logs:
-            return gcs_logs
-
-        # Last resort: pod termination info
-        if pod_list.items:
-            return self._extract_pod_termination_info(pod_list.items[0])
-
-        return f"No logs available for job {job_id} (pod cleaned up, no Cloud Logging or GCS log found)"
-
-    async def _k8s_persist_job_logs(self, job_id: str) -> bool:
-        """Read pod logs and persist them to GCS before the pod is cleaned up.
-
-        Called by the completion handler while the pod still exists
-        (ttlSecondsAfterFinished gives a 1-hour window). Returns True
-        if the log was successfully persisted.
-        """
-        await self._ensure_cluster_config_fresh()
-        cfg = self._cluster_config or {}
-        raw_bucket = cfg.get("raw_bucket_name", "")
-        if not raw_bucket:
-            return False
-
-        core_client = await k8s_call(self._get_k8s_core_client)
-        namespace = "bioaf-pipelines"
-
-        pod_list = await k8s_call(
-            core_client.list_namespaced_pod,
-            namespace=namespace,
-            label_selector=f"job-name={job_id}",
-        )
-        if not pod_list.items:
-            return False
-
-        pod_name = pod_list.items[0].metadata.name
+    async def _fresh_settings(self) -> bool:
+        """Reload the cluster settings (the one RAW source). False when they cannot be read."""
         try:
-            logs = _pod_log_to_text(
+            await self._ensure_cluster_config_fresh()
+            return True
+        except Exception as exc:
+            logger.warning("Cluster settings could not be refreshed (error_type=%s)", type(exc).__name__)
+            return False
+
+    async def _read_retained(
+        self, key_for, job_id: str, *, strict: bool = False, launch_id: str | None = None
+    ) -> RetainedText:
+        # The same freshly loaded setting the launch and the capture use (one RAW source).
+        if not await self._fresh_settings():
+            return RetainedText(RetainedOutcome.UNAVAILABLE)
+        try:
+            uri = self._raw_uri(key_for(job_id, launch_id))
+        except ValueError:
+            return RetainedText(RetainedOutcome.UNAVAILABLE)
+        if uri is None:
+            return RetainedText(RetainedOutcome.UNAVAILABLE)
+        from app.adapters.registry import get_storage_adapter
+        from app.adapters.storage import retained_text
+
+        return await read_retained_text(
+            get_storage_adapter(), uri, max_bytes=retained_text.DIAGNOSTIC_MAX_BYTES, strict=strict
+        )
+
+    async def _head_pod(self, job_id: str, namespace: str, run_id: int | None, job_uid: str | None = None):
+        """The run's head pod and the core client to read it with, or None.
+
+        With ``run_id`` the Job must carry that run's label and the pod must be owned by that Job's
+        UID; a Job of another run under the recorded name raises ``_JobIdentityMismatch`` so no
+        source keyed by the name is consulted. Without it (legacy callers) only an unambiguous single
+        pod of the Job is used. Two candidate pods are ambiguous: neither is picked. A terminated
+        pod is allowed: its log is the diagnostic. Cluster failures return None so retained storage
+        can still answer.
+        """
+        try:
+            await self._ensure_cluster_config_fresh()
+            core_client = await k8s_call(self._get_k8s_core_client)
+            uid = None
+            if run_id is not None:
+                batch_client = await k8s_call(self._get_k8s_batch_client)
+                try:
+                    job = await k8s_call(batch_client.read_namespaced_job, name=job_id, namespace=namespace)
+                except ApiException as exc:
+                    if exc.status == 404:
+                        return None
+                    raise
+                labels = getattr(job.metadata, "labels", None) or {}
+                uid = getattr(job.metadata, "uid", None)
+                if labels.get(PIPELINE_RUN_LABEL) != str(run_id) or not uid or (job_uid and uid != job_uid):
+                    raise _JobIdentityMismatch(job_id)
+            pod_list = await k8s_call(
+                core_client.list_namespaced_pod, namespace=namespace, label_selector=f"job-name={job_id}"
+            )
+        except _JobIdentityMismatch:
+            raise
+        except Exception as exc:
+            logger.warning("Could not look up the head pod of %s (error_type=%s)", job_id, type(exc).__name__)
+            return None
+        pod = _select_head_pod(pod_list.items or [], uid, job_id)
+        if pod is None:
+            return None
+        return core_client, pod, uid
+
+    async def _read_head_log(self, core_client, pod, namespace: str) -> str | None:
+        try:
+            return _pod_log_to_text(
                 await k8s_call(
                     core_client.read_namespaced_pod_log,
-                    name=pod_name,
+                    name=pod.metadata.name,
                     namespace=namespace,
                     container="pipeline",
                 )
             )
-        except Exception:
-            logger.warning("Could not read logs from %s for persistence", pod_name)
-            return False
+        except Exception as exc:
+            logger.warning(
+                "Could not read logs from %s (error_type=%s); trying retained sources",
+                pod.metadata.name,
+                type(exc).__name__,
+            )
+            return None
 
+    async def _k8s_get_job_logs(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> str:
+        """The head pod's log, else the workload log service, else the saved log, else pod status.
+
+        Live pod first (a successful empty answer is the answer), then GKE Cloud Logging (GKE only,
+        selected by the resolved cluster backend), then the copy saved to the RAW store, then the
+        pod's termination details. A failure in any step falls through to the next; a Job that
+        belongs to another run stops the search.
+        """
+        namespace = namespace or "bioaf-pipelines"
+        try:
+            head = await self._head_pod(job_id, namespace, run_id, job_uid)
+        except _JobIdentityMismatch:
+            logger.warning("Job %s does not belong to run %s; no log source is read", job_id, run_id)
+            return _no_logs_message(job_id)
+
+        if head is not None:
+            logs = await self._read_head_log(head[0], head[1], namespace)
+            if logs is not None:
+                return logs
+
+        cloud_logs = await self._cloud_logging(job_id, namespace, job_uid)
+        if cloud_logs:
+            return cloud_logs
+
+        saved = await self._read_saved_log(job_id, run_id, job_uid, launch_id)
+        if saved is not None:
+            return saved
+
+        if head is not None:
+            return self._extract_pod_termination_info(head[1])
+
+        return _no_logs_message(job_id)
+
+    async def _k8s_persist_job_logs(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> bool:
+        """Save the head pod's log to the RAW store while the pod exists. True when it is retained.
+
+        Only a log read from the verified head pod is saved (never fallback text). The save is
+        create-only: a destination already holding exactly these bytes is the same save; any other
+        object there is preserved and the save reports False.
+        """
+        namespace = namespace or "bioaf-pipelines"
+        # The destination comes from the settings as they are now: refreshed first, and resolved
+        # again right before the write, so a changed RAW setting is never written to the old bucket
+        # (follow-up review finding 4). Settings that cannot be read write nothing.
+        if not await self._fresh_settings():
+            return False
+        try:
+            pipeline_log_key(job_id, launch_id)
+        except ValueError:
+            return False
+        if self._raw_bucket() is None:
+            return False
+        try:
+            head = await self._head_pod(job_id, namespace, run_id, job_uid)
+        except _JobIdentityMismatch:
+            logger.warning("Job %s does not belong to run %s; its log is not saved", job_id, run_id)
+            return False
+        if head is None:
+            return False
+        logs = await self._read_head_log(head[0], head[1], namespace)
         if not logs:
             return False
-
-        log_path = f"nextflow-traces/{job_id}/pipeline.log"
-        try:
-            from google.cloud import storage as gcs_storage
-
-            try:
-                credentials = _load_gcp_credentials(cfg)
-                storage_client = gcs_storage.Client(credentials=credentials)
-            except Exception:
-                storage_client = gcs_storage.Client()
-
-            bucket = storage_client.bucket(raw_bucket)
-            blob = bucket.blob(log_path)
-            blob.upload_from_string(logs, content_type="text/plain")
-            logger.info("Persisted pipeline log to gs://%s/%s", raw_bucket, log_path)
-            return True
-        except Exception:
-            logger.warning("Failed to persist log to gs://%s/%s", raw_bucket, log_path)
+        if not await self._fresh_settings():
+            return False
+        uri = self._raw_uri(pipeline_log_key(job_id, launch_id))
+        if uri is None:
             return False
 
-    async def _read_gcs_log(self, job_id: str) -> str | None:
-        """Read persisted pipeline.log from GCS. Returns None if unavailable."""
-        cfg = self._cluster_config or {}
-        raw_bucket = cfg.get("raw_bucket_name", "")
-        if not raw_bucket:
-            return None
+        from app.adapters.registry import get_storage_adapter
 
-        log_path = f"nextflow-traces/{job_id}/pipeline.log"
+        # The saved log records the launch it came from, so a later run that reuses the run id and
+        # Job name can never be shown it (review finding 1).
+        live_uid = head[2]
+        metadata = {"bioaf-job-uid": live_uid, "bioaf-run-id": str(run_id)} if run_id is not None and live_uid else None
+        if metadata is not None:
+            # The report and trace Nextflow wrote for this launch (it wrote them before the pod
+            # ended), so later reads serve exactly those versions or refuse (follow-up finding 1).
+            metadata.update(await self._artifact_versions(job_id, launch_id))
+        outcome = await save_retained_text(get_storage_adapter(), uri, logs.encode("utf-8"), metadata=metadata)
+        logger.info("Pipeline log capture for job %s: %s", job_id, outcome.value)
+        return outcome.retained
 
-        try:
-            from google.cloud import storage as gcs_storage
+    async def _artifact_versions(self, job_id: str, launch_id: str | None = None) -> dict[str, str]:
+        """``bioaf-{report,trace}-version`` / ``-size`` for the objects now at this Job's keys;
+        ``absent`` when there is none. An object that cannot be checked records nothing for it."""
+        from app.adapters.registry import get_storage_adapter
 
+        storage = get_storage_adapter()
+        recorded: dict[str, str] = {}
+        for name, key_for in (("report", report_key), ("trace", trace_key)):
+            uri = self._raw_uri(key_for(job_id, launch_id))
+            if uri is None:
+                continue
             try:
-                credentials = _load_gcp_credentials(cfg)
-                storage_client = gcs_storage.Client(credentials=credentials)
-            except Exception:
-                storage_client = gcs_storage.Client()
+                identity = await storage.object_identity(uri)
+            except StorageObjectNotFound:
+                recorded[f"bioaf-{name}-version"] = "absent"
+                continue
+            except Exception as exc:
+                # Recorded as unchecked, not left out: a lookup that failed is refused later, unlike
+                # a capture from before versions were recorded (third review, finding 3).
+                logger.warning("The %s for job %s was not checked (error_type=%s)", name, job_id, type(exc).__name__)
+                recorded[f"bioaf-{name}-version"] = "unchecked"
+                continue
+            recorded[f"bioaf-{name}-version"] = identity.version
+            recorded[f"bioaf-{name}-size"] = str(identity.size_bytes)
+        return recorded
 
-            bucket = storage_client.bucket(raw_bucket)
-            blob = bucket.blob(log_path)
+    async def _read_saved_log(
+        self, job_id: str, run_id: int | None, job_uid: str | None, launch_id: str | None = None
+    ) -> str | None:
+        """The saved head pod log when it is readable and belongs to this launch, else None.
 
-            if not blob.exists():
-                return None
-
-            return blob.download_as_text()
-        except Exception:
-            logger.warning("Could not read log file gs://%s/%s", raw_bucket, log_path)
-            return None
-
-    async def _read_gcs_report(self, job_id: str) -> str:
-        """Read the Nextflow HTML report from GCS. Returns empty string if unavailable."""
-        cfg = self._cluster_config or {}
-        raw_bucket = cfg.get("raw_bucket_name", "")
-        if not raw_bucket:
-            return ""
-
-        report_path = f"nextflow-reports/{job_id}/report.html"
-
-        try:
-            from google.cloud import storage as gcs_storage
-
-            try:
-                credentials = _load_gcp_credentials(cfg)
-                storage_client = gcs_storage.Client(credentials=credentials)
-            except Exception:
-                storage_client = gcs_storage.Client()
-
-            bucket = storage_client.bucket(raw_bucket)
-            blob = bucket.blob(report_path)
-
-            if not blob.exists():
-                return ""
-
-            return blob.download_as_text()
-        except Exception:
-            logger.warning("Could not read report gs://%s/%s", raw_bucket, report_path)
-            return ""
-
-    def _read_cloud_logging(self, job_id: str) -> str | None:
-        """Read pipeline logs from GKE Cloud Logging.
-
-        GKE automatically ships all container stdout/stderr to Cloud Logging.
-        Logs persist for 30 days even after pods are cleaned up.
-        Returns None if unavailable or no entries found.
+        A log saved by this release records its launch (``bioaf-job-uid``, ``bioaf-run-id``). A run
+        with a recorded Job UID reads only a log of that UID. A run launched before UIDs were
+        recorded reads a log of its own run id, or a log saved before launches were recorded.
         """
+        if not await self._fresh_settings():
+            return None
+        try:
+            uri = self._raw_uri(pipeline_log_key(job_id, launch_id))
+        except ValueError:
+            return None
+        if uri is None:
+            return None
+        from app.adapters.registry import get_storage_adapter
+
+        saved = await read_retained_object(get_storage_adapter(), uri)
+        if saved.outcome is not RetainedOutcome.FOUND:
+            return None
+        if not saved_log_belongs(saved.metadata, run_id, job_uid):
+            logger.warning("Saved log for job %s belongs to another launch than run %s; not shown", job_id, run_id)
+            return None
+        return saved.text
+
+    async def _read_gcs_report(self, job_id: str, launch_id: str | None = None) -> str:
+        """The Nextflow HTML report from the RAW store, or '' when it is not readable in full."""
+        report = await self._read_retained(report_key, job_id, launch_id=launch_id)
+        return report.text if report.usable and report.text is not None else ""
+
+    async def _cloud_logging(self, job_id: str, namespace: str, job_uid: str | None) -> str | None:
+        """The Cloud Logging read, bounded as a whole: past the deadline the run page falls back.
+
+        The blocking client runs in a worker thread; the wait for it (every page, including the
+        first) is bounded here. A thread still waiting on the provider is abandoned, not trusted.
+        """
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._read_cloud_logging, job_id, namespace, job_uid),
+                timeout=CLOUD_LOGGING_DEADLINE_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Cloud Logging for job %s did not answer in time; not used", job_id)
+            return None
+
+    def _read_cloud_logging(
+        self, job_id: str, namespace: str = "bioaf-pipelines", job_uid: str | None = None
+    ) -> str | None:
+        """Read the head pod's log from GKE Cloud Logging (GKE only; blocking, run off the loop).
+
+        Selected by the resolved cluster backend, never by the presence of a project ID. The query
+        names the container, namespace and the Job's own pod label exactly (no substring match on
+        pod names), is bounded in time, entries and bytes, and returns entries oldest first. A
+        result over a bound is incomplete and is not returned. Returns None if unavailable or empty.
+        """
+        if _on_eks():
+            return None
         cfg = self._cluster_config or {}
         project_id = cfg.get("gcp_project_id", "")
-        if not project_id:
+        if not project_id or project_id == "null":
+            return None
+        # A Job label alone does not tell same-named Jobs in two clusters of one project apart: the
+        # query names this installation's cluster and location, and is skipped when either is unknown.
+        cluster = (cfg.get("gke_cluster_name") or "").strip()
+        location = (cfg.get("gke_cluster_location") or "").strip()
+        if not cluster or cluster == "null" or not location or location == "null":
             return None
 
         try:
@@ -2176,64 +2761,92 @@ class KubernetesComputeProvider(ComputeProvider):
             except Exception:
                 log_client = google.cloud.logging.Client(project=project_id)
 
+            since = datetime.now(timezone.utc) - timedelta(days=CLOUD_LOGGING_LOOKBACK_DAYS)
             log_filter = (
                 'resource.type="k8s_container" '
+                f'resource.labels.cluster_name="{cluster}" '
+                f'resource.labels.location="{location}" '
                 f'resource.labels.container_name="pipeline" '
-                f'resource.labels.pod_name:("{job_id}")'
+                f'resource.labels.namespace_name="{namespace}" '
+                f'labels."k8s-pod/job-name"="{job_id}" '
+                # A run with a recorded Job UID reads only its own launch's pods (the Job controller
+                # labels them with its UID); a run from before UIDs were recorded keeps the
+                # name-scoped query (owner decision, 2026-12-14).
+                + (
+                    f'(labels."k8s-pod/controller-uid"="{job_uid}" OR '
+                    f'labels."k8s-pod/batch_kubernetes_io/controller-uid"="{job_uid}") '
+                    if job_uid
+                    else ""
+                )
+                + f'timestamp>="{since.strftime("%Y-%m-%dT%H:%M:%SZ")}"'
             )
 
-            entries = list(log_client.list_entries(filter_=log_filter, order_by="timestamp asc"))
-
-            if not entries:
-                return None
-
-            lines = []
-            for entry in entries:
+            entries = log_client.list_entries(
+                filter_=log_filter,
+                order_by="timestamp asc",
+                page_size=CLOUD_LOGGING_PAGE_SIZE,
+                max_results=CLOUD_LOGGING_MAX_ENTRIES + 1,
+            )
+            lines: list[str] = []
+            total = 0
+            deadline = time.monotonic() + CLOUD_LOGGING_DEADLINE_SECONDS
+            for count, entry in enumerate(entries, start=1):
+                if time.monotonic() >= deadline:
+                    logger.warning("Cloud Logging for job %s did not finish in time; not used", job_id)
+                    return None
+                if count > CLOUD_LOGGING_MAX_ENTRIES:
+                    logger.warning(
+                        "Cloud Logging for job %s exceeds %d entries; not used", job_id, CLOUD_LOGGING_MAX_ENTRIES
+                    )
+                    return None
+                # One entry per line, without its line ending. A blank line is an entry too (empty, or
+                # with no payload at all) and is kept, so the text matches the pod's own log.
                 payload = entry.payload
-                if isinstance(payload, str) and payload.strip():
-                    lines.append(payload)
-                elif isinstance(payload, dict):
-                    lines.append(str(payload.get("message", payload)))
-            return "\n".join(lines) if lines else None
+                if isinstance(payload, dict):
+                    line = str(payload.get("message", payload))
+                elif payload is None:
+                    line = ""
+                elif isinstance(payload, str):
+                    line = payload
+                else:
+                    continue
+                total += len(line.encode("utf-8")) + 1
+                if total > CLOUD_LOGGING_MAX_BYTES:
+                    logger.warning("Cloud Logging for job %s exceeds the byte budget; not used", job_id)
+                    return None
+                lines.append(line)
+            return "".join(f"{line}\n" for line in lines) if lines else None
 
-        except Exception:
-            logger.warning("Could not read Cloud Logging for job %s", job_id)
+        except Exception as exc:
+            logger.warning("Could not read Cloud Logging for job %s (error_type=%s)", job_id, type(exc).__name__)
             return None
 
-    async def _k8s_get_job_progress(self, job_id: str) -> dict:
-        """Read Nextflow trace.tsv from GCS and return normalized progress.
+    async def _k8s_get_job_progress(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> dict:
+        """Read the Nextflow trace from the RAW store and return normalized progress.
 
-        The trace file is uploaded to GCS as a one-shot copy when the pipeline
-        container exits, so this only returns data after completion/failure.
+        Nextflow writes the trace when the run ends, so this only has data after completion or
+        failure. Only a complete, decodable trace is parsed (exactly ``expected`` when given);
+        anything else is no progress, never a partial one.
         """
-        cfg = self._cluster_config or {}
-        raw_bucket = cfg.get("raw_bucket_name", "")
-        if not raw_bucket:
-            return {"percent_complete": 0.0, "processes": []}
-
-        trace_path = f"nextflow-traces/{job_id}/trace.tsv"
-
-        try:
-            from google.cloud import storage as gcs_storage
-
-            try:
-                credentials = _load_gcp_credentials(cfg)
-                storage_client = gcs_storage.Client(credentials=credentials)
-            except Exception:
-                storage_client = gcs_storage.Client()
-
-            bucket = storage_client.bucket(raw_bucket)
-            blob = bucket.blob(trace_path)
-
-            if not blob.exists():
+        if expected is not None:
+            text = await self._read_exact(expected, strict=True)
+            if not text:
                 return {"percent_complete": 0.0, "processes": []}
-
-            content = blob.download_as_text()
-        except Exception:
-            logger.warning("Could not read trace file gs://%s/%s", raw_bucket, trace_path)
+            return self._parse_trace_to_progress(text)
+        trace = await self._read_retained(trace_key, job_id, strict=True, launch_id=launch_id)
+        if trace.outcome is not RetainedOutcome.FOUND or trace.text is None:
             return {"percent_complete": 0.0, "processes": []}
+        return self._parse_trace_to_progress(trace.text)
 
-        return self._parse_trace_to_progress(content)
+    async def _read_exact(self, expected: ObjectIdentity, *, strict: bool = False) -> str | None:
+        """Exactly the recorded version of a retained artifact as text, or None (replaced, absent,
+        refused or not text), with the shared retained-read outcomes. Never a different version."""
+        from app.adapters.registry import get_storage_adapter
+
+        exact = await read_retained_version(get_storage_adapter(), expected, strict=strict)
+        return exact.text if exact.usable else None
 
     @staticmethod
     def _parse_trace_to_progress(content: str) -> dict:

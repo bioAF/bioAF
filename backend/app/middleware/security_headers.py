@@ -23,6 +23,15 @@ _CSP = "; ".join(
 )
 
 
+# The global policy plus the CSP ``sandbox`` directive, for a response whose body is an untrusted
+# HTML document (the Nextflow or Custom Pipeline run report). A document opened from such a
+# response gets an opaque origin and cannot run scripts, so it can never act with the application's
+# origin. The run page fetches the report as text and renders it in its own sandboxed iframe; a
+# fetch ignores this header. A route sets exactly this value; anything else is replaced below, so no
+# route can relax the global policy.
+SANDBOXED_DOCUMENT_CSP = _CSP + "; sandbox"
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response = await call_next(request)
@@ -30,7 +39,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Content-Security-Policy"] = _CSP
+        sandboxed = response.headers.get("Content-Security-Policy") == SANDBOXED_DOCUMENT_CSP
+        response.headers["Content-Security-Policy"] = SANDBOXED_DOCUMENT_CSP if sandboxed else _CSP
 
         if settings.ssl_enabled:
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"

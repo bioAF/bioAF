@@ -130,8 +130,23 @@ async def _accept(current_user: dict, action: str, key: str | None, inputs: dict
 
 
 def _operation_sse(session: AsyncSession, operation_id: int, events) -> ClosingStreamingResponse:
-    """Serve a stack generator over SSE as the accepted operation."""
-    return _stack_sse_response(session, ops.operation_stream(operation_id, events))
+    """Serve a stack generator over SSE as the accepted operation.
+
+    The request's outcome is committed before the operation ends (and before the client is told it
+    finished); a failure to record it leaves the operation requiring recovery, never a success.
+    """
+
+    async def settle(kind: str) -> None:
+        if kind == "error":
+            await session.rollback()
+            return
+        try:
+            await session.commit()
+        except BaseException:
+            await session.rollback()
+            raise
+
+    return _stack_sse_response(session, ops.operation_stream(operation_id, events, settle=settle))
 
 
 def _spawn_stack(operation_id: int, make_events, role: str) -> None:

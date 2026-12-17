@@ -40,6 +40,8 @@ class FakeGcs:
     rewrite_steps: int = 2
     # Called inside rewrite before the destination precondition is checked (a racing writer).
     before_publish: object = None
+    # Called inside rewrite right after the destination was stored (a writer racing the reply).
+    after_publish: object = None
     # Object versioning: a replaced or deleted live object is kept as a noncurrent generation.
     versioning: bool = False
     noncurrent: list[tuple[str, str, StoredBlob]] = field(default_factory=list)
@@ -148,6 +150,11 @@ class FakeBlob:
         self.storage_class = "STANDARD"
         self.updated = None
         self._rewrite_progress = 0
+
+    def generate_signed_url(self, version="v4", expiration=None, method="GET", generation=None, **_kw) -> str:
+        """A link that names exactly what was signed (bucket, key, method and any pinned generation)."""
+        pinned = f"&generation={generation}" if generation is not None else ""
+        return f"https://fake-gcs.test/{self.bucket_name}/{self.name}?method={method}{pinned}"
 
     def _current(self) -> StoredBlob | None:
         stored = self.gcs.get(self.bucket_name, self.name)
@@ -279,6 +286,8 @@ class FakeBlob:
                 content_type=self.content_type if self.content_type is not None else src.content_type,
             )
         self.generation, self.size = stored.generation, len(stored.data)
+        if callable(self.gcs.after_publish):
+            self.gcs.after_publish()
         return None, len(src.data), len(src.data)
 
 

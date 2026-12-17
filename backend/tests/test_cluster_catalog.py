@@ -85,8 +85,8 @@ def test_gcp_allocatable_capacity_is_the_measured_table(name, allocatable):
 
 
 def test_gcp_disk_allocatable_keeps_its_measured_ratio():
-    assert catalog_for("gcp").disk_allocatable_gb(500) == 300
-    assert catalog_for("gcp").disk_allocatable_gb(100) == 60
+    assert catalog_for("gcp").disk_allocatable_gb(500) == 334
+    assert catalog_for("gcp").disk_allocatable_gb(100) == 41
 
 
 # --- AWS: native identifiers with real shapes ----------------------------------------------------
@@ -187,5 +187,5 @@ def test_aws_allocatable_capacity_is_conservative_and_never_the_gce_fallback():
 
 def test_aws_disk_allocatable_follows_the_eks_kubelet_reservations():
     # EKS AMI kubelet defaults: nodefs.available<10% hard eviction plus 1 GiB kube-reserved storage.
-    assert catalog_for("aws").disk_allocatable_gb(100) == 89
-    assert catalog_for("aws").disk_allocatable_gb(500) == 449
+    assert catalog_for("aws").disk_allocatable_gb(100) == 88
+    assert catalog_for("aws").disk_allocatable_gb(500) == 444

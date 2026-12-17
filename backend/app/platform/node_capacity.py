@@ -4,6 +4,8 @@ Shared by the cluster catalog (services) and the Kubernetes adapter's legacy siz
 not import services. EKS sizing is the catalog's own rule, not these GKE measurements.
 """
 
+import math
+
 # Allocatable (cpus, memory_gb) per GKE machine type: what a task pod can actually be granted.
 GKE_MACHINE_ALLOCATABLE: dict[str, tuple[int, int]] = {
     "n2-highmem-16": (14, 110),
@@ -21,7 +23,16 @@ GKE_MACHINE_ALLOCATABLE: dict[str, tuple[int, int]] = {
 # A machine outside the measured table is sized as the default pipeline machine (n2-highmem-16).
 GKE_ALLOCATABLE_FALLBACK = (14, 110)
 
-# Share of a GKE node's raw disk Kubernetes allocates. Measured, not assumed: a 500 GB pd-standard
-# node reports 339 GiB allocatable against 488 GiB capacity. Deliberately below that ratio, because a
-# request over allocatable schedules nowhere and the failure is silent (pods simply stay Pending).
-GKE_DISK_ALLOCATABLE_FRACTION = 0.6
+
+# GKE's ephemeral-storage reservation on a boot-disk node: 10% for the eviction threshold plus
+# min(50%, 6 GiB + 35%, 100 GiB) for the system, taken from a filesystem a few GiB smaller than the
+# nominal disk (about 6 GiB plus 2%). Measured allocatable (pd-standard, Container-Optimized OS):
+# 30 GB -> 7.8 GiB and 100 GB -> 43.8 GiB (GKE 1.36, 2026-12-16), 500 GB -> 339 GiB. The model sits
+# at or just under each: a request over allocatable schedules nowhere and the failure is silent
+# (pods simply stay Pending). A flat 60% held at 500 GB and overstated 100 GB by ~16 GiB.
+def gke_disk_allocatable_gb(disk_size_gb: int) -> int:
+    """Conservative ephemeral storage (GiB) one GKE node with this boot disk can grant to pods."""
+    size = float(disk_size_gb)
+    reserved = 0.1 * size + min(0.5 * size, 6 + 0.35 * size, 100)
+    filesystem_overhead = 6 + 0.02 * size
+    return max(0, math.floor(size - reserved - filesystem_overhead))

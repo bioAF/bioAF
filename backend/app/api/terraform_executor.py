@@ -19,7 +19,10 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select
+import asyncio
+
+import anyio
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import require_permission
@@ -258,10 +261,72 @@ async def apply_plan(
             status_code=409,
             detail=f"Run {run_id} is not awaiting confirmation (status: {run.status})",
         )
+    if await ops.terraform_launched(session, run_id):
+        # Terraform already ran for this plan (its result may have been lost): never again.
+        raise HTTPException(status_code=409, detail=f"Run {run_id} was already applied; plan again to make changes")
 
     op_id = await _accept(current_user, "terraform_apply", inputs={"run_id": run_id})
+    # Claim the reviewed plan for this operation and commit it before Terraform can act. Another
+    # request for the same plan then sees it taken; a later rollback (a failed audit or commit after
+    # Terraform finished) can no longer make the approval usable again. Anything that stops this
+    # request before its stream starts settles the operation and restores the approval.
+    try:
+        claimed = (
+            await session.execute(
+                update(TerraformRun)
+                .where(TerraformRun.id == run_id, TerraformRun.status == "awaiting_confirmation")
+                .values(status="applying", operation_id=op_id)
+                .returning(TerraformRun.id)
+                .execution_options(synchronize_session=False)
+            )
+        ).scalar_one_or_none()
+        if claimed is None:
+            current = (
+                await session.execute(select(TerraformRun.status).where(TerraformRun.id == run_id))
+            ).scalar_one_or_none()
+            await session.rollback()
+            await ops.finish(op_id, ops.failed("This plan was already applied or is no longer waiting.", "conflict"))
+            raise HTTPException(
+                status_code=409,
+                detail=f"Run {run_id} is not awaiting confirmation (status: {current})",
+            )
+        # The run is this operation's child from the claim on, so recovery and process checks see it.
+        await ops.OperationHandle(op_id).attach_run(run_id)
+        await session.commit()
+        await session.refresh(run)
+    except HTTPException:
+        raise
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await _release_unstarted(session, run_id, op_id)
+        raise
+
+    async def settle(kind: str) -> None:
+        # This request's outcome becomes durable before the operation releases exclusion. Until the
+        # executor launched Terraform's apply nothing can have changed, so an error or interruption
+        # before then returns the plan to "awaiting_confirmation"; after it, the claim stands.
+        launched = ops.apply_launched(op_id)
+        if kind == "outcome":
+            await session.commit()
+        elif not launched:
+            await session.rollback()
+            if not await _restore_claim(run_id, op_id):
+                ops.mark_claim_unreleased(op_id)
+        elif kind == "interrupted":
+            # Raises when the interruption cannot be recorded: the operation then requires recovery.
+            try:
+                await session.commit()
+            except BaseException:
+                await session.rollback()
+                raise
+        else:
+            await session.rollback()
+
     gen = ops.operation_stream(
-        op_id, TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id), terminal="terraform"
+        op_id,
+        TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id),
+        terminal="terraform",
+        settle=settle,
     )
 
     async def event_generator():
@@ -269,6 +334,10 @@ async def apply_plan(
             try:
                 async for event in events:
                     yield _sse_event(client_event(event))
+            except ops.OutcomeNotSaved as exc:
+                logger.error("Terraform apply for run %d finished but its outcome was not saved", run_id)
+                await session.rollback()
+                yield _sse_event(TerraformProgressEvent(event_type="apply_error", message=str(exc)))
             except Exception as exc:
                 logger.error("Terraform apply stream error for run %d: %s", run_id, exc, exc_info=True)
                 # Unexpected: discard partial work, unlike a reported outcome.
@@ -279,11 +348,107 @@ async def apply_plan(
                 )
                 yield _sse_event(error_event)
 
+    async def never_started() -> None:
+        await _release_unstarted(session, run_id, op_id)
+
     return ClosingStreamingResponse(
-        event_generator(),
+        _StartGuard(event_generator(), never_started),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+async def _release_unstarted(session: AsyncSession, run_id: int, op_id: int) -> None:
+    """Settle an apply whose executor never started: restore the approval and release exclusion.
+
+    Terraform was never invoked, so the plan is still the reviewed one. Only this operation's claim is
+    undone; a run another operation holds is left alone. Uses a session of its own: the request's may
+    already be closed or cancelled when the response was abandoned.
+    """
+    try:
+        try:
+            await session.rollback()
+        except BaseException:
+            logger.debug("Apply of run %d: the request session could not roll back", run_id, exc_info=True)
+        if not await _restore_claim(run_id, op_id):
+            ops.mark_claim_unreleased(op_id)
+    finally:
+        await ops.finish(
+            op_id,
+            ops.OperationResult("interrupted", "The request ended before the apply started.", "interrupted"),
+        )
+
+
+async def _restore_claim(run_id: int, op_id: int) -> bool:
+    """Return this operation's claim on a plan to "awaiting_confirmation" (Terraform never ran).
+
+    Retried a few times (a lock held elsewhere or a rejected commit is usually brief). Returns whether
+    the claim is gone; if not, the operation's settlement sees the unreleased claim and requires recovery.
+    """
+    from app import database
+
+    for attempt in range(_RESTORE_ATTEMPTS):
+        try:
+            async with database.async_session_factory() as own:
+                # Bounded: a row held elsewhere fails this attempt instead of waiting on it indefinitely.
+                await own.execute(text(f"SET LOCAL lock_timeout = '{_RESTORE_LOCK_TIMEOUT}'"))
+                await own.execute(
+                    update(TerraformRun)
+                    .where(
+                        TerraformRun.id == run_id,
+                        TerraformRun.status == "applying",
+                        TerraformRun.operation_id == op_id,
+                        TerraformRun.action.in_(("plan", "apply")),
+                    )
+                    .values(status="awaiting_confirmation", operation_id=None)
+                    .execution_options(synchronize_session=False)
+                )
+                await own.commit()
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Apply of run %d: the unused claim was not released (attempt %d, error_type=%s)",
+                run_id,
+                attempt + 1,
+                type(exc).__name__,
+            )
+            await asyncio.sleep(_RESTORE_BACKOFF_SECONDS * (attempt + 1))
+    return False
+
+
+_RESTORE_ATTEMPTS = 3
+_RESTORE_BACKOFF_SECONDS = 0.5
+_RESTORE_LOCK_TIMEOUT = "2s"
+
+
+class _StartGuard:
+    """A response body that runs ``on_unstarted`` when it is closed before its first item.
+
+    Closing an async generator that never started runs none of its code, so a disconnect while the
+    response headers are sent would otherwise leave the operation holding exclusion.
+    """
+
+    def __init__(self, body, on_unstarted) -> None:
+        self._body = body
+        self._on_unstarted = on_unstarted
+        self._started = False
+        self._closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        self._started = True
+        return await self._body.__anext__()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not self._started:
+            with anyio.CancelScope(shield=True):
+                await self._on_unstarted()
+        await self._body.aclose()
 
 
 @router.post("/abandon/{run_id}", response_model=TerraformRunDetail)
@@ -326,7 +491,12 @@ async def get_terraform_status(
 
     # Check for an active run (a plan awaiting confirmation still blocks new runs)
     active_result = await session.execute(
-        select(TerraformRun).where(TerraformRun.status.in_(["planning", "applying", "awaiting_confirmation"]))
+        select(TerraformRun)
+        .where(TerraformRun.status.in_(["planning", "applying", "awaiting_confirmation"]))
+        # The newest when more than one is active (a teardown starting while a plan awaits approval):
+        # polling reports, it never fails.
+        .order_by(TerraformRun.id.desc())
+        .limit(1)
     )
     active_run = active_result.scalar_one_or_none()
 

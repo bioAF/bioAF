@@ -91,15 +91,18 @@ async def deploy_storage_module(session: AsyncSession, user_id: int) -> dict:
     # Fully consume the generator to avoid closing it mid-iteration, which
     # would trigger GeneratorExit while asyncpg still has an operation in
     # flight (run_apply flushes progress updates internally).
-    error_message: str | None = None
-    async for event in TerraformExecutor.run_apply(session, run.id, user_id):
-        if event.event_type == "apply_error":
-            error_message = event.message
+    from app.services.terraform_stream import INTERRUPTED_EVENT, UNFINISHED_APPLY_MESSAGE, read_outcome
 
-    if error_message is not None:
-        return {"status": "failed", "message": error_message}
-
+    outcome, terminal = await read_outcome(TerraformExecutor.run_apply(session, run.id, user_id))
+    # The run the executor recorded is committed whatever happened: an outcome left uncommitted would
+    # read as Terraform having run with no recorded result, which requires recovery.
     await session.commit()
+    if not outcome.succeeded:
+        # A failure or an interruption (a cancelled operation) is never reported as completed.
+        message = terminal.message if outcome.failed and terminal is not None else UNFINISHED_APPLY_MESSAGE
+        # "interrupted" lets the operation record a cancellation as cancelled (not an apply failure);
+        # the API response keeps its shape.
+        return {"status": "failed", "message": message, "interrupted": outcome.terminal_event == INTERRUPTED_EVENT}
     return {"status": "completed"}
 
 
@@ -123,12 +126,7 @@ async def _storage_operation(
             await definitions.record_reconciled(session, captured, "storage", operation_id=op_id)
             await definitions.refresh_notice(session)
             await session.commit()
-    await ops.finish(
-        op_id,
-        ops.succeeded("Storage applied.")
-        if result.get("status") == "completed"
-        else ops.failed("Applying storage failed.", "apply_failed"),
-    )
+    await ops.finish(op_id, ops.module_apply_result(result, "Storage applied.", "Applying storage failed."))
     return result
 
 

@@ -241,6 +241,14 @@ class TerraformExecutor:
         if (run.module_name or "foundation") == "foundation" and await TerraformExecutor._initialized(session):
             TerraformExecutor._refuse_foundation_recreation(run.plan_json or {})
 
+        # A run some operation already launched Terraform for is never applied again, whatever its row
+        # says now (a caller's rollback can restore "awaiting_confirmation"): the launch record on the
+        # operation is committed before Terraform starts.
+        from app.services.infrastructure_operations import terraform_launched
+
+        if await terraform_launched(session, run.id):
+            raise StateError(f"Run {run_id} was already applied (Terraform ran for it). Plan again to make changes.")
+
         await TerraformExecutor._join_operation(session, run)
         run.action = "apply"
         run.status = "applying"
@@ -367,6 +375,10 @@ class TerraformExecutor:
             TerraformExecutor._require_planned_state(run.plan_json, receipt)
             apply_args = TerraformExecutor._saved_plan_apply_args()
 
+            # From here Terraform can act: committed on the operation first, or Terraform is not started.
+            from app.services.infrastructure_operations import record_terraform_launch
+
+            await record_terraform_launch(run_id, "apply", module_name)
             process = await asyncio.create_subprocess_exec(
                 *apply_args,
                 cwd=str(work_dir),
@@ -815,6 +827,10 @@ class TerraformExecutor:
             await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True, lock_held=True)
             await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
 
+            # From here Terraform can act: committed on the operation first, or Terraform is not started.
+            from app.services.infrastructure_operations import record_terraform_launch
+
+            await record_terraform_launch(run.id, "destroy", module_name)
             process = await asyncio.create_subprocess_exec(
                 *TerraformExecutor._saved_plan_apply_args(),
                 cwd=str(work_dir),
@@ -1725,10 +1741,13 @@ class TerraformExecutor:
         from app.services.infrastructure_operations import OperationHandle, current_operation_id
 
         operation_id = current_operation_id()
-        if operation_id is None or run.operation_id == operation_id:
+        if operation_id is None:
             return
-        run.operation_id = operation_id
-        await session.flush()
+        if run.operation_id != operation_id:
+            run.operation_id = operation_id
+            await session.flush()
+        # Listed on the operation even when the caller linked the run already (the apply route's
+        # claim): recovery, process checks and progress read the operation's children.
         await OperationHandle(operation_id).attach_run(run.id)
 
     @staticmethod

@@ -172,7 +172,14 @@ async def test_completed_and_failed_runs_register_exactly_their_own_saved_files(
         f"job-{BASE_ID * 10}": _job_status_from_dict({"status": "failed", "pod_name": "p2", "termination_reasons": []}),
     }
     compute = AsyncMock()
-    compute.get_job_status.side_effect = lambda ref: statuses[ref]
+    run_ids = {f"job-{BASE_ID}": first.id, f"job-{BASE_ID * 10}": tenth.id}
+
+    def status_of(ref, *, run_id=None, namespace=None, job_uid=None):
+        # The monitor polls under the run's recorded identity: that run's id, no recorded UID.
+        assert run_id == run_ids[ref] and job_uid is None
+        return statuses[ref]
+
+    compute.get_job_status.side_effect = status_of
     compute.get_job_logs.return_value = "exit 3"
     with (
         patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute),

@@ -67,6 +67,7 @@
   },
   "result": {
     "job_id": "bioaf-pipeline-303-1790000000",
+    "launch_id": "0123456789abcdef0123456789abcdef",
     "namespace": "bioaf-pipelines",
     "status": "queued"
   },

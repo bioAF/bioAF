@@ -84,6 +84,26 @@ class FileOrganizationService:
         return adapter.build_uri(dest_bucket, organized_key(file_uuid, experiment_id, filename))
 
     @staticmethod
+    async def _compare_copy(adapter, source, copy) -> str:
+        """Whether ``copy`` holds ``source``'s bytes: ``same`` (equal trusted native MD5s, otherwise
+        equal version-bound streamed digests of both exact versions), ``different`` (proven: unequal
+        sizes or digests of a source that is still there), or ``unknown`` (a missing source, or a
+        comparison that could not finish). Only ``different`` lets a leftover be removed."""
+        if source is None or copy is None:
+            return "unknown"
+        if source.size_bytes != copy.size_bytes:
+            return "different"
+        if source.native_md5 and copy.native_md5:
+            return "same" if source.native_md5 == copy.native_md5 else "different"
+        try:
+            ours = await adapter.stream_md5(source)
+            theirs = await adapter.stream_md5(copy)
+        except Exception as exc:
+            logger.warning("A leftover copy could not be compared (error_type=%s); kept", type(exc).__name__)
+            return "unknown"
+        return "same" if ours.hex == theirs.hex else "different"
+
+    @staticmethod
     def _owner_metadata(file_uuid: uuid_pkg.UUID, org_id: int) -> dict[str, str]:
         return {"bioaf-file-uuid": str(file_uuid), "bioaf-organization-id": str(org_id)}
 
@@ -115,6 +135,7 @@ class FileOrganizationService:
         from app.models.file import File
         from app.services import storage_cleanup
         from app.services.entity_references import verify_association_targets
+        from app.services.file_verification_service import recorded_bytes_evidence
         from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused, admitted
         from sqlalchemy import func, or_, select
 
@@ -129,6 +150,7 @@ class FileOrganizationService:
             session, old_uri, file_uuid=file.uuid, experiment_id=experiment_id, filename=file.filename
         )
         previous = destination = None
+        proven_copy = False
         if destination_uri != old_uri:
             shared = await session.scalar(
                 select(func.count(File.id)).where(
@@ -167,16 +189,64 @@ class FileOrganizationService:
                             continue
                         except ObjectChanged:
                             raise ConflictError("This file's stored copy changed while it was being moved. Try again.")
+                        # Published from exactly the pinned source version.
+                        proven_copy = True
                         break
                     tags = observed.metadata or {}
                     same_size = previous is None or observed.identity.size_bytes == previous.size_bytes
                     if all(tags.get(k) == v for k, v in owner.items()) and same_size:
-                        destination = observed.identity
-                        break
+                        # This File's own tagged copy from an earlier, interrupted move. One rule
+                        # (ninth review): the last recoverable copy is never deleted.
+                        if previous is None:
+                            # The source is gone, so this copy is the only one left: keep it and
+                            # point the File at it, as before. Its bytes are not proven, so
+                            # readiness never accepts them on the copy's say-so.
+                            destination = observed.identity
+                            break
+                        verdict = await FileOrganizationService._compare_copy(adapter, previous, observed.identity)
+                        if verdict == "same":
+                            # The digests describe the versions compared; the name must still hold
+                            # that version, as a fresh copy is checked (tenth review, finding 3).
+                            try:
+                                live = await adapter.object_identity(destination_uri)
+                            except StorageObjectNotFound:
+                                live = None
+                            except Exception as exc:
+                                # A read that cannot finish is inconclusive, as a failed digest is.
+                                logger.warning(
+                                    "A leftover copy could not be read again (error_type=%s); kept",
+                                    type(exc).__name__,
+                                )
+                                raise ConflictError(
+                                    "This file's earlier copy could not be checked, so it was not moved. Try again."
+                                ) from exc
+                            if live is None or live.version != observed.identity.version:
+                                raise ConflictError(
+                                    "This file's earlier copy changed while it was being moved. Try again."
+                                )
+                            destination = observed.identity
+                            proven_copy = True
+                            break
+                        # A difference alone does not say which side is right (tenth review,
+                        # finding 1): the copy is removed only when the source is proven to be the
+                        # File's recorded bytes. Otherwise keep both and change nothing.
+                        if verdict == "unknown" or await recorded_bytes_evidence(session, file, previous) is not True:
+                            raise ConflictError(
+                                "This file's earlier copy could not be checked, so it was not moved. Try again."
+                            )
+                        # Proven wrong against a source proven right: remove exactly that leftover
+                        # and copy again from the pinned source on the next attempt.
+                        try:
+                            await adapter.delete_if_unchanged(observed.identity)
+                        except ObjectChanged:
+                            raise ConflictError("This file's earlier copy changed while it was being moved. Try again.")
+                        continue
                     raise ConflictError("Something else is already stored where this file would go. Nothing was moved.")
                 if destination is None:
                     raise ConflictError("Something else is already stored where this file would go. Nothing was moved.")
-            await storage_cleanup.record_relocation(session, file, destination=destination, previous=previous)
+            await storage_cleanup.record_relocation(
+                session, file, destination=destination, previous=previous, proven_copy=proven_copy
+            )
 
         exp_project_id = None
         if experiment_id is not None:

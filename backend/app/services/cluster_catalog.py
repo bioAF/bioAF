@@ -22,8 +22,8 @@ from app.adapters.compute import ec2_quota
 from app.services.cluster_quota import PoolPlan, QuotaDemand, gce_demand
 from app.platform.node_capacity import (
     GKE_ALLOCATABLE_FALLBACK,
-    GKE_DISK_ALLOCATABLE_FRACTION,
     GKE_MACHINE_ALLOCATABLE,
+    gke_disk_allocatable_gb,
 )
 from app.services.machine_types import MACHINE_TYPES, machine_type_capacity
 
@@ -150,7 +150,7 @@ _GCP = ClusterCatalog(
     defaults=ClusterDefaults("n2-highmem-16", 20, True, 100, "pd-standard", "e2-standard-8", 5),
     _shape=machine_type_capacity,
     _allocatable=_gke_allocatable,
-    _disk_allocatable=lambda size: int(size * GKE_DISK_ALLOCATABLE_FRACTION),
+    _disk_allocatable=gke_disk_allocatable_gb,
     _aliases={},
     _quota_demand=lambda _catalog, plan, quotas: gce_demand(plan, quotas),
 )
@@ -215,11 +215,17 @@ def _eks_allocatable(shape: MachineShape) -> tuple[int, int]:
     return max(1, cpu), max(1, math.floor(shape.memory_gb * 0.86))
 
 
+# Share of an EBS root volume its filesystem offers, kept below the measured 29.93/30 (EKS AMI, 2026-12-17).
+_EKS_FILESYSTEM_SHARE = 0.99
+
+
 def _eks_disk_allocatable(size_gib: int) -> int:
     """The EKS AMI's kubelet keeps nodefs.available<10% as a hard eviction threshold and reserves
-    1 GiB of ephemeral storage, so allocatable is 90% of the root volume less 1 GiB. Not GKE's
-    measured ratio: that was a pd-standard measurement and does not transfer to EBS."""
-    return max(1, math.floor(size_gib * 0.9) - 1)
+    1 GiB of ephemeral storage, so allocatable is 90% of the root filesystem less 1 GiB, and the
+    filesystem is a little smaller than the volume. Measured: a 30 GiB volume reports 29.93 GiB of
+    capacity and 25.93 GiB allocatable. Taking 90% of the nominal volume asked for more than a node
+    grants (107 GiB of about 106.75 on 120 GiB), and no task scheduled."""
+    return max(1, math.floor(size_gib * _EKS_FILESYSTEM_SHARE * 0.9 - 1))
 
 
 def _ec2_quota_demand(catalog: ClusterCatalog, plan: PoolPlan, quotas: dict) -> QuotaDemand:

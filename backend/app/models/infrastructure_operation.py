@@ -22,7 +22,6 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
-    UniqueConstraint,
     func,
     text,
 )
@@ -64,6 +63,9 @@ class InfrastructureOperation(Base):
     runner: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     child_run_ids: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     external_builds: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    # Each Terraform process this operation launched ({"run_id", "action", "module"}), committed before the
+    # process starts: the durable record that Terraform may have acted (migration 161).
+    terraform_launches: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     steps: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     phase: Mapped[str | None] = mapped_column(String(120), nullable=True)
     error_category: Mapped[str | None] = mapped_column(String(48), nullable=True)
@@ -85,7 +87,14 @@ class InfrastructureOperation(Base):
     outcome_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
-        UniqueConstraint("exclusive_slot", name="uq_infrastructure_operations_exclusive_slot"),
+        # One holder at a time. Partial, so the slot is not a key column: clearing it must not wait for
+        # open transactions that reference the operation (migration 159).
+        Index(
+            "uq_infrastructure_operations_exclusive_slot_held",
+            "exclusive_slot",
+            unique=True,
+            postgresql_where=text("exclusive_slot IS NOT NULL"),
+        ),
         CheckConstraint("exclusive_slot IS NULL OR exclusive_slot = 1", name="ck_infrastructure_operations_slot"),
         CheckConstraint(
             "status IN ('accepted', 'running', 'stopping', 'succeeded', 'failed', 'cancelled', "

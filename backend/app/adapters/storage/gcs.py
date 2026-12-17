@@ -27,6 +27,7 @@ from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
     CurrentObject,
+    IncompleteObjectRead,
     ObjectTooLarge,
     StorageAccessDenied,
     StorageOutcomeUnknown,
@@ -501,16 +502,22 @@ class GcsStorageProvider(StorageProvider):
         await storage_workers.run("storage write", self._gcs_write_bytes, uri, data, content_type, creds)
 
     async def write_bytes_create_only(
-        self, uri: str, data: bytes, *, content_type: str = "application/octet-stream"
+        self,
+        uri: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
     ) -> ObjectIdentity:
+        metadata = validate_object_metadata(metadata)
         if self.is_local:
             size, version = await storage_workers.run(
-                "storage write", self._local_fs().write_bytes_create_only, uri, data
+                "storage write", self._local_fs().write_bytes_create_only, uri, data, metadata
             )
             return ObjectIdentity(uri=uri, size_bytes=size, version=version)
         creds = await self._get_credentials()
         return await storage_workers.run(
-            "storage write", self._gcs_write_bytes_create_only, uri, data, content_type, creds
+            "storage write", self._gcs_write_bytes_create_only, uri, data, content_type, creds, metadata
         )
 
     async def upload_file(
@@ -878,12 +885,15 @@ class GcsStorageProvider(StorageProvider):
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
         blob.upload_from_string(data, content_type=content_type)
 
-    def _gcs_write_bytes_create_only(self, uri: str, data: bytes, content_type: str, creds) -> ObjectIdentity:
+    def _gcs_write_bytes_create_only(
+        self, uri: str, data: bytes, content_type: str, creds, metadata: dict[str, str] | None = None
+    ) -> ObjectIdentity:
         """``ifGenerationMatch=0``: the service refuses the upload if any generation exists."""
         from google.api_core.exceptions import PreconditionFailed
 
         bucket, key = self._parse_uri(uri)
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
+        blob.metadata = metadata  # custom metadata travels with the upload request itself
         try:
             blob.upload_from_string(data, content_type=content_type, if_generation_match=0)
         except PreconditionFailed as e:
@@ -1116,6 +1126,15 @@ class GcsStorageProvider(StorageProvider):
         size = dest.size if dest.size is not None else source.size
         if source.size is not None and size != source.size:
             raise RuntimeError("Storage copy verification failed: size differs")
+        # The name must still hold the generation this rewrite published, as on S3: a replacement
+        # written in between is refused before the caller can retire its source.
+        current = client.bucket(dst_bucket).blob(dst_key)
+        try:
+            current.reload()
+        except NotFound as e:
+            raise ObjectChanged(dest_uri) from e
+        if current.generation != dest.generation:
+            raise ObjectChanged(dest_uri)
         return ObjectIdentity(uri=dest_uri, size_bytes=size or 0, version=f"generation:{dest.generation}")
 
     def _gcs_delete_if_unchanged(self, identity: ObjectIdentity, creds) -> bool:
@@ -1155,6 +1174,8 @@ class GcsStorageProvider(StorageProvider):
                 continue
             if len(data) > max_bytes:
                 raise ObjectTooLarge(uri)
+            if blob.size is not None and len(data) != blob.size:
+                raise IncompleteObjectRead(uri)
             return CurrentObject(uri=uri, data=data, condition=f"generation:{generation}")
         raise ObjectChanged(uri)
 
@@ -1183,7 +1204,7 @@ class GcsStorageProvider(StorageProvider):
 
     def _gcs_inspect_object(self, uri: str, creds) -> ObjectObservation:
         """One metadata read: the generation, size, MD5 and custom metadata all describe one version."""
-        from google.api_core.exceptions import NotFound
+        from google.api_core.exceptions import Forbidden, NotFound
 
         from app.adapters.storage.digest import normalize_md5
 
@@ -1193,6 +1214,8 @@ class GcsStorageProvider(StorageProvider):
             blob.reload()
         except NotFound as e:
             raise StorageObjectNotFound(uri) from e
+        except Forbidden as e:
+            raise StorageAccessDenied(uri, "Forbidden") from e
         native = None
         if blob.md5_hash:
             try:
@@ -1255,7 +1278,7 @@ class GcsStorageProvider(StorageProvider):
 
     def _gcs_generation_reader(self, identity: ObjectIdentity, creds):
         """Ordered ranged reads of exactly the identified generation; a replaced object is ObjectChanged."""
-        from google.api_core.exceptions import NotFound, PreconditionFailed
+        from google.api_core.exceptions import Forbidden, NotFound, PreconditionFailed
 
         bucket, key = self._parse_uri(identity.uri)
         generation = int(identity.version.partition(":")[2])
@@ -1273,6 +1296,8 @@ class GcsStorageProvider(StorageProvider):
                 chunk = blob.download_as_bytes(start=offset, end=end, checksum=None, raw_download=True)
             except (NotFound, PreconditionFailed) as e:
                 raise ObjectChanged(identity.uri) from e
+            except Forbidden as e:
+                raise StorageAccessDenied(identity.uri, "Forbidden") from e
             if not chunk or len(chunk) > end - offset + 1:
                 raise ObjectChanged(identity.uri)
             offset += len(chunk)

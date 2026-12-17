@@ -101,6 +101,58 @@ def _register_task(operation_id: int) -> None:
         _op_tasks[operation_id] = task
 
 
+# Operations whose Terraform process this process launched (mirrors the durable record below for the
+# request that is settling it now); dropped when the operation finishes.
+_applies_launched: set[int] = set()
+
+
+async def record_terraform_launch(run_id: int, action: str, module: str) -> None:
+    """Commit, on the operation running now, that it is launching Terraform for ``run_id``.
+
+    Called immediately before the process starts; if it cannot be recorded it raises and Terraform is
+    not started. The record is what makes the launch durable whatever the caller's own transaction does
+    afterwards: the run is never applied again, and an operation whose launch has no recorded outcome
+    requires recovery.
+    """
+    operation_id = current_operation_id()
+    if operation_id is None:
+        return
+    entry = {"run_id": run_id, "action": action, "module": module}
+
+    def change(op: InfrastructureOperation) -> None:
+        op.terraform_launches = [*(op.terraform_launches or []), entry]
+
+    await OperationHandle(operation_id)._update(change)
+    _applies_launched.add(operation_id)
+
+
+# Operations whose apply request could not return its unused plan claim (the run still reads "applying"):
+# settled as requiring recovery, which marks the run failed. Set by that request; dropped at finish.
+_claims_unreleased: set[int] = set()
+
+
+def mark_claim_unreleased(operation_id: int) -> None:
+    """Record that this operation's unused plan claim could not be released."""
+    _claims_unreleased.add(operation_id)
+
+
+def apply_launched(operation_id: int) -> bool:
+    """Whether this operation launched Terraform in this process (not consumed by reading)."""
+    return operation_id in _applies_launched
+
+
+async def terraform_launched(session: AsyncSession, run_id: int) -> bool:
+    """Whether any operation has launched Terraform for ``run_id`` (as committed)."""
+    found = (
+        await session.execute(
+            select(InfrastructureOperation.id)
+            .where(InfrastructureOperation.terraform_launches.contains([{"run_id": run_id}]))
+            .limit(1)
+        )
+    ).first()
+    return found is not None
+
+
 def _unregister_task(operation_id: int) -> None:
     task = _op_tasks.get(operation_id)
     if task is asyncio.current_task():
@@ -186,6 +238,17 @@ def succeeded(message: str | None = None, **effects: Any) -> OperationResult:
 
 def failed(message: str, category: str = "failed", **effects: Any) -> OperationResult:
     return OperationResult("failed", message, category, effects or None)
+
+
+def module_apply_result(result: dict, done: str, failure: str) -> OperationResult:
+    """The operation outcome for a module deploy's result (``status`` and ``interrupted``): an interruption
+    is recorded as one, which ``finish`` makes cancelled when a cancellation was requested, never as an
+    apply failure."""
+    if result.get("status") == "completed":
+        return succeeded(done)
+    if result.get("interrupted"):
+        return OperationResult("interrupted", "The apply was interrupted before it finished.", "interrupted")
+    return failed(failure, "apply_failed")
 
 
 def fingerprint(action: str, inputs: dict | None) -> str:
@@ -614,6 +677,18 @@ async def finish(operation_id: int, result: OperationResult) -> None:
     """
     waiting = False
     live = _live_children(operation_id)
+    if result.status != "recovery_required" and operation_id in _claims_unreleased:
+        # A plan this operation claimed but never launched Terraform for still reads "applying" (its
+        # release failed): never release exclusion over it. Recovery settles the run.
+        logger.error("Operation %s: an unused plan claim was not released", operation_id)
+        result = OperationResult("recovery_required", CLAIM_NOT_RELEASED_MESSAGE, "claim_not_released")
+    if result.status != "recovery_required" and await _launch_outcome_missing(operation_id):
+        # Terraform ran for this operation and the run's outcome was never recorded (a failed hook, audit
+        # or commit on any path, or a run record that was rolled back). Recovery settles it.
+        logger.error("Operation %s: Terraform ran but its outcome was not recorded", operation_id)
+        result = OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code)
+    _applies_launched.discard(operation_id)
+    _claims_unreleased.discard(operation_id)
 
     def change(op: InfrastructureOperation, lock_pending: bool) -> None:
         nonlocal waiting, result
@@ -1031,43 +1106,128 @@ async def owned(operation_id: int) -> AsyncIterator[OperationHandle]:
         _reset(token)
 
 
+class OutcomeNotSaved(DomainError):
+    """The work finished (Terraform may have acted) but its outcome could not be recorded."""
+
+    code = "outcome_not_saved"
+
+
+OUTCOME_NOT_SAVED_MESSAGE = (
+    "Terraform finished, but bioAF could not record the result. The run is kept from being applied "
+    "again; check the infrastructure, then mark this operation recovered."
+)
+# The events a request holds back until its outcome is committed, by stream kind.
+_HELD_TERMINAL = {"terraform": ("apply_complete", "apply_error"), "stack": ("stack_complete", "stack_error")}
+
+
 async def operation_stream(
-    operation_id: int, events: AsyncIterator, *, terminal: str = "stack"
+    operation_id: int,
+    events: AsyncIterator,
+    *,
+    terminal: str = "stack",
+    settle: Callable[[str], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[Any, None]:
     """Pass a stack generator's events through to an SSE response while the operation owns them.
 
     The stream's outcome becomes the operation's: a terminal event settles it, a client
     disconnect records it interrupted (the executor settles Terraform first), and progress
     without a terminal event is never recorded as success.
+
+    ``settle`` lets the request make its own outcome durable before exclusion ends: it is called
+    with ``"outcome"`` (commit), ``"interrupted"`` (commit what the stopped executor recorded) or
+    ``"error"`` (roll back) before the operation finishes. With it, the terminal event is sent only
+    after the outcome is committed, so the client sees one result. When the work finished but its
+    outcome cannot be committed, the operation requires recovery (it keeps exclusion) and
+    ``OutcomeNotSaved`` is raised in place of the terminal event.
     """
     handle = OperationHandle(operation_id)
     tracker = StackTracker(handle, terminal=terminal)
     token = _current.set(operation_id)
     _register_task(operation_id)
+
+    async def request_settles(kind: str) -> None:
+        if settle is not None:
+            with _shielded():
+                await settle(kind)
+
+    async def unsaved(exc: BaseException) -> None:
+        with _shielded():
+            try:
+                await request_settles("error")
+            except Exception:
+                logger.warning("Operation %s: the request did not roll back cleanly", operation_id, exc_info=True)
+            await finish(
+                operation_id, OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code)
+            )
+        logger.error(
+            "Operation %s: its work finished but the outcome was not recorded (error_type=%s)",
+            operation_id,
+            type(exc).__name__,
+        )
+
+    held = None
+    first = True
     try:
         await _start(handle)
         await handle.step("prerequisites", "Checking prerequisites", "running")
-        first = True
         async for event in events:
             if first:
                 await handle.step("prerequisites", state="done")
                 first = False
             await tracker.observe(event)
+            if settle is not None and getattr(event, "event_type", None) in _HELD_TERMINAL.get(terminal, ()):
+                held = event
+                continue
             yield event
         result = tracker.result()
         if result.status == "succeeded":
             await handle.step("cleanup", "Final cleanup", "done")
+        if held is not None:
+            try:
+                await request_settles("outcome")
+            except Exception as exc:
+                await unsaved(exc)
+                raise OutcomeNotSaved(OUTCOME_NOT_SAVED_MESSAGE) from exc
+            yield held
+        else:
+            await request_settles("outcome")
         await finish(operation_id, result)
     except (asyncio.CancelledError, GeneratorExit):
         with _shielded():
-            await finish(
-                operation_id,
-                tracker.outcome
-                or OperationResult("interrupted", "The connection closed while this was running.", "interrupted"),
-            )
+            # Terraform stops (and the executor records the interruption) before the request
+            # commits it, and both before exclusion ends.
+            closer = getattr(events, "aclose", None)
+            if settle is not None and closer is not None:
+                try:
+                    await closer()
+                except Exception:
+                    logger.warning("Operation %s: its stream did not close cleanly", operation_id, exc_info=True)
+            try:
+                await request_settles("interrupted")
+            except Exception as exc:
+                # What happened could not be recorded: never release exclusion over it. Recovery
+                # settles the run and the operation together.
+                logger.error(
+                    "Operation %s: its interruption could not be recorded (error_type=%s)",
+                    operation_id,
+                    type(exc).__name__,
+                )
+                await finish(
+                    operation_id,
+                    OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code),
+                )
+            else:
+                await finish(
+                    operation_id,
+                    tracker.outcome
+                    or OperationResult("interrupted", "The connection closed while this was running.", "interrupted"),
+                )
+        raise
+    except OutcomeNotSaved:
         raise
     except ProcessNotSettled:
         with _shielded():
+            await request_settles("interrupted")
             await finish(
                 operation_id,
                 OperationResult(
@@ -1076,9 +1236,19 @@ async def operation_stream(
             )
         raise
     except DomainError as exc:
+        if settle is not None and tracker.outcome is not None:
+            await unsaved(exc)
+            raise OutcomeNotSaved(OUTCOME_NOT_SAVED_MESSAGE) from exc
+        await request_settles("error")
         await finish(operation_id, failed(str(exc) or "The operation failed.", exc.code))
         raise
-    except Exception:
+    except Exception as exc:
+        if settle is not None and tracker.outcome is not None:
+            # Terraform reported its result, then recording it failed: never a plain failure that
+            # would let the same approval be applied again.
+            await unsaved(exc)
+            raise OutcomeNotSaved(OUTCOME_NOT_SAVED_MESSAGE) from exc
+        await request_settles("error")
         await finish(
             operation_id,
             failed("The operation failed unexpectedly. The technical detail is in the server log.", "unexpected"),
@@ -1254,7 +1424,9 @@ async def reconcile_on_startup(session: AsyncSession) -> dict[str, int]:
             counts["external"] += 1
             continue
         if op.runner is None:
-            # Accepted but never started: nothing ran, so nothing needs recovery.
+            # Accepted but never started: nothing ran, so nothing needs recovery, and a plan it had
+            # claimed is the reviewed plan still.
+            await _restore_unstarted_children(session, op)
             _mark(
                 op, "interrupted", "The bioAF server restarted before this started. Nothing was changed.", "not_started"
             )
@@ -1434,6 +1606,49 @@ def _mark(op: InfrastructureOperation, status: str, message: str, category: str)
     op.finished_at = _now()
     op.exclusive_slot = None
     op.phase = None
+
+
+CLAIM_NOT_RELEASED_MESSAGE = (
+    "bioAF could not return the plan to its reviewed state after this stopped before Terraform ran. "
+    "Nothing was changed; mark this operation recovered, then plan again."
+)
+
+
+async def _launch_outcome_missing(operation_id: int) -> bool:
+    """Whether a Terraform launch this operation recorded has no committed outcome on its run."""
+    from app.models.component import TerraformRun
+
+    async with _session_factory()() as session:
+        op = await session.get(InfrastructureOperation, operation_id)
+        launches = list(op.terraform_launches or []) if op is not None else []
+        for launch in launches:
+            status = (
+                await session.execute(select(TerraformRun.status).where(TerraformRun.id == launch.get("run_id")))
+            ).scalar_one_or_none()
+            if status not in ("completed", "failed"):
+                return True
+        return False
+
+
+async def _restore_unstarted_children(session: AsyncSession, op: InfrastructureOperation) -> None:
+    """Return plans an operation claimed but never started to "awaiting_confirmation"."""
+    from sqlalchemy import update
+
+    from app.models.component import TerraformRun
+
+    if not op.child_run_ids:
+        return
+    await session.execute(
+        update(TerraformRun)
+        .where(
+            TerraformRun.id.in_(op.child_run_ids),
+            TerraformRun.status == "applying",
+            # Only a plan claimed for an apply; a destroy is never turned into an approval.
+            TerraformRun.action.in_(("plan", "apply")),
+            TerraformRun.operation_id == op.id,
+        )
+        .values(status="awaiting_confirmation", operation_id=None)
+    )
 
 
 async def _fail_child_runs(session: AsyncSession, op: InfrastructureOperation) -> None:

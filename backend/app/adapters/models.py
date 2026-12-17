@@ -329,6 +329,14 @@ class ConditionalStorageUnsupported(NotImplementedError):
     """This backend cannot yet copy create-only or delete by identity; nothing was copied or deleted."""
 
 
+class IncompleteObjectRead(Exception):
+    """The provider returned fewer (or more) bytes than the object holds; none of it is returned."""
+
+    def __init__(self, uri: str) -> None:
+        self.uri = uri
+        super().__init__(f"Storage object read was incomplete: {uri}")
+
+
 class ObjectTooLarge(Exception):
     """An object is larger than the caller's bound, so none of it was returned."""
 

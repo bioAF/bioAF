@@ -168,8 +168,12 @@ class FileService:
         org_id: int,
         *,
         expected_size: int | None = None,
+        expected_version: str | None = None,
     ) -> str:
         """Set ``ready_at`` once the final stored bytes are verified available; the single owner.
+
+        ``expected_version`` (an ``ObjectIdentity`` version the caller resolved) must be the object's
+        current version: an object replaced since, even by one of the same size, is not made ready.
 
         Returns ``ready`` (this call made the transition and deferred ``file.ready``),
         ``already_ready``, ``pending`` (a required checksum or expectation is not yet verified for
@@ -237,6 +241,8 @@ class FileService:
             return await _fail("size_unavailable", True)
         if expected_size is not None and size != expected_size:
             return await _fail("size_mismatch", False)
+        if expected_version is not None and observed.version != expected_version:
+            return await _fail("object_changed", False)
         if record is not None and record.status == "verified":
             stale = record.observed_bytes not in (None, size) or (
                 record.observed_object_version is not None and observed.version != record.observed_object_version
@@ -637,42 +643,60 @@ class FileService:
             # their own is never stuck undeletable.
             await get_storage_adapter().delete(uri)
         except Exception as exc:
-            logger.exception("Could not delete object %s for file %s", uri, file.id)
+            # The operation, File and error type only: the object path, traceback and provider text
+            # can carry signed URLs or credentials.
+            logger.error(
+                "File %s: stored object could not be deleted (operation=file_delete, error_type=%s); "
+                "nothing was deleted, retry the delete once storage is reachable",
+                file.id,
+                type(exc).__name__,
+            )
             raise StorageUnavailableError(
                 "The file's storage could not be reached, so nothing was deleted. Try again."
             ) from exc
         return True
 
     @staticmethod
+    async def _free_pending_then_current(session: AsyncSession, file) -> bool:
+        """Free a superseded object still waiting for removal, then the File's own bytes.
+
+        The superseded object is this file's bytes too: it goes first, or nothing does, so a delete
+        never reports reclaimed space while a copy remains. A File with such a record is deleted as
+        one admitted storage write, from that cleanup through the delete of its own object, so a
+        pause refuses the whole delete (twelfth review). Bytes first, record second: if storage
+        fails the exception propagates before anything is committed, so the file stays whole and
+        listed rather than reading as deleted while its object survives (issue #86).
+        """
+        from app.services import storage_cleanup
+        from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused, admitted
+
+        if file.deleted_at is not None or file.storage_deleted or not file.pending_storage_cleanup:
+            # A File whose storage was already removed (a stack teardown) frees nothing and needs no
+            # storage, as before (thirteenth review): any pending record stays with its cleanup
+            # owner, the background pass.
+            return await FileService._free_storage(session, file)
+        async with admitted(session, error=StorageWritesPaused, message=STORAGE_PAUSED):
+            outcome = await storage_cleanup.clean_pending(session, file)
+            if outcome == "paused":
+                raise StorageWritesPaused(STORAGE_PAUSED)
+            if outcome == "retry":
+                raise StorageUnavailableError(
+                    "The file's storage could not be reached, so nothing was deleted. Try again."
+                )
+            return await FileService._free_storage(session, file)
+
+    @staticmethod
     async def delete_file_record(session: AsyncSession, file_id: int, org_id: int, user_id: int) -> bool:
-        file = await FileService.get_file(session, file_id, org_id)
-        if not file:
+        # The same lock a move takes, so a delete never erases a source while a move publishes its
+        # replacement (and the verifier's lock order, verification first). Everything is decided
+        # from the locked row (thirteenth review): a delete that waited behind another finds the
+        # File already deleted and reports it missing, so storage and the audit see one delete.
+        from app.services import storage_cleanup
+
+        file = await storage_cleanup.lock_file_for_storage_change(session, file_id, org_id, include_deleted=True)
+        if file is None or file.deleted_at is not None:
             return False
-        if file.deleted_at is None:
-            # The same lock a move takes, so a delete never erases a source while a move publishes
-            # its replacement (and the verifier's lock order, verification first).
-            from app.services import storage_cleanup
-
-            locked = await storage_cleanup.lock_file_for_storage_change(session, file_id, org_id)
-            if locked is not None:
-                file = locked
-                # A superseded object still waiting for removal is this file's bytes too: free it
-                # first, or nothing, so a delete never reports reclaimed space while a copy remains.
-                outcome = await storage_cleanup.clean_pending(session, file)
-                if outcome == "paused":
-                    from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused
-
-                    raise StorageWritesPaused(STORAGE_PAUSED)
-                if outcome == "retry":
-                    raise StorageUnavailableError(
-                        "The file's storage could not be reached, so nothing was deleted. Try again."
-                    )
-
-        # Bytes first, record second. If storage fails the exception propagates
-        # before anything is committed, so the file stays whole and listed
-        # rather than reading as deleted while its object survives, which is the
-        # exact state issue #86 exists to end.
-        storage_freed = await FileService._free_storage(session, file)
+        storage_freed = await FileService._free_pending_then_current(session, file)
 
         await log_action(
             session,

@@ -47,9 +47,9 @@ async def _deploy_as_operation(session: AsyncSession, current_user: dict) -> dic
         result = await deploy_billing_export_module(session, int(current_user["sub"]))
     await ops.finish(
         op_id,
-        ops.succeeded("Billing export dataset created.")
-        if result.get("status") == "completed"
-        else ops.failed("Creating the billing export dataset failed.", "apply_failed"),
+        ops.module_apply_result(
+            result, "Billing export dataset created.", "Creating the billing export dataset failed."
+        ),
     )
     return result
 
@@ -114,17 +114,21 @@ async def deploy_billing_export_module(session: AsyncSession, user_id: int) -> d
     # Fully consume the generator to avoid closing it mid-iteration, which
     # would trigger GeneratorExit while asyncpg still has an operation in
     # flight (run_apply flushes progress updates internally).
-    dataset_id = "billing_export"
-    error_message: str | None = None
-    async for event in TerraformExecutor.run_apply(session, run.id, user_id):
-        if event.event_type == "apply_error":
-            error_message = event.message
-        elif event.event_type == "apply_complete":
-            dataset_id = event.extra.get("outputs", {}).get("dataset_id", {}).get("value", "billing_export")
+    from app.services.terraform_stream import INTERRUPTED_EVENT, UNFINISHED_APPLY_MESSAGE, read_outcome
 
-    if error_message is not None:
-        return {"status": "failed", "message": error_message}
+    outcome, terminal = await read_outcome(TerraformExecutor.run_apply(session, run.id, user_id))
+    if not outcome.succeeded:
+        # A failure or an interruption (a cancelled operation) is never reported as completed, and no
+        # dataset is recorded. The run the executor recorded is committed: an outcome left uncommitted
+        # would read as Terraform having run with no recorded result, which requires recovery.
+        await session.commit()
+        message = terminal.message if outcome.failed and terminal is not None else UNFINISHED_APPLY_MESSAGE
+        # "interrupted" lets the operation record a cancellation as cancelled (not an apply failure);
+        # the API response keeps its shape.
+        return {"status": "failed", "message": message, "interrupted": outcome.terminal_event == INTERRUPTED_EVENT}
 
+    outputs = (terminal.extra if terminal is not None else {}).get("outputs", {})
+    dataset_id = outputs.get("dataset_id", {}).get("value", "billing_export")
     await PlatformConfigService.set(session, "billing_export_dataset", dataset_id)
     await session.commit()
     return {"status": "completed"}

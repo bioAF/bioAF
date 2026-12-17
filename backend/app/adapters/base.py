@@ -10,6 +10,7 @@ from typing import BinaryIO
 
 from app.adapters.capabilities import CapabilityNotSupported, ProviderCapabilities
 from app.adapters.job_specs import JobSpec
+from app.adapters.task_cleanup import TaskCleanupOutcome, TaskCleanupResult
 from app.adapters.models import (
     ConditionalStorageUnsupported,
     CurrentObject,
@@ -94,7 +95,9 @@ class ComputeProvider(ABC):
         """
         return None
 
-    async def get_task_terminations(self, run_id: int, namespace: str = "") -> list | None:
+    async def get_task_terminations(
+        self, run_id: int, namespace: str = "", *, launch_id: str | None = None
+    ) -> list | None:
         """How a run's task containers died, or None when unknowable.
 
         None means the backend could not be asked, which is distinct from "nothing
@@ -102,7 +105,9 @@ class ComputeProvider(ABC):
         """
         return None
 
-    async def get_task_scheduling(self, run_id: int, namespace: str = "") -> dict | None:
+    async def get_task_scheduling(
+        self, run_id: int, namespace: str = "", *, launch_id: str | None = None
+    ) -> dict | None:
         """Whether a run's task pods can be placed, or None when unknowable.
 
         None is not "fine": it means the backend could not be asked, and callers
@@ -110,25 +115,91 @@ class ComputeProvider(ABC):
         """
         return None
 
+    async def launch_job_running(
+        self, run_id: int, *, namespace: str | None, job_id: str, job_uid: str | None
+    ) -> bool | None:
+        """Whether a launch's Job exists and has not ended; None when unknown or not applicable."""
+        return None
+
+    def task_cleanup_supported(self) -> bool:
+        """Whether this backend removes a finished launch's leftover task workloads here."""
+        return False
+
+    async def clean_up_task_pods(
+        self,
+        run_id: int,
+        *,
+        namespace: str | None,
+        launch_id: str,
+        job_id: str,
+        job_uid: str | None,
+        evidence_recorded: frozenset[str] = frozenset(),
+        delete_tasks: bool = True,
+        start_at: int = 0,
+        max_deletes: int = 50,
+        deadline_seconds: float = 20.0,
+    ) -> TaskCleanupResult:
+        """Remove a finished launch's leftover task workloads, bounded per call.
+
+        ``evidence_recorded`` holds ``"<workload uid>/<container>"`` for each recorded termination: a
+        terminated workload with an ended container not listed is kept, so its only evidence is never
+        removed first. ``delete_tasks=False`` only reports. ``start_at`` rotates the order of tries.
+        """
+        return TaskCleanupResult(TaskCleanupOutcome.UNSUPPORTED)
+
     @abstractmethod
     async def submit_job(self, job_spec: JobSpec) -> JobSubmitResult:
         """Submit a pipeline job: a catalog Nextflow run or a custom container command."""
 
     @abstractmethod
-    async def cancel_job(self, job_id: str) -> JobStatus:
-        """Cancel a running or queued job. Returns the resulting JobStatus."""
+    async def cancel_job(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> JobStatus:
+        """Cancel a running or queued job. Returns the resulting JobStatus.
+
+        With the run's identity, only a job proven to be that launch's is cancelled.
+        """
 
     @abstractmethod
-    async def get_job_status(self, job_id: str) -> JobStatus:
-        """Get normalized job status: queued, running, completed, failed, cancelled."""
+    async def get_job_status(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> JobStatus:
+        """Get normalized job status: queued, running, completed, failed, cancelled.
+
+        With the run's identity, a job of another launch under the same name is refused.
+        """
 
     @abstractmethod
     async def list_jobs(self, filters: dict | None = None) -> list[JobStatus]:
         """List jobs with optional filtering."""
 
     @abstractmethod
-    async def get_job_logs(self, job_id: str) -> str:
-        """Retrieve stdout/stderr for a job."""
+    async def get_job_logs(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> str:
+        """Retrieve stdout/stderr for a job.
+
+        ``run_id``, ``namespace`` and ``job_uid`` are the run's recorded identity: when given, a
+        backend reads only a workload and a saved log it can prove belong to that launch.
+        """
 
     @abstractmethod
     async def get_cluster_status(self) -> ClusterStatus:
@@ -176,8 +247,14 @@ class ComputeProvider(ABC):
         """Estimate cost for a job spec."""
 
     @abstractmethod
-    async def get_job_progress(self, job_id: str) -> JobProgress:
-        """Get normalized progress for a running job (percent_complete + processes)."""
+    async def get_job_progress(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> JobProgress:
+        """Get normalized progress for a running job (percent_complete + processes).
+
+        ``expected`` names the exact retained trace version this launch recorded; a backend then
+        reads exactly that version or reports no progress.
+        """
 
     @abstractmethod
     async def get_connection_command(self, job_id: str) -> str:
@@ -206,7 +283,15 @@ class ComputeProvider(ABC):
         """
         raise CapabilityNotSupported("ssh_exec")
 
-    async def persist_job_logs(self, job_id: str) -> bool:
+    async def persist_job_logs(
+        self,
+        job_id: str,
+        *,
+        run_id: int | None = None,
+        namespace: str | None = None,
+        job_uid: str | None = None,
+        launch_id: str | None = None,
+    ) -> bool:
         """Persist job logs to durable storage before the pod is cleaned up.
 
         Returns True if logs were successfully persisted. Default
@@ -214,7 +299,9 @@ class ComputeProvider(ABC):
         """
         return False
 
-    async def get_job_report(self, job_id: str) -> str:
+    async def get_job_report(
+        self, job_id: str, *, expected: ObjectIdentity | None = None, launch_id: str | None = None
+    ) -> str:
         """Return an HTML run report for a job, or '' if the backend has none.
 
         Gated by the ``job_report`` capability. Backends that produce a report
@@ -444,12 +531,18 @@ class StorageProvider(ABC):
         raise NotImplementedError
 
     async def write_bytes_create_only(
-        self, uri: str, data: bytes, *, content_type: str = "application/octet-stream"
+        self,
+        uri: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
     ) -> ObjectIdentity:
         """Publish ``data`` at ``uri`` only if nothing exists there; return the published identity.
 
         Atomic against concurrent writers: an occupied key (before or during the write) raises
         DestinationExists and is left untouched. A failed write never leaves a partial object.
+        ``metadata`` (``validate_object_metadata``) is published with the object in the same write.
         """
         raise ConditionalStorageUnsupported("create-only write")
 

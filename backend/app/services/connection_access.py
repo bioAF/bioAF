@@ -37,19 +37,29 @@ _agreed = agreed_value
 _namespace = recorded_namespace
 
 
-def pipeline_target(run: PipelineRun) -> ConnectionTarget:
-    if run.status not in PIPELINE_STATES:
-        raise ConnectionUnavailableError(
-            f"This analysis is in the '{run.status}' state; terminal instructions need it to be running.",
-            reason="not_running",
-        )
+def pipeline_job_identity(run: PipelineRun) -> tuple[str | None, str | None]:
+    """(Job, namespace) a pipeline run record names, under the shared recorded-identity rules.
+
+    Independent of the run's state: terminal access and diagnostic reads (logs, report, the log
+    capture) all use it. Raises ``ConnectionTargetInvalidError`` for conflicting or invalid values;
+    never reconstructs a Job from the run number or the clock.
+    """
     meta = run.provider_metadata or {}
     job = _agreed(
         [run.compute_job_ref, meta.get("job_name"), run.k8s_job_name, run.slurm_job_id],
         "job",
         valid=is_resource_name,
     )
-    namespace = _namespace(run)
+    return job, _namespace(run)
+
+
+def pipeline_target(run: PipelineRun) -> ConnectionTarget:
+    if run.status not in PIPELINE_STATES:
+        raise ConnectionUnavailableError(
+            f"This analysis is in the '{run.status}' state; terminal instructions need it to be running.",
+            reason="not_running",
+        )
+    job, namespace = pipeline_job_identity(run)
     if job is None:
         raise ConnectionTargetInvalidError(
             "This analysis has no recorded compute job, so bioAF cannot tell which workload it is.",

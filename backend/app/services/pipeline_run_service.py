@@ -3,7 +3,6 @@ import logging
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import datetime, timezone
 
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1372,24 +1371,24 @@ class PipelineRunService:
 
         old_status = run.status
 
-        # Persist logs before killing the pod -- once deleted they're gone
+        # The cancellation is claimed first, atomically, against the monitor: a run that has already
+        # finished (or that the monitor finishes concurrently) is left exactly as it is, with no
+        # cluster call and no audit entry (owner decision, 2026-12-14).
+        from app.services.run_transitions import claim_terminal
+
+        if not await claim_terminal(session, run, "cancelled"):
+            return run
+
+        from app.services import pipeline_task_cleanup
+        from app.services.pipeline_log_capture import capture_run_log
+        from app.services.pipeline_run_artifacts import recorded_job
+
+        # The cancellation, its audit entry and the cleanup its task pods need are committed before
+        # any cluster action. An interruption after the Job is deleted then leaves a cancelled run
+        # whose task pods the monitor still removes, and nothing terminal is done twice.
         job_id = run.compute_job_ref or run.slurm_job_id
-        if job_id:
-            try:
-                compute_adapter = get_compute_adapter()
-                await compute_adapter.persist_job_logs(job_id)
-            except Exception as e:
-                logger.warning("Failed to persist logs before cancel for run %d: %s", run_id, e)
-
-            try:
-                await compute_adapter.cancel_job(job_id)
-            except Exception as e:
-                logger.warning("Failed to cancel run %d: %s", run_id, e)
-
-        run.status = "cancelled"
-        run.completed_at = datetime.now(timezone.utc)
-        await session.flush()
-
+        job = recorded_job(run) if job_id else None
+        cleanup_pending = bool(job_id) and await pipeline_task_cleanup.request(session, run, stop_job=True)
         await log_action(
             session,
             user_id=user_id,
@@ -1399,6 +1398,33 @@ class PipelineRunService:
             details={"status": "cancelled"},
             previous_value={"status": old_status},
         )
+        await session.commit()
+
+        # Save the head pod's log before the Job is deleted (once deleted it is gone). A snapshot
+        # may lack shutdown output. The cancel is attempted whatever the capture did.
+        #
+        # The Job is cancelled under the run's recorded identity, so only this launch's Job is ever
+        # deleted. A run whose recorded Job fields disagree is cancelled in bioAF, but no Job is
+        # deleted: which one is this run's cannot be told.
+        if job_id and job is None:
+            logger.warning(
+                "Run %d was cancelled but its Job was not deleted: its recorded Job is ambiguous. "
+                "Delete it by hand after checking its bioaf.io/pipeline-run label.",
+                run_id,
+            )
+        elif job is not None:
+            compute_adapter = get_compute_adapter()
+            await capture_run_log(run, compute_adapter)
+            try:
+                await compute_adapter.cancel_job(job.job, **job.adapter_identity())
+            except Exception as e:
+                logger.warning("Failed to cancel run %d (error_type=%s)", run_id, type(e).__name__)
+            # Deleting the Job leaves the task pods Nextflow created: a first pass now, bounded; the
+            # monitor finishes it until the Job is proven ended and none are left.
+            if cleanup_pending:
+                await pipeline_task_cleanup.attempt(
+                    session, run.id, compute_adapter, deadline_seconds=pipeline_task_cleanup.ATTEMPT_DEADLINE_SECONDS
+                )
         return run
 
     @staticmethod
@@ -1502,12 +1528,15 @@ class PipelineRunService:
         return runs, total
 
     @staticmethod
-    async def compare_runs(session: AsyncSession, run_ids: list[int]) -> dict:
-        """Compare parameters across multiple runs."""
+    async def compare_runs(session: AsyncSession, run_ids: list[int], org_id: int) -> dict:
+        """Compare parameters across the caller's Organization's runs.
+
+        A run of another Organization is treated as missing before any diff is built.
+        """
         result = await session.execute(
             select(PipelineRun)
             .options(selectinload(PipelineRun.experiment), selectinload(PipelineRun.submitted_by))
-            .where(PipelineRun.id.in_(run_ids))
+            .where(PipelineRun.id.in_(run_ids), PipelineRun.organization_id == org_id)
         )
         runs = list(result.scalars().all())
 
@@ -1970,9 +1999,9 @@ class PipelineRunService:
         return ordered
 
     @staticmethod
-    async def export_provenance(session: AsyncSession, run_id: int) -> dict:
-        """Export complete provenance for a run."""
-        run = await PipelineRunService.get_run_model(session, run_id)
+    async def export_provenance(session: AsyncSession, run_id: int, org_id: int) -> dict:
+        """Export complete provenance for a run of the caller's Organization."""
+        run = await PipelineRunService.get_run(session, run_id, org_id)
         if not run:
             raise NotFoundError("Run not found")
 

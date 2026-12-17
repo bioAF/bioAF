@@ -122,6 +122,55 @@ async def records_for(session: AsyncSession, file_ids: list[int]) -> dict[int, F
     return {r.file_id: r for r in rows}
 
 
+# The object a registering caller resolved, kept in ``discovery_context`` until first readiness.
+_RESOLVED_IDENTITY = "resolved_identity"
+# A version no object has: a File whose bytes are not a proven copy of the resolved object.
+_UNPROVEN = "unproven-copy"
+
+
+def _carry_resolved_identity(record, destination, *, source, proven_copy: bool) -> None:
+    """Follow a File move with its resolved identity, only for a proven copy of the resolved object.
+
+    The copy is proven when it was published from exactly the resolved source version (a pinned
+    create-only copy, or a reused copy whose native MD5 equals the source's); the destination's own
+    identity is then what a retry rechecks. Anything else is marked unproven and stays unready.
+    """
+    context = record.discovery_context or {}
+    resolved = context.get(_RESOLVED_IDENTITY)
+    if not resolved:
+        return
+    proven = (
+        proven_copy
+        and source is not None
+        and source.uri == resolved.get("uri")
+        and source.version == resolved.get("version")
+    )
+    carried = (
+        {"uri": destination.uri, "version": destination.version, "size_bytes": destination.size_bytes}
+        if proven
+        else {"uri": destination.uri, "version": _UNPROVEN, "size_bytes": resolved.get("size_bytes")}
+    )
+    record.discovery_context = {**context, _RESOLVED_IDENTITY: carried}
+
+
+async def recorded_bytes_evidence(session: AsyncSession, file: File, identity: "ObjectIdentity") -> bool | None:
+    """Whether ``identity`` is provably the File's recorded bytes: True or False on positive
+    evidence (the resolved identity, a verified observation of that object, or a trustworthy native
+    MD5 against the expected checksum), None when nothing on record says either way. A destructive
+    decision may rely only on True."""
+    record = await current_record(session, file.id)
+    if record is None:
+        return None
+    resolved = (record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}
+    if resolved.get("uri") == identity.uri and resolved.get("version"):
+        return resolved["version"] == identity.version
+    if record.status == VERIFIED and record.observed_uri == identity.uri and record.observed_object_version:
+        return record.observed_object_version == identity.version
+    if record.expected_checksum and identity.native_md5:
+        return record.expected_checksum == identity.native_md5
+    return None
+
+
 class FileVerificationService:
     @staticmethod
     async def record_expectation(
@@ -203,7 +252,12 @@ class FileVerificationService:
 
     @staticmethod
     async def begin(
-        session: AsyncSession, file: File, expectation: Expectation, *, expected_size: int | None = None
+        session: AsyncSession,
+        file: File,
+        expectation: Expectation,
+        *,
+        expected_size: int | None = None,
+        expected_version: str | None = None,
     ) -> str:
         """Start a registered file on its way to readiness, in the registering transaction.
 
@@ -224,7 +278,21 @@ class FileVerificationService:
             record = await FileVerificationService.record_not_required(session, file, source=expectation.source)
             if record.status != NOT_REQUIRED:
                 return "pending"  # an earlier expectation still applies
-            return await FileService.mark_ready(session, file.id, file.organization_id, expected_size=expected_size)
+            if expected_version is not None:
+                # The object the registering caller resolved, kept with the record so a later retry
+                # of first readiness rechecks the same object (sixth review, finding 1).
+                record.discovery_context = {
+                    **(record.discovery_context or {}),
+                    _RESOLVED_IDENTITY: {
+                        "uri": file.storage_uri or file.gcs_uri,
+                        "version": expected_version,
+                        "size_bytes": expected_size,
+                    },
+                }
+                await session.flush()
+            return await FileService.mark_ready(
+                session, file.id, file.organization_id, expected_size=expected_size, expected_version=expected_version
+            )
 
         record = await FileVerificationService.record_expectation(
             session, file, source=expectation.source, md5=expectation.value or ""
@@ -260,7 +328,14 @@ class FileVerificationService:
         return await FileService.mark_ready(session, file.id, file.organization_id, expected_size=expected_size)
 
     @staticmethod
-    async def relocate(session: AsyncSession, file: File, destination: "ObjectIdentity") -> FileVerification | None:
+    async def relocate(
+        session: AsyncSession,
+        file: File,
+        destination: "ObjectIdentity",
+        *,
+        source: "ObjectIdentity | None" = None,
+        proven_copy: bool = False,
+    ) -> FileVerification | None:
         """The file's bytes now live at ``destination`` (a copy); make the record describe that object.
 
         Runs in the relocating transaction, which must already hold the record's lock (the verifier's
@@ -272,6 +347,8 @@ class FileVerificationService:
         ``ready_at`` and registration events are untouched.
         """
         record = await current_record(session, file.id, lock=True)
+        if record is not None:
+            _carry_resolved_identity(record, destination, source=source, proven_copy=proven_copy)
         if record is None or record.status in (CHECKSUM_MISMATCH, FAILED, NOT_REQUIRED, WAITING_EXPECTATION):
             if record is not None and record.status in (NOT_REQUIRED, WAITING_EXPECTATION):
                 record.lease_token = None
@@ -343,8 +420,22 @@ class FileVerificationService:
         record.status = NOT_REQUIRED
         record.next_attempt_at = None
         await session.flush()
+        # A file registered against a resolved object is made ready only as that object: same
+        # location, version and size, however the first attempt failed (a refused replacement or a
+        # storage timeout followed by a change).
+        resolved = (record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}
+        constraint: dict = {}
+        if resolved:
+            file = await session.get(File, record.file_id)
+            here = (file.storage_uri or file.gcs_uri) if file is not None else None
+            if here == resolved.get("uri"):
+                constraint = {"expected_size": resolved.get("size_bytes"), "expected_version": resolved.get("version")}
+            else:
+                # The File is somewhere its resolved identity was not carried to: nothing proves the
+                # object there is the resolved one, so it is never made ready (seventh review).
+                constraint = {"expected_version": _UNPROVEN}
         try:
-            await FileService.mark_ready(session, record.file_id, record.organization_id)
+            await FileService.mark_ready(session, record.file_id, record.organization_id, **constraint)
         except ReadinessRefused as exc:
             raise StateError(f"This file cannot be made ready ({exc})") from exc
         await session.refresh(record)

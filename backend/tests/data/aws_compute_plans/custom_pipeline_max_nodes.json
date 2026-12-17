@@ -35,6 +35,37 @@
    "actions": [
     "no-op"
    ],
+   "address": "aws_autoscaling_group_tag.ca[\"interactive/ephemeral\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/resources/ephemeral-storage",
+      "propagate_at_launch": false,
+      "value": "100Gi"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/resources/ephemeral-storage",
+      "propagate_at_launch": false,
+      "value": "100Gi"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
    "address": "aws_autoscaling_group_tag.ca[\"interactive/label\"]",
    "after": {
     "autoscaling_group_name": "harness-aws_eks_node_group-interactive-resources-autoscaling_groups-name",
@@ -159,6 +190,37 @@
    "actions": [
     "no-op"
    ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipeline_head/ephemeral\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/resources/ephemeral-storage",
+      "propagate_at_launch": false,
+      "value": "30Gi"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/resources/ephemeral-storage",
+      "propagate_at_launch": false,
+      "value": "30Gi"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
    "address": "aws_autoscaling_group_tag.ca[\"pipeline_head/label\"]",
    "after": {
     "autoscaling_group_name": "harness-aws_eks_node_group-pipeline_head-resources-autoscaling_groups-name",
@@ -273,6 +335,37 @@
       "key": "k8s.io/cluster-autoscaler/enabled",
       "propagate_at_launch": false,
       "value": "true"
+     }
+    ]
+   },
+   "replace_paths": [],
+   "type": "aws_autoscaling_group_tag"
+  },
+  {
+   "actions": [
+    "no-op"
+   ],
+   "address": "aws_autoscaling_group_tag.ca[\"pipelines/ephemeral\"]",
+   "after": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipelines-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/resources/ephemeral-storage",
+      "propagate_at_launch": false,
+      "value": "100Gi"
+     }
+    ]
+   },
+   "after_unknown": {},
+   "before": {
+    "autoscaling_group_name": "harness-aws_eks_node_group-pipelines-resources-autoscaling_groups-name",
+    "id": "harness-aws_autoscaling_group_tag-ca-id",
+    "tag": [
+     {
+      "key": "k8s.io/cluster-autoscaler/node-template/resources/ephemeral-storage",
+      "propagate_at_launch": false,
+      "value": "100Gi"
      }
     ]
    },
@@ -1345,7 +1438,7 @@
  ],
  "existing_state": "custom",
  "legacy_ref": "951415e6",
- "module_digest": "28b8357428118b3b9922173293ee5db39bc25ec69512706fd676ff2825953187",
+ "module_digest": "618e72ef56724fc6db932ea6840feda8bd9d2e1d2da681cfb7ee56e7bb49c4e2",
  "provider_selections": {
   "registry.terraform.io/hashicorp/aws": "5.100.0",
   "registry.terraform.io/hashicorp/tls": "4.4.2"

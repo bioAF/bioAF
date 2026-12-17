@@ -20,8 +20,10 @@ from unittest.mock import MagicMock
 from urllib.parse import urlparse
 
 from app.adapters.models import (
+    DIGEST_CHUNK_BYTES,
     DestinationExists,
     ObjectChanged,
+    ObjectDigest,
     ObjectIdentity,
     ObjectMetadata,
     ObjectObservation,
@@ -116,6 +118,27 @@ class MemoryObjectStore:
         if uri not in self.objects and self.assume_present is not None and self.assume_present(uri):
             self.put(uri, b"stored-bytes")
         return self._identity(uri)
+
+    async def stream_md5(
+        self, identity: ObjectIdentity, *, chunk_size: int = DIGEST_CHUNK_BYTES, on_progress=None
+    ) -> ObjectDigest:
+        """MD5 of exactly the identified version (the current one here), as the BAL contract says:
+        an absent object is StorageObjectNotFound, a replaced version ObjectChanged."""
+        import hashlib
+
+        await self._enter("stream_md5", identity.uri)
+        current = self.objects.get(identity.uri)
+        if current is None:
+            raise StorageObjectNotFound(identity.uri)
+        if current.version != identity.version or len(current.data) != identity.size_bytes:
+            raise ObjectChanged(identity.uri)
+        return ObjectDigest(
+            uri=identity.uri,
+            hex=hashlib.md5(current.data).hexdigest(),
+            size_bytes=len(current.data),
+            version=identity.version,
+            method="streamed",
+        )
 
     async def inspect_object(self, uri: str) -> ObjectObservation:
         await self._enter("inspect_object", uri)

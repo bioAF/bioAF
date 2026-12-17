@@ -50,14 +50,20 @@ def _factory():
     return database.async_session_factory
 
 
-def cleanup_slot(identity: ObjectIdentity) -> dict:
-    return {
+def cleanup_slot(identity: ObjectIdentity, *, destination: ObjectIdentity | None = None) -> dict:
+    """The superseded object to remove; with ``destination``, also the committed object whose
+    presence at that exact version must be confirmed first (``clean_pending``)."""
+    slot = {
         "uri": identity.uri,
         "version": identity.version,
         "size_bytes": identity.size_bytes,
         "attempts": 0,
         "next_attempt_at": None,
     }
+    if destination is not None:
+        slot["destination_uri"] = destination.uri
+        slot["destination_version"] = destination.version
+    return slot
 
 
 def _live(query):
@@ -88,26 +94,40 @@ async def lock_file_for_storage_change(
 
 
 async def record_relocation(
-    session: AsyncSession, file: File, *, destination: ObjectIdentity, previous: ObjectIdentity | None
+    session: AsyncSession,
+    file: File,
+    *,
+    destination: ObjectIdentity,
+    previous: ObjectIdentity | None,
+    proven_copy: bool = False,
 ) -> None:
     """Point ``file`` at ``destination`` and record ``previous`` for cleanup after the caller commits.
 
     ``file`` must be locked (``lock_file_for_storage_change``). A pending cleanup from an earlier
     relocation is settled first so work never accumulates; one that cannot be settled now refuses
-    this relocation (StateError) rather than forgetting it. Verification follows the bytes.
+    this relocation (StateError) rather than forgetting it. A pending cleanup of ``destination``
+    itself is cancelled instead: the object being adopted is never removed. Verification follows
+    the bytes.
     """
     from app.services.file_verification_service import FileVerificationService
 
-    if file.pending_storage_cleanup:
+    slot = file.pending_storage_cleanup
+    if slot and slot.get("uri") == destination.uri:
+        # Returning to an object an earlier move left for removal (ninth review, finding 2): it is
+        # being adopted, so its removal is cancelled, never carried out.
+        file.pending_storage_cleanup = None
+    elif slot:
         outcome = await clean_pending(session, file)
         if outcome in ("retry", "paused"):
             raise StateError("An earlier move of this file is still being tidied up. Try again shortly.")
     file.storage_uri = destination.uri
     file.pending_storage_cleanup = (
-        cleanup_slot(previous) if previous is not None and previous.uri != destination.uri else None
+        cleanup_slot(previous, destination=destination)
+        if previous is not None and previous.uri != destination.uri
+        else None
     )
     await session.flush()
-    await FileVerificationService.relocate(session, file, destination)
+    await FileVerificationService.relocate(session, file, destination, source=previous, proven_copy=proven_copy)
 
 
 async def _other_claims(session: AsyncSession, file: File, uri: str) -> bool:
@@ -137,12 +157,53 @@ async def _other_claims(session: AsyncSession, file: File, uri: str) -> bool:
     return bool(upload)
 
 
+class DestinationUnconfirmed(Exception):
+    """The File's committed object is absent or is no longer the version the move published.
+
+    ``absent`` is True only for a definite "not found" at the File's current location; a different
+    version (or a record naming another location) is a conflict, never taken for absence."""
+
+    def __init__(self, *, absent: bool = False):
+        super().__init__("absent" if absent else "conflict")
+        self.absent = absent
+
+
+async def _confirm_destination(adapter, file: File, slot: dict) -> None:
+    """Before the superseded object goes, the File's current object must be there, at the exact
+    version its move recorded when it recorded one (tenth review, finding 2). Otherwise the source
+    and this record are kept and retried on the bounded schedule, then left for an administrator."""
+    from app.adapters.models import StorageObjectNotFound
+
+    current_uri = file.storage_uri or file.gcs_uri
+    expected_uri = slot.get("destination_uri")
+    if not current_uri or (expected_uri and expected_uri != current_uri):
+        raise DestinationUnconfirmed()
+    try:
+        live = await adapter.object_identity(current_uri)
+    except StorageObjectNotFound as e:
+        raise DestinationUnconfirmed(absent=True) from e
+    expected_version = slot.get("destination_version")
+    if expected_version and live.version != expected_version:
+        raise DestinationUnconfirmed()
+
+
+async def _confirmed_absent(adapter, uri: str) -> bool:
+    from app.adapters.models import StorageObjectNotFound
+
+    try:
+        await adapter.object_identity(uri)
+    except StorageObjectNotFound:
+        return True
+    return False
+
+
 async def clean_pending(session: AsyncSession, file: File) -> str:
     """Try ``file``'s pending cleanup now, on the caller's session (the caller commits).
 
     ``file`` must be locked. Returns ``none``, ``deleted``, ``absent`` (already gone), ``current``
     (the record names the File's own object; never deleted), ``referenced`` or ``changed`` (kept,
-    record cleared), ``paused`` or ``retry`` (record kept).
+    record cleared), ``paused`` or ``retry`` (record kept; also when the File's committed object
+    cannot be confirmed, so the source is never retired in favour of a missing or replaced copy).
     """
     from app.adapters.registry import get_storage_adapter
     from app.services.storage_write_admission import StorageWritesPaused, admitted
@@ -151,16 +212,32 @@ async def clean_pending(session: AsyncSession, file: File) -> str:
     if not slot:
         return "none"
     identity = ObjectIdentity(uri=slot["uri"], size_bytes=int(slot.get("size_bytes") or 0), version=slot["version"])
-    if identity.uri in (file.storage_uri, file.gcs_uri) and not (file.deleted_at or file.storage_deleted):
-        file.pending_storage_cleanup = None
-        return "current"
-    if await _other_claims(session, file, identity.uri):
-        logger.warning("File %s: superseded object is still referenced; kept", file.id)
-        file.pending_storage_cleanup = None
-        return "referenced"
+    adapter = get_storage_adapter()
     try:
+        # Admitted from the first check through the delete (twelfth and thirteenth reviews): while
+        # storage writes are paused nothing is settled, not even a record whose object is the
+        # File's own or is still referenced, and nothing is deleted; the record is kept.
         async with admitted(session, error=StorageWritesPaused):
-            deleted = await get_storage_adapter().delete_if_unchanged(identity)
+            if identity.uri in (file.storage_uri, file.gcs_uri) and not (file.deleted_at or file.storage_deleted):
+                file.pending_storage_cleanup = None
+                return "current"
+            if await _other_claims(session, file, identity.uri):
+                logger.warning("File %s: superseded object is still referenced; kept", file.id)
+                file.pending_storage_cleanup = None
+                return "referenced"
+            if not (file.deleted_at or file.storage_deleted):
+                try:
+                    await _confirm_destination(adapter, file, slot)
+                except DestinationUnconfirmed as unconfirmed:
+                    # Nothing is left to protect when the File's object and the superseded one are
+                    # both confirmed gone (a lost reply after a delete removed both): settle the
+                    # record. Only definite "not found" answers count; a conflicting version, a
+                    # timeout or a refusal keeps it.
+                    if unconfirmed.absent and await _confirmed_absent(adapter, identity.uri):
+                        file.pending_storage_cleanup = None
+                        return "absent"
+                    raise
+            deleted = await adapter.delete_if_unchanged(identity)
     except StorageWritesPaused:
         return "paused"
     except ObjectChanged:

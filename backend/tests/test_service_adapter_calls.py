@@ -38,13 +38,13 @@ class RecordingCompute:
         if name in self.fail:
             raise RuntimeError(f"{name} unavailable")
 
-    async def persist_job_logs(self, job_id):
+    async def persist_job_logs(self, job_id, **identity):
         await self._record("persist_job_logs", job_id)
 
-    async def cancel_job(self, job_id):
+    async def cancel_job(self, job_id, **identity):
         await self._record("cancel_job", job_id)
 
-    async def get_job_logs(self, job_id):
+    async def get_job_logs(self, job_id, **identity):
         await self._record("get_job_logs", job_id)
         return self.logs
 
@@ -178,7 +178,7 @@ async def test_a_scheduled_runs_logs_come_from_the_compute_adapter_by_job_ref(se
     compute = RecordingCompute(logs="N E X T F L O W\nexecutor > k8s")
 
     with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
-        logs = await PipelineMonitorService.get_run_logs(session, run.id, "")
+        logs = await PipelineMonitorService.logs_for_run(session, run, "")
 
     assert compute.calls == [("get_job_logs", "bioaf-pipeline-43")]
     assert logs == {"stdout": "N E X T F L O W\nexecutor > k8s", "stderr": ""}
@@ -190,7 +190,7 @@ async def test_unreadable_logs_come_back_empty_rather_than_failing(session, admi
     compute = RecordingCompute(fail={"get_job_logs"})
 
     with patch("app.services.pipeline_monitor_service.get_compute_adapter", return_value=compute):
-        logs = await PipelineMonitorService.get_run_logs(session, run.id, "")
+        logs = await PipelineMonitorService.logs_for_run(session, run, "")
 
     assert logs == {"stdout": "", "stderr": ""}
 

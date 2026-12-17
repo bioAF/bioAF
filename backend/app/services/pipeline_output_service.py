@@ -327,6 +327,7 @@ class PipelineOutputService:
     async def register_nextflow_metadata(
         session: AsyncSession,
         run: PipelineRun,
+        evidence=None,
     ) -> list[File]:
         """Register Nextflow report.html and trace.tsv as File records.
 
@@ -338,33 +339,76 @@ class PipelineOutputService:
         if not run.compute_job_ref:
             return []
 
-        from app.adapters.models import StorageStore
         from app.adapters.registry import get_storage_adapter
+        from app.platform.platform_config_service import PlatformConfigService
+        from app.platform.run_diagnostics_layout import raw_bucket_from_config, report_key, trace_key
+        from app.services.pipeline_run_artifacts import artifact_evidence, recorded_job
 
-        adapter = get_storage_adapter()
-        try:
-            report_uri = await adapter.resolve_uri(
-                StorageStore.RAW, f"nextflow-reports/{run.compute_job_ref}/report.html"
-            )
-            trace_uri = await adapter.resolve_uri(StorageStore.RAW, f"nextflow-traces/{run.compute_job_ref}/trace.tsv")
-        except ValueError:
-            # No RAW store configured for this install.
+        # The keys Nextflow was told to write, under the run's agreeing recorded Job; a conflicting
+        # or invalid record registers nothing.
+        job = recorded_job(run)
+        if job is None:
+            return []
+        # The terminal transition passes the versions it resolved once (shared with progress).
+        if evidence is None:
+            evidence = await artifact_evidence(session, run, job)
+        if not (evidence.report.allowed or evidence.trace.allowed):
             return []
 
-        metadata_files = [
-            {
-                "filename": "report.html",
-                "gcs_uri": report_uri,
-                "artifact_type": "pipeline_report",
-                "file_type": "report",
-            },
-            {
-                "filename": "trace.tsv",
-                "gcs_uri": trace_uri,
-                "artifact_type": "pipeline_trace",
-                "file_type": "count_matrix",
-            },
+        # One RAW source for launch, capture, reads and registration: the installation's setting,
+        # read fresh (the launch reads it through the freshly loaded cluster settings). Missing,
+        # empty or "null" means no diagnostic destination, so nothing is registered.
+        raw_bucket = raw_bucket_from_config(await PlatformConfigService.get_many(session, ["raw_bucket_name"]))
+        if raw_bucket is None:
+            return []
+        adapter = get_storage_adapter()
+        report_uri = adapter.build_uri(raw_bucket, report_key(job.job, job.launch_id))
+        trace_uri = adapter.build_uri(raw_bucket, trace_key(job.job, job.launch_id))
+
+        candidates = [
+            (
+                evidence.report,
+                {
+                    "filename": "report.html",
+                    "gcs_uri": report_uri,
+                    "artifact_type": "pipeline_report",
+                    "file_type": "report",
+                },
+            ),
+            (
+                evidence.trace,
+                {
+                    "filename": "trace.tsv",
+                    "gcs_uri": trace_uri,
+                    "artifact_type": "pipeline_trace",
+                    "file_type": "count_matrix",
+                },
+            ),
         ]
+        # Only this launch's objects: refused ones are skipped, and where the capture recorded an
+        # exact version the object at the key must still be that version.
+        metadata_files: list[dict] = []
+        for choice, meta in candidates:
+            if not choice.allowed:
+                continue
+            if choice.exact is not None:
+                try:
+                    current = await adapter.object_identity(meta["gcs_uri"])
+                except Exception as exc:
+                    logger.warning(
+                        "Run %d %s not registered: its version was not checked (error_type=%s)",
+                        run.id,
+                        meta["filename"],
+                        type(exc).__name__,
+                    )
+                    continue
+                if current.version != choice.exact.version:
+                    logger.warning("Run %d %s is another launch's version; not registered", run.id, meta["filename"])
+                    continue
+                meta = {**meta, "exact_size": choice.exact.size_bytes, "exact_version": choice.exact.version}
+            metadata_files.append(meta)
+        if not metadata_files:
+            return []
 
         # Already registered for this run (by source or canonical URI); ambiguous legacy rows are left alone.
         uris = [f["gcs_uri"] for f in metadata_files]
@@ -374,8 +418,9 @@ class PipelineOutputService:
         )
         existing_uris = set(existing_by_uri) | ambiguous
 
-        # Check which blobs exist in GCS
-        existing_blobs = await _check_gcs_blobs(metadata_files)
+        # Check which blobs exist in GCS (a resolved version is already known to exist, with its size)
+        existing_blobs = await _check_gcs_blobs([m for m in metadata_files if "exact_size" not in m])
+        existing_blobs.update({m["gcs_uri"]: m["exact_size"] for m in metadata_files if "exact_size" in m})
 
         created: list[File] = []
         for meta in metadata_files:
@@ -402,7 +447,15 @@ class PipelineOutputService:
                 artifact_type=meta["artifact_type"],
             )
             await FileService.finalize_registration(session, file_record)
-            await FileVerificationService.begin(session, file_record, Expectation.none("pipeline_output"))
+            # A resolved version's size is what readiness checks the object against, so an object
+            # replaced after the version check is never marked ready (fourth review, finding 4).
+            await FileVerificationService.begin(
+                session,
+                file_record,
+                Expectation.none("pipeline_output"),
+                expected_size=meta.get("exact_size"),
+                expected_version=meta.get("exact_version"),
+            )
             created.append(file_record)
 
         if created:
@@ -428,7 +481,7 @@ async def _check_gcs_blobs(metadata_files: list[dict]) -> dict[str, int | None]:
         except StorageObjectNotFound:
             continue
         except Exception as e:
-            logger.warning("Could not check storage object %s: %s", gcs_uri, e)
+            logger.warning("Could not check storage object %s (error_type=%s)", gcs_uri, type(e).__name__)
             continue
         result[gcs_uri] = metadata.size_bytes
     return result

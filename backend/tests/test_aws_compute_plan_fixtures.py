@@ -49,8 +49,35 @@ def _changed(name: str) -> dict[str, dict]:
     return {address: c for address, c in _changes(name).items() if c["actions"] != ["no-op"]}
 
 
-def _only_changes(name: str, allowed: set[str], pool_tags_of: str | None = None) -> dict[str, dict]:
+# Each autoscaled group's disk tag, which the Cluster Autoscaler needs to scale that group up from zero.
+_DISK_TAG = re.compile(r'^aws_autoscaling_group_tag\.ca\["(\w+)/ephemeral"\]$')
+DISK_TAG_KEY = "k8s.io/cluster-autoscaler/node-template/resources/ephemeral-storage"
+PIPELINES_DISK_TAG = 'aws_autoscaling_group_tag.ca["pipelines/ephemeral"]'
+# The legacy fixtures' volume sizes (GiB) of the autoscaled groups.
+_LEGACY_DISKS = {"interactive": 100, "pipeline_head": 30, "pipelines": 100}
+
+
+def _disk_tag_value(change: dict) -> tuple[str, str]:
+    (tag,) = change["after"]["tag"]
+    return tag["key"], tag["value"]
+
+
+def _legacy_changed(name: str, pipelines_gib: int = 100) -> dict[str, dict]:
+    """A legacy installation predates the autoscaler's disk tags: its upgrade creates exactly those,
+    each with its group's volume size. Returns the other changes."""
     changed = _changed(name)
+    disk_tags = {address: c for address, c in changed.items() if _DISK_TAG.match(address)}
+    expected = {**_LEGACY_DISKS, "pipelines": pipelines_gib}
+    assert {_DISK_TAG.match(a).group(1): (c["actions"], *_disk_tag_value(c)) for a, c in disk_tags.items()} == {
+        group: (["create"], DISK_TAG_KEY, f"{size}Gi") for group, size in expected.items()
+    }
+    return {address: c for address, c in changed.items() if address not in disk_tags}
+
+
+def _only_changes(
+    name: str, allowed: set[str], pool_tags_of: str | None = None, legacy_pipelines_gib: int | None = None
+) -> dict[str, dict]:
+    changed = _changed(name) if legacy_pipelines_gib is None else _legacy_changed(name, legacy_pipelines_gib)
     pattern = _POOL_TAGS.get(pool_tags_of) if pool_tags_of else None
     unexpected = sorted(a for a in changed if a not in allowed and not (pattern and pattern.match(a)))
     assert unexpected == [], f"{name} also changes {unexpected}"
@@ -151,8 +178,9 @@ def test_a_fresh_install_leaves_the_other_groups_on_their_existing_disks():
 
 @pytest.mark.parametrize("name", ["legacy_unchanged", "legacy_no_settings"])
 def test_an_upgrade_plans_no_change_for_a_legacy_installation(name):
-    """Upgrading with the settings resolved from state, or with none at all, changes nothing."""
-    assert _changed(name) == {}
+    """Upgrading with the settings resolved from state, or with none at all, changes nothing but adding
+    the autoscaler's disk tags."""
+    assert _legacy_changed(name) == {}
 
 
 @pytest.mark.parametrize(
@@ -163,7 +191,7 @@ def test_an_upgrade_plans_no_change_for_a_legacy_installation(name):
     ],
 )
 def test_a_node_limit_is_an_in_place_update_of_that_group_only(name, group, field, value):
-    changed = _only_changes(name, {group})
+    changed = _only_changes(name, {group}, legacy_pipelines_gib=100)
     change = changed[group]
     assert change["actions"] == ["update"]
     assert change["after"]["scaling_config"][0][field] == value
@@ -179,7 +207,7 @@ def test_a_node_limit_is_an_in_place_update_of_that_group_only(name, group, fiel
     ],
 )
 def test_a_machine_or_spot_change_replaces_only_that_group(name, group, cause):
-    changed = _only_changes(name, {group}, pool_tags_of=group)
+    changed = _only_changes(name, {group}, pool_tags_of=group, legacy_pipelines_gib=100)
     change = changed[group]
     assert _replaced(change)
     assert [cause] in change["replace_paths"]
@@ -194,7 +222,7 @@ def test_a_machine_or_spot_change_replaces_only_that_group(name, group, cause):
     [("legacy_adopt_size_keeps_gp2", 200, "gp2"), ("legacy_adopt_type_gp3", 100, "gp3")],
 )
 def test_an_explicit_disk_edit_adopts_a_template_by_replacing_only_the_pipelines_group(name, size, disk_type):
-    changed = _only_changes(name, {PIPELINES, TEMPLATE}, pool_tags_of=PIPELINES)
+    changed = _only_changes(name, {PIPELINES, TEMPLATE}, pool_tags_of=PIPELINES, legacy_pipelines_gib=size)
     assert changed[TEMPLATE]["actions"] == ["create"]
     root = _root_volume(changed[TEMPLATE]["after"])
     assert (root["volume_size"], root["volume_type"]) == (size, disk_type)
@@ -218,10 +246,16 @@ def test_an_unchanged_template_installation_plans_no_change():
     "name,field,value", [("custom_disk_size", "volume_size", 250), ("custom_disk_type_gp2", "volume_type", "gp2")]
 )
 def test_a_disk_edit_on_the_template_is_a_new_version_and_a_node_recycle_not_a_replacement(name, field, value):
-    changed = _only_changes(name, {PIPELINES, TEMPLATE})
+    changed = _only_changes(name, {PIPELINES, TEMPLATE, PIPELINES_DISK_TAG})
     template = changed[TEMPLATE]
     assert template["actions"] == ["update"]
     assert _root_volume(template["after"])[field] == value
+    # A new size is the autoscaler's new node template too; a new disk type leaves its tag alone.
+    if field == "volume_size":
+        assert changed[PIPELINES_DISK_TAG]["actions"] == ["update"]
+        assert _disk_tag_value(changed[PIPELINES_DISK_TAG]) == (DISK_TAG_KEY, f"{value}Gi")
+    else:
+        assert PIPELINES_DISK_TAG not in changed
     assert template["after"]["id"] == template["before"]["id"]
     group = changed[PIPELINES]
     # An update to the group's template version: EKS rolls the nodes onto the new version.

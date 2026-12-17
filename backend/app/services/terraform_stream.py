@@ -83,6 +83,26 @@ class OperationOutcome:
         return self.terminal_event == "apply_error"
 
 
+async def read_outcome(
+    events: AsyncIterator[TerraformProgressEvent],
+) -> tuple[OperationOutcome, TerraformProgressEvent | None]:
+    """Consume a Terraform operation's events fully; return what they established and its terminal event.
+
+    For callers that only need the result. Success is ``outcome.succeeded`` (a confirmed
+    ``apply_complete``); an interruption or a stream without a terminal event is not success.
+    """
+    outcome = OperationOutcome()
+    terminal: TerraformProgressEvent | None = None
+    async for event in events:
+        outcome.observe(event)
+        if event.event_type in ("apply_complete", "apply_error", INTERRUPTED_EVENT):
+            terminal = event
+    return outcome, terminal
+
+
+UNFINISHED_APPLY_MESSAGE = "The apply was interrupted before it finished."
+
+
 @dataclass
 class StreamProgress:
     """Counters and raw output for one running process."""

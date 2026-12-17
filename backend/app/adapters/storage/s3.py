@@ -41,6 +41,7 @@ from app.platform.shell_args import ShellExpr, absolute_path, shell_join
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
     CurrentObject,
+    IncompleteObjectRead,
     ObjectTooLarge,
     StorageAccessDenied,
     StorageOutcomeUnknown,
@@ -89,6 +90,8 @@ VERSION_CALL_READ_TIMEOUT_SECONDS = 30
 VERSION_CALL_MAX_ATTEMPTS = 3
 
 _MIB = 1024 * 1024
+# One read of a current object's body; the body is read to its end in pieces this size.
+_READ_CHUNK_BYTES = 8 * _MIB
 _MIN_PART = 8 * _MIB  # S3's floor is 5 MiB; 8 MiB keeps requests few for small files
 _DEFAULT_PART = 64 * _MIB  # when the size is not declared
 _MAX_PARTS = 10_000
@@ -539,16 +542,22 @@ class S3StorageProvider(StorageProvider):
         await storage_workers.run("storage write", self._s3_write_bytes, uri, data, content_type, creds)
 
     async def write_bytes_create_only(
-        self, uri: str, data: bytes, *, content_type: str = "application/octet-stream"
+        self,
+        uri: str,
+        data: bytes,
+        *,
+        content_type: str = "application/octet-stream",
+        metadata: dict[str, str] | None = None,
     ) -> ObjectIdentity:
+        metadata = validate_object_metadata(metadata)
         if self.is_local:
             size, version = await storage_workers.run(
-                "storage write", self._local_fs().write_bytes_create_only, uri, data
+                "storage write", self._local_fs().write_bytes_create_only, uri, data, metadata
             )
             return ObjectIdentity(uri=uri, size_bytes=size, version=version)
         creds = await self._get_credentials()
         return await storage_workers.run(
-            "storage write", self._s3_write_bytes_create_only, uri, data, content_type, creds
+            "storage write", self._s3_write_bytes_create_only, uri, data, content_type, creds, metadata
         )
 
     async def upload_file(
@@ -1108,14 +1117,17 @@ class S3StorageProvider(StorageProvider):
         bucket, key = self._parse_uri(uri)
         self._get_s3_client(creds).put_object(Bucket=bucket, Key=key, Body=data, ContentType=content_type)
 
-    def _s3_write_bytes_create_only(self, uri: str, data: bytes, content_type: str, creds) -> ObjectIdentity:
+    def _s3_write_bytes_create_only(
+        self, uri: str, data: bytes, content_type: str, creds, metadata: dict[str, str] | None = None
+    ) -> ObjectIdentity:
         """``IfNoneMatch="*"`` on PutObject: S3 refuses the write if any object exists at the key."""
         from botocore.exceptions import ClientError
 
         bucket, key = self._parse_uri(uri)
+        extra = {"Metadata": metadata} if metadata else {}
         try:
             resp = self._get_s3_client(creds).put_object(
-                Bucket=bucket, Key=key, Body=data, ContentType=content_type, IfNoneMatch="*"
+                Bucket=bucket, Key=key, Body=data, ContentType=content_type, IfNoneMatch="*", **extra
             )
         except ClientError as e:
             code, status = self._error_code(e)
@@ -1534,9 +1546,10 @@ class S3StorageProvider(StorageProvider):
                 return RuntimeError("Concurrent write to the storage destination")
             return e
 
+        response: dict = {}
         if size <= _SINGLE_COPY_MAX:
             try:
-                client.copy_object(
+                response = client.copy_object(
                     Bucket=dst_bucket,
                     Key=dst_key,
                     CopySource=copy_source,
@@ -1567,7 +1580,7 @@ class S3StorageProvider(StorageProvider):
                         CopySourceRange=f"bytes={start}-{end}",
                     )
                     parts.append({"PartNumber": number, "ETag": resp["CopyPartResult"]["ETag"]})
-                client.complete_multipart_upload(
+                response = client.complete_multipart_upload(
                     Bucket=dst_bucket,
                     Key=dst_key,
                     UploadId=upload_id,
@@ -1582,10 +1595,24 @@ class S3StorageProvider(StorageProvider):
                 if isinstance(e, ClientError):
                     raise refused(e) from e
                 raise
-        published = self._identity_from_head(dest_uri, client.head_object(Bucket=dst_bucket, Key=dst_key))
-        if published.size_bytes != size:
+        # The identity this copy published, from its own response: the version id on a versioned
+        # bucket, otherwise the returned ETag (a condition naming that object, never a checksum). A
+        # later lookup by name could see a replacement, so the name is only checked against it.
+        response = response or {}
+        version_id = response.get("VersionId")
+        published_etag = (response.get("CopyObjectResult") or {}).get("ETag") or response.get("ETag")
+        if version_id and version_id != "null":
+            published_version = f"versionid:{version_id}"
+        elif published_etag:
+            published_version = f"etag:{published_etag}"
+        else:
+            raise StorageOutcomeUnknown(dest_uri, "the copy did not report what it published")
+        current = self._identity_from_head(dest_uri, client.head_object(Bucket=dst_bucket, Key=dst_key))
+        if current.version != published_version:
+            raise ObjectChanged(dest_uri)
+        if current.size_bytes != size:
             raise RuntimeError("Storage copy verification failed: size differs")
-        return published
+        return current
 
     def _s3_delete_if_unchanged(self, identity: ObjectIdentity, creds) -> bool:
         """Delete the observed version only: by ``VersionId`` once the current version is confirmed to
@@ -1632,14 +1659,26 @@ class S3StorageProvider(StorageProvider):
                 raise StorageAccessDenied(uri, code or "403") from e
             raise
         body = resp["Body"]
+        expected = resp.get("ContentLength")
         try:
-            if (resp.get("ContentLength") or 0) > max_bytes:
+            if (expected or 0) > max_bytes:
                 raise ObjectTooLarge(uri)
-            data = body.read(max_bytes + 1)
+            # Read to the end of the body: one read call may return less than the object holds.
+            chunks: list[bytes] = []
+            received = 0
+            while True:
+                chunk = body.read(min(max_bytes + 1 - received, _READ_CHUNK_BYTES))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+                if received > max_bytes:
+                    raise ObjectTooLarge(uri)
+            data = b"".join(chunks)
         finally:
             body.close()
-        if len(data) > max_bytes:
-            raise ObjectTooLarge(uri)
+        if expected is not None and len(data) != expected:
+            raise IncompleteObjectRead(uri)
         return CurrentObject(uri=uri, data=data, condition=f"etag:{resp.get('ETag')}")
 
     def _s3_delete_current(self, uri: str, condition: str, creds) -> bool:
@@ -1683,6 +1722,9 @@ class S3StorageProvider(StorageProvider):
         except ClientError as e:
             if _is_not_found(e):
                 raise StorageObjectNotFound(uri) from e
+            code, status = self._error_code(e)
+            if code in {"AccessDenied", "403"} or status == 403:
+                raise StorageAccessDenied(uri, code or "403") from e
             raise
         return ObjectObservation(
             identity=self._identity_from_head(uri, resp), metadata=dict(resp.get("Metadata") or {})
@@ -1753,6 +1795,8 @@ class S3StorageProvider(StorageProvider):
             code = str(e.response.get("Error", {}).get("Code", ""))
             if code in {"PreconditionFailed", "412", "NoSuchVersion", "NoSuchKey", "404", "InvalidArgument"}:
                 raise ObjectChanged(identity.uri) from e
+            if code in {"AccessDenied", "403"} or e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 403:
+                raise StorageAccessDenied(identity.uri, code or "403") from e
             raise
         return resp["Body"]
 

@@ -433,6 +433,7 @@ async def test_settled_and_waiting_records_never_starve_due_work(session, admin_
     )
     await session.commit()
     due_old = await _put(store, "gs://bk/uploads/due/a.txt")
+    await _put(store, "gs://bk/experiments/1/files/d/a.txt")  # the File's current object (owner, 2026-12-15)
     due = File(organization_id=org, storage_uri="gs://bk/experiments/1/files/d/a.txt", filename="a", file_type="other")
     due.pending_storage_cleanup = storage_cleanup.cleanup_slot(due_old)
     session.add(due)

@@ -171,7 +171,7 @@ def _approved_run():
 
 @pytest.mark.asyncio
 async def test_storage_module_deploy_is_unchanged_by_the_additive_event(session):
-    """Its false success on interruption is deferred work, not an oversight here."""
+    """An interruption is no longer reported as success: the deploy fails and says it was interrupted."""
     from app.api.storage_deploy import deploy_storage_module
 
     with (
@@ -183,7 +183,11 @@ async def test_storage_module_deploy_is_unchanged_by_the_additive_event(session)
     ):
         result = await deploy_storage_module(session, 1)
 
-    assert result == {"status": "completed"}
+    assert result == {
+        "status": "failed",
+        "message": "The apply was interrupted before it finished.",
+        "interrupted": True,
+    }
 
 
 @pytest.mark.asyncio

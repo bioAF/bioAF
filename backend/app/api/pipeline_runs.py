@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_session
+from app.middleware.security_headers import SANDBOXED_DOCUMENT_CSP
 from app.api.dependencies import has_effective_permission, require_permission
 from app.models.pipeline_run_review import PipelineRunReview
 from app.schemas.pipeline_run import (
@@ -36,6 +37,9 @@ router = APIRouter(prefix="/api/pipeline-runs", tags=["pipeline-runs"])
 # PipelineRunService.SORTABLE, which holds the same names.
 SortableRunField = Literal["id", "status", "pipeline_name", "created_at", "started_at", "completed_at"]
 SortDirection = Literal["asc", "desc"]
+
+# The logs answer for a run the caller cannot see: the same as for a missing run.
+_NO_LOGS = {"stdout": "", "stderr": ""}
 
 
 def _run_response(run) -> PipelineRunResponse:
@@ -266,7 +270,7 @@ async def get_provenance(
     current_user: dict = require_permission("pipelines", "view"),
     session: AsyncSession = Depends(get_session),
 ):
-    provenance = await PipelineRunService.export_provenance(session, run_id)
+    provenance = await PipelineRunService.export_provenance(session, run_id, int(current_user["org_id"]))
 
     if format == "yaml":
         return PlainTextResponse(
@@ -288,8 +292,11 @@ async def get_run_logs(
     `source=pod` forces pod stdout/stderr even when a custom log file is
     configured, so the run detail page can offer a "System Logs" toggle.
     """
-    logs = await PipelineMonitorService.get_run_logs(session, run_id, "", force_pod_logs=source == "pod")
-    return logs
+    run = await PipelineRunService.get_run(session, run_id, int(current_user["org_id"]))
+    if run is None:
+        # A run of another Organization answers exactly like a missing run.
+        return dict(_NO_LOGS)
+    return await PipelineMonitorService.logs_for_run(session, run, "", force_pod_logs=source == "pod")
 
 
 @router.get("/{run_id}/logs/{process_name}")
@@ -299,8 +306,10 @@ async def get_process_logs(
     current_user: dict = require_permission("pipelines", "view"),
     session: AsyncSession = Depends(get_session),
 ):
-    logs = await PipelineMonitorService.get_run_logs(session, run_id, process_name)
-    return logs
+    run = await PipelineRunService.get_run(session, run_id, int(current_user["org_id"]))
+    if run is None:
+        return dict(_NO_LOGS)
+    return await PipelineMonitorService.logs_for_run(session, run, process_name)
 
 
 @router.get("/{run_id}/report")
@@ -309,8 +318,12 @@ async def get_run_report(
     current_user: dict = require_permission("pipelines", "view"),
     session: AsyncSession = Depends(get_session),
 ):
-    report = await PipelineMonitorService.get_run_report(session, run_id)
-    return PlainTextResponse(report, media_type="text/html")
+    run = await PipelineRunService.get_run(session, run_id, int(current_user["org_id"]))
+    report = "" if run is None else await PipelineMonitorService.report_for_run(session, run)
+    # The report is untrusted HTML: contained on its own response (see SANDBOXED_DOCUMENT_CSP).
+    return PlainTextResponse(
+        report, media_type="text/html", headers={"Content-Security-Policy": SANDBOXED_DOCUMENT_CSP}
+    )
 
 
 @router.post("/compare", response_model=PipelineRunCompareResponse)
@@ -319,7 +332,7 @@ async def compare_runs(
     current_user: dict = require_permission("pipelines", "view"),
     session: AsyncSession = Depends(get_session),
 ):
-    result = await PipelineRunService.compare_runs(session, data.run_ids)
+    result = await PipelineRunService.compare_runs(session, data.run_ids, int(current_user["org_id"]))
     return PipelineRunCompareResponse(
         runs=[_run_response(r) for r in result["runs"]],
         parameter_diffs=result["parameter_diffs"],
@@ -336,5 +349,5 @@ async def get_run_references(
     from app.schemas.reference_dataset import ReferenceDatasetResponse
     from app.services.reference_data_service import ReferenceDataService
 
-    refs = await ReferenceDataService.get_pipeline_run_references(session, run_id)
+    refs = await ReferenceDataService.get_pipeline_run_references(session, run_id, int(current_user["org_id"]))
     return {"references": [ReferenceDatasetResponse.model_validate(r) for r in refs]}

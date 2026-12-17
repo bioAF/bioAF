@@ -3,7 +3,7 @@
 import logging
 
 from contextlib import contextmanager
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
@@ -398,7 +398,7 @@ async def test_register_outputs_experiment_scoped_does_not_set_project_id(sessio
 
 
 @pytest.mark.asyncio
-async def test_register_nextflow_metadata_project_scoped(session, project_scoped_run, project):
+async def test_register_nextflow_metadata_project_scoped(session, project_scoped_run, project, raw_configured):
     """Nextflow metadata for project-scoped runs is registered with project_id, not experiment_id."""
     with _mock_storage_adapter_metadata(exists=True, size=8000):
         files = await PipelineOutputService.register_nextflow_metadata(session, project_scoped_run)
@@ -447,12 +447,15 @@ def _mock_storage_adapter_metadata(*, exists: bool = True, size: int = 1000):
 
     The metadata check routes through the BAL storage adapter (Phase 3): an
     existing object returns ObjectMetadata(size_bytes=...); a missing one
-    raises StorageObjectNotFound. The report/trace URIs are resolved via the
-    adapter's RAW store (Phase 5), so resolve_uri is stubbed to the raw bucket."""
+    raises StorageObjectNotFound. The report/trace URIs are minted in the
+    installation's configured RAW bucket (the ``raw_configured`` fixture), the
+    same setting the launch reads."""
     from app.adapters.models import ObjectMetadata, StorageObjectNotFound
 
     adapter = AsyncMock()
-    adapter.resolve_uri.side_effect = lambda store, key: f"gs://bioaf-raw-testorg/{key}"
+    adapter.build_uri = MagicMock(side_effect=lambda bucket, key: f"gs://{bucket}/{key}")
+    # No saved head pod log for the run: no capture evidence, so the current objects are used.
+    adapter.inspect_object.side_effect = StorageObjectNotFound("no saved log")
     if exists:
         adapter.get_object_metadata.side_effect = lambda uri: ObjectMetadata(uri=uri, size_bytes=size)
     else:
@@ -460,8 +463,17 @@ def _mock_storage_adapter_metadata(*, exists: bool = True, size: int = 1000):
     return patch("app.adapters.registry.get_storage_adapter", return_value=adapter)
 
 
+@pytest_asyncio.fixture
+async def raw_configured(session):
+    """The installation's RAW bucket setting."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    await PlatformConfigService.set(session, "raw_bucket_name", "bioaf-raw-testorg")
+    await session.commit()
+
+
 @pytest.mark.asyncio
-async def test_register_nextflow_metadata_creates_records(session, pipeline_run, experiment):
+async def test_register_nextflow_metadata_creates_records(session, pipeline_run, experiment, raw_configured):
     """Report and trace files are registered when objects exist in storage."""
     with _mock_storage_adapter_metadata(exists=True, size=5000):
         files = await PipelineOutputService.register_nextflow_metadata(session, pipeline_run)
@@ -481,39 +493,29 @@ async def test_register_nextflow_metadata_creates_records(session, pipeline_run,
 
 
 @pytest.mark.asyncio
-async def test_register_nextflow_metadata_resolves_raw_store(session, pipeline_run):
-    """Report/trace URIs are resolved via the storage adapter's RAW store, not a
-    compute-adapter bucket name (Phase 5: get_raw_bucket_name retired)."""
-    from app.adapters.models import StorageStore
-
-    with _mock_storage_adapter_metadata(exists=True, size=100) as p:
-        adapter = p.return_value
-        await PipelineOutputService.register_nextflow_metadata(session, pipeline_run)
+async def test_register_nextflow_metadata_resolves_raw_store(session, pipeline_run, raw_configured):
+    """Report/trace URIs are in the installation's configured RAW bucket, at the keys the launch
+    names (one RAW source for launch and registration)."""
+    with _mock_storage_adapter_metadata(exists=True, size=100):
+        files = await PipelineOutputService.register_nextflow_metadata(session, pipeline_run)
         await session.commit()
 
-    stores = {call.args[0] for call in adapter.resolve_uri.call_args_list}
-    keys = {call.args[1] for call in adapter.resolve_uri.call_args_list}
-    assert stores == {StorageStore.RAW}
-    assert keys == {
-        f"nextflow-reports/{pipeline_run.k8s_job_name}/report.html",
-        f"nextflow-traces/{pipeline_run.k8s_job_name}/trace.tsv",
+    assert {f.storage_uri for f in files} == {
+        f"gs://bioaf-raw-testorg/nextflow-reports/{pipeline_run.k8s_job_name}/report.html",
+        f"gs://bioaf-raw-testorg/nextflow-traces/{pipeline_run.k8s_job_name}/trace.tsv",
     }
 
 
 @pytest.mark.asyncio
 async def test_register_nextflow_metadata_skips_when_raw_store_unconfigured(session, pipeline_run):
-    """No RAW store configured (resolve_uri raises ValueError) -> no metadata."""
-    from app.adapters.models import ObjectMetadata  # noqa: F401
-
-    adapter = AsyncMock()
-    adapter.resolve_uri.side_effect = ValueError("No bucket configured for store 'raw'")
-    with patch("app.adapters.registry.get_storage_adapter", return_value=adapter):
+    """No RAW bucket configured -> no metadata."""
+    with _mock_storage_adapter_metadata(exists=True, size=100):
         files = await PipelineOutputService.register_nextflow_metadata(session, pipeline_run)
     assert files == []
 
 
 @pytest.mark.asyncio
-async def test_register_nextflow_metadata_skips_missing_blobs(session, pipeline_run):
+async def test_register_nextflow_metadata_skips_missing_blobs(session, pipeline_run, raw_configured):
     """No records created when objects do not exist."""
     with _mock_storage_adapter_metadata(exists=False):
         files = await PipelineOutputService.register_nextflow_metadata(session, pipeline_run)

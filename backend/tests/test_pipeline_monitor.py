@@ -135,7 +135,7 @@ def test_strip_external_favicon_link_handles_variants():
 
 @pytest.mark.asyncio
 async def test_get_run_report_strips_favicon_for_nextflow(session, admin_user):
-    """get_run_report must strip the favicon link before returning so the
+    """report_for_run must strip the favicon link before returning so the
     iframe doesn't trigger a CSP `img-src` error in the browser console."""
     from app.models.experiment import Experiment
     from app.models.pipeline_run import PipelineRun
@@ -175,7 +175,7 @@ async def test_get_run_report_strips_favicon_for_nextflow(session, admin_user):
         "app.services.pipeline_monitor_service.get_compute_adapter",
         return_value=mock_compute,
     ):
-        out = await PipelineMonitorService.get_run_report(session, run.id)
+        out = await PipelineMonitorService.report_for_run(session, run)
 
     assert "nextflow.io" not in out
     assert "favicon" not in out
