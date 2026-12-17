@@ -41,11 +41,14 @@
 
 ### Operations
 
-- Applying a reviewed Terraform plan no longer hangs after Terraform finishes, and a reviewed plan is
-  applied at most once: a second submission is refused, and once Terraform may have acted the plan
-  can never be applied again, even if bioAF then fails to record the result (that operation instead
-  waits for an administrator to mark it recovered). A request that ends before Terraform starts
-  releases its operation and leaves the plan ready to apply. Database migration 159 changes how the
+- A reviewed Terraform plan is applied at most once, by any route (the apply button, stack
+  deployment, background cluster changes): bioAF records that the plan is taken before Terraform
+  starts, so a second submission is refused, and once Terraform may have acted the plan can never be
+  applied again, even if bioAF then fails to record the result. Such an operation waits for an
+  administrator to mark it recovered instead of ending as failed, and recovery settles the run. A
+  plan another request is still holding is refused rather than applied without that record. A
+  request that ends before Terraform starts releases its operation and leaves the plan ready to
+  apply. Applying no longer hangs after Terraform finishes. Database migration 159 changes how the
   one-operation-at-a-time rule is enforced; the rule itself is unchanged, and the migration can be
   downgraded.
 - New operator guide: `docs/operations/pipeline-diagnostics.md` (what is kept and where, missing

@@ -782,3 +782,120 @@ async def test_an_interruption_that_cannot_be_recorded_requires_recovery():
         await stream.__anext__()
         await stream.aclose()
     assert finished == [("recovery_required", "outcome_not_saved")]
+
+
+# --- Review of 2148ec2f -----------------------------------------------------------------------------
+
+
+async def _hold_row(db_engine, run_id, seconds, holding: asyncio.Event):
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as other:
+        await other.execute(text("SELECT id FROM terraform_runs WHERE id = :i FOR UPDATE"), {"i": run_id})
+        holding.set()
+        await asyncio.sleep(seconds)
+        await other.commit()
+
+
+async def test_a_plan_locked_elsewhere_past_the_timeout_is_still_claimed_durably(
+    client, admin_token, session, db_engine, monkeypatch
+):
+    """Finding 1: a lock timeout is not evidence that the caller holds the row; the claim waits."""
+    monkeypatch.setattr(TerraformExecutor, "_CLAIM_LOCK_TIMEOUT", "200ms")
+    run_id, user_id = await _real_plan(session)
+    holding = asyncio.Event()
+    holder = asyncio.create_task(_hold_row(db_engine, run_id, 0.5, holding))
+    await asyncio.wait_for(holding.wait(), timeout=10)
+    launches: list = []
+    p = _real_apply_patches(launches)
+    with p[0], p[1], p[2]:
+        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
+            pass
+    await holder
+    await session.rollback()  # the caller then fails to record anything
+    assert (await _run_and_link(db_engine, run_id))[0] == "applying"
+    again = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert again.status_code == 409 and len(launches) == 1
+
+
+async def test_a_plan_locked_elsewhere_throughout_is_refused_without_launching(session, db_engine, monkeypatch):
+    from app.exceptions import StateError
+
+    monkeypatch.setattr(TerraformExecutor, "_CLAIM_LOCK_TIMEOUT", "100ms")
+    monkeypatch.setattr(TerraformExecutor, "_CLAIM_ATTEMPTS", 2)
+    run_id, user_id = await _real_plan(session)
+    holding = asyncio.Event()
+    holder = asyncio.create_task(_hold_row(db_engine, run_id, 2.0, holding))
+    await asyncio.wait_for(holding.wait(), timeout=10)
+    launches: list = []
+    p = _real_apply_patches(launches)
+    with p[0], p[1], p[2], pytest.raises(StateError):
+        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
+            pass
+    await holder
+    assert launches == []
+    assert (await _run_and_link(db_engine, run_id))[0] == "awaiting_confirmation"
+
+
+async def test_a_committed_plan_the_caller_holds_is_refused(session, db_engine):
+    from app.exceptions import StateError
+
+    run_id, user_id = await _real_plan(session)
+    await session.execute(text("SELECT id FROM terraform_runs WHERE id = :i FOR UPDATE"), {"i": run_id})
+    launches: list = []
+    p = _real_apply_patches(launches)
+    with p[0], p[1], p[2], pytest.raises(StateError):
+        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
+            pass
+    assert launches == []
+    await session.rollback()
+
+
+async def test_a_failure_before_launch_stays_recorded_whatever_the_caller_does(session, db_engine):
+    from unittest.mock import patch
+
+    from tests.test_terraform_executor import _mock_async_process, _mock_subprocess_run, _patch_work_dir
+    from tests.support.terraform_cli import terraform_cli
+
+    run_id, user_id = await _real_plan(session)
+    proc = _mock_async_process("", returncode=1, stderr="Error")
+    # `terraform show` prints nothing: the executor refuses before launching the apply.
+    with patch("asyncio.create_subprocess_exec", return_value=proc) as launch:
+        with terraform_cli(return_value=_mock_subprocess_run("")):
+            with _patch_work_dir():
+                async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
+                    pass
+    assert launch.call_count == 0
+    await session.rollback()
+    assert (await _run_and_link(db_engine, run_id))[0] == "failed"
+
+
+async def test_a_background_operation_that_fails_after_terraform_ran_requires_recovery(
+    client, admin_token, admin_user, session, db_engine
+):
+    """Finding 2: a failed hook or phase commit after the apply never leaves a stranded run."""
+    from app.services import infrastructure_operations as ops
+
+    run_id, user_id = await _real_plan(session)
+    op_id, _ = await ops.accept(
+        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
+    )
+    launches: list = []
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def body(handle):
+        p = _real_apply_patches(launches)
+        async with factory() as bg:
+            with p[0], p[1], p[2]:
+                async for _ in TerraformExecutor.run_apply(session=bg, run_id=run_id, user_id=user_id):
+                    pass
+            await bg.rollback()  # the post-apply hook or phase commit failed
+        raise RuntimeError("post-apply hook failed")
+
+    await ops.run_operation(op_id, body)
+    assert len(launches) == 1
+    row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
+    assert (row.status, row.exclusive_slot, row.error_category) == ("recovery_required", 1, "outcome_not_saved")
+    assert (await _recover(client, admin_token, op_id)).status_code == 200
+    assert (await _run_and_link(db_engine, run_id))[0] == "failed"
+    again = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert again.status_code == 409 and len(launches) == 1

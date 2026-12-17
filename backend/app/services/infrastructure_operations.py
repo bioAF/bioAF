@@ -632,6 +632,12 @@ async def finish(operation_id: int, result: OperationResult) -> None:
     """
     waiting = False
     live = _live_children(operation_id)
+    if result.status != "recovery_required" and operation_id in _applies_launched:
+        if await _unrecorded_children(operation_id):
+            # Terraform ran for this operation and its run still reads "applying": the outcome was never
+            # recorded (a failed hook, audit or commit on any path). Recovery settles the run.
+            logger.error("Operation %s: Terraform ran but the run's outcome was not recorded", operation_id)
+            result = OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code)
     _applies_launched.discard(operation_id)
 
     def change(op: InfrastructureOperation, lock_pending: bool) -> None:
@@ -1550,6 +1556,26 @@ def _mark(op: InfrastructureOperation, status: str, message: str, category: str)
     op.finished_at = _now()
     op.exclusive_slot = None
     op.phase = None
+
+
+async def _unrecorded_children(operation_id: int) -> bool:
+    """Whether a Terraform run of this operation is still "applying" as committed."""
+    from app.models.component import TerraformRun
+
+    async with _session_factory()() as session:
+        op = await session.get(InfrastructureOperation, operation_id)
+        if op is None or not op.child_run_ids:
+            return False
+        found = (
+            await session.execute(
+                select(TerraformRun.id).where(
+                    TerraformRun.id.in_(op.child_run_ids),
+                    TerraformRun.status == "applying",
+                    TerraformRun.operation_id == operation_id,
+                )
+            )
+        ).first()
+        return found is not None
 
 
 async def _restore_unstarted_children(session: AsyncSession, op: InfrastructureOperation) -> None:
