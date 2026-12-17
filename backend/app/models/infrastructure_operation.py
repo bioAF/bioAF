@@ -63,6 +63,9 @@ class InfrastructureOperation(Base):
     runner: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     child_run_ids: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     external_builds: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    # Each Terraform process this operation launched ({"run_id", "action", "module"}), committed before the
+    # process starts: the durable record that Terraform may have acted (migration 161).
+    terraform_launches: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     steps: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
     phase: Mapped[str | None] = mapped_column(String(120), nullable=True)
     error_category: Mapped[str | None] = mapped_column(String(48), nullable=True)

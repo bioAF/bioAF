@@ -241,11 +241,18 @@ class TerraformExecutor:
         if (run.module_name or "foundation") == "foundation" and await TerraformExecutor._initialized(session):
             TerraformExecutor._refuse_foundation_recreation(run.plan_json or {})
 
-        # The plan is claimed for this apply in a committed transaction of its own, so no caller's later
-        # rollback can make it usable again once Terraform may have acted (every caller, not only the
-        # apply route). Released below if Terraform never launched.
-        durable_claim = await TerraformExecutor._claim_for_apply(session, run)
-        launched = False
+        # A run some operation already launched Terraform for is never applied again, whatever its row
+        # says now (a caller's rollback can restore "awaiting_confirmation"): the launch record on the
+        # operation is committed before Terraform starts.
+        from app.services.infrastructure_operations import terraform_launched
+
+        if await terraform_launched(session, run.id):
+            raise StateError(f"Run {run_id} was already applied (Terraform ran for it). Plan again to make changes.")
+
+        await TerraformExecutor._join_operation(session, run)
+        run.action = "apply"
+        run.status = "applying"
+        await session.flush()
 
         module_name = run.module_name or "foundation"
         progress = StreamProgress(resources_total=run.resources_planned or 0)
@@ -368,11 +375,10 @@ class TerraformExecutor:
             TerraformExecutor._require_planned_state(run.plan_json, receipt)
             apply_args = TerraformExecutor._saved_plan_apply_args()
 
-            # From here Terraform can act: the operation must never treat this approval as unused again.
-            from app.services.infrastructure_operations import mark_apply_launched
+            # From here Terraform can act: committed on the operation first, or Terraform is not started.
+            from app.services.infrastructure_operations import record_terraform_launch
 
-            mark_apply_launched()
-            launched = True
+            await record_terraform_launch(run_id, "apply", module_name)
             process = await asyncio.create_subprocess_exec(
                 *apply_args,
                 cwd=str(work_dir),
@@ -466,17 +472,6 @@ class TerraformExecutor:
                 await TerraformExecutor._finish_cloud_apply(cloud, session, module_name, config, run.id, False)
         finally:
             with anyio.CancelScope(shield=True):
-                if durable_claim and not launched and interrupted:
-                    # Interrupted before Terraform ran: the run is marked failed as it always was, and
-                    # durably, so no caller's rollback leaves it "applying".
-                    await TerraformExecutor._record_unlaunched_failure(run, RUN_INTERRUPTED_MESSAGE)
-                elif durable_claim and not launched and apply_failed:
-                    # A failure this apply recorded before Terraform ran: durable likewise.
-                    await TerraformExecutor._record_unlaunched_failure(run, run.error_message)
-                elif durable_claim and not launched:
-                    # Setup the caller handles failed before anything ran: the plan is the reviewed one
-                    # still, whatever the caller commits.
-                    await TerraformExecutor._release_claim(run)
                 exit_confirmed = await TerraformExecutor._settle_run(run, process, progress, interrupted)
                 if cleanup is not None:
                     await cleanup()
@@ -769,7 +764,15 @@ class TerraformExecutor:
         await TerraformExecutor._require_storage_identity(session, module_name)
         await TerraformExecutor._recover_stale_runs(session)
 
-        run = await TerraformExecutor._create_destroy_run(session, user_id, module_name)
+        run = TerraformRun(
+            triggered_by_user_id=user_id,
+            action="destroy",
+            module_name=module_name,
+            status="applying",
+        )
+        session.add(run)
+        await session.flush()
+        await TerraformExecutor._join_operation(session, run)
 
         progress = StreamProgress()
         interrupted = False
@@ -824,10 +827,10 @@ class TerraformExecutor:
             await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True, lock_held=True)
             await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
 
-            # From here Terraform can act: an outcome this operation fails to record requires recovery.
-            from app.services.infrastructure_operations import mark_apply_launched
+            # From here Terraform can act: committed on the operation first, or Terraform is not started.
+            from app.services.infrastructure_operations import record_terraform_launch
 
-            mark_apply_launched()
+            await record_terraform_launch(run.id, "destroy", module_name)
             process = await asyncio.create_subprocess_exec(
                 *TerraformExecutor._saved_plan_apply_args(),
                 cwd=str(work_dir),
@@ -1731,226 +1734,6 @@ class TerraformExecutor:
         from app.services.infrastructure_operations import ensure_admitted
 
         await ensure_admitted(session)
-
-    # How long the apply's own claim waits for the run row; a caller holding it falls back to its own
-    # transaction (the plan was created in that transaction and is not committed elsewhere).
-    _CLAIM_LOCK_TIMEOUT = "2s"
-
-    @staticmethod
-    async def _claim_for_apply(session: AsyncSession, run: TerraformRun) -> bool:
-        """Mark ``run`` applying (for the current operation) in a committed transaction of its own.
-
-        Returns True when that claim is durable. A plan another operation holds raises StateError. Only
-        a run that is not committed (the caller created the plan in its own transaction) is claimed in
-        the caller's transaction: a rollback there removes the plan as well. A committed plan is never
-        applied without the durable claim: a row lock held elsewhere is waited for, a bounded number of
-        times, and then the apply is refused. A committed plan the caller itself holds is refused too
-        (its rollback would restore the approval).
-        """
-        from sqlalchemy import and_, false, or_, update
-        from sqlalchemy.exc import DBAPIError
-        from sqlalchemy.orm.attributes import set_committed_value
-
-        from app import database
-        from app.services.infrastructure_operations import current_operation_id
-
-        operation_id = current_operation_id()
-        ours = (
-            and_(TerraformRun.status == "applying", TerraformRun.operation_id == operation_id)
-            if operation_id is not None
-            else false()
-        )
-        values: dict = {"status": "applying", "action": "apply"}
-        if operation_id is not None:
-            values["operation_id"] = operation_id
-
-        async with database.async_session_factory() as own:
-            committed = (
-                await own.execute(select(TerraformRun.status).where(TerraformRun.id == run.id))
-            ).scalar_one_or_none()
-            await own.commit()
-        if committed is None:
-            # Not committed: the caller created it in this transaction, which owns it entirely.
-            await TerraformExecutor._join_operation(session, run)
-            run.action = "apply"
-            run.status = "applying"
-            await session.flush()
-            return False
-        if await TerraformExecutor._caller_holds(session, run.id):
-            raise StateError(
-                f"Run {run.id} has uncommitted changes in this request; commit the plan before applying it"
-            )
-
-        claimed = visible = None
-        for _attempt in range(TerraformExecutor._CLAIM_ATTEMPTS):
-            try:
-                async with database.async_session_factory() as own:
-                    await own.execute(text(f"SET LOCAL lock_timeout = '{TerraformExecutor._CLAIM_LOCK_TIMEOUT}'"))
-                    claimed = (
-                        await own.execute(
-                            update(TerraformRun)
-                            .where(TerraformRun.id == run.id, or_(TerraformRun.status == "awaiting_confirmation", ours))
-                            .values(**values)
-                            .returning(TerraformRun.id)
-                            .execution_options(synchronize_session=False)
-                        )
-                    ).scalar_one_or_none()
-                    if claimed is None:
-                        visible = (
-                            await own.execute(select(TerraformRun.status).where(TerraformRun.id == run.id))
-                        ).scalar_one_or_none()
-                    elif operation_id is not None:
-                        # Listed on its operation in the same commit as the claim: neither exists without
-                        # the other, so recovery and the operation's settlement always see the run.
-                        await TerraformExecutor._attach_in(own, operation_id, run.id)
-                    await own.commit()
-                break
-            except DBAPIError as exc:
-                if getattr(getattr(exc, "orig", None), "sqlstate", None) != "55P03" and "lock timeout" not in str(exc):
-                    raise
-                logger.info("Run %s: its row is locked elsewhere; waiting to claim it", run.id)
-        else:
-            raise StateError(f"Run {run.id} is locked by another request; it was not applied. Try again.")
-        if claimed is None:
-            raise StateError(f"Run {run.id} is not awaiting confirmation (status: {visible})")
-        set_committed_value(run, "status", "applying")
-        set_committed_value(run, "action", "apply")
-        if operation_id is not None:
-            set_committed_value(run, "operation_id", operation_id)
-        return True
-
-    @staticmethod
-    async def _attach_in(own: AsyncSession, operation_id: int, run_id: int) -> None:
-        """Add ``run_id`` to the operation's children inside ``own``'s transaction."""
-        from app.models.infrastructure_operation import InfrastructureOperation
-
-        op = await own.get(InfrastructureOperation, operation_id, with_for_update={"key_share": True})
-        if op is not None and run_id not in (op.child_run_ids or []):
-            op.child_run_ids = [*(op.child_run_ids or []), run_id]
-
-    @staticmethod
-    async def _create_destroy_run(session: AsyncSession, user_id: int, module_name: str) -> TerraformRun:
-        """The destroy's run, created (linked to and listed on its operation) in a committed transaction
-        of its own before Terraform can act, so no caller's rollback can erase the record that recovery
-        and the operation's settlement rely on. When the triggering user is not visible outside the
-        caller's transaction, or the insert cannot proceed, it is created in the caller's as before."""
-        from app import database
-        from app.models.user import User
-        from app.services.infrastructure_operations import current_operation_id
-
-        operation_id = current_operation_id()
-        try:
-            async with database.async_session_factory() as own:
-                if (await own.execute(select(User.id).where(User.id == user_id))).scalar_one_or_none() is not None:
-                    await own.execute(text(f"SET LOCAL lock_timeout = '{TerraformExecutor._CLAIM_LOCK_TIMEOUT}'"))
-                    created = TerraformRun(
-                        triggered_by_user_id=user_id,
-                        action="destroy",
-                        module_name=module_name,
-                        status="applying",
-                        operation_id=operation_id,
-                    )
-                    own.add(created)
-                    await own.flush()
-                    run_id = created.id
-                    if operation_id is not None:
-                        await TerraformExecutor._attach_in(own, operation_id, run_id)
-                    await own.commit()
-                    found = await session.get(TerraformRun, run_id)
-                    if found is not None:
-                        return found
-                else:
-                    await own.commit()
-        except Exception:
-            logger.info("The destroy of %s is recorded in the caller's transaction", module_name, exc_info=True)
-        run = TerraformRun(
-            triggered_by_user_id=user_id,
-            action="destroy",
-            module_name=module_name,
-            status="applying",
-        )
-        session.add(run)
-        await session.flush()
-        await TerraformExecutor._join_operation(session, run)
-        return run
-
-    # Attempts at the durable claim when the row is locked elsewhere (each waits up to the lock timeout).
-    _CLAIM_ATTEMPTS = 5
-
-    @staticmethod
-    async def _caller_holds(session: AsyncSession, run_id: int) -> bool:
-        """Whether the caller's own transaction has written or locked the run row."""
-        held = (
-            await session.execute(
-                text(
-                    "SELECT (xmin = pg_current_xact_id_if_assigned()::xid "
-                    "OR xmax = pg_current_xact_id_if_assigned()::xid) IS TRUE "
-                    "FROM terraform_runs WHERE id = :id"
-                ).bindparams(id=run_id)
-            )
-        ).scalar_one_or_none()
-        return bool(held)
-
-    @staticmethod
-    async def _record_unlaunched_failure(run: TerraformRun, message: str | None) -> None:
-        """Make a failure recorded before Terraform launched durable, whatever the caller then commits."""
-        from sqlalchemy import update
-
-        from app import database
-        from app.services.infrastructure_operations import current_operation_id
-
-        operation_id = current_operation_id()
-        try:
-            async with database.async_session_factory() as own:
-                await own.execute(text(f"SET LOCAL lock_timeout = '{TerraformExecutor._CLAIM_LOCK_TIMEOUT}'"))
-                condition = TerraformRun.operation_id == operation_id if operation_id is not None else True
-                await own.execute(
-                    update(TerraformRun)
-                    .where(TerraformRun.id == run.id, TerraformRun.status == "applying", condition)
-                    .values(
-                        status="failed",
-                        error_message=message,
-                        completed_at=run.completed_at or datetime.now(timezone.utc),
-                    )
-                    .execution_options(synchronize_session=False)
-                )
-                await own.commit()
-        except Exception:
-            logger.warning("Run %s: its failure before launch was not recorded on its own", run.id, exc_info=True)
-
-    @staticmethod
-    async def _release_claim(run: TerraformRun) -> None:
-        """Return this operation's durable claim to "awaiting_confirmation" (Terraform never ran)."""
-        from sqlalchemy import update
-        from sqlalchemy.orm.attributes import set_committed_value
-
-        from app import database
-        from app.services.infrastructure_operations import current_operation_id
-
-        operation_id = current_operation_id()
-        try:
-            async with database.async_session_factory() as own:
-                await own.execute(text(f"SET LOCAL lock_timeout = '{TerraformExecutor._CLAIM_LOCK_TIMEOUT}'"))
-                condition = TerraformRun.operation_id == operation_id if operation_id is not None else True
-                released = (
-                    await own.execute(
-                        update(TerraformRun)
-                        .where(TerraformRun.id == run.id, TerraformRun.status == "applying", condition)
-                        .values(status="awaiting_confirmation", operation_id=None)
-                        .returning(TerraformRun.id)
-                        .execution_options(synchronize_session=False)
-                    )
-                ).scalar_one_or_none()
-                await own.commit()
-        except Exception:
-            logger.warning("Run %s: its unused claim was not released; it is settled as failed", run.id, exc_info=True)
-            return
-        if released is not None:
-            # The caller's copy now matches: nothing it flushes or rolls back changes the released plan.
-            set_committed_value(run, "status", "awaiting_confirmation")
-            set_committed_value(run, "operation_id", None)
-            set_committed_value(run, "error_message", None)
-            set_committed_value(run, "completed_at", None)
 
     @staticmethod
     async def _join_operation(session: AsyncSession, run: TerraformRun) -> None:

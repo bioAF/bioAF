@@ -123,7 +123,7 @@ def _scripted_apply(calls: list[int], outcomes: list[str], gate: asyncio.Event |
         await TerraformExecutor._join_operation(session, row)
         row.status = "applying"
         await session.flush()
-        ops_module.mark_apply_launched()  # where the real executor launches Terraform
+        await ops_module.record_terraform_launch(run_id, "apply", "compute")  # where the executor launches Terraform
         yield TerraformProgressEvent(event_type="progress", message="applying")
         if gate is not None:
             await gate.wait()
@@ -309,7 +309,7 @@ def _after_success(calls: list[int], fault):
         await TerraformExecutor._join_operation(session, row)
         row.status = "applying"
         await session.flush()
-        ops_module.mark_apply_launched()  # where the real executor launches Terraform
+        await ops_module.record_terraform_launch(run_id, "apply", "compute")  # where the executor launches Terraform
         yield TerraformProgressEvent(event_type="progress", message="applying")
         row.status = "completed"
         await session.flush()
@@ -647,56 +647,67 @@ def _real_apply_patches(launches: list):
 
 
 async def test_a_stack_style_caller_whose_transaction_rolls_back_cannot_reuse_the_plan(
-    client, admin_token, session, db_engine
+    client, admin_token, admin_user, session, db_engine
 ):
-    """The executor claims the plan in a committed transaction of its own before Terraform runs."""
-    run_id, user_id = await _real_plan(session)
-    launches: list = []
-    p = _real_apply_patches(launches)
-    with p[0], p[1], p[2]:
-        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
-            pass
-    assert len(launches) == 1
-    # The caller then fails to record anything (a failed hook, audit or commit): its work is rolled back.
-    await session.rollback()
+    """The launch is committed on the operation before Terraform starts; a caller's rollback cannot undo it."""
+    from app.services import infrastructure_operations as ops
 
-    status, _ = await _run_and_link(db_engine, run_id)
-    assert status == "applying"
+    run_id, user_id = await _real_plan(session)
+    op_id, _ = await ops.accept(
+        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
+    )
+    launches: list = []
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def body(handle):
+        p = _real_apply_patches(launches)
+        async with factory() as bg:
+            with p[0], p[1], p[2]:
+                async for _ in TerraformExecutor.run_apply(session=bg, run_id=run_id, user_id=user_id):
+                    pass
+            await bg.rollback()  # a failed hook, audit or commit: none of the caller's work is kept
+        return ops.failed("could not record")
+
+    await ops.run_operation(op_id, body)
+    assert len(launches) == 1
+    # The run row went back with the rollback; the operation's launch record did not.
+    assert (await _run_and_link(db_engine, run_id))[0] == "awaiting_confirmation"
+    row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
+    assert (row.status, row.exclusive_slot, row.error_category) == ("recovery_required", 1, "outcome_not_saved")
     again = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
-    assert again.status_code == 409
-    assert len(launches) == 1
+    assert again.status_code == 409 and len(launches) == 1
+    assert (await _recover(client, admin_token, op_id)).status_code == 200
+    assert (await _run_and_link(db_engine, run_id))[0] == "failed"  # recovery settles the run
+    after = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert after.status_code == 409 and len(launches) == 1
 
 
-async def test_an_interruption_before_terraform_launches_is_failed_whatever_the_caller_does(session, db_engine):
-    """As before this release, the run is marked failed (never reusable); now durably."""
-    run_id, user_id = await _real_plan(session)
-    launches: list = []
-    p = _real_apply_patches(launches)
-    with p[0], p[1], p[2]:
-        events = TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id)
-        first = await events.__anext__()
-        assert first.event_type == "planned_resources"  # before the apply subprocess
-        await events.aclose()
-    await session.rollback()
-    assert launches == []
-    assert (await _run_and_link(db_engine, run_id))[0] == "failed"
-
-
-async def test_a_plan_another_operation_holds_is_refused_by_the_executor(session, db_engine):
-    from sqlalchemy import update
-
-    from app.exceptions import StateError
-    from app.models.component import TerraformRun
+async def test_an_interruption_before_terraform_launches_records_no_launch(admin_user, session, db_engine):
+    """Nothing ran: no launch is recorded, and a caller that rolls back keeps the reviewed plan."""
+    from app.services import infrastructure_operations as ops
 
     run_id, user_id = await _real_plan(session)
-    await session.execute(update(TerraformRun).where(TerraformRun.id == run_id).values(status="applying"))
-    await session.commit()
+    op_id, _ = await ops.accept(
+        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
+    )
     launches: list = []
-    p = _real_apply_patches(launches)
-    with p[0], p[1], p[2], pytest.raises(StateError):
-        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
-            pass
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def body(handle):
+        p = _real_apply_patches(launches)
+        async with factory() as bg:
+            with p[0], p[1], p[2]:
+                events = TerraformExecutor.run_apply(session=bg, run_id=run_id, user_id=user_id)
+                assert (await events.__anext__()).event_type == "planned_resources"  # before the subprocess
+                await events.aclose()
+            await bg.rollback()
+        return ops.OperationResult("interrupted", "closed", "interrupted")
+
+    await ops.run_operation(op_id, body)
     assert launches == []
+    assert (await _run_and_link(db_engine, run_id))[0] == "awaiting_confirmation"
+    row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
+    assert (row.status, row.exclusive_slot) == ("interrupted", None)
 
 
 async def _stream_with(settle, events_list, terminal):
@@ -787,86 +798,38 @@ async def test_an_interruption_that_cannot_be_recorded_requires_recovery():
 # --- Review of 2148ec2f -----------------------------------------------------------------------------
 
 
-async def _hold_row(db_engine, run_id, seconds, holding: asyncio.Event):
-    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
-    async with factory() as other:
-        await other.execute(text("SELECT id FROM terraform_runs WHERE id = :i FOR UPDATE"), {"i": run_id})
-        holding.set()
-        await asyncio.sleep(seconds)
-        await other.commit()
-
-
-async def test_a_plan_locked_elsewhere_past_the_timeout_is_still_claimed_durably(
-    client, admin_token, session, db_engine, monkeypatch
-):
-    """Finding 1: a lock timeout is not evidence that the caller holds the row; the claim waits."""
-    monkeypatch.setattr(TerraformExecutor, "_CLAIM_LOCK_TIMEOUT", "200ms")
-    run_id, user_id = await _real_plan(session)
-    holding = asyncio.Event()
-    holder = asyncio.create_task(_hold_row(db_engine, run_id, 0.5, holding))
-    await asyncio.wait_for(holding.wait(), timeout=10)
-    launches: list = []
-    p = _real_apply_patches(launches)
-    with p[0], p[1], p[2]:
-        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
-            pass
-    await holder
-    await session.rollback()  # the caller then fails to record anything
-    assert (await _run_and_link(db_engine, run_id))[0] == "applying"
-    again = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
-    assert again.status_code == 409 and len(launches) == 1
-
-
-async def test_a_plan_locked_elsewhere_throughout_is_refused_without_launching(session, db_engine, monkeypatch):
-    from app.exceptions import StateError
-
-    monkeypatch.setattr(TerraformExecutor, "_CLAIM_LOCK_TIMEOUT", "100ms")
-    monkeypatch.setattr(TerraformExecutor, "_CLAIM_ATTEMPTS", 2)
-    run_id, user_id = await _real_plan(session)
-    holding = asyncio.Event()
-    holder = asyncio.create_task(_hold_row(db_engine, run_id, 2.0, holding))
-    await asyncio.wait_for(holding.wait(), timeout=10)
-    launches: list = []
-    p = _real_apply_patches(launches)
-    with p[0], p[1], p[2], pytest.raises(StateError):
-        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
-            pass
-    await holder
-    assert launches == []
-    assert (await _run_and_link(db_engine, run_id))[0] == "awaiting_confirmation"
-
-
-async def test_a_committed_plan_the_caller_holds_is_refused(session, db_engine):
-    from app.exceptions import StateError
-
-    run_id, user_id = await _real_plan(session)
-    await session.execute(text("SELECT id FROM terraform_runs WHERE id = :i FOR UPDATE"), {"i": run_id})
-    launches: list = []
-    p = _real_apply_patches(launches)
-    with p[0], p[1], p[2], pytest.raises(StateError):
-        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
-            pass
-    assert launches == []
-    await session.rollback()
-
-
-async def test_a_failure_before_launch_stays_recorded_whatever_the_caller_does(session, db_engine):
+async def test_a_failure_before_launch_records_no_launch(admin_user, session, db_engine):
     from unittest.mock import patch
 
+    from app.services import infrastructure_operations as ops
     from tests.test_terraform_executor import _mock_async_process, _mock_subprocess_run, _patch_work_dir
     from tests.support.terraform_cli import terraform_cli
 
     run_id, user_id = await _real_plan(session)
-    proc = _mock_async_process("", returncode=1, stderr="Error")
-    # `terraform show` prints nothing: the executor refuses before launching the apply.
-    with patch("asyncio.create_subprocess_exec", return_value=proc) as launch:
-        with terraform_cli(return_value=_mock_subprocess_run("")):
-            with _patch_work_dir():
-                async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
-                    pass
-    assert launch.call_count == 0
-    await session.rollback()
+    op_id, _ = await ops.accept(
+        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
+    )
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    calls: list = []
+
+    async def body(handle):
+        proc = _mock_async_process("", returncode=1, stderr="Error")
+        async with factory() as bg:
+            # `terraform show` prints nothing: the executor refuses before launching the apply.
+            with patch("asyncio.create_subprocess_exec", return_value=proc) as launch:
+                with terraform_cli(return_value=_mock_subprocess_run("")):
+                    with _patch_work_dir():
+                        async for _ in TerraformExecutor.run_apply(session=bg, run_id=run_id, user_id=user_id):
+                            pass
+            calls.append(launch.call_count)
+            await bg.commit()
+        return ops.failed("apply failed")
+
+    await ops.run_operation(op_id, body)
+    assert calls == [0]
     assert (await _run_and_link(db_engine, run_id))[0] == "failed"
+    row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
+    assert (row.status, row.exclusive_slot) == ("failed", None)  # no launch, so no recovery needed
 
 
 async def test_a_background_operation_that_fails_after_terraform_ran_requires_recovery(
@@ -906,13 +869,8 @@ async def test_a_background_operation_that_fails_after_terraform_ran_requires_re
 
 @pytest.mark.parametrize(
     "where, fault",
-    [
-        ("attach", RuntimeError("database error")),
-        ("attach", asyncio.CancelledError()),
-        ("after claim", RuntimeError("database error")),
-        ("after claim", asyncio.CancelledError()),
-    ],
-    ids=["attach error", "attach cancelled", "post-claim error", "post-claim cancelled"],
+    [("after claim", RuntimeError("database error")), ("after claim", asyncio.CancelledError())],
+    ids=["post-claim error", "post-claim cancelled"],
 )
 async def test_an_operation_stopped_before_terraform_launches_leaves_the_plan_ready(
     client, admin_token, admin_user, session, db_engine, monkeypatch, where, fault
@@ -927,11 +885,8 @@ async def test_an_operation_stopped_before_terraform_launches_leaves_the_plan_re
     )
     launches: list = []
     factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
-    real_attach, real_progress = TerraformExecutor._attach_in, tx.StreamProgress
-    if where == "attach":
-        monkeypatch.setattr(TerraformExecutor, "_attach_in", AsyncMock(side_effect=fault))
-    else:
-        monkeypatch.setattr(tx, "StreamProgress", MagicMock(side_effect=fault))
+    real_progress = tx.StreamProgress
+    monkeypatch.setattr(tx, "StreamProgress", MagicMock(side_effect=fault))
 
     async def body(handle):
         p = _real_apply_patches(launches)
@@ -952,7 +907,6 @@ async def test_an_operation_stopped_before_terraform_launches_leaves_the_plan_re
     assert await _run_and_link(db_engine, run_id) == ("awaiting_confirmation", None)
 
     # Only the injected fault is removed; the simulated CLI stays for the retry.
-    monkeypatch.setattr(TerraformExecutor, "_attach_in", real_attach)
     monkeypatch.setattr(tx, "StreamProgress", real_progress)
     p = _real_apply_patches(launches)
     with p[0], p[1], p[2]:
@@ -962,42 +916,6 @@ async def test_an_operation_stopped_before_terraform_launches_leaves_the_plan_re
     assert len(launches) == 1
     status, _ = await _run_and_link(db_engine, run_id)
     assert status == "completed"
-
-
-async def test_the_claim_and_the_operation_child_commit_together(admin_user, session, db_engine):
-    from app.services import infrastructure_operations as ops
-
-    run_id, user_id = await _real_plan(session)
-    op_id, _ = await ops.accept(
-        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
-    )
-    seen: list = []
-    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
-
-    async def body(handle):
-        p = _real_apply_patches([])
-        async with factory() as bg:
-            with p[0], p[1], p[2]:
-                events = TerraformExecutor.run_apply(session=bg, run_id=run_id, user_id=user_id)
-                await events.__anext__()  # the claim has committed
-                async with factory() as other:
-                    seen.append(
-                        (
-                            await other.execute(
-                                text(
-                                    "SELECT r.status, o.child_run_ids FROM terraform_runs r, infrastructure_operations o "
-                                    "WHERE r.id = :r AND o.id = :o"
-                                ),
-                                {"r": run_id, "o": op_id},
-                            )
-                        ).one()
-                    )
-                await events.aclose()
-        return ops.succeeded("done")
-
-    await ops.run_operation(op_id, body)
-    status, children = seen[0]
-    assert status == "applying" and run_id in (children or [])
 
 
 async def test_a_teardown_whose_completion_is_not_recorded_never_becomes_an_approval(
@@ -1045,10 +963,10 @@ async def test_a_teardown_whose_completion_is_not_recorded_never_becomes_an_appr
     assert (await _run_and_link(db_engine, destroyed[0]))[0] == "failed"
 
 
-async def test_a_teardown_whose_caller_records_nothing_keeps_its_run_and_requires_recovery(
+async def test_a_teardown_whose_caller_records_nothing_requires_recovery(
     client, admin_token, admin_user, session, db_engine
 ):
-    """Review of teardown recovery: the destroy run is committed before Terraform acts."""
+    """Review of teardown recovery: the run row goes with the rollback; the operation's launch record does not."""
     import json as _json
 
     from app.services import infrastructure_operations as ops
@@ -1077,27 +995,26 @@ async def test_a_teardown_whose_caller_records_nothing_keeps_its_run_and_require
 
     await ops.run_operation(op_id, body)
     async with factory() as other:
-        runs = (
-            await other.execute(text("SELECT id, status, operation_id FROM terraform_runs WHERE action = 'destroy'"))
-        ).all()
-    assert len(runs) == 1 and (runs[0].status, runs[0].operation_id) == ("applying", op_id)
+        launches = (
+            await other.execute(
+                text("SELECT terraform_launches FROM infrastructure_operations WHERE id = :o"), {"o": op_id}
+            )
+        ).scalar_one()
+    assert [(entry["action"], entry["module"]) for entry in launches] == [("destroy", "compute")]
     row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
-    assert (row.status, row.exclusive_slot) == ("recovery_required", 1)
-
+    assert (row.status, row.exclusive_slot, row.error_category) == ("recovery_required", 1, "outcome_not_saved")
     # Exclusion is held: another teardown (any infrastructure action) cannot start meanwhile.
     with pytest.raises(ops.InfrastructureBusyError):
         await ops.accept(
             action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
         )
     assert (await _recover(client, admin_token, op_id)).status_code == 200
-    async with factory() as other:
-        status = (
-            await other.execute(text("SELECT status FROM terraform_runs WHERE id = :i"), {"i": runs[0].id})
-        ).scalar()
-    assert status == "failed"
+    assert [r for r in await _op_rows(db_engine) if r.id == op_id][0].exclusive_slot is None
 
 
-async def test_a_teardown_that_fails_before_terraform_launches_ends_failed(admin_user, session, db_engine):
+async def test_a_teardown_that_fails_before_terraform_launches_needs_no_recovery(admin_user, session, db_engine):
+    from unittest.mock import patch
+
     from app.services import infrastructure_operations as ops
     from tests.test_terraform_operations import _seed
 
@@ -1110,9 +1027,6 @@ async def test_a_teardown_that_fails_before_terraform_launches_ends_failed(admin
 
     async def body(handle):
         async with factory() as bg:
-            # Provider setup fails before anything runs; the caller then rolls back.
-            from unittest.mock import patch
-
             with patch.object(
                 TerraformExecutor, "_resolve_cloud_and_config", AsyncMock(side_effect=RuntimeError("setup"))
             ):
@@ -1123,10 +1037,131 @@ async def test_a_teardown_that_fails_before_terraform_launches_ends_failed(admin
         return ops.failed("setup failed")
 
     await ops.run_operation(op_id, body)
-    async with factory() as other:
-        statuses = (
-            (await other.execute(text("SELECT status FROM terraform_runs WHERE action = 'destroy'"))).scalars().all()
-        )
-    assert statuses == ["failed"]
     row = [r for r in await _op_rows(db_engine) if r.id == op_id][0]
+    assert (row.status, row.exclusive_slot) == ("failed", None)
+    async with factory() as other:
+        launches = (
+            await other.execute(
+                text("SELECT terraform_launches FROM infrastructure_operations WHERE id = :o"), {"o": op_id}
+            )
+        ).scalar_one()
+    assert launches == []
+
+
+async def test_a_launched_plan_restored_by_a_rollback_is_refused_by_the_route_and_the_executor(
+    client, admin_token, admin_user, session, db_engine
+):
+    """The launch record, not the run row, decides: even an "awaiting_confirmation" row is refused."""
+    from sqlalchemy import update
+
+    from app.exceptions import StateError
+    from app.models.component import TerraformRun
+    from app.services import infrastructure_operations as ops
+
+    run_id, user_id = await _real_plan(session)
+    op_id, _ = await ops.accept(
+        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
+    )
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as s:
+        await s.execute(
+            update(ops.InfrastructureOperation)
+            .where(ops.InfrastructureOperation.id == op_id)
+            .values(
+                terraform_launches=[{"run_id": run_id, "action": "apply", "module": "compute"}],
+                status="failed",
+                exclusive_slot=None,
+            )
+        )
+        await s.execute(update(TerraformRun).where(TerraformRun.id == run_id).values(status="awaiting_confirmation"))
+        await s.commit()
+
+    route = await client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token))
+    assert route.status_code == 409 and "already applied" in route.text
+    launches: list = []
+    p = _real_apply_patches(launches)
+    with p[0], p[1], p[2], pytest.raises(StateError):
+        async for _ in TerraformExecutor.run_apply(session=session, run_id=run_id, user_id=user_id):
+            pass
+    assert launches == []
+
+
+async def test_status_polling_answers_while_a_teardown_runs_beside_a_plan_awaiting_approval(
+    client, admin_token, admin_user, session, db_engine
+):
+    """Review of d2abb809, finding 1."""
+    import json as _json
+
+    from app.services import infrastructure_operations as ops
+    from tests.test_terraform_operations import _hook, _process, _terraform
+
+    await _plan(session, admin_user)  # a plan awaiting confirmation
+    from tests.test_terraform_operations import _seed
+
+    user_id = await _seed(session)
+    await session.commit()
+    op_id, _ = await ops.accept(
+        action="terraform_apply", principal=ops.Principal(user_id=admin_user.id), idempotency_key=None, inputs={}
+    )
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    polls: list[int] = []
+
+    async def body(handle):
+        process = _process(
+            [
+                _json.dumps({"type": "planned_change", "@message": "will destroy a.one"}),
+                _hook("apply_complete", "a.one"),
+            ]
+        )
+        async with factory() as bg:
+            with _terraform(process):
+                async for _ in TerraformExecutor.run_destroy(bg, user_id, "compute"):
+                    polls.append(
+                        (
+                            await client.get("/api/v1/infrastructure/terraform/status", headers=_auth(admin_token))
+                        ).status_code
+                    )
+                    await bg.commit()  # progress committed, as the background worker does
+            await bg.commit()
+        return ops.succeeded("torn down")
+
+    await ops.run_operation(op_id, body)
+    final = await client.get("/api/v1/infrastructure/terraform/status", headers=_auth(admin_token))
+    assert polls and set(polls) == {200} and final.status_code == 200
+
+
+async def test_an_unused_claim_is_released_even_while_another_session_holds_the_run(
+    client, admin_token, admin_user, session, db_engine, monkeypatch
+):
+    """Review of d2abb809, finding 3: the release waits for the lock instead of skipping the run."""
+    from app.exceptions import StateError
+
+    run_id = await _plan(session, admin_user)
+    factory = async_sessionmaker(db_engine, class_=AsyncSession, expire_on_commit=False)
+    holding, release = asyncio.Event(), asyncio.Event()
+
+    async def holder():
+        async with factory() as other:
+            await other.execute(text("SELECT id FROM terraform_runs WHERE id = :i FOR UPDATE"), {"i": run_id})
+            holding.set()
+            await release.wait()
+            await other.rollback()
+
+    async def refuses_before_launch(session, run_id, user_id):
+        task = asyncio.create_task(holder())
+        await holding.wait()
+        asyncio.get_running_loop().call_later(0.5, release.set)
+        try:
+            raise StateError("refused before Terraform ran")
+        finally:
+            del task
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(TerraformExecutor, "run_apply", staticmethod(refuses_before_launch))
+    response = await asyncio.wait_for(
+        client.post(f"/api/v1/infrastructure/terraform/apply/{run_id}", headers=_auth(admin_token)), timeout=20
+    )
+    assert _events(response.text)[-1] == "apply_error"
+    assert await _run_and_link(db_engine, run_id) == ("awaiting_confirmation", None)
+    row = (await _op_rows(db_engine))[0]
     assert row.exclusive_slot is None

@@ -42,14 +42,14 @@
 ### Operations
 
 - A reviewed Terraform plan is applied at most once, by any route (the apply button, stack
-  deployment, background cluster changes): bioAF records that the plan is taken before Terraform
-  starts, so a second submission is refused, and once Terraform may have acted the plan can never be
-  applied again, even if bioAF then fails to record the result. Such an operation waits for an
-  administrator to mark it recovered instead of ending as failed, and recovery settles the run. A
-  plan another request is still holding is refused rather than applied without that record. A
+  deployment, background cluster changes): before Terraform starts, its operation records that it
+  launched Terraform for that plan, so the plan is refused afterwards whatever else fails. If bioAF
+  then cannot record the result (of an apply or a teardown), the operation waits for an administrator
+  to mark it recovered instead of ending as failed, and keeps other infrastructure changes waiting. A
   request that ends before Terraform starts releases its operation and leaves the plan ready to
-  apply. Applying no longer hangs after Terraform finishes. Database migration 159 changes how the
-  one-operation-at-a-time rule is enforced; the rule itself is unchanged, and the migration can be
+  apply. Applying no longer hangs after Terraform finishes, and status polling no longer fails while
+  a teardown runs beside a plan awaiting approval. Database migrations 159 (how the
+  one-operation-at-a-time rule is enforced; the rule is unchanged) and 161 (the launch record) can be
   downgraded.
 - New operator guide: `docs/operations/pipeline-diagnostics.md` (what is kept and where, missing
   versus denied, access, upgrade and rollback, File moves and cleanup).

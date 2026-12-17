@@ -101,22 +101,46 @@ def _register_task(operation_id: int) -> None:
         _op_tasks[operation_id] = task
 
 
-# Operations whose Terraform apply process this process launched: Terraform may have acted for them.
-# Held for the operation's whole settlement (every callback reads the same answer) and dropped when
-# the operation finishes.
+# Operations whose Terraform process this process launched (mirrors the durable record below for the
+# request that is settling it now); dropped when the operation finishes.
 _applies_launched: set[int] = set()
 
 
-def mark_apply_launched() -> None:
-    """Record, for the operation running now, that its Terraform apply process is being launched."""
+async def record_terraform_launch(run_id: int, action: str, module: str) -> None:
+    """Commit, on the operation running now, that it is launching Terraform for ``run_id``.
+
+    Called immediately before the process starts; if it cannot be recorded it raises and Terraform is
+    not started. The record is what makes the launch durable whatever the caller's own transaction does
+    afterwards: the run is never applied again, and an operation whose launch has no recorded outcome
+    requires recovery.
+    """
     operation_id = current_operation_id()
-    if operation_id is not None:
-        _applies_launched.add(operation_id)
+    if operation_id is None:
+        return
+    entry = {"run_id": run_id, "action": action, "module": module}
+
+    def change(op: InfrastructureOperation) -> None:
+        op.terraform_launches = [*(op.terraform_launches or []), entry]
+
+    await OperationHandle(operation_id)._update(change)
+    _applies_launched.add(operation_id)
 
 
 def apply_launched(operation_id: int) -> bool:
-    """Whether this operation launched a Terraform apply process (not consumed by reading)."""
+    """Whether this operation launched Terraform in this process (not consumed by reading)."""
     return operation_id in _applies_launched
+
+
+async def terraform_launched(session: AsyncSession, run_id: int) -> bool:
+    """Whether any operation has launched Terraform for ``run_id`` (as committed)."""
+    found = (
+        await session.execute(
+            select(InfrastructureOperation.id)
+            .where(InfrastructureOperation.terraform_launches.contains([{"run_id": run_id}]))
+            .limit(1)
+        )
+    ).first()
+    return found is not None
 
 
 def _unregister_task(operation_id: int) -> None:
@@ -632,16 +656,11 @@ async def finish(operation_id: int, result: OperationResult) -> None:
     """
     waiting = False
     live = _live_children(operation_id)
-    if operation_id not in _applies_launched:
-        # This operation never launched Terraform: a plan it still holds as "applying" (it was
-        # interrupted between claiming the plan and starting) is the reviewed plan still.
-        await _release_unlaunched_children(operation_id)
-    elif result.status != "recovery_required":
-        if await _unrecorded_children(operation_id):
-            # Terraform ran for this operation and its run still reads "applying": the outcome was never
-            # recorded (a failed hook, audit or commit on any path). Recovery settles the run.
-            logger.error("Operation %s: Terraform ran but the run's outcome was not recorded", operation_id)
-            result = OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code)
+    if result.status != "recovery_required" and await _launch_outcome_missing(operation_id):
+        # Terraform ran for this operation and the run's outcome was never recorded (a failed hook, audit
+        # or commit on any path, or a run record that was rolled back). Recovery settles it.
+        logger.error("Operation %s: Terraform ran but its outcome was not recorded", operation_id)
+        result = OperationResult("recovery_required", OUTCOME_NOT_SAVED_MESSAGE, OutcomeNotSaved.code)
     _applies_launched.discard(operation_id)
 
     def change(op: InfrastructureOperation, lock_pending: bool) -> None:
@@ -1562,70 +1581,20 @@ def _mark(op: InfrastructureOperation, status: str, message: str, category: str)
     op.phase = None
 
 
-async def _release_unlaunched_children(operation_id: int) -> None:
-    """Settle runs this operation claimed or started but never launched Terraform for.
-
-    A plan claimed for an apply returns to "awaiting_confirmation"; a destroy that never launched
-    destroyed nothing and ends failed. A run another transaction still holds (its request is settling
-    it now) is skipped, never waited for: that request settles it itself.
-    """
-    from sqlalchemy import update
-
-    from app.models.component import TerraformRun
-    from app.services.terraform_executor import RUN_INTERRUPTED_MESSAGE
-
-    try:
-        async with _session_factory()() as session:
-            op = await session.get(InfrastructureOperation, operation_id)
-            if op is None or not op.child_run_ids:
-                await session.commit()
-                return
-            free = (
-                select(TerraformRun.id)
-                .where(
-                    TerraformRun.id.in_(op.child_run_ids),
-                    TerraformRun.status == "applying",
-                    TerraformRun.operation_id == operation_id,
-                )
-                .with_for_update(skip_locked=True)
-            )
-            ids = list((await session.execute(free)).scalars())
-            if ids:
-                await session.execute(
-                    update(TerraformRun)
-                    .where(TerraformRun.id.in_(ids), TerraformRun.action.in_(("plan", "apply")))
-                    .values(status="awaiting_confirmation", operation_id=None)
-                    .execution_options(synchronize_session=False)
-                )
-                await session.execute(
-                    update(TerraformRun)
-                    .where(TerraformRun.id.in_(ids), TerraformRun.action == "destroy")
-                    .values(status="failed", error_message=RUN_INTERRUPTED_MESSAGE, completed_at=_now())
-                    .execution_options(synchronize_session=False)
-                )
-            await session.commit()
-    except Exception:
-        logger.warning("Operation %s: an unused run claim was not settled", operation_id, exc_info=True)
-
-
-async def _unrecorded_children(operation_id: int) -> bool:
-    """Whether a Terraform run of this operation is still "applying" as committed."""
+async def _launch_outcome_missing(operation_id: int) -> bool:
+    """Whether a Terraform launch this operation recorded has no committed outcome on its run."""
     from app.models.component import TerraformRun
 
     async with _session_factory()() as session:
         op = await session.get(InfrastructureOperation, operation_id)
-        if op is None or not op.child_run_ids:
-            return False
-        found = (
-            await session.execute(
-                select(TerraformRun.id).where(
-                    TerraformRun.id.in_(op.child_run_ids),
-                    TerraformRun.status == "applying",
-                    TerraformRun.operation_id == operation_id,
-                )
-            )
-        ).first()
-        return found is not None
+        launches = list(op.terraform_launches or []) if op is not None else []
+        for launch in launches:
+            status = (
+                await session.execute(select(TerraformRun.status).where(TerraformRun.id == launch.get("run_id")))
+            ).scalar_one_or_none()
+            if status not in ("completed", "failed"):
+                return True
+        return False
 
 
 async def _restore_unstarted_children(session: AsyncSession, op: InfrastructureOperation) -> None:

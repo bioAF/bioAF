@@ -259,6 +259,9 @@ async def apply_plan(
             status_code=409,
             detail=f"Run {run_id} is not awaiting confirmation (status: {run.status})",
         )
+    if await ops.terraform_launched(session, run_id):
+        # Terraform already ran for this plan (its result may have been lost): never again.
+        raise HTTPException(status_code=409, detail=f"Run {run_id} was already applied; plan again to make changes")
 
     op_id = await _accept(current_user, "terraform_apply", inputs={"run_id": run_id})
     # Claim the reviewed plan for this operation and commit it before Terraform can act. Another
@@ -464,7 +467,12 @@ async def get_terraform_status(
 
     # Check for an active run (a plan awaiting confirmation still blocks new runs)
     active_result = await session.execute(
-        select(TerraformRun).where(TerraformRun.status.in_(["planning", "applying", "awaiting_confirmation"]))
+        select(TerraformRun)
+        .where(TerraformRun.status.in_(["planning", "applying", "awaiting_confirmation"]))
+        # The newest when more than one is active (a teardown starting while a plan awaits approval):
+        # polling reports, it never fails.
+        .order_by(TerraformRun.id.desc())
+        .limit(1)
     )
     active_run = active_result.scalar_one_or_none()
 
