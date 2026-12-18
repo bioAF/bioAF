@@ -546,3 +546,28 @@ async def test_two_workers_on_one_study_launch_one_execution(session, admin_user
     async with factory() as db:
         row = await db.get(ValidationStudy, study.id)
         assert row.evidence_json["level3_run_session_id"] == launches[0]
+
+
+async def test_the_instance_a_deploy_reports_is_recorded_when_the_first_lookup_failed(session, world):
+    """Seventh review: the publish-time lookup failed, the create succeeded, and its instance was discarded,
+    so a later teardown refused the viewer's load balancer."""
+    from app.adapters.models import CellxgeneInstance, ServiceState
+
+    fake = world["fake"]
+
+    async def unreadable():
+        return None
+
+    async def deploy(publication_id, storage_uri, dataset_name, *, workload=None):
+        fake.deployed.append(workload)
+        return CellxgeneInstance(
+            publication_id=publication_id,
+            status=ServiceState.STARTING,
+            provider_details={"deployment_uid": "dep", "service_uid": "svc", "cluster_instance": "instance-a"},
+        )
+
+    fake.workload_cluster_instance = unreadable
+    fake.deploy = deploy
+    pub_id = await _publish(session, world)
+    _, [r] = await _state(world, pub_id)
+    assert r.cluster_instance == "instance-a"
