@@ -1,0 +1,283 @@
+"""Which cloud identity a notebook or cellxgene pod runs as.
+
+On EKS a pod whose service account lacks its IRSA role falls back to the node's instance role, so the
+runner binding is confirmed before anything is created, as compute already does (step 08): the
+account is created when a pre-existing namespace lacks it, a stale binding is corrected, and a missing,
+conflicting, unreadable or uncorrectable binding fails the launch through its existing error path
+with nothing created. GKE keeps its current behavior (annotation patched, a failure logged).
+"""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from kubernetes.client.rest import ApiException
+
+from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+from app.adapters.kubernetes.service_account import ServiceAccountBindingError
+from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider
+from app.adapters.pod_identity.gcp import GkePodIdentityProvider
+from app.settings_contract import ComputeMode
+
+ROLE = "arn:aws:iam::123456789012:role/bioaf-notebook-runner"
+OTHER = "arn:aws:iam::123456789012:role/bioaf-somebody-else"
+IRSA = "eks.amazonaws.com/role-arn"
+WI = "iam.gke.io/gcp-service-account"
+
+
+def _backend(cluster_backend: str):
+    def backend_for(seam: str) -> str:
+        if seam == "cluster_auth":
+            return cluster_backend
+        from app.platform.cloud_provider import POLICY
+
+        return POLICY["aws" if cluster_backend == "eks" else "gcp"][seam]
+
+    return backend_for
+
+
+class FakeCore:
+    """A namespace's service accounts plus every create call, with optional denials."""
+
+    def __init__(self, *, namespace_exists=True, accounts=None, deny_patch=False, deny_read=False):
+        self.namespace_exists = namespace_exists
+        self.accounts: dict[str, dict] = dict(accounts or {})
+        self.deny_patch = deny_patch
+        self.deny_read = deny_read
+        self.created: list[str] = []
+        self.secrets: dict[str, object] = {}
+
+    def read_namespace(self, name):
+        if not self.namespace_exists:
+            raise ApiException(status=404)
+        return SimpleNamespace(metadata=SimpleNamespace(name=name))
+
+    def create_namespace(self, body):
+        self.namespace_exists = True
+        self.created.append("namespace")
+
+    def read_namespaced_service_account(self, name, namespace):
+        if self.deny_read:
+            raise ApiException(status=403)
+        if name not in self.accounts:
+            raise ApiException(status=404)
+        return SimpleNamespace(metadata=SimpleNamespace(annotations=dict(self.accounts[name])))
+
+    def create_namespaced_service_account(self, namespace, body):
+        name = body.metadata.name
+        self.accounts[name] = dict(body.metadata.annotations or {})
+        self.created.append(f"serviceaccount/{name}")
+
+    def patch_namespaced_service_account(self, name, namespace, body):
+        if self.deny_patch:
+            raise ApiException(status=403)
+        self.accounts[name].update(body["metadata"]["annotations"])
+
+    def read_namespaced_secret(self, name, namespace):
+        if name not in self.secrets:
+            raise ApiException(status=404)
+        return self.secrets[name]
+
+    def create_namespaced_secret(self, namespace, body):
+        name = body["metadata"]["name"] if isinstance(body, dict) else body.metadata.name
+        self.secrets[name] = body
+        self.created.append(f"secret/{name}")
+
+    def replace_namespaced_secret(self, name, namespace, body):
+        self.secrets[name] = body
+
+    def create_namespaced_pod(self, namespace, body):
+        self.created.append("pod")
+        return SimpleNamespace(metadata=SimpleNamespace(uid="pod-uid", name=body["metadata"]["name"]))
+
+    def create_namespaced_service(self, namespace, body):
+        self.created.append("service")
+        return SimpleNamespace(metadata=SimpleNamespace(uid="svc-uid"))
+
+    def __getattr__(self, name):  # any other call the launch makes
+        return MagicMock(name=name)
+
+
+def _workloads(core: FakeCore) -> list[str]:
+    return [c for c in core.created if c in ("pod", "service") or c.startswith("secret/bioaf-notebook")]
+
+
+def _notebook(mode_adapter_factory, cluster_backend: str, config: dict | None = None):
+    provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
+    provider._api_client = MagicMock()
+    provider._client_created_at = time.monotonic()
+    provider._namespace_ready = False
+    provider._cluster_config = dict(config or {})
+    provider._pod_identity_provider = (
+        EksIrsaPodIdentityProvider() if cluster_backend == "eks" else GkePodIdentityProvider()
+    )
+    provider._poll_session_ready = AsyncMock()
+    return provider
+
+
+def _spec(identity: str | None) -> dict:
+    spec = {"session_type": "jupyter", "session_id": 42, "user_id": 7, "organization_id": 1, "cpu_cores": 1}
+    spec["memory_gb"] = 2
+    if identity is not None:
+        spec["notebook_runner_sa_email"] = identity
+    return spec
+
+
+async def _launch(provider, core: FakeCore, cluster_backend: str, spec: dict):
+    with (
+        patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)),
+        patch.object(provider, "_get_k8s_core_client", return_value=core),
+        patch.object(provider, "_get_k8s_rbac_client", return_value=MagicMock()),
+        patch.object(provider, "_get_api_client_async", AsyncMock()),
+    ):
+        return await provider._k8s_launch_session(spec)
+
+
+# -- notebooks ------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_eks_notebook_creates_the_missing_runner_account_in_an_existing_namespace(mode_adapter_factory):
+    core = FakeCore(namespace_exists=True, accounts={})
+    provider = _notebook(mode_adapter_factory, "eks")
+    await _launch(provider, core, "eks", _spec(ROLE))
+    assert core.accounts["bioaf-notebook-runner"][IRSA] == ROLE
+    assert "pod" in core.created
+
+
+@pytest.mark.asyncio
+async def test_eks_notebook_corrects_a_stale_binding_before_launch(mode_adapter_factory):
+    core = FakeCore(accounts={"bioaf-notebook-runner": {IRSA: OTHER}})
+    provider = _notebook(mode_adapter_factory, "eks")
+    await _launch(provider, core, "eks", _spec(ROLE))
+    assert core.accounts["bioaf-notebook-runner"][IRSA] == ROLE
+    assert "pod" in core.created
+
+
+@pytest.mark.parametrize(
+    "core_kwargs",
+    [
+        {"accounts": {"bioaf-notebook-runner": {IRSA: OTHER}}, "deny_patch": True},
+        {"accounts": {"bioaf-notebook-runner": {}}, "deny_read": True},
+    ],
+    ids=["patch denied", "account unreadable"],
+)
+@pytest.mark.asyncio
+async def test_eks_notebook_with_an_unconfirmed_binding_creates_nothing(mode_adapter_factory, core_kwargs):
+    core = FakeCore(**core_kwargs)
+    provider = _notebook(mode_adapter_factory, "eks")
+    with pytest.raises(ServiceAccountBindingError):
+        await _launch(provider, core, "eks", _spec(ROLE))
+    assert _workloads(core) == []
+
+
+@pytest.mark.asyncio
+async def test_eks_notebook_without_a_runner_role_creates_nothing(mode_adapter_factory):
+    core = FakeCore(accounts={"bioaf-notebook-runner": {}})
+    provider = _notebook(mode_adapter_factory, "eks")
+    with pytest.raises(ServiceAccountBindingError):
+        await _launch(provider, core, "eks", _spec(None))
+    assert _workloads(core) == []
+
+
+@pytest.mark.asyncio
+async def test_eks_notebook_refuses_conflicting_role_records(mode_adapter_factory):
+    """AWS records the role in ``notebook_runner_sa_email`` and its ``notebook_runner_role_arn`` mirror;
+    both are kept, and a disagreement is never resolved by picking one."""
+    core = FakeCore(accounts={"bioaf-notebook-runner": {IRSA: ROLE}})
+    provider = _notebook(mode_adapter_factory, "eks", {"notebook_runner_role_arn": OTHER})
+    with pytest.raises(ServiceAccountBindingError):
+        await _launch(provider, core, "eks", _spec(ROLE))
+    assert _workloads(core) == []
+
+
+@pytest.mark.asyncio
+async def test_eks_notebook_uses_the_mirror_when_only_it_is_recorded(mode_adapter_factory):
+    core = FakeCore(accounts={"bioaf-notebook-runner": {}})
+    provider = _notebook(mode_adapter_factory, "eks", {"notebook_runner_role_arn": ROLE})
+    await _launch(provider, core, "eks", _spec(None))
+    assert core.accounts["bioaf-notebook-runner"][IRSA] == ROLE
+    assert "pod" in core.created
+
+
+@pytest.mark.asyncio
+async def test_gke_notebook_keeps_launching_when_the_annotation_patch_fails(mode_adapter_factory):
+    core = FakeCore(accounts={"bioaf-notebook-runner": {}}, deny_patch=True)
+    provider = _notebook(mode_adapter_factory, "gke")
+    await _launch(provider, core, "gke", _spec("runner@proj.iam.gserviceaccount.com"))
+    assert "pod" in core.created
+
+
+@pytest.mark.asyncio
+async def test_gke_notebook_creates_the_missing_runner_account_in_an_existing_namespace(mode_adapter_factory):
+    core = FakeCore(accounts={})
+    provider = _notebook(mode_adapter_factory, "gke")
+    await _launch(provider, core, "gke", _spec("runner@proj.iam.gserviceaccount.com"))
+    assert core.accounts["bioaf-notebook-runner"][WI] == "runner@proj.iam.gserviceaccount.com"
+
+
+# -- cellxgene -------------------------------------------------------------------------------------
+
+
+def _cellxgene(cluster_backend: str, config: dict):
+    provider = KubernetesCellxgeneProvider()
+    provider._cluster_config = dict(config)
+    provider._namespace_ready = False
+    provider._pod_identity_provider = (
+        EksIrsaPodIdentityProvider() if cluster_backend == "eks" else GkePodIdentityProvider()
+    )
+    return provider
+
+
+async def _deploy(provider, core: FakeCore, cluster_backend: str):
+    apps = MagicMock()
+    storage = MagicMock()
+    storage.staging_image.return_value = "amazon/aws-cli"
+    storage.cli_copy_in.return_value = "aws s3 cp s3://b/k /data/dataset.h5ad"
+    with (
+        patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)),
+        patch.object(provider, "_get_api_client_async", AsyncMock()),
+        patch.object(provider, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
+        patch.object(provider, "_read_platform_config", AsyncMock(return_value={})),
+        patch.object(provider, "_get_k8s_core_client", return_value=core),
+        patch.object(provider, "_get_k8s_apps_client", return_value=apps),
+        patch.object(provider, "_get_k8s_rbac_client", return_value=MagicMock()),
+        patch("app.adapters.registry.get_storage_adapter", return_value=storage),
+        patch("app.runtime.spawn"),
+    ):
+        await provider.deploy(9, "s3://b/k", "Dataset")
+    return apps
+
+
+@pytest.mark.asyncio
+async def test_eks_cellxgene_creates_and_binds_the_missing_runner_account():
+    core = FakeCore(accounts={})
+    apps = await _deploy(_cellxgene("eks", {"cellxgene_runner_sa_email": ROLE}), core, "eks")
+    assert core.accounts["bioaf-cellxgene-runner"][IRSA] == ROLE
+    apps.create_namespaced_deployment.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "config,core_kwargs",
+    [
+        ({"cellxgene_runner_sa_email": ROLE}, {"accounts": {"bioaf-cellxgene-runner": {}}, "deny_patch": True}),
+        ({}, {"accounts": {"bioaf-cellxgene-runner": {}}}),
+        (
+            {"cellxgene_runner_sa_email": ROLE, "cellxgene_runner_role_arn": OTHER},
+            {"accounts": {"bioaf-cellxgene-runner": {IRSA: ROLE}}},
+        ),
+    ],
+    ids=["patch denied", "no role", "conflicting records"],
+)
+@pytest.mark.asyncio
+async def test_eks_cellxgene_with_an_unconfirmed_binding_creates_no_viewer(config, core_kwargs):
+    core = FakeCore(**core_kwargs)
+    apps = MagicMock()
+    with pytest.raises(ServiceAccountBindingError):
+        apps = await _deploy(_cellxgene("eks", config), core, "eks")
+    apps.create_namespaced_deployment.assert_not_called()
+    assert "service" not in core.created

@@ -63,7 +63,11 @@ from app.adapters.kubernetes.cluster_location import (
     resolve_gke_cluster_location,
 )
 from app.adapters.kubernetes.connection import GkeConnection, k8s_call
-from app.adapters.kubernetes.service_account import ensure_service_account_annotations
+from app.adapters.kubernetes.service_account import (
+    ServiceAccountBindingError,
+    confirm_service_account_annotations,
+    ensure_service_account_annotations,
+)
 from app.adapters.models import (
     ConnectionDescription,
     ConnectionTarget,
@@ -1091,23 +1095,25 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         core_v1 = self._get_k8s_core_client()
         desired = self._pod_identity.pod_identity_annotations(identity)
-        ensure_service_account_annotations(
-            core_v1, namespace=namespace, service_account=PIPELINE_RUNNER_SERVICE_ACCOUNT, desired=desired
-        )
         try:
-            account = core_v1.read_namespaced_service_account(name=PIPELINE_RUNNER_SERVICE_ACCOUNT, namespace=namespace)
-        except Exception as exc:
-            raise PipelineRunnerIdentityError(
-                f"Could not read the {PIPELINE_RUNNER_SERVICE_ACCOUNT} service account in {namespace} to confirm "
-                "its cloud identity, so the Job was not submitted."
-            ) from exc
-        current = (account.metadata.annotations if account.metadata else None) or {}
-        if any(current.get(key) != value for key, value in desired.items()):
+            confirm_service_account_annotations(
+                core_v1,
+                namespace=namespace,
+                service_account=PIPELINE_RUNNER_SERVICE_ACCOUNT,
+                desired=desired,
+                workload="pipeline",
+            )
+        except ServiceAccountBindingError as exc:
+            if exc.reason == "unreadable":
+                raise PipelineRunnerIdentityError(
+                    f"Could not read the {PIPELINE_RUNNER_SERVICE_ACCOUNT} service account in {namespace} to confirm "
+                    "its cloud identity, so the Job was not submitted."
+                ) from exc
             raise PipelineRunnerIdentityError(
                 f"The {PIPELINE_RUNNER_SERVICE_ACCOUNT} service account in {namespace} is not bound to the configured "
                 "pipeline runner role and could not be corrected, so the Job was not submitted. Check that the "
                 "backend may patch service accounts in that namespace."
-            )
+            ) from exc
 
     # -- K8s API implementations (production) --
 

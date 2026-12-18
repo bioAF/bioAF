@@ -27,7 +27,13 @@ from app.platform.notebook_jupyter_auth import JUPYTER_CONFIG_DIR, JUPYTER_CONFI
 from app.adapters.base import NotebookProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call, k8s_exec
-from app.adapters.kubernetes.service_account import ensure_service_account_annotations
+from app.adapters.kubernetes.service_account import (
+    confirm_service_account_annotations,
+    ensure_service_account,
+    ensure_service_account_annotations,
+    on_eks,
+    recorded_identity,
+)
 from app.adapters.session_status import update_compute_session
 from app.exceptions import ConnectionTargetInvalidError, ValidationError
 from app.adapters.models import (
@@ -44,6 +50,9 @@ from app.adapters.models import (
 )
 
 logger = logging.getLogger("bioaf.adapters.notebooks.k8s")
+
+# The Kubernetes service account every notebook Pod runs as; its annotation binds it to the cloud identity.
+NOTEBOOK_RUNNER_SERVICE_ACCOUNT = "bioaf-notebook-runner"
 
 _SESSION_INFO_KEYS = {"session_id", "status", "access_url", "session_type", "created_at"}
 _SESSION_STATUS_KEYS = {"session_id", "status", "access_url", "session_type", "user_id"}
@@ -247,6 +256,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         "gke_cluster_location",
         "aws_account_id",
         "aws_region",
+        # EKS: the notebook runner role's ARN mirror, checked against the shared runner key.
+        "notebook_runner_role_arn",
     ]
 
     def __init__(self, session_factory=None, *, mode: ComputeMode | None = None):
@@ -484,17 +495,17 @@ class KubernetesNotebookProvider(NotebookProvider):
     async def ensure_notebook_namespace(
         self, namespace: str = DEFAULT_NOTEBOOK_NAMESPACE, gcp_sa_email: str = ""
     ) -> None:
-        """Ensure the notebook namespace and service account exist."""
+        """Ensure the notebook namespace and runner service account exist, bound to ``gcp_sa_email``.
+
+        GKE patches the pod-identity annotation and logs a failure, as before. EKS confirms the IRSA
+        binding on every call (``ServiceAccountBindingError`` when it cannot), because a pod whose
+        account lacks it runs with the node's instance role.
+        """
         from kubernetes.client.rest import ApiException
 
-        # Always patch the SA annotation when a SA email is provided, even if
-        # the namespace was already set up on a previous call.  The annotation
-        # may be missing if the namespace was created before Workload Identity
-        # was configured.
+        eks = on_eks()
         if self._namespace_ready:
-            if gcp_sa_email:
-                core_v1 = await k8s_call(self._get_k8s_core_client)
-                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
+            await self._bind_runner(namespace, gcp_sa_email, eks)
             return
 
         core_v1 = await k8s_call(self._get_k8s_core_client)
@@ -503,9 +514,15 @@ class KubernetesNotebookProvider(NotebookProvider):
         try:
             await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
-            # Patch the SA annotation in case it was created before WI was configured
-            if gcp_sa_email:
-                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
+            # A namespace created by an older release can lack the runner account (or its annotation).
+            await k8s_call(
+                ensure_service_account,
+                core_v1,
+                namespace=namespace,
+                service_account=NOTEBOOK_RUNNER_SERVICE_ACCOUNT,
+                annotations=self._pod_identity.pod_identity_annotations(gcp_sa_email),
+            )
+            await self._bind_runner(namespace, gcp_sa_email, eks)
             self._namespace_ready = True
             return
         except ApiException as e:
@@ -532,7 +549,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             namespace=namespace,
             body=client.V1ServiceAccount(
                 metadata=client.V1ObjectMeta(
-                    name="bioaf-notebook-runner",
+                    name=NOTEBOOK_RUNNER_SERVICE_ACCOUNT,
                     labels={"bioaf.io/managed": "true"},
                     annotations=sa_annotations or None,
                 )
@@ -556,14 +573,41 @@ class KubernetesNotebookProvider(NotebookProvider):
                 subjects=[
                     client.RbacV1Subject(
                         kind="ServiceAccount",
-                        name="bioaf-notebook-runner",
+                        name=NOTEBOOK_RUNNER_SERVICE_ACCOUNT,
                         namespace=namespace,
                     )
                 ],
             ),
         )
         logger.info("Created role binding in %s", namespace)
+        if eks:
+            await self._bind_runner(namespace, gcp_sa_email, eks)
         self._namespace_ready = True
+
+    async def _bind_runner(self, namespace: str, identity: str, eks: bool) -> None:
+        """Patch the runner binding (GKE, failures logged) or confirm it (EKS, failures raised)."""
+        if not eks and not identity:
+            return
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        if eks:
+            await k8s_call(
+                confirm_service_account_annotations,
+                core_v1,
+                namespace=namespace,
+                service_account=NOTEBOOK_RUNNER_SERVICE_ACCOUNT,
+                desired=self._pod_identity.pod_identity_annotations(identity),
+                workload="notebook session",
+            )
+        else:
+            await k8s_call(self._patch_sa_annotation, core_v1, namespace, identity)
+
+    def _runner_identity(self, session_spec: dict) -> str:
+        """The runner identity: the service's recorded value, and on EKS also the role ARN mirror."""
+        cfg = self._cluster_config or {}
+        candidates = [session_spec.get("notebook_runner_sa_email", "")]
+        if on_eks():
+            candidates.append(cfg.get("notebook_runner_role_arn"))
+        return recorded_identity(candidates, workload="notebook session")
 
     def _ensure_gcs_secret(self, namespace: str) -> bool:
         """Create a K8s Secret with the GCP SA key for GCS access.
@@ -611,7 +655,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         ensure_service_account_annotations(
             core_v1,
             namespace=namespace,
-            service_account="bioaf-notebook-runner",
+            service_account=NOTEBOOK_RUNNER_SERVICE_ACCOUNT,
             desired=self._pod_identity.pod_identity_annotations(gcp_sa_email),
         )
 
@@ -1046,7 +1090,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                         "effect": "NoSchedule",
                     }
                 ],
-                "serviceAccountName": "bioaf-notebook-runner",
+                "serviceAccountName": NOTEBOOK_RUNNER_SERVICE_ACCOUNT,
                 # The runner account can act in the shared notebook namespace (other sessions' Pods and
                 # Secrets), so its API token is never mounted where user code runs (plan 03.5A). Cloud
                 # identity does not use it: GKE Workload Identity and EKS IRSA/Pod Identity inject
@@ -1071,7 +1115,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         session_id = session_spec.get("session_id", 0)
         namespace = DEFAULT_NOTEBOOK_NAMESPACE
 
-        await self.ensure_notebook_namespace(namespace, gcp_sa_email=session_spec.get("notebook_runner_sa_email", ""))
+        await self.ensure_notebook_namespace(namespace, gcp_sa_email=self._runner_identity(session_spec))
 
         # Ensure GCS credentials secret exists for bucket access
         has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace)

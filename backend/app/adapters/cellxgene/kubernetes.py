@@ -16,7 +16,13 @@ from kubernetes.client.rest import ApiException
 from app.adapters.base import CellxgeneProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call, service_get
-from app.adapters.kubernetes.service_account import ensure_service_account_annotations
+from app.adapters.kubernetes.service_account import (
+    confirm_service_account_annotations,
+    ensure_service_account,
+    ensure_service_account_annotations,
+    on_eks,
+    recorded_identity,
+)
 from app.adapters.models import CellxgeneInstance, ServiceState
 from app import runtime
 
@@ -38,6 +44,8 @@ def _service_security_context() -> client.V1SecurityContext:
 
 
 DEFAULT_CELLXGENE_NAMESPACE = "bioaf-cellxgene"
+# The Kubernetes service account every cellxgene Pod runs as; its annotation binds it to the cloud identity.
+CELLXGENE_RUNNER_SERVICE_ACCOUNT = "bioaf-cellxgene-runner"
 
 
 class KubernetesCellxgeneProvider(CellxgeneProvider):
@@ -66,6 +74,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         "aws_account_id",
         "aws_region",
         "cellxgene_runner_sa_email",
+        # EKS: the cellxgene runner role's ARN mirror, checked against the shared runner key.
+        "cellxgene_runner_role_arn",
     ]
 
     def capabilities(self) -> ProviderCapabilities:
@@ -177,9 +187,11 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         # bucket read on GCP; an IRSA role on AWS). The generic app identity has no
         # such binding for this KSA, so the init container's copy would 403 on the
         # dataset bucket without it.
-        runner_identity = (self._cluster_config or {}).get("cellxgene_runner_sa_email", "") or ""
-        if runner_identity == "null":
-            runner_identity = ""
+        cfg = self._cluster_config or {}
+        candidates = [cfg.get("cellxgene_runner_sa_email")]
+        if on_eks():
+            candidates.append(cfg.get("cellxgene_runner_role_arn"))
+        runner_identity = recorded_identity(candidates, workload="cellxgene viewer")
         await self.ensure_cellxgene_namespace(namespace, gcp_sa_email=runner_identity)
         has_gcs_key = await self._ensure_gcp_secret(namespace)
 
@@ -254,7 +266,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 template=client.V1PodTemplateSpec(
                     metadata=client.V1ObjectMeta(labels={"app": name}),
                     spec=client.V1PodSpec(
-                        service_account_name="bioaf-cellxgene-runner",
+                        service_account_name=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
                         security_context=client.V1PodSecurityContext(
                             run_as_non_root=True,
                             fs_group=SERVICE_UID,
@@ -440,11 +452,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         even on the already-set-up path, since the namespace may have been
         created before Workload Identity was configured.
         """
+        eks = on_eks()
         if self._namespace_ready:
-            if gcp_sa_email:
-                await k8s_call(
-                    self._patch_sa_annotation, await k8s_call(self._get_k8s_core_client), namespace, gcp_sa_email
-                )
+            await self._bind_runner(namespace, gcp_sa_email, eks)
             return
 
         core_v1 = await k8s_call(self._get_k8s_core_client)
@@ -453,8 +463,15 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         try:
             await k8s_call(core_v1.read_namespace, name=namespace)
             logger.info("Namespace %s already exists, skipping setup", namespace)
-            if gcp_sa_email:
-                await k8s_call(self._patch_sa_annotation, core_v1, namespace, gcp_sa_email)
+            # A namespace created by an older release can lack the runner account (or its annotation).
+            await k8s_call(
+                ensure_service_account,
+                core_v1,
+                namespace=namespace,
+                service_account=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
+                annotations=self._pod_identity.pod_identity_annotations(gcp_sa_email),
+            )
+            await self._bind_runner(namespace, gcp_sa_email, eks)
             self._namespace_ready = True
             return
         except ApiException as e:
@@ -481,7 +498,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             namespace=namespace,
             body=client.V1ServiceAccount(
                 metadata=client.V1ObjectMeta(
-                    name="bioaf-cellxgene-runner",
+                    name=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
                     labels={"bioaf.io/managed": "true"},
                     annotations=sa_annotations or None,
                 )
@@ -505,14 +522,33 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 subjects=[
                     client.RbacV1Subject(
                         kind="ServiceAccount",
-                        name="bioaf-cellxgene-runner",
+                        name=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
                         namespace=namespace,
                     )
                 ],
             ),
         )
         logger.info("Created role binding in %s", namespace)
+        if eks:
+            await self._bind_runner(namespace, gcp_sa_email, eks)
         self._namespace_ready = True
+
+    async def _bind_runner(self, namespace: str, identity: str, eks: bool) -> None:
+        """Patch the runner binding (GKE, failures logged) or confirm it (EKS, failures raised)."""
+        if not eks and not identity:
+            return
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        if eks:
+            await k8s_call(
+                confirm_service_account_annotations,
+                core_v1,
+                namespace=namespace,
+                service_account=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
+                desired=self._pod_identity.pod_identity_annotations(identity),
+                workload="cellxgene viewer",
+            )
+        else:
+            await k8s_call(self._patch_sa_annotation, core_v1, namespace, identity)
 
     def _patch_sa_annotation(self, core_v1, namespace: str, gcp_sa_email: str) -> None:
         """Ensure the bioaf-cellxgene-runner KSA carries the pod-identity binding (the upgrade path, where it
@@ -520,7 +556,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         ensure_service_account_annotations(
             core_v1,
             namespace=namespace,
-            service_account="bioaf-cellxgene-runner",
+            service_account=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
             desired=self._pod_identity.pod_identity_annotations(gcp_sa_email),
         )
 
