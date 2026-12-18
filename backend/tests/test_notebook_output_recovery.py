@@ -278,8 +278,9 @@ async def test_a_lost_release_reply_after_a_confirmed_save_never_saves_again(ses
         await session.commit()
     async with factory() as db:
         row = await db.get(NotebookSession, sid)
-        cleanup = row.provider_metadata["lifecycle"]["cleanup"]
+        assert row is not None
+        lifecycle = (row.provider_metadata or {})["lifecycle"]
     # The save was confirmed (its inventory is durable): what is owed now is only the release.
-    assert cleanup["state"] == "pending"
-    assert cleanup["save_outputs"] is False
-    assert row.provider_metadata["lifecycle"]["outputs_pending"]["files"] == files
+    assert lifecycle["cleanup"]["state"] == "pending"
+    assert lifecycle["cleanup"]["save_outputs"] is False
+    assert lifecycle["outputs_pending"]["files"] == files
