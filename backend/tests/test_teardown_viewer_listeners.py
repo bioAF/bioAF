@@ -481,3 +481,20 @@ def test_destroying_eks_first_strands_the_load_balancers():
     aws = _AwsModel([1])
     with pytest.raises(RuntimeError, match="DependencyViolation"):
         aws.destroy()
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_cancelled_during_listener_cleanup_reopens_viewer_creation(session, db_engine, admin_user):
+    import asyncio
+
+    hook = AsyncMock(side_effect=asyncio.CancelledError())
+    after = AsyncMock()
+    with patch.object(GcpTerraformCloud, "after_destroy", after), patch("asyncio.create_subprocess_exec") as spawn:
+        try:
+            await _teardown(session, db_engine, admin_user, hook)
+        except asyncio.CancelledError:
+            pass
+    hook.assert_awaited_once()
+    after.assert_awaited_once()
+    assert after.await_args.kwargs["succeeded"] is False
+    spawn.assert_not_called()
