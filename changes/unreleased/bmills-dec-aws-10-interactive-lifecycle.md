@@ -7,13 +7,16 @@
   home beside the user's home (`sessions/<id>/home-unverified/`) instead of over it.
 - Register outputs that share a file name in different folders, and move each one to the results
   bucket so its working copy is removed only after the new reference is saved.
+- Save a session that is stopped during a manual sync once the sync finishes, instead of releasing
+  it unsaved, and never save a stopped session twice when only its release needs retrying.
 - Never act on a replacement cluster that reuses the old cluster's name, and on EKS start a session
   only after its runner role is confirmed (no Google key is read there).
 
 ### Headless notebook runs
 
 - Commit a validation reproduction run before its Pod is created, save its results under its own
-  session, never touch the user's interactive home, and release its Pod on every ending.
+  session, never touch the user's interactive home, and release its Pod on every ending, including
+  an idle stop and recovery after a crash.
 
 ### cellxgene
 

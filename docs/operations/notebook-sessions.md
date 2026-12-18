@@ -27,10 +27,15 @@ Saves never follow a symbolic link out of the home or `/outputs` (S3 `--no-follo
 `gsutil rsync -e`): a link is skipped, not copied as the file it points to. Only a confirmed save is
 registered; a failed attempt's files are not, and a later confirmed save that replaced a registered
 file's bytes updates that File and verifies it again. The saved files are recorded before the Pod is
-deleted, so a crash between the two leaves them to finish. Every exec and delete addresses the Pod by
-the UID recorded at launch: a replacement Pod with the same labels is never touched (`blocked`). A
-manual sync takes the same claim as Stop and is skipped (`manual_sync.state: not_attempted`) while
-another save runs.
+deleted, so a crash between the two leaves them to finish. Once they are recorded the save counts
+as confirmed: if the release that follows fails (its reply lost, say), the retry only releases and
+never saves again. Every exec and delete addresses the Pod by the UID recorded at launch (or, for an
+older session, the UID read when the save starts), and that UID is checked again before each command:
+a replacement Pod with the same labels is never touched, and a save interrupted by a replacement is
+not reported saved. A manual sync takes the same claim as Stop and is skipped
+(`manual_sync.state: not_attempted`) while another save runs. A Stop that arrives while a manual sync
+holds the claim records the save as owed (`cleanup.save_outputs`, `cleanup.state: pending`); the
+periodic pass saves it once the sync finishes, before anything is released.
 
 Credentials the launch writes into the home (`.ssh/id_rsa`, `.ssh/known_hosts` and `.ssh/config`, the
 RStudio Git setup) are never saved and never restored from an older save. Copies saved by earlier
@@ -93,8 +98,11 @@ its numeric session ID, it never writes the user's interactive home, and every e
 deadline, failed launch) saves what it can and releases the Pod, sidecar included, after checking the
 Pod is that run's. A launch with no recorded outcome fails after 30 minutes; a run still unfinished
 after 24 hours fails. Unfinished runs are observed by the notebook lifecycle job whether or not the driver still polls,
-one observer at a time. Results whose registration did not finish are finished from the record
-without the Pod. A run counts as completed only when the adapter confirms its results were saved;
+one observer at a time, least recently observed first (`lifecycle.observed_at`), so long runs never
+crowd out later ones. Results whose registration did not finish are finished from the record
+without the Pod, and the Pod is then released if that never happened. A headless run past the idle
+timeout is stopped through its own path (its organization, cluster instance and Pod UID), saved,
+registered and released like any other ending; its status reads `stopped`. A run counts as completed only when the adapter confirms its results were saved;
 a run whose Pod disappeared before that is failed (`cleanup.work_lost`), so the validation driver's
 fallback applies. A save or release that cannot be confirmed keeps a pending record that the notebook
 lifecycle job settles, including for a run still marked running. The executed notebook and captured

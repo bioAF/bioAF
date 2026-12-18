@@ -117,9 +117,10 @@ verified, and only when that plan deletes the EKS cluster, bioAF:
    fail (`cellxgene_viewer_creation_closed`), until the destroy ends however it ends;
 3. lists every `bioaf.io/managed` `LoadBalancer` Service in `bioaf-cellxgene`;
 4. refuses (nothing destroyed) if any cannot be verified: no publication label, a selector other than
-   its own viewer, a recorded attempt on another cluster instance (or when the current instance
-   cannot be read) or with another UID, or (for a
-   Service from before attempt records) no publication or record vouching for it;
+   its own viewer, a recorded attempt whose record lacks its cluster instance or Service UID (a create
+   whose reply was lost), on another cluster instance (or when the current instance cannot be read)
+   or with another UID, or (for a Service from before attempt records) no publication or record
+   vouching for it;
 5. deletes each verified Service under its UID and resource version (Deployments and publication
    status are left to the cluster's destruction) and records the progress on its record, and
 6. re-reads the listing until it is empty, for up to 10 minutes.
