@@ -2058,14 +2058,20 @@ class KubernetesNotebookProvider(NotebookProvider):
                 self._interactive_status, core_client, session_id, pod_name, namespace, session_type, workload
             )
 
+        if session_type == "headless":
+            # Addressed by the run's numeric id when no name was recorded (a launch whose outcome was lost).
+            pod_name = pod_name or (workload.pod_name if workload is not None else "") or notebook_pod_name(session_id)
         try:
             pod = await k8s_call(core_client.read_namespaced_pod, name=pod_name, namespace=namespace)
-        except Exception:
-            return {
-                "session_id": session_id,
-                "status": "unknown",
-                "pod_name": pod_name,
-            }
+        except Exception as exc:
+            result = {"session_id": session_id, "status": "unknown", "pod_name": pod_name}
+            if getattr(exc, "status", None) == 404:
+                result["pod_state"] = "absent"
+            return result
+        if workload is not None and not pod_is_owned(pod, workload):
+            # Another Pod under the run's name (a replacement, another run): it never decides this run's state.
+            logger.warning("Pod %s is not this run's (labels or UID differ); its state is ignored", pod_name)
+            return {"session_id": session_id, "status": "unknown", "pod_name": pod_name, "pod_state": "foreign"}
 
         # A headless run's completion is NOT visible in the pod phase: the gcs-sync sidecar runs
         # `while true; sleep`, so with restartPolicy=Never the pod stays "Running" after the notebook

@@ -140,6 +140,12 @@ async def test_a_launch_outcome_never_recorded_fails_after_the_startup_deadline(
     cs.compute_job_ref = None
     cs.started_at = datetime.now(timezone.utc) - timedelta(hours=1)
     await session.flush()
+    # The run's Pod is confirmed absent (fifth review: a Pod that exists is adopted, not failed).
+    adapter.get_session_status = AsyncMock(
+        return_value=SessionStatus(
+            session_id="s", status=ServiceState.UNKNOWN, provider_details={"pod_state": "absent"}
+        )
+    )
     cs = await _poll(session, cs, adapter)
     assert cs.status == "failed"
     assert "did not start" in cs.failure_message
@@ -614,3 +620,123 @@ async def test_a_locked_run_never_blocks_reconciliation_of_the_others(session, a
         await holder.rollback()
     async with factory() as db:
         assert nes._lifecycle(await db.get(ComputeSession, second.id)).get("observed_at")
+
+
+# -- fifth review ---------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_pod_never_decides_a_headless_runs_status(k8s):
+    """Fifth review: a Pod with another UID under the run's name marked the run failed."""
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+
+    core = FakeCore(pods=[notebook_pod(55, 7, "headless", uid="replacement-uid", notebook="terminated")])
+    k8s._get_k8s_core_client = lambda: core
+    workload = notebook_workload(55, 7, "headless").model_copy(update={"pod_uid": "original-uid"})
+    status = await k8s.get_session_status(
+        "55", pod_name="bioaf-notebook-55", namespace="bioaf-notebooks", session_type="headless", workload=workload
+    )
+    assert status.status == ServiceState.UNKNOWN
+    assert status.provider_details.get("pod_state") == "foreign"
+
+
+@pytest.mark.asyncio
+async def test_an_absent_headless_pod_is_reported_absent(k8s):
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    k8s._get_k8s_core_client = lambda: FakeCore()
+    status = await k8s.get_session_status("55", pod_name="bioaf-notebook-55", session_type="headless")
+    assert status.status == ServiceState.UNKNOWN
+    assert status.provider_details.get("pod_state") == "absent"
+
+
+@pytest.mark.asyncio
+async def test_the_poll_passes_the_runs_identity_to_the_status_read(session, admin_user, monkeypatch):
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await _poll(session, cs, adapter)
+    workload = adapter.get_session_status.await_args.kwargs["workload"]
+    assert (workload.session_id, workload.user_id, workload.organization_id, workload.session_type) == (
+        cs.id,
+        admin_user.id,
+        admin_user.organization_id,
+        "headless",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_lost_launch_outcome_adopts_the_runs_pod_and_saves_its_results(session, admin_user, monkeypatch):
+    """Fifth review: after the start deadline the executed Pod was deleted without a save."""
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    # The crash: the Pod was created, but the launch outcome was never recorded.
+    cs.compute_job_ref = None
+    cs.status = "pending"
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    await session.commit()
+    finished = _adapter(status=ServiceState.STOPPED)
+    # As the adapter does: an unnamed headless status read addresses the run's Pod and reports its name.
+    finished.get_session_status = AsyncMock(
+        return_value=SessionStatus(
+            session_id="s", status=ServiceState.STOPPED, provider_details={"pod_name": f"bioaf-notebook-{cs.id}"}
+        )
+    )
+    finished.terminate_session = AsyncMock(side_effect=_saving_terminate(_OUT))
+    cs = await _poll(session, cs, finished)
+    kwargs = finished.terminate_session.await_args.kwargs
+    assert kwargs["ran"] is True
+    assert cs.compute_job_ref == f"bioaf-notebook-{cs.id}"
+    assert cs.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_lost_launch_outcome_with_no_pod_fails_without_a_save(session, admin_user, monkeypatch):
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs.compute_job_ref = None
+    cs.status = "pending"
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    await session.commit()
+    gone = _adapter()
+    gone.get_session_status = AsyncMock(
+        return_value=SessionStatus(
+            session_id="s", status=ServiceState.UNKNOWN, provider_details={"pod_state": "absent"}
+        )
+    )
+    cs = await _poll(session, cs, gone)
+    assert cs.status == "failed"
+    assert gone.terminate_session.await_args.kwargs["ran"] is False
+
+
+@pytest.mark.parametrize("stale", ["idle monitor", "deadline"])
+@pytest.mark.asyncio
+async def test_a_stale_worker_never_overwrites_a_completed_run(session, admin_user, monkeypatch, db_engine, stale):
+    """Fifth review: completed became stopped (idle monitor) or failed (deadline), and was terminated again."""
+    from app.services.session_monitor import SessionMonitorService
+
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=30)
+    await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as stale_db:
+        stale_row = await stale_db.get(ComputeSession, cs.id)  # read while running
+        async with factory() as db:  # meanwhile another worker completes the run
+            row = await db.get(ComputeSession, cs.id)
+            row.status = "completed"
+            row.provider_metadata = {**(row.provider_metadata or {}), "lifecycle": {"cleanup": {"state": "complete"}}}
+            await db.commit()
+        late = _adapter(status=ServiceState.RUNNING)
+        with (
+            patch.object(nes, "get_notebook_adapter", return_value=late),
+            patch("app.adapters.registry.get_notebook_adapter", return_value=late),
+        ):
+            if stale == "idle monitor":
+                await SessionMonitorService._terminate_idle_session(stale_db, stale_row)
+            else:
+                await NotebookExecutionService.poll_execution(stale_db, stale_row)
+            await stale_db.commit()
+        late.terminate_session.assert_not_awaited()
+    async with factory() as db:
+        assert (await db.get(ComputeSession, cs.id)).status == "completed"

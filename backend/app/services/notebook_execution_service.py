@@ -253,6 +253,11 @@ class NotebookExecutionService:
         )
         if held is None:
             return cs
+        # Decided from the locked row, never from a copy read before the lock (a stale worker would
+        # otherwise fail or terminate a run another worker already completed).
+        await session.refresh(cs)
+        if cs.status in ("completed", "failed", "stopped"):
+            return cs
 
         pending_outputs = _lifecycle(cs).get("outputs_pending")
         if isinstance(pending_outputs, dict):
@@ -273,22 +278,50 @@ class NotebookExecutionService:
 
         now = _now()
         started = cs.started_at or now
+        adapter = get_notebook_adapter()
         if cs.status == "pending" and not cs.compute_job_ref:
-            if now - started >= HEADLESS_START_DEADLINE:
+            if now - started < HEADLESS_START_DEADLINE:
+                return cs
+            # The launch outcome was never recorded (a crash after the Pod was created, or before): look
+            # for the run's own Pod before concluding anything. One that exists is adopted and observed
+            # (its results are saved as on any ending); only a confirmed absence fails the run unsaved.
+            status = await adapter.get_session_status(
+                str(cs.id), pod_name="", namespace=cs.provider_namespace or "bioaf-notebooks", workload=_workload(cs)
+            )
+            pod_state = (status.provider_details or {}).get("pod_state")
+            adopted = (status.provider_details or {}).get("pod_name")
+            if pod_state == "absent":
                 await NotebookExecutionService._fail(
                     session,
                     cs,
                     "the notebook execution did not start (its launch outcome was never recorded)",
                     ran=False,
                 )
-            return cs
-
-        adapter = get_notebook_adapter()
-        status = await adapter.get_session_status(
-            cs.compute_job_ref or "",
-            pod_name=cs.compute_job_ref or "",
-            namespace=cs.provider_namespace or "bioaf-notebooks",
-        )
+                return cs
+            if pod_state == "foreign" or status.status == ServiceState.UNKNOWN or not adopted:
+                # Unreadable, or not provably this run's: nothing is deleted; observed again later, until the
+                # run deadline, when it fails and whatever is provably its own is saved and released.
+                if now - started >= HEADLESS_RUN_DEADLINE:
+                    await NotebookExecutionService._fail(
+                        session, cs, "the notebook execution's Pod could not be confirmed", ran=True
+                    )
+                return cs
+            cs.compute_job_ref = adopted
+            cs.k8s_pod_name = adopted
+            cs.provider_metadata = {
+                **(cs.provider_metadata or {}),
+                "pod_name": adopted,
+                "lifecycle": {**_lifecycle(cs), "launch": "adopted"},
+            }
+            cs.status = "running"
+            await session.flush()
+        else:
+            status = await adapter.get_session_status(
+                str(cs.id),
+                pod_name=cs.compute_job_ref or "",
+                namespace=cs.provider_namespace or "bioaf-notebooks",
+                workload=_workload(cs),
+            )
         state = status.status
         if state in (ServiceState.RUNNING, ServiceState.STARTING, ServiceState.UNKNOWN):
             if now - started >= HEADLESS_RUN_DEADLINE:
@@ -315,6 +348,16 @@ class NotebookExecutionService:
         the release), never the interactive stop. Registration that cannot finish now is finished later
         from the record by ``reconcile_pending``.
         """
+        # The run's own row lock, as the poll takes it, and the decision from the locked row: a run another
+        # worker already finished is left as it is.
+        held = await session.scalar(
+            select(ComputeSession.id).where(ComputeSession.id == cs.id).with_for_update(skip_locked=True)
+        )
+        if held is None:
+            return
+        await session.refresh(cs)
+        if cs.status not in ("pending", "running"):
+            return
         cs.status = "stopped"
         cs.stopped_at = _now()
         await session.flush()
@@ -569,6 +612,24 @@ class NotebookExecutionService:
         cs.status = "completed"
         cs.stopped_at = _now()
         await session.flush()
+
+
+def _workload(cs: ComputeSession):
+    """The run's identity for the adapter's ownership checks (its labels, organization and recorded Pod UID)."""
+    from app.adapters.models import NotebookWorkload
+
+    pod_uid = _lifecycle(cs).get("pod_uid")
+    return NotebookWorkload(
+        session_id=cs.id,
+        user_id=cs.user_id,
+        session_type=HEADLESS_SESSION_TYPE,
+        namespace=cs.provider_namespace or "bioaf-notebooks",
+        pod_name=cs.compute_job_ref or "",
+        service_name="",
+        organization_id=cs.organization_id,
+        pod_uid=pod_uid if isinstance(pod_uid, str) else None,
+        cluster_instance=_lifecycle(cs).get("cluster_instance"),
+    )
 
 
 def _lifecycle(cs: ComputeSession) -> dict:
