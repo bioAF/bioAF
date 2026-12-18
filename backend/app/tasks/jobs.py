@@ -181,13 +181,16 @@ async def _session_monitor(session) -> None:
 
 
 def _notebook_lifecycle() -> Iteration:
-    """Observe notebook launches and finish their cleanup (app/services/notebook_lifecycle.py)."""
+    """Observe notebook launches and finish their cleanup (notebook_lifecycle), headless runs included."""
     factory = _factory()
 
     async def iteration() -> None:
+        from app.services.notebook_execution_service import NotebookExecutionService
         from app.services.notebook_lifecycle import reconcile_pass
 
         await reconcile_pass(factory)
+        # Finished headless runs whose save or release is still owed (the driver stops polling them).
+        await NotebookExecutionService.reconcile_pending(factory)
 
     return iteration
 

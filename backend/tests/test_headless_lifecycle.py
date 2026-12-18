@@ -1,0 +1,286 @@
+"""Headless executions keep their results and never leave a Pod behind (step 10, stage 4).
+
+The validation driver stays the caller and ``NotebookExecutionService`` the owner. The session and
+the caller's link are committed before the launch, so a restart or a lost launch reply cannot start a
+duplicate. Termination addresses the numeric session ID (the storage prefix registration and the move
+use), never the Pod name. A headless run never writes the user's interactive home. Every terminal
+path, success or failure, saves what it can and releases the Pod (sidecar included) after verifying it
+is this run's; a save that fails keeps the Pod and a retry record that the periodic pass settles.
+Unknown, pending and running states are bounded. The shell's exit masking is unchanged (known defect).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from app.adapters.models import ServiceState, SessionInfo, SessionStatus, StoredObject, TerminationResult
+from app.models.notebook_session import ComputeSession
+from app.services import notebook_execution_service as nes
+from app.services.notebook_execution_service import NotebookExecutionService
+from tests.test_notebook_execution import _patch_common, _template
+
+
+def _adapter(*, launch=None, status=ServiceState.RUNNING, terminate=None, launch_error=None):
+    a = MagicMock()
+    if launch_error:
+        a.launch_session = AsyncMock(side_effect=launch_error)
+    else:
+        a.launch_session = AsyncMock(
+            return_value=launch
+            or SessionInfo(
+                session_id="s",
+                status=ServiceState.RUNNING,
+                provider_details={"pod_name": "bioaf-notebook-x", "namespace": "bioaf-notebooks"},
+            )
+        )
+    a.get_session_status = AsyncMock(return_value=SessionStatus(session_id="s", status=status))
+    a.terminate_session = AsyncMock(return_value=terminate or TerminationResult(provider_details={"saved": True}))
+    return a
+
+
+async def _launch(session, admin_user, monkeypatch, adapter, **kwargs):
+    _patch_common(monkeypatch)
+    tmpl = await _template(session, admin_user.organization_id)
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        return await NotebookExecutionService.execute_template(
+            session,
+            org_id=admin_user.organization_id,
+            user_id=admin_user.id,
+            template_id=tmpl.id,
+            parameters={},
+            **kwargs,
+        )
+
+
+async def _poll(session, cs, adapter):
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        return await NotebookExecutionService.poll_execution(session, cs)
+
+
+@pytest.mark.asyncio
+async def test_finalizing_addresses_the_numeric_session_not_the_pod(session, admin_user, monkeypatch):
+    """Reproduction 3: finalizing session 55 passed ``bioaf-notebook-55`` to termination."""
+    adapter = _adapter(status=ServiceState.STOPPED)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs = await _poll(session, cs, adapter)
+    assert cs.status == "completed"
+    call = adapter.terminate_session.await_args
+    assert call.args[0] == str(cs.id)
+    assert call.kwargs["session_type"] == "headless"
+    assert call.kwargs["user_id"] == cs.user_id
+    assert call.kwargs["ran"] is True
+    assert call.kwargs["gcs_home_prefix"] == ""  # a background run never writes the interactive home
+
+
+@pytest.mark.asyncio
+async def test_a_failed_execution_saves_and_releases_but_registers_nothing(session, admin_user, monkeypatch):
+    out = StoredObject(filename="partial.csv", storage_uri="gs://w/sessions/1/outputs/partial.csv", size_bytes=1)
+    adapter = _adapter(
+        status=ServiceState.ERROR, terminate=TerminationResult(output_files=[out], provider_details={"saved": True})
+    )
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    with patch("app.services.session_output_service.SessionOutputService.register_outputs", AsyncMock()) as register:
+        cs = await _poll(session, cs, adapter)
+    assert cs.status == "failed"
+    adapter.terminate_session.assert_awaited()
+    assert adapter.terminate_session.await_args.kwargs["ran"] is True
+    register.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_session_and_caller_link_are_committed_before_the_launch(session, admin_user, monkeypatch, db_engine):
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    seen = {}
+
+    async def launch(spec):
+        async with factory() as other:
+            row = await other.get(ComputeSession, spec["session_id"])
+            seen["row"] = row is not None
+            seen["lifecycle"] = ((row.provider_metadata or {}).get("lifecycle") or {}) if row else {}
+            seen["link"] = linked.get("id")
+        return SessionInfo(
+            session_id="s", status=ServiceState.RUNNING, provider_details={"pod_name": "bioaf-notebook-x"}
+        )
+
+    linked: dict = {}
+
+    async def link(cs):
+        linked["id"] = cs.id
+
+    adapter = _adapter()
+    adapter.launch_session = AsyncMock(side_effect=launch)
+    cs = await _launch(session, admin_user, monkeypatch, adapter, on_reserved=link)
+    assert seen["row"] is True
+    assert seen["lifecycle"].get("launch") == "pending"
+    assert seen["link"] == cs.id
+
+
+@pytest.mark.asyncio
+async def test_a_launch_that_raises_releases_what_it_may_have_created(session, admin_user, monkeypatch):
+    adapter = _adapter(launch_error=TimeoutError("launch reply lost"))
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    assert cs.status == "failed"
+    call = adapter.terminate_session.await_args
+    assert call.args[0] == str(cs.id) and call.kwargs["ran"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_launch_outcome_never_recorded_fails_after_the_startup_deadline(session, admin_user, monkeypatch):
+    adapter = _adapter()
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs.status = "pending"
+    cs.compute_job_ref = None
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    await session.flush()
+    cs = await _poll(session, cs, adapter)
+    assert cs.status == "failed"
+    assert "did not start" in cs.failure_message
+    assert adapter.terminate_session.await_args.args[0] == str(cs.id)
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_state_is_bounded(session, admin_user, monkeypatch):
+    adapter = _adapter(status=ServiceState.UNKNOWN)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs.started_at = datetime.now(timezone.utc) - nes.HEADLESS_RUN_DEADLINE - timedelta(minutes=1)
+    await session.flush()
+    cs = await _poll(session, cs, adapter)
+    assert cs.status == "failed"
+    assert adapter.terminate_session.await_args.kwargs["ran"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_running_execution_within_its_deadline_keeps_running(session, admin_user, monkeypatch):
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs = await _poll(session, cs, adapter)
+    assert cs.status == "running"
+    adapter.terminate_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_fails_keeps_the_pod_and_is_retried_by_the_periodic_pass(
+    session, admin_user, monkeypatch, db_engine
+):
+    adapter = _adapter(status=ServiceState.STOPPED, terminate=TerminationResult(provider_details={"save_failed": True}))
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs = await _poll(session, cs, adapter)
+    assert cs.status == "running"  # not completed: the results are not saved yet
+    await session.commit()
+
+    # The driver may stop polling (it degraded, or restarted); the periodic pass settles it.
+    cs.status = "failed"
+    await session.commit()
+    healthy = _adapter(terminate=TerminationResult(provider_details={"saved": True}))
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with patch.object(nes, "get_notebook_adapter", return_value=healthy):
+        settled = await NotebookExecutionService.reconcile_pending(factory)
+    assert settled == 1
+    async with factory() as db:
+        row = await db.get(ComputeSession, cs.id)
+        assert row.provider_metadata["lifecycle"]["cleanup"]["state"] == "complete"
+
+
+# -- adapter ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def k8s(mode_adapter_factory):
+    import time
+
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+    from app.settings_contract import ComputeMode
+
+    provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
+    provider._api_client = MagicMock()
+    provider._client_created_at = time.monotonic()
+    return provider
+
+
+async def _terminate_headless(k8s, core, **kwargs):
+    from app.adapters.notebooks.kubernetes import EXIT_MARKER
+    from tests.test_notebook_terminate_safety import _storage
+
+    k8s._get_k8s_core_client = lambda: core
+    execs = []
+
+    def stream(fn, **kw):
+        execs.append(" ".join(kw.get("command") or []))
+        return f"ok\n{EXIT_MARKER}0\n"
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        result = await k8s.terminate_session(
+            "55",
+            pod_name="bioaf-notebook-55",
+            namespace="bioaf-notebooks",
+            gcs_home_prefix="s3://bioaf-working/notebooks/7/",
+            working_bucket="bioaf-working",
+            session_type="headless",
+            user_id=7,
+            ran=True,
+            **kwargs,
+        )
+    return result, execs
+
+
+@pytest.mark.asyncio
+async def test_headless_termination_never_writes_the_interactive_home(k8s):
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+
+    core = FakeCore(pods=[notebook_pod(55, 7, "headless")])
+    core.delete_is_immediate = True
+    result, execs = await _terminate_headless(k8s, core)
+    assert not any("notebooks/7/" in c for c in execs)
+    assert any("sessions/55/outputs/" in c for c in execs)
+    assert result.provider_details.get("saved") is True
+    assert "bioaf-notebook-55" not in core.pods  # the Pod, and its sleeping sidecar, are released
+
+
+@pytest.mark.asyncio
+async def test_headless_termination_never_deletes_another_runs_pod(k8s):
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+
+    core = FakeCore(pods=[notebook_pod(55, user_id=8, session_type="headless")])
+    core.delete_is_immediate = True
+    _, execs = await _terminate_headless(k8s, core)
+    assert execs == []
+    assert "bioaf-notebook-55" in core.pods
+
+
+def test_the_shell_still_masks_a_failed_cell(k8s, tmp_path):
+    """Known defect, kept in step 10 (owner direction): ``|| true`` masks the whole nbconvert chain, so
+    a failing notebook's container exits 0. Removing it would change completed/failed outcomes on GCP.
+    The driver's required-result check still catches a run that wrote no output."""
+    from app.adapters.storage.s3 import S3StorageProvider
+
+    with patch("app.adapters.registry.get_storage_adapter", return_value=S3StorageProvider.__new__(S3StorageProvider)):
+        manifest = k8s._build_pod_manifest(
+            {"session_type": "headless", "session_id": 55, "user_id": 7, "notebook_json": {"cells": []}}
+        )
+    [notebook] = [c for c in manifest["spec"]["containers"] if c["name"] == "notebook"]
+    script = (
+        notebook["command"][2]
+        .replace("/outputs", str(tmp_path / "outputs"))
+        .replace("/tmp/exec", str(tmp_path / "exec"))
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    jupyter = bin_dir / "jupyter"
+    jupyter.write_text("#!/bin/sh\nexit 17\n")
+    jupyter.chmod(jupyter.stat().st_mode | stat.S_IEXEC)
+    done = subprocess.run(
+        ["/bin/sh", "-c", script], env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}, capture_output=True
+    )
+    assert done.returncode == 0
+    assert json.loads((tmp_path / "exec" / "input.ipynb").read_text()) == {"cells": []}

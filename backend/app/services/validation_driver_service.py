@@ -708,6 +708,14 @@ class ValidationDriverService:
 
         sid = evidence.get("level3_run_session_id")
         if sid is None:
+
+            async def link(reserved):
+                # Committed with the reservation, before the Pod is created: a restart finds this
+                # session and polls it instead of launching a second one.
+                evidence["level3_run_session_id"] = reserved.id
+                study.evidence_json = dict(evidence)
+                await session.flush()
+
             cs = await NotebookExecutionService.execute_template(
                 session,
                 org_id=study.organization_id,
@@ -716,6 +724,7 @@ class ValidationDriverService:
                 parameters=level3.get("parameters") or {},
                 input_file_ids=level3.get("input_file_ids") or None,
                 experiment_id=study.experiment_id,
+                on_reserved=link,
             )
             evidence["level3_run_session_id"] = cs.id
             if cs.status == "failed":

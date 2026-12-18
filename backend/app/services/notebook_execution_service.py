@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +38,12 @@ logger = logging.getLogger("bioaf.notebook_execution")
 
 HEADLESS_SESSION_TYPE = "headless"
 
+# A launch whose outcome was never recorded (a crash or a lost reply) is failed after this long.
+HEADLESS_START_DEADLINE = timedelta(minutes=30)
+# An execution still unknown, starting or running this long after it started is failed (its work is
+# saved first). Curated templates finish within hours; each cell is bounded by its own timeout.
+HEADLESS_RUN_DEADLINE = timedelta(hours=24)
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -58,7 +64,14 @@ class NotebookExecutionService:
         resource_profile: str = "medium",
         experiment_id: int | None = None,
         project_id: int | None = None,
+        on_reserved=None,
     ) -> ComputeSession:
+        """Launch a curated template headless.
+
+        The session (with its intended workload: the adapter names the Pod after the numeric session
+        ID) and the caller's link (``on_reserved``, awaited with the session before the commit) are
+        committed before the provider is called, so a restart or a lost reply never starts a duplicate.
+        """
         template = await TemplateNotebookService.get_template(session, org_id, template_id)
         if not template:
             raise NotFoundError(f"Template {template_id} not found")
@@ -148,19 +161,27 @@ class NotebookExecutionService:
                 )
             spec["input_files"] = input_files_spec
 
+        cs.provider_metadata = {"lifecycle": {"reserved_at": _now().isoformat(), "launch": "pending"}}
+        if on_reserved is not None:
+            await on_reserved(cs)
+        await session.commit()
+
+        adapter = get_notebook_adapter()
         try:
-            adapter = get_notebook_adapter()
             result = await adapter.launch_session(spec)
             cs.compute_job_ref = result.provider_details.get("pod_name")
             cs.k8s_pod_name = result.provider_details.get("pod_name")
             cs.k8s_namespace = result.provider_details.get("namespace")
             cs.provider_metadata = {
-                k: v
-                for k, v in {
-                    "pod_name": result.provider_details.get("pod_name"),
-                    "namespace": result.provider_details.get("namespace"),
-                }.items()
-                if v is not None
+                **{
+                    k: v
+                    for k, v in {
+                        "pod_name": result.provider_details.get("pod_name"),
+                        "namespace": result.provider_details.get("namespace"),
+                    }.items()
+                    if v is not None
+                },
+                "lifecycle": {**_lifecycle(cs), "launch": "accepted"},
             }
             cs.gcs_home_prefix = result.provider_details.get("gcs_home_prefix")
             cs.status = "failed" if result.status == ServiceState.ERROR else "running"
@@ -170,7 +191,12 @@ class NotebookExecutionService:
 
                 for fid in input_file_ids:
                     session.add(NotebookSessionFile(session_id=cs.id, file_id=fid, access_type="input"))
-        except (ConflictError, NotFoundError, ValidationError):
+        except (ConflictError, NotFoundError, ValidationError) as e:
+            # The reservation is committed, so the refusal is recorded on it before it propagates.
+            cs.status = "failed"
+            cs.failure_message = str(e)
+            cs.stopped_at = _now()
+            await session.commit()
             raise
         except Exception as e:
             from app.adapters.failure_classification import classify_gce_vm_failure
@@ -179,7 +205,10 @@ class NotebookExecutionService:
             reason, msg = classify_gce_vm_failure(str(e))
             cs.failure_reason = reason
             cs.failure_message = msg
+            cs.stopped_at = _now()
             logger.error("Headless notebook launch failed for session %s: %s", cs.id, e)
+            # The reply may have been lost after the Pod was created: release whatever is this run's.
+            await NotebookExecutionService._terminate(session, cs, ran=False)
 
         await session.flush()
         await log_action(
@@ -196,10 +225,24 @@ class NotebookExecutionService:
     async def poll_execution(session: AsyncSession, cs: ComputeSession) -> ComputeSession:
         """Advance a headless run by reading adapter pod state.
 
-        RUNNING/STARTING -> stays running. ERROR -> failed. Terminal success (the pod
-        exited 0, surfaced as STOPPED) -> collect + register outputs, then completed.
+        RUNNING/STARTING/UNKNOWN stay running until ``HEADLESS_RUN_DEADLINE``; a launch whose outcome
+        was never recorded fails after ``HEADLESS_START_DEADLINE``. ERROR -> failed. Terminal success
+        (the notebook container exited 0, surfaced as STOPPED) -> save, register outputs, completed.
+        Every terminal path saves what it can and releases the run's Pod, sidecar included.
         """
         if cs.status in ("completed", "failed", "stopped"):
+            return cs
+
+        now = _now()
+        started = cs.started_at or now
+        if cs.status == "pending" and not cs.compute_job_ref:
+            if now - started >= HEADLESS_START_DEADLINE:
+                await NotebookExecutionService._fail(
+                    session,
+                    cs,
+                    "the notebook execution did not start (its launch outcome was never recorded)",
+                    ran=False,
+                )
             return cs
 
         adapter = get_notebook_adapter()
@@ -210,39 +253,128 @@ class NotebookExecutionService:
         )
         state = status.status
         if state in (ServiceState.RUNNING, ServiceState.STARTING, ServiceState.UNKNOWN):
+            if now - started >= HEADLESS_RUN_DEADLINE:
+                await NotebookExecutionService._fail(
+                    session, cs, "the notebook execution did not finish within its time limit", ran=True
+                )
+                return cs
             cs.status = "running"
             await session.flush()
             return cs
         if state == ServiceState.ERROR:
-            cs.status = "failed"
-            cs.failure_message = (status.provider_details or {}).get("message") or "notebook execution failed"
-            cs.stopped_at = _now()
-            await session.flush()
+            message = (status.provider_details or {}).get("message") or "notebook execution failed"
+            await NotebookExecutionService._fail(session, cs, message, ran=True)
             return cs
 
         await NotebookExecutionService._finalize_success(session, cs)
         return cs
 
     @staticmethod
+    async def _fail(session: AsyncSession, cs: ComputeSession, message: str, *, ran: bool) -> None:
+        """Mark the run failed, save what it produced (never registered) and release its Pod."""
+        cs.status = "failed"
+        cs.failure_message = message
+        cs.stopped_at = _now()
+        await session.flush()
+        await NotebookExecutionService._terminate(session, cs, ran=ran)
+
+    @staticmethod
+    async def _working_bucket(session: AsyncSession) -> str:
+        value = await PlatformConfigService.get(session, "working_bucket_name")
+        text_value = (value or "").strip() if value is not None else ""
+        return "" if text_value in ("", "null") else text_value
+
+    @staticmethod
+    async def _terminate(session: AsyncSession, cs: ComputeSession, *, ran: bool):
+        """Save (when it ran) and release this run's Pod, addressed by its numeric session ID.
+
+        The adapter verifies the Pod is this run's before any exec or delete. A headless run never
+        writes the interactive home (no home prefix is passed). The outcome is recorded; a save or
+        release that could not be confirmed stays pending for ``reconcile_pending``.
+        """
+        adapter = get_notebook_adapter()
+        try:
+            result = await adapter.terminate_session(
+                str(cs.id),
+                pod_name=cs.compute_job_ref or "",
+                namespace=cs.provider_namespace or "bioaf-notebooks",
+                gcs_home_prefix="",
+                working_bucket=await NotebookExecutionService._working_bucket(session),
+                session_type=HEADLESS_SESSION_TYPE,
+                user_id=cs.user_id,
+                ran=ran,
+            )
+        except Exception as exc:
+            logger.warning("Headless session %s was not released now (error_type=%s)", cs.id, type(exc).__name__)
+            _record_cleanup(cs, "pending", save_outputs=ran)
+            await session.flush()
+            return None
+        details = result.provider_details or {}
+        release = details.get("release") or {}
+        released = all((release.get(k) or {}).get("state", "absent") in ("absent",) for k in ("pod", "service"))
+        if details.get("save_failed"):
+            _record_cleanup(cs, "pending", save_outputs=True)
+        elif not released:
+            _record_cleanup(cs, "pending", save_outputs=False)
+        else:
+            _record_cleanup(cs, "complete", save_outputs=False)
+        await session.flush()
+        return result
+
+    @staticmethod
+    async def reconcile_pending(session_factory, *, limit: int = 20) -> int:
+        """Settle finished headless runs whose save or release is still owed (the periodic pass).
+
+        The driver stops polling a run once it degrades or completes, so this pass, not the caller,
+        finishes the cleanup. Returns how many runs it settled.
+        """
+        from sqlalchemy import func
+
+        state = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "cleanup", "state")
+        async with session_factory() as db:
+            ids = (
+                (
+                    await db.execute(
+                        select(ComputeSession.id)
+                        .where(
+                            ComputeSession.session_type == HEADLESS_SESSION_TYPE,
+                            ComputeSession.status.in_(("failed", "completed", "stopped")),
+                            state == "pending",
+                        )
+                        .order_by(ComputeSession.id)
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        settled = 0
+        for session_id in ids:
+            try:
+                async with session_factory() as db:
+                    cs = await db.get(ComputeSession, session_id)
+                    if cs is None:
+                        continue
+                    owed = ((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")) is True
+                    await NotebookExecutionService._terminate(db, cs, ran=owed)
+                    await db.commit()
+                    if (_lifecycle(cs).get("cleanup") or {}).get("state") == "complete":
+                        settled += 1
+            except Exception:
+                logger.exception("Settling headless session %s failed", session_id)
+        return settled
+
+    @staticmethod
     async def _finalize_success(session: AsyncSession, cs: ComputeSession) -> None:
         from app.services.session_output_service import SessionOutputService
 
-        working_bucket = ""
-        working_bucket_value = await PlatformConfigService.get(session, "working_bucket_name")
-        if working_bucket_value is not None:
-            val = (working_bucket_value or "").strip()
-            if val and val != "null":
-                working_bucket = val
-
-        adapter = get_notebook_adapter()
-        terminate_result = await adapter.terminate_session(
-            cs.compute_job_ref or "",
-            pod_name=cs.compute_job_ref or "",
-            namespace=cs.provider_namespace or "bioaf-notebooks",
-            gcs_home_prefix=cs.gcs_home_prefix or "",
-            working_bucket=working_bucket,
-            session_type=HEADLESS_SESSION_TYPE,
-        )
+        working_bucket = await NotebookExecutionService._working_bucket(session)
+        terminate_result = await NotebookExecutionService._terminate(session, cs, ran=True)
+        if terminate_result is None or (terminate_result.provider_details or {}).get("save_failed"):
+            # The results are not saved yet: the Pod is kept and the run stays running for a retry.
+            cs.status = "running"
+            await session.flush()
+            return
 
         output_files = terminate_result.output_files
         if output_files:
@@ -277,3 +409,13 @@ class NotebookExecutionService:
         cs.status = "completed"
         cs.stopped_at = _now()
         await session.flush()
+
+
+def _lifecycle(cs: ComputeSession) -> dict:
+    return dict((cs.provider_metadata or {}).get("lifecycle") or {})
+
+
+def _record_cleanup(cs: ComputeSession, state: str, *, save_outputs: bool) -> None:
+    lifecycle = _lifecycle(cs)
+    lifecycle["cleanup"] = {"state": state, "save_outputs": save_outputs, "updated_at": _now().isoformat()}
+    cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": lifecycle}

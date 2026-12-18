@@ -1577,12 +1577,17 @@ class KubernetesNotebookProvider(NotebookProvider):
         if workload is not None and workload.cluster_instance:
             await self._get_api_client_async()
             self._require_instance(workload.cluster_instance)
+        if session_type == "headless":
+            # A background execution never writes the user's interactive home, whatever the caller
+            # passes; its results are /outputs and its executed notebook. Addressed by numeric id.
+            gcs_home_prefix = ""
+            pod_name = pod_name or notebook_pod_name(session_id)
         core_client = await k8s_call(self._get_k8s_core_client)
         pod_name_for_exec = pod_name if ran else ""
         if workload is not None:
             pod_name, namespace = workload.pod_name, workload.namespace
             pod_name_for_exec = pod_name if ran else ""
-        elif user_id is not None and session_type in INTERACTIVE_SESSION_TYPES and pod_name:
+        elif user_id is not None and session_type in (*INTERACTIVE_SESSION_TYPES, "headless") and pod_name:
             # A caller that names the owner but not a verified workload: same builder, legacy names.
             workload = notebook_workload(session_id, user_id, session_type, namespace=namespace, pod_name=pod_name)
         if workload is not None:

@@ -2396,6 +2396,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_headless_lifecycle.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_historical_foreign_links.py": {
    "category": "real_commit",
    "evidence": [
