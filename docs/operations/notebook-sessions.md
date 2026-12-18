@@ -27,7 +27,11 @@ Saves never follow a symbolic link out of the home or `/outputs` (S3 `--no-follo
 `gsutil rsync -e`): a link is skipped, not copied as the file it points to. Only a confirmed save is
 registered; a failed attempt's files are not, and a later confirmed save that replaced a registered
 file's bytes updates that File and verifies it again. The saved files are recorded before the Pod is
-deleted, so a crash between the two leaves them to finish. Once they are recorded the save counts
+deleted, so a crash between the two leaves them to finish once the session has finished (a session
+still running after its Stop died keeps working, and its next confirmed save replaces that record).
+Unfinished output records are retried least recently attempted first (`lifecycle.outputs_attempted_at`).
+An output already moved to results that a later save changed is never left looking complete: its
+record stays for an operator. Once they are recorded the save counts
 as confirmed: if the release that follows fails (its reply lost, say), the retry only releases and
 never saves again. Every exec and delete addresses the Pod by the UID recorded at launch (or, for an
 older session, the UID read when the save starts), and that UID is checked again before each command:
@@ -100,7 +104,10 @@ Pod is that run's. A launch with no recorded outcome fails after 30 minutes; a r
 after 24 hours fails. Unfinished runs are observed by the notebook lifecycle job whether or not the driver still polls,
 one observer at a time, least recently observed first (`lifecycle.observed_at`), so long runs never
 crowd out later ones. Results whose registration did not finish are finished from the record
-without the Pod, and the Pod is then released if that never happened. A headless run past the idle
+without the Pod, and the Pod is then released if that never happened: the release is recorded as
+owed in the same commit as the saved files, for every ending (success, failure, idle stop). A failed
+run's files are saved but never registered, including by the periodic pass. Every terminate reads the
+run's Pod and deletes it through one refreshed client pinned to one cluster instance. A headless run past the idle
 timeout is stopped through its own path (its organization, cluster instance and Pod UID), saved,
 registered and released like any other ending; its status reads `stopped`. A run counts as completed only when the adapter confirms its results were saved;
 a run whose Pod disappeared before that is failed (`cleanup.work_lost`), so the validation driver's

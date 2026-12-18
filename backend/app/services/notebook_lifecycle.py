@@ -456,23 +456,40 @@ async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
             counts["errors"] += 1
             logger.exception("Cleaning up notebook session %s failed", session_id)
     # Saved outputs whose registration or move to results did not finish (the Pod may be gone): any
-    # worker finishes them from the record.
+    # worker finishes them from the record. Only a finished session's: one still running (its Stop died
+    # after recording the files) keeps working, and its next confirmed save replaces the record.
+    # Least recently attempted first, stamped before the attempt, so ones that keep failing rotate.
     outputs = await _ids(
         factory,
         select(NotebookSession.id)
         .where(
+            NotebookSession.status.in_(FINISHED),
             NotebookSession.session_type.in_(INTERACTIVE_SESSION_TYPES),
             func.jsonb_typeof(NotebookSession.provider_metadata["lifecycle"]["outputs_pending"]) == "object",
         )
-        .order_by(NotebookSession.id)
+        .order_by(_lifecycle_field("outputs_attempted_at").asc().nulls_first(), NotebookSession.id)
         .limit(CLEANUP_BATCH),
     )
+    if outputs:
+        from sqlalchemy import text
+
+        async with factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+                    "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+                    "|| jsonb_build_object('outputs_attempted_at', CAST(:now AS text))) WHERE id IN ("
+                    "SELECT id FROM compute_sessions WHERE id = ANY(:ids) FOR UPDATE SKIP LOCKED)"
+                ),
+                {"now": now.isoformat(), "ids": list(outputs)},
+            )
+            await db.commit()
     for session_id in outputs:
         try:
             async with factory() as db:
                 ns = await _load(db, session_id)
                 pending = ((ns.provider_metadata or {}).get("lifecycle") or {}).get("outputs_pending") if ns else None
-                if ns is not None and isinstance(pending, dict):
+                if ns is not None and ns.status in FINISHED and isinstance(pending, dict):
                     from app.services.notebook_service import NotebookService
 
                     await NotebookService.finish_outputs(

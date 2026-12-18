@@ -284,3 +284,122 @@ async def test_a_lost_release_reply_after_a_confirmed_save_never_saves_again(ses
     assert lifecycle["cleanup"]["state"] == "pending"
     assert lifecycle["cleanup"]["save_outputs"] is False
     assert lifecycle["outputs_pending"]["files"] == files
+
+
+# -- fourth review --------------------------------------------------------------------------------
+
+
+class _Crash(BaseException):
+    """The worker dies; its open transaction is lost."""
+
+
+class _CrashAfterRecording(_LostReleaseReplyAdapter):
+    async def terminate_session(self, session_id, **kwargs):
+        self.terminate_calls.append(kwargs)
+        await kwargs["before_release"](self.files)
+        raise _Crash()
+
+
+class _ConfirmedAdapter(_LostReleaseReplyAdapter):
+    async def terminate_session(self, session_id, **kwargs):
+        from app.adapters.models import ServiceState, StoredObject, TerminationResult
+
+        self.terminate_calls.append(kwargs)
+        await kwargs["before_release"](self.files)
+        outputs = [
+            StoredObject(filename=f["filename"], storage_uri=f["gcs_uri"], size_bytes=f["size_bytes"])
+            for f in self.files
+        ]
+        release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
+        return TerminationResult(
+            status=ServiceState.STOPPED, output_files=outputs, provider_details={"saved": True, "release": release}
+        )
+
+
+async def test_a_crash_during_stop_never_registers_a_still_running_sessions_first_save(session, admin_user, db_engine):
+    """Fourth review: recovery moved the first save to results while the session ran on; a later Stop's
+    newer bytes were then never registered."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns, store, files = await _world(session, admin_user)
+    sid = ns.id
+    ns.status = "running"
+    await PlatformConfigService.set(session, "working_bucket_name", WORK)
+    await session.commit()
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+        with pytest.raises(_Crash):
+            await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=_CrashAfterRecording(files))
+    await session.rollback()
+
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+        await _pass(factory)  # the session still runs: its first save is not its result
+    async with factory() as db:
+        assert (await db.execute(select(File.id).where(File.source_notebook_session_id == sid))).all() == []
+
+    async with factory() as db:  # the dead worker's claim expires (45 minutes) before the next Stop
+        from datetime import datetime, timedelta, timezone
+
+        row = await db.get(NotebookSession, sid)
+        assert row is not None
+        lifecycle = dict((row.provider_metadata or {})["lifecycle"])
+        lifecycle["save_claim"] = {
+            **lifecycle["save_claim"],
+            "at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+        }
+        row.provider_metadata = {**(row.provider_metadata or {}), "lifecycle": lifecycle}
+        await db.commit()
+    newer = [dict(f, size_bytes=f["size_bytes"] + 50) for f in files]
+    for f in newer:
+        store.put(f["gcs_uri"], b"n" * f["size_bytes"])
+    async with factory() as db:
+        row = await db.get(NotebookSession, sid)
+        assert row is not None
+        with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+            await NotebookService.terminate_and_save_outputs(db, row, ran=True, adapter=_ConfirmedAdapter(newer))
+        await db.commit()
+    async with factory() as db:
+        sizes = sorted(
+            s or 0
+            for s in (await db.execute(select(File.size_bytes).where(File.source_notebook_session_id == sid))).scalars()
+        )
+    assert sizes == sorted(f["size_bytes"] for f in newer)
+
+
+async def test_output_recovery_rotates_past_sessions_that_keep_failing(session, admin_user, db_engine, monkeypatch):
+    """Fourth review: every pass retried the same lowest ids; a later session was never selected."""
+    from app.services import notebook_lifecycle
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    monkeypatch.setattr(notebook_lifecycle, "CLEANUP_BATCH", 2)
+    ids = []
+    for _ in range(3):
+        ns = NotebookSession(
+            user_id=admin_user.id,
+            organization_id=admin_user.organization_id,
+            session_type="jupyter",
+            resource_profile="small",
+            cpu_cores=1,
+            memory_gb=2,
+            status="stopped",
+            compute_job_ref="bioaf-notebook-x",
+            provider_metadata={
+                "lifecycle": {
+                    "cleanup": {"state": "complete"},
+                    "outputs_pending": {"files": [], "working_bucket": WORK},
+                }
+            },
+        )
+        session.add(ns)
+        await session.commit()
+        ids.append(ns.id)
+    attempted: list[int] = []
+
+    async def finish(db, ns, files, *, working_bucket):
+        attempted.append(ns.id)
+        return False  # keeps failing
+
+    monkeypatch.setattr(NotebookService, "finish_outputs", staticmethod(finish))
+    for _ in range(2):
+        await _pass(factory)
+    assert set(ids) <= set(attempted)

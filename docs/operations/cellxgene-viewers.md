@@ -120,7 +120,8 @@ verified, and only when that plan deletes the EKS cluster, bioAF:
    its own viewer, a recorded attempt whose record lacks its cluster instance or Service UID (a create
    whose reply was lost), on another cluster instance (or when the current instance cannot be read)
    or with another UID, or (for a Service from before attempt records) no publication or record
-   vouching for it;
+   vouching for it, a recorded attempt for its publication (a Service without an attempt label is then
+   unproven), or a legacy record holding another UID;
 5. deletes each verified Service under its UID and resource version (Deployments and publication
    status are left to the cluster's destruction) and records the progress on its record, and
 6. re-reads the listing until it is empty, for up to 10 minutes.

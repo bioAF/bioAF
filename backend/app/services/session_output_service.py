@@ -112,6 +112,15 @@ class SessionOutputService:
                 row = by_path.get(key)
                 if (
                     row is not None
+                    and row.storage_uri != f.get("gcs_uri")
+                    and row.size_bytes != f.get("size_bytes")
+                    and f.get("size_bytes") is not None
+                ):
+                    # The File already moved to results, and a later confirmed save put other bytes at its
+                    # working path. Never kept silently as complete: the record stays for an operator.
+                    raise RuntimeError(f"session {session_id}'s output {key} was saved again after it moved to results")
+                if (
+                    row is not None
                     and row.storage_uri == f.get("gcs_uri")
                     and f.get("size_bytes") is not None
                     and row.size_bytes != f.get("size_bytes")
