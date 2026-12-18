@@ -115,6 +115,7 @@ def _session_termination_from_dict(d: dict) -> TerminationResult:
             **({"save_failed": True} if d.get("save_failed") else {}),
             **({"saved": True} if d.get("saved") else {}),
             **({"home_recovery_prefix": d["home_recovery_prefix"]} if d.get("home_recovery_prefix") else {}),
+            **({"pod_gone_before_save": True} if d.get("pod_gone_before_save") else {}),
         },
     )
 
@@ -1572,6 +1573,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         """
         from app.adapters.notebooks.lifecycle import pod_ownership
 
+        pod_gone_before_save = False
         if workload is not None and workload.cluster_instance:
             await self._get_api_client_async()
             self._require_instance(workload.cluster_instance)
@@ -1598,6 +1600,8 @@ class KubernetesNotebookProvider(NotebookProvider):
                 return result
             if ownership == "absent":
                 pod_name_for_exec = ""
+                # Unsaved work lived only in the Pod: report the loss rather than a save.
+                pod_gone_before_save = bool(ran)
         save_failed = False
 
         # Final git commit + push before sync-out
@@ -1817,6 +1821,8 @@ class KubernetesNotebookProvider(NotebookProvider):
             result["saved"] = True
             if home_recovery:
                 result["home_recovery_prefix"] = home_recovery
+            if pod_gone_before_save:
+                result["pod_gone_before_save"] = True
             return result
 
         # Delete pod (headless runs and callers that do not name the owner)

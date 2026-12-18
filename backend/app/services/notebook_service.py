@@ -728,6 +728,10 @@ async def record_release(session: AsyncSession, ns: NotebookSession, result: Ter
     cleanup = WorkloadRelease.model_validate(release).as_cleanup(datetime.now(timezone.utc))
     if result.provider_details.get("saved"):
         cleanup["save_outputs"] = False
+    if result.provider_details.get("pod_gone_before_save") and _lifecycle(ns).get("cleanup", {}).get("save_outputs"):
+        # The only copy of the owed work went with its Pod; nothing can save it now. Kept visible.
+        logger.warning("Notebook session %s: its pod was gone before its work was saved", ns.id)
+        cleanup["work_lost"] = "the pod was gone before its work was saved"
     if result.provider_details.get("home_recovery_prefix"):
         # The home was saved beside the user's home (its restore was never confirmed): an operator
         # reconciles it with the last verified home (docs/operations/notebook-sessions.md).

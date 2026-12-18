@@ -145,3 +145,44 @@ async def test_a_gcs_listing_is_parsed_when_it_succeeds(adapter):
     result = await _run_gcs(adapter, core, listing)
     assert not result.get("save_failed")
     assert [f["gcs_uri"] for f in result["output_files"]] == ["gs://bioaf-working/sessions/42/outputs/plot.png"]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_gone_before_its_owed_save_is_reported_not_counted_as_saved(adapter):
+    """The Pod (the only copy of unsaved work) vanished: nothing can be saved now, and the outcome says so."""
+    core = FakeCore(services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    result, execs = await _terminate(adapter, core)
+    assert execs == []
+    assert result["pod_gone_before_save"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_record_keeps_the_loss_visible(session, admin_user):
+    from app.adapters.models import ServiceState, TerminationResult
+    from app.models.notebook_session import NotebookSession
+    from app.services.notebook_service import record_release
+
+    ns = NotebookSession(
+        user_id=admin_user.id,
+        organization_id=admin_user.organization_id,
+        session_type="jupyter",
+        resource_profile="small",
+        cpu_cores=1,
+        memory_gb=2,
+        status="running",
+        compute_job_ref="bioaf-notebook-x",
+        provider_metadata={"lifecycle": {"cleanup": {"save_outputs": True}}},
+    )
+    session.add(ns)
+    await session.commit()
+    release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
+    result = TerminationResult(
+        status=ServiceState.STOPPED,
+        provider_details={"release": release, "saved": True, "pod_gone_before_save": True},
+    )
+    await record_release(session, ns, result)
+    await session.commit()
+    cleanup = ns.provider_metadata["lifecycle"]["cleanup"]
+    assert cleanup["state"] == "complete"
+    assert cleanup["work_lost"] == "the pod was gone before its work was saved"
