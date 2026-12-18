@@ -114,3 +114,127 @@ async def test_a_partial_move_keeps_the_working_prefix_until_every_file_has_move
     async with factory() as db:
         count = len((await db.execute(select(File.id).where(File.source_notebook_session_id == sid))).all())
     assert count == 2  # registered once each, across the retry
+
+
+class _SavingAdapter:
+    """Saves (or fails to), then calls the caller's ``before_release`` with the saved files."""
+
+    manages_workloads = False
+
+    def __init__(self, files, *, saved=True, check=None):
+        self.files = files
+        self.saved = saved
+        self.check = check
+        self.calls = 0
+
+    async def terminate_session(self, session_id, **kwargs):
+        from app.adapters.models import ServiceState, StoredObject, TerminationResult
+
+        self.calls += 1
+        outputs = [
+            StoredObject(filename=f["filename"], storage_uri=f["gcs_uri"], size_bytes=f["size_bytes"])
+            for f in self.files
+        ]
+        if not self.saved:
+            return TerminationResult(
+                status=ServiceState.STOPPED, output_files=outputs, provider_details={"save_failed": True}
+            )
+        hook = kwargs.get("before_release")
+        if hook is not None:
+            await hook(self.files)
+        if self.check is not None:
+            await self.check()
+        release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
+        return TerminationResult(
+            status=ServiceState.STOPPED, output_files=outputs, provider_details={"saved": True, "release": release}
+        )
+
+
+async def test_the_inventory_is_committed_before_the_pod_is_released_and_survives_a_rollback(
+    session, admin_user, db_engine
+):
+    from app.platform.platform_config_service import PlatformConfigService
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns, store, files = await _world(session, admin_user)
+    sid = ns.id
+    await PlatformConfigService.set(session, "working_bucket_name", WORK)
+    await session.commit()
+    seen = {}
+
+    async def check():
+        seen["pending"], _ = await _pending(factory, sid)  # another worker's view at release time
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=store),
+        patch.object(SessionOutputService, "register_outputs", AsyncMock(side_effect=RuntimeError("crash"))),
+    ):
+        await NotebookService.terminate_and_save_outputs(
+            session, ns, ran=True, adapter=_SavingAdapter(files, check=check)
+        )
+    assert seen["pending"] is not None  # durable before the Pod went
+    await session.rollback()  # the caller's own transaction is lost
+    pending, _ = await _pending(factory, sid)
+    assert pending is not None
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+        await _pass(factory)
+    pending, _ = await _pending(factory, sid)
+    assert pending is None
+
+
+async def test_an_unsuccessful_save_registers_nothing_and_a_retry_registers_its_own_bytes(
+    session, admin_user, db_engine
+):
+    from app.platform.platform_config_service import PlatformConfigService
+
+    ns, store, files = await _world(session, admin_user)
+    sid = ns.id
+    await PlatformConfigService.set(session, "working_bucket_name", WORK)
+    await session.commit()
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+        await NotebookService.terminate_and_save_outputs(
+            session, ns, ran=True, adapter=_SavingAdapter(files, saved=False)
+        )
+        await session.commit()
+        assert (await session.execute(select(File.id).where(File.source_notebook_session_id == sid))).all() == []
+
+        updated = [dict(f, size_bytes=f["size_bytes"] + 100) for f in files]
+        for f in updated:
+            store.put(f["gcs_uri"], b"x" * f["size_bytes"])
+        await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=_SavingAdapter(updated))
+        await session.commit()
+    sizes = sorted(
+        (await session.execute(select(File.size_bytes).where(File.source_notebook_session_id == sid))).scalars()
+    )
+    assert sizes == sorted(f["size_bytes"] for f in updated)
+
+
+async def test_a_later_confirmed_save_refreshes_a_registered_file_at_the_same_path(session, admin_user):
+    ns, store, files = await _world(session, admin_user)
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+        await SessionOutputService.register_outputs(
+            session,
+            session_id=ns.id,
+            organization_id=ns.organization_id,
+            project_id=None,
+            experiment_id=None,
+            user_id=ns.user_id,
+            gcs_files=files,
+        )
+        await session.commit()
+        newer = [dict(files[0], size_bytes=999)]
+        assert (
+            await SessionOutputService.register_outputs(
+                session,
+                session_id=ns.id,
+                organization_id=ns.organization_id,
+                project_id=None,
+                experiment_id=None,
+                user_id=ns.user_id,
+                gcs_files=newer,
+            )
+            == 0
+        )
+        await session.commit()
+    row = (await session.execute(select(File).where(File.storage_uri == files[0]["gcs_uri"]))).scalar_one()
+    assert row.size_bytes == 999

@@ -246,6 +246,26 @@ class NotebookExecutionService:
         """
         if cs.status in ("completed", "failed", "stopped"):
             return cs
+        # One observer at a time (the driver's poll and the periodic worker): another holding the run
+        # is already advancing it; this call leaves it to that one. Held until the caller commits.
+        held = await session.scalar(
+            select(ComputeSession.id).where(ComputeSession.id == cs.id).with_for_update(skip_locked=True)
+        )
+        if held is None:
+            return cs
+
+        pending_outputs = _lifecycle(cs).get("outputs_pending")
+        if isinstance(pending_outputs, dict):
+            # The results were saved and the Pod may be gone: finish registration and the move from the
+            # record, never from the Pod (whose absence would otherwise read as lost work).
+            files = list(pending_outputs.get("files") or [])
+            if await NotebookExecutionService._finish_outputs(
+                session, cs, files, pending_outputs.get("working_bucket") or ""
+            ):
+                cs.status = "completed"
+                cs.stopped_at = _now()
+                await session.flush()
+            return cs
 
         now = _now()
         started = cs.started_at or now
@@ -308,19 +328,29 @@ class NotebookExecutionService:
         pending for ``reconcile_pending``. Returns the result, or None when the call failed.
         """
         adapter = get_notebook_adapter()
+        working_bucket = await NotebookExecutionService._working_bucket(session)
+
+        async def record_saved(files: list[dict]) -> None:
+            # The run's saved files are durable before its Pod is deleted (the same inventory as Stop).
+            from app.services.notebook_service import NotebookService
+
+            await NotebookService.record_outputs_pending(session, cs, files, working_bucket=working_bucket)
+            await session.commit()
+
         try:
             result = await adapter.terminate_session(
                 str(cs.id),
                 pod_name=cs.compute_job_ref or "",
                 namespace=cs.provider_namespace or "bioaf-notebooks",
                 gcs_home_prefix="",
-                working_bucket=await NotebookExecutionService._working_bucket(session),
+                working_bucket=working_bucket,
                 session_type=HEADLESS_SESSION_TYPE,
                 user_id=cs.user_id,
                 organization_id=cs.organization_id,
                 cluster_instance=_lifecycle(cs).get("cluster_instance"),
                 pod_uid=_lifecycle(cs).get("pod_uid"),
                 ran=ran,
+                before_release=record_saved if ran else None,
             )
         except Exception as exc:
             logger.warning("Headless session %s was not released now (error_type=%s)", cs.id, type(exc).__name__)
@@ -343,6 +373,19 @@ class NotebookExecutionService:
         return result
 
     @staticmethod
+    async def _finish_outputs(
+        session: AsyncSession, cs: ComputeSession, files: list[dict], working_bucket: str
+    ) -> bool:
+        """Register and move the run's saved results through the same owner as interactive Stop."""
+        from app.services.notebook_service import NotebookService
+
+        done = await NotebookService.finish_outputs(session, cs, files, working_bucket=working_bucket)
+        if not done:
+            cs.status = "running"
+            await session.flush()
+        return done
+
+    @staticmethod
     def _results_saved(result) -> bool:
         details = (result.provider_details or {}) if result is not None else {}
         return details.get("saved") is True and not details.get("pod_gone_before_save")
@@ -354,7 +397,7 @@ class NotebookExecutionService:
         The driver stops polling a run once it degrades or completes, so this pass, not the caller,
         finishes the cleanup. Returns how many runs it settled.
         """
-        from sqlalchemy import func
+        from sqlalchemy import and_, func, or_
 
         state = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "cleanup", "state")
         async with session_factory() as db:
@@ -364,10 +407,16 @@ class NotebookExecutionService:
                         select(ComputeSession.id)
                         .where(
                             ComputeSession.session_type == HEADLESS_SESSION_TYPE,
-                            # A run whose save failed stays running; it is retried here too, so the
-                            # work does not depend on its caller still polling.
-                            ComputeSession.status.in_(("running", "failed", "completed", "stopped")),
-                            state == "pending",
+                            # Every unfinished run is observed here, whether or not its caller still
+                            # polls (or ever recorded an obligation); finished ones only while cleanup
+                            # is owed.
+                            or_(
+                                ComputeSession.status.in_(("pending", "running")),
+                                and_(
+                                    ComputeSession.status.in_(("failed", "completed", "stopped")),
+                                    state == "pending",
+                                ),
+                            ),
                         )
                         .order_by(ComputeSession.id)
                         .limit(limit)
@@ -383,14 +432,17 @@ class NotebookExecutionService:
                     cs = await db.get(ComputeSession, session_id)
                     if cs is None:
                         continue
-                    if cs.status == "running":
+                    if cs.status in ("pending", "running"):
                         # Same path as the caller's poll: observe, then finalize or fail.
                         await NotebookExecutionService.poll_execution(db, cs)
                     else:
                         owed = ((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")) is True
                         await NotebookExecutionService._terminate(db, cs, ran=owed)
                     await db.commit()
-                    if (_lifecycle(cs).get("cleanup") or {}).get("state") == "complete":
+                    if cs.status in ("completed", "failed") and (_lifecycle(cs).get("cleanup") or {}).get("state") in (
+                        "complete",
+                        None,
+                    ):
                         settled += 1
             except Exception:
                 logger.exception("Settling headless session %s failed", session_id)
@@ -398,7 +450,6 @@ class NotebookExecutionService:
 
     @staticmethod
     async def _finalize_success(session: AsyncSession, cs: ComputeSession) -> None:
-        from app.services.session_output_service import SessionOutputService
 
         working_bucket = await NotebookExecutionService._working_bucket(session)
         terminate_result = await NotebookExecutionService._terminate(session, cs, ran=True)
@@ -415,35 +466,16 @@ class NotebookExecutionService:
             await session.flush()
             return
 
-        output_files = terminate_result.output_files
-        if output_files:
-            await SessionOutputService.register_outputs(
-                session,
-                session_id=cs.id,
-                organization_id=cs.organization_id,
-                project_id=cs.project_id,
-                experiment_id=cs.experiment_id,
-                user_id=cs.user_id,
-                gcs_files=[
-                    {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes} for o in output_files
-                ],
-            )
-
+        output_files = [
+            {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
+            for o in terminate_result.output_files
+        ]
         if terminate_result.output_prefix:
             cs.gcs_output_prefix = terminate_result.output_prefix
-
-        if working_bucket and output_files:
-            results_bucket_value = await PlatformConfigService.get(session, "results_bucket_name")
-            results_bucket = (results_bucket_value or "").strip() if results_bucket_value is not None else ""
-            if results_bucket and results_bucket != "null":
-                final_prefix = await SessionOutputService.move_outputs_to_results_bucket(
-                    session,
-                    session_id=cs.id,
-                    working_bucket=working_bucket,
-                    results_bucket=results_bucket,
-                    organization_id=cs.organization_id,
-                )
-                cs.gcs_output_prefix = final_prefix
+        if output_files and not await NotebookExecutionService._finish_outputs(
+            session, cs, output_files, working_bucket
+        ):
+            return  # registered and moved later from the record (still running until then)
 
         cs.status = "completed"
         cs.stopped_at = _now()

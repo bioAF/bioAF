@@ -352,6 +352,13 @@ class NotebookService:
             if val and val != "null":
                 working_bucket = val
 
+        async def record_saved(files: list[dict]) -> None:
+            # Durable before the Pod is deleted: a crash after this still leaves the inventory to finish.
+            await NotebookService.record_outputs_pending(
+                session, notebook_session, files, working_bucket=working_bucket
+            )
+            await session.commit()
+
         # Terminate via the notebook adapter, after the shared identity and cluster checks
         terminate_result = await terminate_verified(
             session,
@@ -361,6 +368,7 @@ class NotebookService:
             working_bucket=working_bucket,
             ran_flag=True,
             session_id_arg=session_id_arg,
+            before_release=record_saved,
         )
 
         gcs_output_prefix = terminate_result.output_prefix
@@ -371,10 +379,35 @@ class NotebookService:
             {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
             for o in terminate_result.output_files
         ]
-        if output_files:
+        # Only a confirmed save is registered: the bytes of an attempt that failed are not the results.
+        if output_files and (terminate_result.provider_details or {}).get("saved"):
             await NotebookService.finish_outputs(session, notebook_session, output_files, working_bucket=working_bucket)
 
         return terminate_result
+
+    @staticmethod
+    async def record_outputs_pending(
+        session: AsyncSession, notebook_session: NotebookSession, output_files: list[dict], *, working_bucket: str
+    ) -> None:
+        """Record a confirmed save's files (``lifecycle.outputs_pending``) in the caller's transaction."""
+        from app.adapters.session_status import transition_in
+
+        await session.flush()
+
+        pending = {
+            "files": output_files,
+            "working_bucket": working_bucket,
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+        await transition_in(
+            session,
+            organization_id=notebook_session.organization_id,
+            session_id=notebook_session.id,
+            expected_statuses=None,
+            expected_job_ref=notebook_session.compute_job_ref,
+            lifecycle={"outputs_pending": pending},
+        )
+        await session.refresh(notebook_session, ["provider_metadata"])
 
     @staticmethod
     async def finish_outputs(
@@ -391,18 +424,8 @@ class NotebookService:
         from app.adapters.session_status import transition_in
         from app.services.session_output_service import SessionOutputService
 
-        pending = {
-            "files": output_files,
-            "working_bucket": working_bucket,
-            "at": datetime.now(timezone.utc).isoformat(),
-        }
-        await transition_in(
-            session,
-            organization_id=notebook_session.organization_id,
-            session_id=notebook_session.id,
-            expected_statuses=None,
-            expected_job_ref=notebook_session.compute_job_ref,
-            lifecycle={"outputs_pending": pending},
+        await NotebookService.record_outputs_pending(
+            session, notebook_session, output_files, working_bucket=working_bucket
         )
         try:
             async with session.begin_nested():
@@ -448,6 +471,7 @@ class NotebookService:
             expected_job_ref=notebook_session.compute_job_ref,
             lifecycle={"outputs_pending": None},
         )
+        await session.refresh(notebook_session, ["provider_metadata"])
         return True
 
     @staticmethod
@@ -660,6 +684,7 @@ async def terminate_verified(
     working_bucket: str | None = None,
     ran_flag: bool = False,
     session_id_arg: str | None = None,
+    before_release=None,
 ) -> TerminationResult:
     """The one way any stop terminates a session: verify, then exec/save/delete, then record.
 
@@ -703,6 +728,7 @@ async def terminate_verified(
             working_bucket=working_bucket,
             ran_flag=ran_flag,
             session_id_arg=session_id_arg,
+            before_release=before_release,
         )
     finally:
         if claim is not None:
@@ -721,6 +747,7 @@ async def _terminate_claimed(
     working_bucket: str | None,
     ran_flag: bool,
     session_id_arg: str | None,
+    before_release=None,
 ) -> TerminationResult:
     """terminate_verified once the workload is verified (and its save claimed, when it ran)."""
     kwargs: dict = {
@@ -736,6 +763,8 @@ async def _terminate_claimed(
         kwargs["ran"] = ran
     if verdict.workload is not None:
         kwargs["workload"] = verdict.workload  # the verified identity, used as is by the adapter
+    if before_release is not None:
+        kwargs["before_release"] = before_release
     try:
         if verdict.workload is not None:
             target_id = str(verdict.workload.session_id)

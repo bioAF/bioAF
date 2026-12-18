@@ -692,14 +692,16 @@ async def test_a_retried_save_registers_each_output_once(session, admin_user, db
         filename="result.csv", storage_uri=f"gs://w/sessions/{ns.id}/outputs/result.csv", size_bytes=12
     )
     adapter = FakeAdapter()
-    adapter.terminate_session = AsyncMock(
-        return_value=TerminationResult(
-            output_files=[output], provider_details={"release": kept.model_dump(), "save_failed": True}
-        )
+    failed = TerminationResult(
+        output_files=[output], provider_details={"release": kept.model_dump(), "save_failed": True}
     )
+    # Two saves that failed (nothing registered: their bytes are not the results), then two confirmed
+    # saves of the same output (step 10 review): registered exactly once.
+    saved = TerminationResult(output_files=[output], provider_details={"release": kept.model_dump(), "saved": True})
+    adapter.terminate_session = AsyncMock(side_effect=[failed, failed, saved, saved])
     monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
 
-    for _ in range(3):
+    for _ in range(4):
         await svc_module.NotebookService.terminate_and_save_outputs(session, ns, ran=True)
         await session.commit()
 

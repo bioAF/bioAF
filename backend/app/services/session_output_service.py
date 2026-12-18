@@ -85,10 +85,10 @@ class SessionOutputService:
         # A save can be retried (a stop whose pod could not be released yet runs the save again): an
         # output this session already registered is recognized by its exact path below the session's
         # prefix, in either store (it may have moved to results), never by its basename alone.
-        existing_uris = (
+        existing_rows = (
             (
                 await session.execute(
-                    select(File.storage_uri).where(
+                    select(File).where(
                         File.source_notebook_session_id == session_id,
                         File.organization_id == organization_id,
                         File.source_type == source_type,
@@ -98,7 +98,9 @@ class SessionOutputService:
             .scalars()
             .all()
         )
-        existing = {session_relative_path(uri or "", session_id) for uri in existing_uris} - {None}
+        by_path = {session_relative_path(row.storage_uri or "", session_id): row for row in existing_rows}
+        by_path.pop(None, None)
+        existing = set(by_path)
         registered = 0
         for f in gcs_files:
             filename = f["filename"]
@@ -107,6 +109,20 @@ class SessionOutputService:
                 continue
             key = relative if relative is not None else f.get("gcs_uri")
             if key in existing:
+                row = by_path.get(key)
+                if (
+                    row is not None
+                    and row.storage_uri == f.get("gcs_uri")
+                    and f.get("size_bytes") is not None
+                    and row.size_bytes != f.get("size_bytes")
+                ):
+                    # A later confirmed save replaced these bytes at the same path: the File describes
+                    # what is stored now, and is verified again, rather than keeping the earlier attempt's.
+                    row.size_bytes = f.get("size_bytes")
+                    await session.flush()
+                    await FileVerificationService.begin(
+                        session, row, Expectation.none(source_type), expected_size=f.get("size_bytes") or None
+                    )
                 continue
             existing.add(key)
             # Skip excluded files

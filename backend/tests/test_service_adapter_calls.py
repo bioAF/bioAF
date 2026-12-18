@@ -56,7 +56,16 @@ class RecordingNotebooks:
     fail: bool = False
 
     async def terminate_session(self, session_id, **kwargs):
+        # The inventory hook (step 10 review) is a callable; it is called, not compared.
+        hook = kwargs.pop("before_release", None)
         self.terminations.append({"session_id": session_id, **kwargs})
+        if hook is not None and self.result.output_files and (self.result.provider_details or {}).get("saved"):
+            await hook(
+                [
+                    {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
+                    for o in self.result.output_files
+                ]
+            )
         if self.fail:
             raise RuntimeError("cluster unreachable")
         return self.result
@@ -390,7 +399,9 @@ async def _stop_with_outputs(session, user, *, fail_copy: bool = False):
         StoredObject(filename=u.rsplit("/", 1)[1], storage_uri=u, size_bytes=len(o.data))
         for u, o in store.objects.items()
     ]
-    notebooks = RecordingNotebooks(result=TerminationResult(output_files=outputs, output_prefix=prefix))
+    notebooks = RecordingNotebooks(
+        result=TerminationResult(output_files=outputs, output_prefix=prefix, provider_details={"saved": True})
+    )
 
     with (
         patch("app.services.notebook_service.get_notebook_adapter", return_value=notebooks),

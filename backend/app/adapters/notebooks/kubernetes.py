@@ -1589,6 +1589,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         organization_id: int | None = None,
         cluster_instance: str | None = None,
         pod_uid: str | None = None,
+        before_release=None,
     ) -> dict:
         """Final git commit, sync outputs to GCS, then delete pod and service.
 
@@ -1867,6 +1868,22 @@ class KubernetesNotebookProvider(NotebookProvider):
                 result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
                 result["save_failed"] = True
                 return result
+            if before_release is not None and pod_name_for_exec:
+                # The caller makes the saved files durable (its output inventory) before the Pod, the
+                # last place they could otherwise be recovered from, is deleted.
+                try:
+                    await before_release(output_files)
+                except Exception as exc:
+                    logger.warning(
+                        "Keeping pod %s: its saved files could not be recorded (%s)", pod_name, type(exc).__name__
+                    )
+                    kept = WorkloadRelease(
+                        pod=ResourceRelease(state="failed", detail="saved files not recorded; pod kept"),
+                        service=ResourceRelease(state="failed", detail="kept until the files are recorded"),
+                    )
+                    result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
+                    result["save_failed"] = True
+                    return result
             release = await self.release_session_resources(workload)
             result = self._terminated(session_id, output_files, gcs_output_prefix, release)
             # Saved, or nothing left to save: the saves ran and succeeded, the session never

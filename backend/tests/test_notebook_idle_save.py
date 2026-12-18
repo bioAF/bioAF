@@ -34,7 +34,7 @@ class _Adapter:
             status=ServiceState.STOPPED,
             output_files=[StoredObject(filename="plot.png", storage_uri=uri, size_bytes=10)],
             output_prefix="gs://bioaf-working/sessions/x/outputs/",
-            provider_details={},
+            provider_details={"saved": True},  # a confirmed save: only then are outputs registered
         )
 
 

@@ -315,3 +315,49 @@ async def test_headless_termination_never_acts_through_another_cluster_instance(
     with pytest.raises(NotebookClusterChangedError):
         await _terminate_headless(k8s, core, cluster_instance="recorded-instance")
     assert "bioaf-notebook-55" in core.pods
+
+
+@pytest.mark.asyncio
+async def test_a_headless_run_whose_caller_never_polls_is_observed_by_the_periodic_pass(
+    session, admin_user, monkeypatch, db_engine
+):
+    """Second review: no cleanup obligation exists yet, and the driver stopped polling."""
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    finished = _adapter(status=ServiceState.STOPPED)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with patch.object(nes, "get_notebook_adapter", return_value=finished):
+        await NotebookExecutionService.reconcile_pending(factory)
+    finished.get_session_status.assert_awaited()
+    async with factory() as db:
+        assert (await db.get(ComputeSession, cs.id)).status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_headless_results_whose_registration_failed_are_finished_without_the_pod(
+    session, admin_user, monkeypatch, db_engine
+):
+    from app.services.session_output_service import SessionOutputService
+
+    out = StoredObject(
+        filename="deg_results.csv", storage_uri="gs://w/sessions/1/outputs/deg_results.csv", size_bytes=3
+    )
+
+    async def terminate(session_id, **kwargs):
+        files = [{"filename": out.filename, "gcs_uri": out.storage_uri, "size_bytes": 3}]
+        await kwargs["before_release"](files)
+        release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
+        return TerminationResult(output_files=[out], provider_details={"saved": True, "release": release})
+
+    adapter = _adapter(status=ServiceState.STOPPED)
+    adapter.terminate_session = AsyncMock(side_effect=terminate)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    with patch.object(SessionOutputService, "register_outputs", AsyncMock(side_effect=RuntimeError("db hiccup"))):
+        cs = await _poll(session, cs, adapter)
+    assert cs.status == "running"
+    await session.commit()
+    adapter.terminate_session.reset_mock()
+    cs = await _poll(session, cs, adapter)
+    assert cs.status == "completed"
+    adapter.terminate_session.assert_not_awaited()  # finished from the record, not the (gone) Pod
