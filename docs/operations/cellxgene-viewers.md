@@ -54,6 +54,10 @@ reset.
   after another worker moved the attempt on (published it, or retained it after a File deletion) never
   overrides that state.
 
+A viewer being created holds its attempt record until the create returns; an Unpublish, a File
+deletion or the scheduled pass that arrives meanwhile waits for it and then acts on what was created,
+so an Unpublish never reports `unpublished` while a Deployment or load balancer it raced survives.
+
 Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
 once both deletes are accepted, and `failed` if a delete could not be attempted or was refused (the
 API still answers `{"status": "unpublished"}`, as before). Either way the record stays `releasing`
@@ -113,7 +117,8 @@ verified, and only when that plan deletes the EKS cluster, bioAF:
    fail (`cellxgene_viewer_creation_closed`), until the destroy ends however it ends;
 3. lists every `bioaf.io/managed` `LoadBalancer` Service in `bioaf-cellxgene`;
 4. refuses (nothing destroyed) if any cannot be verified: no publication label, a selector other than
-   its own viewer, a recorded attempt on another cluster instance or with another UID, or (for a
+   its own viewer, a recorded attempt on another cluster instance (or when the current instance
+   cannot be read) or with another UID, or (for a
    Service from before attempt records) no publication or record vouching for it;
 5. deletes each verified Service under its UID and resource version (Deployments and publication
    status are left to the cluster's destruction) and records the progress on its record, and
@@ -128,14 +133,24 @@ with the cluster name). GCP's destroy sequence is unchanged.
 
 ## Permissions
 
-None new. The backend's cluster identity already creates and deletes Services and Deployments in
-`bioaf-cellxgene`, and reads ReplicaSets and Pods there. If an interrupted process ever leaves
-`cellxgene_viewer_creation_closed` set to `true` in platform configuration with no teardown running,
-set it to `false` to allow publishing again. Viewer Pods no longer mount a Kubernetes API token, and new installations no longer
-grant the `bioaf-cellxgene-runner` account the `edit` role; on upgrade, bioAF removes exactly the
-`bioaf-cellxgene-runner-binding` RoleBinding it created (managed label, `ClusterRole/edit`, the runner
-as its only subject) and leaves any other binding in place. On EKS, a viewer starts only after its
-runner account is confirmed bound to the configured IRSA role.
+**AWS: one new permission, before upgrading.** The viewer downloads an exact object version, which
+needs `s3:GetObjectVersion`. The installer-owned `bioaf-role-s3-readonly` policy now grants it beside
+`s3:GetObject`. On an existing AWS installation, run the installer's IAM reconciliation
+(`installer/aws_iam.sh`, see [AWS permissions reconciliation](aws-permissions-reconcile.md)) before
+deploying this release; until then a publication on a versioned bucket fails to start (its download
+is refused) and is released, nothing is exposed. GCP needs nothing new (generation reads are covered
+by the existing object read).
+
+Kubernetes: none new. The backend's cluster identity already creates and deletes Services and
+Deployments in `bioaf-cellxgene`, and reads ReplicaSets and Pods there. Viewer Pods no longer mount a
+Kubernetes API token, and new installations no longer grant the `bioaf-cellxgene-runner` account the
+`edit` role; on upgrade, bioAF removes exactly the `bioaf-cellxgene-runner-binding` RoleBinding it
+created (managed label, `ClusterRole/edit`, the runner as its only subject) and leaves any other
+binding in place. On EKS, a viewer starts only after its runner account is confirmed bound to the
+configured IRSA role.
+
+If an interrupted process ever leaves `cellxgene_viewer_creation_closed` set to `true` in platform
+configuration with no teardown running, set it to `false` to allow publishing again.
 
 ## Upgrade and rollback
 

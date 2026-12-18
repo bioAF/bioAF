@@ -23,6 +23,15 @@ the record stays and the periodic notebook pass finishes it without the Pod; the
 prefix moves to the results bucket only once every File has. A stop with no working bucket configured
 saves nothing and keeps the Pod.
 
+Saves never follow a symbolic link out of the home or `/outputs` (S3 `--no-follow-symlinks`, GCS
+`gsutil rsync -e`): a link is skipped, not copied as the file it points to. Only a confirmed save is
+registered; a failed attempt's files are not, and a later confirmed save that replaced a registered
+file's bytes updates that File and verifies it again. The saved files are recorded before the Pod is
+deleted, so a crash between the two leaves them to finish. Every exec and delete addresses the Pod by
+the UID recorded at launch: a replacement Pod with the same labels is never touched (`blocked`). A
+manual sync takes the same claim as Stop and is skipped (`manual_sync.state: not_attempted`) while
+another save runs.
+
 Credentials the launch writes into the home (`.ssh/id_rsa`, `.ssh/known_hosts` and `.ssh/config`, the
 RStudio Git setup) are never saved and never restored from an older save. Copies saved by earlier
 releases stay in the working bucket under `notebooks/<user id>/.ssh/`; remove them there if the key
@@ -83,7 +92,9 @@ created, so a restart or a lost launch reply never starts a second run. Its outp
 its numeric session ID, it never writes the user's interactive home, and every end (success, failure,
 deadline, failed launch) saves what it can and releases the Pod, sidecar included, after checking the
 Pod is that run's. A launch with no recorded outcome fails after 30 minutes; a run still unfinished
-after 24 hours fails. A run counts as completed only when the adapter confirms its results were saved;
+after 24 hours fails. Unfinished runs are observed by the notebook lifecycle job whether or not the driver still polls,
+one observer at a time. Results whose registration did not finish are finished from the record
+without the Pod. A run counts as completed only when the adapter confirms its results were saved;
 a run whose Pod disappeared before that is failed (`cleanup.work_lost`), so the validation driver's
 fallback applies. A save or release that cannot be confirmed keeps a pending record that the notebook
 lifecycle job settles, including for a run still marked running. The executed notebook and captured
