@@ -112,13 +112,16 @@ owed in the same commit as the saved files, for every ending (success, failure, 
 run's files are saved but never registered, including by the periodic pass. Every terminate reads the
 run's Pod and deletes it through one refreshed client pinned to one cluster instance. A run's status
 is read only from its own Pod (labels, organization, recorded UID); another Pod under its name reports
-`pod_state: foreign` and decides nothing. A launch whose outcome is unknown (its reply was lost, or the worker died before recording it) never
-deletes anything: the run's own Pod is looked up, typed as headless and on its recorded cluster
-instance. An existing Pod that is the run's is adopted (`launch: adopted`) and observed like any other,
-so its results are saved; only a confirmed absence fails the run (nothing exists to delete); an
-unreadable answer leaves it pending until the run deadline. A status read through a client for
-another cluster instance reports `pod_state: cluster_changed` (or `cluster_unknown`) and decides
-nothing. Polls and idle stops decide from the locked row,
+`pod_state: foreign` and decides nothing. A launch that raises (its reply may have been lost) fails at once with its classified launch reason,
+as before, and deletes nothing. The run keeps a late-launch watch (`cleanup.late_launch_until`, the
+30-minute start window): the periodic pass looks for the run's own Pod, and one that appears is saved
+(never registered: the run failed) and released. A confirmed absence after the window closes the
+watch; a Pod that cannot be verified is left `blocked` for an operator at the run deadline. A launch
+whose outcome was never recorded (the worker died) is looked up at the start deadline: an existing Pod
+that is the run's is adopted (`launch: adopted`), pinned to its UID, and observed like any other.
+Adoption needs the run's recorded cluster instance; a status read through a client for another
+instance reports `pod_state: cluster_changed` (or `cluster_unknown`) and decides nothing. A run's
+input links are remembered with its reservation and written on success or adoption. Polls and idle stops decide from the locked row,
 so a run another worker already finished is never changed or terminated again, and the idle monitor
 announces a stop only when one happened. A headless run past the idle
 timeout is stopped through its own path (its organization, cluster instance and Pod UID), saved,

@@ -60,7 +60,8 @@ so an Unpublish never reports `unpublished` while a Deployment or load balancer 
 The create also share-locks the publication's File and checks it again (File deletion locks the File
 first): a File deleted after the first check is never served (the attempt is `released`,
 `observation.refused: file deleted while publishing`, the publication `failed`), even when another File
-keeps the stored object readable.
+keeps the stored object readable. When the publish-time cluster lookup fails, the instance the create
+reports is recorded instead, so a later teardown can verify the viewer.
 
 Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
 once both deletes are accepted, and `failed` if a delete could not be attempted or was refused (the
