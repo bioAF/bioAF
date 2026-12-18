@@ -525,3 +525,92 @@ async def test_a_client_refresh_never_splits_the_ownership_check_from_the_delete
             pass
     if "bioaf-notebook-55" not in new_core.pods:
         assert execs, "the run's Pod was deleted without a single save command"
+
+
+async def _crash_in_terminate(session, cs, adapter, ending):
+    """Run ``ending`` with a terminate that records the saved files and then the worker dies."""
+    adapter.terminate_session = AsyncMock(side_effect=_saving_terminate(_OUT, after=_Crash()))
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        with pytest.raises(_Crash):
+            await ending(session, cs)
+    await session.rollback()
+
+
+@pytest.mark.parametrize("ending", ["failed", "idle stop"])
+@pytest.mark.asyncio
+async def test_a_crash_before_releasing_a_failed_or_idle_stopped_run_still_releases_it(
+    session, admin_user, monkeypatch, db_engine, ending
+):
+    """Fourth review: three passes made no release attempt for these endings."""
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    if ending == "failed":
+
+        async def end(db, run):
+            await NotebookExecutionService._fail(db, run, "boom", ran=True)
+    else:
+
+        async def end(db, run):
+            await NotebookExecutionService.stop_idle(db, run)
+
+    await _crash_in_terminate(session, cs, adapter, end)
+    released = _adapter(
+        terminate=TerminationResult(
+            provider_details={"release": {"pod": {"state": "absent"}, "service": {"state": "absent"}}}
+        )
+    )
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with patch.object(nes, "get_notebook_adapter", return_value=released):
+        for _ in range(3):
+            await NotebookExecutionService.reconcile_pending(factory)
+    released.terminate_session.assert_awaited()
+    assert released.terminate_session.await_args.kwargs["ran"] is False  # released, never saved again
+    async with factory() as db:
+        row = await db.get(ComputeSession, cs.id)
+        assert nes._lifecycle(row)["cleanup"]["state"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_run_never_registers_its_partial_results(session, admin_user, monkeypatch, db_engine):
+    """Fourth review: the periodic pass registered a failed run's files (contract: saved, never registered)."""
+    from sqlalchemy import select
+
+    from app.models.file import File
+
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    adapter.terminate_session = AsyncMock(side_effect=_saving_terminate(_OUT))
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        await NotebookExecutionService._fail(session, cs, "boom", ran=True)
+        await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        await NotebookExecutionService.reconcile_pending(factory)
+    async with factory() as db:
+        files = (await db.execute(select(File.id).where(File.source_notebook_session_id == cs.id))).all()
+    assert files == []
+
+
+@pytest.mark.asyncio
+async def test_a_locked_run_never_blocks_reconciliation_of_the_others(session, admin_user, monkeypatch, db_engine):
+    """Fourth review: the bulk observation stamp waited on a row another worker held."""
+    import asyncio
+
+    from sqlalchemy import select
+
+    adapter = _adapter(status=ServiceState.RUNNING)
+    first = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    second = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as holder:
+        await holder.execute(select(ComputeSession.id).where(ComputeSession.id == first.id).with_for_update())
+        watcher = _adapter(status=ServiceState.RUNNING)
+        with patch.object(nes, "get_notebook_adapter", return_value=watcher):
+            await asyncio.wait_for(NotebookExecutionService.reconcile_pending(factory), 10)
+        await holder.rollback()
+    async with factory() as db:
+        assert nes._lifecycle(await db.get(ComputeSession, second.id)).get("observed_at")

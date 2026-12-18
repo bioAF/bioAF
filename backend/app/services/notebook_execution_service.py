@@ -340,7 +340,8 @@ class NotebookExecutionService:
         cs.failure_message = message
         cs.stopped_at = _now()
         await session.flush()
-        await NotebookExecutionService._terminate(session, cs, ran=ran)
+        # A failed run's files are saved but never registered: no inventory is recorded for them.
+        await NotebookExecutionService._terminate(session, cs, ran=ran, register=False)
 
     @staticmethod
     async def _working_bucket(session: AsyncSession) -> str:
@@ -349,7 +350,7 @@ class NotebookExecutionService:
         return "" if text_value in ("", "null") else text_value
 
     @staticmethod
-    async def _terminate(session: AsyncSession, cs: ComputeSession, *, ran: bool):
+    async def _terminate(session: AsyncSession, cs: ComputeSession, *, ran: bool, register: bool = True):
         """Save (when it ran) and release this run's Pod, addressed by its numeric session ID.
 
         The adapter verifies the Pod is this run's (its labels, organization included) before any exec or
@@ -363,10 +364,15 @@ class NotebookExecutionService:
         confirmed: list[bool] = []
 
         async def record_saved(files: list[dict]) -> None:
-            # The run's saved files are durable before its Pod is deleted (the same inventory as Stop).
+            # Committed before the Pod is deleted: the save is done and the release is owed (so a crash
+            # here still leaves the release to every worker), and, for results that are registered, the
+            # saved files' inventory (the same as Stop's).
             from app.services.notebook_service import NotebookService
 
-            await NotebookService.record_outputs_pending(session, cs, files, working_bucket=working_bucket)
+            _record_cleanup(cs, "pending", save_outputs=False)
+            await session.flush()
+            if register:
+                await NotebookService.record_outputs_pending(session, cs, files, working_bucket=working_bucket)
             await session.commit()
             confirmed.append(True)
 
@@ -471,12 +477,14 @@ class NotebookExecutionService:
                 .all()
             )
             if ids:
-                # Recorded before observing, so a run that errors still moves to the back of the queue.
+                # Recorded before observing, so a run that errors still moves to the back of the queue. A
+                # run another worker holds is skipped here (never waited on); it is being observed.
                 await db.execute(
                     text(
                         "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
                         "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
-                        "|| jsonb_build_object('observed_at', CAST(:now AS text))) WHERE id = ANY(:ids)"
+                        "|| jsonb_build_object('observed_at', CAST(:now AS text))) WHERE id IN ("
+                        "SELECT id FROM compute_sessions WHERE id = ANY(:ids) FOR UPDATE SKIP LOCKED)"
                     ),
                     {"now": _now().isoformat(), "ids": list(ids)},
                 )
@@ -492,10 +500,18 @@ class NotebookExecutionService:
                         # Same path as the caller's poll: observe, then finalize or fail.
                         await NotebookExecutionService.poll_execution(db, cs)
                     else:
+                        held = await db.scalar(
+                            select(ComputeSession.id)
+                            .where(ComputeSession.id == cs.id)
+                            .with_for_update(skip_locked=True)
+                        )
+                        if held is None:
+                            continue  # another worker is settling it
                         pending_outputs = _lifecycle(cs).get("outputs_pending")
-                        if isinstance(pending_outputs, dict):
-                            # A finished run's confirmed results not yet registered or moved (an idle stop
-                            # or a failure): finished from the record; the run's status stands.
+                        if isinstance(pending_outputs, dict) and cs.status != "failed":
+                            # A finished run's confirmed results not yet registered or moved (an idle stop):
+                            # finished from the record; the run's status stands. A failed run's files are
+                            # never registered.
                             from app.services.notebook_service import NotebookService
 
                             await NotebookService.finish_outputs(
@@ -504,9 +520,13 @@ class NotebookExecutionService:
                                 list(pending_outputs.get("files") or []),
                                 working_bucket=pending_outputs.get("working_bucket") or "",
                             )
-                        if (_lifecycle(cs).get("cleanup") or {}).get("state") == "pending":
-                            owed = ((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")) is True
-                            await NotebookExecutionService._terminate(db, cs, ran=owed)
+                        cleanup = _lifecycle(cs).get("cleanup") or {}
+                        if cleanup.get("state") != "complete":
+                            # Owed, or never recorded (a crash before any record): release, saving first
+                            # only when a save is still owed.
+                            await NotebookExecutionService._terminate(
+                                db, cs, ran=cleanup.get("save_outputs") is True, register=cs.status != "failed"
+                            )
                     await db.commit()
                     if cs.status in ("completed", "failed") and (_lifecycle(cs).get("cleanup") or {}).get("state") in (
                         "complete",
