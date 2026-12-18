@@ -255,41 +255,65 @@ async def claim_save(
     One conditional update: it applies only while no unexpired claim is held, and it sets
     ``cleanup.save_outputs`` so a crash mid-save still leaves the obligation for every worker. Returns
     the claim token, or None when another save holds the claim (the caller then does nothing).
+
+    The claim records whether its holder owes the save. When the holder owes nothing (a manual sync)
+    and this caller does, the same statement records the owed save and queues cleanup instead, so a
+    Stop during a manual sync is saved by the periodic pass once the sync finishes, never released
+    unsaved.
     """
+    import json
     import uuid
 
     from sqlalchemy import text
 
     now = now or datetime.now(timezone.utc)
     token = uuid.uuid4().hex
-    claim = {"token": token, "at": now.isoformat()}
+    claim = {"token": token, "at": now.isoformat(), "obligation": obligation}
+    claimable = (
+        "(provider_metadata #>> '{lifecycle,save_claim,at}' IS NULL "
+        "OR provider_metadata #>> '{lifecycle,save_claim,at}' < :cutoff)"
+    )
+    lifecycle = "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
+    cleanup = "COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb)"
+    claimed = f"{lifecycle} || jsonb_build_object('save_claim', CAST(:claim AS jsonb))" + (
+        f" || jsonb_build_object('cleanup', {cleanup} || jsonb_build_object('save_outputs', true))"
+        if obligation
+        else ""
+    )
+    owed = (
+        f"{lifecycle} || jsonb_build_object('cleanup', {cleanup} || jsonb_build_object("
+        "'save_outputs', true, 'state', 'pending', 'updated_at', CAST(:now AS text)))"
+    )
+    # Only an owing caller ever records an owed save behind a holder that owes none.
+    behind_non_owing = "(provider_metadata #>> '{lifecycle,save_claim,obligation}' = 'false')"
     await db.flush()
     result = await db.execute(
         text(
             "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-            "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
-            "|| jsonb_build_object('save_claim', CAST(:claim AS jsonb))"
-            + (
-                " || jsonb_build_object('cleanup', COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb) "
-                "|| jsonb_build_object('save_outputs', true))"
-                if obligation
-                else ""
-            )
-            + ") WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
-            "AND (provider_metadata #>> '{lifecycle,save_claim,at}' IS NULL "
-            "OR provider_metadata #>> '{lifecycle,save_claim,at}' < :cutoff)"
+            f"|| jsonb_build_object('lifecycle', CASE WHEN {claimable} THEN {claimed} ELSE {owed} END) "
+            "WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
+            f"AND ({claimable}" + (f" OR {behind_non_owing}" if obligation else "") + ") "
+            "RETURNING provider_metadata #>> '{lifecycle,save_claim,token}'"
         ),
         {
-            "claim": __import__("json").dumps(claim),
+            "claim": json.dumps(claim),
             "id": ns.id,
             "org": ns.organization_id,
             "ref": ns.compute_job_ref,
+            "now": now.isoformat(),
             "cutoff": (now - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat(),
         },
     )
-    if not result.rowcount:
-        # Nothing was written; the caller's transaction is left as it was.
-        logger.info("Notebook session %s: another save holds the claim; not saving now", ns.id)
+    held = result.scalar_one_or_none()
+    if held != token:
+        if result.rowcount:
+            # Recorded behind a manual sync: the periodic pass saves once the sync's claim is gone.
+            logger.info("Notebook session %s: a manual sync holds the claim; its save is owed for later", ns.id)
+            await db.commit()
+            await db.refresh(ns, ["provider_metadata"])
+        else:
+            # Nothing was written; the caller's transaction is left as it was.
+            logger.info("Notebook session %s: another save holds the claim; not saving now", ns.id)
         return None
     await db.commit()
     await db.refresh(ns, ["provider_metadata"])

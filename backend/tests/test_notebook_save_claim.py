@@ -125,3 +125,63 @@ async def test_an_expired_claim_does_not_block_a_retry(session, admin_user, db_e
         await terminate_verified(db, row, adapter, ran=True)
         await db.commit()
     assert adapter.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_during_a_manual_sync_leaves_the_save_owed_and_cleanup_saves_it(
+    session, admin_user, db_engine, monkeypatch
+):
+    """Third review: a manual sync holds the claim (it owes nothing); Stop's save must stay owed."""
+    from app.services import notebook_lifecycle
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc).isoformat()
+    ns = await _seed(session, admin_user, save_claim={"token": "manual-sync", "at": now, "obligation": False})
+    adapter = _SlowAdapter()
+    adapter.finish.set()
+
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        row.status = "stopped"
+        stopped = await terminate_verified(db, row, adapter, ran=True)
+        await db.commit()
+    assert adapter.calls == 0  # never while the manual sync runs
+    assert stopped.provider_details == {}
+    owed = await _lifecycle(factory, ns.id)
+    assert owed["cleanup"]["save_outputs"] is True
+    assert owed["cleanup"]["state"] == "pending"
+    assert owed["save_claim"]["token"] == "manual-sync"  # the manual sync's claim is untouched
+
+    # The manual sync finishes; the periodic pass then saves before it releases.
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await notebook_lifecycle.release_save_claim(db, row, "manual-sync")
+        await db.commit()
+    monkeypatch.setattr(notebook_lifecycle, "get_notebook_adapter", lambda: adapter)
+    released = []
+
+    async def release(workload):
+        released.append(workload)
+
+    adapter.release_session_resources = release
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await notebook_lifecycle.cleanup_session(db, row, now=datetime.now(timezone.utc))
+        await db.commit()
+    assert adapter.calls == 1  # the save ran
+    assert released == []  # never a bare release
+
+
+@pytest.mark.asyncio
+async def test_a_failed_claim_against_another_stop_records_nothing_new(session, admin_user, db_engine):
+    """A Stop holding the claim owes the save itself; a second Stop adds no obligation after it."""
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc).isoformat()
+    ns = await _seed(session, admin_user, save_claim={"token": "stop", "at": now, "obligation": True})
+    adapter = _SlowAdapter()
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await terminate_verified(db, row, adapter, ran=True)
+        await db.commit()
+    assert adapter.calls == 0
+    assert "cleanup" not in await _lifecycle(factory, ns.id)
