@@ -472,9 +472,7 @@ async def test_concurrent_registrations_create_one_file(session, admin_user, db_
     assert count == 1
 
 
-async def test_a_locked_session_never_blocks_output_recovery_of_the_others(
-    session, admin_user, db_engine, monkeypatch
-):
+async def test_a_locked_session_never_blocks_output_recovery_of_the_others(session, admin_user, db_engine, monkeypatch):
     """Fifth review: the processing loop waited on a session another worker held."""
     import asyncio
 
@@ -491,7 +489,10 @@ async def test_a_locked_session_never_blocks_output_recovery_of_the_others(
             status="stopped",
             compute_job_ref="bioaf-notebook-x",
             provider_metadata={
-                "lifecycle": {"cleanup": {"state": "complete"}, "outputs_pending": {"files": [], "working_bucket": WORK}}
+                "lifecycle": {
+                    "cleanup": {"state": "complete"},
+                    "outputs_pending": {"files": [], "working_bucket": WORK},
+                }
             },
         )
         session.add(row)
