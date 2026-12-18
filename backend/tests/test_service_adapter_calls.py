@@ -366,87 +366,69 @@ async def test_an_idle_session_is_stopped_even_when_termination_fails(session, c
 # --- A stopped session's outputs are kept: registered, then moved to the results bucket ---
 
 
-@dataclass
-class InMemoryBuckets:
-    """A storage adapter over in-memory buckets: uri -> size. copy can be told to fail."""
+async def _stop_with_outputs(session, user, *, fail_copy: bool = False):
+    """Stop a session whose two outputs are in the working bucket; return (id, session, files, store).
 
-    objects: dict[str, int] = field(default_factory=dict)
-    fail_copy: bool = False
-
-    def build_uri(self, bucket: str, key: str) -> str:
-        return f"gs://{bucket}/{key.lstrip('/')}"
-
-    def parse_uri(self, uri: str) -> tuple[str, str]:
-        bucket, _, key = uri.removeprefix("gs://").partition("/")
-        return bucket, key
-
-    async def list_objects(self, prefix: str):
-        return [
-            StoredObject(filename=uri.rsplit("/", 1)[1], storage_uri=uri, size_bytes=size)
-            for uri, size in sorted(self.objects.items())
-            if uri.startswith(prefix)
-        ]
-
-    async def copy(self, src: str, dst: str):
-        if self.fail_copy:
-            raise RuntimeError("copy refused")
-        self.objects[dst] = self.objects[src]
-
-    async def delete(self, uri: str):
-        del self.objects[uri]
-
-
-async def _stop_with_outputs(session, user, buckets: InMemoryBuckets):
+    The store is the in-memory object store with the adapter's object semantics (versions, create-only
+    copies, exact deletes), because the move goes through the File relocation owners (step 10).
+    """
     from app.models.file import File
     from app.platform.platform_config_service import PlatformConfigService
+    from app.services import storage_cleanup
+    from tests.support.object_store import recording_store
 
     await PlatformConfigService.set(session, "working_bucket_name", "lab-working")
     await PlatformConfigService.set(session, "results_bucket_name", "lab-results")
     ns = await _notebook(session, user)
     prefix = f"gs://lab-working/sessions/{ns.id}/"
-    buckets.objects.update({f"{prefix}umap.png": 2048, f"{prefix}clusters.h5ad": 9000})
+    store = recording_store()
+    store.put(f"{prefix}umap.png", b"u" * 2048)
+    store.put(f"{prefix}clusters.h5ad", b"c" * 9000)
+    if fail_copy:
+        store.fail("copy_create_only", times=10, exc=RuntimeError("copy refused"))
     outputs = [
-        StoredObject(filename=u.rsplit("/", 1)[1], storage_uri=u, size_bytes=s) for u, s in buckets.objects.items()
+        StoredObject(filename=u.rsplit("/", 1)[1], storage_uri=u, size_bytes=len(o.data))
+        for u, o in store.objects.items()
     ]
     notebooks = RecordingNotebooks(result=TerminationResult(output_files=outputs, output_prefix=prefix))
 
     with (
         patch("app.services.notebook_service.get_notebook_adapter", return_value=notebooks),
-        patch("app.adapters.registry.get_storage_adapter", return_value=buckets),
+        patch("app.adapters.registry.get_storage_adapter", return_value=store),
     ):
         stopped = await NotebookService.stop_session(session, ns.id, user.id)
-    await session.commit()
+        await session.commit()
+        # The working copies go only after the new references commit (the storage cleanup pass).
+        await storage_cleanup.reconcile_due()
     files = (
         (await session.execute(select(File).where(File.source_notebook_session_id == ns.id).order_by(File.filename)))
         .scalars()
         .all()
     )
-    return ns.id, stopped, files
+    return ns.id, stopped, files, store
 
 
 @pytest.mark.asyncio
 async def test_stopping_registers_the_sessions_outputs_and_moves_them_to_results(session, comp_bio_user):
-    buckets = InMemoryBuckets()
-    session_id, stopped, files = await _stop_with_outputs(session, comp_bio_user, buckets)
+    session_id, stopped, files, store = await _stop_with_outputs(session, comp_bio_user)
 
     results = f"gs://lab-results/sessions/{session_id}/"
     assert [(f.filename, f.storage_uri, f.size_bytes) for f in files] == [
         ("clusters.h5ad", f"{results}clusters.h5ad", 9000),
         ("umap.png", f"{results}umap.png", 2048),
     ]
-    assert sorted(buckets.objects) == [f"{results}clusters.h5ad", f"{results}umap.png"]  # working copies removed
+    assert sorted(store.objects) == [f"{results}clusters.h5ad", f"{results}umap.png"]  # working copies removed
     assert stopped.gcs_output_prefix == results
     assert stopped.status == "stopped"
 
 
 @pytest.mark.asyncio
 async def test_a_failed_move_keeps_the_outputs_registered_where_they_are(session, comp_bio_user):
-    buckets = InMemoryBuckets(fail_copy=True)
-    session_id, stopped, files = await _stop_with_outputs(session, comp_bio_user, buckets)
+    session_id, stopped, files, store = await _stop_with_outputs(session, comp_bio_user, fail_copy=True)
 
     working = f"gs://lab-working/sessions/{session_id}/"
     assert [f.storage_uri for f in files] == [f"{working}clusters.h5ad", f"{working}umap.png"]
-    assert sorted(buckets.objects) == [f"{working}clusters.h5ad", f"{working}umap.png"]  # nothing deleted
+    assert sorted(store.objects) == [f"{working}clusters.h5ad", f"{working}umap.png"]  # nothing deleted
     assert stopped.gcs_output_prefix == working
     assert stopped.status == "stopped"
 

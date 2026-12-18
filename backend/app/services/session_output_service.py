@@ -228,4 +228,7 @@ class SessionOutputService:
             session_id,
             kept,
         )
+        if kept and not moved:
+            # As before: when nothing could be moved the caller keeps the working prefix.
+            raise RuntimeError(f"none of session {session_id}'s outputs could be moved to the results store")
         return adapter.build_uri(results_bucket, f"sessions/{session_id}/")

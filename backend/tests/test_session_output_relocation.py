@@ -195,7 +195,8 @@ async def test_paused_storage_writes_move_nothing(session, world):
             raise (error or storage_write_admission.StorageWritesPaused)("paused")
             yield
 
-        with patch.object(storage_write_admission, "admitted", paused):
+        with patch.object(storage_write_admission, "admitted", paused), pytest.raises(RuntimeError):
+            # Nothing could move: as before, the caller keeps the working prefix.
             await SessionOutputService.move_outputs_to_results_bucket(
                 session,
                 session_id=world["ns"].id,

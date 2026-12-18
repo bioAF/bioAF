@@ -124,8 +124,9 @@ async def test_startup_runs_its_steps_in_order_and_starts_owned_workers(startup)
         # public-access guard moved off the startup path (plan 04A, owner-approved 2026-11-28); 38 with
         # the Lab Document checksum reads (lab-document-digests, owner-approved 2026-12-02; renamed
         # upload-digests when it also read Reference Dataset files, owner-approved 2026-12-04); 39 with the
-        # host maintenance watch (dec-sec step 00; PENDING owner approval, flagged in the step's status).
-        assert len(roles) == 39
+        # host maintenance watch (dec-sec step 00; PENDING owner approval, flagged in the step's status);
+        # 40 with the cellxgene viewer lifecycle, which replaced its in-process poll (dec-aws step 10).
+        assert len(roles) == 40
         assert {
             "pipeline-monitor",
             "pubsub-listener",
