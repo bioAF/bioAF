@@ -222,6 +222,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_integrations_projects.py",
         "test_integrations_samples.py",
         "test_interactive_cluster_credentials.py",
+        "test_interactive_lifecycle_review.py",
         "test_internal_schema_pilot_responses.py",
         "test_k8s_request_timeouts.py",
         "test_k8s_service_read_trust.py",
