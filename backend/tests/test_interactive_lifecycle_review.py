@@ -9,6 +9,7 @@ They use test schemas, simulated storage and the project's Kubernetes fakes.
 """
 
 from datetime import datetime, timezone
+from types import SimpleNamespace as _NS
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -32,6 +33,7 @@ from app.services.cellxgene_service import (
 from app.services.file_service import FileService
 from app.services.notebook_execution_service import NotebookExecutionService
 from app.services.validation_driver_service import ValidationDriverService
+from app.services.validation_study_service import ValidationStudyService
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
 from tests.support.object_store import recording_store
@@ -500,3 +502,47 @@ async def test_a_file_deleted_while_publishing_never_gets_a_viewer(session, worl
     p, [r] = await _state(world, pub_id)
     assert p.status == "failed"
     assert r.state == "released"
+
+
+# -- seventh review ---------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_two_workers_on_one_study_launch_one_execution(session, admin_user, monkeypatch, db_engine):
+    """Seventh review: two workers each created and launched a session; the study kept the second."""
+    import asyncio
+    import itertools
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.models.validation_study import ValidationStudy
+
+    ids = itertools.count(900)
+    launches: list[int] = []
+
+    async def _fake_exec(db, **k):
+        await asyncio.sleep(0.3)  # the launch takes a moment; the other worker arrives meanwhile
+        reserved = _NS(id=next(ids), status="pending")
+        await k["on_reserved"](reserved)
+        await db.commit()
+        launches.append(reserved.id)
+        return _NS(id=reserved.id, status="running")
+
+    monkeypatch.setattr(NotebookExecutionService, "execute_template", _fake_exec)
+    study = await ValidationStudyService.create_study(session, admin_user.organization_id, admin_user.id)
+    study.state = "reproducing"
+    study.evidence_json = {"level3": {"template_id": 1, "kind": "gene"}}
+    await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+
+    async def worker():
+        async with factory() as db:
+            row = await db.get(ValidationStudy, study.id)
+            await ValidationDriverService._handle_reproducing(db, row)
+            await db.commit()
+
+    await asyncio.wait_for(asyncio.gather(worker(), worker()), 15)
+    assert len(launches) == 1
+    async with factory() as db:
+        row = await db.get(ValidationStudy, study.id)
+        assert row.evidence_json["level3_run_session_id"] == launches[0]

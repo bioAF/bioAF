@@ -718,6 +718,18 @@ class ValidationDriverService:
 
         sid = evidence.get("level3_run_session_id")
         if sid is None:
+            # One launch per study: the study row is locked (another worker holding it is launching, and
+            # this pass leaves it), then read again, so a run another worker already linked is polled
+            # instead of launched a second time. Held until the reservation commits with the link.
+            held = await session.scalar(
+                select(ValidationStudy.id).where(ValidationStudy.id == study.id).with_for_update(skip_locked=True)
+            )
+            if held is None:
+                return False
+            await session.refresh(study)
+            evidence = dict(study.evidence_json or {})
+            if evidence.get("level3_run_session_id") is not None:
+                return False
 
             async def link(reserved):
                 # Committed with the reservation, before the Pod is created: a restart finds this
@@ -752,9 +764,14 @@ class ValidationDriverService:
             )
         cs = await NotebookExecutionService.poll_execution(session, cs)
         if cs.status == "failed":
-            return await ValidationDriverService._degrade_to_level2(
-                session, study, evidence, "the differential reproduction notebook failed while running"
+            # A run that never started (its launch was lost or never recorded) is a launch failure, as on
+            # the launch itself; only a run that started failed while running.
+            reason = (
+                "the differential reproduction notebook failed to launch"
+                if NotebookExecutionService.failed_to_launch(cs)
+                else "the differential reproduction notebook failed while running"
             )
+            return await ValidationDriverService._degrade_to_level2(session, study, evidence, reason)
         if cs.status != "completed":
             return False  # still running
 

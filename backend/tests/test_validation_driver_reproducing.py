@@ -380,3 +380,29 @@ async def test_reproducing_completed_with_no_output_degrades_instead_of_scoring_
     assert "no output" in failed["reason"].lower() or "produced no" in failed["reason"].lower()
     # and it must NOT masquerade as a computed comparison
     assert "level3_result" not in study.evidence_json
+
+
+# -- seventh review ---------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_never_launched_is_reported_as_a_launch_failure(session, admin_user, monkeypatch):
+    """Seventh review: a launch confirmed absent later read as 'failed while running' (GCP: a launch failure)."""
+    never_launched = SimpleNamespace(
+        id=779, status="failed", compute_job_ref=None, provider_metadata={"lifecycle": {"launch": "unknown"}}
+    )
+
+    async def _load(*a, **k):
+        return never_launched
+
+    async def _poll(db, cs):
+        return cs
+
+    monkeypatch.setattr(ValidationDriverService, "_load_compute_session", staticmethod(_load))
+    monkeypatch.setattr(NotebookExecutionService, "poll_execution", staticmethod(_poll))
+    study = await _study_in(
+        session, admin_user, "reproducing", evidence={**_level3_evidence(), "level3_run_session_id": 779}
+    )
+    await ValidationDriverService._handle_reproducing(session, study)
+    assert study.state == "comparing"
+    assert "failed to launch" in study.evidence_json["level3_failed"]["reason"]
