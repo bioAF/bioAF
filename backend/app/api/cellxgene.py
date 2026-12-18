@@ -145,7 +145,14 @@ async def inspect_file(
 
     org_id = int(current_user["org_id"])
 
-    result = await session.execute(sa_select(File).where(File.id == file_id, File.organization_id == org_id))
+    result = await session.execute(
+        sa_select(File).where(
+            File.id == file_id,
+            File.organization_id == org_id,
+            File.deleted_at.is_(None),
+            File.storage_deleted.is_(False),
+        )
+    )
     file = result.scalar_one_or_none()
     if not file:
         raise HTTPException(404, "File not found")

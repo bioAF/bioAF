@@ -2408,6 +2408,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_h5ad_inspection.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_headless_lifecycle.py": {
    "category": "real_commit",
    "evidence": [
