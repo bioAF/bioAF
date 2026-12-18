@@ -1,0 +1,97 @@
+# Notebook Sessions: saving, recovery and headless runs (GCP and AWS)
+
+Jupyter and RStudio Notebook Sessions run as one Pod per session in the cluster's `bioaf-notebooks`
+namespace; headless executions (curated templates run by the validation driver) use the same Pod
+shape without a Service. GCP and AWS installations follow the same rules. This page covers how a
+session's work is saved, what is recorded when something cannot be confirmed, and how an operator
+recovers it.
+
+## Where work is saved
+
+| What | Saved to (working bucket) | When |
+| --- | --- | --- |
+| The user's home (`/home/jovyan`) | `notebooks/<user id>/` | Stop, idle stop, manual sync |
+| `/outputs` | `sessions/<session id>/outputs/` | Stop, idle stop |
+| Notebooks and scripts (up to three folders deep) | `sessions/<session id>/scripts/` | Stop, idle stop |
+| A home whose restore was not confirmed (below) | `sessions/<session id>/home-unverified/` | Stop, idle stop, manual sync |
+
+After a save, each output is registered as a File by its exact path below `sessions/<session id>/`
+and moved, one File at a time, to the same path in the results bucket. The working copy is removed
+only after the new reference commits (the storage cleanup pass); if the results bucket is
+unavailable, that File stays readable in the working bucket and the next save retries it.
+
+Every step of a save is checked on its own: a home or outputs sync, any copy in the script batch,
+and the listing of saved files. A step that fails, an exit status that is missing, or a listing that
+was denied or could not be read keeps the Pod and records that a save is still owed; the periodic
+notebook pass retries it. Only a listing that says the session's prefix holds no objects counts as
+empty. Competing saves (Stop, both idle checks, the periodic pass) are serialized by a claim
+committed before any command runs; a claim older than 45 minutes belongs to a worker that died and
+can be taken over.
+
+## The home restore
+
+When a session starts, its saved home is restored into the Pod. The restore never stops the session
+from starting, as before, but it now records `complete`, `empty` (a first session) or `failed` in a
+small volume only the storage containers mount; the IDE cannot write it, so nothing a user does can
+make an unrestored home look restored.
+
+Every write back to the home reads that record first:
+
+- `complete` or `empty`: the home is saved to `notebooks/<user id>/`, as before.
+- Anything else: the session's home is saved to `sessions/<session id>/home-unverified/` instead, and
+  the user's saved home is left as it was. The session's cleanup record names this prefix
+  (`provider_metadata.lifecycle.cleanup.home_recovery_prefix`). The edits are not merged into the
+  user's home; the next session starts from the last verified home.
+
+Sessions started before this release have no record and save their home as before.
+
+**Recovering a home-unverified copy.** Compare `sessions/<session id>/home-unverified/` with the
+user's `notebooks/<user id>/` and copy back the files the user wants,
+for example with `gcloud storage cp` or `aws s3 cp`, never a sync that deletes. Then tell the user.
+
+## What is recorded when work cannot be saved
+
+The session record's `provider_metadata.lifecycle` holds:
+
+| Key | Meaning |
+| --- | --- |
+| `cleanup.save_outputs: true` | A save is owed; the Pod is kept until a save is confirmed |
+| `cleanup.state` | `pending` (retried), `blocked` (needs an operator), `complete` |
+| `cleanup.work_lost` | The Pod was gone before its owed save; nothing more can be saved |
+| `cleanup.home_recovery_prefix` | Where an unconfirmed home was saved (above) |
+| `save_claim` | The save in progress (token and start time) |
+| `manual_sync` | The last manual sync's outcome (`saved`, `failed`, `not_attempted`); the API still answers "Sync triggered" |
+| `cluster`, `cluster_instance` | The cluster (owner, location, name) and the instance (endpoint and CA) the session was reserved on |
+
+A session whose cluster was replaced (same name, new endpoint or CA) or whose cluster cannot be read
+is not acted on: `blocked` and deferred respectively. A teardown that destroys the cluster while a
+save is owed leaves the owed save recorded; if the Pod's only copy went with the cluster, that work is
+lost and the record says so when cleanup next runs.
+
+## Headless executions
+
+A headless run's session and its link from the validation study are committed before its Pod is
+created, so a restart or a lost launch reply never starts a second run. Its outputs are saved under
+its numeric session ID, it never writes the user's interactive home, and every end (success, failure,
+deadline, failed launch) saves what it can and releases the Pod, sidecar included, after checking the
+Pod is that run's. A launch with no recorded outcome fails after 30 minutes; a run still unfinished
+after 24 hours fails. A save or release that cannot be confirmed keeps a pending record that the
+notebook lifecycle job settles.
+
+Known limitation: the run's shell ends with `|| true`, so a notebook that raises still exits 0. The
+validation driver's required-output check catches a run that produced no result.
+
+## Runner identity and permissions
+
+None new. On EKS a session starts only after its runner account (`bioaf-notebook-runner`) is
+confirmed bound to the configured IRSA role (a Pod without it would use the node's instance role);
+the Google key is never read or staged on EKS. On GKE the annotation is patched as before. New
+installations no longer grant the runner the `edit` role (its Pods never mount the token); on upgrade
+bioAF removes exactly the binding it created. A namespace that predates the runner account gets it.
+
+## Upgrade and rollback
+
+No migration is needed for Notebook Sessions. Running sessions keep working: Pods launched earlier
+save as before (no restore record), and older records without a cluster instance keep the name check.
+Rolling back keeps saved bytes and records; an earlier release ignores the new record keys and the
+`home-unverified/` copies (reconcile those by hand first, above).

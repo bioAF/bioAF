@@ -337,3 +337,15 @@ async def test_unpublish_keeps_its_response_when_the_release_fails(client, sessi
     assert response.status_code == 200 and response.json() == {"status": "unpublished"}
     pub, [rec] = await _state(world, pub_id)
     assert pub.status == "failed" and rec.state == "releasing"
+
+
+@pytest.mark.asyncio
+async def test_disabling_the_component_never_drops_a_live_viewer_from_reconciliation(session, world):
+    """Component state gates new publishes only; recorded viewers keep being observed and released."""
+    pub_id = await _publish(session, world)
+    world["fake"].observation = ViewerObservation(phase="starting")
+    with patch("app.services.component_service.ComponentService.is_enabled", return_value=False):
+        await _pass(world, at=_later(6))
+        await _pass(world, at=_later(7))
+    pub, [rec] = await _state(world, pub_id)
+    assert pub.status == "failed" and rec.state == "released"

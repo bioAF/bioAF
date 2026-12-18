@@ -38,6 +38,10 @@ See [architecture and support status](architecture.md) before choosing a deploym
 - [Pipeline Run Diagnostics](operations/pipeline-diagnostics.md): where a run's logs, report and
   progress are kept after its pod is gone on GCP and AWS, the System Logs source order, when the log is
   saved, missing versus denied artifacts, access, and upgrade and rollback.
+- [Notebook Sessions](operations/notebook-sessions.md): how a session's home, outputs and scripts are
+  saved, the restore record and `home-unverified` recovery, owed saves, headless runs, upgrade and rollback.
+- [cellxgene Viewers](operations/cellxgene-viewers.md): the viewer lifecycle and its private records,
+  File deletion, operator inventory and removal, what a compute teardown removes first, upgrade and rollback.
 - [Pipeline Environments and Custom Pipeline Outputs](operations/pipeline-environments.md): the storage CLI in
   pipeline images, how outputs are saved, rebuilding older AWS versions, image names, failures and rollback.
 - [SSH Key Exchange](operations/ssh-key-exchange.md): what each SSH path negotiates, Ubuntu 26.04 Work Node

@@ -1,0 +1,134 @@
+# cellxgene viewers: lifecycle, inventory, teardown and recovery (GCP and AWS)
+
+A cellxgene publication runs one viewer per attempt in the cluster's `bioaf-cellxgene` namespace: a
+Deployment (whose Pod downloads the dataset and serves it) and a `LoadBalancer` Service named
+`cellxgene-<publication id>`. GCP and AWS installations follow the same rules. This page covers what
+bioAF records, how it reaches each state, how an operator inventories and removes viewers, what a
+compute teardown does, and upgrade and rollback.
+
+**Exposure.** The viewer's address (`http://<load balancer>:5005`) is reachable by anyone who can
+reach the load balancer. Application permissions protect the publication API, not that address.
+This release does not change the viewer's listener, port or link behavior and adds no new public
+access. Withdraw a publication (Unpublish) when it should no longer be reachable.
+
+## What bioAF records
+
+Every publish attempt has a private record (`cellxgene_viewer_workloads`, never returned by the API),
+committed before anything is created:
+
+| Field | Meaning |
+| --- | --- |
+| `publication_id`, `organization_id`, `attempt` | Which publication and attempt; the attempt is also a label on its resources |
+| `cluster_instance` | A fingerprint of the cluster endpoint and CA the backend used; a replacement cluster never matches |
+| `namespace`, `deployment_name`, `service_name`, `deployment_uid`, `service_uid` | The exact resources and the UIDs the cluster returned |
+| `dataset_version` | The File object's version at publish |
+| `startup_deadline`, `address_deadline` | 5 minutes to become ready, then up to 3 more for an address |
+| `state` | `creating`, `observing`, `serving`, `releasing`, `released`, `retained` |
+| `cleanup_cause` | `unpublish`, `failed_launch`, `dataset_replaced`, `superseded`, or empty |
+| `observation` | The latest read: phase, failure (`scheduling`, `image_pull`, `init_download`, `application`), release results, teardown progress |
+| `publication_deleted_at` | Set when the File, and with it the publication row, was deleted |
+
+The record has no foreign key to the publication on purpose: it outlives the publication row.
+
+## How a publication moves
+
+The scheduled `cellxgene-lifecycle` job (every 30 seconds, any backend process) replaces the former
+in-process poll. All state is in the record, so a restart resumes where it was; deadlines are never
+reset.
+
+- Ready with an address: the publication becomes `published` with its `access_url`.
+- Ready without an address after the address deadline: `published` with no URL (as before).
+- Not ready by the startup deadline: `failed`, and its resources are released.
+- The dataset object changed since publish: `failed` and released (the viewer could be serving other
+  bytes).
+- A read that cannot finish is not a failure; the deadline still bounds it.
+- Publication transitions are guarded by organization and expected status, so a late readiness
+  result never revives an unpublished, failed or deleted publication.
+
+Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
+once both deletes are accepted, and `failed` if a delete could not be attempted or was refused (the
+API still answers `{"status": "unpublished"}`, as before). Either way the record stays `releasing`
+until the Deployment, its Pods and the Service are confirmed gone, and the job retries it. After 50
+attempts it becomes `retained` for an operator.
+
+Every delete is made only after the live object is verified to be this attempt's (managed and
+publication labels, the attempt and organization labels when present, the recorded UID) and carries
+the live UID as a precondition. A namesake is never deleted (`retained`, operator review). Viewers
+from releases before attempt records are recognized by their managed and publication labels under
+their recorded names.
+
+## Deleting a File that has a viewer
+
+Deleting a File removes its publication rows but **does not stop its viewer**, which keeps serving
+its copy of the dataset at the same address. Unpublish first if it should stop. The viewer's record
+is kept, marked `publication_deleted_at`, and a serving or starting one becomes `retained`: bioAF
+never cleans it up automatically and it cannot be republished. An Unpublish already in progress still
+completes.
+
+## Inventory and removal (operator)
+
+List what bioAF recorded:
+
+```sql
+SELECT id, organization_id, publication_id, attempt, state, cleanup_cause, publication_deleted_at,
+       deployment_name, service_name, deployment_uid, service_uid, cluster_instance, updated_at
+FROM cellxgene_viewer_workloads
+WHERE state <> 'released'
+ORDER BY updated_at;
+```
+
+List what the cluster has (`kubectl` configured for the installation's cluster):
+
+```sh
+kubectl -n bioaf-cellxgene get deploy,svc,pods -l bioaf.io/managed=true \
+  -L bioaf.io/publication,bioaf.io/attempt,bioaf.io/organization
+```
+
+To remove one viewer, confirm its labels and UIDs match the record (`kubectl get svc <name> -o
+jsonpath='{.metadata.uid}'`), then delete the Service and the Deployment by name. Never infer
+ownership from a name alone, and never delete a Service that does not carry `bioaf.io/managed=true`
+and the expected `bioaf.io/publication`. Deleting the Service lets the cloud controller remove its load
+balancer: check afterwards that the Service is gone (`NotFound`) and, on AWS, that no classic ELB or
+security group tagged `kubernetes.io/service-name=bioaf-cellxgene/<name>` remains; on GCP, that no
+forwarding rule for it remains. Then set the record's `state` to `released`.
+
+## Compute teardown
+
+An accepted compute teardown already terminates every workload. On AWS, a viewer's Service owns a
+classic ELB and a security group that only the in-cluster controller removes; destroying EKS first
+left both behind and blocked VPC deletion. Now, after the destroy plan is captured and its state
+verified, and only when that plan deletes the EKS cluster, bioAF:
+
+1. lists every `bioaf.io/managed` `LoadBalancer` Service in `bioaf-cellxgene`;
+2. refuses (nothing destroyed) if any cannot be verified: no publication label, or a selector other
+   than its own viewer;
+3. deletes each verified Service under its live UID (Deployments and publication status are left to
+   the cluster's destruction), records the progress on its record, and
+4. re-reads the listing until it is empty, for up to 10 minutes, so a Service created late is caught.
+
+If a Service cannot be verified or is still present at the deadline, the teardown fails before
+Terraform starts: no Terraform launch is recorded, no orphaned cluster is logged, and the teardown can
+be retried after resolving the named Service (see removal above). A retry whose plan no longer
+destroys the cluster skips this step; a cluster that is already gone cannot prove the load balancers
+were removed, so check the cloud for remnants from earlier teardowns (ELBs and security groups tagged
+with the cluster name). GCP's destroy sequence is unchanged.
+
+## Permissions
+
+None new. The backend's cluster identity already creates and deletes Services and Deployments in
+`bioaf-cellxgene`. Viewer Pods no longer mount a Kubernetes API token, and new installations no longer
+grant the `bioaf-cellxgene-runner` account the `edit` role; on upgrade, bioAF removes exactly the
+`bioaf-cellxgene-runner-binding` RoleBinding it created (managed label, `ClusterRole/edit`, the runner
+as its only subject) and leaves any other binding in place. On EKS, a viewer starts only after its
+runner account is confirmed bound to the configured IRSA role.
+
+## Upgrade and rollback
+
+Rollout: deploy the release and run migrations (`162` adds the record table). Publications from
+earlier releases keep running and are handled by their legacy identity; nothing is backfilled. The
+first Unpublish or teardown of such a publication creates its record.
+
+Rollback below `162` is refused while any viewer record is not `released`, because an earlier release
+would lose the only reference to a live listener. Unpublish (or remove, as above) the viewers and
+mark their records released first. Rolling back the application never recreates a listener and never
+reopens access that was removed.
