@@ -57,6 +57,10 @@ reset.
 A viewer being created holds its attempt record until the create returns; an Unpublish, a File
 deletion or the scheduled pass that arrives meanwhile waits for it and then acts on what was created,
 so an Unpublish never reports `unpublished` while a Deployment or load balancer it raced survives.
+The create also share-locks the publication's File and checks it again (File deletion locks the File
+first): a File deleted after the first check is never served (the attempt is `released`,
+`observation.refused: file deleted while publishing`, the publication `failed`), even when another File
+keeps the stored object readable.
 
 Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
 once both deletes are accepted, and `failed` if a delete could not be attempted or was refused (the
@@ -121,7 +125,9 @@ verified, and only when that plan deletes the EKS cluster, bioAF:
    whose reply was lost), on another cluster instance (or when the current instance cannot be read)
    or with another UID, or (for a Service from before attempt records) no publication or record
    vouching for it, a recorded attempt for its publication (a Service without an attempt label is then
-   unproven), or a legacy record holding another UID;
+   unproven), a legacy record holding another UID or cluster instance, or a Service name other than
+   `cellxgene-<publication id>`. A legacy Service that passes is recorded (attempt `legacy`, its UID and
+   cluster instance, state `retained`) before it is deleted, so a retry checks against that identity;
 5. deletes each verified Service under its UID and resource version (Deployments and publication
    status are left to the cluster's destruction) and records the progress on its record, and
 6. re-reads the listing until it is empty, for up to 10 minutes.
