@@ -195,6 +195,23 @@ def _notebook_lifecycle() -> Iteration:
     return iteration
 
 
+def _cellxgene_lifecycle() -> Iteration:
+    """Observe starting cellxgene viewers and settle their cleanups (CellxgeneService.reconcile_viewers)."""
+    factory = _factory()
+
+    async def iteration() -> None:
+        from app.adapters.registry import get_cellxgene_adapter
+        from app.services.cellxgene_service import CellxgeneService
+
+        try:
+            get_cellxgene_adapter()
+        except RuntimeError:
+            return  # no cellxgene backend on this installation
+        await CellxgeneService.reconcile_viewers(factory)
+
+    return iteration
+
+
 def _work_node_heartbeat() -> Iteration:
     """Finish interrupted or failed Stops, then read Work Node reports over SSH (plan 03.5D).
 
@@ -584,6 +601,7 @@ PERIODIC_JOBS: list[PeriodicJob] = [
         30,
         "Environment build poll error: %s",
     ),
+    _job("cellxgene-lifecycle", _cellxgene_lifecycle, 30, 30, "Cellxgene lifecycle error: %s"),
     _job(
         "work-node-heartbeat",
         _work_node_heartbeat,

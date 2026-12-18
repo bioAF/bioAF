@@ -15,7 +15,7 @@ from kubernetes.client.rest import ApiException
 
 from app.adapters.base import CellxgeneProvider
 from app.adapters.capabilities import ProviderCapabilities
-from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call, service_get
+from app.adapters.kubernetes.connection import GkeConnection, k8s_call, service_get
 from app.adapters.kubernetes.service_account import (
     confirm_service_account_annotations,
     ensure_service_account,
@@ -24,8 +24,14 @@ from app.adapters.kubernetes.service_account import (
     recorded_identity,
     retire_runner_edit_binding,
 )
-from app.adapters.models import CellxgeneInstance, ServiceState
-from app import runtime
+from app.adapters.models import (
+    CellxgeneInstance,
+    ResourceRelease,
+    ServiceState,
+    ViewerObservation,
+    ViewerRelease,
+    ViewerWorkload,
+)
 
 logger = logging.getLogger("bioaf.adapters.cellxgene.k8s")
 
@@ -47,6 +53,64 @@ def _service_security_context() -> client.V1SecurityContext:
 DEFAULT_CELLXGENE_NAMESPACE = "bioaf-cellxgene"
 # The Kubernetes service account every cellxgene Pod runs as; its annotation binds it to the cloud identity.
 CELLXGENE_RUNNER_SERVICE_ACCOUNT = "bioaf-cellxgene-runner"
+
+
+class ViewerClusterChangedError(RuntimeError):
+    """The client targets another cluster instance than the viewer's; nothing was created or deleted."""
+
+
+def viewer_workload(
+    publication_id: int, *, attempt: str | None = None, organization_id: int | None = None, **recorded
+) -> ViewerWorkload:
+    """The one way a viewer's resource identity is built (publish, observation, release, teardown)."""
+    name = f"cellxgene-{int(publication_id)}"
+    return ViewerWorkload(
+        publication_id=int(publication_id),
+        organization_id=organization_id,
+        attempt=attempt,
+        namespace=recorded.pop("namespace", None) or DEFAULT_CELLXGENE_NAMESPACE,
+        deployment_name=recorded.pop("deployment_name", None) or name,
+        service_name=recorded.pop("service_name", None) or name,
+        **recorded,
+    )
+
+
+def viewer_labels(workload: ViewerWorkload) -> dict[str, str]:
+    labels = {"bioaf.io/managed": "true", "bioaf.io/publication": str(workload.publication_id)}
+    if workload.attempt:
+        labels["bioaf.io/attempt"] = workload.attempt
+    if workload.organization_id is not None:
+        labels["bioaf.io/organization"] = str(workload.organization_id)
+    return labels
+
+
+def _uid(obj) -> str | None:
+    uid = getattr(getattr(obj, "metadata", None), "uid", None)
+    return uid if isinstance(uid, str) else None
+
+
+def _owned(obj, workload: ViewerWorkload) -> bool:
+    """The viewer ownership rule: managed, this publication, this attempt (when recorded), this
+    organization (when labelled), and the recorded UID (when recorded). Kind is decided by the caller."""
+    meta = getattr(obj, "metadata", None)
+    labels = (getattr(meta, "labels", None) or {}) if meta else {}
+    if not isinstance(labels, dict):
+        return False
+    if labels.get("bioaf.io/managed") != "true" or labels.get("bioaf.io/publication") != str(workload.publication_id):
+        return False
+    if workload.attempt and labels.get("bioaf.io/attempt") != workload.attempt:
+        return False
+    org = labels.get("bioaf.io/organization")
+    if org is not None and workload.organization_id is not None and org != str(workload.organization_id):
+        return False
+    uid = _uid(obj)
+    recorded = None
+    kind = type(obj).__name__.lower()
+    if "deployment" in kind:
+        recorded = workload.deployment_uid
+    elif "service" in kind:
+        recorded = workload.service_uid
+    return not (recorded and uid and recorded != uid)
 
 
 class KubernetesCellxgeneProvider(CellxgeneProvider):
@@ -180,11 +244,26 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 raise
         return True
 
-    async def deploy(self, publication_id: int, storage_uri: str, dataset_name: str) -> dict:  # type: ignore[override]
+    async def deploy(  # type: ignore[override]
+        self,
+        publication_id: int,
+        storage_uri: str,
+        dataset_name: str,
+        *,
+        workload: ViewerWorkload | None = None,
+    ) -> CellxgeneInstance:
+        """Create the viewer's Deployment and Service for ``workload`` (the recorded attempt).
+
+        Nothing is polled here: readiness and cleanup are the service's scheduled reconciliation.
+        A create whose reply is lost is read back and adopted only when it carries this attempt's
+        labels. The returned provider_details name the UIDs the cluster assigned.
+        """
         await self._get_api_client_async()
+        workload = workload or viewer_workload(publication_id)
+        self._require_instance(workload.cluster_instance)
         image = await self._resolve_image()
 
-        namespace = DEFAULT_CELLXGENE_NAMESPACE
+        namespace = workload.namespace
         # Bind the runner KSA to the dedicated cellxgene-runner cloud identity
         # (created by the compute Terraform module: a Workload Identity binding +
         # bucket read on GCP; an IRSA role on AWS). The generic app identity has no
@@ -198,7 +277,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         await self.ensure_cellxgene_namespace(namespace, gcp_sa_email=runner_identity)
         has_gcs_key = await self._ensure_gcp_secret(namespace)
 
-        name = f"cellxgene-{publication_id}"
+        name = workload.deployment_name
+        labels = viewer_labels(workload)
         local_path = "/data/dataset.h5ad"
         apps_v1 = await k8s_call(self._get_k8s_apps_client)
         core_v1 = await k8s_call(self._get_k8s_core_client)
@@ -255,19 +335,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             init_volume_mounts = [data_mount, *download_mounts]
 
         deployment = client.V1Deployment(
-            metadata=client.V1ObjectMeta(
-                name=name,
-                namespace=namespace,
-                labels={
-                    "bioaf.io/managed": "true",
-                    "bioaf.io/publication": str(publication_id),
-                },
-            ),
+            metadata=client.V1ObjectMeta(name=name, namespace=namespace, labels=labels),
             spec=client.V1DeploymentSpec(
                 replicas=1,
                 selector=client.V1LabelSelector(match_labels={"app": name}),
                 template=client.V1PodTemplateSpec(
-                    metadata=client.V1ObjectMeta(labels={"app": name}),
+                    metadata=client.V1ObjectMeta(labels={"app": name, **labels}),
                     spec=client.V1PodSpec(
                         service_account_name=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
                         # The viewer never calls the Kubernetes API, so its runner token is not mounted where
@@ -320,102 +393,274 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 ),
             ),
         )
-        await k8s_call(apps_v1.create_namespaced_deployment, namespace=namespace, body=deployment)
+        created = await self._create_or_adopt(
+            apps_v1.create_namespaced_deployment,
+            apps_v1.read_namespaced_deployment,
+            name,
+            namespace,
+            deployment,
+            lambda obj: _owned(obj, workload),
+        )
         logger.info("Created cellxgene deployment %s in %s", name, namespace)
 
         service = client.V1Service(
-            metadata=client.V1ObjectMeta(
-                name=name,
-                namespace=namespace,
-                labels={
-                    "bioaf.io/managed": "true",
-                    "bioaf.io/publication": str(publication_id),
-                },
-            ),
+            metadata=client.V1ObjectMeta(name=workload.service_name, namespace=namespace, labels=labels),
             spec=client.V1ServiceSpec(
                 selector={"app": name},
                 ports=[client.V1ServicePort(port=5005, target_port=5005)],
                 type="LoadBalancer",
             ),
         )
-        await k8s_call(core_v1.create_namespaced_service, namespace=namespace, body=service)
-        logger.info("Created cellxgene service %s in %s", name, namespace)
-
-        # Poll for readiness in background
-        runtime.spawn(self._poll_deployment_ready(publication_id, name, namespace), role="cellxgene-readiness")
+        created_service = await self._create_or_adopt(
+            core_v1.create_namespaced_service,
+            core_v1.read_namespaced_service,
+            workload.service_name,
+            namespace,
+            service,
+            lambda obj: _owned(obj, workload),
+        )
+        logger.info("Created cellxgene service %s in %s", workload.service_name, namespace)
 
         return CellxgeneInstance(
             publication_id=publication_id,
             status=ServiceState.STARTING,
             access_url=None,
-            provider_details={"pod_name": name, "namespace": namespace},
+            provider_details={
+                "pod_name": name,
+                "namespace": namespace,
+                "deployment_uid": _uid(created),
+                "service_uid": _uid(created_service),
+                "cluster_instance": self._gke.client_instance(),
+            },
+        )
+
+    @staticmethod
+    async def _create_or_adopt(create, read, name, namespace, body, owned):
+        try:
+            return await k8s_call(create, namespace=namespace, body=body)
+        except Exception:
+            try:
+                existing = await k8s_call(read, name=name, namespace=namespace)
+            except Exception:
+                existing = None
+            if existing is not None and owned(existing):
+                logger.warning("cellxgene %s create reply was lost; it exists and is this attempt's", name)
+                return existing
+            raise
+
+    def _require_instance(self, expected: str | None) -> None:
+        """Refuse to act through a client for another cluster instance than the recorded one."""
+        if expected and self._gke.client_instance() != expected:
+            raise ViewerClusterChangedError(
+                "The cluster this viewer ran on has been replaced or is not the one bioAF is connected to."
+            )
+
+    async def workload_cluster_instance(self) -> str | None:
+        """The cluster instance this adapter's client targets now (fresh config), or None if unreadable."""
+        try:
+            await self._get_api_client_async()
+        except Exception as exc:
+            logger.warning("Cluster instance unavailable for a cellxgene record (%s)", type(exc).__name__)
+            return None
+        return self._gke.client_instance()
+
+    async def observe_viewer(self, workload: ViewerWorkload) -> ViewerObservation:
+        """One bounded read of the viewer: ownership, readiness, diagnosis and the Service address."""
+        try:
+            await self._get_api_client_async()
+            self._require_instance(workload.cluster_instance)
+            apps_v1 = await k8s_call(self._get_k8s_apps_client)
+            core_v1 = await k8s_call(self._get_k8s_core_client)
+        except ViewerClusterChangedError:
+            return ViewerObservation(phase="foreign", detail="cluster replaced")
+        except Exception as exc:
+            return ViewerObservation(phase="unknown", detail=type(exc).__name__)
+        try:
+            dep = await k8s_call(
+                apps_v1.read_namespaced_deployment, name=workload.deployment_name, namespace=workload.namespace
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return ViewerObservation(phase="absent")
+            return ViewerObservation(phase="unknown", detail=f"HTTP {exc.status}")
+        except Exception as exc:
+            return ViewerObservation(phase="unknown", detail=type(exc).__name__)
+        if not _owned(dep, workload):
+            return ViewerObservation(phase="foreign", detail="deployment identity mismatch")
+        observation = {"deployment_uid": _uid(dep)}
+        address = None
+        service_present = False
+        try:
+            svc = await k8s_call(
+                core_v1.read_namespaced_service, name=workload.service_name, namespace=workload.namespace
+            )
+            if _owned(svc, workload):
+                service_present = True
+                observation["service_uid"] = _uid(svc)
+                address = await self._service_address(workload)
+        except Exception:
+            pass
+        ready = (getattr(getattr(dep, "status", None), "ready_replicas", None) or 0) >= 1
+        if ready:
+            return ViewerObservation(phase="ready", address=address, service_present=service_present, **observation)
+        failure, detail = await self._diagnose(core_v1, workload)
+        return ViewerObservation(
+            phase="starting", failure=failure, detail=detail, service_present=service_present, **observation
+        )
+
+    async def _service_address(self, workload: ViewerWorkload) -> str | None:
+        """The Service's load-balancer IP or hostname, read from the API server document."""
+        try:
+            api_client = await k8s_call(self._get_api_client)
+            resp = await asyncio.to_thread(service_get, api_client, workload.namespace, workload.service_name)
+        except Exception:
+            return None
+        if resp.status_code != 200:
+            return None
+        ingress = resp.json().get("status", {}).get("loadBalancer", {}).get("ingress") or []
+        if not ingress:
+            return None
+        return ingress[0].get("ip") or ingress[0].get("hostname") or None
+
+    async def _diagnose(self, core_v1, workload: ViewerWorkload):
+        """Why a viewer is not ready yet: scheduling, image pull, dataset download or the application."""
+        try:
+            pods = await k8s_call(
+                core_v1.list_namespaced_pod,
+                namespace=workload.namespace,
+                label_selector=f"app={workload.deployment_name}",
+            )
+        except Exception:
+            return None, None
+        for pod in getattr(pods, "items", None) or []:
+            status = getattr(pod, "status", None)
+            for condition in getattr(status, "conditions", None) or []:
+                if condition.type == "PodScheduled" and condition.status == "False":
+                    return "scheduling", (condition.reason or "Unschedulable")
+            for kind, statuses in (("init", status.init_container_statuses), ("main", status.container_statuses)):
+                for cs in statuses or []:
+                    waiting = getattr(getattr(cs, "state", None), "waiting", None)
+                    terminated = getattr(getattr(cs, "state", None), "terminated", None)
+                    reason = (waiting.reason if waiting else None) or ""
+                    if reason in ("ErrImagePull", "ImagePullBackOff", "InvalidImageName"):
+                        return "image_pull", reason
+                    if kind == "init" and (reason == "CrashLoopBackOff" or (terminated and terminated.exit_code)):
+                        return "init_download", reason or "Error"
+                    if kind == "main" and (reason == "CrashLoopBackOff" or (terminated and terminated.exit_code)):
+                        return "application", reason or "Error"
+        return None, None
+
+    async def release_viewer(self, workload: ViewerWorkload, *, service_only: bool = False) -> ViewerRelease:
+        """Delete the viewer's owned Deployment (with its Pods) and Service, each independently, and confirm.
+
+        Each delete carries the live object's UID as a precondition and only after its ownership is
+        verified; a namesake is never deleted (``blocked``). 404 counts as absence only on the recorded
+        cluster instance. ``service_only`` releases just the Service (compute teardown: it lets the cloud
+        controller remove the load balancer while the cluster still exists).
+        """
+        try:
+            await self._get_api_client_async()
+            self._require_instance(workload.cluster_instance)
+            apps_v1 = await k8s_call(self._get_k8s_apps_client)
+            core_v1 = await k8s_call(self._get_k8s_core_client)
+        except ViewerClusterChangedError:
+            blocked = ResourceRelease(state="blocked", detail="cluster replaced")
+            return ViewerRelease(deployment=blocked, service=blocked, pods=blocked)
+        except Exception as exc:
+            unread = ResourceRelease(state="failed", detail=type(exc).__name__)
+            return ViewerRelease(deployment=unread, service=unread, pods=unread)
+        service = await self._release_one(
+            core_v1.read_namespaced_service, core_v1.delete_namespaced_service, workload.service_name, workload
+        )
+        if service_only:
+            return ViewerRelease(deployment=ResourceRelease(state="absent"), service=service)
+        deployment = await self._release_one(
+            apps_v1.read_namespaced_deployment,
+            apps_v1.delete_namespaced_deployment,
+            workload.deployment_name,
+            workload,
+            propagation="Foreground",
+        )
+        pods = await self._pods_gone(core_v1, workload)
+        return ViewerRelease(deployment=deployment, service=service, pods=pods)
+
+    @staticmethod
+    async def _release_one(read, delete, name, workload, *, propagation: str | None = None) -> ResourceRelease:
+        try:
+            obj = await k8s_call(read, name=name, namespace=workload.namespace)
+        except ApiException as exc:
+            if exc.status == 404:
+                return ResourceRelease(state="absent")
+            return ResourceRelease(state="failed", detail=f"read: HTTP {exc.status}")
+        except Exception as exc:
+            return ResourceRelease(state="failed", detail=f"read: {type(exc).__name__}")
+        if not _owned(obj, workload):
+            logger.warning(
+                "cellxgene %s does not carry publication %s's identity; not deleting it", name, workload.publication_id
+            )
+            return ResourceRelease(state="blocked", detail="identity mismatch")
+        if getattr(obj.metadata, "deletion_timestamp", None):
+            return ResourceRelease(state="terminating")
+        options = client.V1DeleteOptions(
+            preconditions=client.V1Preconditions(uid=_uid(obj)), propagation_policy=propagation
+        )
+        try:
+            await k8s_call(delete, name=name, namespace=workload.namespace, body=options)
+        except ApiException as exc:
+            if exc.status == 404:
+                return ResourceRelease(state="absent")
+            return ResourceRelease(state="failed", detail=f"delete: HTTP {exc.status}")
+        except Exception as exc:
+            return ResourceRelease(state="failed", detail=f"delete: {type(exc).__name__}")
+        try:
+            await k8s_call(read, name=name, namespace=workload.namespace)
+        except ApiException as exc:
+            if exc.status == 404:
+                return ResourceRelease(state="absent")
+        except Exception:
+            pass
+        return ResourceRelease(state="terminating")
+
+    @staticmethod
+    async def _pods_gone(core_v1, workload: ViewerWorkload) -> ResourceRelease:
+        try:
+            pods = await k8s_call(
+                core_v1.list_namespaced_pod,
+                namespace=workload.namespace,
+                label_selector=f"app={workload.deployment_name}",
+            )
+        except Exception as exc:
+            return ResourceRelease(state="failed", detail=f"list: {type(exc).__name__}")
+        return (
+            ResourceRelease(state="absent")
+            if not (getattr(pods, "items", None) or [])
+            else ResourceRelease(state="terminating")
         )
 
     async def teardown(self, publication_id: int) -> CellxgeneInstance:
-        await self._get_api_client_async()
+        """Release a publication's viewer under the verified legacy names (no recorded attempt).
 
-        name = f"cellxgene-{publication_id}"
-        namespace = DEFAULT_CELLXGENE_NAMESPACE
-
-        apps_v1 = await k8s_call(self._get_k8s_apps_client)
-        core_v1 = await k8s_call(self._get_k8s_core_client)
-
-        # Attempt both deletes, treating 404 (already gone) as success. A real
-        # failure (RBAC, transient API error) must surface: previously every error
-        # was swallowed and STOPPED returned anyway, so unpublish_dataset would
-        # mark a publication "unpublished" while its Deployment kept running and
-        # pinning a node - a silent leak. Both deletes are attempted before the
-        # first real error is re-raised, so the LoadBalancer Service is still
-        # cleaned up even when the Deployment delete fails.
-        first_error: Exception | None = None
-        for kind, delete_call in (
-            ("deployment", lambda: apps_v1.delete_namespaced_deployment(name=name, namespace=namespace)),
-            ("service", lambda: core_v1.delete_namespaced_service(name=name, namespace=namespace)),
-        ):
-            try:
-                delete_call()
-                logger.info("Deleted cellxgene %s %s", kind, name)
-            except ApiException as e:
-                if e.status == 404:
-                    logger.info("Cellxgene %s %s already gone (404)", kind, name)
-                    continue
-                logger.warning("Failed to delete cellxgene %s %s: %s", kind, name, e)
-                first_error = first_error or e
-            except Exception as e:  # noqa: BLE001 - re-raised below after both deletes are attempted
-                logger.warning("Failed to delete cellxgene %s %s: %s", kind, name, e)
-                first_error = first_error or e
-
-        if first_error is not None:
-            raise first_error
-
+        Raises when any resource could not be released (as before: a failure must surface), never
+        deleting a namesake. Prefer ``release_viewer`` with the recorded workload.
+        """
+        release = await self.release_viewer(viewer_workload(publication_id))
+        if release.failed or release.blocked:
+            raise RuntimeError(f"cellxgene viewer {publication_id} was not released: {release.summary()}")
         return CellxgeneInstance(
             publication_id=publication_id,
             status=ServiceState.STOPPED,
-            provider_details={"stopped_at": datetime.now(timezone.utc).isoformat()},
+            provider_details={"stopped_at": datetime.now(timezone.utc).isoformat(), "release": release.summary()},
         )
 
     async def get_status(self, publication_id: int) -> CellxgeneInstance:
-        await self._get_api_client_async()
-
-        name = f"cellxgene-{publication_id}"
-        namespace = DEFAULT_CELLXGENE_NAMESPACE
-        apps_v1 = await k8s_call(self._get_k8s_apps_client)
-
-        try:
-            dep = await k8s_call(apps_v1.read_namespaced_deployment_status, name=name, namespace=namespace)
-            ready = dep.status.ready_replicas or 0
-            status = ServiceState.RUNNING if ready >= 1 else ServiceState.STARTING
-        except Exception:
-            return CellxgeneInstance(
-                publication_id=publication_id,
-                status=ServiceState.UNKNOWN,
-                provider_details={"pod_name": name},
-            )
-
+        observation = await self.observe_viewer(viewer_workload(publication_id))
+        status = {"ready": ServiceState.RUNNING, "starting": ServiceState.STARTING}.get(
+            observation.phase, ServiceState.UNKNOWN
+        )
         return CellxgeneInstance(
             publication_id=publication_id,
             status=status,
-            provider_details={"pod_name": name, "namespace": namespace},
+            provider_details={"pod_name": f"cellxgene-{publication_id}", "namespace": DEFAULT_CELLXGENE_NAMESPACE},
         )
 
     # -- Cluster config --
@@ -555,115 +800,3 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             service_account=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
             desired=self._pod_identity.pod_identity_annotations(gcp_sa_email),
         )
-
-    # -- Background readiness polling --
-
-    async def _poll_deployment_ready(self, publication_id: int, name: str, namespace: str) -> None:
-        """Background: poll for deployment readiness and LB IP, then update the DB."""
-        try:
-            apps_v1 = await k8s_call(self._get_k8s_apps_client)
-
-            # Wait for deployment readiness (up to 5 minutes)
-            deployment_ready = False
-            for _ in range(60):
-                try:
-                    dep = await k8s_call(apps_v1.read_namespaced_deployment_status, name=name, namespace=namespace)
-                    if dep.status.ready_replicas and dep.status.ready_replicas >= 1:
-                        deployment_ready = True
-                        break
-                except Exception:
-                    pass
-                await asyncio.sleep(5)
-
-            if not deployment_ready:
-                logger.error("Cellxgene deployment %s not ready after 5 min", name)
-                # Tear down the never-ready Deployment/Service. A pod stuck in
-                # ContainerCreating still counts as scheduled and pins the
-                # interactive node, so the pool never scales to zero. Leaving it
-                # running leaks ~$6.57/day indefinitely.
-                await self._teardown_after_failure(publication_id, name)
-                await self._update_publication_in_db(publication_id, "failed", None)
-                return
-
-            logger.info("Cellxgene deployment %s is ready, waiting for LB IP", name)
-
-            # Wait for LoadBalancer external IP (up to 3 minutes)
-            api_client = await k8s_call(self._get_api_client)
-            if not api_client_auth_header(api_client):
-                raise RuntimeError(
-                    "K8s ApiClient has no Authorization header; _build_out_of_cluster_client did not set one."
-                )
-
-            access_url = None
-            for _ in range(36):
-                try:
-                    resp = await asyncio.to_thread(service_get, api_client, namespace, name)
-                    if resp.status_code == 200:
-                        ingress_list = resp.json().get("status", {}).get("loadBalancer", {}).get("ingress") or []
-                        if ingress_list:
-                            ext_ip = ingress_list[0].get("ip") or ingress_list[0].get("hostname")
-                            access_url = f"http://{ext_ip}:5005"
-                            logger.info("External URL for cellxgene %s: %s", publication_id, access_url)
-                            break
-                except Exception:
-                    pass
-                await asyncio.sleep(5)
-
-            if not access_url:
-                logger.warning("LoadBalancer IP not ready for cellxgene %s after 3 min", name)
-
-            await self._update_publication_in_db(publication_id, "published", access_url)
-
-        except Exception:
-            logger.exception("Background poll failed for cellxgene %s", name)
-            # A publish we have given up on must not leave its Deployment running.
-            await self._teardown_after_failure(publication_id, name)
-            await self._update_publication_in_db(publication_id, "failed", None)
-
-    async def _teardown_after_failure(self, publication_id: int, name: str) -> None:
-        """Best-effort teardown for a publish that never became ready.
-
-        The publication is about to be marked "failed" regardless; this deletes
-        the orphaned Deployment/Service so a stuck pod does not pin an interactive
-        node. A teardown failure is logged loudly (the resource may have leaked)
-        but not raised, so the "failed" status is still recorded.
-        """
-        try:
-            await self.teardown(publication_id)
-            logger.info("Tore down never-ready cellxgene %s", name)
-        except Exception:
-            logger.exception("Failed to tear down never-ready cellxgene %s; deployment may be orphaned", name)
-
-    async def _update_publication_in_db(self, publication_id: int, status: str, access_url: str | None) -> None:
-        if not self._session_factory:
-            logger.warning("No session_factory, cannot update publication %s in DB", publication_id)
-            return
-
-        try:
-            async with self._session_factory() as db:
-                from sqlalchemy import text
-
-                now = datetime.now(timezone.utc)
-                if status == "published":
-                    await db.execute(
-                        text(
-                            "UPDATE cellxgene_publications "
-                            "SET status = :status, published_at = :now, access_url = :url "
-                            "WHERE id = :id"
-                        ),
-                        {"status": status, "now": now, "url": access_url, "id": publication_id},
-                    )
-                else:
-                    await db.execute(
-                        text("UPDATE cellxgene_publications SET status = :status WHERE id = :id"),
-                        {"status": status, "id": publication_id},
-                    )
-                await db.commit()
-                logger.info(
-                    "Updated publication %s: status=%s access_url=%s",
-                    publication_id,
-                    status,
-                    access_url,
-                )
-        except Exception:
-            logger.exception("Failed to update publication %s in DB", publication_id)

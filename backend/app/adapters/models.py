@@ -730,6 +730,66 @@ class NodeReportResult(BaseModel):
 # --- Cellxgene ---------------------------------------------------------------
 
 
+class ViewerWorkload(BaseModel):
+    """What one cellxgene publication attempt created (or would create) on its cluster.
+
+    ``attempt`` is None for a publication from before attempts were recorded: its resources are then
+    recognized by the managed and publication labels under the recorded names (verified legacy
+    ownership), never by a name alone. UIDs, when recorded, must match before anything is deleted.
+    """
+
+    model_config = {"frozen": True}
+
+    publication_id: int
+    organization_id: int | None = None
+    attempt: str | None = None
+    namespace: str
+    deployment_name: str
+    service_name: str
+    deployment_uid: str | None = None
+    service_uid: str | None = None
+    cluster_instance: str | None = None
+
+
+ViewerPhase = Literal["absent", "starting", "ready", "foreign", "unknown"]
+ViewerFailure = Literal["scheduling", "image_pull", "init_download", "application"]
+
+
+class ViewerObservation(BaseModel):
+    """One read of a viewer's resources. ``unknown`` means the read could not finish (never absent)."""
+
+    phase: ViewerPhase
+    failure: ViewerFailure | None = None
+    detail: str | None = None
+    address: str | None = None
+    deployment_uid: str | None = None
+    service_uid: str | None = None
+    service_present: bool = False
+
+
+class ViewerRelease(BaseModel):
+    """A viewer release outcome: each resource on its own, complete only when all are confirmed gone."""
+
+    deployment: ResourceRelease
+    service: ResourceRelease
+    pods: ResourceRelease = ResourceRelease(state="absent")
+
+    @property
+    def complete(self) -> bool:
+        return all(r.state == "absent" for r in (self.deployment, self.service, self.pods))
+
+    @property
+    def blocked(self) -> bool:
+        return any(r.state == "blocked" for r in (self.deployment, self.service, self.pods))
+
+    @property
+    def failed(self) -> bool:
+        return any(r.state == "failed" for r in (self.deployment, self.service, self.pods))
+
+    def summary(self) -> dict:
+        return {k: getattr(self, k).state for k in ("deployment", "service", "pods")}
+
+
 class CellxgeneInstance(BaseModel):
     publication_id: int
     status: ServiceState

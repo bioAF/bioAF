@@ -176,6 +176,8 @@ TIMINGS = {
     "lit-review-auto": (60, 60),
     "session-monitor": (60, 60),
     "work-node-heartbeat": (60, 60),
+    # Viewer readiness and cleanup, replacing the in-process poll (dec-aws step 10).
+    "cellxgene-lifecycle": (30, 30),
     "idle-session-check": (300, 300),
     "notebook-lifecycle": (60, 60),
     "quota-reset": (3600, 3600),
@@ -208,6 +210,7 @@ TIMINGS = {
 
 # Each job's existing error message (the logger.error lines its loop had in app/main.py).
 MESSAGES = {
+    "cellxgene-lifecycle": "Cellxgene lifecycle error: %s",
     "idle-session-check": "Idle session check error: %s",
     "notebook-lifecycle": "Notebook lifecycle pass error: %s",
     "quota-reset": "Quota reset error: %s",
@@ -256,7 +259,8 @@ def test_every_job_keeps_its_timing_and_its_error_message():
     # foundation bucket public-access guard moved off the startup path (plan 04A, owner-approved 2026-11-28);
     # 34 with Lab Document digests on their own schedule (owner-approved 2026-12-02); 35 with the host
     # maintenance watch (dec-sec step 00; owner approval pending).
-    assert len(jobs.PERIODIC_JOBS) == 35
+    # 36 with the cellxgene viewer lifecycle, which replaced its in-process poll (dec-aws step 10).
+    assert len(jobs.PERIODIC_JOBS) == 36
 
 
 async def test_the_plot_archive_backfill_runs_once_per_job_lifetime(monkeypatch, session):

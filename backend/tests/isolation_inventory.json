@@ -738,6 +738,18 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_cellxgene_lifecycle.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "http requests use their own sessions",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_cellxgene_pod_security.py": {
    "category": "no_database",
    "evidence": [],
@@ -3705,6 +3717,15 @@
    "route": "dedicated_schema"
   },
   "test_migration_160_task_cleanups.py": {
+   "category": "schema",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "alembic"
+   ],
+   "route": "dedicated_schema"
+  },
+  "test_migration_162_viewer_workloads.py": {
    "category": "schema",
    "evidence": [
     "fixture:db_engine",

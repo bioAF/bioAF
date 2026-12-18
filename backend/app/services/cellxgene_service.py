@@ -1,5 +1,6 @@
 import logging
-from datetime import datetime, timezone
+import uuid
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,12 +8,64 @@ from sqlalchemy.orm import selectinload
 
 from app.adapters.registry import get_cellxgene_adapter
 from app.exceptions import NotFoundError, ValidationError
+from app.adapters.models import ViewerRelease, ViewerWorkload
 from app.models.cellxgene_publication import CellxgenePublication
+from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
 from app.models.file import File
 from app.services.audit_service import log_action
 from app import runtime
 
 logger = logging.getLogger("bioaf.cellxgene_service")
+
+
+# The startup budget the former in-process poll gave a viewer: five minutes to become ready, then up to
+# three more for its load balancer address (published without one after that, as before). Persisted
+# as deadlines on the workload record, so a restart never resets them.
+READINESS_BUDGET = timedelta(minutes=5)
+ADDRESS_BUDGET = timedelta(minutes=3)
+# A release that keeps failing is retried on every pass; this many attempts then leave it for an operator.
+MAX_RELEASE_ATTEMPTS = 50
+ACTIVE_STATES = ("creating", "observing", "releasing")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def viewer_workload_for(record: CellxgeneViewerWorkload) -> ViewerWorkload:
+    """The BAL identity of a recorded attempt (``legacy`` attempts use the verified legacy labels)."""
+    return ViewerWorkload(
+        publication_id=record.publication_id,
+        organization_id=record.organization_id if record.attempt != LEGACY_ATTEMPT else None,
+        attempt=None if record.attempt == LEGACY_ATTEMPT else record.attempt,
+        namespace=record.namespace,
+        deployment_name=record.deployment_name,
+        service_name=record.service_name,
+        deployment_uid=record.deployment_uid,
+        service_uid=record.service_uid,
+        cluster_instance=record.cluster_instance,
+    )
+
+
+# A publication from before attempts were recorded: its resources carry no attempt label.
+LEGACY_ATTEMPT = "legacy"
+
+
+async def _transition(session: AsyncSession, pub_id: int, org_id: int, expected: tuple, **values) -> bool:
+    """One guarded publication update (organization, expected status); True when it applied."""
+    from sqlalchemy import update
+
+    result = await session.execute(
+        update(CellxgenePublication)
+        .where(
+            CellxgenePublication.id == pub_id,
+            CellxgenePublication.organization_id == org_id,
+            CellxgenePublication.status.in_(expected),
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    return bool(result.rowcount)
 
 
 class CellxgeneService:
@@ -25,15 +78,31 @@ class CellxgeneService:
         experiment_id: int | None,
         dataset_name: str,
     ) -> CellxgenePublication:
-        """Publish an h5ad file to cellxgene."""
-        # Validate file exists and is h5ad
+        """Publish an h5ad file to cellxgene.
+
+        The File and the optional Experiment are checked against ``org_id`` before any read or work.
+        The publication and its workload record (cluster instance, names, attempt, deadlines, dataset
+        version) are committed before anything is created; the deployment's UIDs are recorded after.
+        Readiness, publication and cleanup are the scheduled ``reconcile_viewers`` pass.
+        """
         runtime.require_admission("cellxgene publish")
-        result = await session.execute(select(File).where(File.id == file_id, File.organization_id == org_id))
+        result = await session.execute(
+            select(File).where(
+                File.id == file_id,
+                File.organization_id == org_id,
+                File.deleted_at.is_(None),
+                File.storage_deleted.is_(False),
+            )
+        )
         file = result.scalar_one_or_none()
         if not file:
             raise NotFoundError("File not found")
         if file.file_type != "h5ad":
             raise ValidationError("Only h5ad files can be published to cellxgene")
+        if experiment_id is not None:
+            from app.services.entity_references import verify_association_targets
+
+            await verify_association_targets(session, org_id, experiment_id=experiment_id)
 
         pub = CellxgenePublication(
             organization_id=org_id,
@@ -58,16 +127,41 @@ class CellxgeneService:
             details={"dataset_name": dataset_name, "file_id": file_id},
         )
 
-        # Deploy cellxgene via adapter. Status stays "publishing" until the
-        # background poller confirms the deployment is ready and sets
-        # "published" with the access_url.
+        adapter = get_cellxgene_adapter()
+        now = _now()
+        instance_of = getattr(adapter, "workload_cluster_instance", None)
+        record = CellxgeneViewerWorkload(
+            organization_id=org_id,
+            publication_id=pub.id,
+            attempt=uuid.uuid4().hex[:16],
+            cluster_instance=await instance_of() if callable(instance_of) else None,
+            namespace="bioaf-cellxgene",
+            deployment_name=f"cellxgene-{pub.id}",
+            service_name=f"cellxgene-{pub.id}",
+            dataset_version=await _dataset_version(file.storage_uri),
+            startup_deadline=now + READINESS_BUDGET,
+            address_deadline=now + READINESS_BUDGET + ADDRESS_BUDGET,
+            state="creating",
+        )
+        session.add(record)
+        # Durable before the cluster is touched: a crash or a lost reply leaves the attempt to reconcile.
+        await session.commit()
+
         try:
-            adapter = get_cellxgene_adapter()
-            await adapter.deploy(pub.id, file.storage_uri, dataset_name)
+            instance = await adapter.deploy(
+                pub.id, file.storage_uri, dataset_name, workload=viewer_workload_for(record)
+            )
+            details = instance.provider_details or {}
+            record.deployment_uid = details.get("deployment_uid")
+            record.service_uid = details.get("service_uid")
+            record.state = "observing"
         except Exception as e:
             logger.error("Failed to deploy cellxgene pod for publication %d: %s", pub.id, e)
             pub.status = "failed"
-
+            # Anything a lost reply created is released by the reconciler (verified ownership first).
+            record.state = "releasing"
+            record.cleanup_cause = "failed_launch"
+        record.updated_at = _now()
         await session.flush()
         return pub
 
@@ -75,21 +169,44 @@ class CellxgeneService:
     async def unpublish_dataset(
         session: AsyncSession, org_id: int, publication_id: int, user_id: int
     ) -> CellxgenePublication | None:
+        """Withdraw a publication: record the cleanup first, then release the viewer, verified.
+
+        The publication reads ``unpublished`` once both deletes were accepted (as before) and ``failed``
+        when a release could not be attempted or was refused; in both cases the cleanup stays recorded
+        until the resources are confirmed gone, and the scheduled pass retries it. A late readiness
+        result can never revive the publication.
+        """
         pub = await CellxgeneService.get_publication(session, org_id, publication_id)
         if not pub:
             return None
 
         pub.status = "unpublishing"
-        await session.flush()
+        records = await _active_records(session, org_id, publication_id)
+        if not records:
+            records = [_legacy_record(pub)]
+            session.add(records[0])
+        for record in records:
+            record.state = "releasing"
+            record.cleanup_cause = "unpublish"
+            record.updated_at = _now()
+        await session.commit()
 
-        try:
-            adapter = get_cellxgene_adapter()
-            await adapter.teardown(publication_id)
-            pub.status = "unpublished"
-            pub.unpublished_at = datetime.now(timezone.utc)
-        except Exception as e:
-            logger.error("Failed to teardown cellxgene pod for publication %d: %s", publication_id, e)
+        adapter = get_cellxgene_adapter()
+        failed = False
+        for record in records:
+            try:
+                release = await adapter.release_viewer(viewer_workload_for(record))
+            except Exception as e:
+                logger.error("Failed to teardown cellxgene pod for publication %d: %s", publication_id, e)
+                failed = True
+                continue
+            _record_release(record, release)
+            failed = failed or release.failed or release.blocked
+        if failed:
             pub.status = "failed"
+        else:
+            pub.status = "unpublished"
+            pub.unpublished_at = _now()
 
         await log_action(
             session,
@@ -100,6 +217,48 @@ class CellxgeneService:
         )
         await session.flush()
         return pub
+
+    @staticmethod
+    async def reconcile_viewers(session_factory, *, now: datetime | None = None, limit: int = 50) -> dict:
+        """One pass over recorded viewer attempts: observe starting ones, settle cleanups.
+
+        Restart-safe (all state and deadlines are in the record) and idempotent; each attempt has its
+        own short transaction. Publication transitions are guarded by organization and expected status.
+        """
+        now = now or _now()
+        counts = {"observed": 0, "released": 0, "errors": 0}
+        async with session_factory() as db:
+            ids = (
+                (
+                    await db.execute(
+                        select(CellxgeneViewerWorkload.id)
+                        .where(CellxgeneViewerWorkload.state.in_(ACTIVE_STATES))
+                        .order_by(CellxgeneViewerWorkload.updated_at, CellxgeneViewerWorkload.id)
+                        .limit(limit)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        adapter = get_cellxgene_adapter()
+        for record_id in ids:
+            try:
+                async with session_factory() as db:
+                    record = await db.get(CellxgeneViewerWorkload, record_id, with_for_update={"skip_locked": True})
+                    if record is None or record.state not in ACTIVE_STATES:
+                        continue
+                    if record.state == "releasing":
+                        await _settle_release(db, adapter, record, now)
+                        counts["released"] += int(record.state == "released")
+                    else:
+                        await _observe(db, adapter, record, now)
+                        counts["observed"] += 1
+                    record.updated_at = now
+                    await db.commit()
+            except Exception:
+                counts["errors"] += 1
+                logger.exception("Reconciling cellxgene viewer record %s failed", record_id)
+        return counts
 
     @staticmethod
     async def list_publications(
@@ -190,3 +349,134 @@ class CellxgeneService:
                 f._sample_names = []  # type: ignore[attr-defined]
 
         return files
+
+
+async def _dataset_version(uri: str) -> str | None:
+    """The dataset object's version at publish time (recorded; compared before publication)."""
+    from app.adapters.registry import get_storage_adapter
+
+    try:
+        return (await get_storage_adapter().object_identity(uri)).version
+    except Exception as exc:
+        logger.warning("Dataset version unavailable at publish (error_type=%s)", type(exc).__name__)
+        return None
+
+
+async def _active_records(session: AsyncSession, org_id: int, publication_id: int) -> list:
+    rows = await session.execute(
+        select(CellxgeneViewerWorkload).where(
+            CellxgeneViewerWorkload.organization_id == org_id,
+            CellxgeneViewerWorkload.publication_id == publication_id,
+            CellxgeneViewerWorkload.state.not_in(("released",)),
+        )
+    )
+    return list(rows.scalars().all())
+
+
+def _legacy_record(pub: CellxgenePublication) -> CellxgeneViewerWorkload:
+    """A record for a publication from before attempts were recorded (verified legacy labels)."""
+    return CellxgeneViewerWorkload(
+        organization_id=pub.organization_id,
+        publication_id=pub.id,
+        attempt=LEGACY_ATTEMPT,
+        namespace="bioaf-cellxgene",
+        deployment_name=f"cellxgene-{pub.id}",
+        service_name=f"cellxgene-{pub.id}",
+        state="releasing",
+    )
+
+
+def _record_release(record: CellxgeneViewerWorkload, release: ViewerRelease) -> None:
+    record.attempts = (record.attempts or 0) + 1
+    record.observation = {**(record.observation or {}), "release": release.summary()}
+    if release.complete:
+        record.state = "released"
+        record.released_at = _now()
+    elif release.blocked:
+        # A namesake or a replaced cluster: never deleted automatically; an operator reviews it.
+        record.state = "retained"
+    elif record.attempts >= MAX_RELEASE_ATTEMPTS:
+        record.state = "retained"
+
+
+async def _settle_release(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, now: datetime) -> None:
+    release = await adapter.release_viewer(viewer_workload_for(record))
+    _record_release(record, release)
+    if record.state == "released" and record.cleanup_cause == "unpublish":
+        await _transition(
+            db,
+            record.publication_id,
+            record.organization_id,
+            ("unpublishing",),
+            status="unpublished",
+            unpublished_at=now,
+        )
+
+
+async def _observe(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, now: datetime) -> None:
+    observation = await adapter.observe_viewer(viewer_workload_for(record))
+    record.observation = observation.model_dump(exclude_none=True)
+    if observation.deployment_uid and not record.deployment_uid:
+        record.deployment_uid = observation.deployment_uid  # a lost create reply, reconciled
+    if observation.service_uid and not record.service_uid:
+        record.service_uid = observation.service_uid
+    if (
+        observation.phase in ("starting", "absent", "creating")
+        and record.state == "creating"
+        and observation.deployment_uid
+    ):
+        record.state = "observing"
+
+    if observation.phase == "ready":
+        if not observation.address and now < (record.address_deadline or now):
+            return  # ready; give the load balancer its remaining budget, as before
+        if record.dataset_version and await _dataset_replaced(db, record):
+            # The viewer staged whatever the object held when it started; if the File's object was
+            # replaced since publish, those may not be the selected bytes. Fail and release.
+            logger.error("cellxgene publication %s: its dataset changed while publishing", record.publication_id)
+            await _transition(db, record.publication_id, record.organization_id, ("publishing",), status="failed")
+            record.state = "releasing"
+            record.cleanup_cause = "dataset_replaced"
+            return
+        record.accessible = observation.address is not None
+        url = f"http://{observation.address}:5005" if observation.address else None
+        applied = await _transition(
+            db,
+            record.publication_id,
+            record.organization_id,
+            ("publishing",),
+            status="published",
+            published_at=now,
+            access_url=url,
+        )
+        record.state = "serving" if applied else "releasing"
+        if not applied:
+            # Unpublished, failed or deleted meanwhile: a late readiness result never revives it.
+            record.cleanup_cause = record.cleanup_cause or "superseded"
+        return
+
+    if observation.phase == "unknown":
+        # A read that could not finish is not a failure; the persisted deadline still bounds it.
+        if record.startup_deadline and now < record.startup_deadline + ADDRESS_BUDGET:
+            return
+    if record.startup_deadline is None or now >= record.startup_deadline:
+        logger.error(
+            "cellxgene publication %s not ready by its deadline (failure=%s)",
+            record.publication_id,
+            observation.failure,
+        )
+        await _transition(db, record.publication_id, record.organization_id, ("publishing",), status="failed")
+        record.state = "releasing"
+        record.cleanup_cause = "failed_launch"
+
+
+async def _dataset_replaced(db: AsyncSession, record: CellxgeneViewerWorkload) -> bool:
+    """Whether the publication's File object no longer has the version recorded at publish."""
+    pub = await db.get(CellxgenePublication, record.publication_id)
+    if pub is None:
+        return False
+    file = await db.get(File, pub.file_id)
+    if file is None or not file.storage_uri:
+        return False
+    current = await _dataset_version(file.storage_uri)
+    return current is not None and current != record.dataset_version
