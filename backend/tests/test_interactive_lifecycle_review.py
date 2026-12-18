@@ -47,17 +47,27 @@ pytestmark = pytest.mark.asyncio
 
 
 async def test_late_deploy_reply_preserves_file_deletion(session, world):
-    async def delete_while_deploying(w):
-        async with world["factory"]() as other:
+    """A File deletion requested while the viewer is being created waits for the create, then retains it."""
+    import asyncio
+
+    pending = []
+
+    async def delete(other_factory):
+        async with other_factory() as other:
             store = recording_store()
             store.put("gs://bioaf-results-test/x/data.h5ad", b"h5")
             with patch("app.adapters.registry.get_storage_adapter", return_value=store):
                 assert await FileService.delete_file_record(other, world["file"], world["org"], world["user"])
             await other.commit()
 
+    async def delete_while_deploying(w):
+        pending.append(asyncio.create_task(delete(world["factory"])))
+        await asyncio.sleep(0.2)  # the deletion is now waiting on the attempt being created
+
     world["fake"].on_deploy = delete_while_deploying
     with patch("app.services.cellxgene_service._dataset_version", return_value="version-A"):
         pub = await _publish(session, world)
+        await asyncio.wait_for(pending[0], 10)
     _, [rec] = await _state(world, pub)
     initial = rec.state
     world["fake"].observation = ViewerObservation(phase="ready", address="192.0.2.1")
@@ -69,6 +79,43 @@ async def test_late_deploy_reply_preserves_file_deletion(session, world):
         "retained",
         0,
     )
+
+
+@pytest.mark.parametrize("version", ["generation:1700000000000001", "versionid:3HL4kqtJ"], ids=["gcs", "s3"])
+async def test_an_unpublish_during_the_create_still_releases_what_was_created(session, world, version):
+    """Unpublish completing while the viewer is being created waits for the create and then releases it,
+    so no Deployment or load balancer survives an ``unpublished`` publication (second review, critical)."""
+    import asyncio
+
+    created: set = set()
+    pending = []
+    fake = world["fake"]
+    real_release = fake.release_viewer
+
+    async def release(workload, *, service_only=False):
+        created.discard(workload.attempt)
+        return await real_release(workload, service_only=service_only)
+
+    fake.release_viewer = release
+
+    async def unpublish_while_deploying(w):
+        async def unpublish():
+            async with world["factory"]() as other:
+                await CellxgeneService.unpublish_dataset(other, world["org"], w.publication_id, world["user"])
+                await other.commit()
+
+        pending.append(asyncio.create_task(unpublish()))
+        await asyncio.sleep(0.2)
+        created.add(w.attempt)  # the cluster finishes creating the viewer only now
+
+    fake.on_deploy = unpublish_while_deploying
+    with patch("app.services.cellxgene_service._dataset_version", return_value=version):
+        pub = await _publish(session, world)
+        await asyncio.wait_for(pending[0], 10)
+        await _pass(world)
+    p, [rec] = await _state(world, pub)
+    assert p.status == "unpublished"
+    assert rec.state == "released" and not created
 
 
 async def test_publication_when_reconciler_already_ran(session, world):
@@ -304,3 +351,40 @@ async def test_headless_roundtrip_preserves_org(session, admin_user, monkeypatch
         len(execs),
         list(core.pods),
     )
+
+
+async def test_teardown_refuses_a_recorded_attempt_when_the_cluster_cannot_be_confirmed(session, admin_user, db_engine):
+    """Second review: an unreadable current cluster instance never passes verification."""
+    r = CellxgeneViewerWorkload(
+        organization_id=admin_user.organization_id,
+        publication_id=8,
+        attempt="a8",
+        cluster_instance="recorded-cluster",
+        namespace="bioaf-cellxgene",
+        deployment_name="cellxgene-8",
+        service_name="cellxgene-8",
+        service_uid="svc-8",
+        state="serving",
+    )
+    session.add(r)
+    await session.commit()
+    cluster = FakeCluster([[_svc(8, attempt="a8", uid="svc-8")], []])  # no readable cluster instance
+    with pytest.raises(ViewerListenerCleanupIncomplete, match="cannot be confirmed"):
+        await _run(cluster, async_sessionmaker(db_engine, expire_on_commit=False))
+    assert not cluster.released
+
+
+async def test_a_publication_deleted_during_its_publish_answers_404(client, session, world, admin_token):
+    from app.services.component_service import ComponentService
+
+    with (
+        patch.object(ComponentService, "is_enabled", AsyncMock(return_value=True)),
+        patch("app.adapters.registry.require_capability"),
+        patch.object(CellxgeneService, "get_publication", AsyncMock(return_value=None)),
+    ):
+        response = await client.post(
+            "/api/cellxgene/publish",
+            json={"file_id": world["file"], "dataset_name": "DS"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert response.status_code == 404

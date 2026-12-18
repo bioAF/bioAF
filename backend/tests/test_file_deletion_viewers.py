@@ -44,6 +44,9 @@ class _Viewers:
         listing, self.listing = self.listing, []
         return listing
 
+    async def workload_cluster_instance(self):
+        return "inst"  # the cluster the retained viewer's record names
+
 
 async def _published(session, admin_user, *, record_state="serving", status="published"):
     store = recording_store()

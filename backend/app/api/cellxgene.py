@@ -68,8 +68,12 @@ async def publish_dataset(
         experiment_id=body.experiment_id,
         dataset_name=body.dataset_name,
     )
+    pub_id = pub.id
     await session.commit()
-    pub = await CellxgeneService.get_publication(session, org_id, pub.id)
+    pub = await CellxgeneService.get_publication(session, org_id, pub_id)
+    if pub is None:
+        # Deleted with its File while it was being published; its viewer record is kept for operators.
+        raise HTTPException(404, "Publication not found")
     return _pub_response(pub)
 
 

@@ -470,6 +470,8 @@ def test_the_build_role_cleans_up_only_owned_images_and_never_shares(build_role)
         ("bioaf-role-image-build", "ec2:CreateKeyPair", "key-pair/packer_1", {}),
         ("bioaf-role-s3-readwrite", "s3:PutObject", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
         ("bioaf-role-s3-readonly", "s3:GetObject", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
+        # The viewer downloads exactly the published object version (dec-aws step 10).
+        ("bioaf-role-s3-readonly", "s3:GetObjectVersion", "bioaf-results-x/a", {"aws:ResourceAccount": A}),
         ("bioaf-role-cluster-autoscaler", "autoscaling:SetDesiredCapacity", "asg", {}),
     ],
 )

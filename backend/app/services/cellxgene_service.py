@@ -163,13 +163,19 @@ class CellxgeneService:
         from sqlalchemy import func
 
         await session.execute(select(func.pg_advisory_xact_lock_shared(_CREATION_LOCK)))
+        # The attempt stays locked for the whole create (released when the caller commits): an Unpublish,
+        # a File deletion or the reconciler waits for it, so none can settle the attempt while its
+        # resources are still being created. Recheck it first: one that already left ``creating``
+        # (withdrawn or retained before the create started) is never created. Lock order everywhere:
+        # the attempt record, then the publication.
+        await session.refresh(record, with_for_update=True)
+        if record.attempt != attempt or record.state != "creating":
+            return pub
         if await _creation_closed(session):
             logger.warning("cellxgene publication %d not deployed: a compute teardown is in progress", pub.id)
+            record.state = "released"
+            record.observation = {"refused": "compute teardown in progress"}
             await _transition(session, pub.id, org_id, ("publishing",), status="failed")
-            await session.refresh(record, with_for_update=True)
-            if record.state == "creating":
-                record.state = "released"
-                record.observation = {"refused": "compute teardown in progress"}
             await session.flush()
             from sqlalchemy.orm.attributes import set_committed_value
 
@@ -184,11 +190,6 @@ class CellxgeneService:
         except Exception as e:
             logger.error("Failed to deploy cellxgene pod for publication %d: %s", pub.id, e)
 
-        # Another worker may have moved the attempt on while deploy was waiting (a reconciler that saw it
-        # ready, a File deletion that retained it): reload it under lock and only advance what is ours.
-        await session.refresh(record, with_for_update=True)
-        if record.attempt != attempt:
-            return pub
         if deployed is not None:
             details = deployed.provider_details or {}
             record.deployment_uid = record.deployment_uid or details.get("deployment_uid")
@@ -700,11 +701,14 @@ async def _teardown_identity(db: AsyncSession, found, current_instance: str | No
     if found.attempt is not None:
         if record is None:
             return None, None, "no recorded attempt matches its labels"
-        if record.cluster_instance and current_instance and record.cluster_instance != current_instance:
+        if record.cluster_instance and current_instance is None:
+            return record, None, "the current cluster instance cannot be confirmed"
+        if record.cluster_instance and record.cluster_instance != current_instance:
             return record, None, "its record is on another cluster instance"
         if record.service_uid and found.uid != record.service_uid:
             return record, None, "its UID is not the recorded one (a replacement)"
-        return record, viewer_workload_for(record).model_copy(update={"cluster_instance": None}), None
+        # The recorded identity, unchanged: the adapter rechecks the cluster instance and the UID.
+        return record, viewer_workload_for(record), None
     # From before attempts were recorded: its publication, or a retained record, must vouch for it.
     evidence = await db.scalar(
         select(CellxgenePublication.organization_id).where(CellxgenePublication.id == found.publication_id)
@@ -759,12 +763,30 @@ async def retain_viewers_of_deleted_file(session: AsyncSession, file_id: int, or
     A publication from before attempts were recorded gets a legacy record so it is not untracked.
     Returns how many records were kept.
     """
+    # One lock order everywhere (publish, Unpublish, reconciliation, deletion): attempt records first,
+    # then publications, so deleting a File waits for a viewer being created and never deadlocks.
+    pub_ids = list(
+        (
+            await session.execute(
+                select(CellxgenePublication.id).where(
+                    CellxgenePublication.file_id == file_id, CellxgenePublication.organization_id == org_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if pub_ids:
+        await session.execute(
+            select(CellxgeneViewerWorkload.id)
+            .where(CellxgeneViewerWorkload.publication_id.in_(pub_ids))
+            .order_by(CellxgeneViewerWorkload.id)
+            .with_for_update()
+        )
     pubs = (
         (
             await session.execute(
-                select(CellxgenePublication)
-                .where(CellxgenePublication.file_id == file_id, CellxgenePublication.organization_id == org_id)
-                .with_for_update()
+                select(CellxgenePublication).where(CellxgenePublication.id.in_(pub_ids or [-1])).with_for_update()
             )
         )
         .scalars()
