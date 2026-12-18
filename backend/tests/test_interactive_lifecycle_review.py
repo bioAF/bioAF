@@ -545,7 +545,8 @@ async def test_two_workers_on_one_study_launch_one_execution(session, admin_user
     assert len(launches) == 1
     async with factory() as db:
         row = await db.get(ValidationStudy, study.id)
-        assert row.evidence_json["level3_run_session_id"] == launches[0]
+        assert row is not None
+        assert (row.evidence_json or {})["level3_run_session_id"] == launches[0]
 
 
 async def test_the_instance_a_deploy_reports_is_recorded_when_the_first_lookup_failed(session, world):
