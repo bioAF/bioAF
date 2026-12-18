@@ -33,7 +33,8 @@ A record is finished only once no further save is owed (`cleanup.save_outputs` i
 still owed, such as one waiting on a crashed worker's claim, replaces the record with what it saves.
 Unfinished output records are retried least recently attempted first (`lifecycle.outputs_attempted_at`),
 and a session another worker holds is skipped, never waited on. One registration of a session runs at
-a time; an output already registered and moved is skipped, as before. Once they are recorded the save counts
+a time, serialized on the session's row lock (the lock every lifecycle path takes first); an output
+already registered and moved is skipped, as before. Once they are recorded the save counts
 as confirmed: if the release that follows fails (its reply lost, say), the retry only releases and
 never saves again. Every exec and delete addresses the Pod by the UID recorded at launch (or, for an
 older session, the UID read when the save starts), and that UID is checked again before each command:
@@ -111,10 +112,15 @@ owed in the same commit as the saved files, for every ending (success, failure, 
 run's files are saved but never registered, including by the periodic pass. Every terminate reads the
 run's Pod and deletes it through one refreshed client pinned to one cluster instance. A run's status
 is read only from its own Pod (labels, organization, recorded UID); another Pod under its name reports
-`pod_state: foreign` and decides nothing. A run whose launch outcome was never recorded is not failed
-at the start deadline unless its Pod is confirmed absent: an existing Pod is adopted (`launch: adopted`)
-and observed like any other, so its results are saved. Polls and idle stops decide from the locked row,
-so a run another worker already finished is never changed or terminated again. A headless run past the idle
+`pod_state: foreign` and decides nothing. A launch whose outcome is unknown (its reply was lost, or the worker died before recording it) never
+deletes anything: the run's own Pod is looked up, typed as headless and on its recorded cluster
+instance. An existing Pod that is the run's is adopted (`launch: adopted`) and observed like any other,
+so its results are saved; only a confirmed absence fails the run (nothing exists to delete); an
+unreadable answer leaves it pending until the run deadline. A status read through a client for
+another cluster instance reports `pod_state: cluster_changed` (or `cluster_unknown`) and decides
+nothing. Polls and idle stops decide from the locked row,
+so a run another worker already finished is never changed or terminated again, and the idle monitor
+announces a stop only when one happened. A headless run past the idle
 timeout is stopped through its own path (its organization, cluster instance and Pod UID), saved,
 registered and released like any other ending; its status reads `stopped`. A run counts as completed only when the adapter confirms its results were saved;
 a run whose Pod disappeared before that is failed (`cleanup.work_lost`), so the validation driver's

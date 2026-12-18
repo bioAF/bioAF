@@ -126,8 +126,9 @@ verified, and only when that plan deletes the EKS cluster, bioAF:
    or with another UID, or (for a Service from before attempt records) no publication or record
    vouching for it, a recorded attempt for its publication (a Service without an attempt label is then
    unproven), a legacy record holding another UID or cluster instance, or a Service name other than
-   `cellxgene-<publication id>`. A legacy Service that passes is recorded (attempt `legacy`, its UID and
-   cluster instance, state `retained`) before it is deleted, so a retry checks against that identity;
+   `cellxgene-<publication id>`. A legacy Service needs a readable current cluster instance; one that passes is
+   recorded (attempt `legacy`, its UID and cluster instance, state `retained`) before it is deleted,
+   the delete carries that instance, and a retry checks against that identity;
 5. deletes each verified Service under its UID and resource version (Deployments and publication
    status are left to the cluster's destruction) and records the progress on its record, and
 6. re-reads the listing until it is empty, for up to 10 minutes.
