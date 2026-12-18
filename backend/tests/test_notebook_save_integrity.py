@@ -248,3 +248,58 @@ async def test_scripts_with_the_same_name_in_different_folders_keep_their_paths(
     copies = log.read_text()
     for folder in ("a", "b"):
         assert f"{scheme}://bioaf-working/sessions/42/scripts/{folder}/analysis.ipynb" in copies
+
+
+@pytest.mark.asyncio
+async def test_a_pod_replaced_while_saving_is_never_deleted(adapter):
+    """Second review: the same labels on a replacement Pod are not this session's Pod (its recorded UID)."""
+    from app.adapters.notebooks.kubernetes import notebook_workload
+
+    core = FakeCore(pods=[notebook_pod(42, 7, uid="original-uid")], services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    adapter._get_k8s_core_client = lambda: core
+    workload = notebook_workload(42, 7, "jupyter").model_copy(update={"pod_uid": "original-uid"})
+
+    def stream(fn, **kw):
+        # The save is running when the Pod is replaced under the same name and labels.
+        core.pods[POD] = notebook_pod(42, 7, uid="replacement-uid")
+        command = " ".join(kw.get("command") or [])
+        return f"ok\n{EXIT_MARKER}0\n" if EXIT_MARKER in command else "ok\n"
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        result = await adapter._k8s_terminate_session(
+            session_id=42,
+            pod_name=POD,
+            namespace="bioaf-notebooks",
+            gcs_home_prefix="s3://bioaf-working/notebooks/7/",
+            working_bucket="bioaf-working",
+            session_type="jupyter",
+            user_id=7,
+            ran=True,
+            workload=workload,
+        )
+    assert core.pods[POD].metadata.uid == "replacement-uid"  # never deleted
+    assert result["release"]["pod"]["state"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_nothing_runs_in_a_pod_that_is_not_the_recorded_one(adapter):
+    from app.adapters.notebooks.kubernetes import notebook_workload
+
+    core = FakeCore(pods=[notebook_pod(42, 7, uid="replacement-uid")], services=[notebook_service(42)])
+    workload = notebook_workload(42, 7, "jupyter").model_copy(update={"pod_uid": "original-uid"})
+    adapter._get_k8s_core_client = lambda: core
+    with patch("kubernetes.stream.stream") as stream:
+        await adapter._k8s_terminate_session(
+            session_id=42,
+            pod_name=POD,
+            working_bucket="bioaf-working",
+            session_type="jupyter",
+            user_id=7,
+            workload=workload,
+        )
+    stream.assert_not_called()
+    assert core.deletes() == [] or all(kind != "pod" for _, kind, *_ in core.deletes())

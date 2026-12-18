@@ -613,24 +613,23 @@ async def _settle_reserved_launch(session: AsyncSession, ns: NotebookSession, **
     await session.flush()
     if not await transition_in(session, expected_statuses=("pending",), **change, **target):
         logger.warning("Notebook session %s finished while launching; queueing its resources for cleanup", ns.id)
-        await transition_in(
-            session,
-            expected_statuses=("stopped", "failed"),
-            lifecycle={"cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}},
-            **target,
-        )
+        late = {"cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}}
+        if (change.get("lifecycle") or {}).get("pod_uid"):
+            late["pod_uid"] = change["lifecycle"]["pod_uid"]  # what the late launch created, exactly
+        await transition_in(session, expected_statuses=("stopped", "failed"), lifecycle=late, **target)
     await session.refresh(ns)
 
 
 async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, result) -> None:
     status = {"error": "failed", "running": "running"}.get(result.status, "starting")
     change: dict = {"status": status, "access_url": result.access_url}
+    pod_uid = (result.provider_details or {}).get("pod_uid")
+    lifecycle: dict = {"pod_uid": pod_uid} if isinstance(pod_uid, str) and pod_uid else {}
     if status == "failed":
-        change.update(
-            failure_reason="unknown",
-            failure_message="The session failed to start.",
-            lifecycle={"cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}},
-        )
+        lifecycle["cleanup"] = {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
+        change.update(failure_reason="unknown", failure_message="The session failed to start.")
+    if lifecycle:
+        change["lifecycle"] = lifecycle
     await _settle_reserved_launch(session, ns, **change)
 
 

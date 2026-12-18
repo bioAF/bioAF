@@ -43,6 +43,8 @@ def _same_organization(labels: dict, w: NotebookWorkload) -> bool:
 
 def _pod_belongs(pod, w: NotebookWorkload) -> bool:
     labels = (pod.metadata.labels or {}) if pod.metadata else {}
+    if w.pod_uid and getattr(pod.metadata, "uid", None) != w.pod_uid:
+        return False  # the same labels on another Pod (a replacement) are not this session's Pod
     return (
         _same_organization(labels, w)
         and labels.get("bioaf.io/session") == str(w.session_id)
@@ -177,7 +179,7 @@ def release_access_secret(core, w: NotebookWorkload, *, request_timeout: float =
         access_secret_name(w.session_id),
         core.read_namespaced_secret,
         core.delete_namespaced_secret,
-        lambda s: _pod_belongs(s, w),
+        lambda s: _pod_belongs(s, w.model_copy(update={"pod_uid": None})),
         w,
         request_timeout,
     )

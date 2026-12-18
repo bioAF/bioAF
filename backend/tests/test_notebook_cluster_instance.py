@@ -235,3 +235,26 @@ async def test_a_replacement_cluster_gets_its_namespace_set_up_again(mode_adapte
         provider._gke._cached_cluster_fingerprint = ("https://10.0.0.2", CA_B)
         await ensure()
     assert core.create_namespace.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_the_launch_records_the_pod_uid_and_cleanup_addresses_only_that_pod(
+    session, admin_user, factory, monkeypatch, mode_adapter_factory
+):
+    from app.adapters.models import SessionInfo
+    from tests.test_notebook_lifecycle_state import POD, _Adapter, _launch
+
+    class UidAdapter(_Adapter):
+        async def launch_session(self, spec):
+            sid = spec["session_id"]
+            return SessionInfo(
+                session_id=str(sid),
+                status="starting",
+                provider_details={"pod_name": POD.format(sid), "namespace": "bioaf-notebooks", "pod_uid": "uid-77"},
+            )
+
+    ns = await _launch(session, admin_user, UidAdapter(factory), monkeypatch)
+    assert ns.provider_metadata["lifecycle"]["pod_uid"] == "uid-77"
+    provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
+    workload, _ = provider.resolve_workload(ns)
+    assert workload.pod_uid == "uid-77"

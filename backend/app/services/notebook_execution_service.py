@@ -187,7 +187,15 @@ class NotebookExecutionService:
                     }.items()
                     if v is not None
                 },
-                "lifecycle": {**_lifecycle(cs), "launch": "accepted"},
+                "lifecycle": {
+                    **_lifecycle(cs),
+                    "launch": "accepted",
+                    **(
+                        {"pod_uid": result.provider_details["pod_uid"]}
+                        if isinstance(result.provider_details.get("pod_uid"), str)
+                        else {}
+                    ),
+                },
             }
             cs.gcs_home_prefix = result.provider_details.get("gcs_home_prefix")
             cs.status = "failed" if result.status == ServiceState.ERROR else "running"
@@ -311,6 +319,7 @@ class NotebookExecutionService:
                 user_id=cs.user_id,
                 organization_id=cs.organization_id,
                 cluster_instance=_lifecycle(cs).get("cluster_instance"),
+                pod_uid=_lifecycle(cs).get("pod_uid"),
                 ran=ran,
             )
         except Exception as exc:

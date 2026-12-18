@@ -1345,6 +1345,8 @@ class KubernetesNotebookProvider(NotebookProvider):
             "status": "starting",
             "access_url": None,
             "gcs_home_prefix": gcs_home_prefix,
+            # Recorded so every later exec and delete addresses exactly this Pod, not a replacement.
+            "pod_uid": pod_uid if isinstance(pod_uid, str) else None,
         }
 
     @staticmethod
@@ -1414,7 +1416,8 @@ class KubernetesNotebookProvider(NotebookProvider):
                 service_name=service_name,
             ).model_copy(
                 update={
-                    "cluster_instance": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("cluster_instance")
+                    "cluster_instance": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("cluster_instance"),
+                    "pod_uid": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("pod_uid"),
                 }
             ),
             None,
@@ -1585,6 +1588,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         workload: NotebookWorkload | None = None,
         organization_id: int | None = None,
         cluster_instance: str | None = None,
+        pod_uid: str | None = None,
     ) -> dict:
         """Final git commit, sync outputs to GCS, then delete pod and service.
 
@@ -1618,7 +1622,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 organization_id=organization_id,
                 namespace=namespace,
                 pod_name=pod_name,
-            ).model_copy(update={"cluster_instance": cluster_instance})
+            ).model_copy(update={"cluster_instance": cluster_instance, "pod_uid": pod_uid})
             if cluster_instance:
                 await self._get_api_client_async()
                 self._require_instance(cluster_instance)

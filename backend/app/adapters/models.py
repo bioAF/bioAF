@@ -631,6 +631,9 @@ class NotebookWorkload(BaseModel):
     # The cluster instance the session was reserved on (``GkeConnection.instance_of``); None for
     # records that predate it. An adapter never acts on it through a client for another instance.
     cluster_instance: str | None = None
+    # The Pod's UID as created (None for older records): a Pod under the name with any other UID is a
+    # replacement, never exec'd into or deleted.
+    pod_uid: str | None = None
 
 
 ReleaseState = Literal["absent", "terminating", "failed", "blocked"]
