@@ -113,7 +113,7 @@ async def world(request, session, admin_user, db_engine):
     with (
         patch("app.platform.cloud_provider.backend_for", _backend(request.param)),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
-        patch.object(svc, "_dataset_version", AsyncMock(return_value=None)),
+        patch.object(svc, "_dataset_version", AsyncMock(return_value="generation:1")),
         patch("app.runtime.require_admission"),
     ):
         yield {

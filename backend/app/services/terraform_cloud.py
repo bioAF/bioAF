@@ -141,6 +141,10 @@ class TerraformCloud(ABC):
         """After a successful destroy. Default: nothing."""
         return None
 
+    async def after_destroy(self, session, module_name: str, *, succeeded: bool) -> None:
+        """After a destroy ends, however it ended (completed, failed, interrupted). Default: nothing."""
+        return None
+
     async def before_destroy_apply(self, session, module_name: str, config: dict, plan: dict) -> None:
         """After a destroy plan is captured and its state verified, before Terraform is started: release
         what this cloud's controllers must remove while the cluster still exists. Raise to refuse (nothing
@@ -427,9 +431,24 @@ class AwsTerraformCloud(TerraformCloud):
         # in-cluster controller removes. Destroying EKS first leaves both behind and blocks VPC deletion
         # (dec-sec step 04 finding). Only when this checked plan really destroys the cluster.
         if module_name == "compute" and _plan_deletes(plan, "aws_eks_cluster"):
-            from app.services.cellxgene_service import release_viewer_listeners
+            from app.services.cellxgene_service import ViewerListenerCleanupIncomplete, release_viewer_listeners
 
+            # The checked plan must destroy this installation's recorded cluster, the one the viewer
+            # adapter is connected to; any other cluster in the plan is not this cleanup's to clear.
+            recorded = (config or {}).get("gke_cluster_name") or ""
+            names = _deleted_names(plan, "aws_eks_cluster")
+            if not recorded or recorded == "null" or names != {recorded}:
+                raise ViewerListenerCleanupIncomplete(
+                    "The destroy plan's EKS cluster is not this installation's recorded cluster, so its viewer load "
+                    "balancers were not touched and nothing was destroyed."
+                )
             await release_viewer_listeners()
+
+    async def after_destroy(self, session, module_name, *, succeeded):
+        if module_name == "compute":
+            from app.services.cellxgene_service import reopen_viewer_creation
+
+            await reopen_viewer_creation()
 
     async def finish_destroy(self, session, module_name):
         if module_name == "compute":
@@ -445,6 +464,16 @@ def _plan_deletes(plan: dict, resource_type: str) -> bool:
         change.get("type") == resource_type and "delete" in ((change.get("change") or {}).get("actions") or [])
         for change in (plan or {}).get("resource_changes") or []
     )
+
+
+def _deleted_names(plan: dict, resource_type: str) -> set[str]:
+    """The ``name`` of each ``resource_type`` the plan deletes (from its prior state)."""
+    names = set()
+    for change in (plan or {}).get("resource_changes") or []:
+        detail = change.get("change") or {}
+        if change.get("type") == resource_type and "delete" in (detail.get("actions") or []):
+            names.add(((detail.get("before") or {}).get("name")) or "")
+    return names
 
 
 _RESTORE = (

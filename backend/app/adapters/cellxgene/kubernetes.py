@@ -291,7 +291,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
 
         storage = get_storage_adapter()
         staging_image = storage.staging_image()
-        copy_cmd = storage.cli_copy_in(storage_uri, local_path)
+        # The recorded version exactly (immutable), so the bytes served are the ones selected at publish.
+        copy_cmd = (
+            storage.cli_copy_in_version(storage_uri, local_path, workload.dataset_version)
+            if workload.dataset_version
+            else storage.cli_copy_in(storage_uri, local_path)
+        )
 
         # Download auth: GCS service_account_key mode activates the mounted key
         # (cli_auth_command); GCS vm_default + AWS IRSA authenticate ambiently
@@ -637,8 +642,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             return ResourceRelease(state="blocked", detail="identity mismatch")
         if getattr(obj.metadata, "deletion_timestamp", None):
             return ResourceRelease(state="terminating")
+        version = getattr(obj.metadata, "resource_version", None)
         options = client.V1DeleteOptions(
-            preconditions=client.V1Preconditions(uid=_uid(obj)), propagation_policy=propagation
+            preconditions=client.V1Preconditions(
+                uid=_uid(obj), resource_version=version if isinstance(version, str) else None
+            ),
+            propagation_policy=propagation,
         )
         try:
             await k8s_call(delete, name=name, namespace=workload.namespace, body=options)

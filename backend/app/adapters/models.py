@@ -749,6 +749,8 @@ class ViewerWorkload(BaseModel):
     deployment_uid: str | None = None
     service_uid: str | None = None
     cluster_instance: str | None = None
+    # The dataset object version the viewer stages (pinned), recorded at publish.
+    dataset_version: str | None = None
 
 
 ViewerPhase = Literal["absent", "starting", "ready", "foreign", "unknown"]

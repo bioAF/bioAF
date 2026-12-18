@@ -369,6 +369,22 @@ class S3StorageProvider(StorageProvider):
     def cli_copy_in(self, uri: str, local_path: str) -> str:
         return shell_join(["aws", "s3", "cp", self._remote(uri), absolute_path(local_path)])
 
+    def cli_copy_in_version(self, uri: str, local_path: str, version: str) -> str:
+        # Exactly the recorded version: its VersionId, or (unversioned bucket) only while its ETag matches.
+        bucket, key = self._parse_uri(self._remote(uri))
+        if version.startswith("versionid:") and version != "versionid:null":
+            pin = ["--version-id", version.removeprefix("versionid:")]
+        elif version.startswith("etag:"):
+            pin = ["--if-match", version.removeprefix("etag:")]
+        else:
+            raise ValidationError("An S3 object version must be a version ID or an ETag")
+        return (
+            shell_join(
+                ["aws", "s3api", "get-object", "--bucket", bucket, "--key", key, *pin, absolute_path(local_path)]
+            )
+            + " >/dev/null"
+        )
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["aws", "s3", "cp", "--recursive", absolute_path(local_path), self._remote(uri)])
 

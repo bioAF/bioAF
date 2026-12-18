@@ -398,6 +398,11 @@ class StorageProvider(ABC):
         """Shell command to copy a single object ``uri`` to ``local_path`` in a container."""
         raise NotImplementedError
 
+    def cli_copy_in_version(self, uri: str, local_path: str, version: str) -> str:
+        """Shell command to copy exactly ``version`` of object ``uri`` (an ``ObjectIdentity.version``)
+        to ``local_path``; it fails, never falls back, when that version cannot be read."""
+        raise NotImplementedError
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         """Shell command to recursively copy ``local_path`` to a bucket ``uri`` in a container."""
         raise NotImplementedError

@@ -82,7 +82,8 @@ async def world(session, admin_user, db_engine):
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     with (
         patch.object(svc, "get_cellxgene_adapter", return_value=fake),
-        patch.object(svc, "_dataset_version", return_value=None),
+        # A known object version: publication needs version evidence (step 10 review).
+        patch.object(svc, "_dataset_version", return_value="generation:1"),
         patch("app.runtime.require_admission"),
     ):
         yield {"fake": fake, "file": f.id, "org": admin_user.organization_id, "user": admin_user.id, "factory": factory}

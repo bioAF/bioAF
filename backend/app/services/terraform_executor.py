@@ -785,6 +785,7 @@ class TerraformExecutor:
         cleanup = None
         claim_id: int | None = None
         pre_destroy_incomplete = False
+        cloud_for_end = None
 
         async def classify(entry: dict, line: str) -> TerraformProgressEvent | None:
             entry_type = entry.get("type", "")
@@ -831,6 +832,7 @@ class TerraformExecutor:
             await TerraformExecutor._take_lock(claim_id)
             plan = await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True, lock_held=True)
             await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
+            cloud_for_end = cloud
             # Cloud dependencies the cluster's controllers must remove first (EKS viewer load balancers),
             # under the held lock and operation; then the state is checked again before the saved plan.
             try:
@@ -906,6 +908,11 @@ class TerraformExecutor:
                 exit_confirmed = await TerraformExecutor._settle_run(run, process, progress, interrupted)
                 if cleanup is not None:
                     await cleanup()
+                if cloud_for_end is not None:
+                    try:
+                        await cloud_for_end.after_destroy(session, module_name, succeeded=run.status == "completed")
+                    except Exception:
+                        logger.exception("The end-of-destroy step failed for run %s", run.id)
                 await TerraformExecutor._release_and_flush(
                     session, run, claim_id, exit_confirmed, guarded=interrupted or failure_message is not None
                 )

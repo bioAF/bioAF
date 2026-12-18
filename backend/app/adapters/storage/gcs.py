@@ -125,7 +125,10 @@ def gcs_cli_source(operand: str) -> str:
 # encoded), the token reaches curl on stdin, the download lands in a temporary file beside the
 # destination, and only a matching crc32c (`gcloud storage hash`) moves it into place. Any failure
 # removes the temporary file and leaves the destination as it was.
-_VERIFIED_FETCH = r"""u=$1; d=$2
+_VERIFIED_FETCH = r"""u=$1; d=$2; g=${3:-}
+case $g in ''|[0-9]*) ;; *) echo "bioAF: not a generation: $g" >&2; exit 1 ;; esac
+case $g in *[!0-9]*) echo "bioAF: not a generation: $g" >&2; exit 1 ;; esac
+q=${g:+&generation=$g}
 case $u in gs://?*/?*) ;; *) echo "bioAF: not an object URI: $u" >&2; exit 1 ;; esac
 r=${u#gs://}; b=${r%%/*}; k=${r#*/}
 enc() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g'; }
@@ -133,11 +136,11 @@ ep=$(gcloud config get-value api_endpoint_overrides/storage 2>/dev/null)
 url="${ep:-https://storage.googleapis.com/}"; url="${url%/}/storage/v1/b/$(enc "$b")/o/$(enc "$k")"
 tok=$(gcloud auth print-access-token) || { echo "bioAF: no storage credentials for $u" >&2; exit 1; }
 api() { printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -fsS -K - "$@"; }
-want=$(api "$url?fields=crc32c" | sed -n 's/.*"crc32c" *: *"\([^"]*\)".*/\1/p')
+want=$(api "$url?fields=crc32c$q" | sed -n 's/.*"crc32c" *: *"\([^"]*\)".*/\1/p')
 [ -n "$want" ] || { echo "bioAF: could not read $u" >&2; exit 1; }
 tmp=$(mktemp "${d%/*}/.bioaf-partial.XXXXXX") || exit 1
 trap 'rm -f "$tmp"' EXIT
-api -o "$tmp" "$url?alt=media" || { echo "bioAF: could not download $u" >&2; exit 1; }
+api -o "$tmp" "$url?alt=media$q" || { echo "bioAF: could not download $u" >&2; exit 1; }
 got=$(gcloud storage hash "$(printf '%s' "$tmp" | sed 's/[[*?]/[&]/g')" --skip-md5 --format='value(crc32c_hash)') || exit 1
 [ "$got" = "$want" ] || { echo "bioAF: checksum mismatch for $u" >&2; exit 1; }
 mv -f "$tmp" "$d" || exit 1
@@ -382,6 +385,13 @@ class GcsStorageProvider(StorageProvider):
         remote = self._remote(uri)
         dest = absolute_path(local_path)
         return gcs_fetch_command(remote, dest, shell_join(["gcloud", "storage", "cp", self._source(remote), dest]))
+
+    def cli_copy_in_version(self, uri: str, local_path: str, version: str) -> str:
+        # Exactly the recorded generation, through the checksummed JSON API fetch (any object name).
+        generation = version.removeprefix("generation:")
+        if not version.startswith("generation:") or not generation.isdigit():
+            raise ValidationError("A Cloud Storage object version must be a generation")
+        return shell_join(["sh", "-c", _VERIFIED_FETCH, "sh", self._remote(uri), absolute_path(local_path), generation])
 
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["gcloud", "storage", "cp", "-r", self._source(absolute_path(local_path)), self._remote(uri)])

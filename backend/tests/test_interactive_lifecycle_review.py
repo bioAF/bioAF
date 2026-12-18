@@ -151,9 +151,10 @@ async def test_deleted_file_missing_from_publishable_files(session, world):
 
 
 async def test_no_published_state_without_version_verification(session, world):
-    pub = await _publish(session, world)
-    world["fake"].observation = ViewerObservation(phase="ready", address="192.0.2.1")
-    await _pass(world)
+    with patch("app.services.cellxgene_service._dataset_version", return_value=None):
+        pub = await _publish(session, world)
+        world["fake"].observation = ViewerObservation(phase="ready", address="192.0.2.1")
+        await _pass(world)
     p, [r] = await _state(world, pub)
     assert p.status != "published", (r.dataset_version, p.status)
 

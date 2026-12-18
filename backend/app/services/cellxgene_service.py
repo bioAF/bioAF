@@ -44,6 +44,7 @@ def viewer_workload_for(record: CellxgeneViewerWorkload) -> ViewerWorkload:
         deployment_uid=record.deployment_uid,
         service_uid=record.service_uid,
         cluster_instance=record.cluster_instance,
+        dataset_version=record.dataset_version,
     )
 
 
@@ -144,25 +145,71 @@ class CellxgeneService:
             state="creating",
         )
         session.add(record)
+        if record.dataset_version is None:
+            # Without the object's version there is no evidence of which bytes a viewer would serve:
+            # nothing is created, and the publication fails through its existing failure path.
+            logger.error("cellxgene publication %d: dataset version unavailable; not deployed", pub.id)
+            pub.status = "failed"
+            record.state = "released"
+            record.observation = {"refused": "dataset version unavailable"}
+            await session.flush()
+            return pub
         # Durable before the cluster is touched: a crash or a lost reply leaves the attempt to reconcile.
         await session.commit()
+        attempt = record.attempt
 
+        # Shared hold on the creation gate for the whole create (released when the caller commits): a
+        # compute teardown waits for it, and while a teardown has creation closed nothing is created.
+        from sqlalchemy import func
+
+        await session.execute(select(func.pg_advisory_xact_lock_shared(_CREATION_LOCK)))
+        if await _creation_closed(session):
+            logger.warning("cellxgene publication %d not deployed: a compute teardown is in progress", pub.id)
+            await _transition(session, pub.id, org_id, ("publishing",), status="failed")
+            await session.refresh(record, with_for_update=True)
+            if record.state == "creating":
+                record.state = "released"
+                record.observation = {"refused": "compute teardown in progress"}
+            await session.flush()
+            from sqlalchemy.orm.attributes import set_committed_value
+
+            set_committed_value(pub, "status", "failed")
+            return pub
+
+        deployed = None
         try:
-            instance = await adapter.deploy(
+            deployed = await adapter.deploy(
                 pub.id, file.storage_uri, dataset_name, workload=viewer_workload_for(record)
             )
-            details = instance.provider_details or {}
-            record.deployment_uid = details.get("deployment_uid")
-            record.service_uid = details.get("service_uid")
-            record.state = "observing"
         except Exception as e:
             logger.error("Failed to deploy cellxgene pod for publication %d: %s", pub.id, e)
-            pub.status = "failed"
+
+        # Another worker may have moved the attempt on while deploy was waiting (a reconciler that saw it
+        # ready, a File deletion that retained it): reload it under lock and only advance what is ours.
+        await session.refresh(record, with_for_update=True)
+        if record.attempt != attempt:
+            return pub
+        if deployed is not None:
+            details = deployed.provider_details or {}
+            record.deployment_uid = record.deployment_uid or details.get("deployment_uid")
+            record.service_uid = record.service_uid or details.get("service_uid")
+            if record.state == "creating":
+                record.state = "observing"
+        elif record.state == "creating":
             # Anything a lost reply created is released by the reconciler (verified ownership first).
+            await _transition(session, pub.id, org_id, ("publishing",), status="failed")
             record.state = "releasing"
             record.cleanup_cause = "failed_launch"
         record.updated_at = _now()
         await session.flush()
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        current = await session.scalar(select(CellxgenePublication.status).where(CellxgenePublication.id == pub.id))
+        if current is None:
+            # Deleted with its File while deploying; the record is retained for operators.
+            logger.warning("cellxgene publication %d was deleted while it was being deployed", pub.id)
+        else:
+            set_committed_value(pub, "status", current)
         return pub
 
     @staticmethod
@@ -183,8 +230,14 @@ class CellxgeneService:
         pub.status = "unpublishing"
         records = await _active_records(session, org_id, publication_id)
         if not records:
-            records = [_legacy_record(pub)]
-            session.add(records[0])
+            # Every attempt already released (a repeated Unpublish): release again, idempotently, through
+            # the newest record rather than adding a duplicate legacy attempt.
+            latest = await _latest_record(session, org_id, publication_id)
+            if latest is not None:
+                records = [latest]
+            else:
+                records = [_legacy_record(pub)]
+                session.add(records[0])
         for record in records:
             record.state = "releasing"
             record.cleanup_cause = "unpublish"
@@ -322,6 +375,9 @@ class CellxgeneService:
             .where(
                 File.organization_id == org_id,
                 File.file_type == "h5ad",
+                # The same live-File criteria publish applies.
+                File.deleted_at.is_(None),
+                File.storage_deleted.is_(False),
                 File.id.notin_(active_pub_file_ids),
             )
             .order_by(File.created_at.desc())
@@ -363,14 +419,33 @@ async def _dataset_version(uri: str) -> str | None:
 
 
 async def _active_records(session: AsyncSession, org_id: int, publication_id: int) -> list:
+    """The publication's unreleased attempts, locked (the same order publish, deletion and reconciliation use)."""
     rows = await session.execute(
-        select(CellxgeneViewerWorkload).where(
+        select(CellxgeneViewerWorkload)
+        .where(
             CellxgeneViewerWorkload.organization_id == org_id,
             CellxgeneViewerWorkload.publication_id == publication_id,
             CellxgeneViewerWorkload.state.not_in(("released",)),
         )
+        .order_by(CellxgeneViewerWorkload.id)
+        .with_for_update()
     )
     return list(rows.scalars().all())
+
+
+async def _latest_record(session: AsyncSession, org_id: int, publication_id: int):
+    return (
+        await session.execute(
+            select(CellxgeneViewerWorkload)
+            .where(
+                CellxgeneViewerWorkload.organization_id == org_id,
+                CellxgeneViewerWorkload.publication_id == publication_id,
+            )
+            .order_by(CellxgeneViewerWorkload.id.desc())
+            .limit(1)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
 
 
 def _legacy_record(pub: CellxgenePublication) -> CellxgeneViewerWorkload:
@@ -430,7 +505,16 @@ async def _observe(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, n
     if observation.phase == "ready":
         if not observation.address and now < (record.address_deadline or now):
             return  # ready; give the load balancer its remaining budget, as before
-        if record.dataset_version and await _dataset_replaced(db, record):
+        current = await _current_dataset_version(db, record)
+        if current is None:
+            # No evidence of the File's object right now: not published yet; the deadline still bounds it.
+            if record.startup_deadline is None or now < record.startup_deadline + ADDRESS_BUDGET:
+                return
+            await _transition(db, record.publication_id, record.organization_id, ("publishing",), status="failed")
+            record.state = "releasing"
+            record.cleanup_cause = "failed_launch"
+            return
+        if current != record.dataset_version:
             # The viewer staged whatever the object held when it started; if the File's object was
             # replaced since publish, those may not be the selected bytes. Fail and release.
             logger.error("cellxgene publication %s: its dataset changed while publishing", record.publication_id)
@@ -449,10 +533,22 @@ async def _observe(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, n
             published_at=now,
             access_url=url,
         )
-        record.state = "serving" if applied else "releasing"
-        if not applied:
-            # Unpublished, failed or deleted meanwhile: a late readiness result never revives it.
-            record.cleanup_cause = record.cleanup_cause or "superseded"
+        if applied:
+            record.state = "serving"
+            return
+        # Not publishing any more. A late readiness result never revives it, and a failed transition alone
+        # never grants authority to delete: only an explicit cleanup request (Unpublish, a failed launch)
+        # releases a viewer. A publication already published by another worker is serving; one deleted
+        # with its File is retained for operators.
+        pub = await db.get(CellxgenePublication, record.publication_id)
+        if pub is None or pub.organization_id != record.organization_id:
+            record.state = "retained"
+        elif pub.status in ("published", "running"):
+            record.state = "serving"
+        elif pub.status in ("unpublishing", "unpublished"):
+            # An Unpublish is an explicit cleanup request for every attempt of the publication.
+            record.state = "releasing"
+            record.cleanup_cause = "unpublish"
         return
 
     if observation.phase == "unknown":
@@ -470,16 +566,15 @@ async def _observe(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, n
         record.cleanup_cause = "failed_launch"
 
 
-async def _dataset_replaced(db: AsyncSession, record: CellxgeneViewerWorkload) -> bool:
-    """Whether the publication's File object no longer has the version recorded at publish."""
+async def _current_dataset_version(db: AsyncSession, record: CellxgeneViewerWorkload) -> str | None:
+    """The publication's File object version now, or None when it cannot be confirmed."""
     pub = await db.get(CellxgenePublication, record.publication_id)
     if pub is None:
-        return False
+        return None
     file = await db.get(File, pub.file_id)
-    if file is None or not file.storage_uri:
-        return False
-    current = await _dataset_version(file.storage_uri)
-    return current is not None and current != record.dataset_version
+    if file is None or not file.storage_uri or file.deleted_at is not None or file.storage_deleted:
+        return None
+    return await _dataset_version(file.storage_uri)
 
 
 class ViewerListenerCleanupIncomplete(RuntimeError):
@@ -495,6 +590,41 @@ TEARDOWN_LISTENER_DEADLINE_SECONDS = 600
 TEARDOWN_POLL_SECONDS = 10
 
 
+# Viewer creation gate: publish takes this advisory lock shared around its create; a compute teardown
+# takes it exclusively to close creation (``CREATION_CLOSED_KEY``), so no create is in flight past the
+# teardown's final inventory and none can start until the teardown has finished.
+_CREATION_LOCK = 0x62696F6166637867  # "bioafcxg"
+CREATION_CLOSED_KEY = "cellxgene_viewer_creation_closed"
+
+
+async def _creation_closed(session: AsyncSession) -> bool:
+    from app.platform.platform_config_service import PlatformConfigService
+
+    return (await PlatformConfigService.get(session, CREATION_CLOSED_KEY) or "") == "true"
+
+
+async def close_viewer_creation(session_factory) -> None:
+    """Wait for every in-flight viewer create to finish, then refuse new ones (compute teardown)."""
+    from sqlalchemy import func
+
+    from app.platform.platform_config_service import PlatformConfigService
+
+    async with session_factory() as db:
+        await db.execute(select(func.pg_advisory_xact_lock(_CREATION_LOCK)))
+        await PlatformConfigService.set(db, CREATION_CLOSED_KEY, "true")
+        await db.commit()
+
+
+async def reopen_viewer_creation(session_factory=None) -> None:
+    """After the teardown ends (destroyed, failed or interrupted): publishing may create viewers again."""
+    from app import database
+    from app.platform.platform_config_service import PlatformConfigService
+
+    async with (session_factory or database.async_session_factory)() as db:
+        await PlatformConfigService.set(db, CREATION_CLOSED_KEY, "false")
+        await db.commit()
+
+
 async def release_viewer_listeners(
     session_factory=None,
     *,
@@ -506,12 +636,13 @@ async def release_viewer_listeners(
     group). Deployments, publication status and the user's workflow are untouched: an accepted teardown
     already terminates every workload.
 
-    The inventory is the cluster's own listing, re-read until it is empty, so a Service created late is
-    found too, including one whose publication row is gone. Each one must carry the managed and
-    publication labels and select its own viewer (verified legacy ownership for older ones, attempt
-    and organization when labelled); its live UID is the delete precondition. An unverifiable one, or
-    one still present at the deadline, raises ``ViewerListenerCleanupIncomplete``. Progress is recorded
-    on each attempt's record, in its own transaction. Returns how many Services were released.
+    Viewer creation is closed first (``close_viewer_creation``: in-flight creates finish, new ones are
+    refused) and reopened by the teardown's end hook, so the final, empty inventory is final. Each
+    Service must be bioAF's: a recorded attempt's Service must be on the recorded cluster instance with the
+    recorded UID; a Service from before attempts were recorded needs independent evidence (its
+    publication or a retained record, in its organization). Deletes carry the live UID and resource
+    version. Anything unverifiable, or still present at the deadline, raises
+    ``ViewerListenerCleanupIncomplete`` and nothing is destroyed. Returns how many were released.
     """
     import asyncio
     import time
@@ -520,38 +651,23 @@ async def release_viewer_listeners(
 
     factory = session_factory or database.async_session_factory
     adapter = get_cellxgene_adapter()
+    await close_viewer_creation(factory)
+    instance_of = getattr(adapter, "workload_cluster_instance", None)
+    current_instance = await instance_of() if callable(instance_of) else None
     deadline = time.monotonic() + deadline_seconds
     released: set[str] = set()
     while True:
         services = [s for s in await adapter.list_viewer_services() if s.service_type == "LoadBalancer"]
         if not services:
             return len(released)
-        unverifiable = [
-            s.name
-            for s in services
-            if s.publication_id is None or s.selector != {"app": f"cellxgene-{s.publication_id}"}
-        ]
-        if unverifiable:
-            raise ViewerListenerCleanupIncomplete(
-                "These load balancer Services in the viewer namespace could not be verified as bioAF's, so the "
-                f"cluster was not destroyed: {', '.join(sorted(unverifiable))}. See docs/operations/cellxgene-viewers.md."
-            )
         for found in services:
             async with factory() as db:
-                record = await _record_for(db, found)
-                workload = (
-                    viewer_workload_for(record).model_copy(update={"service_uid": found.uid, "cluster_instance": None})
-                    if record is not None
-                    else ViewerWorkload(
-                        publication_id=found.publication_id,
-                        organization_id=found.organization_id,
-                        attempt=found.attempt,
-                        namespace="bioaf-cellxgene",
-                        deployment_name=f"cellxgene-{found.publication_id}",
-                        service_name=found.name,
-                        service_uid=found.uid,
+                record, workload, why = await _teardown_identity(db, found, current_instance)
+                if workload is None:
+                    raise ViewerListenerCleanupIncomplete(
+                        f"The load balancer Service {found.name} in the viewer namespace could not be verified as "
+                        f"bioAF's ({why}), so the cluster was not destroyed. See docs/operations/cellxgene-viewers.md."
                     )
-                )
                 outcome = await adapter.release_viewer(workload, service_only=True)
                 if outcome.service.state == "blocked":
                     raise ViewerListenerCleanupIncomplete(
@@ -574,6 +690,49 @@ async def release_viewer_listeners(
                 f"destroyed: {names}. Retry the teardown; see docs/operations/cellxgene-viewers.md."
             )
         await asyncio.sleep(poll_seconds)
+
+
+async def _teardown_identity(db: AsyncSession, found, current_instance: str | None):
+    """(record, workload, why not): the verified identity a teardown may release ``found`` under."""
+    if found.publication_id is None or found.selector != {"app": f"cellxgene-{found.publication_id}"}:
+        return None, None, "no publication label, or a selector other than its own viewer"
+    record = await _record_for(db, found)
+    if found.attempt is not None:
+        if record is None:
+            return None, None, "no recorded attempt matches its labels"
+        if record.cluster_instance and current_instance and record.cluster_instance != current_instance:
+            return record, None, "its record is on another cluster instance"
+        if record.service_uid and found.uid != record.service_uid:
+            return record, None, "its UID is not the recorded one (a replacement)"
+        return record, viewer_workload_for(record).model_copy(update={"cluster_instance": None}), None
+    # From before attempts were recorded: its publication, or a retained record, must vouch for it.
+    evidence = await db.scalar(
+        select(CellxgenePublication.organization_id).where(CellxgenePublication.id == found.publication_id)
+    )
+    if evidence is None:
+        evidence = await db.scalar(
+            select(CellxgeneViewerWorkload.organization_id).where(
+                CellxgeneViewerWorkload.publication_id == found.publication_id,
+                CellxgeneViewerWorkload.attempt == LEGACY_ATTEMPT,
+            )
+        )
+    if evidence is None:
+        return None, None, "no publication or record vouches for it"
+    if found.organization_id is not None and found.organization_id != evidence:
+        return None, None, "its organization label disagrees with its publication"
+    return (
+        record,
+        ViewerWorkload(
+            publication_id=found.publication_id,
+            organization_id=evidence,
+            attempt=None,
+            namespace="bioaf-cellxgene",
+            deployment_name=f"cellxgene-{found.publication_id}",
+            service_name=found.name,
+            service_uid=found.uid,
+        ),
+        None,
+    )
 
 
 async def _record_for(db: AsyncSession, found) -> CellxgeneViewerWorkload | None:
