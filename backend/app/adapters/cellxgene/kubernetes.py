@@ -500,19 +500,55 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             svc = await k8s_call(
                 core_v1.read_namespaced_service, name=workload.service_name, namespace=workload.namespace
             )
-            if _owned(svc, workload):
+            # The Service must select exactly this viewer's Pods before its address means anything.
+            selector = dict(getattr(svc.spec, "selector", None) or {}) if getattr(svc, "spec", None) else {}
+            if _owned(svc, workload) and selector == {"app": workload.deployment_name}:
                 service_present = True
                 observation["service_uid"] = _uid(svc)
                 address = await self._service_address(workload)
         except Exception:
             pass
-        ready = (getattr(getattr(dep, "status", None), "ready_replicas", None) or 0) >= 1
+        reported = (getattr(getattr(dep, "status", None), "ready_replicas", None) or 0) >= 1
+        # Readiness is trusted only through the ownership chain: a ready Pod owned by a ReplicaSet that
+        # this Deployment (its UID) owns. A count on the Deployment alone could describe another Pod.
+        ready = reported and await self._owned_ready_pod(apps_v1, core_v1, workload, _uid(dep))
         if ready:
             return ViewerObservation(phase="ready", address=address, service_present=service_present, **observation)
         failure, detail = await self._diagnose(core_v1, workload)
         return ViewerObservation(
             phase="starting", failure=failure, detail=detail, service_present=service_present, **observation
         )
+
+    @staticmethod
+    async def _owned_ready_pod(apps_v1, core_v1, workload: ViewerWorkload, deployment_uid: str | None) -> bool:
+        """Whether a Ready Pod belongs, through its ReplicaSet, to this Deployment (by UID)."""
+        if not deployment_uid:
+            return False
+        selector = f"app={workload.deployment_name}"
+        try:
+            sets = await k8s_call(
+                apps_v1.list_namespaced_replica_set, namespace=workload.namespace, label_selector=selector
+            )
+            pods = await k8s_call(core_v1.list_namespaced_pod, namespace=workload.namespace, label_selector=selector)
+        except Exception:
+            return False
+
+        def owners(obj) -> set[str]:
+            refs = getattr(getattr(obj, "metadata", None), "owner_references", None) or []
+            return {r.uid for r in refs if getattr(r, "uid", None)}
+
+        owned_sets = {
+            s.metadata.uid for s in getattr(sets, "items", None) or [] if deployment_uid in owners(s) and s.metadata.uid
+        }
+        for pod in getattr(pods, "items", None) or []:
+            if not owners(pod) & owned_sets:
+                continue
+            if getattr(pod.metadata, "deletion_timestamp", None):
+                continue
+            conditions = getattr(getattr(pod, "status", None), "conditions", None) or []
+            if any(c.type == "Ready" and c.status == "True" for c in conditions):
+                return True
+        return False
 
     async def _service_address(self, workload: ViewerWorkload) -> str | None:
         """The Service's load-balancer IP or hostname, read from the API server document."""

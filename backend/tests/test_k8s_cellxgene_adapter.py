@@ -200,7 +200,17 @@ class TestCellxgeneTeardown:
 class TestCellxgeneGetStatus:
     @pytest.mark.asyncio
     async def test_status_running(self, adapter, mock_k8s):
+        from types import SimpleNamespace
+
         mock_k8s["apps"].read_namespaced_deployment.return_value = _owned(1, ready=1)
+        # Readiness through the ownership chain: a Ready Pod of a ReplicaSet this Deployment owns.
+        rs = SimpleNamespace(metadata=SimpleNamespace(uid="rs-1", owner_references=[SimpleNamespace(uid="uid-1")]))
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(owner_references=[SimpleNamespace(uid="rs-1")], deletion_timestamp=None),
+            status=SimpleNamespace(conditions=[SimpleNamespace(type="Ready", status="True")]),
+        )
+        mock_k8s["apps"].list_namespaced_replica_set.return_value = SimpleNamespace(items=[rs])
+        mock_k8s["core"].list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
         result = await adapter.get_status(1)
         assert result.status == "running"
 

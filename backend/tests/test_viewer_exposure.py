@@ -52,7 +52,28 @@ class Cluster:
         self.core.read_namespaced_service.side_effect = self._read("service")
         self.apps.delete_namespaced_deployment.side_effect = self._delete("deployment")
         self.core.delete_namespaced_service.side_effect = self._delete("service")
-        self.core.list_namespaced_pod.return_value = SimpleNamespace(items=[])
+        self.core.list_namespaced_pod.side_effect = self._pods
+        self.apps.list_namespaced_replica_set.side_effect = self._sets
+
+    def _sets(self, namespace, label_selector):
+        name = label_selector.removeprefix("app=")
+        dep = self.objects.get(("deployment", name))
+        if dep is None:
+            return SimpleNamespace(items=[])
+        owner = SimpleNamespace(uid=dep.metadata.uid)
+        return SimpleNamespace(
+            items=[SimpleNamespace(metadata=SimpleNamespace(uid=f"rs-{name}", owner_references=[owner]))]
+        )
+
+    def _pods(self, namespace, label_selector):
+        name = label_selector.removeprefix("app=")
+        if ("deployment", name) not in self.objects:
+            return SimpleNamespace(items=[])
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(owner_references=[SimpleNamespace(uid=f"rs-{name}")], deletion_timestamp=None),
+            status=SimpleNamespace(conditions=[SimpleNamespace(type="Ready", status="True")]),
+        )
+        return SimpleNamespace(items=[pod])
 
     def _create(self, kind):
         def create(namespace, body):
@@ -93,30 +114,43 @@ def _adapter(cluster: Cluster) -> KubernetesCellxgeneProvider:
     adapter._get_k8s_apps_client = lambda: cluster.apps
     adapter._get_k8s_core_client = lambda: cluster.core
     adapter._resolve_image = AsyncMock(return_value="img@sha256:" + "a" * 64)
-    adapter._ensure_gcp_secret = AsyncMock(return_value=False)
+    # The real credential path: the stored key is offered, and only GKE key mode may stage it.
+    adapter._read_platform_config = AsyncMock(return_value={"gcp_service_account_key": SA_KEY})
     adapter._service_address = AsyncMock(return_value="203.0.113.7")
     # Namespace and runner binding are covered in test_interactive_runner_identity.py.
     adapter.ensure_cellxgene_namespace = AsyncMock()
     return adapter
 
 
+SA_KEY = '{"type": "service_account", "private_key": "CANARY-KEY"}'
+# Each backend with its own storage provider, dataset URI and version format.
+BACKENDS = {
+    "gke": ("gs://bioaf-results/x/data.h5ad", "generation:1700000000000001"),
+    "eks": ("s3://bioaf-results/x/data.h5ad", "versionid:3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY"),
+}
+
+
 @pytest_asyncio.fixture(params=["gke", "eks"])
 async def world(request, session, admin_user, db_engine):
-    f = File(
-        organization_id=admin_user.organization_id, storage_uri="gs://b/x.h5ad", filename="x.h5ad", file_type="h5ad"
-    )
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.adapters.storage.s3 import S3StorageProvider
+
+    uri, version = BACKENDS[request.param]
+    f = File(organization_id=admin_user.organization_id, storage_uri=uri, filename="data.h5ad", file_type="h5ad")
     session.add(f)
     await session.commit()
-    storage = MagicMock()
-    storage.staging_image.return_value = "staging"
-    storage.cli_copy_in.return_value = "copy"
+    cls = GcsStorageProvider if request.param == "gke" else S3StorageProvider
+    storage = cls.__new__(cls)
+    storage.cli_auth_command = (lambda key: f"activate {key}") if request.param == "gke" else (lambda key: "")
     with (
         patch("app.platform.cloud_provider.backend_for", _backend(request.param)),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
-        patch.object(svc, "_dataset_version", AsyncMock(return_value="generation:1")),
+        patch.object(svc, "_dataset_version", AsyncMock(return_value=version)),
         patch("app.runtime.require_admission"),
     ):
         yield {
+            "backend": request.param,
+            "version": version,
             "file": f.id,
             "org": admin_user.organization_id,
             "user": admin_user.id,
@@ -199,3 +233,23 @@ async def test_a_legacy_publication_is_left_as_it_is_by_the_scheduled_pass(sessi
     await _pass(world, cluster, minutes=60)
     assert cluster.services_created == []
     assert (await _pub(world, legacy.id)).access_url == "http://198.51.100.2:5005"
+
+
+@pytest.mark.asyncio
+async def test_each_backend_stages_exactly_the_published_version_with_its_own_credentials(session, world):
+    """The stage 1 credential and region fixes on the publication path: EKS reads, creates and mounts no
+    Google key; GKE key mode stages it; both download exactly the recorded object version."""
+    cluster = Cluster()
+    await _publish(session, world, cluster)
+    deployment = cluster.objects[next(k for k in cluster.objects if k[0] == "deployment")]
+    [download] = deployment.spec.template.spec.init_containers
+    command = download.command[2]
+    volumes = {v.name for v in deployment.spec.template.spec.volumes}
+    if world["backend"] == "eks":
+        assert "s3api get-object" in command and "--version-id 3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY" in command
+        assert "gcp-sa" not in volumes and "CANARY-KEY" not in str(deployment)
+        cluster.core.create_namespaced_secret.assert_not_called()
+        cluster.core.replace_namespaced_secret.assert_not_called()
+    else:
+        assert "1700000000000001" in command and "generation" in command
+        assert "gcp-sa" in volumes

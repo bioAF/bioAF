@@ -27,12 +27,12 @@ LABELS = {
 
 
 def _obj(kind: str, uid: str, labels=None, ready=0):
-    from kubernetes.client import V1Deployment, V1DeploymentStatus, V1ObjectMeta, V1Service
+    from kubernetes.client import V1Deployment, V1DeploymentStatus, V1ObjectMeta, V1Service, V1ServiceSpec
 
     meta = V1ObjectMeta(name="cellxgene-9", uid=uid, labels=dict(LABELS if labels is None else labels))
     if kind == "deployment":
         return V1Deployment(metadata=meta, status=V1DeploymentStatus(ready_replicas=ready))
-    return V1Service(metadata=meta)
+    return V1Service(metadata=meta, spec=V1ServiceSpec(selector={"app": "cellxgene-9"}))
 
 
 def _pod(*, scheduled=True, init=None, main=None):
@@ -62,8 +62,25 @@ def adapter():
     return provider
 
 
-def _clients(adapter, *, dep=None, svc=None, pods=()):
+def _chain(dep_uid: str, *, ready=True, rs_owner=None):
+    """A ReplicaSet owned by ``rs_owner`` (default: the Deployment) and a Pod owned by that ReplicaSet."""
+    rs = SimpleNamespace(
+        metadata=SimpleNamespace(uid="rs-1", owner_references=[SimpleNamespace(uid=rs_owner or dep_uid)])
+    )
+    pod = SimpleNamespace(
+        metadata=SimpleNamespace(owner_references=[SimpleNamespace(uid="rs-1")], deletion_timestamp=None),
+        status=SimpleNamespace(
+            conditions=[SimpleNamespace(type="Ready", status="True" if ready else "False")],
+            init_container_statuses=[],
+            container_statuses=[],
+        ),
+    )
+    return [rs], [pod]
+
+
+def _clients(adapter, *, dep=None, svc=None, pods=(), sets=()):
     apps, core = MagicMock(), MagicMock()
+    apps.list_namespaced_replica_set.return_value = SimpleNamespace(items=list(sets))
     apps.read_namespaced_deployment.side_effect = (lambda **_: dep) if dep else ApiException(status=404)
     core.read_namespaced_service.side_effect = (lambda **_: svc) if svc else ApiException(status=404)
     core.list_namespaced_pod.return_value = SimpleNamespace(items=list(pods))
@@ -91,10 +108,38 @@ async def test_a_starting_viewer_reports_why(adapter, pod, failure):
 
 @pytest.mark.asyncio
 async def test_a_ready_viewer_reports_its_address(adapter):
-    _clients(adapter, dep=_obj("deployment", "dep-uid", ready=1), svc=_obj("service", "svc-uid"))
+    sets, pods = _chain("dep-uid")
+    _clients(adapter, dep=_obj("deployment", "dep-uid", ready=1), svc=_obj("service", "svc-uid"), pods=pods, sets=sets)
     with patch.object(adapter, "_service_address", AsyncMock(return_value="lb.example")):
         observation = await adapter.observe_viewer(W)
     assert (observation.phase, observation.address) == ("ready", "lb.example")
+
+
+@pytest.mark.parametrize(
+    "chain",
+    [_chain("dep-uid", rs_owner="another-deployment"), _chain("dep-uid", ready=False), ([], [])],
+    ids=["replica set of another deployment", "pod not ready", "no replica set"],
+)
+@pytest.mark.asyncio
+async def test_a_ready_count_without_the_ownership_chain_is_not_ready(adapter, chain):
+    sets, pods = chain
+    _clients(adapter, dep=_obj("deployment", "dep-uid", ready=1), svc=_obj("service", "svc-uid"), pods=pods, sets=sets)
+    with patch.object(adapter, "_service_address", AsyncMock(return_value="lb.example")):
+        observation = await adapter.observe_viewer(W)
+    assert observation.phase == "starting"
+
+
+@pytest.mark.asyncio
+async def test_a_service_selecting_other_pods_gives_no_address(adapter):
+    from kubernetes.client import V1ServiceSpec
+
+    sets, pods = _chain("dep-uid")
+    svc = _obj("service", "svc-uid")
+    svc.spec = V1ServiceSpec(selector={"app": "something-else"})
+    _clients(adapter, dep=_obj("deployment", "dep-uid", ready=1), svc=svc, pods=pods, sets=sets)
+    with patch.object(adapter, "_service_address", AsyncMock(return_value="lb.example")):
+        observation = await adapter.observe_viewer(W)
+    assert observation.address is None and observation.service_present is False
 
 
 @pytest.mark.parametrize(
