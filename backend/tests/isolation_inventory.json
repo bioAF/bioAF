@@ -760,6 +760,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_cellxgene_viewer_bal.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_certificate_report.py": {
    "category": "real_commit",
    "evidence": [
@@ -7047,6 +7052,16 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_viewer_exposure.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_vm_instance_seam.py": {
    "category": "no_database",
