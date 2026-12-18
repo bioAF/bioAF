@@ -651,10 +651,16 @@ class ResourceRelease(BaseModel):
 class WorkloadRelease(BaseModel):
     pod: ResourceRelease
     service: ResourceRelease
+    # The Jupyter access Secret (RStudio has none). A Secret under the name that is not this
+    # session's is reported (``blocked``) but never deleted and does not hold the session's cleanup;
+    # one that could not be released yet keeps it pending.
+    secret: ResourceRelease = ResourceRelease(state="absent")
 
     @property
     def complete(self) -> bool:
-        return self.pod.state == "absent" and self.service.state == "absent"
+        return (
+            self.pod.state == "absent" and self.service.state == "absent" and self.secret.state in ("absent", "blocked")
+        )
 
     @property
     def blocked(self) -> bool:
@@ -663,7 +669,10 @@ class WorkloadRelease(BaseModel):
     def as_cleanup(self, at: datetime) -> dict:
         """The ``provider_metadata.lifecycle.cleanup`` record for this outcome."""
         state = "complete" if self.complete else "blocked" if self.blocked else "pending"
-        return {"state": state, "pod": self.pod.state, "service": self.service.state, "updated_at": at.isoformat()}
+        record = {"state": state, "pod": self.pod.state, "service": self.service.state, "updated_at": at.isoformat()}
+        if self.secret.state != "absent":
+            record["secret"] = self.secret.state
+        return record
 
 
 # --- Work-node VMs -----------------------------------------------------------

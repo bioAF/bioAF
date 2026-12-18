@@ -115,6 +115,8 @@ class FakeCore:
         self.errors = dict(errors or {})
         self.calls: list[tuple] = []
         self.secret_calls: list[tuple] = []
+        # Access Secrets created through this fake (read back as real model objects), by name.
+        self.secrets: dict = {}
         # Accepted deletes leave the object terminating unless this is True.
         self.delete_is_immediate = False
 
@@ -159,13 +161,42 @@ class FakeCore:
 
     # Per-session access Secrets (plan 03.5A), recorded apart from the pod/Service calls.
     def create_namespaced_secret(self, namespace, body, **_):
-        self.secret_calls.append(("create", body["metadata"]["name"]))
+        from kubernetes.client import V1Secret
+
+        name = body["metadata"]["name"]
+        self.secret_calls.append(("create", name))
+        self._maybe_fail("create", "secret", name)
+        secret = V1Secret(
+            metadata=V1ObjectMeta(
+                name=name, namespace=namespace, uid=f"secret-uid-{name}", labels=body["metadata"].get("labels")
+            )
+        )
+        self.secrets[name] = secret
+        return secret
+
+    def read_namespaced_secret(self, name, namespace, **_):
+        # Recorded apart from the pod/Service calls, so pod/Service assertions are unaffected.
+        self.secret_calls.append(("read", name))
+        self._maybe_fail("read", "secret", name)
+        secret = self.secrets.get(name)
+        if secret is None or namespace != NAMESPACE:
+            raise _api_error(404)
+        return secret
 
     def patch_namespaced_secret(self, name, namespace, body, **_):
         self.secret_calls.append(("patch", name))
+        self._maybe_fail("patch", "secret", name)
 
-    def delete_namespaced_secret(self, name, namespace, **_):
-        self.secret_calls.append(("delete", name))
+    def delete_namespaced_secret(self, name, namespace, body=None, **_):
+        uid = getattr(getattr(body, "preconditions", None), "uid", None)
+        self.secret_calls.append(("delete", name, uid) if uid else ("delete", name))
+        self._maybe_fail("delete", "secret", name)
+        secret = self.secrets.get(name)
+        if secret is None:
+            raise _api_error(404)
+        if uid is not None and secret.metadata.uid != uid:
+            raise _api_error(409)
+        del self.secrets[name]
 
     def connect_get_namespaced_pod_exec(self, *args, **kwargs):
         """The exec entry point; tests patch ``kubernetes.stream.stream`` to observe exec calls."""

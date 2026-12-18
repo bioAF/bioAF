@@ -16,6 +16,12 @@ from app.adapters.models import NotebookWorkload, ResourceRelease, WorkloadRelea
 
 logger = logging.getLogger("bioaf.adapters.notebooks.lifecycle")
 
+
+def access_secret_name(session_id) -> str:
+    """The per-session Secret holding the IDE's own token, owned by (and deleted with) the Pod."""
+    return f"bioaf-notebook-access-{int(session_id)}"
+
+
 # Each provider request; one release makes at most three per resource (read, delete, confirm).
 REQUEST_TIMEOUT_SECONDS = 15.0
 
@@ -123,6 +129,11 @@ def pod_ownership(core, w: NotebookWorkload, *, request_timeout: float = REQUEST
     return "owned" if _pod_belongs(pod, w) else "foreign"
 
 
+def service_is_owned(svc, w: NotebookWorkload) -> bool:
+    """The Service ownership rule for a Service already read (lost-create reconciliation)."""
+    return _service_belongs(svc, w)
+
+
 def pod_is_owned(pod, w: NotebookWorkload) -> bool:
     """The ownership rule for a pod already read (readiness reads it once for both purposes)."""
     return _pod_belongs(pod, w)
@@ -148,7 +159,20 @@ def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQU
         w,
         request_timeout,
     )
-    return WorkloadRelease(pod=pod, service=service)
+    secret = ResourceRelease(state="absent")
+    if w.session_type == "jupyter":
+        # Normally deleted with its Pod (owner reference); released here too in case that reference
+        # was never set (a failed patch, a lost create reply), under the same label rule as the Pod.
+        secret = _release_one(
+            "secret",
+            access_secret_name(w.session_id),
+            core.read_namespaced_secret,
+            core.delete_namespaced_secret,
+            lambda s: _pod_belongs(s, w),
+            w,
+            request_timeout,
+        )
+    return WorkloadRelease(pod=pod, service=service, secret=secret)
 
 
 # -- launch assessment ---------------------------------------------------------------------------

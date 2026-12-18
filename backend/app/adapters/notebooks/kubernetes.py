@@ -28,6 +28,7 @@ from app.platform.notebook_jupyter_auth import JUPYTER_CONFIG_DIR, JUPYTER_CONFI
 from app.adapters.base import NotebookProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call, k8s_exec
+from app.adapters.notebooks.lifecycle import access_secret_name, pod_is_owned, service_is_owned
 from app.adapters.kubernetes.service_account import (
     confirm_service_account_annotations,
     ensure_service_account,
@@ -262,11 +263,6 @@ JUPYTER_UID_GID = f"{JUPYTER_UID}:{JUPYTER_GID}"
 def gateway_path(session_id) -> str:
     """The session's path on the protected notebook gateway; the IDE is configured to serve under it."""
     return f"/s/{int(session_id)}/"
-
-
-def access_secret_name(session_id) -> str:
-    """The per-session Secret holding the IDE's own token, owned by (and deleted with) the Pod."""
-    return f"bioaf-notebook-access-{int(session_id)}"
 
 
 def rstudio_git_ssh_setup(*, home_dir: str, username: str, ssh_private_key: str, known_hosts: str) -> str:
@@ -1226,8 +1222,13 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         core_client = await k8s_call(self._get_k8s_core_client)
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
+        workload = launch_workload(session_spec, namespace)
         if secret_name:
-            await k8s_call(
+            await self._create_or_adopt(
+                "secret",
+                secret_name,
+                core_client.read_namespaced_secret,
+                lambda obj: pod_is_owned(obj, workload),
                 core_client.create_namespaced_secret,
                 namespace=namespace,
                 body={
@@ -1242,7 +1243,15 @@ class KubernetesNotebookProvider(NotebookProvider):
                 },
             )
         try:
-            created_pod = await k8s_call(core_client.create_namespaced_pod, namespace=namespace, body=pod_manifest)
+            created_pod = await self._create_or_adopt(
+                "pod",
+                pod_name,
+                core_client.read_namespaced_pod,
+                lambda obj: pod_is_owned(obj, workload),
+                core_client.create_namespaced_pod,
+                namespace=namespace,
+                body=pod_manifest,
+            )
         except Exception:
             if secret_name:
                 try:
@@ -1294,7 +1303,15 @@ class KubernetesNotebookProvider(NotebookProvider):
                 },
             }
             try:
-                await k8s_call(core_client.create_namespaced_service, namespace=namespace, body=service_manifest)
+                await self._create_or_adopt(
+                    "service",
+                    service_name,
+                    core_client.read_namespaced_service,
+                    lambda obj: service_is_owned(obj, workload),
+                    core_client.create_namespaced_service,
+                    namespace=namespace,
+                    body=service_manifest,
+                )
             except Exception:
                 # The pod was accepted; release it rather than leave it holding a node.
                 logger.exception("Creating service %s failed; releasing pod %s", service_name, pod_name)
@@ -1313,6 +1330,26 @@ class KubernetesNotebookProvider(NotebookProvider):
             "access_url": None,
             "gcs_home_prefix": gcs_home_prefix,
         }
+
+    @staticmethod
+    async def _create_or_adopt(kind: str, name: str, read, owned, create, **kwargs):
+        """Create one launch object; when the reply is lost, adopt it only if it is this session's.
+
+        The API server may apply a create whose reply never arrives. Reading the name back tells:
+        the session's own labels mean it was created; absent, foreign or unreadable re-raises the
+        original error (the launch fails as before, and cleanup verifies labels before deleting).
+        """
+        try:
+            return await k8s_call(create, **kwargs)
+        except Exception:
+            try:
+                existing = await k8s_call(read, name=name, namespace=kwargs["namespace"])
+            except Exception:
+                existing = None
+            if existing is not None and owned(existing):
+                logger.warning("Notebook %s %s create reply was lost; it exists and is this session's", kind, name)
+                return existing
+            raise
 
     def reserve_workload(
         self, session_id: int, user_id: int, session_type: str, *, organization_id: int | None = None
