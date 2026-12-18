@@ -434,7 +434,9 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
-    def home_restore_shell(self, remote_prefix: str, local_dir: str, state_file: str) -> str:
+    def home_restore_shell(
+        self, remote_prefix: str, local_dir: str, state_file: str, *, exclude: tuple[str, ...] = ()
+    ) -> str:
         """Shell that restores ``remote_prefix`` -> ``local_dir`` and records the outcome in ``state_file``.
 
         Always exits 0 (a restore never fails the Pod, as before). ``state_file`` ends up holding
@@ -443,8 +445,10 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
-    def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
+    def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
         """Shell command (argv) to recursively sync ``local_dir`` -> ``remote_prefix``.
+
+        ``exclude``: exact relative paths that are never copied (credentials injected at launch).
 
         The directory-mirror counterpart to ``cli_copy_out``. Run at session
         shutdown to persist a home/outputs dir. GCS -> ``gsutil -m rsync -r``;

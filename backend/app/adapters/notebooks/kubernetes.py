@@ -171,6 +171,9 @@ def require_clean_exit(output, what: str) -> None:
 RESTORE_STATE_DIR = "/bioaf-state"
 HOME_RESTORE_STATE = "home-restore"
 RESTORE_STATE_VOLUME = "bioaf-state"
+# Credentials the launch writes into the home (RStudio Git SSH setup, rewritten every launch): never
+# saved, and never restored from an older save (a key removed from the user's profile stays removed).
+INJECTED_HOME_CREDENTIALS = (".ssh/id_rsa", ".ssh/known_hosts", ".ssh/config")
 HOME_RECOVERY_NOTICE = "home restore unconfirmed; saving to the recovery prefix"
 
 
@@ -188,7 +191,7 @@ def home_save_shell(storage_adapter, home_dir: str, home_prefix: str, recovery_p
     """
 
     def inner(prefix: str) -> str:
-        cmd = storage_adapter.sync_out_command(home_dir, prefix)
+        cmd = storage_adapter.sync_out_command(home_dir, prefix, exclude=INJECTED_HOME_CREDENTIALS)
         return cmd[-1] if cmd[:2] == ["/bin/sh", "-c"] else shlex.join(cmd)
 
     state = shell_word(f"{RESTORE_STATE_DIR}/{HOME_RESTORE_STATE}")
@@ -900,7 +903,10 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "/bin/sh",
                 "-c",
                 storage_adapter.home_restore_shell(
-                    gcs_home_prefix, home_dir, f"{RESTORE_STATE_DIR}/{HOME_RESTORE_STATE}"
+                    gcs_home_prefix,
+                    home_dir,
+                    f"{RESTORE_STATE_DIR}/{HOME_RESTORE_STATE}",
+                    exclude=INJECTED_HOME_CREDENTIALS,
                 ),
             ]
         else:

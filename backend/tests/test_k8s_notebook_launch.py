@@ -218,7 +218,7 @@ class TestTerminateSession:
         s3 = MagicMock()
         s3.cli_auth_command.return_value = ""  # ambient (IRSA) on S3
         s3.build_uri.side_effect = lambda b, k: f"s3://{b}/{k}"
-        s3.sync_out_command.side_effect = lambda d, prefix: ["/bin/sh", "-c", f"aws s3 sync {d} {prefix}"]
+        s3.sync_out_command.side_effect = lambda d, prefix, **_: ["/bin/sh", "-c", f"aws s3 sync {d} {prefix}"]
         s3.cli_copy_out_file.side_effect = lambda local, uri: f"aws s3 cp {local} {uri}"
         s3.list_objects = AsyncMock(return_value=[])
 

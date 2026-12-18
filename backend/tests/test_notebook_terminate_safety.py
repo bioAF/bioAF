@@ -12,12 +12,22 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 from app.settings_contract import ComputeMode
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 
 POD, SVC = "bioaf-notebook-42", "bioaf-notebook-svc-42"
+
+
+@pytest_asyncio.fixture
+async def working_bucket(session):
+    """A configured working bucket: a stop with none keeps the Pod (nowhere to save; step 10 review)."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    await PlatformConfigService.set(session, "working_bucket_name", "bioaf-working")
+    await session.commit()
 
 
 @pytest.fixture
@@ -32,7 +42,7 @@ def _storage():
     s = MagicMock()
     s.cli_auth_command.return_value = ""
     s.build_uri.side_effect = lambda b, k: f"s3://{b}/{k}"
-    s.sync_out_command.side_effect = lambda d, prefix: ["/bin/sh", "-c", f"aws s3 sync {d} {prefix}"]
+    s.sync_out_command.side_effect = lambda d, prefix, **_: ["/bin/sh", "-c", f"aws s3 sync {d} {prefix}"]
     s.cli_copy_out_file.side_effect = lambda local, uri: f"aws s3 cp {local} {uri}"
     s.list_objects = AsyncMock(return_value=[])
     return s
@@ -199,7 +209,7 @@ async def test_an_unreadable_running_pod_keeps_its_obligation_to_save(adapter):
 
 @pytest.mark.asyncio
 async def test_a_stop_during_a_cluster_outage_saves_first_once_it_recovers(
-    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, working_bucket
 ):
     """Both steps: Stop cannot read the pod's ownership; the next healthy pass saves, then deletes."""
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -445,7 +455,7 @@ async def test_a_hung_status_read_is_uncertainty_and_the_deadline_still_applies(
 
 @pytest.mark.asyncio
 async def test_a_second_stop_after_an_outage_still_saves_before_deleting(
-    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, working_bucket
 ):
     """The persisted obligation to save wins over the session's status, whoever retries."""
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -502,7 +512,7 @@ async def test_a_second_stop_after_an_outage_still_saves_before_deleting(
 @pytest.mark.parametrize("same_org", [True, False], ids=["same-organization", "other-organization"])
 @pytest.mark.asyncio
 async def test_stop_respects_the_organization_label_on_new_resources(
-    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, same_org
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, same_org, working_bucket
 ):
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -542,7 +552,7 @@ async def test_stop_respects_the_organization_label_on_new_resources(
 
 @pytest.mark.asyncio
 async def test_a_blocked_stop_never_erases_an_owed_save(
-    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, working_bucket
 ):
     """Outage (save owed) -> conflicting organization label (blocked) -> label corrected -> save, then delete."""
     from sqlalchemy.ext.asyncio import async_sessionmaker

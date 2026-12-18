@@ -147,6 +147,15 @@ mv -f "$tmp" "$d" || exit 1
 trap - EXIT"""
 
 
+def _rsync_exclusion(paths: tuple[str, ...]) -> list[str]:
+    """``gsutil rsync -x``: one anchored regular expression matching exactly these relative paths."""
+    if not paths:
+        return []
+    import re as _re
+
+    return ["-x", "^(" + "|".join(_re.escape(p) for p in paths) + ")$"]
+
+
 def gcs_fetch_command(uri: str, dest: str, copy: str) -> str:
     """Download ``uri`` to ``dest``: ``copy`` (the caller's CLI copy) when the CLI can name both,
     otherwise the verified JSON API fetch. Shared by the adapter and GCE work-node startup.
@@ -424,10 +433,22 @@ class GcsStorageProvider(StorageProvider):
         rsync = shell_join(["gsutil", "-m", "rsync", "-r", self._remote(remote_prefix), absolute_path(local_dir)])
         return ["/bin/sh", "-c", f"{rsync} || true"]
 
-    def home_restore_shell(self, remote_prefix: str, local_dir: str, state_file: str) -> str:
+    def home_restore_shell(
+        self, remote_prefix: str, local_dir: str, state_file: str, *, exclude: tuple[str, ...] = ()
+    ) -> str:
         # gsutil rsync exits 1 for a missing prefix as well as a failure, so a failed rsync is
         # empty only when a listing says, without a denial, that the prefix matched no objects.
-        rsync = shell_join(["gsutil", "-m", "rsync", "-r", self._remote(remote_prefix), absolute_path(local_dir)])
+        rsync = shell_join(
+            [
+                "gsutil",
+                "-m",
+                "rsync",
+                "-r",
+                *_rsync_exclusion(exclude),
+                self._remote(remote_prefix),
+                absolute_path(local_dir),
+            ]
+        )
         listing = shell_join(["gsutil", "ls", self._remote(remote_prefix)])
         state = shell_word(state_file)
         return (
@@ -438,8 +459,18 @@ class GcsStorageProvider(StorageProvider):
             f'mkdir -p "$(dirname {state})" && echo "$S" > {state}'
         )
 
-    def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
-        rsync = shell_join(["gsutil", "-m", "rsync", "-r", absolute_path(local_dir), self._remote(remote_prefix)])
+    def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
+        rsync = shell_join(
+            [
+                "gsutil",
+                "-m",
+                "rsync",
+                "-r",
+                *_rsync_exclusion(exclude),
+                absolute_path(local_dir),
+                self._remote(remote_prefix),
+            ]
+        )
         return ["/bin/sh", "-c", rsync]
 
     def staging_image(self) -> str:

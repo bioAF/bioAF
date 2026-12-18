@@ -200,3 +200,45 @@ async def test_stop_reports_where_an_unconfirmed_home_was_saved(mode_adapter_fac
         )
     assert result.provider_details.get("saved") is True
     assert result.provider_details["home_recovery_prefix"] == "s3://bioaf-working/sessions/42/home-unverified/"
+
+
+SYNTHETIC_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic-test-key\n-----END OPENSSH PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize("kind", ["gcs", "s3"])
+@pytest.mark.parametrize("state", ["complete", "failed"], ids=["normal", "uncertain"])
+def test_injected_credentials_are_never_saved(kind, state, tmp_path):
+    """Stop, idle stop and manual sync all write through home_save_shell: the CLI is told to skip the
+    injected key, known_hosts and SSH config, on the normal and the recovery copy alike."""
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_rsa").write_text(SYNTHETIC_KEY)
+    (home / "analysis.R").write_text("x <- 1")
+    calls = _save(kind, tmp_path, state)
+    for path in (".ssh/id_rsa", ".ssh/known_hosts", ".ssh/config"):
+        assert path in calls if kind == "s3" else "id_rsa" in calls
+    if kind == "gcs":
+        assert "-x ^(\\.ssh/id_rsa|\\.ssh/known_hosts|\\.ssh/config)$" in calls
+    else:
+        assert calls.count("--exclude") == 3
+
+
+@pytest.mark.parametrize("kind", ["gcs", "s3"])
+def test_injected_credentials_are_never_restored_from_an_older_save(kind, tmp_path):
+    shell, _ = _restore_shell(kind)
+    calls, _, _ = _run(shell, tmp_path, {"gsutil": "exit 0", "aws": "exit 0", "chown": "exit 0"})
+    if kind == "gcs":
+        assert "-x ^(\\.ssh/id_rsa|\\.ssh/known_hosts|\\.ssh/config)$" in calls
+    else:
+        assert calls.count("--exclude") == 3
+
+
+def test_the_gcs_exclusion_matches_exactly_the_injected_paths():
+    import re
+
+    from app.adapters.notebooks.kubernetes import INJECTED_HOME_CREDENTIALS
+    from app.adapters.storage.gcs import _rsync_exclusion
+
+    pattern = re.compile(_rsync_exclusion(INJECTED_HOME_CREDENTIALS)[1])
+    assert all(pattern.match(p) for p in INJECTED_HOME_CREDENTIALS)
+    assert not any(pattern.match(p) for p in (".ssh/id_ed25519_mine", "notes/.ssh/config", ".ssh/id_rsa.pub"))

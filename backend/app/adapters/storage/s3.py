@@ -245,6 +245,14 @@ def _extra_args(content_type: str | None, metadata: dict[str, str] | None) -> di
     return extra or None
 
 
+def _sync_exclusion(paths: tuple[str, ...]) -> list[str]:
+    """``aws s3 sync --exclude``: exactly these relative paths (no wildcards are added)."""
+    out: list[str] = []
+    for path in paths:
+        out += ["--exclude", path]
+    return out
+
+
 class S3StorageProvider(StorageProvider):
     """S3 storage backend with local mode for development."""
 
@@ -406,18 +414,24 @@ class S3StorageProvider(StorageProvider):
         sync = shell_join(["aws", "s3", "sync", self._remote(remote_prefix), absolute_path(local_dir)])
         return ["/bin/sh", "-c", f"{sync} || true"]
 
-    def home_restore_shell(self, remote_prefix: str, local_dir: str, state_file: str) -> str:
+    def home_restore_shell(
+        self, remote_prefix: str, local_dir: str, state_file: str, *, exclude: tuple[str, ...] = ()
+    ) -> str:
         # aws s3 sync exits 0 for an empty prefix (nothing to copy), so its success covers both;
         # an empty first home and a restored one are equally complete.
-        sync = shell_join(["aws", "s3", "sync", self._remote(remote_prefix), absolute_path(local_dir)])
+        sync = shell_join(
+            ["aws", "s3", "sync", *_sync_exclusion(exclude), self._remote(remote_prefix), absolute_path(local_dir)]
+        )
         state = shell_word(state_file)
         return f'if {sync}; then S=complete; else S=failed; fi; mkdir -p "$(dirname {state})" && echo "$S" > {state}'
 
-    def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
+    def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
         return [
             "/bin/sh",
             "-c",
-            shell_join(["aws", "s3", "sync", absolute_path(local_dir), self._remote(remote_prefix)]),
+            shell_join(
+                ["aws", "s3", "sync", *_sync_exclusion(exclude), absolute_path(local_dir), self._remote(remote_prefix)]
+            ),
         ]
 
     def staging_image(self) -> str:
