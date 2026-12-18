@@ -21,3 +21,11 @@
   startup time limits, and keep a viewer recorded for operators when its File is deleted.
 - On AWS, remove viewer load balancers before a compute teardown destroys the cluster, so their ELBs
   and security groups no longer block VPC deletion.
+- Download the exact published dataset version into each viewer. **AWS installations: run the
+  installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
+  read-only policy.
+
+### Security
+
+- Never save or restore the Git SSH credentials written into an RStudio home, and never follow a
+  symbolic link out of a notebook home or outputs folder when saving.
