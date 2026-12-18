@@ -115,8 +115,17 @@ class _LaunchCore(FakeCore):
 
     def create_namespaced_secret(self, namespace, body, **_):
         self.calls.append(("create_secret", body))
-        self.secrets[body["metadata"]["name"]] = body
-        return SimpleNamespace(metadata=SimpleNamespace(uid="secret-uid"))
+        # Stored as the API server returns it (metadata with labels and UID), so a later read can verify it.
+        stored = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name=body["metadata"]["name"],
+                labels=body["metadata"].get("labels"),
+                uid="secret-uid",
+                deletion_timestamp=None,
+            )
+        )
+        self.secrets[body["metadata"]["name"]] = stored
+        return stored
 
     def patch_namespaced_secret(self, name, namespace, body, **_):
         self.calls.append(("patch_secret", body))
@@ -156,7 +165,7 @@ async def test_launch_creates_the_secret_first_and_binds_it_to_the_pod(adapter, 
     await _launch(adapter, monkeypatch, core, _spec())
     kinds = [c[0] for c in core.calls]
     assert kinds.index("create_secret") < kinds.index("create_pod") < kinds.index("patch_secret")
-    secret = core.secrets["bioaf-notebook-access-42"]
+    secret = next(body for kind, body in core.calls if kind == "create_secret")
     assert secret["stringData"]["token"] == "s3cret-token"
     assert secret["stringData"][JUPYTER_CONFIG_KEY] == JUPYTER_GATEWAY_CONFIG
     assert secret["metadata"]["labels"]["bioaf.io/session"] == "42"

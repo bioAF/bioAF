@@ -21,6 +21,7 @@ from app.adapters.storage.digest import ForwardStream, forward_source
 from app.adapters.storage.digest import is_seekable as _seekable
 from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
+from app.adapters.session_files import _EXCLUDED_FILENAMES, _EXCLUDED_PREFIXES
 from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
 from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_word
@@ -145,6 +146,49 @@ got=$(gcloud storage hash "$(printf '%s' "$tmp" | sed 's/[[*?]/[&]/g')" --skip-m
 [ "$got" = "$want" ] || { echo "bioAF: checksum mismatch for $u" >&2; exit 1; }
 mv -f "$tmp" "$d" || exit 1
 trap - EXIT"""
+
+
+# -- in-Pod session listing (``gsutil ls`` in the staging sidecar; GCP's established behavior) -------
+
+
+def parse_gsutil_ls_output(raw_output: str) -> list[dict]:
+    """Parse ``gsutil ls -l -r`` output into a list of {gcs_uri, size_bytes, filename}.
+
+    Each line looks like:
+       1234567  2026-04-04T12:00:00Z  gs://bucket/path/to/file.txt
+    The final summary line starts with TOTAL: and is skipped.
+    """
+    files: list[dict] = []
+    for line in raw_output.strip().splitlines():
+        line = line.strip()
+        if not line or line.startswith("TOTAL:"):
+            continue
+        match = re.match(r"^\s*(\d+)\s+\S+\s+(gs://.+)$", line)
+        if match:
+            size_bytes = int(match.group(1))
+            gcs_uri = match.group(2)
+            filename = gcs_uri.rsplit("/", 1)[-1] if "/" in gcs_uri else gcs_uri
+            if not filename or filename in _EXCLUDED_FILENAMES:
+                continue
+            if any(filename.startswith(p.rstrip("/")) for p in _EXCLUDED_PREFIXES):
+                continue
+            files.append({"gcs_uri": gcs_uri, "size_bytes": size_bytes, "filename": filename})
+    return files
+
+
+def gsutil_listing_is_empty(raw_output: str) -> bool:
+    """Whether a failed ``gsutil ls`` failed only because the prefix holds no objects.
+
+    gsutil exits 1 both for an empty prefix and for a denied or failed listing; only the first is a
+    complete (empty) answer. A denial or any other error message is never read as empty.
+    """
+    text = raw_output or ""
+    if "matched no objects" not in text:
+        return False
+    lowered = text.lower()
+    return not any(
+        word in lowered for word in ("accessdenied", "403", "401", "exception: 4", "unauthorized", "forbidden")
+    )
 
 
 def _rsync_exclusion(paths: tuple[str, ...]) -> list[str]:
@@ -458,6 +502,16 @@ class GcsStorageProvider(StorageProvider):
             '*"matched no objects"*) S=empty;; *) S=failed;; esac; fi; '
             f'mkdir -p "$(dirname {state})" && echo "$S" > {state}'
         )
+
+    def in_pod_listing_shell(self, prefix: str) -> str | None:
+        # GCP lists a session's saved files from inside the Pod, with the Pod's own credentials
+        # (moving the listing to the host broke output persistence on GCP once; see its regression test).
+        return f"gsutil ls -l -r {shell_word(self._remote(prefix))}**"
+
+    def in_pod_listing_result(self, output: str, *, exited_cleanly: bool) -> tuple[bool, list[dict]]:
+        if exited_cleanly:
+            return True, parse_gsutil_ls_output(output)
+        return (True, []) if gsutil_listing_is_empty(output) else (False, [])
 
     def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
         rsync = shell_join(

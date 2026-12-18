@@ -1264,7 +1264,10 @@ class KubernetesNotebookProvider(NotebookProvider):
                 from app.adapters.notebooks.lifecycle import release_access_secret
 
                 # Only this session's Secret (its labels), under its live UID: never a namesake.
-                outcome = await asyncio.to_thread(release_access_secret, core_client, workload)
+                try:
+                    outcome = await asyncio.to_thread(release_access_secret, core_client, workload)
+                except Exception as exc:
+                    outcome = ResourceRelease(state="failed", detail=type(exc).__name__)
                 if outcome.state != "absent":
                     logger.warning(
                         "Access secret for session %s after a failed launch: %s (the cleanup pass retries it)",
@@ -1760,10 +1763,6 @@ class KubernetesNotebookProvider(NotebookProvider):
         # the activation is skipped rather than failing noisily in front of every command.
         _auth = storage_adapter.cli_auth_command(_GCS_KEY)
         _auth_prefix = f"if [ -f {shell_word(_GCS_KEY)} ]; then {_auth}; fi; " if _auth else ""
-        # GCS keeps its in-pod `gsutil ls` listing (step 3); every copy goes through the adapter.
-        from app.adapters.storage.gcs import GcsStorageProvider
-
-        legacy_gcs = isinstance(storage_adapter, GcsStorageProvider)
 
         output_files: list[dict] = []
         gcs_output_prefix = ""
@@ -1843,7 +1842,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             #    that could not be read is not an empty one: the save is retried with the Pod kept.
             list_prefix = storage_adapter.build_uri(working_bucket, f"sessions/{session_id}/")
             discovery = await self._discover_session_files(
-                storage_adapter, core_client, pod_name, namespace, list_prefix, _auth_prefix, legacy_gcs
+                storage_adapter, core_client, pod_name, namespace, list_prefix, _auth_prefix
             )
             if discovery.complete:
                 output_files = discovery.files
@@ -1912,25 +1911,24 @@ class KubernetesNotebookProvider(NotebookProvider):
         return auth_prefix + (sync_cmd[-1] if sync_cmd[:2] == ["/bin/sh", "-c"] else shlex.join(sync_cmd))
 
     async def _discover_session_files(
-        self, storage_adapter, core_client, pod_name, namespace, list_prefix, auth_prefix, legacy_gcs
+        self, storage_adapter, core_client, pod_name, namespace, list_prefix, auth_prefix
     ) -> "SessionFileDiscovery":
-        """The session prefix's files, and whether that listing is complete (empty counts as complete)."""
-        from app.adapters.notebooks.gcs_sync import (
-            _EXCLUDED_FILENAMES,
-            _EXCLUDED_PREFIXES,
-            gsutil_listing_is_empty,
-            parse_gsutil_ls_output,
-        )
+        """The session prefix's files, and whether that listing is complete (empty counts as complete).
 
-        if legacy_gcs:
-            list_shell = f"{auth_prefix}gsutil ls -l -r {shell_word(list_prefix)}**"
+        One discovery contract: a backend that lists from inside the Pod (GCS: ``gsutil ls``) supplies
+        the shell and reads its output; any other lists through the adapter.
+        """
+        from app.adapters.session_files import _EXCLUDED_FILENAMES, _EXCLUDED_PREFIXES
+
+        listing = storage_adapter.in_pod_listing_shell(list_prefix)
+        if isinstance(listing, str):
             try:
                 raw_output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
                     container="gcs-sync",
-                    command=with_exit_status(["/bin/sh", "-c", list_shell]),
+                    command=with_exit_status(["/bin/sh", "-c", f"{auth_prefix}{listing}"]),
                     stderr=True,
                     stdin=False,
                     stdout=True,
@@ -1942,11 +1940,13 @@ class KubernetesNotebookProvider(NotebookProvider):
             text_output = str(raw_output or "")
             try:
                 require_clean_exit(text_output, "output listing")
-            except RuntimeError as exc:
-                if gsutil_listing_is_empty(text_output):
-                    return SessionFileDiscovery(complete=True)
-                return SessionFileDiscovery(complete=False, detail=str(exc))
-            return SessionFileDiscovery(complete=True, files=parse_gsutil_ls_output(text_output))
+                clean = True
+            except RuntimeError:
+                clean = False
+            complete, files = storage_adapter.in_pod_listing_result(text_output, exited_cleanly=clean)
+            return SessionFileDiscovery(
+                complete=complete, files=files, detail="" if complete else "the listing did not complete"
+            )
         try:
             objects = await storage_adapter.list_objects(list_prefix)
         except Exception as exc:

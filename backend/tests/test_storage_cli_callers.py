@@ -164,7 +164,11 @@ async def test_notebook_stop_captures_every_script_once_as_data(sh, tmp_path, st
     assert sync[-2:] == [str(outputs), storage.build_uri("w", "sessions/42/outputs/")]
     scripts = storage.build_uri("w", "sessions/42/scripts/")
     escape = gcs_escape if isinstance(storage, GcsStorageProvider) else (lambda p: p)
-    assert sorted(c[-2:] for c in copies) == sorted([escape(str(home / "nb" / n)), scripts] for n in SCRIPT_NAMES)
+    # Each script keeps its path below the home (step 10 review): the name still travels only as data.
+    assert sorted(c[-2:] for c in copies) == sorted(
+        [escape(str(home / "nb" / n)), f"{scripts}nb/{n}"] for n in SCRIPT_NAMES
+    )
+    assert not (tmp_path / "PWNED").exists()
 
 
 @pytest.mark.asyncio

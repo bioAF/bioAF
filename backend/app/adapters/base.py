@@ -445,6 +445,15 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
+    def in_pod_listing_shell(self, prefix: str) -> str | None:
+        """A shell that lists ``prefix`` from inside a staging container, or None to list through this
+        adapter instead (``list_objects``). One discovery contract for every backend."""
+        return None
+
+    def in_pod_listing_result(self, output: str, *, exited_cleanly: bool) -> tuple[bool, list[dict]]:
+        """(complete, files) from that shell's output; an empty prefix is complete, a denial is not."""
+        raise NotImplementedError
+
     def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
         """Shell command (argv) to recursively sync ``local_dir`` -> ``remote_prefix``.
 
