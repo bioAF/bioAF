@@ -186,3 +186,65 @@ async def test_the_record_keeps_the_loss_visible(session, admin_user):
     cleanup = (ns.provider_metadata or {})["lifecycle"]["cleanup"]
     assert cleanup["state"] == "complete"
     assert cleanup["work_lost"] == "the pod was gone before its work was saved"
+
+
+@pytest.mark.parametrize("kind", ["gcs", "s3"])
+@pytest.mark.asyncio
+async def test_scripts_with_the_same_name_in_different_folders_keep_their_paths(adapter, kind, tmp_path):
+    """The rendered script capture runs for real (stub CLIs): each script lands at scripts/<its path>."""
+    import os
+    import stat as stat_mod
+    import subprocess
+
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.adapters.storage.s3 import S3StorageProvider
+
+    cls = GcsStorageProvider if kind == "gcs" else S3StorageProvider
+    storage = cls.__new__(cls)
+    storage.list_objects = AsyncMock(return_value=[])
+    core = _owned()
+    adapter._get_k8s_core_client = lambda: core
+    captured = []
+
+    def stream(fn, **kw):
+        command = kw.get("command") or []
+        if "-maxdepth 3" in " ".join(command):
+            captured.append(command)
+        text = " ".join(command)
+        if "gsutil ls" in text:
+            return "CommandException: One or more URLs matched no objects.\n" + f"{EXIT_MARKER}1\n"
+        return f"ok\n{EXIT_MARKER}0\n" if EXIT_MARKER in text else "ok\n"
+
+    scheme = "gs" if kind == "gcs" else "s3"
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=storage),
+        patch.object(cls, "cli_auth_command", lambda self, key: ""),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        await adapter._k8s_terminate_session(
+            session_id=42,
+            pod_name=POD,
+            namespace="bioaf-notebooks",
+            gcs_home_prefix=f"{scheme}://bioaf-working/notebooks/7/",
+            working_bucket="bioaf-working",
+            session_type="jupyter",
+            user_id=7,
+            ran=True,
+        )
+    [command] = captured
+    home = tmp_path / "home"
+    for folder in ("a", "b"):
+        (home / folder).mkdir(parents=True)
+        (home / folder / "analysis.ipynb").write_text("{}")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "copies"
+    for tool in ("gcloud", "aws"):
+        stub = bin_dir / tool
+        stub.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+        stub.chmod(stub.stat().st_mode | stat_mod.S_IEXEC)
+    script = command[2].replace("/home/jovyan", str(home))
+    subprocess.run(["/bin/sh", "-c", script], env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}, check=True)
+    copies = log.read_text()
+    for folder in ("a", "b"):
+        assert f"{scheme}://bioaf-working/sessions/42/scripts/{folder}/analysis.ipynb" in copies

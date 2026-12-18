@@ -4129,6 +4129,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_notebook_output_recovery.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_notebook_pool_capacity.py": {
    "category": "single_connection",
    "evidence": [

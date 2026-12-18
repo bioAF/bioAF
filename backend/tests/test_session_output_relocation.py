@@ -145,9 +145,11 @@ async def test_a_failed_copy_leaves_that_output_readable_where_it_was(session, w
     await _register(session, world, files)
     store.fail("copy_create_only", times=1, exc=RuntimeError("results store unavailable"))
 
-    await SessionOutputService.move_outputs_to_results_bucket(
-        session, session_id=world["ns"].id, organization_id=world["org"], working_bucket=WORK, results_bucket=RESULTS
-    )
+    # Partial: the caller keeps the working prefix (and its pending record) until every File has moved.
+    with pytest.raises(RuntimeError, match="1 of session"):
+        await SessionOutputService.move_outputs_to_results_bucket(
+            session, session_id=world["ns"].id, organization_id=world["org"], working_bucket=WORK, results_bucket=RESULTS
+        )
     await session.commit()
     by_name = {f.filename: f for f in await _files(session, world)}
     assert by_name["one.csv"].storage_uri == files[0]["gcs_uri"]  # kept in working, still referenced

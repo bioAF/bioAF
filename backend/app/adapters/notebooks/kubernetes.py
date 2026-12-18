@@ -1805,9 +1805,14 @@ class KubernetesNotebookProvider(NotebookProvider):
             #    the names to the copy as arguments (no `read`, so newlines and backslashes
             #    survive), and the copy takes each one as data through the adapter.
             try:
-                copy_each = storage_adapter.cli_copy_out_file(ShellExpr('"$f"'), gcs_scripts_prefix)
-                # Every copy in a batch counts: one failure fails the batch (find reports it).
-                batch = f"rc=0; for f do {copy_each} || rc=1; done; exit $rc"
+                # Each script keeps its path below the home (scripts/<path>), so equal names in different
+                # folders never overwrite each other. Every copy counts: one failure fails the batch.
+                copy_each = storage_adapter.cli_copy_out_file(ShellExpr('"$f"'), ShellExpr('"$d"'))
+                home_root = exec_home.rstrip("/") + "/"
+                batch = (
+                    f'rc=0; for f do rel=${{f#{shell_word(home_root)}}}; d={shell_word(gcs_scripts_prefix)}"$rel"; '
+                    f"{copy_each} || rc=1; done; exit $rc"
+                )
                 scripts_shell = (
                     f"{_auth_prefix}"
                     f"find {shell_word(exec_home)} -maxdepth 3 "

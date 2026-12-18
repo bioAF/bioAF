@@ -228,7 +228,8 @@ class SessionOutputService:
             session_id,
             kept,
         )
-        if kept and not moved:
-            # As before: when nothing could be moved the caller keeps the working prefix.
-            raise RuntimeError(f"none of session {session_id}'s outputs could be moved to the results store")
+        if kept:
+            # The session's prefix moves to results only once every File has: until then the caller keeps
+            # the working prefix and its pending record, and a retry moves the rest (moved Files stay moved).
+            raise RuntimeError(f"{kept} of session {session_id}'s outputs could not be moved to the results store yet")
         return adapter.build_uri(results_bucket, f"sessions/{session_id}/")

@@ -425,6 +425,34 @@ async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
         except Exception:
             counts["errors"] += 1
             logger.exception("Cleaning up notebook session %s failed", session_id)
+    # Saved outputs whose registration or move to results did not finish (the Pod may be gone): any
+    # worker finishes them from the record.
+    outputs = await _ids(
+        factory,
+        select(NotebookSession.id)
+        .where(
+            NotebookSession.session_type.in_(INTERACTIVE_SESSION_TYPES),
+            func.jsonb_typeof(NotebookSession.provider_metadata["lifecycle"]["outputs_pending"]) == "object",
+        )
+        .order_by(NotebookSession.id)
+        .limit(CLEANUP_BATCH),
+    )
+    for session_id in outputs:
+        try:
+            async with factory() as db:
+                ns = await _load(db, session_id)
+                pending = ((ns.provider_metadata or {}).get("lifecycle") or {}).get("outputs_pending") if ns else None
+                if ns is not None and isinstance(pending, dict):
+                    from app.services.notebook_service import NotebookService
+
+                    await NotebookService.finish_outputs(
+                        db, ns, list(pending.get("files") or []), working_bucket=pending.get("working_bucket") or ""
+                    )
+                    await db.commit()
+                    counts["cleaned"] += 1
+        except Exception:
+            counts["errors"] += 1
+            logger.exception("Finishing notebook session %s's outputs failed", session_id)
     try:
         await report_unrecorded_resources(factory)
     except Exception:

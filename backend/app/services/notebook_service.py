@@ -363,12 +363,49 @@ class NotebookService:
             session_id_arg=session_id_arg,
         )
 
-        # Register output files (ADR-040)
-        output_files = terminate_result.output_files
-        if output_files:
-            try:
-                from app.services.session_output_service import SessionOutputService
+        gcs_output_prefix = terminate_result.output_prefix
+        if gcs_output_prefix:
+            notebook_session.gcs_output_prefix = gcs_output_prefix
 
+        output_files = [
+            {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
+            for o in terminate_result.output_files
+        ]
+        if output_files:
+            await NotebookService.finish_outputs(session, notebook_session, output_files, working_bucket=working_bucket)
+
+        return terminate_result
+
+    @staticmethod
+    async def finish_outputs(
+        session: AsyncSession, notebook_session: NotebookSession, output_files: list[dict], *, working_bucket: str
+    ) -> bool:
+        """Register a saved session's outputs (ADR-040) and move them to the results store.
+
+        The saved files are recorded first (``lifecycle.outputs_pending``, in the caller's transaction,
+        with the release that may already have removed the Pod), so a failure, or a crash, leaves any
+        worker able to finish without the Pod (``notebook_lifecycle`` retries it). Registration is by
+        exact path, so a retry never duplicates; a partial move keeps the working prefix and the pending
+        record until every File has moved. Returns True once nothing is left to do.
+        """
+        from app.adapters.session_status import transition_in
+        from app.services.session_output_service import SessionOutputService
+
+        pending = {
+            "files": output_files,
+            "working_bucket": working_bucket,
+            "at": datetime.now(timezone.utc).isoformat(),
+        }
+        await transition_in(
+            session,
+            organization_id=notebook_session.organization_id,
+            session_id=notebook_session.id,
+            expected_statuses=None,
+            expected_job_ref=notebook_session.compute_job_ref,
+            lifecycle={"outputs_pending": pending},
+        )
+        try:
+            async with session.begin_nested():
                 await SessionOutputService.register_outputs(
                     session,
                     session_id=notebook_session.id,
@@ -376,26 +413,17 @@ class NotebookService:
                     project_id=notebook_session.project_id,
                     experiment_id=notebook_session.experiment_id,
                     user_id=notebook_session.user_id,
-                    gcs_files=[
-                        {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
-                        for o in output_files
-                    ],
+                    gcs_files=output_files,
                 )
-            except Exception as e:
-                logger.warning("Output registration failed for session %d: %s", notebook_session.id, e)
+        except Exception as e:
+            logger.warning("Output registration failed for session %d (retried): %s", notebook_session.id, e)
+            return False
 
-        gcs_output_prefix = terminate_result.output_prefix
-        if gcs_output_prefix:
-            notebook_session.gcs_output_prefix = gcs_output_prefix
-
-        # Move outputs from working to results bucket (ADR-040: two-phase)
-        if working_bucket and output_files:
-            try:
-                results_bucket_value = await PlatformConfigService.get(session, "results_bucket_name")
-                results_bucket = (results_bucket_value or "").strip() if results_bucket_value is not None else ""
-                if results_bucket and results_bucket != "null":
-                    from app.services.session_output_service import SessionOutputService
-
+        if working_bucket:
+            results_bucket_value = await PlatformConfigService.get(session, "results_bucket_name")
+            results_bucket = (results_bucket_value or "").strip() if results_bucket_value is not None else ""
+            if results_bucket and results_bucket != "null":
+                try:
                     final_prefix = await SessionOutputService.move_outputs_to_results_bucket(
                         session,
                         session_id=notebook_session.id,
@@ -403,11 +431,24 @@ class NotebookService:
                         results_bucket=results_bucket,
                         organization_id=notebook_session.organization_id,
                     )
-                    notebook_session.gcs_output_prefix = final_prefix
-            except Exception as e:
-                logger.warning("Failed to move outputs to results bucket for session %d: %s", notebook_session.id, e)
-
-        return terminate_result
+                except Exception as e:
+                    logger.warning(
+                        "Not every output of session %d moved to the results store yet (retried): %s",
+                        notebook_session.id,
+                        e,
+                    )
+                    return False
+                notebook_session.gcs_output_prefix = final_prefix
+        await session.flush()
+        await transition_in(
+            session,
+            organization_id=notebook_session.organization_id,
+            session_id=notebook_session.id,
+            expected_statuses=None,
+            expected_job_ref=notebook_session.compute_job_ref,
+            lifecycle={"outputs_pending": None},
+        )
+        return True
 
     @staticmethod
     async def list_sessions(
