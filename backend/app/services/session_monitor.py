@@ -89,7 +89,9 @@ class SessionMonitorService:
             # cluster instance, Pod UID) through its owner, never the interactive stop.
             from app.services.notebook_execution_service import NotebookExecutionService
 
-            await NotebookExecutionService.stop_idle(session, ns)
+            if not await NotebookExecutionService.stop_idle(session, ns):
+                # Another worker holds the run, or it already finished: nothing was stopped, nothing is announced.
+                return
         else:
             # The same save, registration and release as Stop (never a bare terminate).
             await NotebookService.terminate_and_save_outputs(

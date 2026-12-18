@@ -215,14 +215,22 @@ class NotebookExecutionService:
         except Exception as e:
             from app.adapters.failure_classification import classify_gce_vm_failure
 
-            cs.status = "failed"
             reason, msg = classify_gce_vm_failure(str(e))
-            cs.failure_reason = reason
-            cs.failure_message = msg
-            cs.stopped_at = _now()
             logger.error("Headless notebook launch failed for session %s: %s", cs.id, e)
-            # The reply may have been lost after the Pod was created: release whatever is this run's.
-            await NotebookExecutionService._terminate(session, cs, ran=False)
+            # The reply may have been lost after the Pod was created (and the run may already have
+            # executed): never delete anything here. The run's own Pod is looked for; an existing one is
+            # adopted and saved like any other, a confirmed absence fails the run, and an unreadable
+            # answer leaves it pending for the start deadline (``poll_execution``).
+            cs.provider_metadata = {
+                **(cs.provider_metadata or {}),
+                "lifecycle": {
+                    **_lifecycle(cs),
+                    "launch": "unknown",
+                    "launch_error": {"reason": reason, "message": msg},
+                },
+            }
+            await session.flush()
+            await NotebookExecutionService._resolve_unrecorded_launch(session, cs, adapter, final=False)
 
         await session.flush()
         await log_action(
@@ -282,46 +290,12 @@ class NotebookExecutionService:
         if cs.status == "pending" and not cs.compute_job_ref:
             if now - started < HEADLESS_START_DEADLINE:
                 return cs
-            # The launch outcome was never recorded (a crash after the Pod was created, or before): look
-            # for the run's own Pod before concluding anything. One that exists is adopted and observed
-            # (its results are saved as on any ending); only a confirmed absence fails the run unsaved.
-            status = await adapter.get_session_status(
-                str(cs.id), pod_name="", namespace=cs.provider_namespace or "bioaf-notebooks", workload=_workload(cs)
-            )
-            pod_state = (status.provider_details or {}).get("pod_state")
-            adopted = (status.provider_details or {}).get("pod_name")
-            if pod_state == "absent":
-                await NotebookExecutionService._fail(
-                    session,
-                    cs,
-                    "the notebook execution did not start (its launch outcome was never recorded)",
-                    ran=False,
-                )
+            # The launch outcome was never recorded (a crash after the Pod was created, or before).
+            status = await NotebookExecutionService._resolve_unrecorded_launch(session, cs, adapter, final=True)
+            if status is None:
                 return cs
-            if pod_state == "foreign" or status.status == ServiceState.UNKNOWN or not adopted:
-                # Unreadable, or not provably this run's: nothing is deleted; observed again later, until the
-                # run deadline, when it fails and whatever is provably its own is saved and released.
-                if now - started >= HEADLESS_RUN_DEADLINE:
-                    await NotebookExecutionService._fail(
-                        session, cs, "the notebook execution's Pod could not be confirmed", ran=True
-                    )
-                return cs
-            cs.compute_job_ref = adopted
-            cs.k8s_pod_name = adopted
-            cs.provider_metadata = {
-                **(cs.provider_metadata or {}),
-                "pod_name": adopted,
-                "lifecycle": {**_lifecycle(cs), "launch": "adopted"},
-            }
-            cs.status = "running"
-            await session.flush()
         else:
-            status = await adapter.get_session_status(
-                str(cs.id),
-                pod_name=cs.compute_job_ref or "",
-                namespace=cs.provider_namespace or "bioaf-notebooks",
-                workload=_workload(cs),
-            )
+            status = await _status(adapter, cs)
         state = status.status
         if state in (ServiceState.RUNNING, ServiceState.STARTING, ServiceState.UNKNOWN):
             if now - started >= HEADLESS_RUN_DEADLINE:
@@ -341,7 +315,53 @@ class NotebookExecutionService:
         return cs
 
     @staticmethod
-    async def stop_idle(session: AsyncSession, cs: ComputeSession) -> None:
+    async def _resolve_unrecorded_launch(session: AsyncSession, cs: ComputeSession, adapter, *, final: bool):
+        """A launch whose outcome is unknown: look for the run's own Pod before concluding anything.
+
+        An existing Pod that is provably this run's is adopted (``launch: adopted``, running) and its status
+        returned for the caller to act on; its results are then saved like any other ending. Only a confirmed
+        absence fails the run, and nothing is deleted then (nothing exists). An unreadable or foreign answer
+        deletes nothing and returns None: the run stays pending, and fails at the run deadline (``final``)
+        through the verified save-and-release path.
+        """
+        status = await _status(adapter, cs)
+        details = status.provider_details or {}
+        pod_state, adopted = details.get("pod_state"), details.get("pod_name")
+        if pod_state == "absent":
+            failure = _lifecycle(cs).get("launch_error") or {}
+            cs.status = "failed"
+            cs.failure_reason = failure.get("reason") or cs.failure_reason
+            cs.failure_message = failure.get("message") or (
+                "the notebook execution did not start (its launch outcome was never recorded)"
+            )
+            cs.stopped_at = _now()
+            _record_cleanup(cs, "complete", save_outputs=False)
+            await session.flush()
+            return None
+        if (
+            pod_state in ("foreign", "cluster_changed", "cluster_unknown")
+            or status.status == ServiceState.UNKNOWN
+            or not adopted
+        ):
+            started = cs.started_at or _now()
+            if final and _now() - started >= HEADLESS_RUN_DEADLINE:
+                await NotebookExecutionService._fail(
+                    session, cs, "the notebook execution's Pod could not be confirmed", ran=True
+                )
+            return None
+        cs.compute_job_ref = adopted
+        cs.k8s_pod_name = adopted
+        cs.provider_metadata = {
+            **(cs.provider_metadata or {}),
+            "pod_name": adopted,
+            "lifecycle": {**_lifecycle(cs), "launch": "adopted"},
+        }
+        cs.status = "running"
+        await session.flush()
+        return status
+
+    @staticmethod
+    async def stop_idle(session: AsyncSession, cs: ComputeSession) -> bool:
         """Stop a headless run that hit the idle timeout: save, register and release under its identity.
 
         The run's own path (organization, cluster instance and Pod UID; the saved-files inventory before
@@ -354,16 +374,16 @@ class NotebookExecutionService:
             select(ComputeSession.id).where(ComputeSession.id == cs.id).with_for_update(skip_locked=True)
         )
         if held is None:
-            return
+            return False
         await session.refresh(cs)
         if cs.status not in ("pending", "running"):
-            return
+            return False
         cs.status = "stopped"
         cs.stopped_at = _now()
         await session.flush()
         result = await NotebookExecutionService._terminate(session, cs, ran=True)
         if not NotebookExecutionService._results_saved(result):
-            return
+            return True
         files = [
             {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes} for o in result.output_files
         ]
@@ -375,6 +395,7 @@ class NotebookExecutionService:
             await NotebookService.finish_outputs(
                 session, cs, files, working_bucket=await NotebookExecutionService._working_bucket(session)
             )
+        return True
 
     @staticmethod
     async def _fail(session: AsyncSession, cs: ComputeSession, message: str, *, ran: bool) -> None:
@@ -550,6 +571,11 @@ class NotebookExecutionService:
                         )
                         if held is None:
                             continue  # another worker is settling it
+                        # Decided from the locked row: a copy read before the lock may predate another
+                        # worker's settlement (its confirmed inventory, its release).
+                        await db.refresh(cs)
+                        if cs.status not in ("failed", "completed", "stopped"):
+                            continue
                         pending_outputs = _lifecycle(cs).get("outputs_pending")
                         if isinstance(pending_outputs, dict) and cs.status != "failed":
                             # A finished run's confirmed results not yet registered or moved (an idle stop):
@@ -612,6 +638,17 @@ class NotebookExecutionService:
         cs.status = "completed"
         cs.stopped_at = _now()
         await session.flush()
+
+
+async def _status(adapter, cs: ComputeSession):
+    """The run's status, read only from its own Pod (its type, labels, organization, UID and cluster)."""
+    return await adapter.get_session_status(
+        str(cs.id),
+        pod_name=cs.compute_job_ref or "",
+        namespace=cs.provider_namespace or "bioaf-notebooks",
+        session_type=HEADLESS_SESSION_TYPE,
+        workload=_workload(cs),
+    )
 
 
 def _workload(cs: ComputeSession):

@@ -125,11 +125,16 @@ async def test_the_session_and_caller_link_are_committed_before_the_launch(sessi
 
 @pytest.mark.asyncio
 async def test_a_launch_that_raises_releases_what_it_may_have_created(session, admin_user, monkeypatch):
+    """Sixth review: never a terminate here (a lost reply may hide an executed Pod). A confirmed absence
+    fails the run; the existing-Pod and unreadable cases are covered through the real adapter below."""
     adapter = _adapter(launch_error=TimeoutError("launch reply lost"))
+    adapter.get_session_status = AsyncMock(
+        return_value=SessionStatus(session_id="s", status=ServiceState.UNKNOWN, provider_details={"pod_state": "absent"})
+    )
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     assert cs.status == "failed"
-    call = adapter.terminate_session.await_args
-    assert call.args[0] == str(cs.id) and call.kwargs["ran"] is False
+    adapter.terminate_session.assert_not_awaited()
+    assert adapter.get_session_status.await_args.kwargs["session_type"] == "headless"
 
 
 @pytest.mark.asyncio
@@ -149,7 +154,7 @@ async def test_a_launch_outcome_never_recorded_fails_after_the_startup_deadline(
     cs = await _poll(session, cs, adapter)
     assert cs.status == "failed"
     assert "did not start" in cs.failure_message
-    assert adapter.terminate_session.await_args.args[0] == str(cs.id)
+    adapter.terminate_session.assert_not_awaited()  # nothing exists to release (sixth review)
 
 
 @pytest.mark.asyncio
@@ -706,7 +711,7 @@ async def test_a_lost_launch_outcome_with_no_pod_fails_without_a_save(session, a
     )
     cs = await _poll(session, cs, gone)
     assert cs.status == "failed"
-    assert gone.terminate_session.await_args.kwargs["ran"] is False
+    gone.terminate_session.assert_not_awaited()  # confirmed absent: nothing to save or delete
 
 
 @pytest.mark.parametrize("stale", ["idle monitor", "deadline"])
@@ -740,3 +745,232 @@ async def test_a_stale_worker_never_overwrites_a_completed_run(session, admin_us
         late.terminate_session.assert_not_awaited()
     async with factory() as db:
         assert (await db.get(ComputeSession, cs.id)).status == "completed"
+
+
+# -- sixth review: through the real Kubernetes adapter (only the cluster API and storage are faked) -------
+
+
+def _executed_pod(session_id, user_id, org_id, *, uid="pod-uid-1", exit_code=0):
+    """A headless run's Pod, as the launch labels it, whose notebook container has exited."""
+    from tests.support.notebook_k8s_fakes import notebook_pod
+
+    pod = notebook_pod(
+        session_id,
+        user_id,
+        "headless",
+        uid=uid,
+        notebook="terminated",
+        labels={
+            "bioaf.io/session": str(session_id),
+            "bioaf.io/user": str(user_id),
+            "bioaf.io/type": "headless",
+            "bioaf.io/organization": str(org_id),
+        },
+    )
+    pod.status.container_statuses[0].state.terminated.exit_code = exit_code
+    return pod
+
+
+def _real(k8s, core):
+    """The real adapter against ``core``; returns the exec log (commands, in order, with deletes)."""
+    from app.adapters.notebooks.kubernetes import EXIT_MARKER
+
+    k8s._get_k8s_core_client = lambda: core
+    log: list[str] = []
+
+    def stream(fn, **kw):
+        log.append("exec " + " ".join(kw.get("command") or []))
+        return f"ok\n{EXIT_MARKER}0\n"
+
+    original = core.delete_namespaced_pod
+
+    def delete(name, namespace, body=None, **kw):
+        log.append(f"delete {name}")
+        return original(name, namespace, body, **kw)
+
+    core.delete_namespaced_pod = delete
+    return log, stream
+
+
+async def _poll_real(session, cs, k8s, core):
+    from tests.test_notebook_terminate_safety import _storage
+
+    log, stream = _real(k8s, core)
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=k8s),
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+    ):
+        cs = await NotebookExecutionService.poll_execution(session, cs)
+    return cs, log
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_lost_launch_outcome_is_adopted_and_saved(session, admin_user, monkeypatch, k8s):
+    """Sixth review: without the session type the adapter read /pods/, took the 404 as absence and
+    the run's correctly named Pod was then deleted unsaved."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    cs.compute_job_ref = None
+    cs.status = "pending"
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    cs.provider_metadata = {"lifecycle": {"launch": "pending"}}
+    await session.commit()
+    core = FakeCore(pods=[_executed_pod(cs.id, admin_user.id, admin_user.organization_id)])
+    core.delete_is_immediate = True
+    cs, log = await _poll_real(session, cs, k8s, core)
+    deletes = [i for i, line in enumerate(log) if line.startswith("delete")]
+    execs = [i for i, line in enumerate(log) if line.startswith("exec")]
+    assert execs, log
+    assert not deletes or min(deletes) > max(execs), log  # saved before anything is deleted
+    assert cs.compute_job_ref == f"bioaf-notebook-{cs.id}"
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_lost_launch_reply_never_deletes_the_run_unsaved(session, admin_user, monkeypatch, k8s):
+    """Sixth review: the Pod was created, the reply was lost and the first read failed: the exception
+    handler terminated with ran=False and deleted an executed Pod with no save."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    core = FakeCore(errors={})
+    log, stream = _real(k8s, core)
+    holder = {}
+
+    async def launch(spec):
+        core.pods[f"bioaf-notebook-{spec['session_id']}"] = _executed_pod(
+            spec["session_id"], admin_user.id, admin_user.organization_id
+        )
+        holder["name"] = f"bioaf-notebook-{spec['session_id']}"
+        core.errors[("read", "pod", holder["name"])] = 503  # the first verification read fails too
+        raise TimeoutError("the create was sent; its reply was lost")
+
+    k8s.launch_session = launch
+    from tests.test_notebook_terminate_safety import _storage
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        cs = await _launch(session, admin_user, monkeypatch, k8s)
+    assert holder["name"] in core.pods, log  # never deleted unsaved
+    assert cs.status == "pending"  # undecided until its Pod is read
+    assert not any(line.startswith("delete") for line in log)
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_status_read_through_another_cluster_decides_nothing(
+    session, admin_user, monkeypatch, k8s
+):
+    """Sixth review: the cached client still targeted the old cluster, whose failed Pod (no recorded
+    UID to tell them apart) ended the healthy run on the current cluster."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": {"cluster_instance": "current"}}
+    cs.compute_job_ref = f"bioaf-notebook-{cs.id}"
+    await session.commit()
+    old_cluster = FakeCore(pods=[_executed_pod(cs.id, admin_user.id, admin_user.organization_id, exit_code=1)])
+    k8s._gke.client_instance = lambda: "old"
+
+    async def no_refresh():
+        return None
+
+    k8s._get_api_client_async = no_refresh
+    cs, log = await _poll_real(session, cs, k8s, old_cluster)
+    assert cs.status == "running"
+    assert log == []
+
+
+@pytest.mark.asyncio
+async def test_two_overlapping_terminal_reconciliations_keep_the_inventory(
+    session, admin_user, monkeypatch, db_engine
+):
+    """Sixth review: the terminal path decided from a copy read before its lock; a second worker saved
+    again, erased the confirmed inventory and recorded the work as lost."""
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs.status = "stopped"
+    cs.provider_metadata = {
+        **(cs.provider_metadata or {}),
+        "lifecycle": {"cleanup": {"state": "pending", "save_outputs": True}},
+    }
+    await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    gone = _adapter()
+
+    async def terminate(session_id, **kwargs):
+        # As the adapter reports it: the Pod is gone, which is a loss only when a save was attempted.
+        details = {"saved": True, "release": {"pod": {"state": "absent"}, "service": {"state": "absent"}}}
+        if kwargs.get("ran"):
+            details["pod_gone_before_save"] = True
+        return TerminationResult(provider_details=details)
+
+    gone.terminate_session = AsyncMock(side_effect=terminate)
+    # Worker B read the run before worker A settled it; A's save is confirmed and its files recorded.
+    import contextlib
+
+    stale_db = factory()
+    await stale_db.get(ComputeSession, cs.id)  # B's copy, in B's identity map
+    async with factory() as db:
+        row = await db.get(ComputeSession, cs.id)
+        lifecycle = {
+            "cleanup": {"state": "pending", "save_outputs": False},
+            "outputs_pending": {"files": [{"filename": "deg.csv", "gcs_uri": "gs://w/x", "size_bytes": 3}]},
+        }
+        row.provider_metadata = {**(row.provider_metadata or {}), "lifecycle": lifecycle}
+        await db.commit()
+    calls = {"n": 0}
+
+    def worker_b():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return factory()  # the selection
+
+        @contextlib.asynccontextmanager
+        async def item():
+            yield stale_db  # B's item step, holding its stale copy
+
+        return item()
+
+    from app.services.session_output_service import SessionOutputService
+
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=gone),
+        patch.object(SessionOutputService, "register_outputs", AsyncMock(return_value=1)),
+    ):
+        await NotebookExecutionService.reconcile_pending(worker_b)
+    await stale_db.close()
+    if gone.terminate_session.await_args is not None:
+        assert gone.terminate_session.await_args.kwargs["ran"] is False  # never a second save
+    async with factory() as db:
+        row = await db.get(ComputeSession, cs.id)
+        assert "work_lost" not in (nes._lifecycle(row).get("cleanup") or {})
+
+
+@pytest.mark.asyncio
+async def test_an_idle_stop_that_was_skipped_is_never_announced(session, admin_user, monkeypatch, db_engine):
+    """Sixth review: the run another worker held was announced as stopped while it kept running."""
+    from sqlalchemy import select
+
+    from app.services import session_monitor
+    from app.services.session_monitor import SessionMonitorService
+
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    announced = MagicMock()
+    monkeypatch.setattr(session_monitor, "defer_event", announced)
+    async with factory() as holder:
+        await holder.execute(select(ComputeSession.id).where(ComputeSession.id == cs.id).with_for_update())
+        async with factory() as db:
+            row = await db.get(ComputeSession, cs.id)
+            with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+                await SessionMonitorService._terminate_idle_session(db, row)
+            await db.commit()
+        await holder.rollback()
+    announced.assert_not_called()
+    async with factory() as db:
+        assert (await db.get(ComputeSession, cs.id)).status == "running"

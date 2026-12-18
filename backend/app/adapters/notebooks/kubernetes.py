@@ -2052,6 +2052,17 @@ class KubernetesNotebookProvider(NotebookProvider):
         URL so callers read access_url off the normalized SessionStatus rather
         than reaching into the K8s client themselves.
         """
+        if session_type == "headless" and workload is not None and workload.cluster_instance:
+            # Read only the run's recorded cluster: the cached client may still target another one,
+            # whose namesake Pod must never decide this run's state.
+            try:
+                await self._get_api_client_async()
+                current = self._gke.client_instance()
+            except Exception:
+                current = None
+            if current != workload.cluster_instance:
+                state = "cluster_unknown" if current is None else "cluster_changed"
+                return {"session_id": session_id, "status": "unknown", "pod_name": pod_name, "pod_state": state}
         core_client = await k8s_call(self._get_k8s_core_client)
         if session_type in INTERACTIVE_SESSION_TYPES:
             return await asyncio.to_thread(
