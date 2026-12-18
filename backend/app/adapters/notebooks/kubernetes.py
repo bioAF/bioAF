@@ -1604,9 +1604,18 @@ class KubernetesNotebookProvider(NotebookProvider):
         from app.adapters.notebooks.lifecycle import pod_ownership, pod_ownership_uid
 
         pod_gone_before_save = False
-        if workload is not None and workload.cluster_instance:
+        # One client for the whole call: refreshed first, checked against the recorded instance, and that
+        # instance pinned into the workload, so the ownership read, every command and the delete all go
+        # to the same cluster. A refresh later in the call (the release) is refused if it changed.
+        # (The bare legacy path, which names no owner and verifies nothing, is unchanged.)
+        expected_instance = (workload.cluster_instance if workload is not None else None) or cluster_instance
+        pinned_instance = expected_instance
+        if workload is not None or user_id is not None or expected_instance:
             await self._get_api_client_async()
-            self._require_instance(workload.cluster_instance)
+            self._require_instance(expected_instance)
+            pinned_instance = expected_instance or self._gke.client_instance()
+        if workload is not None and not workload.cluster_instance and pinned_instance:
+            workload = workload.model_copy(update={"cluster_instance": pinned_instance})
         if session_type == "headless":
             # A background execution never writes the user's interactive home, whatever the caller
             # passes; its results are /outputs and its executed notebook. Addressed by numeric id.
@@ -1627,10 +1636,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 organization_id=organization_id,
                 namespace=namespace,
                 pod_name=pod_name,
-            ).model_copy(update={"cluster_instance": cluster_instance, "pod_uid": pod_uid})
-            if cluster_instance:
-                await self._get_api_client_async()
-                self._require_instance(cluster_instance)
+            ).model_copy(update={"cluster_instance": pinned_instance, "pod_uid": pod_uid})
         if workload is not None:
             # Live ownership before the first command runs in the pod, not only before the delete.
             ownership, live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)

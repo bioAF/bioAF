@@ -475,3 +475,53 @@ async def test_headless_reconciliation_rotates_through_every_unfinished_run(
                 rows = [await db.get(ComputeSession, i) for i in ids]
                 seen_ids = [r.id for r in rows if nes._lifecycle(r).get("observed_at")]
     assert sorted(seen_ids) == sorted(ids)
+
+
+# -- fourth review --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("recorded", ["new-instance", None], ids=["instance recorded", "none recorded"])
+@pytest.mark.asyncio
+async def test_a_client_refresh_never_splits_the_ownership_check_from_the_delete(k8s, recorded):
+    """Fourth review: ownership read through the pre-refresh client (no Pod there), delete through the new one."""
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+
+    old_core = FakeCore()  # the cluster the cached client targeted before the refresh: no such Pod
+    new_core = FakeCore(pods=[notebook_pod(55, 7, "headless")])
+    new_core.delete_is_immediate = True
+    current = {"core": old_core, "instance": "old-instance"}
+
+    async def refresh():
+        current.update(core=new_core, instance="new-instance")
+
+    k8s._get_api_client_async = refresh
+    k8s._gke.client_instance = lambda: current["instance"]
+    from app.adapters.notebooks.kubernetes import EXIT_MARKER
+    from tests.test_notebook_terminate_safety import _storage
+
+    k8s._get_k8s_core_client = lambda: current["core"]
+    execs = []
+
+    def stream(fn, **kw):
+        execs.append(" ".join(kw.get("command") or []))
+        return f"ok\n{EXIT_MARKER}0\n"
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        try:
+            await k8s.terminate_session(
+                "55",
+                pod_name="bioaf-notebook-55",
+                namespace="bioaf-notebooks",
+                working_bucket="bioaf-working",
+                session_type="headless",
+                user_id=7,
+                ran=True,
+                cluster_instance=recorded,
+            )
+        except Exception:
+            pass
+    if "bioaf-notebook-55" not in new_core.pods:
+        assert execs, "the run's Pod was deleted without a single save command"
