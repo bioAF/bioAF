@@ -161,12 +161,18 @@ class NotebookExecutionService:
                 )
             spec["input_files"] = input_files_spec
 
-        cs.provider_metadata = {"lifecycle": {"reserved_at": _now().isoformat(), "launch": "pending"}}
+        adapter = get_notebook_adapter()
+        lifecycle: dict = {"reserved_at": _now().isoformat(), "launch": "pending"}
+        instance = await _cluster_instance(adapter)
+        if instance:
+            # The run is bound to this cluster instance: cleanup never acts through a replacement.
+            lifecycle["cluster_instance"] = instance
+            spec["cluster_instance"] = instance
+        cs.provider_metadata = {"lifecycle": lifecycle}
         if on_reserved is not None:
             await on_reserved(cs)
         await session.commit()
 
-        adapter = get_notebook_adapter()
         try:
             result = await adapter.launch_session(spec)
             cs.compute_job_ref = result.provider_details.get("pod_name")
@@ -288,9 +294,10 @@ class NotebookExecutionService:
     async def _terminate(session: AsyncSession, cs: ComputeSession, *, ran: bool):
         """Save (when it ran) and release this run's Pod, addressed by its numeric session ID.
 
-        The adapter verifies the Pod is this run's before any exec or delete. A headless run never
-        writes the interactive home (no home prefix is passed). The outcome is recorded; a save or
-        release that could not be confirmed stays pending for ``reconcile_pending``.
+        The adapter verifies the Pod is this run's (its labels, organization included) before any exec or
+        delete. A headless run never writes the interactive home (no home prefix is passed). Only a
+        positive ``saved`` counts as saved; release is tracked on its own. Anything unconfirmed stays
+        pending for ``reconcile_pending``. Returns the result, or None when the call failed.
         """
         adapter = get_notebook_adapter()
         try:
@@ -302,6 +309,8 @@ class NotebookExecutionService:
                 working_bucket=await NotebookExecutionService._working_bucket(session),
                 session_type=HEADLESS_SESSION_TYPE,
                 user_id=cs.user_id,
+                organization_id=cs.organization_id,
+                cluster_instance=_lifecycle(cs).get("cluster_instance"),
                 ran=ran,
             )
         except Exception as exc:
@@ -311,15 +320,23 @@ class NotebookExecutionService:
             return None
         details = result.provider_details or {}
         release = details.get("release") or {}
-        released = all((release.get(k) or {}).get("state", "absent") in ("absent",) for k in ("pod", "service"))
-        if details.get("save_failed"):
+        released = bool(release) and all((release.get(k) or {}).get("state") == "absent" for k in ("pod", "service"))
+        saved = details.get("saved") is True or not ran
+        if details.get("pod_gone_before_save"):
+            # The Pod, the only copy of its unsaved results, is gone: nothing more can be saved.
+            _record_cleanup(cs, "complete" if released else "pending", save_outputs=False)
+            _lifecycle_set(cs, "work_lost", "the pod was gone before its results were saved")
+        elif not saved:
             _record_cleanup(cs, "pending", save_outputs=True)
-        elif not released:
-            _record_cleanup(cs, "pending", save_outputs=False)
         else:
-            _record_cleanup(cs, "complete", save_outputs=False)
+            _record_cleanup(cs, "complete" if released else "pending", save_outputs=False)
         await session.flush()
         return result
+
+    @staticmethod
+    def _results_saved(result) -> bool:
+        details = (result.provider_details or {}) if result is not None else {}
+        return details.get("saved") is True and not details.get("pod_gone_before_save")
 
     @staticmethod
     async def reconcile_pending(session_factory, *, limit: int = 20) -> int:
@@ -338,7 +355,9 @@ class NotebookExecutionService:
                         select(ComputeSession.id)
                         .where(
                             ComputeSession.session_type == HEADLESS_SESSION_TYPE,
-                            ComputeSession.status.in_(("failed", "completed", "stopped")),
+                            # A run whose save failed stays running; it is retried here too, so the
+                            # work does not depend on its caller still polling.
+                            ComputeSession.status.in_(("running", "failed", "completed", "stopped")),
                             state == "pending",
                         )
                         .order_by(ComputeSession.id)
@@ -355,8 +374,12 @@ class NotebookExecutionService:
                     cs = await db.get(ComputeSession, session_id)
                     if cs is None:
                         continue
-                    owed = ((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")) is True
-                    await NotebookExecutionService._terminate(db, cs, ran=owed)
+                    if cs.status == "running":
+                        # Same path as the caller's poll: observe, then finalize or fail.
+                        await NotebookExecutionService.poll_execution(db, cs)
+                    else:
+                        owed = ((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")) is True
+                        await NotebookExecutionService._terminate(db, cs, ran=owed)
                     await db.commit()
                     if (_lifecycle(cs).get("cleanup") or {}).get("state") == "complete":
                         settled += 1
@@ -370,8 +393,15 @@ class NotebookExecutionService:
 
         working_bucket = await NotebookExecutionService._working_bucket(session)
         terminate_result = await NotebookExecutionService._terminate(session, cs, ran=True)
-        if terminate_result is None or (terminate_result.provider_details or {}).get("save_failed"):
-            # The results are not saved yet: the Pod is kept and the run stays running for a retry.
+        if terminate_result is not None and (terminate_result.provider_details or {}).get("pod_gone_before_save"):
+            # Finished, but its results went with the Pod: a failure, so the caller's fallback applies.
+            cs.status = "failed"
+            cs.failure_message = "the notebook finished but its results were lost before they were saved"
+            cs.stopped_at = _now()
+            await session.flush()
+            return
+        if not NotebookExecutionService._results_saved(terminate_result):
+            # The results are not confirmed saved: the Pod is kept and the run stays running for a retry.
             cs.status = "running"
             await session.flush()
             return
@@ -419,3 +449,25 @@ def _record_cleanup(cs: ComputeSession, state: str, *, save_outputs: bool) -> No
     lifecycle = _lifecycle(cs)
     lifecycle["cleanup"] = {"state": state, "save_outputs": save_outputs, "updated_at": _now().isoformat()}
     cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": lifecycle}
+
+
+def _lifecycle_set(cs: ComputeSession, key: str, value) -> None:
+    lifecycle = _lifecycle(cs)
+    cleanup = dict(lifecycle.get("cleanup") or {})
+    cleanup[key] = value
+    lifecycle["cleanup"] = cleanup
+    cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": lifecycle}
+
+
+async def _cluster_instance(adapter) -> str | None:
+    """The cluster instance the adapter's client targets, when the adapter can tell (None otherwise)."""
+    import inspect
+
+    read = getattr(type(adapter), "workload_cluster_instance", None)
+    if read is None or not inspect.iscoroutinefunction(read):
+        return None
+    try:
+        value = await adapter.workload_cluster_instance()
+    except Exception:
+        return None
+    return value if isinstance(value, str) else None

@@ -1,0 +1,305 @@
+"""Independent review regressions for the interactive lifecycle (step 10 review at bf6c56d3a).
+
+Adversarial scheduling and data-integrity cases an independent review reproduced: a late deploy reply,
+a reconciler that ran first, repeated legacy Unpublish, headless recovery after the caller stops, a lost
+headless Pod, deleted Files offered for publishing, publication without version evidence, an executed
+notebook standing in for a scientific result, a missing working bucket, teardown against a mismatched
+record, and a headless round trip through the production manifest labels on both storage providers.
+They use test schemas, simulated storage and the project's Kubernetes fakes.
+"""
+
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from app.adapters.models import (
+    ServiceState,
+    SessionInfo,
+    TerminationResult,
+    ViewerObservation,
+)
+from app.adapters.storage.gcs import GcsStorageProvider
+from app.adapters.storage.s3 import S3StorageProvider
+from app.models.cellxgene_publication import CellxgenePublication
+from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
+from app.models.file import File
+from app.models.notebook_session_file import NotebookSessionFile
+from app.services import notebook_execution_service as nes
+from app.services.cellxgene_service import (
+    CellxgeneService,
+    ViewerListenerCleanupIncomplete,
+)
+from app.services.file_service import FileService
+from app.services.notebook_execution_service import NotebookExecutionService
+from app.services.validation_driver_service import ValidationDriverService
+from sqlalchemy.ext.asyncio import async_sessionmaker
+from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+from tests.support.object_store import recording_store
+from tests.test_cellxgene_lifecycle import _pass, _publish, _state
+from tests.test_cellxgene_lifecycle import world as world
+from tests.test_headless_lifecycle import _adapter, _launch, _poll
+from tests.test_notebook_save_integrity import _owned
+from tests.test_notebook_save_integrity import adapter as adapter
+from tests.test_notebook_terminate_safety import POD, _shell_output, _storage
+from tests.test_teardown_viewer_listeners import FakeCluster, _run, _svc
+
+pytestmark = pytest.mark.asyncio
+
+
+async def test_late_deploy_reply_preserves_file_deletion(session, world):
+    async def delete_while_deploying(w):
+        async with world["factory"]() as other:
+            store = recording_store()
+            store.put("gs://bioaf-results-test/x/data.h5ad", b"h5")
+            with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+                assert await FileService.delete_file_record(other, world["file"], world["org"], world["user"])
+            await other.commit()
+
+    world["fake"].on_deploy = delete_while_deploying
+    with patch("app.services.cellxgene_service._dataset_version", return_value="version-A"):
+        pub = await _publish(session, world)
+    _, [rec] = await _state(world, pub)
+    initial = rec.state
+    world["fake"].observation = ViewerObservation(phase="ready", address="192.0.2.1")
+    await _pass(world)
+    await _pass(world)
+    _, [rec] = await _state(world, pub)
+    assert (initial, rec.state, len(world["fake"].released)) == (
+        "retained",
+        "retained",
+        0,
+    )
+
+
+async def test_publication_when_reconciler_already_ran(session, world):
+    async def ready_before_deploy_returns(w):
+        world["fake"].observation = ViewerObservation(phase="ready", address="192.0.2.1")
+        await _pass(world)
+
+    world["fake"].on_deploy = ready_before_deploy_returns
+    with patch("app.services.cellxgene_service._dataset_version", return_value="version-A"):
+        pub = await _publish(session, world)
+        await _pass(world)
+        await _pass(world)
+    p, [r] = await _state(world, pub)
+    assert (p.status, r.state, len(world["fake"].released)) == (
+        "published",
+        "serving",
+        0,
+    )
+
+
+async def test_repeat_legacy_unpublish(session, world):
+    pub = CellxgenePublication(
+        organization_id=world["org"],
+        file_id=world["file"],
+        dataset_name="DS",
+        status="published",
+    )
+    session.add(pub)
+    await session.commit()
+    for _ in range(2):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub.id, world["user"])
+        await session.commit()
+    assert pub.status == "unpublished"
+
+
+async def test_headless_save_retry_after_caller_stops(session, admin_user, monkeypatch, db_engine):
+    adapter = _adapter(
+        status=ServiceState.STOPPED,
+        terminate=TerminationResult(provider_details={"save_failed": True}),
+    )
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await _poll(session, cs, adapter)
+    await session.commit()
+    healthy = _adapter(
+        status=ServiceState.STOPPED,
+        terminate=TerminationResult(provider_details={"saved": True}),
+    )
+    with patch.object(nes, "get_notebook_adapter", return_value=healthy):
+        await NotebookExecutionService.reconcile_pending(async_sessionmaker(db_engine, expire_on_commit=False))
+    assert healthy.terminate_session.await_count >= 1, cs.status
+
+
+async def test_lost_pod_is_not_completed(session, admin_user, monkeypatch):
+    adapter = _adapter(
+        status=ServiceState.STOPPED,
+        terminate=TerminationResult(
+            provider_details={
+                "saved": True,
+                "pod_gone_before_save": True,
+                "release": {"pod": {"state": "absent"}, "service": {"state": "absent"}},
+            }
+        ),
+    )
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await _poll(session, cs, adapter)
+    assert cs.status != "completed" or cs.provider_metadata["lifecycle"]["cleanup"].get("work_lost"), (
+        cs.status,
+        cs.provider_metadata,
+    )
+
+
+async def test_deleted_file_missing_from_publishable_files(session, world):
+
+    f = await session.get(File, world["file"])
+    f.deleted_at = datetime.now(timezone.utc)
+    f.storage_deleted = True
+    await session.commit()
+    files = await CellxgeneService.list_publishable_files(session, world["org"])
+    assert f.id not in [file.id for file in files]
+
+
+async def test_no_published_state_without_version_verification(session, world):
+    pub = await _publish(session, world)
+    world["fake"].observation = ViewerObservation(phase="ready", address="192.0.2.1")
+    await _pass(world)
+    p, [r] = await _state(world, pub)
+    assert p.status != "published", (r.dataset_version, p.status)
+
+
+async def test_executed_notebook_alone_does_not_count_as_a_scientific_result(session, admin_user, monkeypatch):
+
+    a = _adapter()
+    cs = await _launch(session, admin_user, monkeypatch, a)
+    f = File(
+        organization_id=admin_user.organization_id,
+        filename="executed.ipynb",
+        storage_uri=f"gs://storage/sessions/{cs.id}/outputs/executed.ipynb",
+        file_type="ipynb",
+    )
+    session.add(f)
+    await session.flush()
+    session.add(NotebookSessionFile(session_id=cs.id, file_id=f.id, access_type="output"))
+    await session.commit()
+    with patch("app.services.validation_driver_service.get_storage_adapter") as get:
+        get.return_value.read_text = AsyncMock(return_value='{"cells": []}')
+        answer = await ValidationDriverService._read_reproduction_output(session, cs)
+    assert answer is None, answer
+
+
+async def test_missing_working_bucket_keeps_owed_pod(adapter):
+    core = _owned()
+    adapter._get_k8s_core_client = lambda: core
+
+    def stream(fn, **kw):
+        return _shell_output(" ".join(kw["command"]), 0)
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        result = await adapter._k8s_terminate_session(
+            session_id=42,
+            pod_name=POD,
+            user_id=7,
+            namespace="bioaf-notebooks",
+            gcs_home_prefix="s3://bioaf-working/notebooks/7/",
+            working_bucket="",
+            session_type="jupyter",
+            ran=True,
+        )
+    assert POD in core.pods and not result.get("saved"), (
+        core.deletes(),
+        result.get("saved"),
+    )
+
+
+async def test_teardown_leaves_mismatched_record_alone(session, admin_user, db_engine):
+
+    r = CellxgeneViewerWorkload(
+        organization_id=admin_user.organization_id,
+        publication_id=7,
+        attempt="a7",
+        cluster_instance="old-cluster",
+        namespace="bioaf-cellxgene",
+        deployment_name="cellxgene-7",
+        service_name="cellxgene-7",
+        service_uid="old-uid",
+        state="serving",
+    )
+    session.add(r)
+    await session.commit()
+    cluster = FakeCluster([[_svc(7, attempt="a7", uid="different-uid")], []])
+    try:
+        await _run(cluster, async_sessionmaker(db_engine, expire_on_commit=False))
+    except ViewerListenerCleanupIncomplete:
+        pass
+    assert not cluster.released, [(w.cluster_instance, w.service_uid) for w in cluster.released]
+
+
+async def test_missing_version_at_publication_readiness(session, world):
+    with patch(
+        "app.services.cellxgene_service._dataset_version",
+        side_effect=["version-A", None],
+    ):
+        pub = await _publish(session, world)
+        world["fake"].observation = ViewerObservation(phase="ready", address="192.0.2.1")
+        await _pass(world)
+    p, [r] = await _state(world, pub)
+    assert p.status != "published", (r.dataset_version, p.status)
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+@pytest.mark.parametrize("provider", [GcsStorageProvider, S3StorageProvider])
+async def test_headless_roundtrip_preserves_org(session, admin_user, monkeypatch, adapter, exit_code, provider):
+
+    async def launch(spec):
+        with patch(
+            "app.adapters.registry.get_storage_adapter",
+            return_value=provider.__new__(provider),
+        ):
+            manifest = adapter._build_pod_manifest(spec)
+        sid = spec["session_id"]
+        pod = notebook_pod(
+            sid,
+            spec["user_id"],
+            "headless",
+            notebook="terminated",
+            labels=manifest["metadata"]["labels"],
+        )
+        pod.status.container_statuses[0].state.terminated.exit_code = exit_code
+        core.pods[pod.metadata.name] = pod
+        return SessionInfo(
+            session_id=str(sid),
+            status=ServiceState.STARTING,
+            provider_details={
+                "pod_name": pod.metadata.name,
+                "namespace": pod.metadata.namespace,
+            },
+        )
+
+    core = FakeCore()
+    core.delete_is_immediate = True
+    adapter._get_k8s_core_client = lambda: core
+    adapter._get_api_client_async = AsyncMock()
+    adapter.launch_session = AsyncMock(side_effect=launch)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    storage = provider.__new__(provider)
+    storage.list_objects = AsyncMock(return_value=[])
+    storage.cli_auth_command = lambda key: ""
+    execs = []
+
+    def stream(fn, **kw):
+        cmd = " ".join(kw["command"])
+        execs.append(cmd)
+        return _shell_output(cmd, 0)
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=storage),
+        patch("kubernetes.stream.stream", side_effect=stream),
+        patch.object(
+            NotebookExecutionService,
+            "_working_bucket",
+            AsyncMock(return_value="bioaf-working"),
+        ),
+    ):
+        await _poll(session, cs, adapter)
+    state = cs.provider_metadata["lifecycle"]["cleanup"]
+    assert execs and not core.pods and state["state"] == "complete", (
+        exit_code,
+        cs.status,
+        state,
+        len(execs),
+        list(core.pods),
+    )

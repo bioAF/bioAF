@@ -196,6 +196,8 @@ async def test_poll_execution_success_registers_outputs_and_completes(session, a
             StoredObject(filename="deg_results.csv", storage_uri="gs://bucket/x/deg_results.csv", size_bytes=10)
         ],
         output_prefix="gs://bucket/x",
+        # Completion needs positive evidence the results were saved (step 10 review).
+        provider_details={"saved": True},
     )
     adapter = _adapter(status=SessionStatus(session_id="s1", status=ServiceState.STOPPED), terminate=term)
     with patch("app.services.notebook_execution_service.get_notebook_adapter", return_value=adapter):

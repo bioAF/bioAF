@@ -176,17 +176,37 @@ async def test_a_save_that_fails_keeps_the_pod_and_is_retried_by_the_periodic_pa
     assert cs.status == "running"  # not completed: the results are not saved yet
     await session.commit()
 
-    # The driver may stop polling (it degraded, or restarted); the periodic pass settles it.
-    cs.status = "failed"
-    await session.commit()
-    healthy = _adapter(terminate=TerminationResult(provider_details={"saved": True}))
+    # The driver may stop polling (it degraded, or restarted); the periodic pass settles the run from
+    # exactly the state the application committed.
+    healthy = _adapter(
+        status=ServiceState.STOPPED,
+        terminate=TerminationResult(
+            provider_details={"saved": True, "release": {"pod": {"state": "absent"}, "service": {"state": "absent"}}}
+        ),
+    )
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     with patch.object(nes, "get_notebook_adapter", return_value=healthy):
         settled = await NotebookExecutionService.reconcile_pending(factory)
     assert settled == 1
     async with factory() as db:
         row = await db.get(ComputeSession, cs.id)
+        assert row.status == "completed"
         assert (row.provider_metadata or {})["lifecycle"]["cleanup"]["state"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_release_is_not_counted_as_saved(session, admin_user, monkeypatch):
+    """No ``saved`` (a foreign or unreadable Pod): never completed, the save stays owed."""
+    blocked = {"release": {"pod": {"state": "blocked"}, "service": {"state": "absent"}}}
+    adapter = _adapter(status=ServiceState.STOPPED, terminate=TerminationResult(provider_details=blocked))
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs = await _poll(session, cs, adapter)
+    assert cs.status == "running"
+    assert (cs.provider_metadata or {})["lifecycle"]["cleanup"] == {
+        **(cs.provider_metadata or {})["lifecycle"]["cleanup"],
+        "state": "pending",
+        "save_outputs": True,
+    }
 
 
 # -- adapter ---------------------------------------------------------------------------------------
@@ -284,3 +304,14 @@ def test_the_shell_still_masks_a_failed_cell(k8s, tmp_path):
     )
     assert done.returncode == 0
     assert json.loads((tmp_path / "exec" / "input.ipynb").read_text()) == {"cells": []}
+
+
+@pytest.mark.asyncio
+async def test_headless_termination_never_acts_through_another_cluster_instance(k8s):
+    from app.adapters.notebooks.kubernetes import NotebookClusterChangedError
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+
+    core = FakeCore(pods=[notebook_pod(55, 7, "headless")])
+    with pytest.raises(NotebookClusterChangedError):
+        await _terminate_headless(k8s, core, cluster_instance="recorded-instance")
+    assert "bioaf-notebook-55" in core.pods

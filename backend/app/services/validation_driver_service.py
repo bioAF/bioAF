@@ -291,6 +291,16 @@ def _verification_failure_reason(outcome: str, file_ids: list[int]) -> str:
     )
 
 
+_NOT_RESULTS = (".ipynb", ".py", ".r", ".rmd")
+
+
+def _is_notebook_or_script(f) -> bool:
+    """The executed notebook, or a captured script (``sessions/<id>/scripts/``), not a result file."""
+    name = (f.filename or "").lower()
+    uri = f.storage_uri or ""
+    return name.endswith(_NOT_RESULTS) or "/scripts/" in uri
+
+
 class ValidationDriverService:
     # ---- Comprehension half (synchronous, request-driven) ----
 
@@ -998,6 +1008,9 @@ class ValidationDriverService:
             .scalars()
             .all()
         )
+        # Only a scientific result qualifies: the executed notebook and captured scripts record what ran,
+        # never what it found, so they are never read as the reproduction's output.
+        rows = [f for f in rows if not _is_notebook_or_script(f)]
         if not rows:
             return None
 

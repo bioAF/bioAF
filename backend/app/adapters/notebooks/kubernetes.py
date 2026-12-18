@@ -1564,6 +1564,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         user_id: int | None = None,
         ran: bool = True,
         workload: NotebookWorkload | None = None,
+        organization_id: int | None = None,
+        cluster_instance: str | None = None,
     ) -> dict:
         """Final git commit, sync outputs to GCS, then delete pod and service.
 
@@ -1588,8 +1590,19 @@ class KubernetesNotebookProvider(NotebookProvider):
             pod_name, namespace = workload.pod_name, workload.namespace
             pod_name_for_exec = pod_name if ran else ""
         elif user_id is not None and session_type in (*INTERACTIVE_SESSION_TYPES, "headless") and pod_name:
-            # A caller that names the owner but not a verified workload: same builder, legacy names.
-            workload = notebook_workload(session_id, user_id, session_type, namespace=namespace, pod_name=pod_name)
+            # A caller that names the owner but not a verified workload: same builder, legacy names. The
+            # organization the launch labelled the Pod with is part of its identity (headless runs).
+            workload = notebook_workload(
+                session_id,
+                user_id,
+                session_type,
+                organization_id=organization_id,
+                namespace=namespace,
+                pod_name=pod_name,
+            ).model_copy(update={"cluster_instance": cluster_instance})
+            if cluster_instance:
+                await self._get_api_client_async()
+                self._require_instance(cluster_instance)
         if workload is not None:
             # Live ownership before the first command runs in the pod, not only before the delete.
             ownership = await asyncio.to_thread(pod_ownership, core_client, workload)
@@ -1607,6 +1620,17 @@ class KubernetesNotebookProvider(NotebookProvider):
                 pod_name_for_exec = ""
                 # Unsaved work lived only in the Pod: report the loss rather than a save.
                 pod_gone_before_save = bool(ran)
+            elif pod_name_for_exec and not working_bucket:
+                # No known place to save outputs and scripts (and no recovery prefix for an unconfirmed
+                # home): nothing is copied and nothing is deleted; the Pod stays for a retry.
+                logger.warning("Keeping pod %s: no working bucket is configured to save its work", pod_name)
+                kept = WorkloadRelease(
+                    pod=ResourceRelease(state="failed", detail="no working bucket; pod kept for a retry"),
+                    service=ResourceRelease(state="failed", detail="kept until outputs are saved"),
+                )
+                result = self._terminated(session_id, [], "", kept)
+                result["save_failed"] = True
+                return result
         save_failed = False
 
         # Final git commit + push before sync-out
