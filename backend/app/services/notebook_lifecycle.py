@@ -196,6 +196,25 @@ async def verify_workload(adapter, ns: NotebookSession, *, now: datetime | None 
                     "updated_at": now.isoformat(),
                 },
             )
+    recorded_instance = lifecycle.get("cluster_instance")
+    instance_of = getattr(adapter, "workload_cluster_instance", None)
+    if recorded_instance and callable(instance_of):
+        current_instance = await instance_of()
+        if current_instance is None:
+            logger.warning("Notebook session %s: cluster instance unavailable; acting on it later", ns.id)
+            return Verdict("deferred", cleanup={"state": "pending", "updated_at": now.isoformat()})
+        if current_instance != recorded_instance:
+            # Same name, location and owner, but a different endpoint or CA: a replacement. Its
+            # resources are not this session's, and the old ones went with the old cluster.
+            logger.warning("Notebook session %s's cluster %s was replaced; not acting automatically", ns.id, recorded)
+            return Verdict(
+                "blocked",
+                cleanup={
+                    "state": "blocked",
+                    "detail": f"cluster replaced ({recorded} has a new endpoint or CA)",
+                    "updated_at": now.isoformat(),
+                },
+            )
     return Verdict("ok", workload=workload)
 
 

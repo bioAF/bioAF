@@ -155,6 +155,11 @@ class NotebookService:
             }
             if notebook_session.notebook_access_secret:
                 spec["ide_secret"] = notebook_session.notebook_access_secret
+            reserved_instance = ((notebook_session.provider_metadata or {}).get("lifecycle") or {}).get(
+                "cluster_instance"
+            )
+            if reserved_instance:
+                spec["cluster_instance"] = reserved_instance
             if image:
                 spec["image"] = image
 
@@ -697,6 +702,12 @@ async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession)
             "bioAF could not confirm which cluster this session would run on, so it was not started. "
             "Ask an administrator to check the compute stack."
         )
+    # The instance behind the name (endpoint and CA): a same-name replacement keeps ``cluster``.
+    instance_of = getattr(adapter, "workload_cluster_instance", None)
+    instance = await instance_of() if callable(instance_of) else None
+    lifecycle = {"reserved_at": datetime.now(timezone.utc).isoformat(), "cluster": cluster}
+    if instance:
+        lifecycle["cluster_instance"] = instance
     ns.compute_job_ref = workload.pod_name
     ns.k8s_pod_name = workload.pod_name
     ns.k8s_namespace = workload.namespace
@@ -705,7 +716,7 @@ async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession)
         "pod_name": workload.pod_name,
         "namespace": workload.namespace,
         "service_name": workload.service_name,
-        "lifecycle": {"reserved_at": datetime.now(timezone.utc).isoformat(), "cluster": cluster},
+        "lifecycle": lifecycle,
     }
     await session.commit()
     return True

@@ -628,6 +628,9 @@ class NotebookWorkload(BaseModel):
     service_name: str
     # Checked against the live objects' organization label when they carry one (newer launches).
     organization_id: int | None = None
+    # The cluster instance the session was reserved on (``GkeConnection.instance_of``); None for
+    # records that predate it. An adapter never acts on it through a client for another instance.
+    cluster_instance: str | None = None
 
 
 ReleaseState = Literal["absent", "terminating", "failed", "blocked"]

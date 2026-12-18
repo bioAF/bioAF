@@ -52,6 +52,14 @@ from app.adapters.models import (
 
 logger = logging.getLogger("bioaf.adapters.notebooks.k8s")
 
+
+class NotebookClusterChangedError(RuntimeError):
+    """The backend's cluster client targets another cluster instance than the session's, so nothing was done.
+
+    Raised before any create, exec or delete. A replacement cluster never receives the old session's work.
+    """
+
+
 # The Kubernetes service account every notebook Pod runs as; its annotation binds it to the cloud identity.
 NOTEBOOK_RUNNER_SERVICE_ACCOUNT = "bioaf-notebook-runner"
 
@@ -1097,6 +1105,8 @@ class KubernetesNotebookProvider(NotebookProvider):
     async def _k8s_launch_session(self, session_spec: dict) -> dict:
         """Launch a notebook pod on the GKE interactive node pool."""
         await self._get_api_client_async()
+        # The reservation recorded the instance; a client for any other one (a replacement) creates nothing.
+        self._require_instance(session_spec.get("cluster_instance"))
 
         session_id = session_spec.get("session_id", 0)
         namespace = DEFAULT_NOTEBOOK_NAMESPACE
@@ -1259,6 +1269,10 @@ class KubernetesNotebookProvider(NotebookProvider):
                 namespace=namespace,
                 pod_name=pod_name,
                 service_name=service_name,
+            ).model_copy(
+                update={
+                    "cluster_instance": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("cluster_instance")
+                }
             ),
             None,
         )
@@ -1359,10 +1373,34 @@ class KubernetesNotebookProvider(NotebookProvider):
             return None
         return f"{owner}/{where}/{name}" if name and owner and where else None
 
+    async def workload_cluster_instance(self) -> str | None:
+        """The cluster instance this adapter's client targets now (fresh config), or None if unreadable."""
+        if self.is_local:
+            return None
+        try:
+            await self._get_api_client_async()
+        except Exception as exc:
+            logger.warning("Cluster instance unavailable for a notebook record (%s)", type(exc).__name__)
+            return None
+        return self._gke.client_instance()
+
+    def _require_instance(self, expected: str | None) -> None:
+        """Refuse to act through a client for another cluster instance than ``expected`` (when recorded)."""
+        if not expected:
+            return
+        current = self._gke.client_instance()
+        if current != expected:
+            raise NotebookClusterChangedError(
+                "The cluster this session ran on has been replaced or is not the one bioAF is connected to, "
+                "so bioAF did not act on it. An administrator can recover its resources."
+            )
+
     async def release_session_resources(self, workload: NotebookWorkload) -> WorkloadRelease:
         """Delete the session's pod and Service, each verified and independently; see lifecycle."""
         from app.adapters.notebooks.lifecycle import release_workload
 
+        await self._get_api_client_async()
+        self._require_instance(workload.cluster_instance)
         core_client = await k8s_call(self._get_k8s_core_client)
         return await asyncio.to_thread(release_workload, core_client, workload)
 
@@ -1407,6 +1445,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         """
         from app.adapters.notebooks.lifecycle import pod_ownership
 
+        if workload is not None and workload.cluster_instance:
+            await self._get_api_client_async()
+            self._require_instance(workload.cluster_instance)
         core_client = await k8s_call(self._get_k8s_core_client)
         pod_name_for_exec = pod_name if ran else ""
         if workload is not None:

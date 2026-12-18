@@ -12,6 +12,7 @@ current behavior while sharing one implementation.
 
 import asyncio
 import base64
+import hashlib
 import tempfile
 import time
 from typing import Any
@@ -253,6 +254,26 @@ class GkeConnection:
 
             self._cluster_auth_provider = get_cluster_auth_provider()
         return self._cluster_auth_provider
+
+    @staticmethod
+    def instance_of(endpoint: str, ca_cert: str) -> str | None:
+        """A fingerprint of one cluster instance: its API endpoint and CA, or None when either is unset.
+
+        The recorded ``owner/location/name`` survives a same-name replacement; the endpoint and CA do
+        not, so work is bound to this as well. Not a secret: both inputs are public cluster facts.
+        """
+        endpoint, ca_cert = (endpoint or "").strip(), (ca_cert or "").strip()
+        if not endpoint or endpoint == "null" or not ca_cert or ca_cert == "null":
+            return None
+        if not endpoint.startswith("https://"):
+            endpoint = f"https://{endpoint}"
+        return hashlib.sha256(f"{endpoint}\n{ca_cert}".encode()).hexdigest()[:32]
+
+    def client_instance(self) -> str | None:
+        """The cluster instance the cached out-of-cluster client was built for (None: none built)."""
+        if self._api_client is None:
+            return None
+        return self.instance_of(*self._cached_cluster_fingerprint)
 
     def uses_credential(self, key: str) -> bool:
         """Whether the resolved cluster backend uses the stored credential ``key`` at all.
