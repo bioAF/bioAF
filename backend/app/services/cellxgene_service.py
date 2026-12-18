@@ -165,6 +165,19 @@ class CellxgeneService:
         from sqlalchemy import func
 
         await session.execute(select(func.pg_advisory_xact_lock_shared(_CREATION_LOCK)))
+        # The File, share-locked through the create and checked again (File deletion locks it first, then
+        # the attempts: the same order here). A File deleted after the first check is never served, even
+        # when another File keeps its stored object readable.
+        live = await session.scalar(
+            select(File.id)
+            .where(
+                File.id == file_id,
+                File.organization_id == org_id,
+                File.deleted_at.is_(None),
+                File.storage_deleted.is_(False),
+            )
+            .with_for_update(read=True)
+        )
         # The attempt stays locked for the whole create (released when the caller commits): an Unpublish,
         # a File deletion or the reconciler waits for it, so none can settle the attempt while its
         # resources are still being created. Recheck it first: one that already left ``creating``
@@ -173,10 +186,16 @@ class CellxgeneService:
         await session.refresh(record, with_for_update=True)
         if record.attempt != attempt or record.state != "creating":
             return pub
-        if await _creation_closed(session):
+        refused = None
+        if live is None:
+            refused = "file deleted while publishing"
+            logger.warning("cellxgene publication %d not deployed: its File was deleted", pub.id)
+        elif await _creation_closed(session):
+            refused = "compute teardown in progress"
             logger.warning("cellxgene publication %d not deployed: a compute teardown is in progress", pub.id)
+        if refused:
             record.state = "released"
-            record.observation = {"refused": "compute teardown in progress"}
+            record.observation = {"refused": refused}
             await _transition(session, pub.id, org_id, ("publishing",), status="failed")
             await session.flush()
             from sqlalchemy.orm.attributes import set_committed_value

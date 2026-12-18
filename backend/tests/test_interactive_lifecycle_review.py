@@ -477,3 +477,26 @@ async def test_a_file_deleted_while_unpublish_releases_its_viewer_raises_nothing
     p, [r] = await _state(world, pub_id)
     assert p is None
     assert r.state == "released" and r.publication_deleted_at is not None
+
+
+# -- fifth review ---------------------------------------------------------------------------------
+
+
+async def test_a_file_deleted_while_publishing_never_gets_a_viewer(session, world):
+    """Fifth review: deletion committed between the publish's File check and its record; the stored object
+    (shared with another File) was still readable, and a public viewer was requested."""
+    from app.services import cellxgene_service as svc
+
+    async def deleted_meanwhile(uri):
+        async with world["factory"]() as db:
+            f = await db.get(File, world["file"])
+            f.deleted_at = datetime.now(timezone.utc)
+            await db.commit()
+        return "generation:1"  # the object itself remains (another File references it)
+
+    with patch.object(svc, "_dataset_version", side_effect=deleted_meanwhile):
+        pub_id = await _publish(session, world)
+    assert world["fake"].deployed == []
+    p, [r] = await _state(world, pub_id)
+    assert p.status == "failed"
+    assert r.state == "released"
