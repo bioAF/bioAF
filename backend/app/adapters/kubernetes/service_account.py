@@ -147,3 +147,53 @@ def confirm_service_account_annotations(
             f"could not be corrected, so the {workload} was not started. Check that the backend may patch service "
             "accounts in that namespace.",
         )
+
+
+def retire_runner_edit_binding(rbac_v1, *, namespace: str, binding: str, service_account: str) -> None:
+    """Remove the ``edit`` RoleBinding older releases granted a runner account whose pods never use it.
+
+    Only exactly that binding goes: the managed label, ``ClusterRole/edit`` and the runner as its only
+    subject, deleted under UID and resource-version preconditions. Anything else (an operator's grant,
+    an edited binding) is left alone. Best effort: a failure is logged and setup continues.
+    """
+    try:
+        current = rbac_v1.read_namespaced_role_binding(name=binding, namespace=namespace)
+    except ApiException as exc:
+        if exc.status != 404:
+            logger.warning("Could not read role binding %s in %s (status=%s)", binding, namespace, exc.status)
+        return
+    except Exception as exc:
+        logger.warning("Could not read role binding %s in %s (error_type=%s)", binding, namespace, type(exc).__name__)
+        return
+    meta = current.metadata
+    role = current.role_ref
+    subjects = list(current.subjects or [])
+    ours = (
+        (meta.labels or {}).get("bioaf.io/managed") == "true"
+        and role is not None
+        and role.kind == "ClusterRole"
+        and role.name == "edit"
+        and len(subjects) == 1
+        and subjects[0].kind == "ServiceAccount"
+        and subjects[0].name == service_account
+        and subjects[0].namespace == namespace
+    )
+    if not ours:
+        logger.info(
+            "Leaving role binding %s in %s in place: it is not the runner binding bioAF created", binding, namespace
+        )
+        return
+    try:
+        rbac_v1.delete_namespaced_role_binding(
+            name=binding,
+            namespace=namespace,
+            body=client.V1DeleteOptions(
+                preconditions=client.V1Preconditions(uid=meta.uid, resource_version=meta.resource_version)
+            ),
+        )
+        logger.info("Removed the unused edit binding %s from %s", binding, namespace)
+    except ApiException as exc:
+        if exc.status != 404:
+            logger.warning("Could not remove role binding %s in %s (status=%s)", binding, namespace, exc.status)
+    except Exception as exc:
+        logger.warning("Could not remove role binding %s in %s (error_type=%s)", binding, namespace, type(exc).__name__)

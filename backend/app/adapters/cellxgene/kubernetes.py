@@ -22,6 +22,7 @@ from app.adapters.kubernetes.service_account import (
     ensure_service_account_annotations,
     on_eks,
     recorded_identity,
+    retire_runner_edit_binding,
 )
 from app.adapters.models import CellxgeneInstance, ServiceState
 from app import runtime
@@ -267,6 +268,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                     metadata=client.V1ObjectMeta(labels={"app": name}),
                     spec=client.V1PodSpec(
                         service_account_name=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
+                        # The viewer never calls the Kubernetes API, so its runner token is not mounted where
+                        # it serves datasets. Cloud identity does not use it (Workload Identity, IRSA).
+                        automount_service_account_token=False,
                         security_context=client.V1PodSecurityContext(
                             run_as_non_root=True,
                             fs_group=SERVICE_UID,
@@ -471,6 +475,14 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 service_account=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
                 annotations=self._pod_identity.pod_identity_annotations(gcp_sa_email),
             )
+            # The pods never mount the runner's Kubernetes token, so the edit grant older releases gave it goes.
+            await k8s_call(
+                retire_runner_edit_binding,
+                rbac_v1,
+                namespace=namespace,
+                binding="bioaf-cellxgene-runner-binding",
+                service_account=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
+            )
             await self._bind_runner(namespace, gcp_sa_email, eks)
             self._namespace_ready = True
             return
@@ -506,29 +518,6 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         )
         logger.info("Created service account bioaf-cellxgene-runner in %s", namespace)
 
-        await k8s_call(
-            rbac_v1.create_namespaced_role_binding,
-            namespace=namespace,
-            body=client.V1RoleBinding(
-                metadata=client.V1ObjectMeta(
-                    name="bioaf-cellxgene-runner-binding",
-                    labels={"bioaf.io/managed": "true"},
-                ),
-                role_ref=client.V1RoleRef(
-                    api_group="rbac.authorization.k8s.io",
-                    kind="ClusterRole",
-                    name="edit",
-                ),
-                subjects=[
-                    client.RbacV1Subject(
-                        kind="ServiceAccount",
-                        name=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
-                        namespace=namespace,
-                    )
-                ],
-            ),
-        )
-        logger.info("Created role binding in %s", namespace)
         if eks:
             await self._bind_runner(namespace, gcp_sa_email, eks)
         self._namespace_ready = True

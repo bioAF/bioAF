@@ -2838,6 +2838,26 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_interactive_cluster_credentials.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_interactive_runner_identity.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_interactive_runner_rbac.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_internal_openapi_export.py": {
    "category": "no_database",
    "evidence": [],

@@ -292,7 +292,8 @@ class TestCellxgeneNamespaceSetup:
         return provider
 
     @pytest.mark.asyncio
-    async def test_creates_namespace_sa_and_rolebinding(self, fresh_adapter):
+    async def test_creates_namespace_and_sa_without_an_edit_binding(self, fresh_adapter):
+        # The viewer never calls the Kubernetes API, so its runner account gets no edit grant (step 10).
         mock_core_v1 = MagicMock()
         mock_rbac_v1 = MagicMock()
 
@@ -306,7 +307,7 @@ class TestCellxgeneNamespaceSetup:
 
         mock_core_v1.create_namespace.assert_called_once()
         mock_core_v1.create_namespaced_service_account.assert_called_once()
-        mock_rbac_v1.create_namespaced_role_binding.assert_called_once()
+        mock_rbac_v1.create_namespaced_role_binding.assert_not_called()
 
         ns_body = mock_core_v1.create_namespace.call_args[1]["body"]
         assert ns_body.metadata.name == "bioaf-cellxgene"
