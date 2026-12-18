@@ -51,3 +51,18 @@ def parse_gsutil_ls_output(raw_output: str) -> list[dict]:
                 continue
             files.append({"gcs_uri": gcs_uri, "size_bytes": size_bytes, "filename": filename})
     return files
+
+
+def gsutil_listing_is_empty(raw_output: str) -> bool:
+    """Whether a failed ``gsutil ls`` failed only because the prefix holds no objects.
+
+    gsutil exits 1 both for an empty prefix and for a denied or failed listing; only the first is a
+    complete (empty) answer. A denial or any other error message is never read as empty.
+    """
+    text = raw_output or ""
+    if "matched no objects" not in text:
+        return False
+    lowered = text.lower()
+    return not any(
+        word in lowered for word in ("accessdenied", "403", "401", "exception: 4", "unauthorized", "forbidden")
+    )

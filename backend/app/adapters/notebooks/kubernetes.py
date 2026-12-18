@@ -10,6 +10,7 @@ gke_cluster_ca_cert) and a GCP access token from the credential injector
 """
 
 import asyncio
+from dataclasses import dataclass, field
 import secrets
 from collections.abc import Callable
 import logging
@@ -51,6 +52,15 @@ from app.adapters.models import (
 )
 
 logger = logging.getLogger("bioaf.adapters.notebooks.k8s")
+
+
+@dataclass(frozen=True)
+class SessionFileDiscovery:
+    """One listing of a session's saved files. ``complete`` is False when the listing could not be read."""
+
+    complete: bool
+    files: list = field(default_factory=list)
+    detail: str = ""
 
 
 class NotebookClusterChangedError(RuntimeError):
@@ -1631,67 +1641,46 @@ class KubernetesNotebookProvider(NotebookProvider):
             #    survive), and the copy takes each one as data through the adapter.
             try:
                 copy_each = storage_adapter.cli_copy_out_file(ShellExpr('"$f"'), gcs_scripts_prefix)
+                # Every copy in a batch counts: one failure fails the batch (find reports it).
+                batch = f"rc=0; for f do {copy_each} || rc=1; done; exit $rc"
                 scripts_shell = (
                     f"{_auth_prefix}"
                     f"find {shell_word(exec_home)} -maxdepth 3 "
                     r"\( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) "
                     "-type f "
-                    f"-exec sh -c {shell_word(f'for f do {copy_each}; done')} sh {{}} +"
+                    f"-exec sh -c {shell_word(batch)} sh {{}} +"
                 )
-                await k8s_exec(
+                output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
                     namespace=namespace,
                     container=_SYNC_CONTAINER,
-                    command=["/bin/sh", "-c", scripts_shell],
+                    command=with_exit_status(["/bin/sh", "-c", scripts_shell]),
                     stderr=True,
                     stdin=False,
                     stdout=True,
                     tty=False,
                     timeout=300,
                 )
+                require_clean_exit(output, "script capture")
                 logger.info("Script capture complete for pod %s", pod_name)
             except Exception as e:
                 logger.warning("Script capture failed for pod %s: %s", pod_name, e)
+                save_failed = True
 
-            # 3. List all output files for registration. GCS uses the original
-            #    in-pod `gsutil ls` + parser (legacy GCP behavior, byte-identical to
-            #    pre-drain); other backends list host-side via the storage adapter.
-            try:
-                list_prefix = storage_adapter.build_uri(working_bucket, f"sessions/{session_id}/")
-                if legacy_gcs:
-                    from app.adapters.notebooks.gcs_sync import parse_gsutil_ls_output
-
-                    list_shell = f"{_auth_prefix}gsutil ls -l -r {shell_word(list_prefix)}** 2>/dev/null || true"
-                    raw_output = await k8s_exec(
-                        core_client.connect_get_namespaced_pod_exec,
-                        name=pod_name,
-                        namespace=namespace,
-                        container=_SYNC_CONTAINER,
-                        command=["/bin/sh", "-c", list_shell],
-                        stderr=True,
-                        stdin=False,
-                        stdout=True,
-                        tty=False,
-                        timeout=60,
-                    )
-                    if raw_output:
-                        output_files = parse_gsutil_ls_output(str(raw_output))
-                else:
-                    from app.adapters.notebooks.gcs_sync import _EXCLUDED_FILENAMES, _EXCLUDED_PREFIXES
-
-                    for obj in await storage_adapter.list_objects(list_prefix):
-                        filename = obj.storage_uri.rsplit("/", 1)[-1] if "/" in obj.storage_uri else obj.storage_uri
-                        if not filename or filename in _EXCLUDED_FILENAMES:
-                            continue
-                        if any(filename.startswith(p.rstrip("/")) for p in _EXCLUDED_PREFIXES):
-                            continue
-                        output_files.append(
-                            {"gcs_uri": obj.storage_uri, "size_bytes": obj.size_bytes or 0, "filename": filename}
-                        )
+            # 3. List all output files for registration: one discovery result on every backend (GCS
+            #    keeps its in-Pod `gsutil ls`, other backends list through the adapter). A listing
+            #    that could not be read is not an empty one: the save is retried with the Pod kept.
+            list_prefix = storage_adapter.build_uri(working_bucket, f"sessions/{session_id}/")
+            discovery = await self._discover_session_files(
+                storage_adapter, core_client, pod_name, namespace, list_prefix, _auth_prefix, legacy_gcs
+            )
+            if discovery.complete:
+                output_files = discovery.files
                 logger.info("Found %d output files for compute session", len(output_files))
-            except Exception as e:
-                logger.warning("Output file listing failed for pod %s: %s", pod_name, e)
+            else:
+                logger.warning("Output file listing failed for pod %s: %s", pod_name, discovery.detail)
+                save_failed = True
 
         if workload is not None:
             if save_failed and workload is not None and pod_name_for_exec:
@@ -1738,6 +1727,56 @@ class KubernetesNotebookProvider(NotebookProvider):
             "output_files": output_files,
             "gcs_output_prefix": gcs_output_prefix,
         }
+
+    async def _discover_session_files(
+        self, storage_adapter, core_client, pod_name, namespace, list_prefix, auth_prefix, legacy_gcs
+    ) -> "SessionFileDiscovery":
+        """The session prefix's files, and whether that listing is complete (empty counts as complete)."""
+        from app.adapters.notebooks.gcs_sync import (
+            _EXCLUDED_FILENAMES,
+            _EXCLUDED_PREFIXES,
+            gsutil_listing_is_empty,
+            parse_gsutil_ls_output,
+        )
+
+        if legacy_gcs:
+            list_shell = f"{auth_prefix}gsutil ls -l -r {shell_word(list_prefix)}**"
+            try:
+                raw_output = await k8s_exec(
+                    core_client.connect_get_namespaced_pod_exec,
+                    name=pod_name,
+                    namespace=namespace,
+                    container="gcs-sync",
+                    command=with_exit_status(["/bin/sh", "-c", list_shell]),
+                    stderr=True,
+                    stdin=False,
+                    stdout=True,
+                    tty=False,
+                    timeout=60,
+                )
+            except Exception as exc:
+                return SessionFileDiscovery(complete=False, detail=type(exc).__name__)
+            text_output = str(raw_output or "")
+            try:
+                require_clean_exit(text_output, "output listing")
+            except RuntimeError as exc:
+                if gsutil_listing_is_empty(text_output):
+                    return SessionFileDiscovery(complete=True)
+                return SessionFileDiscovery(complete=False, detail=str(exc))
+            return SessionFileDiscovery(complete=True, files=parse_gsutil_ls_output(text_output))
+        try:
+            objects = await storage_adapter.list_objects(list_prefix)
+        except Exception as exc:
+            return SessionFileDiscovery(complete=False, detail=type(exc).__name__)
+        files: list[dict] = []
+        for obj in objects:
+            filename = obj.storage_uri.rsplit("/", 1)[-1] if "/" in obj.storage_uri else obj.storage_uri
+            if not filename or filename in _EXCLUDED_FILENAMES:
+                continue
+            if any(filename.startswith(p.rstrip("/")) for p in _EXCLUDED_PREFIXES):
+                continue
+            files.append({"gcs_uri": obj.storage_uri, "size_bytes": obj.size_bytes or 0, "filename": filename})
+        return SessionFileDiscovery(complete=True, files=files)
 
     @staticmethod
     def _terminated(session_id, output_files, gcs_output_prefix, release: WorkloadRelease) -> dict:
