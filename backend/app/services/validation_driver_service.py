@@ -728,8 +728,8 @@ class ValidationDriverService:
                 return False
             await session.refresh(study)
             evidence = dict(study.evidence_json or {})
-            if evidence.get("level3_run_session_id") is not None:
-                return False
+            if study.state != "reproducing" or evidence.get("level3_run_session_id") is not None:
+                return False  # moved on meanwhile (an error, a cancel), or already launched
 
             async def link(reserved):
                 # Committed with the reservation, before the Pod is created: a restart finds this

@@ -40,6 +40,8 @@ HEADLESS_SESSION_TYPE = "headless"
 
 # A launch whose outcome was never recorded (a crash or a lost reply) is failed after this long.
 HEADLESS_START_DEADLINE = timedelta(minutes=30)
+# Saves of a run's Pod that may fail before the run is left for an operator (``cleanup.state: blocked``).
+MAX_SAVE_ATTEMPTS = 5
 # An execution still unknown, starting or running this long after it started is failed (its work is
 # saved first). Curated templates finish within hours; each cell is bounded by its own timeout.
 HEADLESS_RUN_DEADLINE = timedelta(hours=24)
@@ -168,6 +170,13 @@ class NotebookExecutionService:
             # its inputs when its Pod is found.
             lifecycle["input_file_ids"] = [int(fid) for fid in input_file_ids]
         instance = await _cluster_instance(adapter)
+        if not instance and getattr(adapter, "manages_workloads", False) is True:
+            # Every later save, release and recovery needs to know which cluster this run went to; without
+            # it nothing is created (as for an interactive launch).
+            raise ConflictError(
+                "bioAF could not confirm which cluster this notebook execution would run on, so it was not "
+                "started. Ask an administrator to check the compute stack."
+            )
         if instance:
             # The run is bound to this cluster instance: cleanup never acts through a replacement.
             lifecycle["cluster_instance"] = instance
@@ -326,12 +335,20 @@ class NotebookExecutionService:
         deletes nothing and returns None: the run stays pending, and fails at the run deadline (``final``)
         through the verified save-and-release path.
         """
+        if not _identity_complete(cs, adapter):
+            # Without the cluster the launch went to, nothing found (or not found) on the current cluster
+            # says anything about this run: no command, no delete, no conclusion. At the run deadline it is
+            # failed and left for an operator.
+            if final and _now() - (cs.started_at or _now()) >= HEADLESS_RUN_DEADLINE:
+                cs.status = "failed"
+                cs.failure_message = "the notebook execution's cluster could not be confirmed"
+                cs.stopped_at = _now()
+                _block(cs, "the run's cluster instance was never recorded; review its resources")
+                await session.flush()
+            return None
         status = await _status(adapter, cs)
         details = status.provider_details or {}
         pod_state, adopted, adopted_uid = details.get("pod_state"), details.get("pod_name"), details.get("pod_uid")
-        if not _lifecycle(cs).get("cluster_instance") and pod_state != "absent":
-            # Without the cluster the launch went to, a Pod found now is not provably this run's.
-            pod_state = "cluster_unknown"
         if pod_state == "absent":
             failure = _lifecycle(cs).get("launch_error") or {}
             cs.status = "failed"
@@ -372,6 +389,10 @@ class NotebookExecutionService:
         """
         cleanup = _lifecycle(cs).get("cleanup") or {}
         until = _parse(cleanup.get("late_launch_until"))
+        if not _identity_complete(cs, adapter):
+            _block(cs, "the run's cluster instance was never recorded; review its resources")
+            await session.flush()
+            return
         status = await _status(adapter, cs)
         details = status.provider_details or {}
         pod_state, name, uid = details.get("pod_state"), details.get("pod_name"), details.get("pod_uid")
@@ -391,7 +412,9 @@ class NotebookExecutionService:
         _adopt(cs, name, uid)
         await session.flush()
         await _link_inputs(session, cs)
-        await NotebookExecutionService._terminate(session, cs, ran=True, register=False)
+        # A Pod whose notebook never started holds nothing to save: released without a save attempt.
+        ran = status.status != ServiceState.STARTING
+        await NotebookExecutionService._terminate(session, cs, ran=ran, register=False)
 
     @staticmethod
     def failed_to_launch(cs: ComputeSession) -> bool:
@@ -466,7 +489,13 @@ class NotebookExecutionService:
         pending for ``reconcile_pending``. Returns the result, or None when the call failed.
         """
         adapter = get_notebook_adapter()
+        if not _identity_complete(cs, adapter):
+            # A run reserved here without its cluster instance: never exec'd into or deleted automatically.
+            _block(cs, "the run's cluster instance was never recorded; review its resources")
+            await session.flush()
+            return None
         working_bucket = await NotebookExecutionService._working_bucket(session)
+        attempts = int(((_lifecycle(cs).get("cleanup") or {}).get("save_attempts")) or 0)
 
         confirmed: list[bool] = []
 
@@ -502,7 +531,10 @@ class NotebookExecutionService:
             logger.warning("Headless session %s was not released now (error_type=%s)", cs.id, type(exc).__name__)
             # A save whose files were recorded is confirmed: the retry only releases (never a second save
             # whose newer bytes would sit beside the recorded ones).
-            _record_cleanup(cs, "pending", save_outputs=ran and not confirmed)
+            if ran and not confirmed:
+                _save_not_confirmed(cs, attempts)
+            else:
+                _record_cleanup(cs, "pending", save_outputs=False)
             await session.flush()
             return None
         details = result.provider_details or {}
@@ -514,7 +546,7 @@ class NotebookExecutionService:
             _record_cleanup(cs, "complete" if released else "pending", save_outputs=False)
             _lifecycle_set(cs, "work_lost", "the pod was gone before its results were saved")
         elif not saved:
-            _record_cleanup(cs, "pending", save_outputs=True)
+            _save_not_confirmed(cs, attempts)
         else:
             _record_cleanup(cs, "complete" if released else "pending", save_outputs=False)
         await session.flush()
@@ -685,6 +717,31 @@ class NotebookExecutionService:
         cs.status = "completed"
         cs.stopped_at = _now()
         await session.flush()
+
+
+def _identity_complete(cs: ComputeSession, adapter) -> bool:
+    """On a cluster, a run reserved by this lifecycle is acted on only with its recorded cluster instance.
+
+    Runs from before the lifecycle (no ``reserved_at``) keep their earlier behavior; an adapter that
+    manages no cluster workloads (local) has no instance to record."""
+    if getattr(adapter, "manages_workloads", False) is not True:
+        return True
+    lifecycle = _lifecycle(cs)
+    return bool(lifecycle.get("cluster_instance")) or not lifecycle.get("reserved_at")
+
+
+def _block(cs: ComputeSession, detail: str) -> None:
+    _record_cleanup(cs, "blocked", save_outputs=bool((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")))
+    _lifecycle_set(cs, "detail", detail)
+
+
+def _save_not_confirmed(cs: ComputeSession, attempts: int) -> None:
+    """The save is still owed; after ``MAX_SAVE_ATTEMPTS`` the run is left for an operator."""
+    attempts += 1
+    _record_cleanup(cs, "blocked" if attempts >= MAX_SAVE_ATTEMPTS else "pending", save_outputs=True)
+    _lifecycle_set(cs, "save_attempts", attempts)
+    if attempts >= MAX_SAVE_ATTEMPTS:
+        _lifecycle_set(cs, "detail", f"its results could not be saved after {attempts} attempts; review the Pod")
 
 
 def _parse(value):

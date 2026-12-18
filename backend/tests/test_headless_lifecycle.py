@@ -1100,3 +1100,120 @@ async def test_an_idle_stop_that_was_skipped_is_never_announced(session, admin_u
     announced.assert_not_called()
     async with factory() as db:
         assert (await db.get(ComputeSession, cs.id)).status == "running"
+
+
+# -- eighth review --------------------------------------------------------------------------------
+
+
+async def _unrecorded_without_instance(session, admin_user, monkeypatch, *, hours):
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    cs.compute_job_ref = None
+    cs.status = "pending"
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=hours)
+    cs.provider_metadata = {"lifecycle": {"launch": "pending", "reserved_at": "2026-12-18T00:00:00+00:00"}}
+    await session.commit()
+    return cs
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_recovery_never_acts_without_the_runs_cluster_identity(
+    session, admin_user, monkeypatch, k8s
+):
+    """Eighth review: with no recorded cluster instance, recovery exec'd into and deleted a namesake Pod."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _unrecorded_without_instance(session, admin_user, monkeypatch, hours=30)
+    core = FakeCore(pods=[_executed_pod(cs.id, admin_user.id, admin_user.organization_id, uid="namesake")])
+    core.delete_is_immediate = True
+    _on_instance(k8s, "some-other-instance")
+    cs, log = await _poll_real(session, cs, k8s, core)
+    assert log == [], log
+    assert f"bioaf-notebook-{cs.id}" in core.pods
+    assert nes._lifecycle(cs)["cleanup"]["state"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_absence_without_the_runs_cluster_identity_closes_nothing(
+    session, admin_user, monkeypatch, k8s
+):
+    """Eighth review: absence on the current cluster was taken as final while the Pod ran on another."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _unrecorded_without_instance(session, admin_user, monkeypatch, hours=1)
+    _on_instance(k8s, "some-other-instance")
+    cs, log = await _poll_real(session, cs, k8s, FakeCore())
+    assert (nes._lifecycle(cs).get("cleanup") or {}).get("state") != "complete"
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_launch_without_a_readable_cluster_instance_is_refused(
+    session, admin_user, monkeypatch, k8s
+):
+    from app.exceptions import ConflictError
+
+    _on_instance(k8s, None)
+    launched = AsyncMock()
+    k8s.launch_session = launched
+    with pytest.raises(ConflictError):
+        await _launch(session, admin_user, monkeypatch, k8s)
+    launched.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_late_pod_that_never_started_is_released_without_saves(
+    session, admin_user, monkeypatch, k8s, db_engine
+):
+    """Eighth review: a late Pod stuck before its notebook ran was retried for impossible saves forever."""
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+
+    core = FakeCore()
+    core.delete_is_immediate = True
+    _on_instance(k8s, "instance-a")
+
+    async def launch(spec):
+        raise TimeoutError("the create is still landing")
+
+    k8s.launch_session = launch
+    cs = await _launch(session, admin_user, monkeypatch, k8s)
+    await session.commit()
+    core.pods[f"bioaf-notebook-{cs.id}"] = notebook_pod(
+        cs.id,
+        admin_user.id,
+        "headless",
+        phase="Pending",
+        notebook="waiting",
+        labels={
+            "bioaf.io/session": str(cs.id),
+            "bioaf.io/user": str(admin_user.id),
+            "bioaf.io/type": "headless",
+            "bioaf.io/organization": str(admin_user.organization_id),
+        },
+    )
+    log = await _reconcile_real(db_engine, k8s, core)
+    assert not any(line.startswith("exec") for line in log), log
+    assert f"bioaf-notebook-{cs.id}" not in core.pods
+    async with async_sessionmaker(db_engine)() as db:
+        row = await db.get(ComputeSession, cs.id)
+        assert nes._lifecycle(row)["cleanup"]["state"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_runs_save_that_keeps_failing_is_left_for_an_operator(
+    session, admin_user, monkeypatch, db_engine
+):
+    adapter = _adapter(terminate=TerminationResult(provider_details={"save_failed": True}))
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    cs.status = "failed"
+    cs.provider_metadata = {
+        **(cs.provider_metadata or {}),
+        "lifecycle": {**nes._lifecycle(cs), "cleanup": {"state": "pending", "save_outputs": True}},
+    }
+    await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        for _ in range(nes.MAX_SAVE_ATTEMPTS + 2):
+            await NotebookExecutionService.reconcile_pending(factory)
+    assert adapter.terminate_session.await_count == nes.MAX_SAVE_ATTEMPTS
+    async with factory() as db:
+        row = await db.get(ComputeSession, cs.id)
+        assert nes._lifecycle(row)["cleanup"]["state"] == "blocked"

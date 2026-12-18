@@ -323,6 +323,7 @@ async def test_headless_roundtrip_preserves_org(session, admin_user, monkeypatch
     core.delete_is_immediate = True
     adapter._get_k8s_core_client = lambda: core
     adapter._get_api_client_async = AsyncMock()
+    adapter._gke.client_instance = lambda: "instance-a"  # a launch needs its cluster instance (eighth review)
     adapter.launch_session = AsyncMock(side_effect=launch)
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     storage = provider.__new__(provider)
@@ -572,3 +573,28 @@ async def test_the_instance_a_deploy_reports_is_recorded_when_the_first_lookup_f
     pub_id = await _publish(session, world)
     _, [r] = await _state(world, pub_id)
     assert r.cluster_instance == "instance-a"
+
+
+async def test_a_worker_never_launches_for_a_study_that_left_reproducing(session, admin_user, monkeypatch, db_engine):
+    """Eighth review: a worker holding a stale copy launched after the study had entered ``error``."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.models.validation_study import ValidationStudy
+
+    launched = AsyncMock()
+    monkeypatch.setattr(NotebookExecutionService, "execute_template", launched)
+    study = await ValidationStudyService.create_study(session, admin_user.organization_id, admin_user.id)
+    study.state = "reproducing"
+    study.evidence_json = {"level3": {"template_id": 1, "kind": "gene"}}
+    await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as stale_db:
+        stale = await stale_db.get(ValidationStudy, study.id)
+        async with factory() as db:
+            row = await db.get(ValidationStudy, study.id)
+            assert row is not None
+            row.state = "error"
+            await db.commit()
+        await ValidationDriverService._handle_reproducing(stale_db, stale)
+        await stale_db.commit()
+    launched.assert_not_awaited()
