@@ -206,7 +206,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, NET_BIND_SERVICE, SETGID, SETUID]
-    image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    image: nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     # nginx renders nginx.conf only at start, and `docker compose up -d` (./bioaf update) recreates nginx only
     # when this definition changes, never for a changed mounted file. The config's hash makes a release that
     # changes the config change the definition too (backend/tests/test_notebook_gateway_deployment.py checks it).
