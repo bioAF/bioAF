@@ -4106,6 +4106,17 @@
    "evidence": [],
    "route": "none"
   },
+  "test_notebook_save_claim.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_notebook_save_integrity.py": {
    "category": "no_database",
    "evidence": [],

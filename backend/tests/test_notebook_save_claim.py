@@ -1,0 +1,127 @@
+"""Competing saves of one notebook session are serialized, and the obligation to save is durable first.
+
+Stop, both idle stops and the periodic pass can reach the same session at once. Before any exec, the
+save is claimed in a committed conditional update that also records ``save_outputs: true``, so a
+crash mid-save leaves the obligation visible to every worker. A second save while the claim is held
+does nothing (no exec, no delete); a claim older than the longest save expires. The claim is cleared
+when the save returns.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from app.adapters.models import NotebookWorkload, ServiceState, TerminationResult
+from app.models.notebook_session import NotebookSession
+from app.services.notebook_service import terminate_verified
+
+
+class _SlowAdapter:
+    manages_workloads = True
+
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.finish = asyncio.Event()
+        self.calls = 0
+
+    def resolve_workload(self, ns):
+        return (
+            NotebookWorkload(
+                session_id=ns.id,
+                user_id=ns.user_id,
+                session_type="jupyter",
+                namespace="bioaf-notebooks",
+                pod_name=ns.compute_job_ref,
+                service_name=f"bioaf-notebook-svc-{ns.id}",
+            ),
+            None,
+        )
+
+    async def workload_cluster(self):
+        return None
+
+    async def terminate_session(self, session_id, **kwargs):
+        self.calls += 1
+        self.started.set()
+        await self.finish.wait()
+        return TerminationResult(status=ServiceState.STOPPED, provider_details={"saved": True})
+
+
+async def _seed(session, admin_user, **lifecycle):
+    ns = NotebookSession(
+        user_id=admin_user.id,
+        organization_id=admin_user.organization_id,
+        session_type="jupyter",
+        resource_profile="small",
+        cpu_cores=1,
+        memory_gb=2,
+        status="running",
+        compute_job_ref="bioaf-notebook-x",
+        k8s_pod_name="bioaf-notebook-x",
+        k8s_namespace="bioaf-notebooks",
+        provider_metadata={"pod_name": "bioaf-notebook-x", "namespace": "bioaf-notebooks", "lifecycle": lifecycle},
+    )
+    session.add(ns)
+    await session.commit()
+    return ns
+
+
+async def _lifecycle(factory, sid) -> dict:
+    async with factory() as db:
+        row = (await db.execute(select(NotebookSession).where(NotebookSession.id == sid))).scalar_one()
+        return (row.provider_metadata or {}).get("lifecycle") or {}
+
+
+@pytest.mark.asyncio
+async def test_a_second_save_while_one_runs_does_nothing_and_the_obligation_is_durable(session, admin_user, db_engine):
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user)
+    adapter = _SlowAdapter()
+
+    async def first():
+        async with factory() as db:
+            row = await db.get(NotebookSession, ns.id)
+            result = await terminate_verified(db, row, adapter, ran=True)
+            await db.commit()
+            return result
+
+    task = asyncio.create_task(first())
+    await asyncio.wait_for(adapter.started.wait(), 5)
+
+    # Visible to every other worker while the save runs.
+    during = await _lifecycle(factory, ns.id)
+    assert during["cleanup"]["save_outputs"] is True
+    assert during["save_claim"]["token"]
+
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        try:
+            second = await asyncio.wait_for(terminate_verified(db, row, adapter, ran=True), 5)
+        finally:
+            adapter.finish.set()
+        await db.commit()
+    assert adapter.calls == 1
+    assert second.provider_details == {}
+
+    await asyncio.wait_for(task, 5)
+    after = await _lifecycle(factory, ns.id)
+    assert after.get("save_claim") is None
+
+
+@pytest.mark.asyncio
+async def test_an_expired_claim_does_not_block_a_retry(session, admin_user, db_engine):
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    stale = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    ns = await _seed(session, admin_user, save_claim={"token": "dead-worker", "at": stale})
+    adapter = _SlowAdapter()
+    adapter.finish.set()
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await terminate_verified(db, row, adapter, ran=True)
+        await db.commit()
+    assert adapter.calls == 1

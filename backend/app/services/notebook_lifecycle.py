@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -240,6 +240,70 @@ async def _ids(factory, query) -> list[int]:
 
 async def _load(db: AsyncSession, session_id: int) -> NotebookSession | None:
     return (await db.execute(select(NotebookSession).where(NotebookSession.id == session_id))).scalar_one_or_none()
+
+
+# Longer than the longest save (git, home, outputs up to 30 minutes, scripts, listing): a claim this
+# old belongs to a worker that died mid-save, and a retry may take over.
+SAVE_CLAIM_SECONDS = 45 * 60
+
+
+async def claim_save(db: AsyncSession, ns: NotebookSession, *, now: datetime | None = None) -> str | None:
+    """Claim the session's save and record that a save is owed, committed before any side effect.
+
+    One conditional update: it applies only while no unexpired claim is held, and it sets
+    ``cleanup.save_outputs`` so a crash mid-save still leaves the obligation for every worker. Returns
+    the claim token, or None when another save holds the claim (the caller then does nothing).
+    """
+    import uuid
+
+    from sqlalchemy import text
+
+    now = now or datetime.now(timezone.utc)
+    token = uuid.uuid4().hex
+    claim = {"token": token, "at": now.isoformat()}
+    await db.flush()
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+            "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+            "|| jsonb_build_object('save_claim', CAST(:claim AS jsonb)) "
+            "|| jsonb_build_object('cleanup', COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb) "
+            "|| jsonb_build_object('save_outputs', true))) "
+            "WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
+            "AND (provider_metadata #>> '{lifecycle,save_claim,at}' IS NULL "
+            "OR provider_metadata #>> '{lifecycle,save_claim,at}' < :cutoff)"
+        ),
+        {
+            "claim": __import__("json").dumps(claim),
+            "id": ns.id,
+            "org": ns.organization_id,
+            "ref": ns.compute_job_ref,
+            "cutoff": (now - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat(),
+        },
+    )
+    if not result.rowcount:
+        # Nothing was written; the caller's transaction is left as it was.
+        logger.info("Notebook session %s: another save holds the claim; not saving now", ns.id)
+        return None
+    await db.commit()
+    await db.refresh(ns, ["provider_metadata"])
+    return token
+
+
+async def release_save_claim(db: AsyncSession, ns: NotebookSession, token: str) -> None:
+    """Clear this save's claim (only its own), in the caller's transaction."""
+    from sqlalchemy import text
+
+    await db.flush()
+    await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, '{lifecycle,save_claim}', "
+            "'null'::jsonb) WHERE id = :id AND organization_id = :org "
+            "AND provider_metadata #>> '{lifecycle,save_claim,token}' = :token"
+        ),
+        {"id": ns.id, "org": ns.organization_id, "token": token},
+    )
+    await db.refresh(ns, ["provider_metadata"])
 
 
 async def record_cleanup(db: AsyncSession, ns: NotebookSession, cleanup: dict) -> None:

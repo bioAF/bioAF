@@ -42,6 +42,8 @@ class SessionMonitorService:
 
             now = datetime.now(timezone.utc)
 
+            to_stop: list[NotebookSession] = []
+            to_warn: list[NotebookSession] = []
             for ns in running_sessions:
                 # Use last_activity_at if available, fall back to started_at
                 last_active = ns.last_activity_at or ns.started_at
@@ -52,9 +54,16 @@ class SessionMonitorService:
                 warning_threshold_hours = idle_timeout_hours - (warning_minutes / 60)
 
                 if idle_hours >= idle_timeout_hours:
-                    await SessionMonitorService._terminate_idle_session(session, ns)
+                    to_stop.append(ns)
                 elif idle_hours >= warning_threshold_hours:
-                    await SessionMonitorService._send_idle_warning(session, ns, idle_timeout_hours)
+                    to_warn.append(ns)
+
+            # Warnings first: they write nothing, and an idle stop commits its save claim, so a
+            # database failure during a stop never suppresses another session's warning.
+            for ns in to_warn:
+                await SessionMonitorService._send_idle_warning(session, ns, idle_timeout_hours)
+            for ns in to_stop:
+                await SessionMonitorService._terminate_idle_session(session, ns)
 
             await session.flush()
             await session.commit()

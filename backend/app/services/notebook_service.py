@@ -644,6 +644,44 @@ async def terminate_verified(
         logger.warning("Session %s was not terminated now: %s", ns.id, cleanup.get("detail") or "deferred")
         return TerminationResult()
 
+    claim = None
+    if verdict.kind == "ok" and ran:
+        from app.services.notebook_lifecycle import claim_save
+
+        # Durable before any exec: the obligation to save, and one save at a time.
+        claim = await claim_save(session, ns)
+        if claim is None:
+            return TerminationResult()
+    try:
+        return await _terminate_claimed(
+            session,
+            ns,
+            adapter,
+            verdict,
+            ran=ran,
+            working_bucket=working_bucket,
+            ran_flag=ran_flag,
+            session_id_arg=session_id_arg,
+        )
+    finally:
+        if claim is not None:
+            from app.services.notebook_lifecycle import release_save_claim
+
+            await release_save_claim(session, ns, claim)
+
+
+async def _terminate_claimed(
+    session: AsyncSession,
+    ns: NotebookSession,
+    adapter,
+    verdict,
+    *,
+    ran: bool,
+    working_bucket: str | None,
+    ran_flag: bool,
+    session_id_arg: str | None,
+) -> TerminationResult:
+    """terminate_verified once the workload is verified (and its save claimed, when it ran)."""
     kwargs: dict = {
         "pod_name": verdict.workload.pod_name if verdict.workload else (ns.compute_job_ref or ""),
         "namespace": verdict.workload.namespace if verdict.workload else (ns.provider_namespace or "bioaf-notebooks"),
