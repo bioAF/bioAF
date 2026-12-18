@@ -331,7 +331,12 @@ class NotebookService:
 
     @staticmethod
     async def terminate_and_save_outputs(
-        session: AsyncSession, notebook_session: NotebookSession, *, ran: bool, adapter=None
+        session: AsyncSession,
+        notebook_session: NotebookSession,
+        *,
+        ran: bool,
+        adapter=None,
+        session_id_arg: str | None = None,
     ) -> TerminationResult:
         """Save the session's work (when it ran), register its outputs, and release its resources.
 
@@ -355,6 +360,7 @@ class NotebookService:
             ran=ran,
             working_bucket=working_bucket,
             ran_flag=True,
+            session_id_arg=session_id_arg,
         )
 
         # Register output files (ADR-040)
@@ -507,7 +513,8 @@ class NotebookService:
                         )
                         ns.status = "stopped"
                         ns.stopped_at = now
-                        await terminate_verified(session, ns, get_notebook_adapter(), ran=True)
+                        # The same save, registration and release as Stop (never a bare terminate).
+                        await NotebookService.terminate_and_save_outputs(session, ns, ran=True)
 
             await session.flush()
             await session.commit()

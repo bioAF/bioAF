@@ -313,14 +313,18 @@ async def test_a_session_idle_past_the_timeout_is_stopped_and_terminated(session
     await session.refresh(long_idle)
     assert long_idle.status == "stopped"
     assert long_idle.stopped_at is not None
+    # Step 10: the idle stop goes through the same save as Stop, so it also names the working bucket
+    # (empty here: none configured) and that the session ran (so its work is saved first).
     assert notebooks.terminations == [
         {
             "session_id": "",
             "pod_name": "bioaf-notebook-7",
             "namespace": "lab-notebooks",
             "gcs_home_prefix": "gs://bioaf-working/notebooks/7/",
+            "working_bucket": "",
             "session_type": "jupyter",
             "user_id": comp_bio_user.id,
+            "ran": True,
         }
     ]
 

@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.notebook_session import NotebookSession
-from app.services.notebook_service import terminate_verified
+from app.services.notebook_service import NotebookService
 from app.services.event_bus import event_bus
 from app.services.post_commit_events import defer_event
 from app.services.event_types import SESSION_IDLE
@@ -75,7 +75,10 @@ class SessionMonitorService:
 
         logger.info("Terminating idle session %d (pod %s)", ns.id, ns.compute_job_ref)
 
-        await terminate_verified(session, ns, get_notebook_adapter(), ran=True, session_id_arg=ns.id)
+        # The same save, registration and release as Stop (never a bare terminate).
+        await NotebookService.terminate_and_save_outputs(
+            session, ns, ran=True, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)
+        )
 
         now = datetime.now(timezone.utc)
         ns.status = "stopped"
