@@ -541,3 +541,52 @@ async def test_a_service_without_an_attempt_label_is_refused_when_a_recorded_att
     with pytest.raises(ViewerListenerCleanupIncomplete):
         await _run(cluster, factory)
     assert cluster.released == []
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_teardown_records_the_identity_it_released_and_a_retry_refuses_a_replacement(
+    session, admin_user, factory
+):
+    """Fifth review: no legacy record was kept, and a retry deleted a Service with another UID."""
+    from sqlalchemy import select
+
+    await _vouch(session, admin_user, 11)
+    first = FakeCluster([[_svc(11, uid="svc-original")], []])
+    first.workload_cluster_instance = AsyncMock(return_value="instance-a")
+    assert await _run(first, factory) == 1
+    async with factory() as db:
+        legacy = (
+            await db.execute(
+                select(CellxgeneViewerWorkload).where(
+                    CellxgeneViewerWorkload.publication_id == 11, CellxgeneViewerWorkload.attempt == "legacy"
+                )
+            )
+        ).scalar_one()
+        assert (legacy.service_uid, legacy.cluster_instance) == ("svc-original", "instance-a")
+
+    retry = FakeCluster([[_svc(11, uid="svc-replacement")], []])
+    retry.workload_cluster_instance = AsyncMock(return_value="instance-a")
+    with pytest.raises(ViewerListenerCleanupIncomplete):
+        await _run(retry, factory)
+    assert retry.released == []
+
+
+@pytest.mark.asyncio
+async def test_a_noncanonical_service_name_is_refused(session, admin_user, factory):
+    from app.adapters.models import ViewerService
+
+    await _vouch(session, admin_user, 12)
+    odd = ViewerService(
+        name="not-cellxgene-12",
+        uid="svc-12",
+        service_type="LoadBalancer",
+        publication_id=12,
+        attempt=None,
+        organization_id=None,
+        selector={"app": "cellxgene-12"},
+    )
+    cluster = FakeCluster([[odd], []])
+    cluster.workload_cluster_instance = AsyncMock(return_value="instance-a")
+    with pytest.raises(ViewerListenerCleanupIncomplete):
+        await _run(cluster, factory)
+    assert cluster.released == []

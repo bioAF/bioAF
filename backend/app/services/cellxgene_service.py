@@ -759,6 +759,8 @@ async def _teardown_identity(db: AsyncSession, found, current_instance: str | No
     """(record, workload, why not): the verified identity a teardown may release ``found`` under."""
     if found.publication_id is None or found.selector != {"app": f"cellxgene-{found.publication_id}"}:
         return None, None, "no publication label, or a selector other than its own viewer"
+    if found.name != f"cellxgene-{found.publication_id}":
+        return None, None, "its name is not its viewer's canonical Service name"
     record = await _record_for(db, found)
     if found.attempt is not None:
         if record is None:
@@ -798,6 +800,8 @@ async def _teardown_identity(db: AsyncSession, found, current_instance: str | No
     ).scalar_one_or_none()
     if legacy is not None and legacy.service_uid and legacy.service_uid != found.uid:
         return legacy, None, "its UID is not the one its legacy record holds (a replacement)"
+    if legacy is not None and legacy.cluster_instance and legacy.cluster_instance != current_instance:
+        return legacy, None, "its legacy record is on another cluster instance"
     # Its publication, or a retained record, must vouch for it.
     evidence = await db.scalar(
         select(CellxgenePublication.organization_id).where(CellxgenePublication.id == found.publication_id)
@@ -813,6 +817,25 @@ async def _teardown_identity(db: AsyncSession, found, current_instance: str | No
         return None, None, "no publication or record vouches for it"
     if found.organization_id is not None and found.organization_id != evidence:
         return None, None, "its organization label disagrees with its publication"
+    # The identity verified here is recorded (committed) before anything is deleted, so a retry, or a
+    # Service that later takes this name, is checked against the UID and cluster instance released now.
+    if legacy is None:
+        legacy = CellxgeneViewerWorkload(
+            organization_id=evidence,
+            publication_id=found.publication_id,
+            attempt=LEGACY_ATTEMPT,
+            namespace="bioaf-cellxgene",
+            deployment_name=f"cellxgene-{found.publication_id}",
+            service_name=found.name,
+            state="retained",
+            observation={"recorded_by": "compute teardown"},
+        )
+        db.add(legacy)
+    legacy.service_uid = legacy.service_uid or found.uid
+    legacy.cluster_instance = legacy.cluster_instance or current_instance
+    legacy.updated_at = _now()
+    await db.commit()
+    record = legacy
     return (
         record,
         ViewerWorkload(
