@@ -149,7 +149,8 @@ class TestCliStaging:
         assert S3StorageProvider().sync_out_command("/local", "s3://b/p") == [
             "/bin/sh",
             "-c",
-            "aws s3 sync /local s3://b/p",
+            # Links are never followed out of the saved directory (dec-aws step 10 review).
+            "aws s3 sync --no-follow-symlinks /local s3://b/p",
         ]
 
     def test_staging_image(self):

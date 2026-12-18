@@ -430,7 +430,17 @@ class S3StorageProvider(StorageProvider):
             "/bin/sh",
             "-c",
             shell_join(
-                ["aws", "s3", "sync", *_sync_exclusion(exclude), absolute_path(local_dir), self._remote(remote_prefix)]
+                # Never follows a link out of the directory being saved (a link to a credential or to a
+                # file outside the home or /outputs would otherwise be copied as if it were its content).
+                [
+                    "aws",
+                    "s3",
+                    "sync",
+                    "--no-follow-symlinks",
+                    *_sync_exclusion(exclude),
+                    absolute_path(local_dir),
+                    self._remote(remote_prefix),
+                ]
             ),
         ]
 

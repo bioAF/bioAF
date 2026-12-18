@@ -514,12 +514,14 @@ class GcsStorageProvider(StorageProvider):
         return (True, []) if gsutil_listing_is_empty(output) else (False, [])
 
     def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
+        # -e: symlinks are skipped, never followed out of the directory being saved (as on S3).
         rsync = shell_join(
             [
                 "gsutil",
                 "-m",
                 "rsync",
                 "-r",
+                "-e",
                 *_rsync_exclusion(exclude),
                 absolute_path(local_dir),
                 self._remote(remote_prefix),

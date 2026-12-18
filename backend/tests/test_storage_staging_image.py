@@ -41,4 +41,5 @@ def test_gcs_sync_commands_are_gsutil_rsync():
     sync_in = gcs.sync_in_command("gs://work/notebooks/42/", "/home/jovyan")
     assert sync_in == ["/bin/sh", "-c", "gsutil -m rsync -r gs://work/notebooks/42/ /home/jovyan || true"]
     sync_out = gcs.sync_out_command("/home/jovyan", "gs://work/notebooks/42/")
-    assert sync_out == ["/bin/sh", "-c", "gsutil -m rsync -r /home/jovyan gs://work/notebooks/42/"]
+    # -e: symlinks are never followed out of the saved directory (dec-aws step 10 review).
+    assert sync_out == ["/bin/sh", "-c", "gsutil -m rsync -r -e /home/jovyan gs://work/notebooks/42/"]

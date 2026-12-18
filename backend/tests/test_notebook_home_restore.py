@@ -242,3 +242,14 @@ def test_the_gcs_exclusion_matches_exactly_the_injected_paths():
     pattern = re.compile(_rsync_exclusion(INJECTED_HOME_CREDENTIALS)[1])
     assert all(pattern.match(p) for p in INJECTED_HOME_CREDENTIALS)
     assert not any(pattern.match(p) for p in (".ssh/id_ed25519_mine", "notes/.ssh/config", ".ssh/id_rsa.pub"))
+
+
+@pytest.mark.parametrize("kind", ["gcs", "s3"])
+@pytest.mark.parametrize("prefix_dir", ["/home/jovyan", "/outputs"])
+def test_saves_never_follow_a_symlink_out_of_the_saved_directory(kind, prefix_dir):
+    """Second review: a link in the home or /outputs (to a credential, or anywhere outside) is not copied."""
+    storage = _storage(kind)
+    remote = HOME_PREFIX[kind]
+    [_, _, command] = storage.sync_out_command(prefix_dir, remote)
+    flag = "-e" if kind == "gcs" else "--no-follow-symlinks"
+    assert f" {flag} " in f" {command} "
