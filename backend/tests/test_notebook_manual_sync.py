@@ -169,3 +169,43 @@ async def test_the_route_does_not_exec_into_a_session_on_a_changed_cluster(
     assert adapter.calls == []
     await session.refresh(ns)
     assert ns.provider_metadata["lifecycle"]["manual_sync"]["state"] == "not_attempted"
+
+
+@pytest.mark.asyncio
+async def test_a_manual_sync_never_runs_while_another_save_holds_the_claim(
+    client, session, comp_bio_user, comp_bio_token, monkeypatch
+):
+    """Second review: Stop holds the save claim; a manual sync at the same time does nothing."""
+    from datetime import datetime, timezone
+
+    from app.api import notebook_sessions
+
+    held = {"token": "stop-in-progress", "at": datetime.now(timezone.utc).isoformat()}
+    ns = await _running(session, comp_bio_user, lifecycle={"save_claim": held})
+    adapter = _RouteAdapter()
+    monkeypatch.setattr(notebook_sessions, "get_notebook_adapter", lambda: adapter)
+    response = await client.post(
+        f"/api/v1/notebooks/sessions/{ns.id}/sync", headers={"Authorization": f"Bearer {comp_bio_token}"}
+    )
+    assert response.status_code == 200
+    assert adapter.calls == []
+    await session.refresh(ns)
+    record = ns.provider_metadata["lifecycle"]
+    assert record["manual_sync"]["state"] == "not_attempted"
+    assert record["save_claim"]["token"] == "stop-in-progress"  # the Stop's claim is untouched
+
+
+@pytest.mark.asyncio
+async def test_a_manual_sync_releases_its_claim_and_records_no_owed_save(
+    client, session, comp_bio_user, comp_bio_token, monkeypatch
+):
+    from app.api import notebook_sessions
+
+    ns = await _running(session, comp_bio_user)
+    adapter = _RouteAdapter()
+    monkeypatch.setattr(notebook_sessions, "get_notebook_adapter", lambda: adapter)
+    await client.post(f"/api/v1/notebooks/sessions/{ns.id}/sync", headers={"Authorization": f"Bearer {comp_bio_token}"})
+    await session.refresh(ns)
+    lifecycle = ns.provider_metadata["lifecycle"]
+    assert lifecycle.get("save_claim") is None
+    assert not (lifecycle.get("cleanup") or {}).get("save_outputs")

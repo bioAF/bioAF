@@ -363,14 +363,25 @@ async def _manual_sync(session: AsyncSession, notebook_session) -> None:
         if verdict.kind in ("blocked", "deferred"):
             outcome.update(state="not_attempted", detail=(verdict.cleanup or {}).get("detail") or verdict.kind)
         else:
-            await adapter.sync_session_storage(
-                session_id=notebook_session.id,
-                pod_name=notebook_session.compute_job_ref,
-                namespace=notebook_session.provider_namespace or "bioaf-notebooks",
-                gcs_prefix=notebook_session.gcs_home_prefix,
-                workload=verdict.workload,
-            )
-            outcome["state"] = "saved"
+            from app.services.notebook_lifecycle import claim_save, release_save_claim
+
+            # One save at a time: Stop, idle stops and cleanup hold the same claim. A manual sync never
+            # records an owed save of its own.
+            claim = await claim_save(session, notebook_session, obligation=False)
+            if claim is None:
+                outcome.update(state="not_attempted", detail="another save is in progress")
+            else:
+                try:
+                    await adapter.sync_session_storage(
+                        session_id=notebook_session.id,
+                        pod_name=notebook_session.compute_job_ref,
+                        namespace=notebook_session.provider_namespace or "bioaf-notebooks",
+                        gcs_prefix=notebook_session.gcs_home_prefix,
+                        workload=verdict.workload,
+                    )
+                    outcome["state"] = "saved"
+                finally:
+                    await release_save_claim(session, notebook_session, claim)
     except Exception as exc:
         logger.warning("Manual sync of notebook session %s failed: %s", notebook_session.id, type(exc).__name__)
         outcome.update(state="failed", detail=type(exc).__name__)

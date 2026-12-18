@@ -247,7 +247,9 @@ async def _load(db: AsyncSession, session_id: int) -> NotebookSession | None:
 SAVE_CLAIM_SECONDS = 45 * 60
 
 
-async def claim_save(db: AsyncSession, ns: NotebookSession, *, now: datetime | None = None) -> str | None:
+async def claim_save(
+    db: AsyncSession, ns: NotebookSession, *, now: datetime | None = None, obligation: bool = True
+) -> str | None:
     """Claim the session's save and record that a save is owed, committed before any side effect.
 
     One conditional update: it applies only while no unexpired claim is held, and it sets
@@ -266,10 +268,14 @@ async def claim_save(db: AsyncSession, ns: NotebookSession, *, now: datetime | N
         text(
             "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
             "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
-            "|| jsonb_build_object('save_claim', CAST(:claim AS jsonb)) "
-            "|| jsonb_build_object('cleanup', COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb) "
-            "|| jsonb_build_object('save_outputs', true))) "
-            "WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
+            "|| jsonb_build_object('save_claim', CAST(:claim AS jsonb))"
+            + (
+                " || jsonb_build_object('cleanup', COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb) "
+                "|| jsonb_build_object('save_outputs', true))"
+                if obligation
+                else ""
+            )
+            + ") WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
             "AND (provider_metadata #>> '{lifecycle,save_claim,at}' IS NULL "
             "OR provider_metadata #>> '{lifecycle,save_claim,at}' < :cutoff)"
         ),
