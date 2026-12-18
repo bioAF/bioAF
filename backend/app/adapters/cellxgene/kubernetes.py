@@ -98,6 +98,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             skip_unused_credentials=True,
         )
         self._namespace_ready = False
+        # The cluster instance ``_namespace_ready`` was established on (GkeConnection.instance_of).
+        self._namespace_instance: str | None = None
         self._pod_identity_provider = None
 
     @property
@@ -457,6 +459,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         created before Workload Identity was configured.
         """
         eks = on_eks()
+        if self._namespace_ready and self._namespace_instance != self._gke.client_instance():
+            # Set up on another cluster instance: a replacement starts with no namespace or account.
+            self._namespace_ready = False
         if self._namespace_ready:
             await self._bind_runner(namespace, gcp_sa_email, eks)
             return
@@ -485,6 +490,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             )
             await self._bind_runner(namespace, gcp_sa_email, eks)
             self._namespace_ready = True
+            self._namespace_instance = self._gke.client_instance()
             return
         except ApiException as e:
             if e.status != 404:
@@ -521,6 +527,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         if eks:
             await self._bind_runner(namespace, gcp_sa_email, eks)
         self._namespace_ready = True
+        self._namespace_instance = self._gke.client_instance()
 
     async def _bind_runner(self, namespace: str, identity: str, eks: bool) -> None:
         """Patch the runner binding (GKE, failures logged) or confirm it (EKS, failures raised)."""

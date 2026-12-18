@@ -203,3 +203,35 @@ async def test_reservation_records_the_instance_and_the_launch_carries_it(sessio
     assert lifecycle["cluster"] == "lab-proj/bioaf-lab-abc123"
     assert lifecycle["cluster_instance"] == "aaaa"
     assert InstanceAdapter.spec["cluster_instance"] == "aaaa"
+
+
+@pytest.mark.parametrize("kind", ["notebook", "cellxgene"])
+@pytest.mark.asyncio
+async def test_a_replacement_cluster_gets_its_namespace_set_up_again(mode_adapter_factory, kind):
+    """The namespace-ready cache belongs to one cluster instance; a replacement starts empty."""
+    from kubernetes.client.rest import ApiException
+
+    from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+
+    if kind == "notebook":
+        provider = _provider(mode_adapter_factory)
+        ensure = provider.ensure_notebook_namespace
+    else:
+        provider = KubernetesCellxgeneProvider()
+        provider._gke._cluster_config = {"gke_cluster_endpoint": "https://10.0.0.1", "gke_cluster_ca_cert": CA_A}
+        provider._gke._api_client = MagicMock()
+        provider._gke._cached_cluster_fingerprint = ("https://10.0.0.1", CA_A)
+        ensure = provider.ensure_cellxgene_namespace
+    core, rbac = MagicMock(), MagicMock()
+    core.read_namespace.side_effect = ApiException(status=404)
+    with (
+        patch.object(provider, "_get_k8s_core_client", return_value=core),
+        patch.object(provider, "_get_k8s_rbac_client", return_value=rbac),
+    ):
+        await ensure()
+        assert core.create_namespace.call_count == 1
+        await ensure()
+        assert core.create_namespace.call_count == 1  # same instance: cached
+        provider._gke._cached_cluster_fingerprint = ("https://10.0.0.2", CA_B)
+        await ensure()
+    assert core.create_namespace.call_count == 2
