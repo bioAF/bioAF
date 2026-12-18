@@ -403,3 +403,109 @@ async def test_output_recovery_rotates_past_sessions_that_keep_failing(session, 
     for _ in range(2):
         await _pass(factory)
     assert set(ids) <= set(attempted)
+
+
+# -- fifth review ---------------------------------------------------------------------------------
+
+
+async def test_a_second_stop_during_a_crashed_stops_claim_registers_nothing_early(session, admin_user, db_engine):
+    """Fifth review: the second Stop marked the session stopped, and recovery registered the first save
+    while a save was still owed (the later save's bytes were then never registered)."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns, store, files = await _world(session, admin_user)
+    sid = ns.id
+    ns.status = "running"
+    await PlatformConfigService.set(session, "working_bucket_name", WORK)
+    await session.commit()
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+        with pytest.raises(_Crash):
+            await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=_CrashAfterRecording(files))
+    await session.rollback()
+    async with factory() as db:  # the second Stop: the crashed worker's claim still holds
+        row = await db.get(NotebookSession, sid)
+        assert row is not None
+        await NotebookService.terminate_and_save_outputs(db, row, ran=True, adapter=_ConfirmedAdapter(files))
+        row.status = "stopped"
+        await db.commit()
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+        await _pass(factory)
+    async with factory() as db:
+        assert (await db.execute(select(File.id).where(File.source_notebook_session_id == sid))).all() == []
+
+
+async def test_registering_an_output_again_after_it_moved_skips_it(session, admin_user):
+    """Fifth review: the manual registration route answered 500 (it skipped duplicates before)."""
+    ns, store, files = await _world(session, admin_user)
+    kwargs = dict(session_id=ns.id, organization_id=ns.organization_id, project_id=None, experiment_id=None)
+    await SessionOutputService.register_outputs(session, **kwargs, user_id=ns.user_id, gcs_files=files)
+    row = (await session.execute(select(File).where(File.storage_uri == files[0]["gcs_uri"]))).scalar_one()
+    row.storage_uri = files[0]["gcs_uri"].replace(WORK, RESULTS)  # moved to results
+    await session.commit()
+    again = [dict(files[0], size_bytes=999)]
+    assert await SessionOutputService.register_outputs(session, **kwargs, user_id=ns.user_id, gcs_files=again) == 0
+
+
+async def test_concurrent_registrations_create_one_file(session, admin_user, db_engine):
+    """Fifth review: two simultaneous registrations each created a File and a link."""
+    import asyncio
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns, store, files = await _world(session, admin_user)
+    kwargs = dict(session_id=ns.id, organization_id=ns.organization_id, project_id=None, experiment_id=None)
+
+    async with factory() as first:
+        await SessionOutputService.register_outputs(first, **kwargs, user_id=ns.user_id, gcs_files=files[:1])
+
+        async def second():
+            async with factory() as db:
+                await SessionOutputService.register_outputs(db, **kwargs, user_id=ns.user_id, gcs_files=files[:1])
+                await db.commit()
+
+        task = asyncio.create_task(second())
+        await asyncio.sleep(0.5)
+        await first.commit()
+    await asyncio.wait_for(task, 10)
+    async with factory() as db:
+        count = len((await db.execute(select(File.id).where(File.source_notebook_session_id == ns.id))).all())
+    assert count == 1
+
+
+async def test_a_locked_session_never_blocks_output_recovery_of_the_others(
+    session, admin_user, db_engine, monkeypatch
+):
+    """Fifth review: the processing loop waited on a session another worker held."""
+    import asyncio
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ids = []
+    for _ in range(2):
+        row = NotebookSession(
+            user_id=admin_user.id,
+            organization_id=admin_user.organization_id,
+            session_type="jupyter",
+            resource_profile="small",
+            cpu_cores=1,
+            memory_gb=2,
+            status="stopped",
+            compute_job_ref="bioaf-notebook-x",
+            provider_metadata={
+                "lifecycle": {"cleanup": {"state": "complete"}, "outputs_pending": {"files": [], "working_bucket": WORK}}
+            },
+        )
+        session.add(row)
+        await session.commit()
+        ids.append(row.id)
+    attempted: list[int] = []
+
+    async def finish(db, ns, files, *, working_bucket):
+        attempted.append(ns.id)
+        return False
+
+    monkeypatch.setattr(NotebookService, "finish_outputs", staticmethod(finish))
+    async with factory() as holder:
+        await holder.execute(select(NotebookSession.id).where(NotebookSession.id == ids[0]).with_for_update())
+        await asyncio.wait_for(_pass(factory), 10)
+        await holder.rollback()
+    assert ids[1] in attempted and ids[0] not in attempted

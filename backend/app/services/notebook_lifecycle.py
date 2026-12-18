@@ -487,9 +487,17 @@ async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
     for session_id in outputs:
         try:
             async with factory() as db:
-                ns = await _load(db, session_id)
-                pending = ((ns.provider_metadata or {}).get("lifecycle") or {}).get("outputs_pending") if ns else None
-                if ns is not None and ns.status in FINISHED and isinstance(pending, dict):
+                # Another worker holding the session (a Stop, a cleanup) is settling it: skipped, never waited on.
+                held = await db.scalar(
+                    select(NotebookSession.id).where(NotebookSession.id == session_id).with_for_update(skip_locked=True)
+                )
+                ns = await _load(db, session_id) if held is not None else None
+                lifecycle = ((ns.provider_metadata or {}).get("lifecycle") or {}) if ns else {}
+                pending = lifecycle.get("outputs_pending")
+                # Only once no further save is owed: a save still owed (a Stop that died, or one waiting on a
+                # crashed worker's claim) replaces this record with what it saves, which is then registered.
+                owed = (lifecycle.get("cleanup") or {}).get("save_outputs") is True
+                if ns is not None and ns.status in FINISHED and isinstance(pending, dict) and not owed:
                     from app.services.notebook_service import NotebookService
 
                     await NotebookService.finish_outputs(
