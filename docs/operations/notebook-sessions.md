@@ -12,13 +12,21 @@ recovers it.
 | --- | --- | --- |
 | The user's home (`/home/jovyan`) | `notebooks/<user id>/` | Stop, idle stop, manual sync |
 | `/outputs` | `sessions/<session id>/outputs/` | Stop, idle stop |
-| Notebooks and scripts (up to three folders deep) | `sessions/<session id>/scripts/` | Stop, idle stop |
+| Notebooks and scripts (up to three folders deep) | `sessions/<session id>/scripts/<path below the home>` | Stop, idle stop |
 | A home whose restore was not confirmed (below) | `sessions/<session id>/home-unverified/` | Stop, idle stop, manual sync |
 
-After a save, each output is registered as a File by its exact path below `sessions/<session id>/`
-and moved, one File at a time, to the same path in the results bucket. The working copy is removed
-only after the new reference commits (the storage cleanup pass); if the results bucket is
-unavailable, that File stays readable in the working bucket and the next save retries it.
+After a save, the saved files are recorded on the session (`lifecycle.outputs_pending`), then each
+output is registered as a File by its exact path below `sessions/<session id>/` and moved, one File at
+a time, to the same path in the results bucket. The working copy is removed only after the new
+reference commits (the storage cleanup pass). If registration fails, or some Files cannot move yet,
+the record stays and the periodic notebook pass finishes it without the Pod; the session's output
+prefix moves to the results bucket only once every File has. A stop with no working bucket configured
+saves nothing and keeps the Pod.
+
+Credentials the launch writes into the home (`.ssh/id_rsa`, `.ssh/known_hosts` and `.ssh/config`, the
+RStudio Git setup) are never saved and never restored from an older save. Copies saved by earlier
+releases stay in the working bucket under `notebooks/<user id>/.ssh/`; remove them there if the key
+should no longer exist anywhere.
 
 Every step of a save is checked on its own: a home or outputs sync, any copy in the script batch,
 and the listing of saved files. A step that fails, an exit status that is missing, or a listing that
@@ -75,8 +83,11 @@ created, so a restart or a lost launch reply never starts a second run. Its outp
 its numeric session ID, it never writes the user's interactive home, and every end (success, failure,
 deadline, failed launch) saves what it can and releases the Pod, sidecar included, after checking the
 Pod is that run's. A launch with no recorded outcome fails after 30 minutes; a run still unfinished
-after 24 hours fails. A save or release that cannot be confirmed keeps a pending record that the
-notebook lifecycle job settles.
+after 24 hours fails. A run counts as completed only when the adapter confirms its results were saved;
+a run whose Pod disappeared before that is failed (`cleanup.work_lost`), so the validation driver's
+fallback applies. A save or release that cannot be confirmed keeps a pending record that the notebook
+lifecycle job settles, including for a run still marked running. The executed notebook and captured
+scripts never count as the run's result.
 
 Known limitation: the run's shell ends with `|| true`, so a notebook that raises still exits 0. The
 validation driver's required-output check catches a run that produced no result.

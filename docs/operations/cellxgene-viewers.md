@@ -39,11 +39,20 @@ reset.
 - Ready with an address: the publication becomes `published` with its `access_url`.
 - Ready without an address after the address deadline: `published` with no URL (as before).
 - Not ready by the startup deadline: `failed`, and its resources are released.
-- The dataset object changed since publish: `failed` and released (the viewer could be serving other
-  bytes).
+- Publishing needs the dataset object's version: without it nothing is created and the publication
+  is `failed`. The viewer downloads exactly that version (a Cloud Storage generation through the
+  checksummed JSON API, an S3 version ID, or an S3 ETag that must still match), so the bytes served are
+  the ones selected.
+- The File's object must still be readable at its recorded version before the publication is
+  `published`; a changed object fails and releases it, an unreadable one waits within the deadline.
+- Readiness counts only a Ready Pod owned by a ReplicaSet this Deployment owns, behind a Service that
+  selects exactly this viewer.
 - A read that cannot finish is not a failure; the deadline still bounds it.
 - Publication transitions are guarded by organization and expected status, so a late readiness
-  result never revives an unpublished, failed or deleted publication.
+  result never revives an unpublished, failed or deleted publication. A failed transition is never a
+  reason to delete: only Unpublish or a failed launch requests release. A deploy reply that arrives
+  after another worker moved the attempt on (published it, or retained it after a File deletion) never
+  overrides that state.
 
 Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
 once both deletes are accepted, and `failed` if a delete could not be attempted or was refused (the
@@ -99,12 +108,16 @@ classic ELB and a security group that only the in-cluster controller removes; de
 left both behind and blocked VPC deletion. Now, after the destroy plan is captured and its state
 verified, and only when that plan deletes the EKS cluster, bioAF:
 
-1. lists every `bioaf.io/managed` `LoadBalancer` Service in `bioaf-cellxgene`;
-2. refuses (nothing destroyed) if any cannot be verified: no publication label, or a selector other
-   than its own viewer;
-3. deletes each verified Service under its live UID (Deployments and publication status are left to
-   the cluster's destruction), records the progress on its record, and
-4. re-reads the listing until it is empty, for up to 10 minutes, so a Service created late is caught.
+1. checks the plan destroys this installation's recorded cluster (`gke_cluster_name`);
+2. closes viewer creation: it waits for any publish that is creating a viewer, then new publishes
+   fail (`cellxgene_viewer_creation_closed`), until the destroy ends however it ends;
+3. lists every `bioaf.io/managed` `LoadBalancer` Service in `bioaf-cellxgene`;
+4. refuses (nothing destroyed) if any cannot be verified: no publication label, a selector other than
+   its own viewer, a recorded attempt on another cluster instance or with another UID, or (for a
+   Service from before attempt records) no publication or record vouching for it;
+5. deletes each verified Service under its UID and resource version (Deployments and publication
+   status are left to the cluster's destruction) and records the progress on its record, and
+6. re-reads the listing until it is empty, for up to 10 minutes.
 
 If a Service cannot be verified or is still present at the deadline, the teardown fails before
 Terraform starts: no Terraform launch is recorded, no orphaned cluster is logged, and the teardown can
@@ -116,7 +129,9 @@ with the cluster name). GCP's destroy sequence is unchanged.
 ## Permissions
 
 None new. The backend's cluster identity already creates and deletes Services and Deployments in
-`bioaf-cellxgene`. Viewer Pods no longer mount a Kubernetes API token, and new installations no longer
+`bioaf-cellxgene`, and reads ReplicaSets and Pods there. If an interrupted process ever leaves
+`cellxgene_viewer_creation_closed` set to `true` in platform configuration with no teardown running,
+set it to `false` to allow publishing again. Viewer Pods no longer mount a Kubernetes API token, and new installations no longer
 grant the `bioaf-cellxgene-runner` account the `edit` role; on upgrade, bioAF removes exactly the
 `bioaf-cellxgene-runner-binding` RoleBinding it created (managed label, `ClusterRole/edit`, the runner
 as its only subject) and leaves any other binding in place. On EKS, a viewer starts only after its
