@@ -30,7 +30,10 @@ from app.adapters.storage.s3 import S3StorageProvider
 from app.settings_contract import ComputeMode
 
 HOME_PREFIX = {"gcs": "gs://bioaf-working/notebooks/7/", "s3": "s3://bioaf-working/notebooks/7/"}
-RECOVERY = {"gcs": "gs://bioaf-working/sessions/42/home-unverified/", "s3": "s3://bioaf-working/sessions/42/home-unverified/"}
+RECOVERY = {
+    "gcs": "gs://bioaf-working/sessions/42/home-unverified/",
+    "s3": "s3://bioaf-working/sessions/42/home-unverified/",
+}
 
 
 def _storage(kind):
@@ -60,7 +63,7 @@ def _run(shell: str, tmp_path: Path, stubs: dict[str, str]) -> tuple[str, Path, 
     return (calls.read_text() if calls.exists() else ""), state_dir, home
 
 
-def _restore_shell(kind: str) -> str:
+def _restore_shell(kind: str) -> tuple[str, dict]:
     provider = KubernetesNotebookProvider.__new__(KubernetesNotebookProvider)
     provider._mode = ComputeMode.KUBERNETES
     from unittest.mock import patch
@@ -145,7 +148,9 @@ def test_a_verified_restore_saves_to_the_home(kind, state, tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["gcs", "s3"])
-@pytest.mark.parametrize("state", ["failed", None, "complete-but-forged by a user? no"], ids=["failed", "missing", "garbage"])
+@pytest.mark.parametrize(
+    "state", ["failed", None, "complete-but-forged by a user? no"], ids=["failed", "missing", "garbage"]
+)
 def test_an_uncertain_restore_saves_to_the_recovery_prefix_and_never_the_home(kind, state, tmp_path):
     calls = _save(kind, tmp_path, state)
     assert RECOVERY[kind] in calls and HOME_PREFIX[kind] not in calls

@@ -18,7 +18,7 @@ from kubernetes.client import V1ObjectMeta, V1Pod, V1Service, V1ServiceSpec
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider, notebook_workload
 from app.adapters.notebooks.lifecycle import release_workload
 from app.settings_contract import ComputeMode
-from tests.support.notebook_k8s_fakes import FakeCore, _api_error, notebook_pod, notebook_service
+from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 
 SECRET = "bioaf-notebook-access-42"
 LABELS = {

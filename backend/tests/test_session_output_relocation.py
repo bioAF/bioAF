@@ -69,9 +69,7 @@ async def _register(session, world, files, source_type="notebook_output") -> int
 
 
 async def _files(session, world) -> list[File]:
-    rows = await session.execute(
-        select(File).where(File.source_notebook_session_id == world["sid"]).order_by(File.id)
-    )
+    rows = await session.execute(select(File).where(File.source_notebook_session_id == world["sid"]).order_by(File.id))
     return list(rows.scalars().all())
 
 
@@ -80,7 +78,7 @@ async def test_same_basenames_in_different_folders_are_both_registered_and_a_ret
     assert await _register(session, world, files) == 2
     await session.commit()
     assert await _register(session, world, files) == 0
-    uris = sorted(f.storage_uri for f in await _files(session, world))
+    uris = sorted(f.storage_uri or "" for f in await _files(session, world))
     assert uris == [f["gcs_uri"] for f in files]
 
 
@@ -111,7 +109,7 @@ async def test_each_output_moves_create_only_to_the_same_session_path_and_the_so
     )
     assert prefix == f"gs://{RESULTS}/sessions/{sid}/"
     moved = await _files(session, world)
-    assert sorted(f.storage_uri for f in moved) == [
+    assert sorted(f.storage_uri or "" for f in moved) == [
         f"gs://{RESULTS}/sessions/{sid}/outputs/a/plot.png",
         f"gs://{RESULTS}/sessions/{sid}/scripts/analysis.ipynb",
     ]

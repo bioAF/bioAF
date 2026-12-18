@@ -187,8 +187,8 @@ class FakeCore:
         self.secret_calls.append(("patch", name))
         self._maybe_fail("patch", "secret", name)
 
-    def delete_namespaced_secret(self, name, namespace, body=None, **_):
-        uid = getattr(getattr(body, "preconditions", None), "uid", None)
+    def delete_namespaced_secret(self, name, namespace, **kwargs):
+        uid = getattr(getattr(kwargs.get("body"), "preconditions", None), "uid", None)
         self.secret_calls.append(("delete", name, uid) if uid else ("delete", name))
         self._maybe_fail("delete", "secret", name)
         secret = self.secrets.get(name)

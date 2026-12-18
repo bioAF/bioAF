@@ -89,7 +89,7 @@ async def test_each_verified_service_is_removed_and_confirmed_and_progress_recor
     assert by_pub[8].attempt is None and by_pub[8].service_uid == "svc-8"  # verified legacy ownership
     await session.refresh(record)
     assert record.state == "serving"  # the workflow is untouched
-    assert record.observation["teardown"]["service"] == "absent"
+    assert (record.observation or {})["teardown"]["service"] == "absent"
 
 
 @pytest.mark.asyncio

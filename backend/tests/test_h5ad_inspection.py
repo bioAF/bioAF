@@ -116,6 +116,8 @@ async def test_a_deleted_file_is_not_inspected(client, session, admin_user, admi
     session.add(f)
     await session.commit()
     with patch.object(h5ad_inspector, "inspect_h5ad", AsyncMock()) as inspect:
-        response = await client.get(f"/api/cellxgene/inspect/{f.id}", headers={"Authorization": f"Bearer {admin_token}"})
+        response = await client.get(
+            f"/api/cellxgene/inspect/{f.id}", headers={"Authorization": f"Bearer {admin_token}"}
+        )
     assert response.status_code == 404
     inspect.assert_not_awaited()

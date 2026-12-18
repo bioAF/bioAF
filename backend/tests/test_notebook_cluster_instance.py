@@ -107,7 +107,7 @@ async def test_a_same_name_replacement_blocks_cleanup(mode_adapter_factory):
     adapter = _verifying_adapter(mode_adapter_factory, cluster="p/us-east1/bioaf", instance="bbbb")
     verdict = await verify_workload(adapter, ns)
     assert verdict.kind == "blocked"
-    assert "replaced" in verdict.cleanup["detail"]
+    assert "replaced" in (verdict.cleanup or {})["detail"]
 
 
 @pytest.mark.asyncio

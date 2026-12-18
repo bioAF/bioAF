@@ -21,6 +21,10 @@ from app.adapters.models import (
     ConnectionDescription,
     ConnectionTarget,
     CellxgeneInstance,
+    ViewerObservation,
+    ViewerRelease,
+    ViewerService,
+    ViewerWorkload,
     ClusterDetail,
     ClusterMetrics,
     ClusterProbe,
@@ -1141,7 +1145,9 @@ class CellxgeneProvider(ABC):
         return None
 
     @abstractmethod
-    async def deploy(self, publication_id: int, storage_uri: str, dataset_name: str) -> CellxgeneInstance:
+    async def deploy(
+        self, publication_id: int, storage_uri: str, dataset_name: str, *, workload: ViewerWorkload | None = None
+    ) -> CellxgeneInstance:
         """Deploy a cellxgene instance for an h5ad dataset at ``storage_uri``.
 
         ``storage_uri`` is the dataset's neutral storage URI (``gs://`` on GCP,
@@ -1156,3 +1162,19 @@ class CellxgeneProvider(ABC):
     @abstractmethod
     async def get_status(self, publication_id: int) -> CellxgeneInstance:
         """Get the status of a cellxgene instance."""
+
+    async def workload_cluster_instance(self) -> str | None:
+        """The cluster instance this backend's client targets now, or None (no cluster)."""
+        return None
+
+    async def observe_viewer(self, workload: ViewerWorkload) -> ViewerObservation:
+        """One read of a recorded viewer (step 10). Backends without viewers on a cluster do not support it."""
+        raise NotImplementedError
+
+    async def release_viewer(self, workload: ViewerWorkload, *, service_only: bool = False) -> ViewerRelease:
+        """Release a recorded viewer, verified (step 10)."""
+        raise NotImplementedError
+
+    async def list_viewer_services(self) -> list[ViewerService]:
+        """Managed Services in the viewer namespace (compute teardown inventory)."""
+        return []

@@ -18,7 +18,12 @@ from kubernetes.client.rest import ApiException
 from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
 
 W = viewer_workload(9, attempt="a1", organization_id=1, deployment_uid="dep-uid", service_uid="svc-uid")
-LABELS = {"bioaf.io/managed": "true", "bioaf.io/publication": "9", "bioaf.io/attempt": "a1", "bioaf.io/organization": "1"}
+LABELS = {
+    "bioaf.io/managed": "true",
+    "bioaf.io/publication": "9",
+    "bioaf.io/attempt": "a1",
+    "bioaf.io/organization": "1",
+}
 
 
 def _obj(kind: str, uid: str, labels=None, ready=0):
@@ -191,7 +196,9 @@ async def test_a_lost_create_reply_is_adopted_only_for_this_attempt(adapter):
         instance = await adapter.deploy(9, "gs://b/k", "DS", workload=fresh)
     assert instance.provider_details["deployment_uid"] == "dep-new"
 
-    apps.read_namespaced_deployment.return_value = _obj("deployment", "dep-x", labels={**LABELS, "bioaf.io/attempt": "zz"})
+    apps.read_namespaced_deployment.return_value = _obj(
+        "deployment", "dep-x", labels={**LABELS, "bioaf.io/attempt": "zz"}
+    )
     with (
         patch.object(adapter, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
         patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),

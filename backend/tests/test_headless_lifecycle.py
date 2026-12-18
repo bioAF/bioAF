@@ -186,7 +186,7 @@ async def test_a_save_that_fails_keeps_the_pod_and_is_retried_by_the_periodic_pa
     assert settled == 1
     async with factory() as db:
         row = await db.get(ComputeSession, cs.id)
-        assert row.provider_metadata["lifecycle"]["cleanup"]["state"] == "complete"
+        assert (row.provider_metadata or {})["lifecycle"]["cleanup"]["state"] == "complete"
 
 
 # -- adapter ---------------------------------------------------------------------------------------

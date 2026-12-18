@@ -1,0 +1,23 @@
+### Notebook Sessions
+
+- Save a session's work through one checked path on Stop, both idle stops and manual sync: idle stops
+  now save `/outputs` and scripts and register them, every copy and the output listing are checked,
+  and a save that cannot be confirmed keeps the session's Pod for a retry instead of looking saved.
+- Record whether a session's saved home was restored. When it was not confirmed, save that session's
+  home beside the user's home (`sessions/<id>/home-unverified/`) instead of over it.
+- Register outputs that share a file name in different folders, and move each one to the results
+  bucket so its working copy is removed only after the new reference is saved.
+- Never act on a replacement cluster that reuses the old cluster's name, and on EKS start a session
+  only after its runner role is confirmed (no Google key is read there).
+
+### Headless notebook runs
+
+- Commit a validation reproduction run before its Pod is created, save its results under its own
+  session, never touch the user's interactive home, and release its Pod on every ending.
+
+### cellxgene
+
+- Track each publication's viewer through a scheduled, restart-safe lifecycle that keeps the same
+  startup time limits, and keep a viewer recorded for operators when its File is deleted.
+- On AWS, remove viewer load balancers before a compute teardown destroys the cluster, so their ELBs
+  and security groups no longer block VPC deletion.

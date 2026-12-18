@@ -183,6 +183,6 @@ async def test_the_record_keeps_the_loss_visible(session, admin_user):
     )
     await record_release(session, ns, result)
     await session.commit()
-    cleanup = ns.provider_metadata["lifecycle"]["cleanup"]
+    cleanup = (ns.provider_metadata or {})["lifecycle"]["cleanup"]
     assert cleanup["state"] == "complete"
     assert cleanup["work_lost"] == "the pod was gone before its work was saved"

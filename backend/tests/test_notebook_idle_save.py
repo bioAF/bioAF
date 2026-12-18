@@ -82,7 +82,9 @@ async def test_the_monitor_idle_stop_saves_and_registers_outputs(session, admin_
     from app.adapters import registry
     from app.services.session_monitor import SessionMonitorService
 
-    ns = await _seed(session, admin_user, status="running", last_activity_at=datetime.now(timezone.utc) - timedelta(hours=5))
+    ns = await _seed(
+        session, admin_user, status="running", last_activity_at=datetime.now(timezone.utc) - timedelta(hours=5)
+    )
     adapter = _Adapter()
     monkeypatch.setattr(registry, "get_notebook_adapter", lambda: adapter)
     monkeypatch.setattr("app.services.notebook_service.get_notebook_adapter", lambda: adapter)
@@ -118,7 +120,9 @@ async def test_an_active_session_is_not_idle_stopped(session, admin_user, workin
     from app.adapters import registry
     from app.services.session_monitor import SessionMonitorService
 
-    await _seed(session, admin_user, status="running", last_activity_at=datetime.now(timezone.utc) - timedelta(minutes=5))
+    await _seed(
+        session, admin_user, status="running", last_activity_at=datetime.now(timezone.utc) - timedelta(minutes=5)
+    )
     adapter = _Adapter()
     monkeypatch.setattr(registry, "get_notebook_adapter", lambda: adapter)
     monkeypatch.setattr("app.services.notebook_service.get_notebook_adapter", lambda: adapter)

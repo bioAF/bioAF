@@ -34,7 +34,9 @@ def test_a_launch_without_an_image_uses_the_documented_fallback(mode_adapter_fac
 
 def test_a_launch_with_an_image_uses_it(mode_adapter_factory):
     image = "registry.example/bioaf-env@sha256:" + "b" * 64
-    manifest = _manifest(mode_adapter_factory, {"session_type": "jupyter", "session_id": 1, "user_id": 2, "image": image})
+    manifest = _manifest(
+        mode_adapter_factory, {"session_type": "jupyter", "session_id": 1, "user_id": 2, "image": image}
+    )
     [notebook] = [c for c in manifest["spec"]["containers"] if c["name"] == "notebook"]
     assert notebook["image"] == image
 
