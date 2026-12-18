@@ -800,6 +800,8 @@ async def _teardown_identity(db: AsyncSession, found, current_instance: str | No
     ).scalar_one_or_none()
     if legacy is not None and legacy.service_uid and legacy.service_uid != found.uid:
         return legacy, None, "its UID is not the one its legacy record holds (a replacement)"
+    if current_instance is None:
+        return legacy, None, "the current cluster instance cannot be confirmed"
     if legacy is not None and legacy.cluster_instance and legacy.cluster_instance != current_instance:
         return legacy, None, "its legacy record is on another cluster instance"
     # Its publication, or a retained record, must vouch for it.
@@ -846,6 +848,9 @@ async def _teardown_identity(db: AsyncSession, found, current_instance: str | No
             deployment_name=f"cellxgene-{found.publication_id}",
             service_name=found.name,
             service_uid=found.uid,
+            # The instance verified (and recorded) here: the adapter refuses the delete if its client
+            # no longer targets it.
+            cluster_instance=legacy.cluster_instance,
         ),
         None,
     )

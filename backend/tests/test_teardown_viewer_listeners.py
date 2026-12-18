@@ -45,10 +45,14 @@ def _svc(pub, *, attempt=None, kind="LoadBalancer", selector=None, uid=None):
 class FakeCluster:
     """``listings`` is what each successive listing returns; a release records the workload it got."""
 
-    def __init__(self, listings, *, release=None):
+    def __init__(self, listings, *, release=None, instance: str | None = "instance-a"):
         self.listings = list(listings)
         self.released = []
         self.release = release or ViewerRelease(deployment=ABSENT, service=ABSENT)
+        self.instance = instance  # the cluster instance the adapter's client targets (None: unreadable)
+
+    async def workload_cluster_instance(self):
+        return self.instance
 
     async def list_viewer_services(self):
         return self.listings.pop(0) if self.listings else []
@@ -437,7 +441,7 @@ class _AwsModel:
 
     # the viewer adapter's surface
     async def workload_cluster_instance(self):
-        return None
+        return "eks-instance" if self.cluster else None  # readable while the cluster exists
 
     async def list_viewer_services(self):
         # Each listing is a controller step: a Service being deleted loses its ELB and SG, then goes.
@@ -587,6 +591,27 @@ async def test_a_noncanonical_service_name_is_refused(session, admin_user, facto
     )
     cluster = FakeCluster([[odd], []])
     cluster.workload_cluster_instance = AsyncMock(return_value="instance-a")
+    with pytest.raises(ViewerListenerCleanupIncomplete):
+        await _run(cluster, factory)
+    assert cluster.released == []
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_release_carries_the_cluster_instance_it_verified(session, admin_user, factory):
+    """Sixth review: the instance was recorded but left out of the workload, so the adapter could not refuse
+    a changed cluster at the delete."""
+    await _vouch(session, admin_user, 13)
+    cluster = FakeCluster([[_svc(13, uid="svc-13")], []])
+    cluster.workload_cluster_instance = AsyncMock(return_value="instance-a")
+    assert await _run(cluster, factory) == 1
+    [workload] = cluster.released
+    assert workload.cluster_instance == "instance-a" and workload.service_uid == "svc-13"
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_service_is_refused_when_the_current_cluster_cannot_be_confirmed(session, admin_user, factory):
+    await _vouch(session, admin_user, 14)
+    cluster = FakeCluster([[_svc(14, uid="svc-14")], []], instance=None)  # no readable cluster instance
     with pytest.raises(ViewerListenerCleanupIncomplete):
         await _run(cluster, factory)
     assert cluster.released == []

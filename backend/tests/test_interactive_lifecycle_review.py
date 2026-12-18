@@ -368,7 +368,7 @@ async def test_teardown_refuses_a_recorded_attempt_when_the_cluster_cannot_be_co
     )
     session.add(r)
     await session.commit()
-    cluster = FakeCluster([[_svc(8, attempt="a8", uid="svc-8")], []])  # no readable cluster instance
+    cluster = FakeCluster([[_svc(8, attempt="a8", uid="svc-8")], []], instance=None)  # no readable cluster instance
     with pytest.raises(ViewerListenerCleanupIncomplete, match="cannot be confirmed"):
         await _run(cluster, async_sessionmaker(db_engine, expire_on_commit=False))
     assert not cluster.released

@@ -129,7 +129,9 @@ async def test_a_launch_that_raises_releases_what_it_may_have_created(session, a
     fails the run; the existing-Pod and unreadable cases are covered through the real adapter below."""
     adapter = _adapter(launch_error=TimeoutError("launch reply lost"))
     adapter.get_session_status = AsyncMock(
-        return_value=SessionStatus(session_id="s", status=ServiceState.UNKNOWN, provider_details={"pod_state": "absent"})
+        return_value=SessionStatus(
+            session_id="s", status=ServiceState.UNKNOWN, provider_details={"pod_state": "absent"}
+        )
     )
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     assert cs.status == "failed"
@@ -884,9 +886,7 @@ async def test_real_adapter_a_status_read_through_another_cluster_decides_nothin
 
 
 @pytest.mark.asyncio
-async def test_two_overlapping_terminal_reconciliations_keep_the_inventory(
-    session, admin_user, monkeypatch, db_engine
-):
+async def test_two_overlapping_terminal_reconciliations_keep_the_inventory(session, admin_user, monkeypatch, db_engine):
     """Sixth review: the terminal path decided from a copy read before its lock; a second worker saved
     again, erased the confirmed inventory and recorded the work as lost."""
     adapter = _adapter(status=ServiceState.RUNNING)
