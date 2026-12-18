@@ -480,3 +480,167 @@ async def _dataset_replaced(db: AsyncSession, record: CellxgeneViewerWorkload) -
         return False
     current = await _dataset_version(file.storage_uri)
     return current is not None and current != record.dataset_version
+
+
+class ViewerListenerCleanupIncomplete(RuntimeError):
+    """A compute teardown could not confirm that every viewer load balancer Service is gone.
+
+    Raised before Terraform starts, so nothing is destroyed; the teardown fails through its existing
+    path and can be retried. The message names Services, never credentials or addresses.
+    """
+
+
+# How long a teardown waits for the cloud controller to remove each load balancer and its Service.
+TEARDOWN_LISTENER_DEADLINE_SECONDS = 600
+TEARDOWN_POLL_SECONDS = 10
+
+
+async def release_viewer_listeners(
+    session_factory=None,
+    *,
+    deadline_seconds: float = TEARDOWN_LISTENER_DEADLINE_SECONDS,
+    poll_seconds: float = TEARDOWN_POLL_SECONDS,
+) -> int:
+    """Before a compute teardown destroys EKS: remove the viewers' LoadBalancer Services and wait until
+    the API server confirms each is gone (its controller has released the load balancer and security
+    group). Deployments, publication status and the user's workflow are untouched: an accepted teardown
+    already terminates every workload.
+
+    The inventory is the cluster's own listing, re-read until it is empty, so a Service created late is
+    found too, including one whose publication row is gone. Each one must carry the managed and
+    publication labels and select its own viewer (verified legacy ownership for older ones, attempt
+    and organization when labelled); its live UID is the delete precondition. An unverifiable one, or
+    one still present at the deadline, raises ``ViewerListenerCleanupIncomplete``. Progress is recorded
+    on each attempt's record, in its own transaction. Returns how many Services were released.
+    """
+    import asyncio
+    import time
+
+    from app import database
+
+    factory = session_factory or database.async_session_factory
+    adapter = get_cellxgene_adapter()
+    deadline = time.monotonic() + deadline_seconds
+    released: set[str] = set()
+    while True:
+        services = [s for s in await adapter.list_viewer_services() if s.service_type == "LoadBalancer"]
+        if not services:
+            return len(released)
+        unverifiable = [
+            s.name
+            for s in services
+            if s.publication_id is None or s.selector != {"app": f"cellxgene-{s.publication_id}"}
+        ]
+        if unverifiable:
+            raise ViewerListenerCleanupIncomplete(
+                "These load balancer Services in the viewer namespace could not be verified as bioAF's, so the "
+                f"cluster was not destroyed: {', '.join(sorted(unverifiable))}. See docs/operations/cellxgene-viewers.md."
+            )
+        for found in services:
+            async with factory() as db:
+                record = await _record_for(db, found)
+                workload = (
+                    viewer_workload_for(record).model_copy(update={"service_uid": found.uid, "cluster_instance": None})
+                    if record is not None
+                    else ViewerWorkload(
+                        publication_id=found.publication_id,
+                        organization_id=found.organization_id,
+                        attempt=found.attempt,
+                        namespace="bioaf-cellxgene",
+                        deployment_name=f"cellxgene-{found.publication_id}",
+                        service_name=found.name,
+                        service_uid=found.uid,
+                    )
+                )
+                outcome = await adapter.release_viewer(workload, service_only=True)
+                if outcome.service.state == "blocked":
+                    raise ViewerListenerCleanupIncomplete(
+                        f"The load balancer Service {found.name} does not carry its viewer's identity, so the "
+                        "cluster was not destroyed. See docs/operations/cellxgene-viewers.md."
+                    )
+                if record is not None:
+                    record.observation = {
+                        **(record.observation or {}),
+                        "teardown": {"service": outcome.service.state, "at": _now().isoformat()},
+                    }
+                    record.updated_at = _now()
+                    await db.commit()
+                if outcome.service.state == "absent":
+                    released.add(found.name)
+        if time.monotonic() >= deadline:
+            names = ", ".join(sorted(s.name for s in services))
+            raise ViewerListenerCleanupIncomplete(
+                f"These viewer load balancer Services were not confirmed removed in time, so the cluster was not "
+                f"destroyed: {names}. Retry the teardown; see docs/operations/cellxgene-viewers.md."
+            )
+        await asyncio.sleep(poll_seconds)
+
+
+async def _record_for(db: AsyncSession, found) -> CellxgeneViewerWorkload | None:
+    """The recorded attempt a live Service belongs to (publication and attempt labels), if any."""
+    if found.attempt is None:
+        return None
+    return (
+        await db.execute(
+            select(CellxgeneViewerWorkload).where(
+                CellxgeneViewerWorkload.publication_id == found.publication_id,
+                CellxgeneViewerWorkload.attempt == found.attempt,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def retain_viewers_of_deleted_file(session: AsyncSession, file_id: int, org_id: int) -> int:
+    """Before a File's publication rows are deleted, in the same transaction: keep their viewers' records.
+
+    File deletion never stops a running viewer. Its record (organization, publication, attempt,
+    cluster instance, namespace, names and UIDs) stays, marked ``publication_deleted_at``; one that was
+    serving or starting becomes ``retained`` (operator inspection only, never cleaned automatically,
+    restarts included). An Unpublish or failed-launch cleanup already in progress still completes.
+    A publication from before attempts were recorded gets a legacy record so it is not untracked.
+    Returns how many records were kept.
+    """
+    pubs = (
+        (
+            await session.execute(
+                select(CellxgenePublication)
+                .where(CellxgenePublication.file_id == file_id, CellxgenePublication.organization_id == org_id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
+    now = _now()
+    kept = 0
+    for pub in pubs:
+        records = (
+            (
+                await session.execute(
+                    select(CellxgeneViewerWorkload)
+                    .where(
+                        CellxgeneViewerWorkload.publication_id == pub.id,
+                        CellxgeneViewerWorkload.organization_id == org_id,
+                    )
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not records and pub.status in ("publishing", "published", "running", "unpublishing", "failed"):
+            legacy = _legacy_record(pub)
+            legacy.state = "retained"
+            session.add(legacy)
+            records = [legacy]
+        for record in records:
+            record.publication_deleted_at = now
+            if record.state in ("creating", "observing", "serving"):
+                record.state = "retained"
+                record.cleanup_cause = None
+            record.updated_at = now
+            kept += 1
+    await session.flush()
+    if kept:
+        logger.warning("File %s deleted with %d viewer record(s) kept for operator review", file_id, kept)
+    return kept

@@ -1917,6 +1917,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_file_deletion_viewers.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_file_download.py": {
    "category": "real_commit",
    "evidence": [
@@ -6514,6 +6524,16 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_teardown_viewer_listeners.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_template_notebooks.py": {
    "category": "real_commit",

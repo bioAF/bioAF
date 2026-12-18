@@ -939,11 +939,20 @@ async def teardown_stack(
     )
 
     outcome = OperationOutcome()
+    terraform_started = True
     async with aclosing(_run_destroy(session, user_id, "compute")) as events:
         async for event in events:
             outcome.observe(event)
+            if event.event_type == "apply_error" and (event.extra or {}).get("terraform_started") is False:
+                terraform_started = False
             if event.event_type != INTERRUPTED_EVENT:
                 yield event
+
+    if outcome.failed and not terraform_started:
+        # Stopped before Terraform started (EKS viewer load balancers not confirmed removed): nothing was
+        # destroyed, so the cluster is not orphaned. The teardown can be retried.
+        yield TerraformProgressEvent(event_type="stack_error", message="Teardown failed")
+        return
 
     if outcome.failed:
         # Log the cluster and its service accounts as orphaned

@@ -30,6 +30,7 @@ from app.adapters.models import (
     ServiceState,
     ViewerObservation,
     ViewerRelease,
+    ViewerService,
     ViewerWorkload,
 )
 
@@ -549,6 +550,41 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                     if kind == "main" and (reason == "CrashLoopBackOff" or (terminated and terminated.exit_code)):
                         return "application", reason or "Error"
         return None, None
+
+    async def list_viewer_services(self, namespace: str = DEFAULT_CELLXGENE_NAMESPACE) -> list[ViewerService]:
+        """Every Service in the viewer namespace that carries the managed label (raises if unreadable).
+
+        An absent namespace has none. Labels are reported as found; callers verify ownership.
+        """
+        await self._get_api_client_async()
+        core_v1 = await k8s_call(self._get_k8s_core_client)
+        try:
+            listed = await k8s_call(
+                core_v1.list_namespaced_service, namespace=namespace, label_selector="bioaf.io/managed=true"
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return []
+            raise
+        found: list[ViewerService] = []
+        for svc in getattr(listed, "items", None) or []:
+            labels = (svc.metadata.labels or {}) if svc.metadata else {}
+
+            def _int(value):
+                return int(value) if isinstance(value, str) and value.isdigit() else None
+
+            found.append(
+                ViewerService(
+                    name=svc.metadata.name,
+                    uid=_uid(svc),
+                    service_type=getattr(svc.spec, "type", None),
+                    publication_id=_int(labels.get("bioaf.io/publication")),
+                    attempt=labels.get("bioaf.io/attempt"),
+                    organization_id=_int(labels.get("bioaf.io/organization")),
+                    selector=dict(getattr(svc.spec, "selector", None) or {}),
+                )
+            )
+        return found
 
     async def release_viewer(self, workload: ViewerWorkload, *, service_only: bool = False) -> ViewerRelease:
         """Delete the viewer's owned Deployment (with its Pods) and Service, each independently, and confirm.

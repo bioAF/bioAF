@@ -141,6 +141,12 @@ class TerraformCloud(ABC):
         """After a successful destroy. Default: nothing."""
         return None
 
+    async def before_destroy_apply(self, session, module_name: str, config: dict, plan: dict) -> None:
+        """After a destroy plan is captured and its state verified, before Terraform is started: release
+        what this cloud's controllers must remove while the cluster still exists. Raise to refuse (nothing
+        is destroyed). Default: nothing (the GCP destroy sequence is unchanged)."""
+        return None
+
     # --- cluster settings (the seven editable k8s_* pool settings) ---
 
     @abstractmethod
@@ -416,12 +422,29 @@ class AwsTerraformCloud(TerraformCloud):
             finally:
                 await aws_cluster_settings.finish_apply(session, config, run_id=run_id, succeeded=succeeded)
 
+    async def before_destroy_apply(self, session, module_name, config, plan):
+        # EKS: a viewer's LoadBalancer Service owns a classic ELB and security group that only the
+        # in-cluster controller removes. Destroying EKS first leaves both behind and blocks VPC deletion
+        # (dec-sec step 04 finding). Only when this checked plan really destroys the cluster.
+        if module_name == "compute" and _plan_deletes(plan, "aws_eks_cluster"):
+            from app.services.cellxgene_service import release_viewer_listeners
+
+            await release_viewer_listeners()
+
     async def finish_destroy(self, session, module_name):
         if module_name == "compute":
             from app.services import aws_cluster_settings, eks_endpoint
 
             await eks_endpoint.finish_destroy(session)
             await aws_cluster_settings.finish_destroy(session)
+
+
+def _plan_deletes(plan: dict, resource_type: str) -> bool:
+    """Whether a ``terraform show -json`` plan deletes any resource of ``resource_type``."""
+    return any(
+        change.get("type") == resource_type and "delete" in ((change.get("change") or {}).get("actions") or [])
+        for change in (plan or {}).get("resource_changes") or []
+    )
 
 
 _RESTORE = (

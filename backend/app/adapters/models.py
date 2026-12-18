@@ -790,6 +790,18 @@ class ViewerRelease(BaseModel):
         return {k: getattr(self, k).state for k in ("deployment", "service", "pods")}
 
 
+class ViewerService(BaseModel):
+    """A managed Service found in the viewer namespace (a teardown inventory entry)."""
+
+    name: str
+    uid: str | None = None
+    service_type: str | None = None
+    publication_id: int | None = None
+    attempt: str | None = None
+    organization_id: int | None = None
+    selector: dict = Field(default_factory=dict)
+
+
 class CellxgeneInstance(BaseModel):
     publication_id: int
     status: ServiceState
