@@ -396,8 +396,11 @@ class NotebookExecutionService:
     @staticmethod
     def failed_to_launch(cs: ComputeSession) -> bool:
         """Whether a failed run failed before it ran (its launch was refused, lost or never recorded)."""
+        lifecycle = (getattr(cs, "provider_metadata", None) or {}).get("lifecycle") or {}
         return (
-            cs.status == "failed" and _lifecycle(cs).get("launch") in ("pending", "unknown") and not cs.compute_job_ref
+            getattr(cs, "status", None) == "failed"
+            and lifecycle.get("launch") in ("pending", "unknown")
+            and not getattr(cs, "compute_job_ref", None)
         )
 
     @staticmethod
