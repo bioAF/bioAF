@@ -238,3 +238,48 @@ async def test_a_later_confirmed_save_refreshes_a_registered_file_at_the_same_pa
         await session.commit()
     row = (await session.execute(select(File).where(File.storage_uri == files[0]["gcs_uri"]))).scalar_one()
     assert row.size_bytes == 999
+
+
+class _LostReleaseReplyAdapter:
+    """A confirmed save whose inventory is recorded, then the release reply is lost."""
+
+    manages_workloads = True
+
+    def __init__(self, files):
+        self.files = files
+        self.terminate_calls: list[dict] = []
+
+    def resolve_workload(self, ns):
+        from app.adapters.notebooks.kubernetes import notebook_workload
+
+        return notebook_workload(ns.id, ns.user_id, ns.session_type, pod_name=ns.compute_job_ref), None
+
+    async def workload_cluster(self):
+        return None
+
+    async def terminate_session(self, session_id, **kwargs):
+        self.terminate_calls.append(kwargs)
+        await kwargs["before_release"](self.files)
+        raise TimeoutError("the delete was sent; its reply was lost")
+
+
+async def test_a_lost_release_reply_after_a_confirmed_save_never_saves_again(session, admin_user, db_engine):
+    """Third review: a retried save left newer bytes in working while results kept the first save's."""
+    from app.platform.platform_config_service import PlatformConfigService
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns, store, files = await _world(session, admin_user)
+    sid = ns.id
+    await PlatformConfigService.set(session, "working_bucket_name", WORK)
+    await session.commit()
+    adapter = _LostReleaseReplyAdapter(files)
+    with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+        await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=adapter)
+        await session.commit()
+    async with factory() as db:
+        row = await db.get(NotebookSession, sid)
+        cleanup = row.provider_metadata["lifecycle"]["cleanup"]
+    # The save was confirmed (its inventory is durable): what is owed now is only the release.
+    assert cleanup["state"] == "pending"
+    assert cleanup["save_outputs"] is False
+    assert row.provider_metadata["lifecycle"]["outputs_pending"]["files"] == files

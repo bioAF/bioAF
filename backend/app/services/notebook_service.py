@@ -669,10 +669,14 @@ async def _fail_reserved_launch(session: AsyncSession, ns: NotebookSession, reas
     )
 
 
-async def mark_cleanup_pending(session: AsyncSession, ns: NotebookSession, *, save_outputs: bool = False) -> None:
+async def mark_cleanup_pending(
+    session: AsyncSession, ns: NotebookSession, *, save_outputs: bool = False, save_confirmed: bool = False
+) -> None:
+    """Queue cleanup. ``save_outputs`` owes a save; ``save_confirmed`` clears one (only a confirmed save may)."""
     from app.services.notebook_lifecycle import record_cleanup
 
-    await record_cleanup(session, ns, {"state": "pending", **({"save_outputs": True} if save_outputs else {})})
+    owed = {"save_outputs": False} if save_confirmed else ({"save_outputs": True} if save_outputs else {})
+    await record_cleanup(session, ns, {"state": "pending", **owed})
 
 
 async def terminate_verified(
@@ -763,8 +767,16 @@ async def _terminate_claimed(
         kwargs["ran"] = ran
     if verdict.workload is not None:
         kwargs["workload"] = verdict.workload  # the verified identity, used as is by the adapter
+    confirmed: list[bool] = []
     if before_release is not None:
-        kwargs["before_release"] = before_release
+
+        async def recorded_then_release(files):
+            # Reached only after every save step succeeded; once the caller has recorded the files the
+            # save is confirmed, whatever happens to the release that follows.
+            await before_release(files)
+            confirmed.append(True)
+
+        kwargs["before_release"] = recorded_then_release
     try:
         if verdict.workload is not None:
             target_id = str(verdict.workload.session_id)
@@ -774,8 +786,13 @@ async def _terminate_claimed(
     except Exception as e:
         logger.warning("Failed to terminate session %s: %s", ns.id, e)
         if _lifecycle(ns) or verdict.kind == "ok":
-            # Saving may not have happened; a retry saves again before deleting.
-            await mark_cleanup_pending(session, ns, save_outputs=ran)
+            if confirmed:
+                # The save was confirmed and its files recorded before the release whose reply was lost:
+                # the retry only releases. Saving again would leave newer bytes beside the recorded ones.
+                await mark_cleanup_pending(session, ns, save_confirmed=True)
+            else:
+                # Saving may not have happened; a retry saves again before deleting.
+                await mark_cleanup_pending(session, ns, save_outputs=ran)
         return TerminationResult()
     await record_release(session, ns, result)
     if result.provider_details.get("save_failed"):
