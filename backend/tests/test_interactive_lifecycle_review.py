@@ -388,3 +388,92 @@ async def test_a_publication_deleted_during_its_publish_answers_404(client, sess
             headers={"Authorization": f"Bearer {admin_token}"},
         )
     assert response.status_code == 404
+
+
+# -- third review ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "missing", ["cluster_instance", "service_uid", "both"], ids=["no instance", "no service uid", "neither"]
+)
+async def test_teardown_refuses_a_recorded_attempt_without_complete_ownership_evidence(
+    session, admin_user, db_engine, missing
+):
+    """Third review: a recorded attempt with no recorded cluster instance or Service UID was released."""
+    r = CellxgeneViewerWorkload(
+        organization_id=admin_user.organization_id,
+        publication_id=9,
+        attempt="a9",
+        cluster_instance=None if missing in ("cluster_instance", "both") else "instance-a",
+        namespace="bioaf-cellxgene",
+        deployment_name="cellxgene-9",
+        service_name="cellxgene-9",
+        service_uid=None if missing in ("service_uid", "both") else "svc-9",
+        state="serving",
+    )
+    session.add(r)
+    await session.commit()
+    cluster = FakeCluster([[_svc(9, attempt="a9", uid="svc-9")], []])
+    cluster.workload_cluster_instance = AsyncMock(return_value="instance-a")
+    with pytest.raises(ViewerListenerCleanupIncomplete):
+        await _run(cluster, async_sessionmaker(db_engine, expire_on_commit=False))
+    assert not cluster.released
+
+
+async def test_readiness_and_unpublish_at_once_never_deadlock(session, world):
+    """Third review: Unpublish's autoflush locked the publication before the attempt record."""
+    import asyncio
+
+    pub_id = await _publish(session, world)
+    fake = world["fake"]
+    observing, proceed = asyncio.Event(), asyncio.Event()
+
+    async def observe(workload):
+        observing.set()
+        await proceed.wait()
+        return ViewerObservation(phase="ready", address="192.0.2.1")
+
+    fake.observe_viewer = observe
+    reconcile = asyncio.create_task(_pass(world))
+    await asyncio.wait_for(observing.wait(), 5)
+
+    async def unpublish():
+        async with world["factory"]() as db:
+            pub = await CellxgeneService.unpublish_dataset(db, world["org"], pub_id, world["user"])
+            await db.commit()
+            return pub
+
+    withdraw = asyncio.create_task(unpublish())
+    await asyncio.sleep(0.5)  # Unpublish is now waiting on the attempt the pass holds
+    proceed.set()
+    counts, pub = await asyncio.wait_for(asyncio.gather(reconcile, withdraw), 15)
+    assert counts["errors"] == 0
+    assert pub.status == "unpublished"
+    p, _ = await _state(world, pub_id)
+    assert p.status == "unpublished"
+
+
+async def test_a_file_deleted_while_unpublish_releases_its_viewer_raises_nothing(session, world):
+    """Third review: the publication row vanished under Unpublish, whose flush raised StaleDataError."""
+    from sqlalchemy import delete
+
+    from app.services.cellxgene_service import retain_viewers_of_deleted_file
+
+    pub_id = await _publish(session, world)
+    fake = world["fake"]
+    original = fake.release_viewer
+
+    async def release(workload, *, service_only=False):
+        async with world["factory"]() as db:  # File deletion, committed while the release is in flight
+            await retain_viewers_of_deleted_file(db, world["file"], world["org"])
+            await db.execute(delete(CellxgenePublication).where(CellxgenePublication.file_id == world["file"]))
+            await db.commit()
+        return await original(workload, service_only=service_only)
+
+    fake.release_viewer = release
+    async with world["factory"]() as db:
+        await CellxgeneService.unpublish_dataset(db, world["org"], pub_id, world["user"])
+        await db.commit()
+    p, [r] = await _state(world, pub_id)
+    assert p is None
+    assert r.state == "released" and r.publication_deleted_at is not None

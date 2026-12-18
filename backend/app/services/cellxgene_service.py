@@ -52,16 +52,18 @@ def viewer_workload_for(record: CellxgeneViewerWorkload) -> ViewerWorkload:
 LEGACY_ATTEMPT = "legacy"
 
 
-async def _transition(session: AsyncSession, pub_id: int, org_id: int, expected: tuple, **values) -> bool:
-    """One guarded publication update (organization, expected status); True when it applied."""
-    from sqlalchemy import update
+async def _transition(session: AsyncSession, pub_id: int, org_id: int, expected: tuple | None, **values) -> bool:
+    """One guarded publication update (organization, expected status, or any when None); True when it applied.
+
+    False also when the row is gone (deleted with its File): never an ORM flush that would raise."""
+    from sqlalchemy import true, update
 
     result = await session.execute(
         update(CellxgenePublication)
         .where(
             CellxgenePublication.id == pub_id,
             CellxgenePublication.organization_id == org_id,
-            CellxgenePublication.status.in_(expected),
+            CellxgenePublication.status.in_(expected) if expected is not None else true(),
         )
         .values(**values)
         .execution_options(synchronize_session=False)
@@ -224,43 +226,74 @@ class CellxgeneService:
         until the resources are confirmed gone, and the scheduled pass retries it. A late readiness
         result can never revive the publication.
         """
+        from sqlalchemy.orm.attributes import set_committed_value
+
         pub = await CellxgeneService.get_publication(session, org_id, publication_id)
         if not pub:
             return None
 
-        pub.status = "unpublishing"
-        records = await _active_records(session, org_id, publication_id)
-        if not records:
-            # Every attempt already released (a repeated Unpublish): release again, idempotently, through
-            # the newest record rather than adding a duplicate legacy attempt.
-            latest = await _latest_record(session, org_id, publication_id)
-            if latest is not None:
-                records = [latest]
-            else:
-                records = [_legacy_record(pub)]
-                session.add(records[0])
+        # One lock order everywhere: the attempt records first, then the publication. Nothing in memory
+        # is changed before the records are locked, so no autoflush can take the publication's lock first.
+        with session.no_autoflush:
+            records = await _active_records(session, org_id, publication_id)
+            if not records:
+                # Every attempt already released (a repeated Unpublish): release again, idempotently,
+                # through the newest record rather than adding a duplicate legacy attempt.
+                latest = await _latest_record(session, org_id, publication_id)
+                if latest is not None:
+                    records = [latest]
+                else:
+                    records = [_legacy_record(pub)]
+                    session.add(records[0])
         for record in records:
             record.state = "releasing"
             record.cleanup_cause = "unpublish"
             record.updated_at = _now()
+        await session.flush()
+        if not await _transition(session, pub.id, org_id, None, status="unpublishing"):
+            # Deleted with its File meanwhile; its records were kept, and the cleanup recorded here still runs.
+            await session.commit()
+            return None
+        set_committed_value(pub, "status", "unpublishing")
         await session.commit()
+        record_ids = [r.id for r in records]
 
         adapter = get_cellxgene_adapter()
         failed = False
+        outcomes: dict[int, ViewerRelease] = {}
         for record in records:
             try:
-                release = await adapter.release_viewer(viewer_workload_for(record))
+                outcomes[record.id] = await adapter.release_viewer(viewer_workload_for(record))
             except Exception as e:
                 logger.error("Failed to teardown cellxgene pod for publication %d: %s", publication_id, e)
                 failed = True
+        # The records are read again, locked, before the publication (a File deletion may have changed
+        # either while the cluster was answering); each outcome is applied to what is stored now.
+        fresh = (
+            (
+                await session.execute(
+                    select(CellxgeneViewerWorkload)
+                    .where(CellxgeneViewerWorkload.id.in_(record_ids or [-1]))
+                    .order_by(CellxgeneViewerWorkload.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for record in fresh:
+            release = outcomes.get(record.id)
+            if release is None:
                 continue
             _record_release(record, release)
             failed = failed or release.failed or release.blocked
+        await session.flush()
         if failed:
-            pub.status = "failed"
+            values: dict = {"status": "failed"}
         else:
-            pub.status = "unpublished"
-            pub.unpublished_at = _now()
+            values = {"status": "unpublished", "unpublished_at": _now()}
+        applied = await _transition(session, pub.id, org_id, ("unpublishing",), **values)
 
         await log_action(
             session,
@@ -270,6 +303,16 @@ class CellxgeneService:
             action="unpublish",
         )
         await session.flush()
+        if not applied:
+            current = await session.scalar(select(CellxgenePublication.status).where(CellxgenePublication.id == pub.id))
+            if current is None:
+                logger.warning("cellxgene publication %d was deleted with its File during Unpublish", pub.id)
+                await session.commit()  # the release outcome is kept; the caller answers not found
+                return None
+            set_committed_value(pub, "status", current)
+            return pub
+        for key, value in values.items():
+            set_committed_value(pub, key, value)
         return pub
 
     @staticmethod
@@ -701,11 +744,17 @@ async def _teardown_identity(db: AsyncSession, found, current_instance: str | No
     if found.attempt is not None:
         if record is None:
             return None, None, "no recorded attempt matches its labels"
-        if record.cluster_instance and current_instance is None:
+        # Complete evidence only: the recorded cluster instance and Service UID, both present and both
+        # matching. A record missing either (its create reply was lost) is left to an operator.
+        if not record.cluster_instance:
+            return record, None, "its record has no cluster instance"
+        if not record.service_uid:
+            return record, None, "its record has no Service UID"
+        if current_instance is None:
             return record, None, "the current cluster instance cannot be confirmed"
-        if record.cluster_instance and record.cluster_instance != current_instance:
+        if record.cluster_instance != current_instance:
             return record, None, "its record is on another cluster instance"
-        if record.service_uid and found.uid != record.service_uid:
+        if found.uid != record.service_uid:
             return record, None, "its UID is not the recorded one (a replacement)"
         # The recorded identity, unchanged: the adapter rechecks the cluster instance and the UID.
         return record, viewer_workload_for(record), None

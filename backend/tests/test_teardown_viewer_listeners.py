@@ -97,6 +97,7 @@ async def test_each_verified_service_is_removed_and_confirmed_and_progress_recor
         organization_id=admin_user.organization_id,
         publication_id=7,
         attempt="a7",
+        cluster_instance="instance-a",  # complete evidence: instance and Service UID (third review)
         namespace="bioaf-cellxgene",
         deployment_name="cellxgene-7",
         service_name="cellxgene-7",
@@ -107,6 +108,7 @@ async def test_each_verified_service_is_removed_and_confirmed_and_progress_recor
     await session.commit()
     await _vouch(session, admin_user, 8)
     cluster = FakeCluster([[_svc(7, attempt="a7", uid="svc-uid-7"), _svc(8)], []])
+    cluster.workload_cluster_instance = AsyncMock(return_value="instance-a")
     assert await _run(cluster, factory) == 2
     by_pub = {w.publication_id: w for w in cluster.released}
     assert by_pub[7].attempt == "a7" and by_pub[7].service_uid == "svc-uid-7"  # the recorded identity, as is
