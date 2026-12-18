@@ -401,6 +401,7 @@ class NotebookService:
                         session_id=notebook_session.id,
                         working_bucket=working_bucket,
                         results_bucket=results_bucket,
+                        organization_id=notebook_session.organization_id,
                     )
                     notebook_session.gcs_output_prefix = final_prefix
             except Exception as e:

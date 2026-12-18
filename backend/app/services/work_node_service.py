@@ -660,6 +660,7 @@ class WorkNodeService:
                         session_id=node.id,
                         working_bucket=working_bucket,
                         results_bucket=results_bucket,
+                        organization_id=node.organization_id,
                     )
                     node.gcs_output_prefix = final_prefix
             except Exception as e:

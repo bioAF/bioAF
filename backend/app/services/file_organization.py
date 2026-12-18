@@ -108,6 +108,104 @@ class FileOrganizationService:
         return {"bioaf-file-uuid": str(file_uuid), "bioaf-organization-id": str(org_id)}
 
     @staticmethod
+    async def publish_copy(session: AsyncSession, file, *, org_id: int, source_uri: str, destination_uri: str) -> tuple:
+        """Publish ``file``'s bytes at ``destination_uri`` create-only, under write admission.
+
+        Returns ``(previous, destination, proven_copy)``: the pinned source identity (None when the
+        source is gone), the identity now at the destination, and whether its bytes are proven to be
+        the source's. An object already at the destination is adopted only when it is provably this
+        File's own earlier copy; anything else raises (ConflictError or StateError) and changes nothing.
+        ``file`` must be locked (``storage_cleanup.lock_file_for_storage_change``); the caller records
+        the relocation (``storage_cleanup.record_relocation``), and the source is removed only after it
+        commits. Shared by organizing Files and by moving session outputs to the results store.
+        """
+        from app.adapters.models import DestinationExists, ObjectChanged, StorageObjectNotFound
+        from app.adapters.registry import get_storage_adapter
+        from app.exceptions import ConflictError, StateError
+        from app.services.file_verification_service import recorded_bytes_evidence
+        from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused, admitted
+
+        previous = destination = None
+        proven_copy = False
+        adapter = get_storage_adapter()
+        owner = FileOrganizationService._owner_metadata(file.uuid, org_id)
+        async with admitted(session, error=StorageWritesPaused, message=STORAGE_PAUSED):
+            try:
+                previous = await adapter.object_identity(source_uri)
+            except StorageObjectNotFound:
+                previous = None
+            for _attempt in range(2):
+                try:
+                    observed = await adapter.inspect_object(destination_uri)
+                except StorageObjectNotFound:
+                    observed = None
+                if observed is None:
+                    if previous is None:
+                        raise StateError("This file's stored copy could not be found, so it was not moved.")
+                    try:
+                        destination = await adapter.copy_create_only(
+                            source_uri, destination_uri, source_identity=previous, metadata=owner
+                        )
+                    except DestinationExists:
+                        continue
+                    except ObjectChanged:
+                        raise ConflictError("This file's stored copy changed while it was being moved. Try again.")
+                    # Published from exactly the pinned source version.
+                    proven_copy = True
+                    break
+                tags = observed.metadata or {}
+                same_size = previous is None or observed.identity.size_bytes == previous.size_bytes
+                if all(tags.get(k) == v for k, v in owner.items()) and same_size:
+                    # This File's own tagged copy from an earlier, interrupted move. One rule
+                    # (ninth review): the last recoverable copy is never deleted.
+                    if previous is None:
+                        # The source is gone, so this copy is the only one left: keep it and
+                        # point the File at it, as before. Its bytes are not proven, so
+                        # readiness never accepts them on the copy's say-so.
+                        destination = observed.identity
+                        break
+                    verdict = await FileOrganizationService._compare_copy(adapter, previous, observed.identity)
+                    if verdict == "same":
+                        # The digests describe the versions compared; the name must still hold
+                        # that version, as a fresh copy is checked (tenth review, finding 3).
+                        try:
+                            live = await adapter.object_identity(destination_uri)
+                        except StorageObjectNotFound:
+                            live = None
+                        except Exception as exc:
+                            # A read that cannot finish is inconclusive, as a failed digest is.
+                            logger.warning(
+                                "A leftover copy could not be read again (error_type=%s); kept",
+                                type(exc).__name__,
+                            )
+                            raise ConflictError(
+                                "This file's earlier copy could not be checked, so it was not moved. Try again."
+                            ) from exc
+                        if live is None or live.version != observed.identity.version:
+                            raise ConflictError("This file's earlier copy changed while it was being moved. Try again.")
+                        destination = observed.identity
+                        proven_copy = True
+                        break
+                    # A difference alone does not say which side is right (tenth review,
+                    # finding 1): the copy is removed only when the source is proven to be the
+                    # File's recorded bytes. Otherwise keep both and change nothing.
+                    if verdict == "unknown" or await recorded_bytes_evidence(session, file, previous) is not True:
+                        raise ConflictError(
+                            "This file's earlier copy could not be checked, so it was not moved. Try again."
+                        )
+                    # Proven wrong against a source proven right: remove exactly that leftover
+                    # and copy again from the pinned source on the next attempt.
+                    try:
+                        await adapter.delete_if_unchanged(observed.identity)
+                    except ObjectChanged:
+                        raise ConflictError("This file's earlier copy changed while it was being moved. Try again.")
+                    continue
+                raise ConflictError("Something else is already stored where this file would go. Nothing was moved.")
+            if destination is None:
+                raise ConflictError("Something else is already stored where this file would go. Nothing was moved.")
+        return previous, destination, proven_copy
+
+    @staticmethod
     async def _relocate(
         session: AsyncSession,
         *,
@@ -128,15 +226,11 @@ class FileOrganizationService:
         to the same target). An object other live records also name is refused: moving it would break
         them, and copying its current bytes would not recover theirs.
         """
-        from app.adapters.models import DestinationExists, ObjectChanged, StorageObjectNotFound
-        from app.adapters.registry import get_storage_adapter
-        from app.exceptions import ConflictError, StateError
+        from app.exceptions import ConflictError
         from app.models.experiment import Experiment
         from app.models.file import File
         from app.services import storage_cleanup
         from app.services.entity_references import verify_association_targets
-        from app.services.file_verification_service import recorded_bytes_evidence
-        from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused, admitted
         from sqlalchemy import func, or_, select
 
         file = await storage_cleanup.lock_file_for_storage_change(session, file_id, org_id)
@@ -166,84 +260,9 @@ class FileOrganizationService:
                     "This file's stored copy is shared with other files, so it cannot be moved. "
                     "An administrator needs to check it."
                 )
-            adapter = get_storage_adapter()
-            owner = FileOrganizationService._owner_metadata(file.uuid, org_id)
-            async with admitted(session, error=StorageWritesPaused, message=STORAGE_PAUSED):
-                try:
-                    previous = await adapter.object_identity(old_uri)
-                except StorageObjectNotFound:
-                    previous = None
-                for _attempt in range(2):
-                    try:
-                        observed = await adapter.inspect_object(destination_uri)
-                    except StorageObjectNotFound:
-                        observed = None
-                    if observed is None:
-                        if previous is None:
-                            raise StateError("This file's stored copy could not be found, so it was not moved.")
-                        try:
-                            destination = await adapter.copy_create_only(
-                                old_uri, destination_uri, source_identity=previous, metadata=owner
-                            )
-                        except DestinationExists:
-                            continue
-                        except ObjectChanged:
-                            raise ConflictError("This file's stored copy changed while it was being moved. Try again.")
-                        # Published from exactly the pinned source version.
-                        proven_copy = True
-                        break
-                    tags = observed.metadata or {}
-                    same_size = previous is None or observed.identity.size_bytes == previous.size_bytes
-                    if all(tags.get(k) == v for k, v in owner.items()) and same_size:
-                        # This File's own tagged copy from an earlier, interrupted move. One rule
-                        # (ninth review): the last recoverable copy is never deleted.
-                        if previous is None:
-                            # The source is gone, so this copy is the only one left: keep it and
-                            # point the File at it, as before. Its bytes are not proven, so
-                            # readiness never accepts them on the copy's say-so.
-                            destination = observed.identity
-                            break
-                        verdict = await FileOrganizationService._compare_copy(adapter, previous, observed.identity)
-                        if verdict == "same":
-                            # The digests describe the versions compared; the name must still hold
-                            # that version, as a fresh copy is checked (tenth review, finding 3).
-                            try:
-                                live = await adapter.object_identity(destination_uri)
-                            except StorageObjectNotFound:
-                                live = None
-                            except Exception as exc:
-                                # A read that cannot finish is inconclusive, as a failed digest is.
-                                logger.warning(
-                                    "A leftover copy could not be read again (error_type=%s); kept",
-                                    type(exc).__name__,
-                                )
-                                raise ConflictError(
-                                    "This file's earlier copy could not be checked, so it was not moved. Try again."
-                                ) from exc
-                            if live is None or live.version != observed.identity.version:
-                                raise ConflictError(
-                                    "This file's earlier copy changed while it was being moved. Try again."
-                                )
-                            destination = observed.identity
-                            proven_copy = True
-                            break
-                        # A difference alone does not say which side is right (tenth review,
-                        # finding 1): the copy is removed only when the source is proven to be the
-                        # File's recorded bytes. Otherwise keep both and change nothing.
-                        if verdict == "unknown" or await recorded_bytes_evidence(session, file, previous) is not True:
-                            raise ConflictError(
-                                "This file's earlier copy could not be checked, so it was not moved. Try again."
-                            )
-                        # Proven wrong against a source proven right: remove exactly that leftover
-                        # and copy again from the pinned source on the next attempt.
-                        try:
-                            await adapter.delete_if_unchanged(observed.identity)
-                        except ObjectChanged:
-                            raise ConflictError("This file's earlier copy changed while it was being moved. Try again.")
-                        continue
-                    raise ConflictError("Something else is already stored where this file would go. Nothing was moved.")
-                if destination is None:
-                    raise ConflictError("Something else is already stored where this file would go. Nothing was moved.")
+            previous, destination, proven_copy = await FileOrganizationService.publish_copy(
+                session, file, org_id=org_id, source_uri=old_uri, destination_uri=destination_uri
+            )
             await storage_cleanup.record_relocation(
                 session, file, destination=destination, previous=previous, proven_copy=proven_copy
             )

@@ -270,6 +270,7 @@ class NotebookExecutionService:
                     session_id=cs.id,
                     working_bucket=working_bucket,
                     results_bucket=results_bucket,
+                    organization_id=cs.organization_id,
                 )
                 cs.gcs_output_prefix = final_prefix
 
