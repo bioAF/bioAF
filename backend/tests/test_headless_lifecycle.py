@@ -361,3 +361,117 @@ async def test_headless_results_whose_registration_failed_are_finished_without_t
     cs = await _poll(session, cs, adapter)
     assert cs.status == "completed"
     adapter.terminate_session.assert_not_awaited()  # finished from the record, not the (gone) Pod
+
+
+# -- third review ---------------------------------------------------------------------------------
+
+
+class _Crash(BaseException):
+    """The worker process dies: nothing after this point runs, and its open transaction is lost."""
+
+
+def _saving_terminate(out, *, after=None):
+    async def terminate(session_id, **kwargs):
+        files = [{"filename": out.filename, "gcs_uri": out.storage_uri, "size_bytes": 3}]
+        await kwargs["before_release"](files)
+        if after is not None:
+            raise after
+        release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
+        return TerminationResult(output_files=[out], provider_details={"saved": True, "release": release})
+
+    return terminate
+
+
+_OUT = StoredObject(filename="deg.csv", storage_uri="gs://w/sessions/1/outputs/deg.csv", size_bytes=3)
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_the_inventory_is_recorded_still_releases_the_pod(session, admin_user, monkeypatch):
+    """Third review: recovery finished the results from the record but never released the live Pod."""
+    adapter = _adapter(status=ServiceState.STOPPED)
+    adapter.terminate_session = AsyncMock(side_effect=_saving_terminate(_OUT, after=_Crash()))
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    with pytest.raises(_Crash):
+        await _poll(session, cs, adapter)
+    await session.rollback()
+    await session.refresh(cs)
+    assert cs.status == "running" and nes._lifecycle(cs).get("outputs_pending")
+
+    recovery = _adapter(
+        status=ServiceState.STOPPED,
+        terminate=TerminationResult(
+            provider_details={"release": {"pod": {"state": "absent"}, "service": {"state": "absent"}}}
+        ),
+    )
+    cs = await _poll(session, cs, recovery)
+    assert cs.status == "completed"
+    recovery.terminate_session.assert_awaited_once()
+    assert recovery.terminate_session.await_args.kwargs["ran"] is False  # released, never saved again
+    assert nes._lifecycle(cs)["cleanup"]["state"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_lost_release_reply_after_a_confirmed_headless_save_owes_only_the_release(
+    session, admin_user, monkeypatch
+):
+    adapter = _adapter(status=ServiceState.STOPPED)
+    adapter.terminate_session = AsyncMock(side_effect=_saving_terminate(_OUT, after=TimeoutError("reply lost")))
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    cs = await _poll(session, cs, adapter)
+    cleanup = nes._lifecycle(cs)["cleanup"]
+    assert cleanup["state"] == "pending" and cleanup["save_outputs"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_idle_headless_run_is_saved_and_released_through_its_own_identity(session, admin_user, monkeypatch):
+    """Third review: the idle stop omitted the run's organization, so nothing was saved or released."""
+    from app.services.session_monitor import SessionMonitorService
+
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    adapter.terminate_session = AsyncMock(side_effect=_saving_terminate(_OUT))
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=adapter),
+        patch("app.adapters.registry.get_notebook_adapter", return_value=adapter),
+    ):
+        await SessionMonitorService._terminate_idle_session(session, cs)
+    kwargs = adapter.terminate_session.await_args.kwargs
+    assert kwargs["session_type"] == "headless"
+    assert kwargs["organization_id"] == admin_user.organization_id
+    assert kwargs["ran"] is True
+    assert cs.status == "stopped"
+    assert nes._lifecycle(cs)["cleanup"]["state"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_headless_reconciliation_rotates_through_every_unfinished_run(
+    session, admin_user, monkeypatch, db_engine
+):
+    """Third review: each pass picked the same lowest ids, so later runs were never observed."""
+    adapter = _adapter(status=ServiceState.RUNNING)
+    ids = []
+    for _ in range(3):
+        cs = await _launch(session, admin_user, monkeypatch, adapter)
+        await session.commit()
+        ids.append(cs.id)
+    observed: list[str] = []
+    watcher = _adapter(status=ServiceState.RUNNING)
+
+    async def status(ref, **kwargs):
+        observed.append(ref)
+        return SessionStatus(session_id="s", status=ServiceState.RUNNING)
+
+    watcher.get_session_status = AsyncMock(side_effect=status)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    seen_ids = []
+    with patch.object(nes, "get_notebook_adapter", return_value=watcher):
+        for _ in range(3):
+            before = len(observed)
+            await NotebookExecutionService.reconcile_pending(factory, limit=1)
+            assert len(observed) == before + 1
+            async with factory() as db:
+                rows = [await db.get(ComputeSession, i) for i in ids]
+                seen_ids = [r.id for r in rows if nes._lifecycle(r).get("observed_at")]
+    assert sorted(seen_ids) == sorted(ids)

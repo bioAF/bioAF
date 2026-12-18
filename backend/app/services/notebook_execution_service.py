@@ -265,6 +265,10 @@ class NotebookExecutionService:
                 cs.status = "completed"
                 cs.stopped_at = _now()
                 await session.flush()
+            if (_lifecycle(cs).get("cleanup") or {}).get("state") != "complete":
+                # The save was confirmed, but the release may never have run (a crash between recording
+                # the files and deleting the Pod): release now, without saving again.
+                await NotebookExecutionService._terminate(session, cs, ran=False)
             return cs
 
         now = _now()
@@ -304,6 +308,32 @@ class NotebookExecutionService:
         return cs
 
     @staticmethod
+    async def stop_idle(session: AsyncSession, cs: ComputeSession) -> None:
+        """Stop a headless run that hit the idle timeout: save, register and release under its identity.
+
+        The run's own path (organization, cluster instance and Pod UID; the saved-files inventory before
+        the release), never the interactive stop. Registration that cannot finish now is finished later
+        from the record by ``reconcile_pending``.
+        """
+        cs.status = "stopped"
+        cs.stopped_at = _now()
+        await session.flush()
+        result = await NotebookExecutionService._terminate(session, cs, ran=True)
+        if not NotebookExecutionService._results_saved(result):
+            return
+        files = [
+            {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes} for o in result.output_files
+        ]
+        if result.output_prefix:
+            cs.gcs_output_prefix = result.output_prefix
+        if files:
+            from app.services.notebook_service import NotebookService
+
+            await NotebookService.finish_outputs(
+                session, cs, files, working_bucket=await NotebookExecutionService._working_bucket(session)
+            )
+
+    @staticmethod
     async def _fail(session: AsyncSession, cs: ComputeSession, message: str, *, ran: bool) -> None:
         """Mark the run failed, save what it produced (never registered) and release its Pod."""
         cs.status = "failed"
@@ -330,12 +360,15 @@ class NotebookExecutionService:
         adapter = get_notebook_adapter()
         working_bucket = await NotebookExecutionService._working_bucket(session)
 
+        confirmed: list[bool] = []
+
         async def record_saved(files: list[dict]) -> None:
             # The run's saved files are durable before its Pod is deleted (the same inventory as Stop).
             from app.services.notebook_service import NotebookService
 
             await NotebookService.record_outputs_pending(session, cs, files, working_bucket=working_bucket)
             await session.commit()
+            confirmed.append(True)
 
         try:
             result = await adapter.terminate_session(
@@ -354,7 +387,9 @@ class NotebookExecutionService:
             )
         except Exception as exc:
             logger.warning("Headless session %s was not released now (error_type=%s)", cs.id, type(exc).__name__)
-            _record_cleanup(cs, "pending", save_outputs=ran)
+            # A save whose files were recorded is confirmed: the retry only releases (never a second save
+            # whose newer bytes would sit beside the recorded ones).
+            _record_cleanup(cs, "pending", save_outputs=ran and not confirmed)
             await session.flush()
             return None
         details = result.provider_details or {}
@@ -399,7 +434,10 @@ class NotebookExecutionService:
         """
         from sqlalchemy import and_, func, or_
 
+        from sqlalchemy import text
+
         state = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "cleanup", "state")
+        observed = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "observed_at")
         async with session_factory() as db:
             ids = (
                 (
@@ -414,17 +452,35 @@ class NotebookExecutionService:
                                 ComputeSession.status.in_(("pending", "running")),
                                 and_(
                                     ComputeSession.status.in_(("failed", "completed", "stopped")),
-                                    state == "pending",
+                                    or_(
+                                        state == "pending",
+                                        func.jsonb_typeof(
+                                            ComputeSession.provider_metadata["lifecycle"]["outputs_pending"]
+                                        )
+                                        == "object",
+                                    ),
                                 ),
                             ),
                         )
-                        .order_by(ComputeSession.id)
+                        # Least recently observed first, so long-running runs never crowd out later ones.
+                        .order_by(observed.asc().nulls_first(), ComputeSession.id)
                         .limit(limit)
                     )
                 )
                 .scalars()
                 .all()
             )
+            if ids:
+                # Recorded before observing, so a run that errors still moves to the back of the queue.
+                await db.execute(
+                    text(
+                        "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+                        "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+                        "|| jsonb_build_object('observed_at', CAST(:now AS text))) WHERE id = ANY(:ids)"
+                    ),
+                    {"now": _now().isoformat(), "ids": list(ids)},
+                )
+                await db.commit()
         settled = 0
         for session_id in ids:
             try:
@@ -436,8 +492,21 @@ class NotebookExecutionService:
                         # Same path as the caller's poll: observe, then finalize or fail.
                         await NotebookExecutionService.poll_execution(db, cs)
                     else:
-                        owed = ((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")) is True
-                        await NotebookExecutionService._terminate(db, cs, ran=owed)
+                        pending_outputs = _lifecycle(cs).get("outputs_pending")
+                        if isinstance(pending_outputs, dict):
+                            # A finished run's confirmed results not yet registered or moved (an idle stop
+                            # or a failure): finished from the record; the run's status stands.
+                            from app.services.notebook_service import NotebookService
+
+                            await NotebookService.finish_outputs(
+                                db,
+                                cs,
+                                list(pending_outputs.get("files") or []),
+                                working_bucket=pending_outputs.get("working_bucket") or "",
+                            )
+                        if (_lifecycle(cs).get("cleanup") or {}).get("state") == "pending":
+                            owed = ((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")) is True
+                            await NotebookExecutionService._terminate(db, cs, ran=owed)
                     await db.commit()
                     if cs.status in ("completed", "failed") and (_lifecycle(cs).get("cleanup") or {}).get("state") in (
                         "complete",

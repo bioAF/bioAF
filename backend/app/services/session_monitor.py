@@ -84,14 +84,21 @@ class SessionMonitorService:
 
         logger.info("Terminating idle session %d (pod %s)", ns.id, ns.compute_job_ref)
 
-        # The same save, registration and release as Stop (never a bare terminate).
-        await NotebookService.terminate_and_save_outputs(
-            session, ns, ran=True, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)
-        )
+        if ns.session_type == "headless":
+            # A background execution is saved and released under its own identity (organization,
+            # cluster instance, Pod UID) through its owner, never the interactive stop.
+            from app.services.notebook_execution_service import NotebookExecutionService
 
-        now = datetime.now(timezone.utc)
-        ns.status = "stopped"
-        ns.stopped_at = now
+            await NotebookExecutionService.stop_idle(session, ns)
+        else:
+            # The same save, registration and release as Stop (never a bare terminate).
+            await NotebookService.terminate_and_save_outputs(
+                session, ns, ran=True, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)
+            )
+
+            now = datetime.now(timezone.utc)
+            ns.status = "stopped"
+            ns.stopped_at = now
 
         try:
             defer_event(

@@ -148,6 +148,8 @@ async def test_current_monitor_selection_is_characterized(
     adapter = _Adapter()
     monkeypatch.setattr(registry, "get_notebook_adapter", lambda: adapter)
     monkeypatch.setattr("app.services.notebook_service.get_notebook_adapter", lambda: adapter)
+    # A headless run is stopped through its own owner (third review), with the same adapter.
+    monkeypatch.setattr("app.services.notebook_execution_service.get_notebook_adapter", lambda: adapter)
 
     await SessionMonitorService.poll_notebook_sessions(session, idle_timeout_hours=4)
     assert bool(adapter.calls) is stopped
