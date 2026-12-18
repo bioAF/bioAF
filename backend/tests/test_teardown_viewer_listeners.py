@@ -255,3 +255,47 @@ async def test_teardown_logs_no_orphaned_cluster_when_terraform_never_started(se
         events = [e async for e in stack_deployment.teardown_stack(session, admin_user.id)]
     assert events[-1].event_type == "stack_error"
     orphan.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_owed_notebook_save_survives_a_teardown_that_clears_the_cluster(
+    session, admin_user, mode_adapter_factory
+):
+    """Teardown clears the cluster identity; a session that still owes its save is deferred, never cleared,
+    so the owed save stays visible (and is reported as lost if the Pod went with the cluster)."""
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+    from app.models.notebook_session import NotebookSession
+    from app.services.notebook_service import terminate_verified
+    from app.settings_contract import ComputeMode
+
+    ns = NotebookSession(
+        user_id=admin_user.id,
+        organization_id=admin_user.organization_id,
+        session_type="jupyter",
+        resource_profile="small",
+        cpu_cores=1,
+        memory_gb=2,
+        status="stopped",
+        compute_job_ref="bioaf-notebook-x",
+        k8s_pod_name="bioaf-notebook-x",
+        k8s_namespace="bioaf-notebooks",
+        provider_metadata={
+            "pod_name": "bioaf-notebook-x",
+            "namespace": "bioaf-notebooks",
+            "lifecycle": {
+                "reserved_at": "2026-12-17T00:00:00+00:00",
+                "cluster": "123/us-west-1/bioaf",
+                "cleanup": {"save_outputs": True},
+            },
+        },
+    )
+    session.add(ns)
+    await session.commit()
+    adapter = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
+    adapter.workload_cluster = AsyncMock(return_value=None)  # the teardown cleared the cluster settings
+    adapter.terminate_session = AsyncMock()
+    await terminate_verified(session, ns, adapter, ran=True)
+    await session.commit()
+    adapter.terminate_session.assert_not_awaited()
+    cleanup = (ns.provider_metadata or {})["lifecycle"]["cleanup"]
+    assert cleanup["save_outputs"] is True and cleanup["state"] == "pending"
