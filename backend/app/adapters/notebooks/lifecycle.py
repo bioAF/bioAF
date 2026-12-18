@@ -159,20 +159,28 @@ def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQU
         w,
         request_timeout,
     )
-    secret = ResourceRelease(state="absent")
-    if w.session_type == "jupyter":
-        # Normally deleted with its Pod (owner reference); released here too in case that reference
-        # was never set (a failed patch, a lost create reply), under the same label rule as the Pod.
-        secret = _release_one(
-            "secret",
-            access_secret_name(w.session_id),
-            core.read_namespaced_secret,
-            core.delete_namespaced_secret,
-            lambda s: _pod_belongs(s, w),
-            w,
-            request_timeout,
-        )
+    secret = release_access_secret(core, w, request_timeout=request_timeout)
     return WorkloadRelease(pod=pod, service=service, secret=secret)
+
+
+def release_access_secret(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS):
+    """Delete the session's Jupyter access Secret, verified by its labels and under its UID.
+
+    Normally deleted with its Pod (owner reference); released here too in case that reference was never
+    set (a failed patch, a lost create reply, a failed launch), under the same label rule as the Pod.
+    RStudio sessions have none.
+    """
+    if w.session_type != "jupyter":
+        return ResourceRelease(state="absent")
+    return _release_one(
+        "secret",
+        access_secret_name(w.session_id),
+        core.read_namespaced_secret,
+        core.delete_namespaced_secret,
+        lambda s: _pod_belongs(s, w),
+        w,
+        request_timeout,
+    )
 
 
 # -- launch assessment ---------------------------------------------------------------------------

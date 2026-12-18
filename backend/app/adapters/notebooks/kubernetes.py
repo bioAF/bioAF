@@ -1261,10 +1261,16 @@ class KubernetesNotebookProvider(NotebookProvider):
             )
         except Exception:
             if secret_name:
-                try:
-                    await k8s_call(core_client.delete_namespaced_secret, name=secret_name, namespace=namespace)
-                except Exception:
-                    logger.warning("Could not remove access secret for session %s after a failed launch", session_id)
+                from app.adapters.notebooks.lifecycle import release_access_secret
+
+                # Only this session's Secret (its labels), under its live UID: never a namesake.
+                outcome = await asyncio.to_thread(release_access_secret, core_client, workload)
+                if outcome.state != "absent":
+                    logger.warning(
+                        "Access secret for session %s after a failed launch: %s (the cleanup pass retries it)",
+                        session_id,
+                        outcome.state,
+                    )
             raise
         logger.info("Created pod %s in %s", pod_name, namespace)
         pod_uid = getattr(getattr(created_pod, "metadata", None), "uid", None)
@@ -1430,6 +1436,10 @@ class KubernetesNotebookProvider(NotebookProvider):
             # The notebook gateway loads adapters at start, before compute exists on a new installation; read
             # the cluster now if none is recorded yet (a database read only while the endpoint is missing).
             await self._gke.load_cluster_config()
+            if workload.cluster_instance:
+                # A grant is only for the cluster instance the session was reserved on (fresh config).
+                await self._get_api_client_async()
+                self._require_instance(workload.cluster_instance)
             core = await k8s_call(self._get_k8s_core_client)
             pod = await asyncio.to_thread(
                 core.read_namespaced_pod,

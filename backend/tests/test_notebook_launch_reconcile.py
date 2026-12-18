@@ -164,3 +164,48 @@ def test_an_rstudio_session_has_no_access_secret_to_release():
     release = release_workload(core, notebook_workload(42, 7, "rstudio"))
     assert release.secret.state == "absent"
     assert core.secret_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_launch_never_deletes_another_sessions_secret_by_name(adapter):
+    """The Pod create failed; the Secret under the session's name is not this session's (a namesake)."""
+    core = LaunchCore(refused={"pod"})
+    core.create_namespaced_secret = lambda namespace, body, **_: None  # the create "succeeded" elsewhere
+    core.secrets[SECRET] = _foreign_secret()
+    with pytest.raises(TimeoutError):
+        await _launch(adapter, core)
+    assert SECRET in core.secrets
+    assert not [c for c in core.secret_calls if c[0] == "delete"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_launch_removes_its_own_secret_under_its_uid(adapter):
+    core = LaunchCore(refused={"pod"})
+    with pytest.raises(TimeoutError):
+        await _launch(adapter, core)
+    assert SECRET not in core.secrets
+    assert ("delete", SECRET, f"secret-uid-{SECRET}") in core.secret_calls
+
+
+def _foreign_secret():
+    from kubernetes.client import V1Secret
+
+    return V1Secret(
+        metadata=V1ObjectMeta(
+            name=SECRET, namespace="bioaf-notebooks", uid="theirs", labels={**LABELS, "bioaf.io/user": "8"}
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_ticket_is_never_issued_through_another_cluster_instance(adapter):
+    from app.exceptions import ConnectionUnavailableError
+
+    core = LaunchCore(pods=[notebook_pod(42, 7)])
+    adapter._get_k8s_core_client = lambda: core
+    adapter._gke._cached_cluster_fingerprint = ("https://10.0.0.9", "Q0E=")
+    workload = notebook_workload(42, 7, "jupyter", organization_id=1).model_copy(
+        update={"cluster_instance": "recorded"}
+    )
+    with pytest.raises(ConnectionUnavailableError):
+        await adapter.live_pod_uid(workload)
