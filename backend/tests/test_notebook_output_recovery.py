@@ -86,7 +86,12 @@ async def test_a_failed_registration_is_finished_later_without_the_pod(session, 
     assert prefix == f"gs://{RESULTS}/sessions/{sid}/"
     async with factory() as db:
         uris = sorted(
-            (await db.execute(select(File.storage_uri).where(File.source_notebook_session_id == sid))).scalars().all()
+            [
+                u or ""
+                for u in (await db.execute(select(File.storage_uri).where(File.source_notebook_session_id == sid)))
+                .scalars()
+                .all()
+            ]
         )
     assert uris == [f"gs://{RESULTS}/sessions/{sid}/outputs/a.csv", f"gs://{RESULTS}/sessions/{sid}/outputs/b.csv"]
 

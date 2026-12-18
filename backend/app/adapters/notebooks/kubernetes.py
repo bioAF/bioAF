@@ -1943,9 +1943,9 @@ class KubernetesNotebookProvider(NotebookProvider):
                 clean = True
             except RuntimeError:
                 clean = False
-            complete, files = storage_adapter.in_pod_listing_result(text_output, exited_cleanly=clean)
+            complete, listed = storage_adapter.in_pod_listing_result(text_output, exited_cleanly=clean)
             return SessionFileDiscovery(
-                complete=complete, files=files, detail="" if complete else "the listing did not complete"
+                complete=complete, files=listed, detail="" if complete else "the listing did not complete"
             )
         try:
             objects = await storage_adapter.list_objects(list_prefix)
