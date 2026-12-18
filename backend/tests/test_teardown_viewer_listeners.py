@@ -500,3 +500,44 @@ async def test_a_teardown_cancelled_during_listener_cleanup_reopens_viewer_creat
     after.assert_awaited_once()
     assert after.await_args.kwargs["succeeded"] is False
     spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("legacy_uid", [None, "svc-legacy"], ids=["modern record only", "legacy record uid too"])
+@pytest.mark.asyncio
+async def test_a_service_without_an_attempt_label_is_refused_when_a_recorded_attempt_differs(
+    session, admin_user, factory, legacy_uid
+):
+    """Fourth review: a missing attempt label fell back to legacy vouching despite a modern record."""
+    await _vouch(session, admin_user, 10)
+    session.add(
+        CellxgeneViewerWorkload(
+            organization_id=admin_user.organization_id,
+            publication_id=10,
+            attempt="a10",
+            cluster_instance="instance-a",
+            namespace="bioaf-cellxgene",
+            deployment_name="cellxgene-10",
+            service_name="cellxgene-10",
+            service_uid="svc-recorded",
+            state="serving",
+        )
+    )
+    if legacy_uid:
+        session.add(
+            CellxgeneViewerWorkload(
+                organization_id=admin_user.organization_id,
+                publication_id=10,
+                attempt="legacy",
+                namespace="bioaf-cellxgene",
+                deployment_name="cellxgene-10",
+                service_name="cellxgene-10",
+                service_uid=legacy_uid,
+                state="retained",
+            )
+        )
+    await session.commit()
+    cluster = FakeCluster([[_svc(10, uid="svc-replacement")], []])  # no attempt label, another UID
+    cluster.workload_cluster_instance = AsyncMock(return_value="instance-a")
+    with pytest.raises(ViewerListenerCleanupIncomplete):
+        await _run(cluster, factory)
+    assert cluster.released == []

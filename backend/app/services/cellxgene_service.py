@@ -758,7 +758,28 @@ async def _teardown_identity(db: AsyncSession, found, current_instance: str | No
             return record, None, "its UID is not the recorded one (a replacement)"
         # The recorded identity, unchanged: the adapter rechecks the cluster instance and the UID.
         return record, viewer_workload_for(record), None
-    # From before attempts were recorded: its publication, or a retained record, must vouch for it.
+    # From before attempts were recorded. A publication with a recorded attempt has Services that carry
+    # the attempt label; an unlabelled one beside such a record is not proven to be any of them.
+    if await db.scalar(
+        select(CellxgeneViewerWorkload.id)
+        .where(
+            CellxgeneViewerWorkload.publication_id == found.publication_id,
+            CellxgeneViewerWorkload.attempt != LEGACY_ATTEMPT,
+        )
+        .limit(1)
+    ):
+        return None, None, "its publication has a recorded attempt, but the Service carries no attempt label"
+    legacy = (
+        await db.execute(
+            select(CellxgeneViewerWorkload).where(
+                CellxgeneViewerWorkload.publication_id == found.publication_id,
+                CellxgeneViewerWorkload.attempt == LEGACY_ATTEMPT,
+            )
+        )
+    ).scalar_one_or_none()
+    if legacy is not None and legacy.service_uid and legacy.service_uid != found.uid:
+        return legacy, None, "its UID is not the one its legacy record holds (a replacement)"
+    # Its publication, or a retained record, must vouch for it.
     evidence = await db.scalar(
         select(CellxgenePublication.organization_id).where(CellxgenePublication.id == found.publication_id)
     )
