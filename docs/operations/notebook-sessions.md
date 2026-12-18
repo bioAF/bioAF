@@ -121,7 +121,12 @@ whose outcome was never recorded (the worker died) is looked up at the start dea
 that is the run's is adopted (`launch: adopted`), pinned to its UID, and observed like any other.
 Adoption needs the run's recorded cluster instance; a status read through a client for another
 instance reports `pod_state: cluster_changed` (or `cluster_unknown`) and decides nothing. A run's
-input links are remembered with its reservation and written on success or adoption. Polls and idle stops decide from the locked row,
+input links are remembered with its reservation and written on success or adoption. On a cluster, a headless run is
+started only once its cluster instance is recorded (otherwise the launch is refused, as an interactive
+one is), and recovery never runs a command in, deletes, or concludes the absence of a Pod for a run
+without one: such a run is failed at the run deadline and left `blocked` for an operator. A late Pod
+whose notebook never started is released without a save attempt, and a save that fails
+`5` times (`cleanup.save_attempts`) leaves the run `blocked` with the Pod kept for review. Polls and idle stops decide from the locked row,
 so a run another worker already finished is never changed or terminated again, and the idle monitor
 announces a stop only when one happened. A headless run past the idle
 timeout is stopped through its own path (its organization, cluster instance and Pod UID), saved,
