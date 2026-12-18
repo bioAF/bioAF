@@ -36,7 +36,10 @@ async def test_sync_session_storage_execs_in_pod(mode_adapter_factory):
     adapter = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
     mock_core = MagicMock()
     adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
-    mock_stream = MagicMock(return_value="sync complete")
+    # The real client returns captured output only; the save reports its own exit status (step 10).
+    from app.adapters.notebooks.kubernetes import EXIT_MARKER
+
+    mock_stream = MagicMock(return_value=f"sync complete\n{EXIT_MARKER}0\n")
 
     with patch("kubernetes.stream.stream", mock_stream):
         await adapter.sync_session_storage(
@@ -50,6 +53,8 @@ async def test_sync_session_storage_execs_in_pod(mode_adapter_factory):
     call_str = str(mock_stream.call_args)
     assert "bioaf-notebook-99" in call_str
     assert "bioaf-notebooks" in call_str
+    # The sidecar holds the storage CLI; an unnamed exec is refused for a two-container Pod.
+    assert mock_stream.call_args.kwargs["container"] == "gcs-sync"
 
 
 @pytest.mark.asyncio

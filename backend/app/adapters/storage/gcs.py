@@ -414,6 +414,20 @@ class GcsStorageProvider(StorageProvider):
         rsync = shell_join(["gsutil", "-m", "rsync", "-r", self._remote(remote_prefix), absolute_path(local_dir)])
         return ["/bin/sh", "-c", f"{rsync} || true"]
 
+    def home_restore_shell(self, remote_prefix: str, local_dir: str, state_file: str) -> str:
+        # gsutil rsync exits 1 for a missing prefix as well as a failure, so a failed rsync is
+        # empty only when a listing says, without a denial, that the prefix matched no objects.
+        rsync = shell_join(["gsutil", "-m", "rsync", "-r", self._remote(remote_prefix), absolute_path(local_dir)])
+        listing = shell_join(["gsutil", "ls", self._remote(remote_prefix)])
+        state = shell_word(state_file)
+        return (
+            f"if {rsync}; then S=complete; "
+            f"else L=$({listing} 2>&1); "
+            'case "$L" in *AccessDenied*|*403*|*401*|*Forbidden*|*Unauthorized*) S=failed;; '
+            '*"matched no objects"*) S=empty;; *) S=failed;; esac; fi; '
+            f'mkdir -p "$(dirname {state})" && echo "$S" > {state}'
+        )
+
     def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
         rsync = shell_join(["gsutil", "-m", "rsync", "-r", absolute_path(local_dir), self._remote(remote_prefix)])
         return ["/bin/sh", "-c", rsync]

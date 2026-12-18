@@ -37,7 +37,7 @@ from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
 from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
-from app.platform.shell_args import ShellExpr, absolute_path, shell_join
+from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_word
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
     CurrentObject,
@@ -389,6 +389,13 @@ class S3StorageProvider(StorageProvider):
         # container, matching the GCS adapter's tolerant rsync.
         sync = shell_join(["aws", "s3", "sync", self._remote(remote_prefix), absolute_path(local_dir)])
         return ["/bin/sh", "-c", f"{sync} || true"]
+
+    def home_restore_shell(self, remote_prefix: str, local_dir: str, state_file: str) -> str:
+        # aws s3 sync exits 0 for an empty prefix (nothing to copy), so its success covers both;
+        # an empty first home and a restored one are equally complete.
+        sync = shell_join(["aws", "s3", "sync", self._remote(remote_prefix), absolute_path(local_dir)])
+        state = shell_word(state_file)
+        return f'if {sync}; then S=complete; else S=failed; fi; mkdir -p "$(dirname {state})" && echo "$S" > {state}'
 
     def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
         return [

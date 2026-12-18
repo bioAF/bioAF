@@ -425,6 +425,15 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
+    def home_restore_shell(self, remote_prefix: str, local_dir: str, state_file: str) -> str:
+        """Shell that restores ``remote_prefix`` -> ``local_dir`` and records the outcome in ``state_file``.
+
+        Always exits 0 (a restore never fails the Pod, as before). ``state_file`` ends up holding
+        ``complete`` (restored), ``empty`` (the prefix holds nothing: a valid first home) or ``failed``
+        (denied, partial or unknown). Only a positive answer from the storage CLI counts as empty.
+        """
+        raise NotImplementedError
+
     def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
         """Shell command (argv) to recursively sync ``local_dir`` -> ``remote_prefix``.
 

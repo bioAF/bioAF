@@ -349,6 +349,45 @@ async def open_session_access(
     )
 
 
+async def _manual_sync(session: AsyncSession, notebook_session) -> None:
+    """Save the home through the notebook adapter after the shared checks; record what happened."""
+    from datetime import datetime, timezone
+
+    from app.adapters.session_status import transition_in
+    from app.services.notebook_lifecycle import verify_workload
+
+    adapter = get_notebook_adapter()
+    outcome: dict = {"at": datetime.now(timezone.utc).isoformat()}
+    try:
+        verdict = await verify_workload(adapter, notebook_session)
+        if verdict.kind in ("blocked", "deferred"):
+            outcome.update(state="not_attempted", detail=(verdict.cleanup or {}).get("detail") or verdict.kind)
+        else:
+            await adapter.sync_session_storage(
+                session_id=notebook_session.id,
+                pod_name=notebook_session.compute_job_ref,
+                namespace=notebook_session.provider_namespace or "bioaf-notebooks",
+                gcs_prefix=notebook_session.gcs_home_prefix,
+                workload=verdict.workload,
+            )
+            outcome["state"] = "saved"
+    except Exception as exc:
+        logger.warning("Manual sync of notebook session %s failed: %s", notebook_session.id, type(exc).__name__)
+        outcome.update(state="failed", detail=type(exc).__name__)
+    try:
+        await transition_in(
+            session,
+            organization_id=notebook_session.organization_id,
+            session_id=notebook_session.id,
+            expected_statuses=None,
+            expected_job_ref=notebook_session.compute_job_ref,
+            lifecycle={"manual_sync": outcome},
+        )
+        await session.commit()
+    except Exception:
+        logger.exception("Could not record the manual sync outcome for notebook session %s", notebook_session.id)
+
+
 @router.post("/sessions/{session_id}/sync")
 async def sync_session(
     session_id: int,
@@ -360,18 +399,10 @@ async def sync_session(
     if notebook_session.status != "running":
         raise HTTPException(400, "Session is not running")
 
-    # Attempt session storage sync (best-effort), via the notebook adapter.
+    # Best effort, with the same acknowledgement as before; the outcome is recorded on the session for
+    # operators and never stands in for a confirmed save (Stop saves again before releasing anything).
     if notebook_session.compute_job_ref and notebook_session.gcs_home_prefix:
-        try:
-            adapter = get_notebook_adapter()
-            await adapter.sync_session_storage(
-                session_id=notebook_session.id,
-                pod_name=notebook_session.compute_job_ref,
-                namespace=notebook_session.provider_namespace or "bioaf-notebooks",
-                gcs_prefix=notebook_session.gcs_home_prefix,
-            )
-        except Exception:
-            pass  # Best effort in local/test mode
+        await _manual_sync(session, notebook_session)
 
     return {"status": "ok", "message": "Sync triggered"}
 

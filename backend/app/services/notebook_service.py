@@ -683,6 +683,10 @@ async def record_release(session: AsyncSession, ns: NotebookSession, result: Ter
     cleanup = WorkloadRelease.model_validate(release).as_cleanup(datetime.now(timezone.utc))
     if result.provider_details.get("saved"):
         cleanup["save_outputs"] = False
+    if result.provider_details.get("home_recovery_prefix"):
+        # The home was saved beside the user's home (its restore was never confirmed): an operator
+        # reconciles it with the last verified home (docs/operations/notebook-sessions.md).
+        cleanup["home_recovery_prefix"] = result.provider_details["home_recovery_prefix"]
     await record_cleanup(session, ns, cleanup)
 
 

@@ -3953,6 +3953,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_notebook_home_restore.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_notebook_image_service.py": {
    "category": "single_connection",
    "evidence": [
@@ -4002,6 +4007,16 @@
     "fixture:db_engine",
     "fixture:session",
     "async_session_factory"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_notebook_manual_sync.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
   },

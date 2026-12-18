@@ -113,6 +113,7 @@ def _session_termination_from_dict(d: dict) -> TerminationResult:
             **({"release": d["release"]} if d.get("release") else {}),
             **({"save_failed": True} if d.get("save_failed") else {}),
             **({"saved": True} if d.get("saved") else {}),
+            **({"home_recovery_prefix": d["home_recovery_prefix"]} if d.get("home_recovery_prefix") else {}),
         },
     )
 
@@ -161,6 +162,40 @@ def require_clean_exit(output, what: str) -> None:
             status = line[len(EXIT_MARKER) :].strip()
     if status != "0":
         raise RuntimeError(f"{what} did not succeed (exit status {status if status is not None else 'unknown'})")
+
+
+# Restore evidence (step 10): an emptyDir only the staging containers mount, never the IDE, so the
+# user cannot write the evidence their home was restored. Pods launched before it have no such mount.
+RESTORE_STATE_DIR = "/bioaf-state"
+HOME_RESTORE_STATE = "home-restore"
+RESTORE_STATE_VOLUME = "bioaf-state"
+HOME_RECOVERY_NOTICE = "home restore unconfirmed; saving to the recovery prefix"
+
+
+def home_recovery_prefix(storage_adapter, working_bucket: str, session_id) -> str:
+    """Where a session's home is saved when its restore was not confirmed (never the user's home)."""
+    return storage_adapter.build_uri(working_bucket, f"sessions/{session_id}/home-unverified/")
+
+
+def home_save_shell(storage_adapter, home_dir: str, home_prefix: str, recovery_prefix: str, *, auth_prefix: str) -> str:
+    """The one write back to a session's home (Stop, idle stop, manual sync), guarded by the restore evidence.
+
+    A complete or empty restore saves to ``home_prefix``, as before. An uncertain one (failed, missing
+    or unrecognized evidence) saves the local copy to ``recovery_prefix`` and leaves the last verified
+    home untouched. A Pod without the state volume (launched before it existed) saves as before.
+    """
+
+    def inner(prefix: str) -> str:
+        cmd = storage_adapter.sync_out_command(home_dir, prefix)
+        return cmd[-1] if cmd[:2] == ["/bin/sh", "-c"] else shlex.join(cmd)
+
+    state = shell_word(f"{RESTORE_STATE_DIR}/{HOME_RESTORE_STATE}")
+    return (
+        f"{auth_prefix}"
+        f"if [ ! -d {shell_word(RESTORE_STATE_DIR)} ]; then {inner(home_prefix)}; "
+        f'else S=$(cat {state} 2>/dev/null); case "$S" in complete|empty) {inner(home_prefix)};; '
+        f'*) echo "{HOME_RECOVERY_NOTICE}"; {inner(recovery_prefix)};; esac; fi'
+    )
 
 
 def notebook_workload(
@@ -461,29 +496,51 @@ class KubernetesNotebookProvider(NotebookProvider):
         pod_name: str,
         namespace: str = DEFAULT_NOTEBOOK_NAMESPACE,
         gcs_prefix: str,
-        local_dir: str = "/home/jovyan",
+        local_dir: str = HOME_DIR,
+        workload: NotebookWorkload | None = None,
         **kwargs,
     ) -> None:
-        """Exec a gsutil rsync inside the running pod to persist its home dir to GCS."""
+        """Save the running session's home, as Stop does: guarded by the restore evidence, in ``gcs-sync``.
+
+        Raises when the Pod is not this session's (live labels), when the cluster instance changed, or when
+        the save does not report a zero exit status. The caller decides what to tell the user.
+        """
         if self.is_local:
             return
+        from app.adapters.notebooks.lifecycle import pod_ownership
         from app.adapters.registry import get_storage_adapter
 
+        if workload is not None:
+            await self._get_api_client_async()
+            self._require_instance(workload.cluster_instance)
+            pod_name, namespace = workload.pod_name, workload.namespace
         core_client = await k8s_call(self._get_k8s_core_client)
-        sync_cmd = get_storage_adapter().sync_out_command(local_dir, gcs_prefix)
-        logger.info("Syncing session data to GCS from pod %s", pod_name)
-        await k8s_exec(
+        if workload is not None:
+            ownership = await asyncio.to_thread(pod_ownership, core_client, workload)
+            if ownership != "owned":
+                raise RuntimeError(f"manual sync skipped: the pod is not this session's ({ownership})")
+        storage = get_storage_adapter()
+        key = "/secrets/gcp/key.json"
+        auth = storage.cli_auth_command(key)
+        auth_prefix = f"if [ -f {shell_word(key)} ]; then {auth}; fi; " if auth else ""
+        bucket = gcs_prefix.split("://", 1)[-1].split("/", 1)[0]
+        recovery = home_recovery_prefix(storage, bucket, workload.session_id if workload else session_id)
+        shell = home_save_shell(storage, local_dir, gcs_prefix, recovery, auth_prefix=auth_prefix)
+        logger.info("Syncing session data to storage from pod %s", pod_name)
+        output = await k8s_exec(
             core_client.connect_get_namespaced_pod_exec,
             name=pod_name,
             namespace=namespace,
-            command=sync_cmd,
+            container="gcs-sync",
+            command=with_exit_status(["/bin/sh", "-c", shell]),
             stderr=True,
             stdin=False,
             stdout=True,
             tty=False,
             timeout=60,
         )
-        logger.info("GCS sync complete for pod %s", pod_name)
+        require_clean_exit(output, "home directory sync")
+        logger.info("Storage sync complete for pod %s", pod_name)
 
     # -- K8s client helpers --
 
@@ -840,7 +897,17 @@ class KubernetesNotebookProvider(NotebookProvider):
         staging_image = storage_adapter.staging_image()
 
         # Build the home stage-in init container (CopyStager sync seam)
-        sync_in_cmd = storage_adapter.sync_in_command(gcs_home_prefix, home_dir)
+        if session_type in INTERACTIVE_SESSION_TYPES:
+            # Interactive homes record whether the restore completed (see home_save_shell).
+            sync_in_cmd = [
+                "/bin/sh",
+                "-c",
+                storage_adapter.home_restore_shell(
+                    gcs_home_prefix, home_dir, f"{RESTORE_STATE_DIR}/{HOME_RESTORE_STATE}"
+                ),
+            ]
+        else:
+            sync_in_cmd = storage_adapter.sync_in_command(gcs_home_prefix, home_dir)
         if session_type == "jupyter" and len(sync_in_cmd) == 3 and sync_in_cmd[:2] == ["/bin/sh", "-c"]:
             # The init container restores the saved home as root, but JupyterLab runs as jovyan
             # (uid 1000, gid 100) and must write under it: hand it over, and drop the previous
@@ -858,6 +925,9 @@ class KubernetesNotebookProvider(NotebookProvider):
             "command": sync_in_cmd,
             "volumeMounts": [{"name": "home", "mountPath": home_dir}],
         }
+        has_restore_state = session_type in INTERACTIVE_SESSION_TYPES
+        if has_restore_state:
+            init_container["volumeMounts"].append({"name": RESTORE_STATE_VOLUME, "mountPath": RESTORE_STATE_DIR})
 
         init_containers = [init_container]
 
@@ -1055,6 +1125,9 @@ class KubernetesNotebookProvider(NotebookProvider):
             {"name": "outputs", "mountPath": "/outputs"},
             {"name": "home", "mountPath": home_dir},
         ]
+        if has_restore_state:
+            gcs_sync_mounts.append({"name": RESTORE_STATE_VOLUME, "mountPath": RESTORE_STATE_DIR, "readOnly": True})
+            volumes.append({"name": RESTORE_STATE_VOLUME, "emptyDir": {"sizeLimit": "1Mi"}})
         gcs_sync_env: list[dict] = []
         if has_gcs_secret:
             gcs_sync_mounts.append({"name": "gcp-sa-key", "mountPath": "/secrets/gcp", "readOnly": True})
@@ -1549,19 +1622,21 @@ class KubernetesNotebookProvider(NotebookProvider):
                 logger.exception("Failed to store git info for compute session")
 
         # Sync home directory to GCS before termination (CopyStager sync seam)
+        home_recovery = ""
         if gcs_home_prefix and pod_name_for_exec:
             try:
                 from app.adapters.registry import get_storage_adapter
 
                 home_storage = get_storage_adapter()
-                sync_cmd = home_storage.sync_out_command(HOME_DIR, gcs_home_prefix)
                 # Run in the gcs-sync sidecar: it mounts the home volume and has the storage CLI and
                 # credentials (the same place the outputs save runs). The pod has two containers,
                 # so an exec that names none is refused by the API server.
                 key = "/secrets/gcp/key.json"
                 auth = home_storage.cli_auth_command(key)
                 auth_prefix = f"if [ -f {shell_word(key)} ]; then {auth}; fi; " if auth else ""
-                home_shell = auth_prefix + (sync_cmd[-1] if sync_cmd[:2] == ["/bin/sh", "-c"] else shlex.join(sync_cmd))
+                home_shell = self._home_save_command(
+                    home_storage, gcs_home_prefix, working_bucket, session_id, auth_prefix, session_type
+                )
                 output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
@@ -1575,6 +1650,10 @@ class KubernetesNotebookProvider(NotebookProvider):
                     timeout=60,
                 )
                 require_clean_exit(output, "home directory sync")
+                if HOME_RECOVERY_NOTICE in str(output):
+                    # Saved, but beside the home: its restore was never confirmed (home_save_shell).
+                    home_recovery = home_recovery_prefix(home_storage, working_bucket, session_id)
+                    logger.warning("Saved pod %s's home to its recovery prefix: restore unconfirmed", pod_name)
                 logger.info("GCS sync-out complete for pod %s", pod_name)
             except Exception as e:
                 logger.warning("GCS sync-out failed for pod %s: %s", pod_name, e)
@@ -1699,6 +1778,8 @@ class KubernetesNotebookProvider(NotebookProvider):
             # Saved, or nothing left to save: the saves ran and succeeded, the session never
             # ran, or its pod is already gone. Only now may an owed save be cleared.
             result["saved"] = True
+            if home_recovery:
+                result["home_recovery_prefix"] = home_recovery
             return result
 
         # Delete pod (headless runs and callers that do not name the owner)
@@ -1727,6 +1808,15 @@ class KubernetesNotebookProvider(NotebookProvider):
             "output_files": output_files,
             "gcs_output_prefix": gcs_output_prefix,
         }
+
+    @staticmethod
+    def _home_save_command(storage, home_prefix, working_bucket, session_id, auth_prefix, session_type) -> str:
+        """The guarded home save for an interactive session; the plain sync for anything else."""
+        if session_type in INTERACTIVE_SESSION_TYPES and working_bucket:
+            recovery = home_recovery_prefix(storage, working_bucket, session_id)
+            return home_save_shell(storage, HOME_DIR, home_prefix, recovery, auth_prefix=auth_prefix)
+        sync_cmd = storage.sync_out_command(HOME_DIR, home_prefix)
+        return auth_prefix + (sync_cmd[-1] if sync_cmd[:2] == ["/bin/sh", "-c"] else shlex.join(sync_cmd))
 
     async def _discover_session_files(
         self, storage_adapter, core_client, pod_name, namespace, list_prefix, auth_prefix, legacy_gcs
