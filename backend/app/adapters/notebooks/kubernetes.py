@@ -2114,6 +2114,9 @@ class KubernetesNotebookProvider(NotebookProvider):
             "pod_name": pod_name,
             "namespace": namespace,
         }
+        if workload is not None and pod.metadata is not None and pod.metadata.uid:
+            # The UID of the Pod verified above as the run's: an adopter pins every later command to it.
+            result["pod_uid"] = pod.metadata.uid
         if session_type:
             result["session_type"] = session_type
 

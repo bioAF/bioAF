@@ -163,6 +163,10 @@ class NotebookExecutionService:
 
         adapter = get_notebook_adapter()
         lifecycle: dict = {"reserved_at": _now().isoformat(), "launch": "pending"}
+        if input_file_ids:
+            # Remembered with the reservation, so an adopted run (whose launch reply was lost) still links
+            # its inputs when its Pod is found.
+            lifecycle["input_file_ids"] = [int(fid) for fid in input_file_ids]
         instance = await _cluster_instance(adapter)
         if instance:
             # The run is bound to this cluster instance: cleanup never acts through a replacement.
@@ -199,12 +203,7 @@ class NotebookExecutionService:
             }
             cs.gcs_home_prefix = result.provider_details.get("gcs_home_prefix")
             cs.status = "failed" if result.status == ServiceState.ERROR else "running"
-
-            if input_file_ids:
-                from app.models.notebook_session_file import NotebookSessionFile
-
-                for fid in input_file_ids:
-                    session.add(NotebookSessionFile(session_id=cs.id, file_id=fid, access_type="input"))
+            await _link_inputs(session, cs)
         except (ConflictError, NotFoundError, ValidationError) as e:
             # The reservation is committed, so the refusal is recorded on it before it propagates.
             cs.status = "failed"
@@ -217,20 +216,23 @@ class NotebookExecutionService:
 
             reason, msg = classify_gce_vm_failure(str(e))
             logger.error("Headless notebook launch failed for session %s: %s", cs.id, e)
-            # The reply may have been lost after the Pod was created (and the run may already have
-            # executed): never delete anything here. The run's own Pod is looked for; an existing one is
-            # adopted and saved like any other, a confirmed absence fails the run, and an unreadable
-            # answer leaves it pending for the start deadline (``poll_execution``).
-            cs.provider_metadata = {
-                **(cs.provider_metadata or {}),
-                "lifecycle": {
-                    **_lifecycle(cs),
-                    "launch": "unknown",
-                    "launch_error": {"reason": reason, "message": msg},
-                },
+            # Failed at once with the classified launch reason, as before. The reply may have been lost
+            # after the Pod was created (or the create may still land): nothing is deleted here. The run
+            # keeps a late-launch watch for the start window; the periodic pass looks for its own Pod and,
+            # if one appears, saves it (never registered: the run failed) and releases it.
+            cs.status = "failed"
+            cs.failure_reason = reason
+            cs.failure_message = msg
+            cs.stopped_at = _now()
+            lifecycle = {**_lifecycle(cs), "launch": "unknown", "launch_error": {"reason": reason, "message": msg}}
+            lifecycle["cleanup"] = {
+                "state": "pending",
+                "save_outputs": True,
+                "late_launch_until": (_now() + HEADLESS_START_DEADLINE).isoformat(),
+                "updated_at": _now().isoformat(),
             }
+            cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": lifecycle}
             await session.flush()
-            await NotebookExecutionService._resolve_unrecorded_launch(session, cs, adapter, final=False)
 
         await session.flush()
         await log_action(
@@ -326,7 +328,10 @@ class NotebookExecutionService:
         """
         status = await _status(adapter, cs)
         details = status.provider_details or {}
-        pod_state, adopted = details.get("pod_state"), details.get("pod_name")
+        pod_state, adopted, adopted_uid = details.get("pod_state"), details.get("pod_name"), details.get("pod_uid")
+        if not _lifecycle(cs).get("cluster_instance") and pod_state != "absent":
+            # Without the cluster the launch went to, a Pod found now is not provably this run's.
+            pod_state = "cluster_unknown"
         if pod_state == "absent":
             failure = _lifecycle(cs).get("launch_error") or {}
             cs.status = "failed"
@@ -342,6 +347,7 @@ class NotebookExecutionService:
             pod_state in ("foreign", "cluster_changed", "cluster_unknown")
             or status.status == ServiceState.UNKNOWN
             or not adopted
+            or not adopted_uid
         ):
             started = cs.started_at or _now()
             if final and _now() - started >= HEADLESS_RUN_DEADLINE:
@@ -349,16 +355,50 @@ class NotebookExecutionService:
                     session, cs, "the notebook execution's Pod could not be confirmed", ran=True
                 )
             return None
-        cs.compute_job_ref = adopted
-        cs.k8s_pod_name = adopted
-        cs.provider_metadata = {
-            **(cs.provider_metadata or {}),
-            "pod_name": adopted,
-            "lifecycle": {**_lifecycle(cs), "launch": "adopted"},
-        }
+        _adopt(cs, adopted, adopted_uid)
         cs.status = "running"
         await session.flush()
+        await _link_inputs(session, cs)
         return status
+
+    @staticmethod
+    async def _watch_late_launch(session: AsyncSession, cs: ComputeSession, adapter) -> None:
+        """A failed launch whose reply was lost: until the start window ends, look for its own Pod.
+
+        One that appears (provably this run's: its labels, organization, UID and recorded cluster) is
+        adopted, saved (never registered: the run failed) and released. A confirmed absence after the
+        window closes the watch. Anything unverifiable deletes nothing; past the run deadline it is left
+        ``blocked`` for an operator.
+        """
+        cleanup = _lifecycle(cs).get("cleanup") or {}
+        until = _parse(cleanup.get("late_launch_until"))
+        status = await _status(adapter, cs)
+        details = status.provider_details or {}
+        pod_state, name, uid = details.get("pod_state"), details.get("pod_name"), details.get("pod_uid")
+        if pod_state == "absent":
+            if until is None or _now() >= until:
+                _record_cleanup(cs, "complete", save_outputs=False)
+                await session.flush()
+            return
+        verifiable = bool(_lifecycle(cs).get("cluster_instance")) and pod_state is None and name and uid
+        if not verifiable or status.status == ServiceState.UNKNOWN:
+            started = cs.started_at or _now()
+            if _now() - started >= HEADLESS_RUN_DEADLINE:
+                _record_cleanup(cs, "blocked", save_outputs=True)
+                _lifecycle_set(cs, "detail", "a late Pod could not be verified as this run's; review it")
+                await session.flush()
+            return
+        _adopt(cs, name, uid)
+        await session.flush()
+        await _link_inputs(session, cs)
+        await NotebookExecutionService._terminate(session, cs, ran=True, register=False)
+
+    @staticmethod
+    def failed_to_launch(cs: ComputeSession) -> bool:
+        """Whether a failed run failed before it ran (its launch was refused, lost or never recorded)."""
+        return (
+            cs.status == "failed" and _lifecycle(cs).get("launch") in ("pending", "unknown") and not cs.compute_job_ref
+        )
 
     @staticmethod
     async def stop_idle(session: AsyncSession, cs: ComputeSession) -> bool:
@@ -576,6 +616,10 @@ class NotebookExecutionService:
                         await db.refresh(cs)
                         if cs.status not in ("failed", "completed", "stopped"):
                             continue
+                        if not cs.compute_job_ref and (_lifecycle(cs).get("cleanup") or {}).get("late_launch_until"):
+                            await NotebookExecutionService._watch_late_launch(db, cs, get_notebook_adapter())
+                            await db.commit()
+                            continue
                         pending_outputs = _lifecycle(cs).get("outputs_pending")
                         if isinstance(pending_outputs, dict) and cs.status != "failed":
                             # A finished run's confirmed results not yet registered or moved (an idle stop):
@@ -638,6 +682,50 @@ class NotebookExecutionService:
         cs.status = "completed"
         cs.stopped_at = _now()
         await session.flush()
+
+
+def _parse(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _adopt(cs: ComputeSession, pod_name: str, pod_uid: str) -> None:
+    """Record a found Pod as the run's: its name and the UID every later command and delete is pinned to."""
+    cs.compute_job_ref = pod_name
+    cs.k8s_pod_name = pod_name
+    cs.provider_metadata = {
+        **(cs.provider_metadata or {}),
+        "pod_name": pod_name,
+        "lifecycle": {**_lifecycle(cs), "launch": "adopted", "pod_uid": pod_uid},
+    }
+
+
+async def _link_inputs(session: AsyncSession, cs: ComputeSession) -> None:
+    """The run's input provenance links (once), from the inputs remembered with its reservation."""
+    from app.models.notebook_session_file import NotebookSessionFile
+
+    wanted = [int(f) for f in (_lifecycle(cs).get("input_file_ids") or [])]
+    if not wanted:
+        return
+    have = set(
+        (
+            await session.execute(
+                select(NotebookSessionFile.file_id).where(
+                    NotebookSessionFile.session_id == cs.id, NotebookSessionFile.access_type == "input"
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for fid in wanted:
+        if fid not in have:
+            session.add(NotebookSessionFile(session_id=cs.id, file_id=fid, access_type="input"))
+    await session.flush()
 
 
 async def _status(adapter, cs: ComputeSession):
