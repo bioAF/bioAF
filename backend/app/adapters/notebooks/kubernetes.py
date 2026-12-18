@@ -260,6 +260,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             session_factory=session_factory,
             invalidate_client_on_force=False,
             refresh_strategy="fingerprint",
+            skip_unused_credentials=True,
         )
         self._namespace_ready = False
         self._pod_identity_provider = None
@@ -573,6 +574,8 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         from kubernetes.client.rest import ApiException
 
+        if not self._gke.uses_credential("gcp_service_account_key"):
+            return False
         cfg = self._cluster_config or {}
         sa_key = cfg.get("gcp_service_account_key", "")
         if not sa_key:

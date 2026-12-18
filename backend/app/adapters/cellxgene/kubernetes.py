@@ -59,6 +59,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         "gke_cluster_name",
         "gcp_project_id",
         "gcp_zone",
+        "gcp_region",
+        "gke_cluster_location",
+        # EKS: the STS token is signed for this region, and the account names the cluster (as for
+        # the compute and notebook adapters).
+        "aws_account_id",
+        "aws_region",
         "cellxgene_runner_sa_email",
     ]
 
@@ -78,6 +84,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             session_factory=session_factory,
             invalidate_client_on_force=False,
             refresh_strategy="fingerprint",
+            skip_unused_credentials=True,
         )
         self._namespace_ready = False
         self._pod_identity_provider = None
@@ -127,6 +134,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         the ``gcp-sa-key`` secret when this returns False, or the pod will fail
         to start with ``secret "gcp-sa-key" not found``.
         """
+        if not self._gke.uses_credential("gcp_service_account_key"):
+            # EKS: pods authenticate through IRSA; a leftover Google key is never read or staged.
+            return False
         config = await self._read_platform_config("gcp_service_account_key")
         sa_key = config.get("gcp_service_account_key", "")
         if not sa_key or sa_key == "null":

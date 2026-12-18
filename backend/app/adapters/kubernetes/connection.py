@@ -231,8 +231,8 @@ class GkeConnection:
         skip_unused_credentials: bool = False,
     ):
         self._config_keys = config_keys
-        # Leave out the stored credentials the resolved cluster auth never uses (step 08: EKS
-        # compute reads no Google key). Opt-in per provider; notebooks and cellxgene are unchanged.
+        # Leave out the stored credentials the resolved cluster auth never uses (EKS reads no Google
+        # key). Compute, notebooks and cellxgene all opt in.
         self._skip_unused_credentials = skip_unused_credentials
         self._session_factory = session_factory
         self._invalidate_client_on_force = invalidate_client_on_force
@@ -253,6 +253,14 @@ class GkeConnection:
 
             self._cluster_auth_provider = get_cluster_auth_provider()
         return self._cluster_auth_provider
+
+    def uses_credential(self, key: str) -> bool:
+        """Whether the resolved cluster backend uses the stored credential ``key`` at all.
+
+        A cached or injected config can still carry a key the backend never uses (loaded before a provider
+        change); callers that stage credentials into pods check this, not the key's presence.
+        """
+        return key not in self._cluster_auth.unused_credential_keys
 
     async def load_cluster_config(self, force: bool = False) -> dict:
         """Read GKE cluster config from platform_config into _cluster_config.
