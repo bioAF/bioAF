@@ -64,6 +64,10 @@ class SessionFileDiscovery:
     detail: str = ""
 
 
+class NotebookPodReplacedError(RuntimeError):
+    """The Pod under a session's name is no longer the one its save started in."""
+
+
 class NotebookClusterChangedError(RuntimeError):
     """The backend's cluster client targets another cluster instance than the session's, so nothing was done.
 
@@ -1597,7 +1601,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         work to save, and exec into a pod that never started only fails. An interactive session
         whose owner is given is released through the verified path and reports the outcome.
         """
-        from app.adapters.notebooks.lifecycle import pod_ownership
+        from app.adapters.notebooks.lifecycle import pod_ownership, pod_ownership_uid
 
         pod_gone_before_save = False
         if workload is not None and workload.cluster_instance:
@@ -1629,7 +1633,10 @@ class KubernetesNotebookProvider(NotebookProvider):
                 self._require_instance(cluster_instance)
         if workload is not None:
             # Live ownership before the first command runs in the pod, not only before the delete.
-            ownership = await asyncio.to_thread(pod_ownership, core_client, workload)
+            ownership, live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)
+            if ownership == "owned" and not workload.pod_uid and live_uid:
+                # Pin every later command and the delete to the Pod checked here, never a replacement.
+                workload = workload.model_copy(update={"pod_uid": live_uid})
             if ownership == "foreign":
                 # release_workload reports the pod blocked and deletes nothing that is not ours.
                 return self._terminated(session_id, [], "", await self.release_session_resources(workload))
@@ -1656,6 +1663,21 @@ class KubernetesNotebookProvider(NotebookProvider):
                 result["save_failed"] = True
                 return result
         save_failed = False
+        replaced = False
+
+        async def ensure_ours() -> None:
+            """Before each command: the Pod under the name is still the one checked (its UID).
+
+            A Kubernetes exec names a Pod, never a UID, so a replacement under the same name would
+            receive the command. Once the Pod is not ours, no further command runs and nothing is
+            reported saved.
+            """
+            nonlocal replaced
+            if workload is None:
+                return
+            if replaced or await asyncio.to_thread(pod_ownership, core_client, workload) != "owned":
+                replaced = True
+                raise NotebookPodReplacedError(f"pod {pod_name} is no longer this session's pod")
 
         # Final git commit + push before sync-out
         git_branch = None
@@ -1676,6 +1698,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     '  echo "GIT_HASH=$HASH"; '
                     "fi",
                 ]
+                await ensure_ours()
                 result = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
@@ -1731,6 +1754,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 home_shell = self._home_save_command(
                     home_storage, gcs_home_prefix, working_bucket, session_id, auth_prefix, session_type
                 )
+                await ensure_ours()
                 output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
@@ -1787,6 +1811,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 # its inner command inside the empty-dir guard + auth prefix.
                 sync_inner = storage_adapter.sync_out_command("/outputs", gcs_output_prefix)[-1]
                 outputs_shell = f'{_auth_prefix}if [ -d /outputs ] && [ "$(ls -A /outputs)" ]; then {sync_inner}; fi'
+                await ensure_ours()
                 output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
@@ -1824,6 +1849,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     "-type f "
                     f"-exec sh -c {shell_word(batch)} sh {{}} +"
                 )
+                await ensure_ours()
                 output = await k8s_exec(
                     core_client.connect_get_namespaced_pod_exec,
                     name=pod_name,
@@ -1846,9 +1872,13 @@ class KubernetesNotebookProvider(NotebookProvider):
             #    keeps its in-Pod `gsutil ls`, other backends list through the adapter). A listing
             #    that could not be read is not an empty one: the save is retried with the Pod kept.
             list_prefix = storage_adapter.build_uri(working_bucket, f"sessions/{session_id}/")
-            discovery = await self._discover_session_files(
-                storage_adapter, core_client, pod_name, namespace, list_prefix, _auth_prefix
-            )
+            try:
+                await ensure_ours()
+                discovery = await self._discover_session_files(
+                    storage_adapter, core_client, pod_name, namespace, list_prefix, _auth_prefix
+                )
+            except NotebookPodReplacedError as exc:
+                discovery = SessionFileDiscovery(complete=False, detail=str(exc))
             if discovery.complete:
                 output_files = discovery.files
                 logger.info("Found %d output files for compute session", len(output_files))
@@ -1856,6 +1886,15 @@ class KubernetesNotebookProvider(NotebookProvider):
                 logger.warning("Output file listing failed for pod %s: %s", pod_name, discovery.detail)
                 save_failed = True
 
+        if workload is not None and pod_name_for_exec and not replaced:
+            # The last command may have run while the Pod was replaced: confirm it outlived the save.
+            try:
+                await ensure_ours()
+            except NotebookPodReplacedError:
+                pass
+        if replaced:
+            logger.warning("Pod %s was replaced while its work was being saved; nothing is reported saved", pod_name)
+            save_failed = True
         if workload is not None:
             if save_failed and workload is not None and pod_name_for_exec:
                 # The session's work was not saved: keep its pod and Service so a retry can save

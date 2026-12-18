@@ -282,7 +282,8 @@ async def test_a_pod_replaced_while_saving_is_never_deleted(adapter):
             workload=workload,
         )
     assert core.pods[POD].metadata.uid == "replacement-uid"  # never deleted
-    assert result["release"]["pod"]["state"] == "blocked"
+    assert not result.get("saved")  # third review: and never reported saved
+    assert result["save_failed"] is True
 
 
 @pytest.mark.asyncio
@@ -303,3 +304,42 @@ async def test_nothing_runs_in_a_pod_that_is_not_the_recorded_one(adapter):
         )
     stream.assert_not_called()
     assert core.deletes() == [] or all(kind != "pod" for _, kind, *_ in core.deletes())
+
+
+@pytest.mark.parametrize("recorded_uid", ["original-uid", None], ids=["recorded uid", "uid pinned at stop"])
+@pytest.mark.asyncio
+async def test_no_command_runs_in_a_pod_replaced_mid_save_and_the_save_is_not_reported(adapter, recorded_uid):
+    """Third review: after the first command the Pod is replaced; nothing else runs in it, nothing saved."""
+    from app.adapters.notebooks.kubernetes import notebook_workload
+
+    core = FakeCore(pods=[notebook_pod(42, 7, uid="original-uid")], services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    adapter._get_k8s_core_client = lambda: core
+    workload = notebook_workload(42, 7, "jupyter").model_copy(update={"pod_uid": recorded_uid})
+    execs: list[str] = []
+
+    def stream(fn, **kw):
+        execs.append(" ".join(kw.get("command") or []))
+        core.pods[POD] = notebook_pod(42, 7, uid="replacement-uid")  # replaced during the first command
+        command = " ".join(kw.get("command") or [])
+        return f"ok\n{EXIT_MARKER}0\n" if EXIT_MARKER in command else "ok\n"
+
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        result = await adapter._k8s_terminate_session(
+            session_id=42,
+            pod_name=POD,
+            namespace="bioaf-notebooks",
+            gcs_home_prefix="s3://bioaf-working/notebooks/7/",
+            working_bucket="bioaf-working",
+            session_type="jupyter",
+            user_id=7,
+            ran=True,
+            workload=workload,
+        )
+    assert len(execs) == 1  # the command already running when the Pod was replaced
+    assert not result.get("saved")
+    assert result["save_failed"] is True
+    assert core.pods[POD].metadata.uid == "replacement-uid"

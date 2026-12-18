@@ -121,14 +121,23 @@ def _release_one(
 
 def pod_ownership(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS) -> str:
     """``owned``, ``absent``, ``foreign`` (another workload holds the name), or ``unknown`` (unreadable)."""
+    return pod_ownership_uid(core, w, request_timeout=request_timeout)[0]
+
+
+def pod_ownership_uid(
+    core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS
+) -> tuple[str, str | None]:
+    """``pod_ownership`` and, when owned, the live Pod's UID (to pin every later command to that Pod)."""
     try:
         pod = core.read_namespaced_pod(name=w.pod_name, namespace=w.namespace, _request_timeout=request_timeout)
     except Exception as exc:
         if _status(exc) == 404:
-            return "absent"
+            return "absent", None
         logger.warning("Could not read notebook pod %s for session %s: %s", w.pod_name, w.session_id, _failure(exc))
-        return "unknown"
-    return "owned" if _pod_belongs(pod, w) else "foreign"
+        return "unknown", None
+    if not _pod_belongs(pod, w):
+        return "foreign", None
+    return "owned", getattr(pod.metadata, "uid", None)
 
 
 def service_is_owned(svc, w: NotebookWorkload) -> bool:
