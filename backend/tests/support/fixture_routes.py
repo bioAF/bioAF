@@ -280,6 +280,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_notebook_lifecycle_state.py",
         "test_notebook_live_pod_uid.py",
         "test_notebook_manual_sync.py",
+        "test_notebook_output_recovery.py",
         "test_notebook_output_discovery.py",
         "test_notebook_output_provenance.py",
         "test_notebook_protected_launch.py",
