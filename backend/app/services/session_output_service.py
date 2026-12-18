@@ -29,8 +29,6 @@ _EXCLUDED_PREFIXES = (".git/", "__pycache__/", ".ipynb_checkpoints/", ".cache/",
 # Below ``sessions/{id}/``: the saved copy of a home whose restore was never confirmed. It is kept for
 # reconciliation (docs/operations/notebook-sessions.md), never registered as a session output.
 _UNREGISTERED_SESSION_PATHS = ("home-unverified/",)
-# The advisory lock space for "registering a session's outputs" (two-key form: space, session id).
-_REGISTRATION_LOCK_SPACE = 0x5E5510
 
 
 def session_relative_path(uri: str, session_id: int) -> str | None:
@@ -85,12 +83,12 @@ class SessionOutputService:
         from app.models.file import File
 
         # One registration of a session at a time (Stop, recovery, the registration route): a second
-        # waits for the first to commit, then finds what it registered. Held until the caller commits.
+        # waits for the first to commit, then finds what it registered. The lock is the session's own row,
+        # the lock every other lifecycle path takes first, so no path holds it in another order.
         from sqlalchemy import text
 
         await session.execute(
-            text("SELECT pg_advisory_xact_lock(:space, :sid)"),
-            {"space": _REGISTRATION_LOCK_SPACE, "sid": int(session_id)},
+            text("SELECT id FROM compute_sessions WHERE id = :sid FOR UPDATE"), {"sid": int(session_id)}
         )
         # A save can be retried (a stop whose pod could not be released yet runs the save again): an
         # output this session already registered is recognized by its exact path below the session's

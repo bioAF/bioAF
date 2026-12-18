@@ -510,3 +510,33 @@ async def test_a_locked_session_never_blocks_output_recovery_of_the_others(sessi
         await asyncio.wait_for(_pass(factory), 10)
         await holder.rollback()
     assert ids[1] in attempted and ids[0] not in attempted
+
+
+# -- sixth review ---------------------------------------------------------------------------------
+
+
+async def test_registration_and_recovery_at_once_never_deadlock(session, admin_user, db_engine):
+    """Sixth review: the registration advisory lock and the session row lock were taken in opposite orders
+    (manual registration: advisory, then the row through its link's foreign key; recovery: row, then advisory)."""
+    import asyncio
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns, store, files = await _world(session, admin_user)
+    kwargs = dict(session_id=ns.id, organization_id=ns.organization_id, project_id=None, experiment_id=None)
+    async with factory() as recovery:
+        # Recovery holds the session row (its SKIP LOCKED claim of the item)...
+        await recovery.execute(select(NotebookSession.id).where(NotebookSession.id == ns.id).with_for_update())
+
+        async def manual():
+            async with factory() as db:
+                await SessionOutputService.register_outputs(db, **kwargs, user_id=ns.user_id, gcs_files=files)
+                await db.commit()
+
+        route = asyncio.create_task(manual())
+        await asyncio.sleep(0.5)  # ...while the manual registration starts
+        await SessionOutputService.register_outputs(recovery, **kwargs, user_id=ns.user_id, gcs_files=files)
+        await recovery.commit()
+    await asyncio.wait_for(route, 15)
+    async with factory() as db:
+        count = len((await db.execute(select(File.id).where(File.source_notebook_session_id == ns.id))).all())
+    assert count == len(files)
