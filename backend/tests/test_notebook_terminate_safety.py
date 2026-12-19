@@ -1970,3 +1970,110 @@ async def test_a_delayed_recovery_worker_never_reopens_a_completed_cleanup(
             await notebook_lifecycle.cleanup_session(delayed, stale, now=datetime.now(timezone.utc))
             await delayed.commit()
     assert (await _lifecycle_of(factory, ns.id))["cleanup"]["state"] == "complete"
+
+
+# -- review of 18327fd9 (finding 4): verification writes and an explicit Stop follow the one rule ----------
+
+
+@pytest.mark.parametrize(
+    "settled",
+    [
+        {"state": "complete", "pod": "absent", "service": "absent", "save_outputs": False},
+        {"state": "blocked", "detail": "an operator must review it", "save_outputs": False},
+    ],
+    ids=["completed meanwhile", "blocked meanwhile"],
+)
+@pytest.mark.parametrize("verdict", ["deferred", "blocked", "adoption unverifiable"])
+@pytest.mark.asyncio
+async def test_a_delayed_verification_outcome_never_reopens_or_replaces_what_another_worker_recorded(
+    session, admin_user, factory, working_bucket, monkeypatch, settled, verdict
+):
+    """A worker reads a stopped session, then another worker completes or blocks it; the delayed worker's
+    verification outcome (deferred, blocked, or an adoption not verifiable now) is written under the same
+    eligibility rule as every acquisition: nothing completed is reopened, no block is replaced."""
+    from app.models.notebook_session import NotebookSession
+    from app.services import notebook_lifecycle
+    from app.services.notebook_service import NotebookService
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="stopped")
+    await _set_row(factory, ns.id, lifecycle={"cleanup": {"state": "pending"}})
+    async with factory() as delayed:
+        stale = await delayed.get(NotebookSession, ns.id)
+
+        async def verify(adapter, row, **kw):
+            await _set_row(factory, ns.id, lifecycle={"cleanup": settled})
+            if verdict == "adoption unverifiable":
+                return notebook_lifecycle.Verdict("ok", adapter.resolve_workload(row))
+            state = "pending" if verdict == "deferred" else "blocked"
+            cleanup = {"state": state, "detail": "the cluster could not be confirmed"}
+            return notebook_lifecycle.Verdict(verdict, cleanup=cleanup)
+
+        monkeypatch.setattr(notebook_lifecycle, "verify_workload", verify)
+        monkeypatch.setattr(notebook_lifecycle, "adopt_in_window", AsyncMock(return_value=None))
+        await NotebookService.terminate_and_save_outputs(delayed, stale, adapter=_stub_adapter())
+        await delayed.commit()
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert (cleanup["state"], cleanup.get("detail")) == (settled["state"], settled.get("detail"))
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_stop_never_overrides_a_block_committed_after_its_intent(
+    session, admin_user, factory, working_bucket, monkeypatch
+):
+    """The Stop's intent is committed; then another worker blocks the session (a new block). The Stop's
+    settlement takes nothing: no save, no delete, and the new block stands."""
+    from app.services import notebook_lifecycle
+    from app.services import notebook_service as svc_module
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+    adapter = _stub_adapter(terminate_session=_saving_terminate(deleted))
+    real_request_stop = notebook_lifecycle.request_stop
+
+    async def intent_then_a_new_block(db, row, **kw):
+        outcome = await real_request_stop(db, row, **kw)
+        new_block = {"state": "blocked", "detail": "a conflicting Pod appeared", "updated_at": _ago(0)}
+        await _set_row(factory, ns.id, lifecycle={"cleanup": {"save_outputs": True, **new_block}})
+        return outcome
+
+    monkeypatch.setattr(notebook_lifecycle, "request_stop", intent_then_a_new_block)
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
+    async with factory() as db:
+        await svc_module.NotebookService.stop_session(db, ns.id, ns.user_id)
+        await db.commit()
+    assert deleted == []
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert (cleanup["state"], cleanup["detail"], cleanup["save_outputs"]) == (
+        "blocked",
+        "a conflicting Pod appeared",
+        True,
+    )
+
+
+@pytest.mark.parametrize("status", ["stopped", "failed"])
+@pytest.mark.asyncio
+async def test_an_explicit_stop_retries_the_block_it_found_and_recovery_never_does(
+    session, admin_user, factory, working_bucket, monkeypatch, status
+):
+    """A session left blocked before the Stop: recovery passes leave it; the user's Stop reopens exactly that
+    block in its intent and settles it once it verifies."""
+    from app.services import notebook_service as svc_module
+    from tests.test_notebook_lifecycle_state import _pass, _seed
+
+    ns = await _seed(session, admin_user, status=status)
+    await _set_row(
+        factory, ns.id, lifecycle={"cleanup": {"state": "blocked", "detail": "unverified", "save_outputs": False}}
+    )
+    calls: list = []
+    adapter = _stub_adapter(terminate_session=_recording_saver(calls))
+    for _ in range(2):
+        await _pass(factory, adapter, monkeypatch, None)
+    assert calls == []
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
+    async with factory() as db:
+        await svc_module.NotebookService.stop_session(db, ns.id, ns.user_id)
+        await db.commit()
+    assert calls == [False]
+    assert (await _lifecycle_of(factory, ns.id))["cleanup"]["state"] == "complete"

@@ -425,12 +425,13 @@ class Ownership:
     """The one rule every guarded lifecycle transition checks against the current row: acquisition, the
     confirmed-save record, each delete authorization, every outcome, a manual sync's record.
 
-    The same workload reference, a status in ``statuses``, a cleanup not left for an operator (``blocked``;
-    only an explicit Stop's acquisition may take a blocked record, which acquisition then reopens), the
-    complete workload identity verified (``identity``: cluster instance, Pod UID, Service UID) and, once
-    claimed, this worker's claim (``token``) unexpired (``margin``: far enough from expiry to start a delete).
-    A worker whose session was blocked, whose identity changed or whose claim was lost by any other worker's
-    commit applies nothing more.
+    The same workload reference, a status in ``statuses``, a cleanup not left for an operator (``blocked``:
+    never overridden here; only an explicit Stop's intent reopens the block it found, in ``request_stop``), the
+    complete workload identity verified (``identity``: cluster instance, Pod UID, Service UID), for a worker
+    holding no claim yet work still remaining (``work_remains``: ``WORK_REMAINS_SQL``, so a delayed write never
+    reopens a settled record) and, once claimed, this worker's claim (``token``) unexpired (``margin``: far
+    enough from expiry to start a delete). A worker whose session was blocked or settled, whose identity
+    changed or whose claim was lost by any other worker's commit applies nothing more.
     """
 
     session_id: int
@@ -439,16 +440,27 @@ class Ownership:
     statuses: tuple[str, ...] | None = None
     identity: tuple[str | None, str | None, str | None] | None = None
     token: str | None = None
+    work_remains: bool = False
 
     @classmethod
-    def of(cls, ns, *, workload=None, statuses: tuple[str, ...] | None = None) -> "Ownership":
+    def of(
+        cls, ns, *, workload=None, statuses: tuple[str, ...] | None = None, work_remains: bool = False
+    ) -> "Ownership":
         identity = None
         if workload is not None:
             identity = (workload.cluster_instance, workload.pod_uid, workload.service_uid)
-        return cls(ns.id, ns.organization_id, ns.compute_job_ref, statuses, identity)
+        return cls(ns.id, ns.organization_id, ns.compute_job_ref, statuses, identity, work_remains=work_remains)
+
+    @classmethod
+    def unclaimed(cls, ns, *, statuses: tuple[str, ...] | None) -> "Ownership":
+        """The rule for a cleanup write made without a claim (a verification outcome, an adoption not verifiable
+        now, a launch or adoption outcome): the same reference and status, not blocked, work still remaining."""
+        return cls.of(ns, statuses=statuses, work_remains=True)
 
     def claimed(self, token: str) -> "Ownership":
-        return Ownership(self.session_id, self.organization_id, self.ref, self.statuses, self.identity, token)
+        from dataclasses import replace
+
+        return replace(self, token=token)
 
     def sql(
         self,
@@ -456,7 +468,6 @@ class Ownership:
         *,
         now: datetime | None = None,
         margin: bool = False,
-        allow_blocked: bool = False,
         owes_none: bool = False,
     ) -> str:
         """The condition (its parameters added to ``params``, all prefixed ``own_``)."""
@@ -466,9 +477,10 @@ class Ownership:
             "id = :own_id",
             "organization_id = :own_org",
             "compute_job_ref IS NOT DISTINCT FROM CAST(:own_ref AS text)",
+            _NOT_BLOCKED,
         ]
-        if not allow_blocked:
-            conditions.append(_NOT_BLOCKED)
+        if self.work_remains:
+            conditions.append(WORK_REMAINS_SQL)
         if self.statuses is not None:
             conditions.append("status = ANY(:own_statuses)")
             params["own_statuses"] = list(self.statuses)
@@ -505,7 +517,6 @@ async def acquire(
     statuses: tuple[str, ...] | None = None,
     default_owed: bool = False,
     sync: bool = False,
-    allow_blocked: bool = False,
     now: datetime | None = None,
 ) -> Acquired | None:
     """The one acquisition, for a save or release and for a manual sync: one committed statement that checks the
@@ -532,7 +543,7 @@ async def acquire(
 
     now = now or datetime.now(timezone.utc)
     token = uuid.uuid4().hex
-    ownership = Ownership.of(ns, workload=workload, statuses=statuses)
+    ownership = Ownership.of(ns, workload=workload, statuses=statuses, work_remains=not sync)
     stored = "provider_metadata #>> '{lifecycle,cleanup,save_outputs}'"
     owed = f"(CASE WHEN {stored} = 'true' THEN true WHEN {stored} = 'false' THEN false ELSE :default_owed END)"
     releasing = f"COALESCE({_RELEASING}, false)"
@@ -541,13 +552,12 @@ async def acquire(
         "default_owed": bool(default_owed),
         "cutoff": (now - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat(),
     }
-    current = ownership.sql(params, now=now, allow_blocked=allow_blocked)
+    current = ownership.sql(params, now=now)
     if sync:
         params["claim"] = json.dumps({"token": token, "at": now.isoformat(), "obligation": False, "kind": "sync"})
         lifecycle = f"{_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:claim AS jsonb))"
         applies = f"{_CLAIMABLE}"
     else:
-        current += f" AND {WORK_REMAINS_SQL}"
         params["save_claim"] = json.dumps({"token": token, "at": now.isoformat(), "obligation": True, "kind": "save"})
         params["release_claim"] = json.dumps(
             {"token": token, "at": now.isoformat(), "obligation": False, "kind": "release"}
@@ -628,10 +638,8 @@ async def authorize_release(db: AsyncSession, ns, *, ownership: Ownership, owes_
     return authorized
 
 
-def _guard(ownership: Ownership | None, *, owes_none: bool = False) -> dict:
+def _guard(ownership: Ownership, *, owes_none: bool = False) -> dict:
     """``transition_in`` arguments applying ``ownership`` (and ``owes_none``) to one write."""
-    if ownership is None:
-        return {"owes_none": owes_none}
     params: dict = {}
     return {"ownership": (ownership.sql(params, owes_none=owes_none), params)}
 
@@ -641,7 +649,7 @@ async def record_confirmed_save(
     ns,
     files: list[dict],
     *,
-    ownership: Ownership | None,
+    ownership: Ownership,
     working_bucket: str,
     register: bool,
     home_recovery_prefix: str | None = None,
@@ -653,8 +661,8 @@ async def record_confirmed_save(
     cleared, the release still owed is queued (``pending``) and, for results that are registered, the saved
     files' inventory is recorded, together. A crash after it leaves only the release (recovery never saves
     again, and never reports the saved work lost). Ownership that no longer holds writes nothing and raises
-    ``DecisionNoLongerHolds``: the Pod is kept, nothing counts as saved. ``ownership`` None only for a
-    workload this service does not manage (no claim is taken there).
+    ``DecisionNoLongerHolds``: the Pod is kept, nothing counts as saved. A workload this service does not
+    manage holds no claim: its ``Ownership.unclaimed``.
     """
     now = datetime.now(timezone.utc)
     lifecycle: dict = {"cleanup": {"state": "pending", "updated_at": now.isoformat()}}
@@ -708,15 +716,16 @@ async def record_cleanup(
     ns: NotebookSession,
     cleanup: dict,
     *,
-    ownership: Ownership | None = None,
+    ownership: Ownership,
     owes_none: bool = False,
 ) -> bool:
-    """The one write of a session's cleanup record (Stop, idle stops, launch, the periodic pass).
+    """The one write of a session's cleanup record: every writer passes the ``Ownership`` it acts under (its
+    claim's, or ``Ownership.unclaimed`` for an outcome recorded without one), so no write reopens a settled
+    record, replaces a block or applies after the session changed.
 
     A conditional update on the session's workload in the caller's transaction. It keeps an owed save unless
-    ``cleanup`` sets ``save_outputs: False`` (a confirmed save); see ``transition_in``. A worker acting under a
-    claim passes its ``ownership``: the write applies only while that whole rule still holds (``owes_none``:
-    and no save owed). True if it applied. Pending in-memory changes are flushed first and the row's metadata
+    ``cleanup`` sets ``save_outputs: False`` (a confirmed save); see ``transition_in``. The write applies only
+    while the whole rule still holds (``owes_none``: and no save owed). True if it applied. Pending in-memory changes are flushed first and the row's metadata
     is reloaded after.
     """
     now = datetime.now(timezone.utc)
@@ -731,7 +740,7 @@ async def record_cleanup(
         **_guard(ownership, owes_none=owes_none),
     )
     await db.refresh(ns, ["provider_metadata"])
-    if not applied and ownership is not None:
+    if not applied:
         logger.info("Notebook session %s: its ownership no longer holds; its outcome was not recorded", ns.id)
     return applied
 
@@ -766,7 +775,8 @@ async def request_stop(db: AsyncSession, ns, *, idle_from: tuple[str, ...] | Non
     stopped. An idle stop (``idle_from``: the statuses its scheduler selected the session in) applies only
     while that selection still holds: the same status, not blocked (a session that failed or was left for an
     operator meanwhile is not the scheduler's to stop). The row becomes ``stopped`` with its release owed and,
-    when it was ``running`` or ``idle`` at that moment (it ran), its save owed. Returns ``stopped``;
+    when it was ``running`` or ``idle`` at that moment (it ran), its save owed. An explicit Stop reopens a block
+    it finds (the only override of a block: one recorded after this statement stands). Returns ``stopped``;
     ``finished`` when an explicit Stop finds it already stopped (its recorded obligation stands and is settled
     as recorded); ``conflict`` otherwise (changed, gone, or no longer eligible): the caller does no remote work
     and announces nothing. A worker that dies after this leaves a finished session the periodic pass settles.
@@ -803,6 +813,19 @@ async def request_stop(db: AsyncSession, ns, *, idle_from: tuple[str, ...] | Non
         },
     )
     stopped = result.scalar_one_or_none() is not None
+    if not stopped and idle_from is None:
+        # An explicit Stop of a session already stopped and left blocked retries exactly the block it finds here
+        # (under the row lock): reopened in the intent, so a block another worker records later stands.
+        await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                "'{lifecycle,cleanup}', provider_metadata #> '{lifecycle,cleanup}' "
+                "|| jsonb_build_object('state', 'pending', 'updated_at', CAST(:now AS text))) "
+                "WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
+                "AND status = 'stopped' AND provider_metadata #>> '{lifecycle,cleanup,state}' = 'blocked'"
+            ),
+            {"id": ns.id, "org": ns.organization_id, "ref": read_ref, "now": now.isoformat()},
+        )
     await db.commit()
     try:
         await db.refresh(ns)  # re-read from the row (an identity-mapped copy would be stale)
@@ -878,7 +901,6 @@ async def settle(
     working_bucket: str,
     managed: bool = True,
     max_save_attempts: int | None = None,
-    allow_blocked: bool = False,
 ) -> Settlement:
     """The one save-and-release orchestration for interactive sessions and headless runs.
 
@@ -892,16 +914,15 @@ async def settle(
     stay with the callers, from the returned ``Settlement``.
     """
     claim = None
-    ownership: Ownership | None = None
     if managed:
-        acquired = await acquire(
-            db, ns, workload=workload, statuses=statuses, default_owed=default_owed, allow_blocked=allow_blocked
-        )
+        acquired = await acquire(db, ns, workload=workload, statuses=statuses, default_owed=default_owed)
         if acquired is None:
             return _settlement(ns)
         claim, ran, ownership = acquired.token, acquired.owes_save, acquired.ownership
     else:
-        # A backend that manages no workloads takes no claim; the same rule, on the record as loaded.
+        # A backend that manages no workloads takes no claim; its writes still follow the one rule (reference,
+        # status, not blocked, work remaining), and whether a save is owed is the record's.
+        ownership = Ownership.unclaimed(ns, statuses=statuses)
         stored = _stored_cleanup(ns).get("save_outputs")
         ran = stored is True or (stored is None and default_owed)
     confirmed: list[list] = []
@@ -922,7 +943,6 @@ async def settle(
 
     async def confirm_release() -> bool:
         # A release that owes no save, or one after this worker's confirmed save: a save owed again stops it.
-        assert ownership is not None
         return await authorize_release(db, ns, ownership=ownership, owes_none=(not ran or bool(confirmed)))
 
     kwargs = dict(terminate_kwargs)
@@ -984,7 +1004,7 @@ async def record_outcome(
     *,
     ran: bool,
     save_confirmed: bool,
-    ownership: Ownership | None,
+    ownership: Ownership,
     max_save_attempts: int | None = None,
 ) -> bool:
     """The one interpretation of a save-and-release call (``result`` None: the call failed), recorded only while
@@ -998,7 +1018,7 @@ async def record_outcome(
     """
     stored = _stored_cleanup(ns)
     guard = {"ownership": ownership}
-    claim = ownership.token if ownership is not None else None
+    claim = ownership.token
     gone_unsaved = result is not None and bool(getattr(result, "pod_gone_before_save", False))
     release = getattr(result, "release", None) if result is not None else None
     lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}

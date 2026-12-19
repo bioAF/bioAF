@@ -55,9 +55,10 @@ async def _world(session, admin_user):
 
 async def _recorded_then_finished(session, ns, files, *, working_bucket):
     """A confirmed save's inventory as the shared record writes it, then its one registration owner."""
-    from app.services.notebook_lifecycle import record_confirmed_save
+    from app.services.notebook_lifecycle import Ownership, record_confirmed_save
 
-    await record_confirmed_save(session, ns, files, ownership=None, working_bucket=working_bucket, register=True)
+    ownership = Ownership.unclaimed(ns, statuses=None)
+    await record_confirmed_save(session, ns, files, ownership=ownership, working_bucket=working_bucket, register=True)
     return await NotebookService.finish_outputs(session, ns)
 
 

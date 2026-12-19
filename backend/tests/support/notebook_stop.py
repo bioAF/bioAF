@@ -9,7 +9,7 @@ async def stop_and_settle(db, ns, *, adapter, **kwargs):
     from app.services.notebook_service import NotebookService
 
     await request_stop(db, ns)
-    return await NotebookService.terminate_and_save_outputs(db, ns, adapter=adapter, explicit=True, **kwargs)
+    return await NotebookService.terminate_and_save_outputs(db, ns, adapter=adapter, **kwargs)
 
 
 async def stop_and_verify(db, ns, adapter, **kwargs):

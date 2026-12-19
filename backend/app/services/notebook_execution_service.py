@@ -730,13 +730,14 @@ async def _cleanup(
     own launch and adoption outcomes (claimed outcomes are recorded by ``settle``): conditional on its workload
     reference, and an owed save is kept unless ``save_outputs`` is False (a confirmed save). ``state`` None keeps
     the stored state (with the other recorded fields) and adds ``extra``. True if it applied."""
-    from app.services.notebook_lifecycle import record_cleanup
+    from app.services.notebook_lifecycle import Ownership, record_cleanup
 
     record = dict((_lifecycle(cs).get("cleanup") or {})) if state is None else {"state": state}
     if save_outputs is not None:
         record["save_outputs"] = save_outputs
     record.update(extra)
-    return await record_cleanup(session, cs, record)
+    # The one rule for a write without a claim: an ended run, not blocked, work remaining.
+    return await record_cleanup(session, cs, record, ownership=Ownership.unclaimed(cs, statuses=tuple(_TERMINAL)))
 
 
 def _parse(value):

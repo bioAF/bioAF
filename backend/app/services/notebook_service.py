@@ -339,9 +339,10 @@ class NotebookService:
         old_status = notebook_session.status
         # The Stop's intent is decided from the current row and committed before any remote work; then the
         # obligation it recorded is settled. A workload that changed meanwhile gets no remote work at all.
+        # A session left blocked before the Stop is retried: its intent reopens that block (never one recorded
+        # later, and never by recovery).
         if await request_stop(session, notebook_session) != "conflict":
-            # A user's explicit Stop may retry a session left blocked once it verifies again (never recovery).
-            await NotebookService.terminate_and_save_outputs(session, notebook_session, explicit=True)
+            await NotebookService.terminate_and_save_outputs(session, notebook_session)
 
         await log_action(
             session,
@@ -361,7 +362,6 @@ class NotebookService:
         *,
         adapter=None,
         session_id_arg: str | None = None,
-        explicit: bool = False,
     ) -> TerminationResult:
         """Settle a stopped or failed session's recorded obligation: save first when one is owed, register its
         outputs, release its resources.
@@ -385,7 +385,6 @@ class NotebookService:
             adapter or get_notebook_adapter(),
             working_bucket=working_bucket,
             session_id_arg=session_id_arg,
-            explicit=explicit,
         )
         if settled.output_prefix:
             notebook_session.gcs_output_prefix = settled.output_prefix
@@ -661,8 +660,15 @@ async def _settle_reserved_launch(
             logger.info("Notebook session %s was observed before its launch reply; its identity is recorded", ns.id)
         else:
             logger.warning("Notebook session %s finished while launching; queueing its resources for cleanup", ns.id)
+            from app.services.notebook_lifecycle import Ownership
+
             late = {**closed, "cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}}
-            await transition_in(session, expected_statuses=("stopped", "failed"), lifecycle=late, **target)
+            # Reopens a settled cleanup (what was created now needs releasing), never a block left for an operator.
+            params: dict = {}
+            guard = Ownership.of(ns).sql(params)
+            await transition_in(
+                session, expected_statuses=("stopped", "failed"), lifecycle=late, ownership=(guard, params), **target
+            )
     await session.refresh(ns)
 
 
@@ -735,31 +741,41 @@ async def settle_session(
     *,
     working_bucket: str = "",
     session_id_arg: str | None = None,
-    explicit: bool = False,
 ):
     """The interactive entry to the one save-and-release orchestration (``notebook_lifecycle.settle``).
 
     The shared identity and cluster checks come first (``verify_workload``): a conflict or a changed cluster
     blocks, an unconfirmable cluster defers, and nothing is exec'd into or deleted (an owed save stays owed:
-    the shared cleanup write keeps it). Inside an open launch window the launch's objects are adopted first.
+    the shared cleanup write keeps it). Those outcomes are written under the one rule (``Ownership.unclaimed``:
+    the same reference and a settled status, not blocked, work remaining), so a delayed verification never
+    reopens a completed cleanup or replaces a block. Inside an open launch window the launch's objects are
+    adopted first.
     Then ``settle`` acquires, against the current row (a stopped or failed status, not blocked, the verified
     identity), and saves, records, authorizes each delete and interprets the outcome.
     """
-    from app.services.notebook_lifecycle import Settlement, adopt_in_window, record_cleanup, settle, verify_workload
+    from app.services.notebook_lifecycle import (
+        Ownership,
+        Settlement,
+        adopt_in_window,
+        record_cleanup,
+        settle,
+        verify_workload,
+    )
 
+    unclaimed = Ownership.unclaimed(ns, statuses=SETTLED_STATUSES)
     verdict = await verify_workload(adapter, ns)
     if verdict.kind == "unmanaged" and not (ns.slurm_job_id or ns.compute_job_ref):
         return Settlement()  # as before: nothing recorded to terminate
     if verdict.kind in ("blocked", "deferred"):
         cleanup = dict(verdict.cleanup or {})
-        await record_cleanup(session, ns, cleanup)
+        await record_cleanup(session, ns, cleanup, ownership=unclaimed)
         logger.warning("Session %s was not terminated now: %s", ns.id, cleanup.get("detail") or "deferred")
         return Settlement()
     if verdict.kind == "ok" and verdict.workload is not None:
         adopted = await adopt_in_window(session, adapter, ns, verdict.workload)
         if adopted is None:
             # Not verifiable now: nothing is done; a retry decides again (an owed save stays owed).
-            await record_cleanup(session, ns, {"state": "pending"})
+            await record_cleanup(session, ns, {"state": "pending"}, ownership=unclaimed)
             return Settlement()
         verdict.workload = adopted
     workload = verdict.workload
@@ -787,7 +803,6 @@ async def settle_session(
         register=True,
         working_bucket=working_bucket,
         managed=verdict.kind == "ok",
-        allow_blocked=explicit,
     )
 
 

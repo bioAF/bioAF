@@ -59,29 +59,45 @@ async def test_a_late_launch_response_keeps_a_save_owed_by_a_stop_that_landed_fi
 
 @pytest.mark.asyncio
 async def test_the_one_write_keeps_an_owed_save_unless_the_outcome_confirms_it(session, admin_user, factory):
-    from app.services.notebook_lifecycle import record_cleanup
+    from app.services.notebook_lifecycle import Ownership, record_cleanup
 
     ns = await _seed(session, admin_user, status="stopped")
-    await record_cleanup(session, ns, {"state": "pending", "save_outputs": True})
+    rule = Ownership.of(ns)
+    await record_cleanup(session, ns, {"state": "pending", "save_outputs": True}, ownership=rule)
     await session.commit()
 
-    for outcome in ({"state": "blocked", "detail": "x"}, {"state": "pending"}, {"state": "complete"}):
-        await record_cleanup(session, ns, outcome)
+    for outcome in ({"state": "pending"}, {"state": "complete"}, {"state": "blocked", "detail": "x"}):
+        await record_cleanup(session, ns, outcome, ownership=rule)
         await session.commit()
         assert _cleanup(await _row(factory, ns.id))["save_outputs"] is True, outcome
 
-    await record_cleanup(session, ns, {"state": "complete", "save_outputs": False})
+    # A block is left for an operator: no later write replaces it, not even a confirmed save.
+    assert not await record_cleanup(session, ns, {"state": "complete", "save_outputs": False}, ownership=rule)
+    await session.commit()
+    assert _cleanup(await _row(factory, ns.id))["state"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_outcome_clears_the_owed_save(session, admin_user, factory):
+    from app.services.notebook_lifecycle import Ownership, record_cleanup
+
+    ns = await _seed(session, admin_user, status="stopped")
+    rule = Ownership.unclaimed(ns, statuses=("stopped",))
+    await record_cleanup(session, ns, {"state": "pending", "save_outputs": True}, ownership=rule)
+    await record_cleanup(session, ns, {"state": "complete", "save_outputs": False}, ownership=rule)
     await session.commit()
     assert not _cleanup(await _row(factory, ns.id)).get("save_outputs")
     assert ns.provider_metadata["lifecycle"]["cleanup"]["state"] == "complete"  # in-memory row reloaded
+    # Settled: a write without a claim never reopens it.
+    assert not await record_cleanup(session, ns, {"state": "pending"}, ownership=rule)
 
 
 @pytest.mark.asyncio
 async def test_other_metadata_survives_a_cleanup_write(session, admin_user, factory):
-    from app.services.notebook_lifecycle import record_cleanup
+    from app.services.notebook_lifecycle import Ownership, record_cleanup
 
     ns = await _seed(session, admin_user, status="stopped")
-    await record_cleanup(session, ns, {"state": "pending"})
+    await record_cleanup(session, ns, {"state": "pending"}, ownership=Ownership.unclaimed(ns, statuses=None))
     await session.commit()
 
     row = await _row(factory, ns.id)
