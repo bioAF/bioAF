@@ -179,8 +179,9 @@ async def test_stop_during_a_manual_sync_leaves_the_save_owed_and_cleanup_saves_
 
 
 @pytest.mark.asyncio
-async def test_a_failed_claim_against_another_stop_records_nothing_new(session, admin_user, db_engine):
-    """A Stop holding the claim owes the save itself; a second Stop adds no obligation after it."""
+async def test_a_failed_claim_against_another_stop_records_its_save_as_owed_again(session, admin_user, db_engine):
+    """A second Stop while another Stop holds the claim acts on nothing, and records its save as owed again
+    (``save_again``): the holder's confirmed save does not clear it (review of bb8ce971)."""
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     now = datetime.now(timezone.utc).isoformat()
     ns = await _seed(session, admin_user, save_claim={"token": "stop", "at": now, "obligation": True})
@@ -190,4 +191,5 @@ async def test_a_failed_claim_against_another_stop_records_nothing_new(session, 
         await terminate_verified(db, row, adapter, ran=True)
         await db.commit()
     assert adapter.calls == 0
-    assert "cleanup" not in await _lifecycle(factory, ns.id)
+    cleanup = (await _lifecycle(factory, ns.id))["cleanup"]
+    assert cleanup["save_outputs"] is True and cleanup["save_again"] is True and cleanup["state"] == "pending"

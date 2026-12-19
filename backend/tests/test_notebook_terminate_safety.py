@@ -826,3 +826,383 @@ async def test_a_stop_whose_claim_was_taken_over_records_nothing_and_releases_no
     stored = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
     assert not stored.get("outputs_pending")
     assert stored["cleanup"]["save_outputs"] is True
+
+
+# -- review of bb8ce971 (findings 2 and 3): one exclusive claim; one confirmed-save record ---------------
+
+
+def _stub_adapter(*, terminate_session=None, release_session_resources=None):
+    """A managed notebook adapter whose provider calls the test scripts (the recorded identity verifies)."""
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+    from tests.support.notebook_identity import INSTANCE
+    from tests.test_notebook_lifecycle_state import CLUSTER
+
+    adapter = MagicMock()
+    adapter.manages_workloads = True
+    adapter.workload_cluster = AsyncMock(return_value=CLUSTER)
+    adapter.workload_cluster_instance = AsyncMock(return_value=INSTANCE)
+    adapter.resolve_workload = lambda row: KubernetesNotebookProvider.resolve_workload(MagicMock(is_local=False), row)
+    if terminate_session is not None:
+        adapter.terminate_session = terminate_session
+    adapter.release_session_resources = release_session_resources or AsyncMock(side_effect=AssertionError("release"))
+    return adapter
+
+
+def _gone():
+    from app.adapters.models import ResourceRelease, WorkloadRelease
+
+    return WorkloadRelease(pod=ResourceRelease(state="absent"), service=ResourceRelease(state="absent"))
+
+
+async def _set_claim(factory, ns_id, **claim):
+    """Another worker's view of the claim (its token or its age), written and committed now."""
+    from app.models.notebook_session import NotebookSession
+
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns_id)
+        lifecycle = dict(row.provider_metadata["lifecycle"])
+        lifecycle["save_claim"] = {**(lifecycle.get("save_claim") or {}), **claim}
+        row.provider_metadata = {**row.provider_metadata, "lifecycle": lifecycle}
+        await db.commit()
+
+
+def _ago(minutes: int) -> str:
+    from datetime import datetime, timezone
+
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+
+
+async def _take_over(factory, ns_id):
+    """The claim expired and another worker's Stop claimed it (the real claim): returns its token."""
+    from app.models.notebook_session import NotebookSession
+    from app.services.notebook_lifecycle import claim_save
+
+    await _set_claim(factory, ns_id, at=_ago(46))
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns_id)
+        token = await claim_save(db, row)
+    assert token is not None
+    return token
+
+
+def _saving_terminate(deleted, *, before_save=None, between=None, after_confirm=None, crash=None):
+    """A terminate that saves (records the files through the caller), confirms, then deletes; the hooks run
+    another worker's step at each point, and ``crash`` ends the process ("after_save" or "after_delete")."""
+    from app.adapters.models import ResourceRelease, StoredObject, TerminationResult, WorkloadRelease
+
+    async def terminate_session(session_id, **kw):
+        if before_save:
+            await before_save()
+        files = [{"filename": "a.csv", "gcs_uri": "s3://w/a.csv", "size_bytes": 1}]
+        kept = WorkloadRelease(pod=ResourceRelease(state="failed"), service=ResourceRelease(state="failed"))
+        if kw.get("before_release") is not None:
+            try:
+                await kw["before_release"](files)
+            except Exception:
+                return TerminationResult(save_failed=True, release=kept)
+        if crash == "after_save":
+            raise SystemExit("the worker died after the save was confirmed")
+        if between:
+            await between()
+        confirm = kw.get("confirm_release")
+        if confirm is not None and not await confirm():
+            return TerminationResult(release=kept)
+        if after_confirm:
+            await after_confirm()
+        deleted.append(session_id)
+        if crash == "after_delete":
+            raise SystemExit("the worker died after the delete")
+        out = StoredObject(filename="a.csv", storage_uri="s3://w/a.csv", size_bytes=1)
+        return TerminationResult(saved=True, output_files=[out], release=_gone())
+
+    return terminate_session
+
+
+async def _stop(factory, ns_id, adapter):
+    from app.models.notebook_session import NotebookSession
+    from app.services.notebook_service import NotebookService
+
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns_id)
+        result = await NotebookService.terminate_and_save_outputs(db, row, ran=True, adapter=adapter)
+        await db.commit()
+    return result
+
+
+async def _lifecycle_of(factory, ns_id) -> dict:
+    from tests.test_notebook_lifecycle_state import _row
+
+    return dict((await _row(factory, ns_id)).provider_metadata.get("lifecycle") or {})
+
+
+async def _registered(factory, ns_id) -> int:
+    from sqlalchemy import func, select
+
+    from app.models.file import File
+
+    async with factory() as db:
+        return await db.scalar(select(func.count(File.id)).where(File.source_notebook_session_id == ns_id)) or 0
+
+
+@pytest.fixture
+def factory(db_engine):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    return async_sessionmaker(db_engine, expire_on_commit=False)
+
+
+@pytest.mark.asyncio
+async def test_release_only_cleanup_holds_the_claim_so_no_save_starts_on_a_pod_it_deletes(
+    session, admin_user, factory, monkeypatch
+):
+    """Release-only cleanup claims exclusively: a Stop arriving meanwhile cannot start a save on the Pod being
+    deleted; its save is recorded as owed, and the release is not recorded complete over it."""
+    from app.models.notebook_session import NotebookSession
+    from app.services import notebook_lifecycle
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="failed")
+    ns.provider_metadata = {
+        **ns.provider_metadata,
+        "lifecycle": {**ns.provider_metadata["lifecycle"], "cleanup": {"state": "pending"}},
+    }
+    await session.commit()
+    competing: list = []
+
+    async def release(workload):
+        async with factory() as db:  # another worker's Stop, while this release is running
+            row = await db.get(NotebookSession, ns.id)
+            competing.append(await notebook_lifecycle.claim_save(db, row))
+        return _gone()
+
+    adapter = _stub_adapter(release_session_resources=AsyncMock(side_effect=release))
+    monkeypatch.setattr(notebook_lifecycle, "get_notebook_adapter", lambda: adapter)
+    from datetime import datetime, timezone
+
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await notebook_lifecycle.cleanup_session(db, row, now=datetime.now(timezone.utc))
+        await db.commit()
+    assert competing == [None]  # no save ever ran beside this release
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert cleanup["save_outputs"] is True and cleanup["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_release_only_cleanup_never_releases_once_a_save_is_owed_before_it_deletes(
+    session, admin_user, factory, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    from app.models.notebook_session import NotebookSession
+    from app.services import notebook_lifecycle
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="failed")
+    ns.provider_metadata = {
+        **ns.provider_metadata,
+        "lifecycle": {**ns.provider_metadata["lifecycle"], "cleanup": {"state": "pending"}},
+    }
+    await session.commit()
+    adapter = _stub_adapter(release_session_resources=AsyncMock(return_value=_gone()))
+    monkeypatch.setattr(notebook_lifecycle, "get_notebook_adapter", lambda: adapter)
+    real_adopt = notebook_lifecycle.adopt_in_window
+
+    async def adopt_then_a_stop_lands(db, adapter_, ns_, workload, **kw):
+        found = await real_adopt(db, adapter_, ns_, workload, **kw)
+        async with factory() as other:
+            row = await other.get(NotebookSession, ns.id)
+            await notebook_lifecycle.claim_save(other, row)  # a save becomes owed after the decision
+        return found
+
+    monkeypatch.setattr(notebook_lifecycle, "adopt_in_window", adopt_then_a_stop_lands)
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await notebook_lifecycle.cleanup_session(db, row, now=datetime.now(timezone.utc))
+        await db.commit()
+    adapter.release_session_resources.assert_not_called()
+    assert (await _lifecycle_of(factory, ns.id))["cleanup"]["save_outputs"] is True
+
+
+@pytest.mark.parametrize("age", [46, 40], ids=["expired", "too close to expiry to delete"])
+@pytest.mark.asyncio
+async def test_a_claimant_whose_claim_expired_or_is_expiring_deletes_nothing_and_records_no_success(
+    session, admin_user, factory, working_bucket, age
+):
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+
+    async def age_the_claim():
+        await _set_claim(factory, ns.id, at=_ago(age))
+
+    adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, between=age_the_claim))
+    result = await _stop(factory, ns.id, adapter)
+    assert deleted == []
+    assert result.saved is False
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert cleanup.get("state") != "complete"
+    assert await _registered(factory, ns.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_claimant_displaced_before_it_deletes_releases_nothing_and_keeps_the_newer_obligation(
+    session, admin_user, factory, working_bucket
+):
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+    taken: list = []
+
+    async def displaced():
+        taken.append(await _take_over(factory, ns.id))
+
+    adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, between=displaced))
+    result = await _stop(factory, ns.id, adapter)
+    assert deleted == [] and result.saved is False
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    assert lifecycle["cleanup"]["save_outputs"] is True  # the newer claimant's obligation stands
+    assert (lifecycle.get("save_claim") or {}).get("token") == taken[0]
+    assert await _registered(factory, ns.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_claimant_displaced_after_it_deleted_records_nothing_over_the_newer_claimant(
+    session, admin_user, factory, working_bucket
+):
+    """Its completion (saved, released, the obligation cleared) and its registration are guarded by its claim."""
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+
+    async def displaced():
+        await _take_over(factory, ns.id)
+
+    adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, after_confirm=displaced))
+    result = await _stop(factory, ns.id, adapter)
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    assert lifecycle["cleanup"]["save_outputs"] is True
+    assert lifecycle["cleanup"].get("state") != "complete"
+    assert result.saved is False
+    assert await _registered(factory, ns.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_claimant_displaced_while_it_records_its_inventory_commits_nothing(
+    session, admin_user, factory, db_engine, working_bucket
+):
+    """The inventory is written by one statement guarded by the claim: a takeover committed just before it
+    lands leaves no inventory from the displaced worker (and the Pod is kept)."""
+    from sqlalchemy import event
+
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+    fired: list = []
+
+    def take_over_first(conn, cursor, statement, parameters, context, executemany):
+        written = f"{statement} {parameters}"
+        if fired or "outputs_pending" not in written or not statement.lstrip().upper().startswith("UPDATE"):
+            return
+        fired.append(True)
+        # Another worker's takeover commits on its own connection just before this statement executes.
+        with db_engine.sync_engine.begin() as other:
+            from sqlalchemy import text
+
+            other.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "'{lifecycle,save_claim}', CAST(:claim AS jsonb)) WHERE id = :id"
+                ),
+                {"claim": '{"token": "newer", "at": "%s", "obligation": true}' % _ago(0), "id": ns.id},
+            )
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", take_over_first)
+    try:
+        adapter = _stub_adapter(terminate_session=_saving_terminate(deleted))
+        result = await _stop(factory, ns.id, adapter)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", take_over_first)
+    assert fired
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    assert not lifecycle.get("outputs_pending")
+    assert lifecycle["cleanup"]["save_outputs"] is True
+    assert deleted == [] and result.saved is False
+
+
+@pytest.mark.parametrize("crash", ["after_save", "after_delete"])
+@pytest.mark.asyncio
+async def test_a_stop_interrupted_after_its_confirmed_save_is_recovered_without_saving_again_or_losing_work(
+    session, admin_user, factory, working_bucket, monkeypatch, crash
+):
+    """The confirmed save, its inventory and the release still owed are committed together (as headless runs
+    do): recovery only releases, never saves again before the delete, never reports the work lost after it."""
+    from datetime import datetime, timezone
+
+    from app.models.notebook_session import NotebookSession
+    from app.services import notebook_lifecycle
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+    adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, crash=crash))
+    with pytest.raises(SystemExit):
+        await _stop(factory, ns.id, adapter)
+    async with factory() as db:  # the dead worker's session: its claim stays until it expires
+        await db.execute(
+            __import__("sqlalchemy").text(
+                "UPDATE compute_sessions SET status = 'stopped', provider_metadata = jsonb_set(provider_metadata, "
+                "'{lifecycle,save_claim}', 'null'::jsonb) WHERE id = :id"
+            ),
+            {"id": ns.id},
+        )
+        await db.commit()
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    assert lifecycle["cleanup"]["save_outputs"] is False and lifecycle["cleanup"]["state"] == "pending"
+    assert lifecycle["outputs_pending"]["files"][0]["filename"] == "a.csv"
+
+    recovery = _stub_adapter(
+        terminate_session=AsyncMock(side_effect=AssertionError("saved again")),
+        release_session_resources=AsyncMock(return_value=_gone()),
+    )
+    monkeypatch.setattr(notebook_lifecycle, "get_notebook_adapter", lambda: recovery)
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await notebook_lifecycle.cleanup_session(db, row, now=datetime.now(timezone.utc))
+        await db.commit()
+    recovery.release_session_resources.assert_awaited_once()
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert cleanup["state"] == "complete" and "work_lost" not in cleanup
+
+
+@pytest.mark.asyncio
+async def test_a_stop_arriving_during_another_workers_save_is_saved_later_and_nothing_is_deleted_before(
+    session, admin_user, factory, working_bucket
+):
+    """A second Stop while the first holds the claim records its save as owed again: the first worker's
+    confirmed save does not clear it, the first worker deletes nothing, and the next claimant saves."""
+    from app.models.notebook_session import NotebookSession
+    from app.services.notebook_lifecycle import claim_save
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+    second: list = []
+
+    async def a_second_stop():
+        async with factory() as db:
+            second.append(await claim_save(db, await db.get(NotebookSession, ns.id)))
+
+    adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, before_save=a_second_stop))
+    result = await _stop(factory, ns.id, adapter)
+    assert second == [None] and deleted == [] and result.saved is False
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    assert lifecycle["cleanup"]["save_outputs"] is True and lifecycle["cleanup"]["state"] == "pending"
+    assert lifecycle["outputs_pending"]["files"]  # the first save's files are kept until the later save
+    assert await _registered(factory, ns.id) == 0
+    async with factory() as db:  # the next claimant claims and owes the save
+        assert await claim_save(db, await db.get(NotebookSession, ns.id)) is not None

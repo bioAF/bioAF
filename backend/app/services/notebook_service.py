@@ -350,14 +350,8 @@ class NotebookService:
             if val and val != "null":
                 working_bucket = val
 
-        async def record_saved(files: list[dict]) -> None:
-            # Durable before the Pod is deleted: a crash after this still leaves the inventory to finish.
-            await NotebookService.record_outputs_pending(
-                session, notebook_session, files, working_bucket=working_bucket
-            )
-            await session.commit()
-
-        # Terminate via the notebook adapter, after the shared identity and cluster checks
+        # Terminate via the notebook adapter, after the shared identity and cluster checks. A confirmed save
+        # is recorded (with its inventory and the release still owed) before the Pod is deleted.
         terminate_result = await terminate_verified(
             session,
             notebook_session,
@@ -366,7 +360,7 @@ class NotebookService:
             working_bucket=working_bucket,
             ran_flag=True,
             session_id_arg=session_id_arg,
-            before_release=record_saved,
+            record_outputs=True,
         )
 
         gcs_output_prefix = terminate_result.output_prefix
@@ -688,13 +682,20 @@ async def _fail_reserved_launch(session: AsyncSession, ns: NotebookSession, reas
 
 
 async def mark_cleanup_pending(
-    session: AsyncSession, ns: NotebookSession, *, save_outputs: bool = False, save_confirmed: bool = False
+    session: AsyncSession,
+    ns: NotebookSession,
+    *,
+    save_outputs: bool = False,
+    save_confirmed: bool = False,
+    claim: str | None = None,
+    owes_none: bool = False,
 ) -> None:
-    """Queue cleanup. ``save_outputs`` owes a save; ``save_confirmed`` clears one (only a confirmed save may)."""
+    """Queue cleanup. ``save_outputs`` owes a save; ``save_confirmed`` clears one (only a confirmed save may).
+    Under a claim, recorded only while the claim holds (``notebook_lifecycle.record_cleanup``)."""
     from app.services.notebook_lifecycle import record_cleanup
 
     owed = {"save_outputs": False} if save_confirmed else ({"save_outputs": True} if save_outputs else {})
-    await record_cleanup(session, ns, {"state": "pending", **owed})
+    await record_cleanup(session, ns, {"state": "pending", **owed}, claim=claim, owes_none=owes_none)
 
 
 async def terminate_verified(
@@ -706,13 +707,15 @@ async def terminate_verified(
     working_bucket: str | None = None,
     ran_flag: bool = False,
     session_id_arg: str | None = None,
-    before_release=None,
+    record_outputs: bool = False,
 ) -> TerminationResult:
     """The one way any stop terminates a session: verify, then exec/save/delete, then record.
 
     Checks the shared recorded identity and the recorded cluster first (``verify_workload``); a
     conflict or a changed cluster blocks it, an unconfirmable cluster defers it, and in either
-    case nothing is exec'd into or deleted. Cleanup progress is recorded through the one cleanup
+    case nothing is exec'd into or deleted. On a verified workload one exclusive claim is taken first
+    (``claim_save`` when it ran, ``claim_release`` when it owes no save), committed before any command or
+    delete, and every later write is guarded by it. Cleanup progress is recorded through the one cleanup
     write (``record_cleanup``), which keeps an owed save until a save is confirmed.
     """
     from app.services.notebook_lifecycle import record_cleanup, verify_workload
@@ -745,11 +748,11 @@ async def terminate_verified(
             return TerminationResult()
         verdict.workload = adopted
     claim = None
-    if verdict.kind == "ok" and ran:
-        from app.services.notebook_lifecycle import claim_save
+    if verdict.kind == "ok":
+        from app.services.notebook_lifecycle import claim_release, claim_save
 
-        # Durable before any exec: the obligation to save, and one save at a time.
-        claim = await claim_save(session, ns)
+        # Durable before any exec or delete: one save or release at a time, and the obligation to save.
+        claim = await claim_save(session, ns) if ran else await claim_release(session, ns)
         if claim is None:
             return TerminationResult()
     try:
@@ -762,7 +765,7 @@ async def terminate_verified(
             working_bucket=working_bucket,
             ran_flag=ran_flag,
             session_id_arg=session_id_arg,
-            before_release=before_release,
+            record_outputs=record_outputs,
             claim=claim,
         )
     finally:
@@ -782,14 +785,18 @@ async def _terminate_claimed(
     working_bucket: str | None,
     ran_flag: bool,
     session_id_arg: str | None,
-    before_release=None,
+    record_outputs: bool = False,
     claim: str | None = None,
 ) -> TerminationResult:
-    """terminate_verified once the workload is verified (and its save claimed, when it ran).
+    """terminate_verified once the workload is verified (and claimed).
 
-    On a verified workload the saved files are recorded, and anything deleted, only while this decision still
-    holds (``notebook_lifecycle.release_checks``: the same reference and this worker's claim, or no save owed
-    for a release that owes none)."""
+    Under the claim: a confirmed save is recorded through the shared record (``record_confirmed_save``: the
+    owed save cleared, its inventory and the release still owed, in one guarded statement); a delete starts
+    only while the claim holds with margin (``confirm_release_for``); every outcome is recorded only while
+    it is still this worker's claim. A worker displaced at any point records nothing."""
+    from app.services.notebook_lifecycle import ANY_POD, confirm_release_for, record_confirmed_save
+
+    pod_uid = verdict.workload.pod_uid if verdict.workload is not None else ANY_POD
     kwargs: dict = {
         "pod_name": verdict.workload.pod_name if verdict.workload else (ns.compute_job_ref or ""),
         "namespace": verdict.workload.namespace if verdict.workload else (ns.provider_namespace or "bioaf-notebooks"),
@@ -803,23 +810,25 @@ async def _terminate_claimed(
         kwargs["ran"] = ran
     if verdict.workload is not None:
         kwargs["workload"] = verdict.workload  # the verified identity, used as is by the adapter
-    if verdict.kind == "ok":
-        from app.services.notebook_lifecycle import release_checks
-
-        before_release, kwargs["confirm_release"] = release_checks(
-            session, ns, claim=claim, before_release=before_release
-        )
     confirmed: list[bool] = []
-    if before_release is not None:
-        record_files = before_release
 
-        async def recorded_then_release(files):
-            # Reached only after every save step succeeded; once the caller has recorded the files the
-            # save is confirmed, whatever happens to the release that follows.
-            await record_files(files)
+    def owes_none() -> bool:
+        # A release that owes no save, or one after this worker's confirmed save: a save owed again stops it.
+        return claim is not None and (not ran or bool(confirmed))
+
+    if claim is not None:
+        kwargs["confirm_release"] = confirm_release_for(session, ns, claim=claim, owes_none=owes_none, pod_uid=pod_uid)
+    if record_outputs:
+
+        async def record_saved(files):
+            # Reached only after every save step succeeded; once recorded the save is confirmed, whatever
+            # happens to the release that follows.
+            await record_confirmed_save(
+                session, ns, files, claim=claim, working_bucket=working_bucket or "", register=True, pod_uid=pod_uid
+            )
             confirmed.append(True)
 
-        kwargs["before_release"] = recorded_then_release
+        kwargs["before_release"] = record_saved
     try:
         if verdict.workload is not None:
             target_id = str(verdict.workload.session_id)
@@ -828,34 +837,45 @@ async def _terminate_claimed(
         result = await adapter.terminate_session(target_id, **kwargs)
     except Exception as e:
         logger.warning("Failed to terminate session %s: %s", ns.id, e)
+        guard = {"claim": claim, "owes_none": owes_none()}
         if _lifecycle(ns) or verdict.kind == "ok":
             if confirmed:
-                # The save was confirmed and its files recorded before the release whose reply was lost:
-                # the retry only releases. Saving again would leave newer bytes beside the recorded ones.
-                await mark_cleanup_pending(session, ns, save_confirmed=True)
+                # The save was confirmed and recorded (with the release still owed) before the release whose
+                # reply was lost: the retry only releases.
+                await mark_cleanup_pending(session, ns, save_confirmed=True, **guard)
             else:
                 # Saving may not have happened; a retry saves again before deleting.
-                await mark_cleanup_pending(session, ns, save_outputs=ran)
+                await mark_cleanup_pending(session, ns, save_outputs=ran, **guard)
         return TerminationResult()
-    await record_release(session, ns, result)
+    guard = {"claim": claim, "owes_none": owes_none()}
+    if not await record_release(session, ns, result, pod_uid=pod_uid, **guard):
+        # Displaced after acting: the current claimant decides; nothing here counts as saved or released.
+        return result.model_copy(update={"saved": False})
     if result.save_failed:
         # The work was not saved and the pod was kept: the retry saves before it deletes.
-        await mark_cleanup_pending(session, ns, save_outputs=True)
+        await mark_cleanup_pending(session, ns, save_outputs=True, **guard)
     return result
 
 
-async def record_release(session: AsyncSession, ns: NotebookSession, result: TerminationResult) -> None:
-    """Record what a terminate call released, when the adapter reports it.
+async def record_release(
+    session: AsyncSession,
+    ns: NotebookSession,
+    result: TerminationResult,
+    *,
+    claim: str | None = None,
+    owes_none: bool = False,
+    pod_uid=None,
+) -> bool:
+    """Record what a terminate call released, when the adapter reports it; True unless a claim no longer held.
 
-    A confirmed save (the adapter's ``saved``) is the only thing that clears an owed save.
+    A confirmed save (the adapter's ``saved``) is the only thing that clears an owed save. Under a claim the
+    record applies only while the claim is still this worker's (``owes_none``: and no save became owed).
     """
-    from app.services.notebook_lifecycle import record_cleanup
+    from app.services.notebook_lifecycle import ANY_POD, late_launch_open, record_cleanup
 
     if result.release is None:
-        return
+        return True
     cleanup = result.release.as_cleanup(datetime.now(timezone.utc))
-    from app.services.notebook_lifecycle import late_launch_open
-
     if cleanup.get("state") == "complete" and late_launch_open(_lifecycle(ns)):
         # A launch whose outcome is not recorded may still create its objects: nothing found is not final.
         cleanup["state"] = "pending"
@@ -869,7 +889,9 @@ async def record_release(session: AsyncSession, ns: NotebookSession, result: Ter
         # The home was saved beside the user's home (its restore was never confirmed): an operator
         # reconciles it with the last verified home (docs/operations/notebook-sessions.md).
         cleanup["home_recovery_prefix"] = result.home_recovery_prefix
-    await record_cleanup(session, ns, cleanup)
+    return await record_cleanup(
+        session, ns, cleanup, claim=claim, owes_none=owes_none, pod_uid=ANY_POD if pod_uid is None else pod_uid
+    )
 
 
 async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession) -> bool:

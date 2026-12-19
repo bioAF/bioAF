@@ -83,11 +83,24 @@ def _transition_statement(
     lifecycle: dict | None,
     started_at=None,
     identity_fill: dict | None = None,
+    claim: str | None = None,
+    claim_cutoff: str | None = None,
+    owes_none: bool = False,
+    expected_pod_uid=_UNSET,
+    confirm_save: bool = False,
 ):
     """The one conditional UPDATE every lifecycle transition uses (None when nothing to write).
 
     ``identity_fill`` records identity keys (``IDENTITY_KEYS``) only where none is stored at that moment: a
-    late launch reply fills missing proof and never replaces a recorded UID or instance."""
+    late launch reply fills missing proof and never replaces a recorded UID or instance.
+
+    A write made under a save or release claim names it: ``claim`` (its token, still the one stored) and
+    ``claim_cutoff`` (the claim must have been taken at or after it: not expired). ``owes_none`` applies
+    only while no save is owed (a release-only outcome); ``expected_pod_uid`` only while the recorded Pod
+    UID is the one acted on. A displaced, expired or superseded worker's write applies to nothing.
+
+    ``confirm_save`` records a confirmed save: the owed save is cleared unless one was recorded behind the
+    saver while it held the claim (``save_again``), which stays owed for a later claimant."""
     import json
 
     params: dict = {
@@ -114,7 +127,16 @@ def _transition_statement(
         rest = {k: v for k, v in lifecycle.items() if k != "cleanup"}
         merged = "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) || CAST(:lifecycle AS jsonb)"
         params["lifecycle"] = json.dumps(rest)
-        if "cleanup" in lifecycle:
+        if "cleanup" in lifecycle and confirm_save:
+            if "save_outputs" in lifecycle["cleanup"]:
+                raise ValueError("a confirmed save decides save_outputs itself")
+            merged = (
+                f"({merged}) || jsonb_build_object('cleanup', jsonb_build_object('save_outputs', "
+                "COALESCE(provider_metadata #>> '{lifecycle,cleanup,save_again}', '') = 'true') "
+                "|| CAST(:cleanup AS jsonb))"
+            )
+            params["cleanup"] = json.dumps(lifecycle["cleanup"])
+        elif "cleanup" in lifecycle:
             # An owed save survives every cleanup outcome unless the new record explicitly
             # confirms it (save_outputs: false). The rule lives here, in the one update every
             # writer uses, so concurrent writers cannot drop it.
@@ -144,10 +166,24 @@ def _transition_statement(
     if not assignments:
         return None
     status_clause = "AND status = ANY(:expected) " if expected_statuses is not None else ""
+    guards = ""
+    if claim is not None:
+        guards += (
+            " AND provider_metadata #>> '{lifecycle,save_claim,token}' = :claim_token"
+            " AND provider_metadata #>> '{lifecycle,save_claim,at}' >= :claim_cutoff"
+        )
+        params.update(claim_token=claim, claim_cutoff=claim_cutoff or "")
+    if owes_none:
+        guards += " AND provider_metadata #>> '{lifecycle,cleanup,save_outputs}' IS DISTINCT FROM 'true'"
+    if expected_pod_uid is not _UNSET:
+        guards += (
+            " AND provider_metadata #>> '{lifecycle,pod_uid}' IS NOT DISTINCT FROM CAST(:expected_pod_uid AS text)"
+        )
+        params["expected_pod_uid"] = expected_pod_uid
     sql = (
         f"UPDATE compute_sessions SET {', '.join(assignments)} "
         f"WHERE id = :id AND organization_id = :org {status_clause}"
-        "AND compute_job_ref IS NOT DISTINCT FROM :ref"
+        "AND compute_job_ref IS NOT DISTINCT FROM :ref" + guards
     )
     return text(sql), params
 

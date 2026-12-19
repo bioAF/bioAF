@@ -562,6 +562,7 @@ async def test_a_crash_before_releasing_a_failed_or_idle_stopped_run_still_relea
     adapter = _adapter(status=ServiceState.RUNNING)
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     await session.commit()
+    sid = cs.id
     if ending == "failed":
 
         async def end(db, run):
@@ -582,7 +583,7 @@ async def test_a_crash_before_releasing_a_failed_or_idle_stopped_run_still_relea
     released.terminate_session.assert_awaited()
     assert released.terminate_session.await_args.kwargs["ran"] is False  # released, never saved again
     async with factory() as db:
-        row = await db.get(ComputeSession, cs.id)
+        row = await db.get(ComputeSession, sid)
         assert nes._lifecycle(row)["cleanup"]["state"] == "complete"
 
 
@@ -1424,6 +1425,7 @@ async def test_a_late_pods_confirmed_save_is_never_repeated(session, admin_user,
         "lifecycle": {**nes._lifecycle(cs), "cluster_instance": "instance-a"},
     }
     await session.commit()
+    sid = cs.id
     found = SessionStatus(
         session_id="s",
         status=ServiceState.STOPPED,
@@ -1445,6 +1447,11 @@ async def test_a_late_pods_confirmed_save_is_never_repeated(session, admin_user,
         except _Crash:
             pass
     assert first.terminate_session.await_args.kwargs["ran"] is True
+    if ending == "worker crash":
+        # The dead worker's claim is taken over only once it expires (no release starts beside a claim).
+        from tests.test_notebook_terminate_safety import _ago, _set_claim
+
+        await _set_claim(factory, sid, at=_ago(46))
     retry = _adapter(
         terminate=TerminationResult(saved=True, release={"pod": {"state": "absent"}, "service": {"state": "absent"}})
     )
@@ -1702,3 +1709,81 @@ async def test_real_adapter_a_late_pod_released_inside_its_window_stays_pending_
     await _reconcile_real(db_engine, k8s, core)
     async with factory() as db:
         assert nes._lifecycle(await db.get(ComputeSession, sid))["cleanup"]["state"] == "complete"
+
+
+# -- review of bb8ce971 (findings 2 and 3): the same claimed save and release as interactive Stop -------
+
+
+async def _bound_run(session, admin_user, monkeypatch, *, status="failed"):
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    cs.compute_job_ref = f"bioaf-notebook-{cs.id}"
+    cs.status = status
+    cs.provider_metadata = {
+        "pod_name": cs.compute_job_ref,
+        "lifecycle": {"launch": "accepted", "cluster_instance": "instance-a", "pod_uid": "pod-uid-1"},
+    }
+    await session.commit()
+    return cs
+
+
+async def _headless_terminate(db_engine, sid, adapter, *, ran=True):
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        cs = await db.get(ComputeSession, sid)
+        with (
+            patch.object(nes, "get_notebook_adapter", return_value=adapter),
+            patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+        ):
+            result = await NotebookExecutionService._terminate(db, cs, ran=ran)
+        await db.commit()
+    async with factory() as db:
+        return result, nes._lifecycle(await db.get(ComputeSession, sid))
+
+
+@pytest.mark.parametrize("point", ["between", "after_confirm"])
+@pytest.mark.asyncio
+async def test_a_displaced_headless_claimant_deletes_nothing_and_never_clears_the_newer_obligation(
+    session, admin_user, monkeypatch, db_engine, point
+):
+    from tests.test_notebook_terminate_safety import _saving_terminate, _take_over
+
+    cs = await _bound_run(session, admin_user, monkeypatch)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    deleted: list = []
+
+    async def displaced():
+        await _take_over(factory, cs.id)
+
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    adapter.terminate_session = _saving_terminate(deleted, **{point: displaced})
+    result, lifecycle = await _headless_terminate(db_engine, cs.id, adapter)
+    if point == "between":
+        assert deleted == []
+    assert lifecycle["cleanup"]["save_outputs"] is True
+    assert lifecycle["cleanup"].get("state") != "complete"
+    assert result is None or result.saved is False
+
+
+@pytest.mark.asyncio
+async def test_a_headless_release_that_owes_no_save_holds_the_claim(session, admin_user, monkeypatch, db_engine):
+    """A run released without a save (it never ran) claims exclusively too: no save starts beside it."""
+    from app.services.notebook_lifecycle import claim_save
+
+    cs = await _bound_run(session, admin_user, monkeypatch)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    competing: list = []
+
+    async def terminate_session(session_id, **kw):
+        async with factory() as db:
+            competing.append(await claim_save(db, await db.get(ComputeSession, cs.id)))
+        confirm = kw.get("confirm_release")
+        assert confirm is not None
+        if not await confirm():
+            return TerminationResult(release=None)
+        return TerminationResult(saved=True)
+
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    adapter.terminate_session = terminate_session
+    _result, lifecycle = await _headless_terminate(db_engine, cs.id, adapter, ran=False)
+    assert competing == [None]
+    assert lifecycle["cleanup"]["save_outputs"] is True

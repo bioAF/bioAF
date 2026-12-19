@@ -473,12 +473,12 @@ class NotebookExecutionService:
                 await _cleanup(session, cs, "pending", save_outputs=True if ran else None)
                 return None
         claim = None
-        if ran and adapter.manages_workloads is True:
-            from app.services.notebook_lifecycle import claim_save
+        if adapter.manages_workloads is True:
+            from app.services.notebook_lifecycle import claim_release, claim_save
 
-            # The shared claim, committed before any command: the save is owed (a crash mid-save leaves the
-            # obligation to every worker) and only one save runs at a time. Held by another: nothing now.
-            claim = await claim_save(session, cs)
+            # The shared claim, committed before any command or delete: one save or release at a time, and
+            # an owed save recorded (a crash mid-save leaves it to every worker). Held by another: nothing now.
+            claim = await claim_save(session, cs) if ran else await claim_release(session, cs)
             if claim is None:
                 return None
         try:
@@ -495,34 +495,32 @@ class NotebookExecutionService:
     async def _terminate_bound(
         session: AsyncSession, cs: ComputeSession, adapter, bound, *, ran: bool, register: bool, claim: str | None
     ):
-        """``_terminate`` once the run's identity is bound (and its save claimed, when it ran)."""
+        """``_terminate`` once the run's identity is bound and claimed: the same claimed save and release as
+        interactive Stop (``notebook_lifecycle``): the confirmed save through ``record_confirmed_save``, deletes
+        only while the claim holds, every outcome recorded only under the claim."""
+        from app.services.notebook_lifecycle import ANY_POD, confirm_release_for, record_confirmed_save
+
         working_bucket = await NotebookExecutionService._working_bucket(session)
         attempts = int(((_lifecycle(cs).get("cleanup") or {}).get("save_attempts")) or 0)
-
+        pod_uid = bound.pod_uid if adapter.manages_workloads is True else ANY_POD
         confirmed: list[bool] = []
 
-        async def record_saved(files: list[dict]) -> None:
-            # Committed before the Pod is deleted: the save is done and the release is owed (so a crash
-            # here still leaves the release to every worker), and, for results that are registered, the
-            # saved files' inventory (the same as Stop's).
-            from app.services.notebook_service import NotebookService
+        def owes_none() -> bool:
+            # A release that owes no save, or one after this worker's confirmed save: a save owed again stops it.
+            return claim is not None and (not ran or bool(confirmed))
 
-            await _cleanup(session, cs, "pending", save_outputs=False)
-            if register:
-                await NotebookService.record_outputs_pending(session, cs, files, working_bucket=working_bucket)
-            await session.commit()
+        async def record_saved(files: list[dict]) -> None:
+            # The shared confirmed-save record (results that are registered keep their inventory).
+            await record_confirmed_save(
+                session, cs, files, claim=claim, working_bucket=working_bucket, register=register, pod_uid=pod_uid
+            )
             confirmed.append(True)
 
         checks: dict = {}
-        if adapter.manages_workloads is True:
-            from app.services.notebook_lifecycle import release_checks
-
-            # Recorded and released only while this decision holds (its claim, its reference, no newly owed save).
-            guarded, checks["confirm_release"] = release_checks(
-                session, cs, claim=claim, before_release=record_saved if ran else None
+        if claim is not None:
+            checks["confirm_release"] = confirm_release_for(
+                session, cs, claim=claim, owes_none=owes_none, pod_uid=pod_uid
             )
-            if guarded is not None:
-                checks["before_release"] = guarded
         try:
             result = await adapter.terminate_session(
                 str(cs.id),
@@ -542,29 +540,41 @@ class NotebookExecutionService:
             )
         except Exception as exc:
             logger.warning("Headless session %s was not released now (error_type=%s)", cs.id, type(exc).__name__)
+            guard = {"claim": claim, "owes_none": owes_none()}
             # A save whose files were recorded is confirmed: the retry only releases (never a second save
             # whose newer bytes would sit beside the recorded ones).
             if ran and not confirmed:
-                await _save_not_confirmed(session, cs, attempts)
+                await _save_not_confirmed(session, cs, attempts, **guard)
             else:
-                await _cleanup(session, cs, "pending", save_outputs=False)
+                await _cleanup(session, cs, "pending", save_outputs=False, **guard)
             return None
+        guard = {"claim": claim, "owes_none": owes_none()}
         if ran and not result.saved and not result.pod_gone_before_save:
             # Still owed (bounded: after MAX_SAVE_ATTEMPTS the run is left for an operator).
-            await _save_not_confirmed(session, cs, attempts)
+            await _save_not_confirmed(session, cs, attempts, **guard)
             return result
         # The shared release record: complete only once everything is gone and no launch window is open,
         # blocked when something under its names is not its own, a confirmed save cleared, lost work kept.
         from app.services.notebook_service import record_release
 
         if result.release is None:
-            await _cleanup(session, cs, "pending", save_outputs=False if result.saved else None)
+            applied = await _cleanup(session, cs, "pending", save_outputs=False if result.saved else None, **guard)
         else:
-            await record_release(session, cs, result)
+            applied = await record_release(
+                session, cs, result, pod_uid=None if pod_uid is ANY_POD else pod_uid, **guard
+            )
+        if not applied:
+            # Displaced after acting: the current claimant decides; nothing here counts as saved.
+            return result.model_copy(update={"saved": False})
         if result.pod_gone_before_save:
             # The Pod, the only copy of its unsaved results, is gone: nothing more can be saved.
             await _cleanup(
-                session, cs, None, save_outputs=False, work_lost="the pod was gone before its results were saved"
+                session,
+                cs,
+                None,
+                save_outputs=False,
+                work_lost="the pod was gone before its results were saved",
+                **guard,
             )
         return result
 
@@ -756,26 +766,39 @@ async def _block(session: AsyncSession, cs: ComputeSession, detail: str, *, owes
     await _cleanup(session, cs, "blocked", save_outputs=True if owes_save else None, detail=detail)
 
 
-async def _save_not_confirmed(session: AsyncSession, cs: ComputeSession, attempts: int) -> None:
+async def _save_not_confirmed(
+    session: AsyncSession, cs: ComputeSession, attempts: int, *, claim: str | None = None, owes_none: bool = False
+) -> bool:
     """The save is still owed; after ``MAX_SAVE_ATTEMPTS`` the run is left for an operator."""
     attempts += 1
     extra = {"save_attempts": attempts}
     if attempts >= MAX_SAVE_ATTEMPTS:
         extra["detail"] = f"its results could not be saved after {attempts} attempts; review the Pod"
-    await _cleanup(session, cs, "blocked" if attempts >= MAX_SAVE_ATTEMPTS else "pending", save_outputs=True, **extra)
+    state = "blocked" if attempts >= MAX_SAVE_ATTEMPTS else "pending"
+    return await _cleanup(session, cs, state, save_outputs=True, claim=claim, owes_none=owes_none, **extra)
 
 
-async def _cleanup(session: AsyncSession, cs: ComputeSession, state: str | None, *, save_outputs, **extra) -> None:
+async def _cleanup(
+    session: AsyncSession,
+    cs: ComputeSession,
+    state: str | None,
+    *,
+    save_outputs,
+    claim: str | None = None,
+    owes_none: bool = False,
+    **extra,
+) -> bool:
     """The run's cleanup record through the shared write (``notebook_lifecycle.record_cleanup``): conditional on
-    its workload reference, and an owed save is kept unless ``save_outputs`` is False (a confirmed save).
-    ``state`` None keeps the stored state (with the other recorded fields) and adds ``extra``."""
+    its workload reference (and, under a claim, on that claim), and an owed save is kept unless
+    ``save_outputs`` is False (a confirmed save). ``state`` None keeps the stored state (with the other
+    recorded fields) and adds ``extra``. True if it applied."""
     from app.services.notebook_lifecycle import record_cleanup
 
     record = dict((_lifecycle(cs).get("cleanup") or {})) if state is None else {"state": state}
     if save_outputs is not None:
         record["save_outputs"] = save_outputs
     record.update(extra)
-    await record_cleanup(session, cs, record)
+    return await record_cleanup(session, cs, record, claim=claim, owes_none=owes_none)
 
 
 def _parse(value):
