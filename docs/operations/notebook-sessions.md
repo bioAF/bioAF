@@ -121,12 +121,19 @@ whose outcome was never recorded (the worker died) is looked up at the start dea
 that is the run's is adopted (`launch: adopted`), pinned to its UID, and observed like any other.
 Adoption needs the run's recorded cluster instance; a status read through a client for another
 instance reports `pod_state: cluster_changed` (or `cluster_unknown`) and decides nothing. A run's
-input links are remembered with its reservation and written on success or adoption. On a cluster, a headless run is
-started only once its cluster instance is recorded (otherwise the launch is refused, as an interactive
-one is), and recovery never runs a command in, deletes, or concludes the absence of a Pod for a run
-without one: such a run is failed at the run deadline and left `blocked` for an operator. A late Pod
-whose notebook never started is released without a save attempt, and a save that fails
-`5` times (`cleanup.save_attempts`) leaves the run `blocked` with the Pod kept for review. Polls and idle stops decide from the locked row,
+input links are remembered with its reservation and written on success or adoption.  Interactive sessions and headless runs share one cluster identity rule
+(`notebook_lifecycle.bind_identity`). A record with its cluster instance is acted on only through a
+client for that instance. A record without one (made before instances were recorded, or whose lookup
+failed) is acted on only once bound by evidence: the session's own Pod (or, when only it is left, its
+Service), carrying its labels and created no later than 30 minutes after its launch, on the current
+cluster; the instance and Pod UID it was bound to are then used. Anything else under its names is a
+namesake (a replacement cluster's, or a later session's) and is never touched: the record is
+`blocked`. An unreadable cluster defers the work. Nothing on the current cluster is conclusive only for
+a record from before instances were recorded. Launches record the instance their create went through
+when the reservation could not read it. A late Pod whose notebook has not started is left alone until
+it starts (then saved, unregistered, and released) or until the run deadline (then released unsaved);
+a save that fails `5` times (`cleanup.save_attempts`) leaves the run `blocked` with its Pod kept, a
+finished run in that state is failed, and nothing acts on a `blocked` run automatically again. Polls and idle stops decide from the locked row,
 so a run another worker already finished is never changed or terminated again, and the idle monitor
 announces a stop only when one happened. A headless run past the idle
 timeout is stopped through its own path (its organization, cluster instance and Pod UID), saved,
