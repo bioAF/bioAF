@@ -442,7 +442,15 @@ class AwsTerraformCloud(TerraformCloud):
                     "The destroy plan's EKS cluster is not this installation's recorded cluster, so its viewer load "
                     "balancers were not touched and nothing was destroyed."
                 )
-            await release_viewer_listeners()
+            # The cluster instance the checked plan destroys (its endpoint and CA): every inventory and release
+            # is bound to it, so a listing or delete through any other cluster authorizes nothing.
+            target = _deleted_cluster_instance(plan, "aws_eks_cluster")
+            if target is None:
+                raise ViewerListenerCleanupIncomplete(
+                    "The destroy plan does not identify its EKS cluster's endpoint and CA, so its viewer load "
+                    "balancers were not touched and nothing was destroyed."
+                )
+            await release_viewer_listeners(target_instance=target)
 
     async def after_destroy(self, session, module_name, *, succeeded):
         if module_name == "compute":
@@ -464,6 +472,21 @@ def _plan_deletes(plan: dict, resource_type: str) -> bool:
         change.get("type") == resource_type and "delete" in ((change.get("change") or {}).get("actions") or [])
         for change in (plan or {}).get("resource_changes") or []
     )
+
+
+def _deleted_cluster_instance(plan: dict, resource_type: str) -> str | None:
+    """The cluster instance (endpoint and CA fingerprint) of the one ``resource_type`` the plan deletes."""
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    instances = set()
+    for change in (plan or {}).get("resource_changes") or []:
+        detail = change.get("change") or {}
+        if change.get("type") == resource_type and "delete" in (detail.get("actions") or []):
+            before = detail.get("before") or {}
+            authority = before.get("certificate_authority") or [{}]
+            ca = (authority[0] or {}).get("data") if isinstance(authority, list) and authority else None
+            instances.add(GkeConnection.instance_of(before.get("endpoint") or "", ca or ""))
+    return instances.pop() if len(instances) == 1 else None
 
 
 def _deleted_names(plan: dict, resource_type: str) -> set[str]:

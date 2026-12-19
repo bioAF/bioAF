@@ -879,6 +879,15 @@ class ViewerService(BaseModel):
     selector: dict = Field(default_factory=dict)
 
 
+class ViewerInventory(BaseModel):
+    """A teardown inventory: the managed viewer Services found, and the cluster instance they were listed on.
+
+    An empty list describes only ``cluster_instance``: it proves nothing about any other cluster."""
+
+    cluster_instance: str | None = None
+    services: list[ViewerService] = Field(default_factory=list)
+
+
 class CellxgeneInstance(BaseModel):
     publication_id: int
     status: ServiceState

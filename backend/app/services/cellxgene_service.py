@@ -694,6 +694,7 @@ async def release_viewer_listeners(
     *,
     deadline_seconds: float = TEARDOWN_LISTENER_DEADLINE_SECONDS,
     poll_seconds: float = TEARDOWN_POLL_SECONDS,
+    target_instance: str | None = None,
 ) -> int:
     """Before a compute teardown destroys EKS: remove the viewers' LoadBalancer Services and wait until
     the API server confirms each is gone (its controller has released the load balancer and security
@@ -707,6 +708,10 @@ async def release_viewer_listeners(
     publication or a retained record, in its organization). Deletes carry the live UID and resource
     version. Anything unverifiable, or still present at the deadline, raises
     ``ViewerListenerCleanupIncomplete`` and nothing is destroyed. Returns how many were released.
+
+    ``target_instance`` is the cluster the checked destroy plan deletes: every inventory is listed through a
+    client verified for it and must say so (an empty list from another cluster proves nothing), and every
+    release is bound to it. Without one, the adapter's current instance is the target.
     """
     import asyncio
     import time
@@ -716,11 +721,28 @@ async def release_viewer_listeners(
     factory = session_factory or database.async_session_factory
     adapter = get_cellxgene_adapter()
     await close_viewer_creation(factory)
-    current_instance = await adapter.workload_cluster_instance()
+    current_instance = target_instance or await adapter.workload_cluster_instance()
+    if not current_instance:
+        raise ViewerListenerCleanupIncomplete(
+            "The cluster to be destroyed could not be confirmed, so its viewer load balancers were not touched and "
+            "nothing was destroyed. See docs/operations/cellxgene-viewers.md."
+        )
     deadline = time.monotonic() + deadline_seconds
     released: set[str] = set()
     while True:
-        services = [s for s in await adapter.list_viewer_services() if s.service_type == "LoadBalancer"]
+        try:
+            inventory = await adapter.list_viewer_services(expected_instance=current_instance)
+        except Exception as exc:
+            raise ViewerListenerCleanupIncomplete(
+                "The viewer Services of the cluster to be destroyed could not be listed on that cluster "
+                f"({type(exc).__name__}), so nothing was destroyed. See docs/operations/cellxgene-viewers.md."
+            ) from exc
+        if inventory.cluster_instance != current_instance:
+            raise ViewerListenerCleanupIncomplete(
+                "The viewer Service inventory describes another cluster than the one to be destroyed, so nothing "
+                "was destroyed. See docs/operations/cellxgene-viewers.md."
+            )
+        services = [s for s in inventory.services if s.service_type == "LoadBalancer"]
         if not services:
             return len(released)
         for found in services:

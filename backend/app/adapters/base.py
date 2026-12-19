@@ -25,7 +25,7 @@ from app.adapters.models import (
     CellxgeneInstance,
     ViewerObservation,
     ViewerRelease,
-    ViewerService,
+    ViewerInventory,
     ViewerWorkload,
     ClusterDetail,
     ClusterMetrics,
@@ -1225,6 +1225,7 @@ class CellxgeneProvider(ABC):
         """Release a recorded viewer, verified (step 10)."""
         raise NotImplementedError
 
-    async def list_viewer_services(self) -> list[ViewerService]:
-        """Managed Services in the viewer namespace (compute teardown inventory)."""
-        return []
+    async def list_viewer_services(self, *, expected_instance: str | None = None) -> ViewerInventory:
+        """Managed Services in the viewer namespace (compute teardown inventory), listed on
+        ``expected_instance`` (refused on any other cluster) and naming the instance it describes."""
+        return ViewerInventory()

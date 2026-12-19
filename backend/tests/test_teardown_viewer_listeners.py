@@ -19,6 +19,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.adapters.kubernetes.connection import GkeConnection
 from app.adapters.models import ResourceRelease, ViewerRelease, ViewerService
 from app.models.cellxgene_publication import CellxgenePublication
 from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
@@ -28,6 +29,9 @@ from app.services.terraform_cloud import AwsTerraformCloud, GcpTerraformCloud
 from app.services.terraform_executor import TerraformExecutor
 
 ABSENT = ResourceRelease(state="absent")
+# The cluster the destroy plans below delete (its endpoint and CA), and its instance fingerprint.
+ENDPOINT, CA = "https://eks.example", "Q0EtZGF0YQ=="
+EKS_INSTANCE = GkeConnection.instance_of(ENDPOINT, CA)
 
 
 def _svc(pub, *, attempt=None, kind="LoadBalancer", selector=None, uid=None):
@@ -45,17 +49,23 @@ def _svc(pub, *, attempt=None, kind="LoadBalancer", selector=None, uid=None):
 class FakeCluster:
     """``listings`` is what each successive listing returns; a release records the workload it got."""
 
-    def __init__(self, listings, *, release=None, instance: str | None = "instance-a"):
+    def __init__(self, listings, *, release=None, instance: str | None = "instance-a", listed_on=None):
         self.listings = list(listings)
         self.released = []
         self.release = release or ViewerRelease(deployment=ABSENT, service=ABSENT)
         self.instance = instance  # the cluster instance the adapter's client targets (None: unreadable)
+        self.listed_on = listed_on  # the cluster an inventory describes (default: the targeted one)
+        self.expected = []
 
     async def workload_cluster_instance(self):
         return self.instance
 
-    async def list_viewer_services(self):
-        return self.listings.pop(0) if self.listings else []
+    async def list_viewer_services(self, *, expected_instance=None):
+        from app.adapters.models import ViewerInventory
+
+        self.expected.append(expected_instance)
+        services = self.listings.pop(0) if self.listings else []
+        return ViewerInventory(cluster_instance=self.listed_on or self.instance, services=services)
 
     async def release_viewer(self, workload, *, service_only=False):
         assert service_only is True  # the Deployment is left to the cluster's destruction
@@ -230,12 +240,9 @@ async def test_a_listener_still_present_at_the_deadline_stops_the_teardown(sessi
         await _run(cluster, factory, deadline_seconds=0)
 
 
-def _plan(*types_actions, name="bioaf-eks"):
-    return {
-        "resource_changes": [
-            {"type": t, "change": {"actions": [a], "before": {"name": name}}} for t, a in types_actions
-        ]
-    }
+def _plan(*types_actions, name="bioaf-eks", endpoint=ENDPOINT, ca=CA):
+    before = {"name": name, "endpoint": endpoint, "certificate_authority": [{"data": ca}]}
+    return {"resource_changes": [{"type": t, "change": {"actions": [a], "before": before}} for t, a in types_actions]}
 
 
 @pytest.mark.parametrize(
@@ -442,9 +449,15 @@ class _AwsModel:
 
     # the viewer adapter's surface
     async def workload_cluster_instance(self):
-        return "eks-instance" if self.cluster else None  # readable while the cluster exists
+        return EKS_INSTANCE if self.cluster else None  # readable while the cluster exists
 
-    async def list_viewer_services(self):
+    async def list_viewer_services(self, *, expected_instance=None):
+        from app.adapters.models import ViewerInventory
+
+        services = await self._listing()
+        return ViewerInventory(cluster_instance=EKS_INSTANCE if self.cluster else None, services=services)
+
+    async def _listing(self):
         # Each listing is a controller step: a Service being deleted loses its ELB and SG, then goes.
         for name in list(self.deleting):
             if self.cluster:
@@ -616,3 +629,49 @@ async def test_a_legacy_service_is_refused_when_the_current_cluster_cannot_be_co
     with pytest.raises(ViewerListenerCleanupIncomplete):
         await _run(cluster, factory)
     assert cluster.released == []
+
+
+# -- amendment step 5: the inventory is bound to the destroy plan's cluster ----------------------
+
+
+@pytest.mark.asyncio
+async def test_the_hook_binds_every_inventory_and_release_to_the_plans_cluster_instance():
+    """The checked plan's cluster (its endpoint and CA) is the target every inventory and release is bound to."""
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    release = AsyncMock(return_value=0)
+    with patch("app.services.cellxgene_service.release_viewer_listeners", release):
+        await AwsTerraformCloud.__new__(AwsTerraformCloud).before_destroy_apply(
+            None, "compute", {"gke_cluster_name": "bioaf-eks"}, _plan(("aws_eks_cluster", "delete"))
+        )
+    assert release.await_args.kwargs["target_instance"] == GkeConnection.instance_of(ENDPOINT, CA)
+
+
+@pytest.mark.asyncio
+async def test_a_plan_that_does_not_identify_its_cluster_instance_releases_nothing():
+    release = AsyncMock(return_value=0)
+    with (
+        patch("app.services.cellxgene_service.release_viewer_listeners", release),
+        pytest.raises(ViewerListenerCleanupIncomplete),
+    ):
+        await AwsTerraformCloud.__new__(AwsTerraformCloud).before_destroy_apply(
+            None, "compute", {"gke_cluster_name": "bioaf-eks"}, _plan(("aws_eks_cluster", "delete"), endpoint="")
+        )
+    release.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_empty_inventory_of_another_cluster_never_authorizes_the_destroy(factory):
+    """An empty list proves nothing unless it describes the target cluster."""
+    cluster = FakeCluster([[]], listed_on="other-instance")
+    with pytest.raises(ViewerListenerCleanupIncomplete):
+        await _run(cluster, factory, target_instance="instance-a")
+
+
+@pytest.mark.asyncio
+async def test_the_inventory_and_release_are_requested_for_the_target(session, admin_user, factory):
+    await _vouch(session, admin_user, 15)
+    cluster = FakeCluster([[_svc(15, uid="svc-15")], []])
+    assert await _run(cluster, factory, target_instance="instance-a") == 1
+    assert set(cluster.expected) == {"instance-a"}
+    assert cluster.released[0].cluster_instance == "instance-a"

@@ -347,3 +347,19 @@ async def test_the_address_is_taken_only_from_the_service_that_was_verified(adap
         observation = await adapter.observe_viewer(W)
     assert observation.phase == "ready"
     assert observation.address == address
+
+
+@pytest.mark.asyncio
+async def test_the_teardown_inventory_is_listed_only_on_the_expected_cluster(adapter):
+    """The inventory names the cluster it was listed on, and a client for another cluster lists nothing."""
+    from app.adapters.cellxgene.kubernetes import ViewerClusterChangedError
+
+    _apps, core = _clients(adapter)
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[])
+    adapter._gke.client_instance = lambda: "instance-a"
+    adapter._gke.client_entry = lambda: (adapter._gke._api_client, "instance-a")
+    inventory = await adapter.list_viewer_services(expected_instance="instance-a")
+    assert inventory.cluster_instance == "instance-a" and inventory.services == []
+    with pytest.raises(ViewerClusterChangedError):
+        await adapter.list_viewer_services(expected_instance="instance-b")
+    assert core.list_namespaced_service.call_count == 1
