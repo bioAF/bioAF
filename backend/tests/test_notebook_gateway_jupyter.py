@@ -25,6 +25,7 @@ from app.notebook_gateway.app import Gateway
 from app.notebook_gateway.transport import DirectTransport
 from app.services import notebook_access_grant as grants
 from app.platform.notebook_jupyter_auth import GATEWAY_TOKEN_HEADER, JUPYTER_GATEWAY_CONFIG
+from tests.support.notebook_identity import bound
 from tests.test_notebook_gateway import _Adapter, _free_port, _serve
 
 JUPYTER = os.environ.get("BIOAF_TEST_JUPYTER_BIN")
@@ -87,6 +88,12 @@ async def gateway(session, comp_bio_user, jupyter):
             status="running",
             compute_job_ref="bioaf-notebook-41",
             notebook_access_secret=SECRET,
+            # The recorded identity it is opened through (step 3: unbound records are refused).
+            provider_metadata={
+                "pod_name": "bioaf-notebook-41",
+                "namespace": "bioaf-notebooks",
+                "lifecycle": bound({}, pod_uid="uid-1"),
+            },
         )
     )
     await session.commit()
