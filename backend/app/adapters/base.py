@@ -16,6 +16,7 @@ from app.adapters.models import (
     CurrentObject,
     ContainerObservation,
     ContainerPresence,
+    ExposureObservation,
     NotebookWorkload,
     OwnedIdentity,
     WorkloadRelease,
@@ -990,6 +991,19 @@ class NotebookProvider(ABC):
         instance. None when this backend manages no cluster workloads, or the instance cannot be read.
         """
         return None
+
+    async def inspect_exposure(self, workload: NotebookWorkload, *, apply: bool) -> ExposureObservation:
+        """Containment's read (and, on ``apply``, change) of ``workload``'s own Service, on its recorded cluster.
+
+        The default manages no Services and reads nothing."""
+        return ExposureObservation(exposed=None, detail="not managed by this backend")
+
+    async def proxy_client(self, expected_instance: str, namespace: str, pod_name: str, pod_uid: str):
+        """The client the notebook gateway proxies one request through, for ``expected_instance`` and the Pod
+        with ``pod_uid`` (checked through that client). The default manages no Pods and confirms none."""
+        from app.exceptions import ConnectionUnavailableError
+
+        raise ConnectionUnavailableError("This session's destination cannot be confirmed.", reason="unconfirmed")
 
     async def read_owned_identity(self, workload: NotebookWorkload) -> OwnedIdentity:
         """A verified read of the objects under ``workload``'s names on its recorded cluster.

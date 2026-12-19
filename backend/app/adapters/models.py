@@ -639,6 +639,19 @@ class SessionStatus(BaseModel):
     provider_details: dict = Field(default_factory=dict)
 
 
+class ExposureObservation(BaseModel):
+    """A verified read of a notebook session's Service for containment (``inspect_exposure``).
+
+    ``exposed``: True a public listener, False none, None unreadable or not provably the session's own.
+    ``contained``: the operator's apply changed the session's own Service to ClusterIP. ``relaunch_needed``:
+    its Pod may hold the namespace's Kubernetes credential (save and relaunch)."""
+
+    exposed: bool | None
+    contained: bool = False
+    relaunch_needed: bool = True
+    detail: str = ""
+
+
 class OwnedIdentity(BaseModel):
     """What a verified read of a record's names found on its cluster (``read_owned_identity``).
 
@@ -649,6 +662,8 @@ class OwnedIdentity(BaseModel):
 
     state: Literal["bound", "nothing", "foreign", "unreadable"]
     cluster_instance: str | None = None
+    # The name the Pod was read under (with ``pod_uid``), for a record whose launch never recorded it.
+    pod_name: str | None = None
     pod_uid: str | None = None
     service_uid: str | None = None
 
@@ -680,7 +695,7 @@ class NotebookWorkload(BaseModel):
     service_uid: str | None = None
     # Only recorded UIDs prove ownership: an object whose UID was never recorded is not adopted by its
     # labels (set when the launch outcome is known and no late-launch window is open).
-    strict: bool = False
+    strict: bool = True
 
 
 ReleaseState = Literal["absent", "terminating", "failed", "blocked"]
@@ -928,6 +943,10 @@ class ConnectionTarget(BaseModel):
     namespace: str | None = None
     user_id: int | None = None
     session_type: str | None = None
+    # A notebook's recorded identity (the shared access decision): the live check reads only this cluster
+    # instance and accepts only the Pod with this UID.
+    cluster_instance: str | None = None
+    pod_uid: str | None = None
 
 
 class ConnectionDescription(BaseModel):

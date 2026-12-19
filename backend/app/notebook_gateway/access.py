@@ -28,15 +28,20 @@ class SessionAccess:
     session_type: str
     # The IDE's own secret, added upstream only (None for sessions launched before the gateway).
     ide_secret: str | None
+    # The verified destination (the shared access decision): the proxy reaches only this instance's Pod
+    # with this UID.
+    cluster_instance: str | None = None
+    pod_uid: str | None = None
 
 
 class PodConfirmations:
     def __init__(self, ttl: float = POD_CONFIRMATION_SECONDS):
         self._ttl = ttl
-        self._seen: dict[tuple[int, str, str], tuple[str, float]] = {}
+        self._seen: dict[tuple, tuple[str, float]] = {}
 
     async def uid(self, adapter, workload) -> str:
-        key = (workload.session_id, workload.namespace, workload.pod_name)
+        # Keyed by the identity confirmed: a confirmation for another instance or recorded UID never applies.
+        key = (workload.session_id, workload.namespace, workload.pod_name, workload.cluster_instance, workload.pod_uid)
         now = time.monotonic()
         hit = self._seen.get(key)
         if hit and now - hit[1] < self._ttl:
@@ -76,12 +81,22 @@ async def current_access(factory, adapter, grant: AccessGrant, confirmations: Po
         or nb.session_type not in OPENABLE_TYPES
     ):
         return None
-    workload, _why = adapter.resolve_workload(nb)
+    from app.services.notebook_lifecycle import access_workload
+
+    # The shared identity decision (the same as ticket issuance and terminal instructions).
+    workload, _why = await access_workload(adapter, nb)
     if workload is None or (workload.namespace, workload.pod_name) != (grant.namespace, grant.pod_name):
         return None
+    if workload.pod_uid and workload.pod_uid != grant.pod_uid:
+        return None  # granted for another Pod than the one recorded now
     try:
         if await confirmations.uid(adapter, workload) != grant.pod_uid:
             return None
     except Exception:
         return None
-    return SessionAccess(session_type=nb.session_type, ide_secret=nb.notebook_access_secret)
+    return SessionAccess(
+        session_type=nb.session_type,
+        ide_secret=nb.notebook_access_secret,
+        cluster_instance=workload.cluster_instance,
+        pod_uid=workload.pod_uid,
+    )

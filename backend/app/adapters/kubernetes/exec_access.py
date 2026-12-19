@@ -368,6 +368,8 @@ def _resolve_notebook_pod(core, target: ConnectionTarget, namespace: str, deadli
     }
     if any(labels.get(k) != v for k, v in expected.items()):
         raise _mismatch()
+    if target.pod_uid and pod.metadata.uid != target.pod_uid:
+        raise _mismatch()  # the same labels on another Pod (a replacement) are not this session's
     if pod.metadata.deletion_timestamp:
         raise _unavailable("This session is shutting down.", "workload_ending")
     if not _container_running(pod, NOTEBOOK_CONTAINER):

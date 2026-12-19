@@ -188,29 +188,7 @@ class NotebookExecutionService:
 
         try:
             result = await adapter.launch_session(spec)
-            cs.compute_job_ref = result.pod_name
-            cs.k8s_pod_name = result.pod_name
-            cs.k8s_namespace = result.namespace
-            cs.provider_metadata = {
-                **{
-                    k: v
-                    for k, v in {"pod_name": result.pod_name, "namespace": result.namespace}.items()
-                    if v is not None
-                },
-                "lifecycle": {
-                    **_lifecycle(cs),
-                    **(
-                        {"cluster_instance": result.cluster_instance}
-                        if result.cluster_instance and not _lifecycle(cs).get("cluster_instance")
-                        else {}
-                    ),
-                    "launch": "accepted",
-                    "late_launch_until": None,  # the outcome is recorded: the window closes
-                    **({"pod_uid": result.pod_uid} if result.pod_uid else {}),
-                },
-            }
-            cs.gcs_home_prefix = result.home_prefix
-            cs.status = "failed" if result.status == ServiceState.ERROR else "running"
+            await _record_launch_reply(session, cs, result)
             await _link_inputs(session, cs)
         except (ConflictError, NotFoundError, ValidationError) as e:
             # The reservation is committed, so the refusal is recorded on it before it propagates.
@@ -361,11 +339,13 @@ class NotebookExecutionService:
                     session, cs, "the notebook execution's Pod could not be confirmed", ran=True
                 )
             return None
-        _adopt(cs, adopted, adopted_uid)
+        # The shared adoption (name, UID and input links, once), committed before anything acts on it.
+        bound = await _adopt_and_hold(session, cs, adapter, launch="adopted")
+        if bound is None or not bound.pod_uid or not cs.compute_job_ref:
+            return None
         cs.status = "running"
         await session.flush()
-        await _link_inputs(session, cs)
-        return status
+        return await _status(adapter, cs)  # read again through the recorded identity
 
     @staticmethod
     async def _watch_late_launch(session: AsyncSession, cs: ComputeSession, adapter) -> None:
@@ -394,14 +374,11 @@ class NotebookExecutionService:
                 _block(cs, "a late Pod could not be verified as this run's; review it")
                 await session.flush()
             return
-        if not cs.compute_job_ref:
-            _adopt(cs, name, uid)
-            cs.provider_metadata = {
-                **(cs.provider_metadata or {}),
-                "lifecycle": {**_lifecycle(cs), "launch": "unknown"},  # it still failed to launch
-            }
-            await session.flush()
-            await _link_inputs(session, cs)
+        if not cs.compute_job_ref or not lifecycle.get("pod_uid"):
+            # The shared adoption (its launch stays ``unknown``: it still failed to launch), committed first.
+            bound = await _adopt_and_hold(session, cs, adapter)
+            if bound is None or not bound.pod_uid:
+                return
         if status.status == ServiceState.STARTING and not past_deadline:
             return  # its notebook has not started: nothing to save yet, and nothing is deleted
         # Never released unsaved: a save is attempted unless one was already confirmed (the committed
@@ -492,6 +469,14 @@ class NotebookExecutionService:
             _block(cs, why, owes_save=ran)
             await session.flush()
             return None
+        if adapter.manages_workloads is True and not bound.strict:
+            # Inside an open launch window: revalidated through the shared adoption before any command.
+            bound = await _adopt_and_hold(session, cs, adapter)
+            if bound is None or not bound.pod_uid:
+                owed = ran or bool((_lifecycle(cs).get("cleanup") or {}).get("save_outputs"))
+                _record_cleanup(cs, "pending", save_outputs=owed)
+                await session.flush()
+                return None
         working_bucket = await NotebookExecutionService._working_bucket(session)
         attempts = int(((_lifecycle(cs).get("cleanup") or {}).get("save_attempts")) or 0)
 
@@ -762,15 +747,83 @@ def _parse(value):
         return None
 
 
-def _adopt(cs: ComputeSession, pod_name: str, pod_uid: str) -> None:
-    """Record a found Pod as the run's: its name and the UID every later command and delete is pinned to."""
-    cs.compute_job_ref = pod_name
-    cs.k8s_pod_name = pod_name
-    cs.provider_metadata = {
-        **(cs.provider_metadata or {}),
-        "pod_name": pod_name,
-        "lifecycle": {**_lifecycle(cs), "launch": "adopted", "pod_uid": pod_uid},
+async def _record_launch_reply(session: AsyncSession, cs: ComputeSession, result) -> None:
+    """The launch reply, in one conditional statement on the current row (another worker may have adopted the
+    run's Pod, or stopped it, while the create was in flight).
+
+    It applies only under the same or no workload reference. It fills what is missing (name, namespace, home,
+    the instance and Pod UID: an adopted UID is never replaced), closes the launch window (the outcome is
+    known) and moves the run out of ``pending`` only if it is still pending: a Stop meanwhile stands, with its
+    owed save. A reply for another workload than the one recorded changes nothing.
+    """
+    import json
+
+    from sqlalchemy import text
+
+    status = "failed" if result.status == ServiceState.ERROR else "running"
+    names = {k: v for k, v in {"pod_name": result.pod_name, "namespace": result.namespace}.items() if v is not None}
+    fill = {k: v for k, v in {"cluster_instance": result.cluster_instance, "pod_uid": result.pod_uid}.items() if v}
+    lifecycle = "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
+    params: dict = {
+        "id": cs.id,
+        "org": cs.organization_id,
+        "name": result.pod_name,
+        "ns": result.namespace,
+        "home": result.home_prefix,
+        "status": status,
+        "names": json.dumps(names),
     }
+    for key in sorted(fill):
+        lifecycle = (
+            f"({lifecycle}) || (CASE WHEN provider_metadata #>> '{{lifecycle,{key}}}' IS NULL "
+            f"THEN jsonb_build_object('{key}', CAST(:fill_{key} AS text)) ELSE '{{}}'::jsonb END)"
+        )
+        params[f"fill_{key}"] = fill[key]
+    await session.flush()
+    applied = await session.execute(
+        text(
+            "UPDATE compute_sessions SET "
+            "compute_job_ref = COALESCE(compute_job_ref, CAST(:name AS text)), "
+            "k8s_pod_name = COALESCE(k8s_pod_name, CAST(:name AS text)), "
+            "k8s_namespace = COALESCE(k8s_namespace, CAST(:ns AS text)), "
+            "gcs_home_prefix = COALESCE(gcs_home_prefix, CAST(:home AS text)), "
+            "status = CASE WHEN status = 'pending' THEN CAST(:status AS text) ELSE status END, "
+            "provider_metadata = CAST(:names AS jsonb) || COALESCE(provider_metadata, '{}'::jsonb) "
+            f"|| jsonb_build_object('lifecycle', ({lifecycle}) || jsonb_build_object('late_launch_until', NULL) "
+            "|| CASE WHEN status = 'pending' THEN '{\"launch\": \"accepted\"}'::jsonb ELSE '{}'::jsonb END) "
+            "WHERE id = :id AND organization_id = :org "
+            "AND (compute_job_ref IS NULL OR compute_job_ref = CAST(:name AS text))"
+        ),
+        params,
+    )
+    if not applied.rowcount:
+        logger.warning("Headless session %s: its launch reply names another workload than the one recorded", cs.id)
+    await session.refresh(cs)
+
+
+async def _adopt_and_hold(session: AsyncSession, cs: ComputeSession, adapter, *, launch: str | None = None):
+    """The run's identity through the shared adoption (``notebook_lifecycle.adopt_in_window``), then the run's
+    row lock taken again (the adoption commits). The strict workload, or None: not verifiable now, changed
+    meanwhile, or held by another worker. Outside a launch window the bound workload is returned as is."""
+    from app.services.notebook_lifecycle import adopt_in_window
+
+    state, bound, _why = await _bind(adapter, cs)
+    if state != "ok":
+        return None
+    if adapter.manages_workloads is not True or bound.strict:
+        return bound
+    adopted = await adopt_in_window(
+        session, adapter, cs, bound, launch=launch, on_adopted=lambda: _link_inputs(session, cs)
+    )
+    if adopted is None:
+        return None
+    held = await session.scalar(
+        select(ComputeSession.id).where(ComputeSession.id == cs.id).with_for_update(skip_locked=True)
+    )
+    if held is None:
+        return None
+    await session.refresh(cs)
+    return adopted
 
 
 async def _link_inputs(session: AsyncSession, cs: ComputeSession) -> None:

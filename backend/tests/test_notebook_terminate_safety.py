@@ -16,6 +16,8 @@ import pytest_asyncio
 
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 from app.settings_contract import ComputeMode
+from app.adapters.notebooks.kubernetes import notebook_workload
+from tests.support.notebook_identity import recorded
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 
 POD, SVC = "bioaf-notebook-42", "bioaf-notebook-svc-42"
@@ -87,6 +89,8 @@ async def _terminate(adapter, core, *, failing=None, exits_nonzero=None):
             session_type="jupyter",
             user_id=7,
             ran=True,
+            # The recorded identity an action is authorized by (UIDs of the fake cluster's own objects).
+            workload=recorded(notebook_workload(42, 7, "jupyter")),
         )
     return result, execs
 
@@ -191,6 +195,7 @@ async def test_a_save_whose_exit_status_is_missing_is_not_assumed_to_have_worked
             session_type="jupyter",
             user_id=7,
             ran=True,
+            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
         )
 
     assert result["save_failed"] is True
@@ -665,6 +670,7 @@ async def test_each_save_command_names_the_container_that_can_run_it(adapter):
             session_type="jupyter",
             user_id=7,
             ran=True,
+            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
         )
 
     assert all(container for container, _ in calls), calls

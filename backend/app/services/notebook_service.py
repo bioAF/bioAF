@@ -622,7 +622,9 @@ async def _finish_launch_record(
     return ns
 
 
-async def _settle_reserved_launch(session: AsyncSession, ns: NotebookSession, **change) -> None:
+async def _settle_reserved_launch(
+    session: AsyncSession, ns: NotebookSession, *, identity: dict | None = None, **change
+) -> None:
     """Apply a reserved launch's outcome only while it is still pending under its workload.
 
     If a stop (or anything else) finished the session meanwhile, its state stands; whatever the
@@ -631,23 +633,25 @@ async def _settle_reserved_launch(session: AsyncSession, ns: NotebookSession, **
     """
     from app.adapters.session_status import transition_in
 
-    target = {"organization_id": ns.organization_id, "session_id": ns.id, "expected_job_ref": ns.compute_job_ref}
+    target = {
+        "organization_id": ns.organization_id,
+        "session_id": ns.id,
+        "expected_job_ref": ns.compute_job_ref,
+        # The created objects' identity fills only what is missing: UIDs an adoption recorded first stand.
+        "identity_fill": identity,
+    }
     await session.flush()
     if not await transition_in(session, expected_statuses=("pending",), **change, **target):
         # The launch's identity (instance, UIDs, its window closing) is recorded whatever moved the session
         # meanwhile: readiness that got there first keeps its status, a Stop's cleanup then releases exactly
         # what was created.
         launched = change.get("lifecycle") or {}
-        identity = {
-            k: launched[k]
-            for k in ("pod_uid", "service_uid", "cluster_instance", "late_launch_until")
-            if k in launched and (launched[k] or k == "late_launch_until")
-        }
-        if await transition_in(session, expected_statuses=("starting", "running"), lifecycle=identity, **target):
+        closed = {"late_launch_until": launched["late_launch_until"]} if "late_launch_until" in launched else {}
+        if await transition_in(session, expected_statuses=("starting", "running"), lifecycle=closed, **target):
             logger.info("Notebook session %s was observed before its launch reply; its identity is recorded", ns.id)
         else:
             logger.warning("Notebook session %s finished while launching; queueing its resources for cleanup", ns.id)
-            late = {**identity, "cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}}
+            late = {**closed, "cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}}
             await transition_in(session, expected_statuses=("stopped", "failed"), lifecycle=late, **target)
     await session.refresh(ns)
 
@@ -657,20 +661,18 @@ async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, 
     change: dict = {"status": status, "access_url": result.access_url}
     # The outcome is recorded: the late-launch window closes, and the created objects' UIDs are the identity.
     lifecycle: dict = {"late_launch_until": None}
-    if result.pod_uid:
-        lifecycle["pod_uid"] = result.pod_uid
-    if result.service_uid:
-        lifecycle["service_uid"] = result.service_uid
-    instance = result.cluster_instance
-    if instance and not _lifecycle(ns).get("cluster_instance"):
-        # The reservation could not read it; the create reports the instance it went through.
-        lifecycle["cluster_instance"] = instance
+    # Filled only where nothing is recorded (the statement decides): an instance the reservation could not
+    # read is taken from the create, and UIDs an adoption recorded first are never replaced.
+    identity = {
+        "pod_uid": result.pod_uid,
+        "service_uid": result.service_uid,
+        "cluster_instance": result.cluster_instance,
+    }
     if status == "failed":
         lifecycle["cleanup"] = {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
         change.update(failure_reason="unknown", failure_message="The session failed to start.")
-    if lifecycle:
-        change["lifecycle"] = lifecycle
-    await _settle_reserved_launch(session, ns, **change)
+    change["lifecycle"] = lifecycle
+    await _settle_reserved_launch(session, ns, identity=identity, **change)
 
 
 async def _fail_reserved_launch(session: AsyncSession, ns: NotebookSession, reason: str, message: str) -> None:

@@ -168,7 +168,8 @@ async def test_stop_reports_where_an_unconfirmed_home_was_saved(mode_adapter_fac
     import time
     from unittest.mock import MagicMock, patch
 
-    from app.adapters.notebooks.kubernetes import EXIT_MARKER
+    from app.adapters.notebooks.kubernetes import EXIT_MARKER, notebook_workload
+    from tests.support.notebook_identity import recorded
     from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
     from tests.test_notebook_terminate_safety import POD, _storage as fake_storage
 
@@ -197,6 +198,7 @@ async def test_stop_reports_where_an_unconfirmed_home_was_saved(mode_adapter_fac
             session_type="jupyter",
             user_id=7,
             ran=True,
+            workload=recorded(notebook_workload(42, 7, "jupyter")),
         )
     assert result.provider_details.get("saved") is True
     assert result.provider_details["home_recovery_prefix"] == "s3://bioaf-working/sessions/42/home-unverified/"

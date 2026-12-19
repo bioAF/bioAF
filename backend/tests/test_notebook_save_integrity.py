@@ -13,6 +13,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.adapters.notebooks.kubernetes import notebook_workload
+from tests.support.notebook_identity import recorded
+
 from app.adapters.notebooks.kubernetes import EXIT_MARKER, KubernetesNotebookProvider
 from app.settings_contract import ComputeMode
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
@@ -75,6 +78,7 @@ async def test_an_unreadable_s3_listing_keeps_the_pod_instead_of_registering_not
             session_type="jupyter",
             user_id=7,
             ran=True,
+            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
         )
     assert result["save_failed"] is True
     assert core.deletes() == []
@@ -112,6 +116,7 @@ async def _run_gcs(adapter, core, listing_output):
             session_type="jupyter",
             user_id=7,
             ran=True,
+            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
         )
 
 
@@ -232,6 +237,7 @@ async def test_scripts_with_the_same_name_in_different_folders_keep_their_paths(
             session_type="jupyter",
             user_id=7,
             ran=True,
+            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
         )
     [command] = captured
     home = tmp_path / "home"
@@ -308,7 +314,7 @@ async def test_nothing_runs_in_a_pod_that_is_not_the_recorded_one(adapter):
     assert core.deletes() == [] or all(kind != "pod" for _, kind, *_ in core.deletes())
 
 
-@pytest.mark.parametrize("recorded_uid", ["original-uid", None], ids=["recorded uid", "uid pinned at stop"])
+@pytest.mark.parametrize("recorded_uid", ["original-uid", None], ids=["recorded uid", "no recorded uid"])
 @pytest.mark.asyncio
 async def test_no_command_runs_in_a_pod_replaced_mid_save_and_the_save_is_not_reported(adapter, recorded_uid):
     """Third review: after the first command the Pod is replaced; nothing else runs in it, nothing saved."""
@@ -341,6 +347,13 @@ async def test_no_command_runs_in_a_pod_replaced_mid_save_and_the_save_is_not_re
             ran=True,
             workload=workload,
         )
+    if recorded_uid is None:
+        # Plan amendment step 3: with no recorded UID the Pod is not provably the session's (a workload is
+        # strict): no command runs in it at all, and nothing is reported saved or deleted.
+        assert execs == []
+        assert not result.get("saved")
+        assert core.pods[POD].metadata.uid == "original-uid"
+        return
     assert len(execs) == 1  # the command already running when the Pod was replaced
     assert not result.get("saved")
     assert result["save_failed"] is True

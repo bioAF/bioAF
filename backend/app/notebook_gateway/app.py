@@ -240,7 +240,11 @@ class Gateway:
         if refused:
             return refused
         grant, access = ok
-        upstream: Upstream = await self._transport.upstream(grant, access.session_type)
+        try:
+            upstream: Upstream = await self._transport.upstream(grant, access.session_type, access=access)
+        except Exception:
+            # The verified destination could not be confirmed now (another cluster, a replacement Pod).
+            return PlainTextResponse(REFUSED_ACCESS, status_code=403)
         path = ide_path(access.session_type, sid, request.path_params["rest"])
         query = self._query(request.url.query)
         headers = {k: v for k, v in request.headers.items() if k.lower() in _FORWARD_REQUEST_HEADERS}
@@ -317,7 +321,11 @@ class Gateway:
         if self._open_ws[sid] >= self._max_ws:
             await ws.close(code=1013)
             return
-        upstream = await self._transport.upstream(grant, access.session_type)
+        try:
+            upstream = await self._transport.upstream(grant, access.session_type, access=access)
+        except Exception:
+            await ws.close(code=1008)  # the verified destination could not be confirmed now
+            return
         path = ide_path(access.session_type, sid, ws.path_params["rest"])
         query = self._query(ws.url.query)
         url = upstream.ws_base + path + (f"?{query}" if query else "")

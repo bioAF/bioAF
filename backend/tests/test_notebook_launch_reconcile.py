@@ -18,6 +18,7 @@ from kubernetes.client import V1ObjectMeta, V1Pod, V1Service, V1ServiceSpec
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider, notebook_workload
 from app.adapters.notebooks.lifecycle import release_workload
 from app.settings_contract import ComputeMode
+from tests.support.notebook_identity import recorded
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 
 SECRET = "bioaf-notebook-access-42"
@@ -135,7 +136,7 @@ def _secret_core(labels=None, **kw):
 
 def test_release_deletes_the_sessions_access_secret_under_its_uid():
     core = _secret_core()
-    release = release_workload(core, notebook_workload(42, 7, "jupyter", organization_id=1))
+    release = release_workload(core, recorded(notebook_workload(42, 7, "jupyter", organization_id=1)))
     assert release.complete
     assert release.secret.state == "absent"
     assert SECRET not in core.secrets
@@ -144,7 +145,7 @@ def test_release_deletes_the_sessions_access_secret_under_its_uid():
 
 def test_release_never_deletes_another_sessions_secret_but_still_completes():
     core = _secret_core(labels={**LABELS, "bioaf.io/user": "8"})
-    release = release_workload(core, notebook_workload(42, 7, "jupyter", organization_id=1))
+    release = release_workload(core, recorded(notebook_workload(42, 7, "jupyter", organization_id=1)))
     assert release.secret.state == "blocked"
     assert SECRET in core.secrets
     assert release.complete  # the session's own Pod and Service are gone; the foreign Secret is reported
@@ -152,7 +153,7 @@ def test_release_never_deletes_another_sessions_secret_but_still_completes():
 
 def test_an_undeletable_secret_keeps_cleanup_pending():
     core = _secret_core(errors={("delete", "secret", SECRET): 500})
-    release = release_workload(core, notebook_workload(42, 7, "jupyter", organization_id=1))
+    release = release_workload(core, recorded(notebook_workload(42, 7, "jupyter", organization_id=1)))
     assert release.secret.state == "failed"
     assert not release.complete
     assert release.as_cleanup(__import__("datetime").datetime(2026, 12, 17))["state"] == "pending"

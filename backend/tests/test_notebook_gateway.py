@@ -10,7 +10,6 @@ import contextlib
 import json
 from datetime import datetime, timedelta, timezone
 import socket
-from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -28,6 +27,8 @@ from app.models.notebook_session import ComputeSession
 from app.notebook_gateway.app import COOKIE_PREFIX, Gateway
 from app.notebook_gateway.transport import DirectTransport, Upstream
 from app.services import notebook_access_grant as grants
+from tests.support.notebook_contract import NotebookContract
+from tests.support.notebook_identity import bound
 
 APISERVER_PREFIX = "/api/v1/namespaces/bioaf-notebooks/pods/bioaf-notebook-41:8888/proxy"
 
@@ -131,7 +132,11 @@ async def nb(session, comp_bio_user):
         memory_gb=8,
         status="running",
         compute_job_ref="bioaf-notebook-41",
-        provider_metadata={"pod_name": "bioaf-notebook-41", "namespace": "bioaf-notebooks"},
+        provider_metadata={
+            "pod_name": "bioaf-notebook-41",
+            "namespace": "bioaf-notebooks",
+            "lifecycle": bound({}, pod_uid="uid-1"),  # the recorded identity it is opened through
+        },
         notebook_access_secret="ide-secret-41",
     )
     session.add(row)
@@ -139,20 +144,24 @@ async def nb(session, comp_bio_user):
     return row
 
 
-class _Adapter:
+class _Adapter(NotebookContract):
+    manages_workloads = True
+
     def __init__(self):
         self.uid = "uid-1"
 
     def resolve_workload(self, ns):
-        return MagicMock(session_id=ns.id, namespace="bioaf-notebooks", pod_name="bioaf-notebook-41"), None
+        from app.adapters.notebooks.kubernetes import notebook_workload
+
+        return notebook_workload(ns.id, ns.user_id, ns.session_type, pod_name="bioaf-notebook-41"), None
 
     async def live_pod_uid(self, workload):
         return self.uid
 
 
 class _RewritingTransport(DirectTransport):
-    async def upstream(self, grant, session_type):
-        base = await super().upstream(grant, session_type)
+    async def upstream(self, grant, session_type, *, access=None):
+        base = await super().upstream(grant, session_type, access=access)
         return Upstream(http_base=base.http_base, ws_base=base.ws_base, rewrite_prefix=APISERVER_PREFIX)
 
 

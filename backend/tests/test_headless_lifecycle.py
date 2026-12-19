@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests.support.notebook_identity import recorded
 from app.adapters.models import ServiceState, SessionInfo, SessionStatus, StoredObject, TerminationResult
 from app.models.file import File
 from app.models.notebook_session import ComputeSession
@@ -60,6 +61,20 @@ async def _launch(session, admin_user, monkeypatch, adapter, **kwargs):
             parameters={},
             **kwargs,
         )
+
+
+def _managed(adapter, cs, *, uid="pod-uid-1", instance="instance-a"):
+    """``adapter`` as a managed cluster backend whose read of the run's names finds its own Pod (``uid``)."""
+    from app.adapters.models import OwnedIdentity
+
+    adapter.manages_workloads = True
+    adapter.workload_cluster_instance = AsyncMock(return_value=instance)
+    adapter.read_owned_identity = AsyncMock(
+        return_value=OwnedIdentity(
+            state="bound", cluster_instance=instance, pod_name=f"bioaf-notebook-{cs.id}", pod_uid=uid
+        )
+    )
+    return adapter
 
 
 async def _poll(session, cs, adapter):
@@ -230,7 +245,7 @@ def k8s(mode_adapter_factory):
 
 
 async def _terminate_headless(k8s, core, **kwargs):
-    from app.adapters.notebooks.kubernetes import EXIT_MARKER
+    from app.adapters.notebooks.kubernetes import EXIT_MARKER, notebook_workload
     from tests.test_notebook_terminate_safety import _storage
 
     k8s._get_k8s_core_client = lambda: core
@@ -253,7 +268,7 @@ async def _terminate_headless(k8s, core, **kwargs):
             session_type="headless",
             user_id=7,
             ran=True,
-            **kwargs,
+            **({"workload": recorded(notebook_workload(55, 7, "headless"), service_uid=None)} | kwargs),
         )
     return result, execs
 
@@ -690,6 +705,7 @@ async def test_a_lost_launch_outcome_adopts_the_runs_pod_and_saves_its_results(s
         )
     )
     finished.terminate_session = AsyncMock(side_effect=_saving_terminate(_OUT))
+    _managed(finished, cs)
     cs = await _poll(session, cs, finished)
     kwargs = finished.terminate_session.await_args.kwargs
     assert kwargs["ran"] is True and kwargs["pod_uid"] == "pod-uid-1"
@@ -1415,7 +1431,7 @@ async def test_a_late_pods_confirmed_save_is_never_repeated(session, admin_user,
         pod_uid="late-uid",
         pod_state="owned",
     )
-    first = _adapter()
+    first = _managed(_adapter(), cs, uid="late-uid")
     first.get_session_status = AsyncMock(return_value=found)
     first.terminate_session = AsyncMock(
         side_effect=_saving_terminate(
@@ -1433,6 +1449,7 @@ async def test_a_late_pods_confirmed_save_is_never_repeated(session, admin_user,
         terminate=TerminationResult(saved=True, release={"pod": {"state": "absent"}, "service": {"state": "absent"}})
     )
     retry.get_session_status = AsyncMock(return_value=found)
+    _managed(retry, cs, uid="late-uid")
     with patch.object(nes, "get_notebook_adapter", return_value=retry):
         await NotebookExecutionService.reconcile_pending(factory)
     assert retry.terminate_session.await_args.kwargs["ran"] is False  # released only: never a second save
@@ -1516,3 +1533,88 @@ async def test_real_adapter_headless_crash_recovery_keeps_watching_for_the_whole
     core.pods[f"bioaf-notebook-{cs.id}"] = _executed_pod(cs.id, admin_user.id, admin_user.organization_id)
     log = await _reconcile_real(db_engine, k8s, core)
     assert _saved_before_deleted(log), log
+
+
+# -- amendment step 3: one conditional adoption write ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_lost_launchs_adoption_is_durable_before_its_first_command(
+    session, admin_user, monkeypatch, k8s, db_engine
+):
+    """Adoption (the run's name, its Pod UID and its input links, once) is committed before any command, so
+    an interruption at the first save leaves the identity recorded for the next worker."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    class _Crash(BaseException):
+        pass
+
+    fid = await _input_file(session, admin_user)
+    cs = await _launch(session, admin_user, monkeypatch, _adapter(), input_file_ids=[fid])
+    cs.compute_job_ref = None
+    cs.status = "pending"
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    cs.provider_metadata = {
+        "lifecycle": {
+            "launch": "pending",
+            "cluster_instance": "instance-a",
+            "input_file_ids": [fid],
+            "late_launch_until": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        }
+    }
+    await session.commit()
+    sid = cs.id
+    core = FakeCore(pods=[_executed_pod(sid, admin_user.id, admin_user.organization_id)])
+    _on_instance(k8s, "instance-a")
+    with patch.object(NotebookExecutionService, "_terminate", AsyncMock(side_effect=_Crash())):
+        with pytest.raises(_Crash):
+            await _poll_real(session, cs, k8s, core)
+    await session.rollback()
+    async with async_sessionmaker(db_engine)() as db:
+        row = await db.get(ComputeSession, sid)
+        assert row.compute_job_ref == f"bioaf-notebook-{sid}"
+        assert nes._lifecycle(row)["pod_uid"] == "pod-uid-1"
+    assert await _inputs_of(db_engine, sid) == [fid]
+
+
+@pytest.mark.asyncio
+async def test_a_late_headless_launch_reply_never_undoes_a_stop_or_replaces_the_adopted_pod(
+    session, admin_user, monkeypatch, db_engine
+):
+    """The launch reply lands after another worker adopted the run's Pod and stopped it with its save owed:
+    the reply fills nothing that is recorded, never revives the run and keeps the owed save."""
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    adapter = _adapter()
+
+    async def launch(spec):
+        async with factory() as db:
+            row = await db.get(ComputeSession, spec["session_id"])
+            name = f"bioaf-notebook-{row.id}"
+            row.compute_job_ref = name
+            row.status = "stopped"
+            lifecycle = {
+                **nes._lifecycle(row),
+                "launch": "adopted",
+                "pod_uid": "adopted-uid",
+                "cleanup": {"state": "pending", "save_outputs": True},
+            }
+            row.provider_metadata = {**(row.provider_metadata or {}), "pod_name": name, "lifecycle": lifecycle}
+            await db.commit()
+        return SessionInfo(
+            session_id="s",
+            status=ServiceState.RUNNING,
+            pod_name=name,
+            namespace="bioaf-notebooks",
+            pod_uid="reply-uid",
+        )
+
+    adapter.launch_session = launch
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    async with factory() as db:
+        row = await db.get(ComputeSession, cs.id)
+        lifecycle = nes._lifecycle(row)
+        assert row.status == "stopped"
+        assert lifecycle["pod_uid"] == "adopted-uid"
+        assert lifecycle["cleanup"]["save_outputs"] is True
+        assert lifecycle["late_launch_until"] is None

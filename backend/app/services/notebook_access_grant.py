@@ -73,8 +73,11 @@ async def issue_ticket(session: AsyncSession, *, session_id: int, user_id: int, 
         raise ConnectionUnavailableError("This session has no notebook to open.", reason="unsupported_session_type")
     if nb.status not in OPENABLE_STATES:
         raise ConnectionUnavailableError("This session is not running yet.", reason="not_running")
+    from app.services.notebook_lifecycle import access_workload
+
     adapter = get_notebook_adapter()
-    workload, why = adapter.resolve_workload(nb)
+    # The shared identity decision: only the recorded instance and Pod UID open a session.
+    workload, why = await access_workload(adapter, nb)
     if workload is None:
         raise ConnectionUnavailableError("bioAF could not confirm this session's workload.", reason="unconfirmed")
     pod_uid = await adapter.live_pod_uid(workload)

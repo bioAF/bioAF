@@ -28,3 +28,8 @@ def bound(
 def on_instance(provider, instance: str | None = INSTANCE) -> None:
     """The adapter's client targets ``instance``."""
     provider._gke.client_instance = lambda: instance
+
+
+def recorded(workload, *, pod_uid: str | None = POD_UID, service_uid: str | None = SERVICE_UID):
+    """``workload`` carrying the recorded UIDs of the fake cluster's default objects (an action's identity)."""
+    return workload.model_copy(update={"pod_uid": pod_uid, "service_uid": service_uid})

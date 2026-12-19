@@ -8,12 +8,16 @@ that was verified, so a same-named replacement is not removed by mistake.
 
 from app.adapters.models import NotebookWorkload
 from app.adapters.notebooks.lifecycle import release_workload
+from tests.support.notebook_identity import recorded
 from tests.support.notebook_k8s_fakes import NAMESPACE, FakeCore, notebook_pod, notebook_service
 
 POD = "bioaf-notebook-42"
 SVC = "bioaf-notebook-svc-42"
-WORKLOAD = NotebookWorkload(
-    session_id=42, user_id=7, session_type="jupyter", namespace=NAMESPACE, pod_name=POD, service_name=SVC
+# The recorded identity an action is authorized by: the fake cluster's default object UIDs.
+WORKLOAD = recorded(
+    NotebookWorkload(
+        session_id=42, user_id=7, session_type="jupyter", namespace=NAMESPACE, pod_name=POD, service_name=SVC
+    )
 )
 
 
@@ -27,8 +31,9 @@ def test_both_already_gone_is_complete_without_deleting():
 
 def test_verified_resources_are_deleted_with_their_uid_and_complete_only_once_gone():
     core = FakeCore(pods=[notebook_pod(uid="p1")], services=[notebook_service(uid="s1")])
+    workload = recorded(WORKLOAD, pod_uid="p1", service_uid="s1")
 
-    first = release_workload(core, WORKLOAD)
+    first = release_workload(core, workload)
 
     assert ("delete", "pod", POD, NAMESPACE, "p1") in core.calls
     assert ("delete", "service", SVC, NAMESPACE, "s1") in core.calls
@@ -36,7 +41,7 @@ def test_verified_resources_are_deleted_with_their_uid_and_complete_only_once_go
     assert not first.complete
 
     core.finish_terminating()
-    second = release_workload(core, WORKLOAD)
+    second = release_workload(core, workload)
     assert second.complete
     assert len(core.deletes()) == 2  # nothing deleted again
 
@@ -102,7 +107,7 @@ def test_a_replacement_with_the_same_name_is_not_deleted():
         return pod
 
     core.read_namespaced_pod = read_then_replace
-    result = release_workload(core, WORKLOAD)
+    result = release_workload(core, recorded(WORKLOAD, pod_uid="p1"))
     assert result.pod.state == "failed"
     assert POD in core.pods and core.pods[POD].metadata.deletion_timestamp is None
 

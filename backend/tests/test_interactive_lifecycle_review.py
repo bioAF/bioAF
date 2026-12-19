@@ -1287,3 +1287,118 @@ async def test_readiness_through_a_client_for_another_cluster_decides_nothing(
     await _pass(factory, adapter, monkeypatch, T0 + timedelta(minutes=2))
     row = await _row(factory, ns.id)
     assert row.status == "starting" and row.access_url is None
+
+
+# -- amendment step 3: one conditional adoption write ---------------------------------------------
+
+
+@pytest.mark.parametrize("race", ["workload reference changed", "launch window closed", "observed on another cluster"])
+async def test_a_launch_window_adoption_writes_nothing_once_its_premises_changed(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, race
+):
+    """The adoption write is conditional on the same record, workload reference, cluster and open window it
+    read; a changed premise records nothing and authorizes nothing (deferred to a fresh decision)."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session,
+        admin_user,
+        status="failed",
+        metadata={"lifecycle": _window_lifecycle(cleanup={"state": "pending"})},
+        unbound=True,
+    )
+    core = FakeCore(
+        pods=[notebook_pod(ns.id, ns.user_id, uid="launched")], services=[notebook_service(ns.id, uid="svc-l")]
+    )
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    original = adapter.read_owned_identity
+
+    async def racing(workload):
+        found = await original(workload)
+        if race == "observed on another cluster":
+            return found.model_copy(update={"cluster_instance": "other-instance"})
+        async with factory() as db:
+            row = await db.get(type(ns), ns.id)
+            if race == "workload reference changed":
+                row.compute_job_ref = "bioaf-notebook-elsewhere"
+            else:
+                past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+                row.provider_metadata = {
+                    **row.provider_metadata,
+                    "lifecycle": {**row.provider_metadata["lifecycle"], "late_launch_until": past},
+                }
+            await db.commit()
+        return found
+
+    adapter.read_owned_identity = racing
+    await _pass(factory, adapter, monkeypatch, None)
+    assert core.deletes() == [], core.deletes()
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert lifecycle.get("pod_uid") is None and lifecycle.get("service_uid") is None
+
+
+@pytest.mark.parametrize("present", ["pod and service", "service only", "pod only", "neither"])
+async def test_the_upgrade_step_keeps_known_uids_of_absent_objects_and_report_agrees_with_apply(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, present
+):
+    """The step compares the row as read with the row as stored, independently of which objects survive: an
+    absent object keeps its known UID, survivors are bound, and report and apply agree on unchanged input."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    lifecycle = {"reserved_at": T0.isoformat(), "pod_uid": "original-pod", "service_uid": "original-svc"}
+    ns = await _seed(session, admin_user, status="running", metadata={"lifecycle": lifecycle}, unbound=True)
+    pods = [notebook_pod(ns.id, ns.user_id, uid="original-pod")] if "pod" in present else []
+    services = [notebook_service(ns.id, uid="original-svc")] if "service" in present else []
+    adapter = _k8s(mode_adapter_factory, monkeypatch, FakeCore(pods=pods, services=services))
+    adapter._get_api_client_async = AsyncMock()
+    async with factory() as db:
+        [reported] = await bind_records_at_upgrade(db, adapter, apply=False)
+    assert (
+        "cluster_instance" not in (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    )  # a report writes nothing
+    async with factory() as db:
+        [applied] = await bind_records_at_upgrade(db, adapter, apply=True)
+    assert applied.state == reported.state == ("nothing" if present == "neither" else "bound")
+    stored = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert stored["cluster_instance"] == "instance-test"
+    assert (stored["pod_uid"], stored["service_uid"]) == ("original-pod", "original-svc")
+
+
+@pytest.mark.parametrize("status", ["pending", "running", "stopped"])
+async def test_a_late_launch_reply_fills_missing_identity_without_replacing_recorded_uids(
+    session, admin_user, db_engine, status
+):
+    """A launch reply that arrives after adoption recorded the launch's objects fills only what is missing:
+    the adopted UIDs stand, whatever status the session reached meanwhile."""
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_service import _complete_reserved_launch
+    from tests.test_notebook_lifecycle_state import _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    adopted = {"reserved_at": "x", "cluster_instance": "instance-test", "pod_uid": "adopted-pod"}
+    ns = await _seed(session, admin_user, status=status, metadata={"lifecycle": adopted}, unbound=True)
+    result = SimpleNamespace(
+        status="starting", access_url=None, pod_uid="reply-pod", service_uid="reply-svc", cluster_instance=None
+    )
+    async with factory() as db:
+        row = await db.get(type(ns), ns.id)
+        await _complete_reserved_launch(db, row, result)
+        await db.commit()
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert (lifecycle["pod_uid"], lifecycle["service_uid"]) == ("adopted-pod", "reply-svc")
+    assert lifecycle["late_launch_until"] is None

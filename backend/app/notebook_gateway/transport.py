@@ -38,7 +38,7 @@ class Upstream:
 
 
 class NotebookTransport(Protocol):
-    async def upstream(self, grant: AccessGrant, session_type: str) -> Upstream: ...
+    async def upstream(self, grant: AccessGrant, session_type: str, *, access=None) -> Upstream: ...
 
 
 def ide_path(session_type: str, session_id: int, rest: str) -> str:
@@ -58,7 +58,7 @@ class DirectTransport:
     def __init__(self, base: str):
         self._base = base.rstrip("/")
 
-    async def upstream(self, grant: AccessGrant, session_type: str) -> Upstream:
+    async def upstream(self, grant: AccessGrant, session_type: str, *, access=None) -> Upstream:
         ws = self._base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
         return Upstream(http_base=self._base, ws_base=ws)
 
@@ -69,8 +69,17 @@ class KubernetesPodProxyTransport:
     def __init__(self, adapter_provider):
         self._adapter_provider = adapter_provider
 
-    async def upstream(self, grant: AccessGrant, session_type: str) -> Upstream:
-        api_client = await self._adapter_provider()._get_api_client_async()
+    async def upstream(self, grant: AccessGrant, session_type: str, *, access=None) -> Upstream:
+        # The client for the destination just verified (``access``: the recorded instance and Pod UID), with
+        # the Pod's UID confirmed again through that same client: never a refreshed client for another
+        # cluster, nor a replacement Pod under the granted name.
+        if access is None or not access.cluster_instance or not access.pod_uid:
+            from app.exceptions import ConnectionUnavailableError
+
+            raise ConnectionUnavailableError("This session's destination cannot be confirmed.", reason="unconfirmed")
+        api_client = await self._adapter_provider().proxy_client(
+            access.cluster_instance, grant.namespace, grant.pod_name, access.pod_uid
+        )
         config = api_client.configuration
         host = config.host.rstrip("/")
         port = IDE_PORTS[session_type]

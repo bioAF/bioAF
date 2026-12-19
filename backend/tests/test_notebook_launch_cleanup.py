@@ -57,6 +57,7 @@ class LaunchCore(FakeCore):
         self.pods[POD] = notebook_pod(
             42, int(labels["bioaf.io/user"]), labels["bioaf.io/type"], phase="Pending", labels=labels
         )
+        return self.pods[POD]  # as the API server answers a create: the object, with its UID
 
     def create_namespaced_service(self, namespace, body, **_):
         self.calls.append(("create", "service", body["metadata"]["name"]))

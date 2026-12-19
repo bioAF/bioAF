@@ -16,6 +16,7 @@ from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 from app.models.notebook_session import ComputeSession
 from app.services.notebook_exposure import contain_exposed_sessions
 from app.settings_contract import ComputeMode
+from tests.support.notebook_identity import bound, on_instance
 from tests.support.notebook_k8s_fakes import NAMESPACE, FakeCore, notebook_pod
 
 
@@ -57,6 +58,7 @@ def adapter(mode_adapter_factory):
     provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
     provider._api_client = MagicMock()
     provider._client_created_at = time.monotonic()
+    on_instance(provider)
     return provider
 
 
@@ -73,7 +75,12 @@ async def _session(session, user, sid, status="running", session_type="jupyter")
         compute_job_ref=f"bioaf-notebook-{sid}",
         access_url=f"http://34.1.2.{sid}:8888",
         proxy_url=f"http://34.1.2.{sid}:8888",
-        provider_metadata={"pod_name": f"bioaf-notebook-{sid}", "namespace": NAMESPACE},
+        provider_metadata={
+            "pod_name": f"bioaf-notebook-{sid}",
+            "namespace": NAMESPACE,
+            # Bound (the upgrade identity step for sessions from before the gateway): instance and Service UID.
+            "lifecycle": bound({}, service_uid=f"svc-{sid}"),
+        },
     )
     session.add(ns)
     await session.commit()
@@ -156,4 +163,31 @@ async def test_an_unreadable_service_is_reported_not_guessed(session, comp_bio_u
     monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
     findings = await contain_exposed_sessions(session, adapter, apply=True)
     assert findings[0].exposed is None and findings[0].contained is False
+    assert core.replaced == []
+
+
+@pytest.mark.asyncio
+async def test_a_session_without_recorded_identity_is_reported_and_never_changed(
+    session, comp_bio_user, adapter, monkeypatch
+):
+    """Thirteenth review (finding 7): containment changed a replacement Service when no Service UID was
+    recorded. Without the recorded identity nothing is changed; the report says why."""
+    ns = await _session(session, comp_bio_user, 44)
+    ns.provider_metadata = {"pod_name": "bioaf-notebook-44", "namespace": NAMESPACE}
+    await session.commit()
+    core = _Core(pods=_pods(comp_bio_user, 44), services=[_lb_service(44)])
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
+    [finding] = await contain_exposed_sessions(session, adapter, apply=True)
+    assert finding.contained is False and finding.exposed is None
+    assert core.replaced == []
+
+
+@pytest.mark.asyncio
+async def test_a_service_on_another_cluster_is_never_changed(session, comp_bio_user, adapter, monkeypatch):
+    await _session(session, comp_bio_user, 45)
+    core = _Core(pods=_pods(comp_bio_user, 45), services=[_lb_service(45)])
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
+    on_instance(adapter, "replacement-instance")
+    [finding] = await contain_exposed_sessions(session, adapter, apply=True)
+    assert finding.contained is False
     assert core.replaced == []

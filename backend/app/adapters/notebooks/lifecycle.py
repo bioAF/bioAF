@@ -324,3 +324,54 @@ def assess_pod(pod, events: list[dict], *, container: str = "notebook") -> PodAs
     if phase == "Running" and running and ready:
         return PodAssessment("ready")
     return PodAssessment("starting", waiting_reason=waiting_reason)
+
+
+# -- containment (plan 03.5F): the session's own Service, read and changed through the BAL ------------
+
+
+def pod_mounts_api_token(core, workload, timeout) -> bool:
+    try:
+        pod = core.read_namespaced_pod(name=workload.pod_name, namespace=workload.namespace, _request_timeout=timeout)
+    except Exception:
+        return True  # unknown: assume the old default (mounted)
+    return getattr(pod.spec, "automount_service_account_token", None) is not False
+
+
+def contain_service(core, workload, apply: bool, timeout: float) -> tuple[bool | None, bool, str]:
+    try:
+        svc = core.read_namespaced_service(
+            name=workload.service_name, namespace=workload.namespace, _request_timeout=timeout
+        )
+    except Exception as exc:
+        status = getattr(exc, "status", None)
+        if status == 404:
+            return False, False, "no Service"
+        return None, False, f"Service could not be read ({status or type(exc).__name__})"
+    if not _service_belongs(svc, workload):
+        return None, False, "Service not verified as this session's own; left unchanged"
+    if (svc.spec.type or "ClusterIP") != "LoadBalancer":
+        return False, False, "no public listener"
+    if not apply:
+        return True, False, "public LoadBalancer without notebook authentication"
+    svc.spec.type = "ClusterIP"
+    for port in svc.spec.ports or []:
+        port.node_port = None
+    svc.spec.external_traffic_policy = None
+    for attr in (
+        "load_balancer_ip",
+        "load_balancer_source_ranges",
+        "load_balancer_class",
+        "allocate_load_balancer_node_ports",
+        "health_check_node_port",
+    ):
+        if hasattr(svc.spec, attr):
+            setattr(svc.spec, attr, None)
+    svc.status = None
+    try:
+        # resource_version from the read: refused (409) if the Service changed meanwhile.
+        core.replace_namespaced_service(
+            name=workload.service_name, namespace=workload.namespace, body=svc, _request_timeout=timeout
+        )
+    except Exception as exc:
+        return True, False, f"Service could not be changed ({getattr(exc, 'status', None) or type(exc).__name__})"
+    return True, True, "public listener removed; the session keeps running"

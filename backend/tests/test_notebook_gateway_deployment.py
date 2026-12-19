@@ -133,16 +133,21 @@ async def test_the_kubernetes_transport_addresses_only_the_granted_pod(tmp_path,
     api_client = k8s.ApiClient(config)
     api_client.set_default_header(header_name, "Bearer cluster-token")
     adapter = SimpleNamespace()
+    asked = []
 
-    async def client():
+    async def proxy_client(instance, namespace, pod_name, pod_uid):
+        asked.append((instance, namespace, pod_name, pod_uid))
         return api_client
 
-    adapter._get_api_client_async = client
+    adapter.proxy_client = proxy_client
     transport = KubernetesPodProxyTransport(lambda: adapter)
     grant = AccessGrant(5, 3, 41, "uid-1", "bioaf-notebook-41", "bioaf-notebooks")
+    access = SimpleNamespace(cluster_instance="instance-test", pod_uid="uid-1")
 
-    jupyter = await transport.upstream(grant, "jupyter")
-    rstudio = await transport.upstream(grant, "rstudio")
+    jupyter = await transport.upstream(grant, "jupyter", access=access)
+    rstudio = await transport.upstream(grant, "rstudio", access=access)
+    # The destination verified for this request: the recorded instance and the granted Pod's UID.
+    assert asked[0] == ("instance-test", "bioaf-notebooks", "bioaf-notebook-41", "uid-1")
     prefix = "/api/v1/namespaces/bioaf-notebooks/pods/bioaf-notebook-41:8888/proxy"
     assert jupyter.http_base == "https://10.0.0.1" + prefix
     assert jupyter.ws_base == "wss://10.0.0.1" + prefix

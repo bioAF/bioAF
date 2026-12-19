@@ -17,6 +17,7 @@ import pytest
 from app.adapters.notebooks.kubernetes import EXIT_MARKER, KubernetesNotebookProvider, notebook_workload
 from app.settings_contract import ComputeMode
 from tests.support.notebook_identity import bound
+from tests.support.notebook_identity import recorded
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 from tests.test_notebook_terminate_safety import _storage
 from tests.support.notebook_contract import NotebookContract
@@ -49,7 +50,7 @@ async def _sync(adapter, core, *, exit_code=0, raises=None, workload=None):
             pod_name="bioaf-notebook-42",
             namespace="bioaf-notebooks",
             gcs_prefix="s3://bioaf-working/notebooks/7/",
-            workload=workload or notebook_workload(42, 7, "jupyter"),
+            workload=workload or recorded(notebook_workload(42, 7, "jupyter")),
         )
     return calls
 

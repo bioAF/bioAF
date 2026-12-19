@@ -62,7 +62,7 @@ async def observe_session(
         if verdict.kind == "ok":
             # Inside an open launch window the launch's own objects are adopted (UIDs recorded) before they
             # are read for readiness, so a session never becomes running without its recorded identity.
-            adopted = await adopt_in_window(db, adapter, ns, verdict.workload)
+            adopted = await adopt_in_window(db, adapter, ns, verdict.workload, now=now)
             if adopted is not None:
                 verdict.workload = adopted
         else:
@@ -211,6 +211,34 @@ async def bind_identity(adapter, lifecycle: dict, workload, now: datetime | None
         ),
         "",
     )
+
+
+def access_identity(lifecycle: dict | None) -> tuple[str, str] | None:
+    """The one read-only rule for opening a session (ticket issuance, gateway revalidation, terminal
+    instructions): its recorded cluster instance and Pod UID. None when either is missing: the session's
+    Pod is not provably its own, so nothing is opened (labels never stand in for them)."""
+    lifecycle = lifecycle or {}
+    instance, pod_uid = lifecycle.get("cluster_instance"), lifecycle.get("pod_uid")
+    if isinstance(instance, str) and instance and isinstance(pod_uid, str) and pod_uid:
+        return instance, pod_uid
+    return None
+
+
+async def access_workload(adapter, ns):
+    """``(workload, why)``: the strict workload a session is opened through, under ``access_identity``.
+
+    On a backend that manages no cluster workloads (local simulation) the recorded workload is returned as
+    before; the backend confirms nothing there."""
+    workload, why = adapter.resolve_workload(ns)
+    if workload is None or adapter.manages_workloads is not True:
+        return workload, why
+    identity = access_identity((ns.provider_metadata or {}).get("lifecycle"))
+    if identity is None:
+        return None, "its cluster instance or Pod UID is not recorded"
+    instance, pod_uid = identity
+    if workload.pod_uid and workload.pod_uid != pod_uid:
+        return None, "its recorded Pod UID disagrees"
+    return workload.model_copy(update={"cluster_instance": instance, "pod_uid": pod_uid, "strict": True}), ""
 
 
 class Verdict:
@@ -451,33 +479,125 @@ async def _merge_lifecycle_where(db: AsyncSession, ns, patch: dict, condition: s
     return bool(result.rowcount)
 
 
-async def adopt_in_window(db: AsyncSession, adapter, ns, workload):
-    """The one way identity is taken from what exists inside an open launch window: persisted, then used.
+async def adopt_in_window(
+    db: AsyncSession, adapter, ns, workload, *, now: datetime | None = None, launch: str | None = None, on_adopted=None
+):
+    """The one way identity is taken from what exists inside an open launch window (interactive and headless).
 
-    The launch's own objects on the recorded instance are read; each UID not yet recorded is written only if
-    none is recorded at that moment (the statement decides), and the result is committed before anything
-    acts. The workload returned carries exactly the UIDs then recorded (a worker that lost the race uses the
-    winner's) and is strict, so nothing is ever acted on by its labels. A read that fails, or finds something
-    under the names that is not the session's, returns None: the caller does nothing now (retried later).
-    Outside a window (a strict workload) it is returned unchanged.
+    The launch's own objects on the recorded instance are read, then recorded in one short transaction whose
+    statement applies only to the same record, workload reference, recorded cluster (the one the read came
+    from), still-open window and previously read UIDs (``_record_adoption``). A UID already recorded is never
+    replaced. A record that never named its Pod (a lost launch reply) takes the name it was read under, with
+    ``launch`` when given; ``on_adopted`` runs in the same transaction only for the write that applied (input
+    links, once). Committed before anything acts. The workload returned carries exactly the UIDs recorded and
+    is strict, so nothing is acted on by its labels. A failed or foreign read, a read from another cluster, or
+    a record that changed meanwhile (unless to exactly what was found) returns None: the caller does nothing
+    now and decides afresh later. Outside a window (a strict workload) it is returned unchanged.
     """
     if workload.strict:
         return workload
+    read_lifecycle = dict((ns.provider_metadata or {}).get("lifecycle") or {})
+    read_ref = ns.compute_job_ref
     found = await adapter.read_owned_identity(workload)
     if found.state not in ("bound", "nothing"):
         logger.warning("Notebook session %s: its launch's objects could not be verified now (%s)", ns.id, found.state)
         return None
-    for key in ("pod_uid", "service_uid"):
-        if getattr(found, key) and not getattr(workload, key, None):
-            await _merge_lifecycle_where(
-                db, ns, {key: getattr(found, key)}, f"provider_metadata #>> '{{lifecycle,{key}}}' IS NULL"
-            )
-    await db.commit()  # durable before any command or delete (a crash after acting leaves it recorded)
-    await db.refresh(ns, ["provider_metadata"])
-    lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
-    return workload.model_copy(
-        update={"pod_uid": lifecycle.get("pod_uid"), "service_uid": lifecycle.get("service_uid"), "strict": True}
+    if not found.cluster_instance or found.cluster_instance != read_lifecycle.get("cluster_instance"):
+        logger.warning("Notebook session %s: its launch's objects were read on another cluster; not adopted", ns.id)
+        return None
+    if any(
+        read_lifecycle.get(key) and getattr(found, key) and read_lifecycle.get(key) != getattr(found, key)
+        for key in ("pod_uid", "service_uid")
+    ):
+        logger.warning("Notebook session %s: an object under its names is a replacement; not adopted", ns.id)
+        return None
+    pod_name = found.pod_name if (found.pod_uid and not read_ref) else None
+    applied = await _record_adoption(
+        db, ns, read_lifecycle, read_ref, found, pod_name=pod_name, launch=launch, now=now or datetime.now(timezone.utc)
     )
+    if applied and on_adopted is not None:
+        await on_adopted()
+    await db.commit()  # durable before any command or delete (a crash after acting leaves it recorded)
+    await db.refresh(ns)
+    lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
+    if not applied:
+        # Another writer changed the record: only the same reference and exactly the found UIDs stand.
+        same_ref = ns.compute_job_ref == (pod_name or read_ref)
+        if not same_ref or any(
+            getattr(found, key) and lifecycle.get(key) != getattr(found, key) for key in ("pod_uid", "service_uid")
+        ):
+            logger.warning("Notebook session %s: its record changed during adoption; deferred", ns.id)
+            return None
+    return workload.model_copy(
+        update={
+            "pod_name": ns.compute_job_ref or workload.pod_name,
+            "pod_uid": lifecycle.get("pod_uid"),
+            "service_uid": lifecycle.get("service_uid"),
+            "strict": True,
+        }
+    )
+
+
+async def _record_adoption(
+    db: AsyncSession,
+    ns,
+    read_lifecycle: dict,
+    read_ref,
+    found,
+    *,
+    pod_name: str | None,
+    launch: str | None,
+    now: datetime,
+) -> bool:
+    """The conditional adoption statement; True if it applied (see ``adopt_in_window``)."""
+    import json
+
+    from sqlalchemy import text
+
+    # Only what was not recorded when read: a recorded UID is never replaced.
+    patch = {
+        key: getattr(found, key)
+        for key in ("pod_uid", "service_uid")
+        if getattr(found, key) and not read_lifecycle.get(key)
+    }
+    if launch:
+        patch["launch"] = launch
+    name_sets = ""
+    if pod_name:
+        name_sets = "compute_job_ref = CAST(:pod_name AS text), k8s_pod_name = CAST(:pod_name AS text), "
+    await db.flush()
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET "
+            + name_sets
+            + "provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+            + ("|| jsonb_build_object('pod_name', CAST(:pod_name AS text)) " if pod_name else "")
+            + "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+            "|| CAST(:patch AS jsonb)) "
+            "WHERE id = :id AND organization_id = :org "
+            "AND compute_job_ref IS NOT DISTINCT FROM CAST(:read_ref AS text) "
+            "AND provider_metadata #>> '{lifecycle,cluster_instance}' = :instance "
+            "AND CAST(provider_metadata #>> '{lifecycle,late_launch_until}' AS timestamptz) > CAST(:now AS timestamptz) "
+            "AND (provider_metadata #>> '{lifecycle,pod_uid}' IS NOT DISTINCT FROM CAST(:read_pod AS text) "
+            "OR provider_metadata #>> '{lifecycle,pod_uid}' = CAST(:pod_uid AS text)) "
+            "AND (provider_metadata #>> '{lifecycle,service_uid}' IS NOT DISTINCT FROM CAST(:read_svc AS text) "
+            "OR provider_metadata #>> '{lifecycle,service_uid}' = CAST(:service_uid AS text))"
+        ),
+        {
+            "patch": json.dumps(patch),
+            "id": ns.id,
+            "org": ns.organization_id,
+            "read_ref": read_ref,
+            "instance": found.cluster_instance,
+            "read_pod": read_lifecycle.get("pod_uid"),
+            "read_svc": read_lifecycle.get("service_uid"),
+            "pod_uid": found.pod_uid,
+            "service_uid": found.service_uid,
+            "now": now,
+            **({"pod_name": pod_name} if pod_name else {}),
+        },
+    )
+    return bool(result.rowcount)
 
 
 async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetime) -> None:
@@ -499,7 +619,7 @@ async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetim
         if verdict.kind == "blocked":
             await record_cleanup(db, ns, verdict.cleanup or {})
         return
-    workload = await adopt_in_window(db, adapter, ns, verdict.workload)
+    workload = await adopt_in_window(db, adapter, ns, verdict.workload, now=now)
     if workload is None:
         await record_cleanup(db, ns, {"state": "pending"})
         return
@@ -724,6 +844,14 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
         .all()
     )
     for ns in rows:
+        # The row as read: the binding applies only if it is still exactly this when written, whichever
+        # objects are found live (an absent object keeps the UID known for it).
+        read_lifecycle = dict((ns.provider_metadata or {}).get("lifecycle") or {})
+        snapshot = {
+            "ref": ns.compute_job_ref,
+            "pod_uid": read_lifecycle.get("pod_uid"),
+            "service_uid": read_lifecycle.get("service_uid"),
+        }
         if ns.session_type == "headless":
             from app.services.notebook_execution_service import _workload
 
@@ -741,10 +869,11 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
         binding = {
             "cluster_instance": found.cluster_instance,
             "identity_bound": {"by": "upgrade", "at": datetime.now(timezone.utc).isoformat()},
-            **({"pod_uid": found.pod_uid} if found.pod_uid else {}),
-            **({"service_uid": found.service_uid} if found.service_uid else {}),
+            # Only what was not known: a known UID is kept (a survivor's was verified to match it).
+            **({"pod_uid": found.pod_uid} if found.pod_uid and not snapshot["pod_uid"] else {}),
+            **({"service_uid": found.service_uid} if found.service_uid and not snapshot["service_uid"] else {}),
         }
-        if apply and not await _bind_once(db, ns, binding):
+        if apply and not await _bind_once(db, ns, binding, snapshot):
             # Bound (or launched) by something else since this step read it: the newer identity stands.
             findings.append(BindingFinding(ns.id, ns.session_type, "changed", "its identity was recorded meanwhile"))
             continue
@@ -754,9 +883,10 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
     return findings
 
 
-async def _bind_once(db: AsyncSession, ns, binding: dict) -> bool:
-    """Record an upgrade binding only while no instance is recorded, in one statement; reopen a cleanup that
-    is blocked only for want of identity, as stored at that moment (a Stop meanwhile included)."""
+async def _bind_once(db: AsyncSession, ns, binding: dict, snapshot: dict) -> bool:
+    """Record an upgrade binding only while no instance is recorded and the row is still as read (``snapshot``:
+    its workload reference and known UIDs), in one statement; reopen a cleanup that is blocked only for want
+    of identity, as stored at that moment (a Stop meanwhile included; an owed save is kept)."""
     import json
 
     from sqlalchemy import text
@@ -773,21 +903,19 @@ async def _bind_once(db: AsyncSession, ns, binding: dict) -> bool:
             '|| \'{"state": "pending", "detail": null}\'::jsonb) ELSE \'{}\'::jsonb END) '
             "WHERE id = :id AND organization_id = :org "
             "AND provider_metadata #>> '{lifecycle,cluster_instance}' IS NULL "
-            # Still the workload that was verified, and no UID recorded meanwhile that differs from it.
-            "AND compute_job_ref IS NOT DISTINCT FROM :ref "
-            "AND (provider_metadata #>> '{lifecycle,pod_uid}' IS NULL "
-            "OR provider_metadata #>> '{lifecycle,pod_uid}' = CAST(:pod_uid AS text)) "
-            "AND (provider_metadata #>> '{lifecycle,service_uid}' IS NULL "
-            "OR provider_metadata #>> '{lifecycle,service_uid}' = CAST(:service_uid AS text))"
+            # Still the row that was read: the same workload reference and the same known UIDs.
+            "AND compute_job_ref IS NOT DISTINCT FROM CAST(:ref AS text) "
+            "AND provider_metadata #>> '{lifecycle,pod_uid}' IS NOT DISTINCT FROM CAST(:pod_uid AS text) "
+            "AND provider_metadata #>> '{lifecycle,service_uid}' IS NOT DISTINCT FROM CAST(:service_uid AS text)"
         ),
         {
             "binding": json.dumps(binding),
             "detail": IDENTITY_STEP_DETAIL,
             "id": ns.id,
             "org": ns.organization_id,
-            "ref": ns.compute_job_ref,
-            "pod_uid": binding.get("pod_uid"),
-            "service_uid": binding.get("service_uid"),
+            "ref": snapshot["ref"],
+            "pod_uid": snapshot["pod_uid"],
+            "service_uid": snapshot["service_uid"],
         },
     )
     return bool(result.rowcount)

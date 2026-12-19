@@ -38,10 +38,11 @@ from app.adapters.kubernetes.service_account import (
     retire_runner_edit_binding,
 )
 from app.adapters.session_status import update_compute_session
-from app.exceptions import ConnectionTargetInvalidError, ValidationError
+from app.exceptions import ConnectionTargetInvalidError, ConnectionUnavailableError, ValidationError
 from app.adapters.models import (
     ConnectionDescription,
     ConnectionTarget,
+    ExposureObservation,
     NotebookWorkload,
     OwnedIdentity,
     ResourceRelease,
@@ -446,11 +447,19 @@ class KubernetesNotebookProvider(NotebookProvider):
             context=None,
         )
 
-    def _connection_clients(self):
+    def _connection_clients(self, expected: str | None = None):
         # Runs in the bounded worker thread under the provider error mapping. The fingerprint check
-        # rebuilds the cached client when the freshly loaded config names another cluster, so the
-        # live check reads the cluster the command names.
-        api_client = self._gke.client_for_loaded_config() if self._session_factory is not None else None
+        # rebuilds the cached client when the freshly loaded config names another cluster; the live check
+        # then reads through the cached client and its instance taken as one pair, and only on the recorded
+        # instance (``expected``).
+        if self._session_factory is not None:
+            self._gke.client_for_loaded_config()
+        api_client, instance = self._gke.client_entry()
+        if expected and instance != expected:
+            raise ConnectionUnavailableError(
+                "The cluster this session ran on has been replaced or is not the one bioAF is connected to.",
+                reason="cluster_changed",
+            )
         if api_client is None:
             return self._gke.core_v1(), None
         return client.CoreV1Api(api_client=api_client), None
@@ -486,6 +495,9 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "Terminal instructions are not available in simulated compute mode.", reason="simulated_mode"
             )
         target = self.connection_reference(target)
+        if not target.cluster_instance or not target.pod_uid:
+            # The shared access decision: without the recorded instance and Pod UID nothing is opened.
+            raise ConnectionUnavailableError("bioAF could not confirm this session's workload.", reason="unconfirmed")
 
         backend = exec_access.backend_for_cluster_auth()
 
@@ -506,7 +518,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             default_namespace=DEFAULT_NOTEBOOK_NAMESPACE,
             backend=backend,
             load_config=load,
-            clients=self._connection_clients,
+            clients=lambda: self._connection_clients(target.cluster_instance),
         )
 
     def connection_setup_guide(self) -> str:
@@ -1270,12 +1282,15 @@ class KubernetesNotebookProvider(NotebookProvider):
         core_client, pinned_instance = handle.core, handle.instance
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
         workload = launch_workload(session_spec, namespace).model_copy(update={"cluster_instance": pinned_instance})
+        # A lost create reply is read back and adopted by its labels: an explicit discovery (a verified create
+        # result, on the instance this launch acquired), the only place a launch matches without a UID.
+        discovery = workload.model_copy(update={"strict": False})
         if secret_name:
             await self._create_or_adopt(
                 "secret",
                 secret_name,
                 core_client.read_namespaced_secret,
-                lambda obj: pod_is_owned(obj, workload),
+                lambda obj: pod_is_owned(obj, discovery),
                 core_client.create_namespaced_secret,
                 namespace=namespace,
                 body={
@@ -1294,7 +1309,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "pod",
                 pod_name,
                 core_client.read_namespaced_pod,
-                lambda obj: pod_is_owned(obj, workload),
+                lambda obj: pod_is_owned(obj, discovery),
                 core_client.create_namespaced_pod,
                 namespace=namespace,
                 body=pod_manifest,
@@ -1364,7 +1379,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     "service",
                     service_name,
                     core_client.read_namespaced_service,
-                    lambda obj: service_is_owned(obj, workload),
+                    lambda obj: service_is_owned(obj, discovery),
                     core_client.create_namespaced_service,
                     namespace=namespace,
                     body=service_manifest,
@@ -1506,7 +1521,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             except Exception as exc:
                 return None, getattr(exc, "status", None)
 
-        found: dict = {"cluster_instance": instance, "pod_uid": None, "service_uid": None}
+        found: dict = {"cluster_instance": instance, "pod_name": None, "pod_uid": None, "service_uid": None}
         pod_name = workload.pod_name or notebook_pod_name(workload.session_id)
         pod, pod_status = await asyncio.to_thread(read, core.read_namespaced_pod, pod_name)
         if pod is None and pod_status != 404:
@@ -1515,6 +1530,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             if not _pod_belongs(pod, loose):
                 return OwnedIdentity(state="foreign", **found)
             found["pod_uid"] = pod.metadata.uid
+            found["pod_name"] = pod_name
         if workload.service_name and workload.session_type != "headless":
             svc, svc_status = await asyncio.to_thread(read, core.read_namespaced_service, workload.service_name)
             if svc is None and svc_status != 404:
@@ -1524,6 +1540,47 @@ class KubernetesNotebookProvider(NotebookProvider):
                     return OwnedIdentity(state="foreign", **found)
                 found["service_uid"] = svc.metadata.uid
         return OwnedIdentity(state="bound" if (found["pod_uid"] or found["service_uid"]) else "nothing", **found)
+
+    async def inspect_exposure(self, workload: NotebookWorkload, *, apply: bool) -> ExposureObservation:
+        """Containment (plan 03.5F) of ``workload``'s own Service, on its recorded cluster.
+
+        Read-only unless ``apply``: then a verified public Service (the shared ownership rule, its recorded
+        UID) is changed to ClusterIP, replaced only if unchanged since it was read. Nothing is deleted.
+        """
+        from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS, contain_service, pod_mounts_api_token
+
+        try:
+            handle = await self._acquire(workload.cluster_instance, refresh=False)
+        except NotebookClusterChangedError:
+            return ExposureObservation(exposed=None, detail="the session's cluster was replaced; left unchanged")
+        except Exception as exc:
+            return ExposureObservation(exposed=None, detail=f"cluster unreadable ({type(exc).__name__})")
+        exposed, contained, detail = await asyncio.to_thread(
+            contain_service, handle.core, workload, apply, REQUEST_TIMEOUT_SECONDS
+        )
+        relaunch = await asyncio.to_thread(pod_mounts_api_token, handle.core, workload, REQUEST_TIMEOUT_SECONDS)
+        return ExposureObservation(exposed=exposed, contained=contained, relaunch_needed=relaunch, detail=detail)
+
+    async def proxy_client(self, expected_instance: str, namespace: str, pod_name: str, pod_uid: str):
+        """The API client the gateway proxies one request through: acquired for ``expected_instance`` and
+        checked, through that same client, to still serve the Pod with ``pod_uid`` (running, not ending)."""
+        from app.exceptions import ConnectionUnavailableError
+
+        handle = await self._acquire(expected_instance, api=True)
+        if handle.api_client is None:
+            raise ConnectionUnavailableError("This session's destination cannot be confirmed.", reason="unconfirmed")
+        try:
+            pod = await k8s_call(handle.core.read_namespaced_pod, name=pod_name, namespace=namespace)
+        except Exception as exc:
+            raise ConnectionUnavailableError(
+                "This session's destination cannot be confirmed.", reason="unconfirmed"
+            ) from exc
+        meta = getattr(pod, "metadata", None)
+        if meta is None or meta.uid != pod_uid or getattr(meta, "deletion_timestamp", None):
+            raise ConnectionUnavailableError(
+                "This session's Pod is not the one it was opened for.", reason="unconfirmed"
+            )
+        return handle.api_client
 
     async def live_pod_uid(self, workload: NotebookWorkload) -> str:
         """The UID of the running, not-deleting Pod carrying this workload's ownership labels (plan 03.5A).
@@ -1747,10 +1804,8 @@ class KubernetesNotebookProvider(NotebookProvider):
             ).model_copy(update={"cluster_instance": pinned_instance, "pod_uid": pod_uid})
         if workload is not None:
             # Live ownership before the first command runs in the pod, not only before the delete.
-            ownership, live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)
-            if ownership == "owned" and not workload.pod_uid and live_uid:
-                # Pin every later command and the delete to the Pod checked here, never a replacement.
-                workload = workload.model_copy(update={"pod_uid": live_uid})
+            # Owned only under the recorded UIDs (the workload is strict): nothing is adopted here.
+            ownership, _live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)
             if ownership == "foreign":
                 # release_workload reports the pod blocked and deletes nothing that is not ours.
                 return self._terminated(session_id, [], "", await self.release_session_resources(workload))

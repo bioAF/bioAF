@@ -66,6 +66,8 @@ async def update_compute_session(
 
 
 _UNSET = object()
+# The recorded identity a late launch reply may fill (``identity_fill``) but never replace.
+IDENTITY_KEYS = frozenset({"pod_uid", "service_uid", "cluster_instance"})
 
 
 def _transition_statement(
@@ -80,8 +82,12 @@ def _transition_statement(
     failure_message: str | None,
     lifecycle: dict | None,
     started_at=None,
+    identity_fill: dict | None = None,
 ):
-    """The one conditional UPDATE every lifecycle transition uses (None when nothing to write)."""
+    """The one conditional UPDATE every lifecycle transition uses (None when nothing to write).
+
+    ``identity_fill`` records identity keys (``IDENTITY_KEYS``) only where none is stored at that moment: a
+    late launch reply fills missing proof and never replaces a recorded UID or instance."""
     import json
 
     params: dict = {
@@ -103,6 +109,7 @@ def _transition_statement(
     if failure_reason is not None or failure_message is not None:
         assignments.append("failure_reason = :reason, failure_message = :msg")
         params.update(reason=failure_reason, msg=failure_message)
+    merged = ""
     if lifecycle:
         rest = {k: v for k, v in lifecycle.items() if k != "cleanup"}
         merged = "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) || CAST(:lifecycle AS jsonb)"
@@ -118,6 +125,19 @@ def _transition_statement(
                 "|| CAST(:cleanup AS jsonb))"
             )
             params["cleanup"] = json.dumps(lifecycle["cleanup"])
+    fill = {k: v for k, v in (identity_fill or {}).items() if v}
+    if fill:
+        unknown = set(fill) - IDENTITY_KEYS
+        if unknown:
+            raise ValueError(f"not identity keys: {sorted(unknown)}")
+        merged = merged if lifecycle else "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
+        for key in sorted(fill):
+            merged = (
+                f"({merged}) || (CASE WHEN provider_metadata #>> '{{lifecycle,{key}}}' IS NULL "
+                f"THEN jsonb_build_object('{key}', CAST(:fill_{key} AS text)) ELSE '{{}}'::jsonb END)"
+            )
+            params[f"fill_{key}"] = str(fill[key])
+    if lifecycle or fill:
         assignments.append(
             f"provider_metadata = COALESCE(provider_metadata, '{{}}'::jsonb) || jsonb_build_object('lifecycle', {merged})"
         )
