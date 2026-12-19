@@ -130,7 +130,7 @@ def _proxy_adapter(pod, *, instance="instance-test"):
 @pytest.mark.asyncio
 async def test_the_proxy_reaches_only_the_recorded_pod_on_the_recorded_cluster():
     provider, api_client = _proxy_adapter(_pod(uid="uid-1"))
-    assert await provider.proxy_client("instance-test", "bioaf-notebooks", "bioaf-notebook-41", "uid-1") is api_client
+    assert await provider.proxy_client(W.model_copy(update={"cluster_instance": "instance-test"})) is api_client
 
 
 @pytest.mark.parametrize(
@@ -141,9 +141,11 @@ async def test_the_proxy_reaches_only_the_recorded_pod_on_the_recorded_cluster()
 @pytest.mark.asyncio
 async def test_the_proxy_refuses_a_destination_other_than_the_verified_one(pod, instance):
     """Thirteenth review (finding 5): after authorization the proxy targeted a replacement cluster."""
+    from app.adapters.notebooks.kubernetes import NotebookClusterChangedError
+
     provider, _ = _proxy_adapter(pod, instance=instance)
-    with pytest.raises(Exception):
-        await provider.proxy_client("instance-test", "bioaf-notebooks", "bioaf-notebook-41", "uid-1")
+    with pytest.raises((ConnectionUnavailableError, NotebookClusterChangedError)):
+        await provider.proxy_client(W.model_copy(update={"cluster_instance": "instance-test"}))
 
 
 @pytest.mark.asyncio
@@ -160,3 +162,49 @@ async def test_a_cached_confirmation_never_applies_to_another_recorded_uid():
     second = first.model_copy(update={"pod_uid": "uid-2"})
     assert await confirmations.uid(adapter, second) == "uid-2"  # read again, not the cached uid-1
     assert adapter.live_pod_uid.await_count == 2
+
+
+# -- review of bb8ce971 (finding 6): every proxied request re-applies the shared Pod rule ----------------
+
+
+@pytest.mark.parametrize(
+    "pod",
+    [
+        _pod(labels={**LABELS, "bioaf.io/organization": "9"}),
+        _pod(phase="Failed"),
+        _pod(phase="Succeeded"),
+        _pod(labels={**LABELS, "bioaf.io/user": "6"}),
+        _pod(deleting="2026-11-25T00:00:00Z"),
+    ],
+    ids=["other organization", "failed", "succeeded", "other owner", "ending"],
+)
+@pytest.mark.asyncio
+async def test_the_proxy_destination_must_still_be_the_sessions_running_pod(pod):
+    """A cached confirmation never carries a request to a Pod whose Organization, owner or phase changed."""
+    provider, _ = _proxy_adapter(pod)
+    workload = W.model_copy(update={"cluster_instance": "instance-test"})
+    with pytest.raises(ConnectionUnavailableError):
+        await provider.proxy_client(workload)
+
+
+@pytest.mark.asyncio
+async def test_the_proxy_reaches_the_verified_workloads_pod():
+    provider, api_client = _proxy_adapter(_pod(uid="uid-1"))
+    assert await provider.proxy_client(W.model_copy(update={"cluster_instance": "instance-test"})) is api_client
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_hands_the_transport_the_complete_verified_workload():
+    from unittest.mock import AsyncMock
+
+    from app.notebook_gateway.transport import KubernetesPodProxyTransport
+    from app.services.notebook_access_grant import AccessGrant
+
+    adapter = MagicMock()
+    adapter.proxy_client = AsyncMock(side_effect=ConnectionUnavailableError("no", reason="unconfirmed"))
+    workload = W.model_copy(update={"cluster_instance": "instance-test"})
+    access = SimpleNamespace(cluster_instance="instance-test", pod_uid="uid-1", workload=workload)
+    grant = AccessGrant(5, 3, 41, "uid-1", "bioaf-notebook-41", "bioaf-notebooks")
+    with pytest.raises(ConnectionUnavailableError):
+        await KubernetesPodProxyTransport(lambda: adapter).upstream(grant, "jupyter", access=access)
+    assert adapter.proxy_client.await_args.args == (workload,)

@@ -94,4 +94,5 @@ def notebook_target(nb: NotebookSession) -> ConnectionTarget:
         session_type=nb.session_type,
         cluster_instance=identity[0] if identity else None,
         pod_uid=identity[1] if identity else None,
+        organization_id=nb.organization_id,
     )

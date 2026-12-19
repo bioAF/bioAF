@@ -73,13 +73,18 @@ class KubernetesPodProxyTransport:
         # The client for the destination just verified (``access``: the recorded instance and Pod UID), with
         # the Pod's UID confirmed again through that same client: never a refreshed client for another
         # cluster, nor a replacement Pod under the granted name.
-        if access is None or not access.cluster_instance or not access.pod_uid:
+        workload = getattr(access, "workload", None)
+        if (
+            access is None
+            or workload is None
+            or (workload.namespace, workload.pod_name) != (grant.namespace, grant.pod_name)
+            or workload.pod_uid != grant.pod_uid
+        ):
             from app.exceptions import ConnectionUnavailableError
 
             raise ConnectionUnavailableError("This session's destination cannot be confirmed.", reason="unconfirmed")
-        api_client = await self._adapter_provider().proxy_client(
-            access.cluster_instance, grant.namespace, grant.pod_name, access.pod_uid
-        )
+        # The complete verified workload: the adapter re-applies the shared Pod rule through the client it returns.
+        api_client = await self._adapter_provider().proxy_client(workload)
         config = api_client.configuration
         host = config.host.rstrip("/")
         port = IDE_PORTS[session_type]

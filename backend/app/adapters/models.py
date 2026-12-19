@@ -960,9 +960,11 @@ class ConnectionTarget(BaseModel):
     user_id: int | None = None
     session_type: str | None = None
     # A notebook's recorded identity (the shared access decision): the live check reads only this cluster
-    # instance and accepts only the Pod with this UID.
+    # instance and accepts only the Pod with this UID, under the shared Pod ownership rule (its Organization
+    # label, when present, must be the session's).
     cluster_instance: str | None = None
     pod_uid: str | None = None
+    organization_id: int | None = None
 
 
 class ConnectionDescription(BaseModel):

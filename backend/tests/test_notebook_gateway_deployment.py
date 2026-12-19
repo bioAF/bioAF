@@ -135,14 +135,18 @@ async def test_the_kubernetes_transport_addresses_only_the_granted_pod(tmp_path,
     adapter = SimpleNamespace()
     asked = []
 
-    async def proxy_client(instance, namespace, pod_name, pod_uid):
-        asked.append((instance, namespace, pod_name, pod_uid))
+    async def proxy_client(workload):
+        asked.append((workload.cluster_instance, workload.namespace, workload.pod_name, workload.pod_uid))
         return api_client
 
     adapter.proxy_client = proxy_client
     transport = KubernetesPodProxyTransport(lambda: adapter)
     grant = AccessGrant(5, 3, 41, "uid-1", "bioaf-notebook-41", "bioaf-notebooks")
-    access = SimpleNamespace(cluster_instance="instance-test", pod_uid="uid-1")
+    from app.adapters.notebooks.kubernetes import notebook_workload
+
+    workload = notebook_workload(41, 5, "jupyter", namespace="bioaf-notebooks", pod_name="bioaf-notebook-41")
+    workload = workload.model_copy(update={"cluster_instance": "instance-test", "pod_uid": "uid-1"})
+    access = SimpleNamespace(cluster_instance="instance-test", pod_uid="uid-1", workload=workload)
 
     jupyter = await transport.upstream(grant, "jupyter", access=access)
     rstudio = await transport.upstream(grant, "rstudio", access=access)

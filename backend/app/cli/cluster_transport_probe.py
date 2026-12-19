@@ -66,7 +66,7 @@ class _Provider:
     def __init__(self, api_client):
         self._api_client = api_client
 
-    async def proxy_client(self, expected_instance, namespace, pod_name, pod_uid):
+    async def proxy_client(self, workload):
         return self._api_client
 
 
@@ -137,9 +137,16 @@ async def _upstream(api_client, namespace: str, pod: str, session_type: str):
 
     from app.notebook_gateway.access import SessionAccess
 
-    grant = AccessGrant(user_id=0, organization_id=0, session_id=0, pod_uid="", pod_name=pod, namespace=namespace)
+    from app.adapters.notebooks.kubernetes import notebook_workload
+
+    grant = AccessGrant(user_id=0, organization_id=0, session_id=0, pod_uid="probe", pod_name=pod, namespace=namespace)
     # The designated target stands in for a verified destination (the probe checks transport, not identity).
-    access = SessionAccess(session_type=session_type, ide_secret=None, cluster_instance="probe", pod_uid="probe")
+    workload = notebook_workload(0, 0, session_type, namespace=namespace, pod_name=pod).model_copy(
+        update={"cluster_instance": "probe", "pod_uid": "probe"}
+    )
+    access = SessionAccess(
+        session_type=session_type, ide_secret=None, cluster_instance="probe", pod_uid="probe", workload=workload
+    )
     return await KubernetesPodProxyTransport(lambda: _Provider(api_client)).upstream(grant, session_type, access=access)
 
 

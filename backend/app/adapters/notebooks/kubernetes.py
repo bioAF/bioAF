@@ -167,6 +167,19 @@ def _not_confirmed_release() -> WorkloadRelease:
     return WorkloadRelease(pod=held, service=held)
 
 
+def _running_owned_uid(pod, workload) -> str | None:
+    """The Pod's UID when it is ``workload``'s running Pod under the shared ownership rule (its recorded UID,
+    session, owner, type and Organization labels), not ending; else None. Access grants, their revalidation
+    and every proxied request apply this one check."""
+    from app.adapters.notebooks.lifecycle import pod_is_owned
+
+    meta = getattr(pod, "metadata", None)
+    phase = getattr(getattr(pod, "status", None), "phase", None)
+    if meta is None or not meta.uid or meta.deletion_timestamp or phase != "Running":
+        return None
+    return str(meta.uid) if pod_is_owned(pod, workload) else None
+
+
 def notebook_pod_name(session_id) -> str:
     """The pod name launch gives a session: one ``bioaf-notebook-`` prefix on the bare id."""
     return f"bioaf-notebook-{session_id}"
@@ -1572,22 +1585,23 @@ class KubernetesNotebookProvider(NotebookProvider):
         relaunch = await asyncio.to_thread(pod_mounts_api_token, handle.core, workload, REQUEST_TIMEOUT_SECONDS)
         return ExposureObservation(exposed=exposed, contained=contained, relaunch_needed=relaunch, detail=detail)
 
-    async def proxy_client(self, expected_instance: str, namespace: str, pod_name: str, pod_uid: str):
-        """The API client the gateway proxies one request through: acquired for ``expected_instance`` and
-        checked, through that same client, to still serve the Pod with ``pod_uid`` (running, not ending)."""
+    async def proxy_client(self, workload: NotebookWorkload):
+        """The API client the gateway proxies one request through: acquired for the verified workload's
+        recorded instance and checked, through that same client, to still serve its running Pod under the
+        shared rule (``_running_owned_uid``: recorded UID, owner and Organization labels, Running, not ending)."""
         from app.exceptions import ConnectionUnavailableError
 
-        handle = await self._acquire(expected_instance, api=True)
+        refused = ConnectionUnavailableError("This session's destination cannot be confirmed.", reason="unconfirmed")
+        if not workload.cluster_instance or not workload.pod_uid or not workload.strict:
+            raise refused
+        handle = await self._acquire(workload.cluster_instance, api=True)
         if handle.api_client is None:
-            raise ConnectionUnavailableError("This session's destination cannot be confirmed.", reason="unconfirmed")
+            raise refused
         try:
-            pod = await k8s_call(handle.core.read_namespaced_pod, name=pod_name, namespace=namespace)
+            pod = await k8s_call(handle.core.read_namespaced_pod, name=workload.pod_name, namespace=workload.namespace)
         except Exception as exc:
-            raise ConnectionUnavailableError(
-                "This session's destination cannot be confirmed.", reason="unconfirmed"
-            ) from exc
-        meta = getattr(pod, "metadata", None)
-        if meta is None or meta.uid != pod_uid or getattr(meta, "deletion_timestamp", None):
+            raise refused from exc
+        if _running_owned_uid(pod, workload) != workload.pod_uid:
             raise ConnectionUnavailableError(
                 "This session's Pod is not the one it was opened for.", reason="unconfirmed"
             )
@@ -1599,7 +1613,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         Any other Pod, a read failure or a timeout is ConnectionUnavailableError: no access is granted
         to something bioAF cannot confirm.
         """
-        from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS, _pod_belongs
+        from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS
         from app.exceptions import ConnectionUnavailableError
 
         refused = ConnectionUnavailableError("bioAF could not confirm this session's workload.", reason="unconfirmed")
@@ -1622,17 +1636,10 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "Notebook session %s: Pod read for access failed (%s)", workload.session_id, type(exc).__name__
             )
             raise refused from None
-        meta = getattr(pod, "metadata", None)
-        phase = getattr(getattr(pod, "status", None), "phase", None)
-        if (
-            meta is None
-            or not _pod_belongs(pod, workload)
-            or meta.deletion_timestamp
-            or phase != "Running"
-            or not meta.uid
-        ):
+        uid = _running_owned_uid(pod, workload)
+        if uid is None:
             raise refused
-        return str(meta.uid)
+        return uid
 
     async def labelled_workloads(self) -> dict[int, list[str]]:
         """Session id -> pod and Service names carrying a ``bioaf.io/session`` label (raises on read errors)."""

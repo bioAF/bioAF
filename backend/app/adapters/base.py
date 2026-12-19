@@ -998,9 +998,10 @@ class NotebookProvider(ABC):
         The default manages no Services and reads nothing."""
         return ExposureObservation(exposed=None, detail="not managed by this backend")
 
-    async def proxy_client(self, expected_instance: str, namespace: str, pod_name: str, pod_uid: str):
-        """The client the notebook gateway proxies one request through, for ``expected_instance`` and the Pod
-        with ``pod_uid`` (checked through that client). The default manages no Pods and confirms none."""
+    async def proxy_client(self, workload: NotebookWorkload):
+        """The client the notebook gateway proxies one request through, for the verified ``workload`` (its
+        recorded instance, and its running Pod under the shared ownership rule, checked through that client).
+        The default manages no Pods and confirms none."""
         from app.exceptions import ConnectionUnavailableError
 
         raise ConnectionUnavailableError("This session's destination cannot be confirmed.", reason="unconfirmed")

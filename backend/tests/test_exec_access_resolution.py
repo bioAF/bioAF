@@ -685,3 +685,60 @@ async def test_terminal_instructions_refuse_a_replacement_pod_with_the_same_labe
     with pytest.raises(ConnectionTargetInvalidError) as exc:
         await adapter.describe_connection(NB)
     assert exc.value.reason == "identity_mismatch"
+
+
+# -- review of bb8ce971 (finding 6): the terminal uses the shared Pod ownership rule ------------------
+
+
+EKS_CFG = {"gke_cluster_name": "bioaf-lab-xyz789", "aws_region": "eu-west-2", "aws_account_id": "123456789012"}
+
+
+def _labelled(pod, **labels):
+    pod.metadata.labels = {**pod.metadata.labels, **labels}
+    return pod
+
+
+@pytest.mark.parametrize("backend,cfg", [("gke", GKE), ("eks", EKS_CFG)], ids=["gke", "eks"])
+@pytest.mark.asyncio
+async def test_a_pod_labelled_for_another_organization_gets_no_terminal_instructions(backend, cfg):
+    target = NB.model_copy(update={"organization_id": 3})
+    pod = _labelled(notebook_pod(), **{"bioaf.io/organization": "9"})
+    with pytest.raises(ConnectionTargetInvalidError) as exc:
+        await _resolve(target, FakeK8s(pod=pod), cfg=cfg, backend=backend)
+    assert exc.value.reason == "identity_mismatch"
+
+
+@pytest.mark.parametrize("backend,cfg", [("gke", GKE), ("eks", EKS_CFG)], ids=["gke", "eks"])
+@pytest.mark.asyncio
+async def test_the_sessions_own_organization_label_is_accepted(backend, cfg):
+    target = NB.model_copy(update={"organization_id": 3})
+    pod = _labelled(notebook_pod(), **{"bioaf.io/organization": "3"})
+    d = await _resolve(target, FakeK8s(pod=pod), cfg=cfg, backend=backend)
+    assert d.pod_name == "bioaf-notebook-7"
+
+
+@pytest.mark.asyncio
+async def test_a_notebook_target_without_a_recorded_pod_uid_gets_no_terminal_instructions():
+    with pytest.raises(ConnectionTargetInvalidError) as exc:
+        await _resolve(NB.model_copy(update={"pod_uid": None}), FakeK8s(pod=notebook_pod()))
+    assert exc.value.reason == "identity_mismatch"
+
+
+def test_the_notebook_target_carries_the_sessions_organization():
+    from types import SimpleNamespace
+
+    from app.services.connection_access import notebook_target
+
+    nb = SimpleNamespace(
+        id=7,
+        user_id=3,
+        organization_id=4,
+        session_type="jupyter",
+        status="running",
+        compute_job_ref="bioaf-notebook-7",
+        k8s_pod_name="bioaf-notebook-7",
+        k8s_namespace="bioaf-notebooks",
+        provider_namespace="bioaf-notebooks",
+        provider_metadata={"lifecycle": {"cluster_instance": "i", "pod_uid": "u"}},
+    )
+    assert notebook_target(nb).organization_id == 4

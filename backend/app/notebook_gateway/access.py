@@ -32,6 +32,9 @@ class SessionAccess:
     # with this UID.
     cluster_instance: str | None = None
     pod_uid: str | None = None
+    # The complete verified workload (Organization, owner, type, recorded instance and Pod UID): every proxied
+    # request re-applies the shared Pod rule to it (``NotebookProvider.proxy_client``), cached or not.
+    workload: object | None = None
 
 
 class PodConfirmations:
@@ -99,4 +102,5 @@ async def current_access(factory, adapter, grant: AccessGrant, confirmations: Po
         ide_secret=nb.notebook_access_secret,
         cluster_instance=workload.cluster_instance,
         pod_uid=workload.pod_uid,
+        workload=workload,
     )
