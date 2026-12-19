@@ -227,6 +227,7 @@ class ClusterHandle:
     core: Any = None
     apps: Any = None
     rbac: Any = None
+    batch: Any = None
     api_client: Any = None
 
 
@@ -319,6 +320,7 @@ class GkeConnection:
         core: Callable[[], Any] | None = None,
         apps: Callable[[], Any] | None = None,
         rbac: Callable[[], Any] | None = None,
+        batch: Callable[[], Any] | None = None,
         api: Callable[[], Any] | None = None,
     ) -> ClusterHandle:
         """The one way an operation gets its clients: verified against ``expected`` and consistent.
@@ -353,6 +355,7 @@ class GkeConnection:
                     core=core() if core else None,
                     apps=apps() if apps else None,
                     rbac=rbac() if rbac else None,
+                    batch=batch() if batch else None,
                     api_client=optional(api) if api else None,
                 )
                 after_client, after = self.client_entry()[0], self.client_instance()

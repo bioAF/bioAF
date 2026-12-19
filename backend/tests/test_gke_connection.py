@@ -404,3 +404,79 @@ class TestClientAndFingerprintArePaired:
             with patch.object(conn, "build_out_of_cluster_client", side_effect=self._build_records(conn, built)):
                 client = conn.get_api_client()
         assert conn._cached_cluster_fingerprint[0] == client.built_for == "https://b"
+
+
+class TestAcquireOncePerOperation:
+    """Plan amendment step 2: one acquisition per operation, verified, every client from one cached client."""
+
+    def _conn(self, endpoint="https://a"):
+        conn = _conn()
+        conn._cluster_config = {"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": _CA_B64}
+        conn._entry = (MagicMock(name=f"client-{endpoint}"), (endpoint, _CA_B64))
+        return conn
+
+    @pytest.mark.asyncio
+    async def test_a_rebuild_between_apps_and_core_is_retried_so_both_target_one_cluster(self):
+        conn = self._conn("https://a")
+        swapped = []
+
+        def apps():
+            client = conn._entry[0]
+            if not swapped:  # a concurrent refresh lands between the Apps and Core builds
+                conn._entry = (MagicMock(name="client-b"), ("https://b", _CA_B64))
+                swapped.append(True)
+            return ("apps", client)
+
+        def core():
+            return ("core", conn._entry[0])
+
+        handle = await conn.acquire(None, apps=apps, core=core)
+        assert handle.apps[1] is handle.core[1] is conn._entry[0]
+        assert handle.instance == GkeConnection.instance_of("https://b", _CA_B64)
+
+    @pytest.mark.asyncio
+    async def test_a_client_for_another_instance_is_refused(self):
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
+        conn = self._conn("https://b")
+        with pytest.raises(ClusterTargetMismatch):
+            await conn.acquire(GkeConnection.instance_of("https://a", _CA_B64), refresh=False, core=MagicMock)
+
+    @pytest.mark.asyncio
+    async def test_a_slow_credential_renewal_never_stalls_the_event_loop(self):
+        import asyncio
+        import time
+
+        conn = self._conn("https://a")
+
+        def slow_core():
+            time.sleep(0.4)  # minting a token while another request is served
+            return "core"
+
+        gaps: list[float] = []
+
+        async def heartbeat():
+            last = time.monotonic()
+            for _ in range(8):
+                await asyncio.sleep(0.05)
+                now = time.monotonic()
+                gaps.append(now - last)
+                last = now
+
+        await asyncio.gather(conn.acquire(None, core=slow_core), heartbeat())
+        assert max(gaps) < 0.2, gaps
+
+    @pytest.mark.asyncio
+    async def test_compute_core_and_batch_come_from_one_cluster_across_a_refresh(self):
+        conn = self._conn("https://a")
+        swapped = []
+
+        def batch():
+            client = conn._entry[0]
+            if not swapped:
+                conn._entry = (MagicMock(name="client-b"), ("https://b", _CA_B64))
+                swapped.append(True)
+            return client
+
+        handle = await conn.acquire(None, core=lambda: conn._entry[0], batch=batch)
+        assert handle.core is handle.batch

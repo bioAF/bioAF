@@ -1246,3 +1246,44 @@ async def test_an_access_secret_attached_to_an_unverified_pod_is_never_deleted(
     adapter = _k8s(mode_adapter_factory, monkeypatch, core)
     await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=1))
     assert name in core.secrets
+
+
+# -- plan amendment step 2 ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pod_state", ["running", "failed"], ids=["replacement ready", "replacement failed"])
+async def test_readiness_through_a_client_for_another_cluster_decides_nothing(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, pod_state
+):
+    """Thirteenth review (finding 6): the status read ran on whichever cluster the cached client targeted,
+    so a replacement reported the session running, or failed a healthy one."""
+    from datetime import timedelta
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user)  # starting, bound to instance-test
+    pod = (
+        notebook_pod(ns.id, ns.user_id)
+        if pod_state == "running"
+        else notebook_pod(ns.id, ns.user_id, notebook="terminated", phase="Failed")
+    )
+    original_cluster = FakeCore()  # the session's Pod is not visible yet on its own cluster
+    other_cluster = FakeCore(pods=[pod], services=[notebook_service(ns.id)])
+    adapter = _k8s(mode_adapter_factory, monkeypatch, original_cluster, url="http://9.9.9.9:8888")
+    current = {"core": original_cluster, "instance": "instance-test"}
+
+    async def checked_then_refreshed():
+        seen = current["instance"]  # the service's check passes on the recorded cluster...
+        current.update(core=other_cluster, instance="replacement-instance")  # ...then a refresh lands
+        return seen
+
+    adapter.workload_cluster_instance = checked_then_refreshed
+    adapter._get_k8s_core_client = lambda: current["core"]
+    adapter._gke.client_instance = lambda: current["instance"]
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(minutes=2))
+    row = await _row(factory, ns.id)
+    assert row.status == "starting" and row.access_url is None

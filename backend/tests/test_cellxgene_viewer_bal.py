@@ -251,3 +251,63 @@ async def test_a_lost_create_reply_is_adopted_only_for_this_attempt(adapter):
         pytest.raises(TimeoutError),
     ):
         await adapter.deploy(9, "gs://b/k", "DS", workload=fresh)
+
+
+# -- plan amendment step 2: one acquisition per operation ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_between_apps_and_core_never_splits_a_deploy_across_clusters(adapter):
+    """Thirteenth review (finding 3): the Deployment went to cluster A and its Service to cluster B."""
+    from app.adapters.cellxgene.kubernetes import ViewerClusterChangedError
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    a = (MagicMock(name="apps-a"), MagicMock(name="core-a"))
+    b = (MagicMock(name="apps-b"), MagicMock(name="core-b"))
+    instance_a = GkeConnection.instance_of("https://a", "ca-a")
+    current = {"cluster": a, "instance": instance_a}
+
+    def apps():
+        clients = current["cluster"][0]
+        current.update(cluster=b, instance=GkeConnection.instance_of("https://b", "ca-b"))  # a refresh lands
+        adapter._gke._api_client = MagicMock(name="client-b")
+        return clients
+
+    adapter._get_k8s_apps_client = apps
+    adapter._get_k8s_core_client = lambda: current["cluster"][1]
+    adapter._gke.client_instance = lambda: current["instance"]
+    adapter._namespace_ready = True
+    workload = viewer_workload(9, attempt="a1", organization_id=1).model_copy(update={"cluster_instance": instance_a})
+    with (
+        patch.object(adapter, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
+        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),
+        pytest.raises(ViewerClusterChangedError),
+    ):
+        await adapter.deploy(9, "gs://b/k", "DS", workload=workload)
+    for apps_client, core_client in (a, b):
+        apps_client.create_namespaced_deployment.assert_not_called()
+        core_client.create_namespaced_service.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_reports_the_cluster_its_creates_went_to(adapter):
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    apps, core = MagicMock(), MagicMock()
+    apps.create_namespaced_deployment.return_value = _obj("deployment", "dep-1")
+    core.create_namespaced_service.return_value = _obj("service", "svc-1")
+    adapter._get_k8s_apps_client = lambda: apps
+    adapter._get_k8s_core_client = lambda: core
+    adapter._gke.client_instance = lambda: GkeConnection.instance_of("https://a", "ca-a")
+    adapter._namespace_ready = True
+    storage = MagicMock()
+    storage.staging_image.return_value = "google/cloud-sdk:slim"
+    storage.cli_copy_in.return_value = "gcloud storage cp gs://b/k /data/dataset.h5ad"
+    with (
+        patch.object(adapter, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
+        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),
+        patch("app.adapters.registry.get_storage_adapter", return_value=storage),
+    ):
+        created = await adapter.deploy(9, "gs://b/k", "DS", workload=viewer_workload(9, attempt="a1"))
+    assert created.cluster_instance == GkeConnection.instance_of("https://a", "ca-a")
+    assert (created.deployment_uid, created.service_uid) == ("dep-1", "svc-1")
