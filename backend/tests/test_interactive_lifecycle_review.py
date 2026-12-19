@@ -1402,3 +1402,48 @@ async def test_a_late_launch_reply_fills_missing_identity_without_replacing_reco
     lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
     assert (lifecycle["pod_uid"], lifecycle["service_uid"]) == ("adopted-pod", "reply-svc")
     assert lifecycle["late_launch_until"] is None
+
+
+# -- amendment step 4: one save and release decision ----------------------------------------------
+
+
+async def test_a_release_decided_before_a_save_became_owed_releases_nothing(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Periodic cleanup decided to release only (no save owed); a Stop then recorded an owed save before the
+    delete. The old decision authorizes nothing: the Pod stays for the save."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session,
+        admin_user,
+        status="failed",
+        metadata={
+            "lifecycle": {
+                "reserved_at": "x",
+                "cluster": _window_lifecycle()["cluster"],
+                "cleanup": {"state": "pending"},
+            }
+        },
+    )
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id)], services=[notebook_service(ns.id)])
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    instance = adapter.workload_cluster_instance
+
+    async def then_owed():
+        async with factory() as db:  # meanwhile: a save becomes owed
+            row = await db.get(type(ns), ns.id)
+            lifecycle = {**row.provider_metadata["lifecycle"], "cleanup": {"state": "pending", "save_outputs": True}}
+            row.provider_metadata = {**row.provider_metadata, "lifecycle": lifecycle}
+            await db.commit()
+        return await instance()
+
+    adapter.workload_cluster_instance = then_owed
+    await _pass(factory, adapter, monkeypatch, None)
+    assert core.deletes() == [], core.deletes()
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["save_outputs"] is True

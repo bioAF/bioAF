@@ -488,7 +488,7 @@ class NotebookExecutionService:
                 return None
         try:
             return await NotebookExecutionService._terminate_bound(
-                session, cs, adapter, bound, ran=ran, register=register
+                session, cs, adapter, bound, ran=ran, register=register, claim=claim
             )
         finally:
             if claim is not None:
@@ -497,7 +497,9 @@ class NotebookExecutionService:
                 await release_save_claim(session, cs, claim)
 
     @staticmethod
-    async def _terminate_bound(session: AsyncSession, cs: ComputeSession, adapter, bound, *, ran: bool, register: bool):
+    async def _terminate_bound(
+        session: AsyncSession, cs: ComputeSession, adapter, bound, *, ran: bool, register: bool, claim: str | None
+    ):
         """``_terminate`` once the run's identity is bound (and its save claimed, when it ran)."""
         working_bucket = await NotebookExecutionService._working_bucket(session)
         attempts = int(((_lifecycle(cs).get("cleanup") or {}).get("save_attempts")) or 0)
@@ -517,6 +519,16 @@ class NotebookExecutionService:
             await session.commit()
             confirmed.append(True)
 
+        checks: dict = {}
+        if adapter.manages_workloads is True:
+            from app.services.notebook_lifecycle import release_checks
+
+            # Recorded and released only while this decision holds (its claim, its reference, no newly owed save).
+            guarded, checks["confirm_release"] = release_checks(
+                session, cs, claim=claim, before_release=record_saved if ran else None
+            )
+            if guarded is not None:
+                checks["before_release"] = guarded
         try:
             result = await adapter.terminate_session(
                 str(cs.id),
@@ -530,9 +542,9 @@ class NotebookExecutionService:
                 cluster_instance=_lifecycle(cs).get("cluster_instance"),
                 pod_uid=_lifecycle(cs).get("pod_uid"),
                 ran=ran,
-                before_release=record_saved if ran else None,
                 # The bound identity (recorded instance and UIDs; strict outside a late-launch window).
                 **({"workload": bound} if adapter.manages_workloads is True else {}),
+                **{"before_release": record_saved if ran else None, **checks},
             )
         except Exception as exc:
             logger.warning("Headless session %s was not released now (error_type=%s)", cs.id, type(exc).__name__)

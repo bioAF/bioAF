@@ -161,6 +161,11 @@ _local_sessions: dict[str, dict] = {}
 DEFAULT_NOTEBOOK_NAMESPACE = "bioaf-notebooks"
 
 
+def _not_confirmed_release() -> WorkloadRelease:
+    held = ResourceRelease(state="failed", detail="the caller's decision no longer holds; nothing released")
+    return WorkloadRelease(pod=held, service=held)
+
+
 def notebook_pod_name(session_id) -> str:
     """The pod name launch gives a session: one ``bioaf-notebook-`` prefix on the bare id."""
     return f"bioaf-notebook-{session_id}"
@@ -1714,6 +1719,12 @@ class KubernetesNotebookProvider(NotebookProvider):
         handle = await self._acquire(expected, refresh=refresh)
         return handle.core, handle.instance
 
+    async def _confirmed_release(self, workload: NotebookWorkload, confirm_release) -> WorkloadRelease:
+        """``release_session_resources`` once the caller confirms its decision still holds (when it asks)."""
+        if confirm_release is not None and not await confirm_release():
+            return _not_confirmed_release()
+        return await self.release_session_resources(workload)
+
     async def release_session_resources(self, workload: NotebookWorkload) -> WorkloadRelease:
         """Delete the session's pod and Service, each verified and independently; see lifecycle."""
         from app.adapters.notebooks.lifecycle import release_workload
@@ -1757,8 +1768,12 @@ class KubernetesNotebookProvider(NotebookProvider):
         cluster_instance: str | None = None,
         pod_uid: str | None = None,
         before_release=None,
+        confirm_release=None,
     ) -> dict:
         """Final git commit, sync outputs to GCS, then delete pod and service.
+
+        ``confirm_release`` (the caller's check that its decision still holds: its claim, reference and owed
+        save) is awaited right before anything is deleted; False releases nothing (a fresh decision is due).
 
         ``ran=False`` (the session never became usable) skips the in-pod save steps: there is no
         work to save, and exec into a pod that never started only fails. An interactive session
@@ -1808,7 +1823,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             ownership, _live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)
             if ownership == "foreign":
                 # release_workload reports the pod blocked and deletes nothing that is not ours.
-                return self._terminated(session_id, [], "", await self.release_session_resources(workload))
+                return self._terminated(session_id, [], "", await self._confirmed_release(workload, confirm_release))
             if ownership == "unknown":
                 unread = ResourceRelease(state="failed", detail="pod ownership could not be read")
                 result = self._terminated(session_id, [], "", WorkloadRelease(pod=unread, service=unread))
@@ -2092,6 +2107,9 @@ class KubernetesNotebookProvider(NotebookProvider):
                     result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
                     result["save_failed"] = True
                     return result
+            if confirm_release is not None and not await confirm_release():
+                # The decision this call acted on no longer holds: nothing is deleted, nothing reported saved.
+                return self._terminated(session_id, output_files, gcs_output_prefix, _not_confirmed_release())
             release = await self.release_session_resources(workload)
             result = self._terminated(session_id, output_files, gcs_output_prefix, release)
             # Saved, or nothing left to save: the saves ran and succeeded, the session never

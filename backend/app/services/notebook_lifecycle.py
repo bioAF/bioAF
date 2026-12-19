@@ -423,6 +423,61 @@ async def claim_save(
     return token
 
 
+class DecisionNoLongerHolds(Exception):
+    """Raised into the adapter's ``before_release``: this worker's claim or reference changed; keep the Pod."""
+
+
+async def release_allowed(db: AsyncSession, ns, *, read_ref, claim: str | None) -> bool:
+    """Whether the save-and-release decision taken under ``read_ref`` (and ``claim``) still holds now.
+
+    Read from the stored row at the moment of the check (every competing writer's commit is visible): the
+    same workload reference, and either this worker's claim still held, or, for a release that owes no save,
+    no save owed and none in progress. Anything else needs a fresh decision: nothing is recorded as saved
+    and nothing is deleted.
+    """
+    from sqlalchemy import text
+
+    row = (
+        await db.execute(
+            text(
+                "SELECT compute_job_ref, provider_metadata -> 'lifecycle' FROM compute_sessions "
+                "WHERE id = :id AND organization_id = :org"
+            ),
+            {"id": ns.id, "org": ns.organization_id},
+        )
+    ).one_or_none()
+    if row is None or row[0] != read_ref:
+        return False
+    lifecycle = row[1] or {}
+    held = lifecycle.get("save_claim") or {}
+    if claim is not None:
+        return held.get("token") == claim
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat()
+    in_progress = bool(held.get("token")) and str(held.get("at") or "") >= cutoff
+    return not in_progress and (lifecycle.get("cleanup") or {}).get("save_outputs") is not True
+
+
+def release_checks(db: AsyncSession, ns, *, claim: str | None, before_release=None):
+    """``(before_release, confirm_release)`` for a terminate call decided now under ``claim``.
+
+    The saved files are recorded only while the decision holds (else ``DecisionNoLongerHolds``, so the adapter
+    keeps the Pod and nothing counts as saved), and the adapter confirms again right before any delete."""
+    read_ref = ns.compute_job_ref
+
+    async def confirm_release() -> bool:
+        return await release_allowed(db, ns, read_ref=read_ref, claim=claim)
+
+    guarded = None
+    if before_release is not None:
+
+        async def guarded(files):
+            if not await confirm_release():
+                raise DecisionNoLongerHolds(f"notebook session {ns.id}: its save claim or workload changed")
+            await before_release(files)
+
+    return guarded, confirm_release
+
+
 async def release_save_claim(db: AsyncSession, ns: NotebookSession, token: str) -> None:
     """Clear this save's claim (only its own), in the caller's transaction."""
     from sqlalchemy import text
@@ -622,6 +677,10 @@ async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetim
     workload = await adopt_in_window(db, adapter, ns, verdict.workload, now=now)
     if workload is None:
         await record_cleanup(db, ns, {"state": "pending"})
+        return
+    if not await release_allowed(db, ns, read_ref=ns.compute_job_ref, claim=None):
+        # A save became owed (or started, or the workload changed) since this pass decided: decided afresh later.
+        logger.info("Notebook session %s: its release-only decision no longer holds; not releasing now", ns.id)
         return
     release = await asyncio.wait_for(adapter.release_session_resources(workload), timeout=ITEM_TIMEOUT_SECONDS)
     outcome = release.as_cleanup(now)

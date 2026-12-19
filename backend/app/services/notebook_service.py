@@ -763,6 +763,7 @@ async def terminate_verified(
             ran_flag=ran_flag,
             session_id_arg=session_id_arg,
             before_release=before_release,
+            claim=claim,
         )
     finally:
         if claim is not None:
@@ -782,8 +783,13 @@ async def _terminate_claimed(
     ran_flag: bool,
     session_id_arg: str | None,
     before_release=None,
+    claim: str | None = None,
 ) -> TerminationResult:
-    """terminate_verified once the workload is verified (and its save claimed, when it ran)."""
+    """terminate_verified once the workload is verified (and its save claimed, when it ran).
+
+    On a verified workload the saved files are recorded, and anything deleted, only while this decision still
+    holds (``notebook_lifecycle.release_checks``: the same reference and this worker's claim, or no save owed
+    for a release that owes none)."""
     kwargs: dict = {
         "pod_name": verdict.workload.pod_name if verdict.workload else (ns.compute_job_ref or ""),
         "namespace": verdict.workload.namespace if verdict.workload else (ns.provider_namespace or "bioaf-notebooks"),
@@ -797,13 +803,20 @@ async def _terminate_claimed(
         kwargs["ran"] = ran
     if verdict.workload is not None:
         kwargs["workload"] = verdict.workload  # the verified identity, used as is by the adapter
+    if verdict.kind == "ok":
+        from app.services.notebook_lifecycle import release_checks
+
+        before_release, kwargs["confirm_release"] = release_checks(
+            session, ns, claim=claim, before_release=before_release
+        )
     confirmed: list[bool] = []
     if before_release is not None:
+        record_files = before_release
 
         async def recorded_then_release(files):
             # Reached only after every save step succeeded; once the caller has recorded the files the
             # save is confirmed, whatever happens to the release that follows.
-            await before_release(files)
+            await record_files(files)
             confirmed.append(True)
 
         kwargs["before_release"] = recorded_then_release

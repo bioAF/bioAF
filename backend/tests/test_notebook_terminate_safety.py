@@ -60,7 +60,7 @@ def _shell_output(command: str, exit_code: int) -> str:
     return f"some output\n{EXIT_MARKER}{exit_code}\n" if EXIT_MARKER in command else "some output\n"
 
 
-async def _terminate(adapter, core, *, failing=None, exits_nonzero=None):
+async def _terminate(adapter, core, *, failing=None, exits_nonzero=None, **extra):
     """Stop session 42 (owner 7) with home and output saving.
 
     ``failing`` picks commands whose connection raises; ``exits_nonzero`` picks commands that run
@@ -88,9 +88,9 @@ async def _terminate(adapter, core, *, failing=None, exits_nonzero=None):
             working_bucket="bioaf-working",
             session_type="jupyter",
             user_id=7,
-            ran=True,
             # The recorded identity an action is authorized by (UIDs of the fake cluster's own objects).
             workload=recorded(notebook_workload(42, 7, "jupyter")),
+            **{"ran": True, **extra},
         )
     return result, execs
 
@@ -747,3 +747,82 @@ def test_a_restored_jupyter_home_belongs_to_the_notebook_user():
 def test_the_rstudio_restore_is_unchanged():
     """RStudio runs as root and chowns its own home at startup."""
     assert "chown" not in _home_restore("rstudio")
+
+
+# -- amendment step 4: one save and release decision ----------------------------------------------
+
+
+@pytest.mark.parametrize("ran", [True, False])
+@pytest.mark.asyncio
+async def test_nothing_is_released_once_the_callers_decision_no_longer_holds(adapter, ran):
+    """The adapter asks the caller to confirm its decision right before any delete (saved or not); a decision
+    that no longer holds (claim lost, reference changed, a save newly owed) releases nothing."""
+    core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    asked = []
+
+    async def confirm_release():
+        asked.append(True)
+        return False
+
+    result, _execs = await _terminate(adapter, core, confirm_release=confirm_release, **({} if ran else {"ran": False}))
+    assert asked
+    assert core.deletes() == []
+    assert result["release"]["pod"]["state"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_stop_whose_claim_was_taken_over_records_nothing_and_releases_nothing(
+    session, admin_user, db_engine, monkeypatch
+):
+    """A Stop whose save claim expired and was taken over by another worker never records its files as the
+    results and never deletes: only the current claimant completes."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.adapters.models import ResourceRelease, StoredObject, TerminationResult, WorkloadRelease
+    from app.services.notebook_service import NotebookService
+    from tests.test_notebook_lifecycle_state import _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="running")
+    deleted = []
+
+    async def terminate_session(session_id, **kw):
+        async with factory() as db:  # meanwhile: this claim expired and another worker claimed the save
+            row = await db.get(type(ns), ns.id)
+            lifecycle = {**row.provider_metadata["lifecycle"], "save_claim": {"token": "other", "at": "z"}}
+            row.provider_metadata = {**row.provider_metadata, "lifecycle": lifecycle}
+            await db.commit()
+        files = [{"filename": "a.csv", "gcs_uri": "s3://w/a.csv", "size_bytes": 1}]
+        kept = WorkloadRelease(pod=ResourceRelease(state="failed"), service=ResourceRelease(state="failed"))
+        try:
+            await kw["before_release"](files)
+        except Exception:
+            return TerminationResult(save_failed=True, release=kept)
+        confirm = kw.get("confirm_release")
+        if confirm is not None and not await confirm():
+            return TerminationResult(save_failed=True, release=kept)
+        deleted.append(session_id)
+        out = StoredObject(filename="a.csv", storage_uri="s3://w/a.csv", size_bytes=1)
+        gone = WorkloadRelease(pod=ResourceRelease(state="absent"), service=ResourceRelease(state="absent"))
+        return TerminationResult(saved=True, output_files=[out], release=gone)
+
+    adapter = MagicMock()
+    adapter.manages_workloads = True
+    adapter.terminate_session = terminate_session
+    from tests.support.notebook_identity import INSTANCE
+    from tests.test_notebook_lifecycle_state import CLUSTER
+
+    adapter.workload_cluster = AsyncMock(return_value=CLUSTER)
+    adapter.workload_cluster_instance = AsyncMock(return_value=INSTANCE)
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+
+    adapter.resolve_workload = lambda row: KubernetesNotebookProvider.resolve_workload(MagicMock(is_local=False), row)
+    async with factory() as db:
+        row = await db.get(type(ns), ns.id)
+        await NotebookService.terminate_and_save_outputs(db, row, ran=True, adapter=adapter)
+        await db.commit()
+    assert deleted == []
+    stored = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert not stored.get("outputs_pending")
+    assert stored["cleanup"]["save_outputs"] is True
