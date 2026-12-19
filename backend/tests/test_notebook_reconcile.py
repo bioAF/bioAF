@@ -27,6 +27,7 @@ from app.models.notebook_session import NotebookSession
 from app.settings_contract import ComputeMode
 from tests.support.notebook_identity import bound, on_instance
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
+from tests.support.notebook_contract import NotebookContract
 
 NOW = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
 CLUSTER = "lab-proj/us-east1/bioaf-lab"
@@ -90,7 +91,7 @@ def _release(pod="absent", service="absent"):
     return WorkloadRelease(pod=ResourceRelease(state=pod), service=ResourceRelease(state=service))
 
 
-class FakeAdapter:
+class FakeAdapter(NotebookContract):
     """Notebook adapter double for the pass: scripted status reads and releases, recorded calls."""
 
     def __init__(self, *, status=None, releases=None, cluster=CLUSTER, release_error_for=()):

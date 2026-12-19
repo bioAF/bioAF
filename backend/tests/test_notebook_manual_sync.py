@@ -19,6 +19,7 @@ from app.settings_contract import ComputeMode
 from tests.support.notebook_identity import bound
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 from tests.test_notebook_terminate_safety import _storage
+from tests.support.notebook_contract import NotebookContract
 
 
 @pytest.fixture
@@ -111,7 +112,7 @@ async def _running(session, user, **metadata):
     return ns
 
 
-class _RouteAdapter:
+class _RouteAdapter(NotebookContract):
     manages_workloads = True
 
     def __init__(self, error=None):

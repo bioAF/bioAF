@@ -17,6 +17,7 @@ from app.adapters.models import (
     ContainerObservation,
     ContainerPresence,
     NotebookWorkload,
+    OwnedIdentity,
     WorkloadRelease,
     ConnectionDescription,
     ConnectionTarget,
@@ -981,6 +982,23 @@ class NotebookProvider(ABC):
     async def workload_cluster(self) -> str | None:
         """An identifier for the cluster workloads are created in, recorded with each launch."""
         return None
+
+    async def workload_cluster_instance(self) -> str | None:
+        """The cluster instance (endpoint and CA fingerprint) this backend's client targets now.
+
+        Recorded with each reservation; every later action is refused through a client for another
+        instance. None when this backend manages no cluster workloads, or the instance cannot be read.
+        """
+        return None
+
+    async def read_owned_identity(self, workload: NotebookWorkload) -> OwnedIdentity:
+        """A verified read of the objects under ``workload``'s names on its recorded cluster.
+
+        Discovery only: it never authorizes an action. The application records what it returns through
+        its one identity decision (an open launch window, or the operator's upgrade step) and acts only on
+        recorded identity. The default manages no workloads and reads nothing.
+        """
+        return OwnedIdentity(state="unreadable")
 
     async def release_session_resources(self, workload: NotebookWorkload) -> WorkloadRelease:
         """Delete ``workload``'s resources after verifying they still belong to it."""

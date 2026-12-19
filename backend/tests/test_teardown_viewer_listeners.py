@@ -152,7 +152,8 @@ async def test_a_publish_after_the_final_inventory_creates_nothing(session, admi
     session.add(f)
     await session.commit()
     deploy = AsyncMock(return_value=CellxgeneInstance(publication_id=0, status=ServiceState.STARTING))
-    adapter = type("A", (), {"deploy": deploy})()
+    # The declared CellxgeneProvider surface this path uses (the instance read is part of the contract).
+    adapter = type("A", (), {"deploy": deploy, "workload_cluster_instance": AsyncMock(return_value="instance-a")})()
     with (
         patch.object(svc, "get_cellxgene_adapter", return_value=adapter),
         patch.object(svc, "_dataset_version", AsyncMock(return_value="generation:1")),

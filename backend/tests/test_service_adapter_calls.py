@@ -23,6 +23,7 @@ from app.models.pipeline_run import PipelineRun
 from app.services.notebook_service import NotebookService
 from app.services.pipeline_monitor_service import PipelineMonitorService
 from app.services.pipeline_run_service import PipelineRunService
+from tests.support.notebook_contract import NotebookContract
 
 
 @dataclass
@@ -50,7 +51,7 @@ class RecordingCompute:
 
 
 @dataclass
-class RecordingNotebooks:
+class RecordingNotebooks(NotebookContract):
     terminations: list[dict] = field(default_factory=list)
     result: TerminationResult = field(default_factory=TerminationResult)
     fail: bool = False
@@ -446,7 +447,7 @@ async def test_a_failed_move_keeps_the_outputs_registered_where_they_are(session
 
 
 @dataclass
-class RefusingNotebooks:
+class RefusingNotebooks(NotebookContract):
     error: str
 
     async def launch_session(self, spec):
@@ -473,7 +474,7 @@ async def test_a_refused_launch_leaves_a_failed_session_with_a_reason(session, c
 
 
 @dataclass
-class LaunchingNotebooks:
+class LaunchingNotebooks(NotebookContract):
     status: ServiceState
 
     async def launch_session(self, spec):

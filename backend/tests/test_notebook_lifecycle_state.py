@@ -29,6 +29,7 @@ from app.models.notebook_session import NotebookSession
 from app.settings_contract import ComputeMode
 from tests.support.notebook_identity import bound, on_instance
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service, serve_services_over_http
+from tests.support.notebook_contract import NotebookContract
 
 POD, SVC = "bioaf-notebook-{}", "bioaf-notebook-svc-{}"
 T0 = datetime(2026, 11, 13, 2, 44, 59, tzinfo=timezone.utc)
@@ -253,7 +254,7 @@ async def test_a_failed_or_expired_launch_is_released(
 # -- launch reservation and stop ------------------------------------------------------------------
 
 
-class _Adapter:
+class _Adapter(NotebookContract):
     """Notebook adapter double: records what the database held when each provider call started."""
 
     def __init__(self, factory, *, launch_error=None, release=None):

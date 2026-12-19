@@ -859,10 +859,7 @@ async def record_release(session: AsyncSession, ns: NotebookSession, result: Ter
 
 async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession) -> bool:
     """Record and commit the workload this launch will create; False when the backend names none."""
-    reserve = getattr(adapter, "reserve_workload", None)
-    workload = (
-        reserve(ns.id, ns.user_id, ns.session_type, organization_id=ns.organization_id) if callable(reserve) else None
-    )
+    workload = adapter.reserve_workload(ns.id, ns.user_id, ns.session_type, organization_id=ns.organization_id)
     if workload is None:
         return False
     cluster = await adapter.workload_cluster()
@@ -874,8 +871,7 @@ async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession)
             "Ask an administrator to check the compute stack."
         )
     # The instance behind the name (endpoint and CA): a same-name replacement keeps ``cluster``.
-    instance_of = getattr(adapter, "workload_cluster_instance", None)
-    instance = await instance_of() if callable(instance_of) else None
+    instance = await adapter.workload_cluster_instance()
     # ``instance_lookup``: this reservation tried to record its cluster instance (absence without one is
     # then never conclusive; see notebook_lifecycle.bind_identity).
     from app.services.notebook_lifecycle import LATE_LAUNCH_WINDOW

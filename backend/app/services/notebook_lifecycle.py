@@ -194,7 +194,7 @@ async def bind_identity(adapter, lifecycle: dict, workload, now: datetime | None
     recorded is not adopted by its labels, except inside an open late-launch window, where the launch's
     own objects may still appear on the recorded instance.
     """
-    if getattr(adapter, "manages_workloads", False) is not True:
+    if adapter.manages_workloads is not True:
         return "ok", workload, ""
     recorded = lifecycle.get("cluster_instance")
     if not recorded:
@@ -205,7 +205,7 @@ async def bind_identity(adapter, lifecycle: dict, workload, now: datetime | None
             update={
                 "cluster_instance": recorded,
                 "pod_uid": lifecycle.get("pod_uid") or workload.pod_uid,
-                "service_uid": lifecycle.get("service_uid") or getattr(workload, "service_uid", None),
+                "service_uid": lifecycle.get("service_uid") or workload.service_uid,
                 "strict": not late_launch_open(lifecycle, now),
             }
         ),
@@ -233,7 +233,7 @@ async def verify_workload(adapter, ns: NotebookSession, *, now: datetime | None 
     a cluster that cannot be confirmed right now defers it.
     """
     now = now or datetime.now(timezone.utc)
-    if getattr(adapter, "manages_workloads", False) is not True or ns.session_type not in INTERACTIVE_SESSION_TYPES:
+    if adapter.manages_workloads is not True or ns.session_type not in INTERACTIVE_SESSION_TYPES:
         return Verdict("unmanaged")
     workload, why = adapter.resolve_workload(ns)
     if workload is None:
@@ -268,14 +268,13 @@ async def verify_workload(adapter, ns: NotebookSession, *, now: datetime | None 
                 },
             )
     recorded_instance = lifecycle.get("cluster_instance")
-    instance_of = getattr(adapter, "workload_cluster_instance", None)
     state, bound, why = await bind_identity(adapter, lifecycle, workload, now)
     if state != "ok":
         logger.warning("Notebook session %s: %s; not acting automatically", ns.id, why)
         return Verdict("blocked", cleanup={"state": "blocked", "detail": why, "updated_at": now.isoformat()})
     workload = bound
-    if recorded_instance and callable(instance_of):
-        current_instance = await instance_of()
+    if recorded_instance:
+        current_instance = await adapter.workload_cluster_instance()
         if current_instance is None:
             logger.warning("Notebook session %s: cluster instance unavailable; acting on it later", ns.id)
             return Verdict("deferred", cleanup={"state": "pending", "updated_at": now.isoformat()})
@@ -462,7 +461,7 @@ async def adopt_in_window(db: AsyncSession, adapter, ns, workload):
     under the names that is not the session's, returns None: the caller does nothing now (retried later).
     Outside a window (a strict workload) it is returned unchanged.
     """
-    if getattr(workload, "strict", True) or not callable(getattr(adapter, "read_owned_identity", None)):
+    if workload.strict:
         return workload
     found = await adapter.read_owned_identity(workload)
     if found.state not in ("bound", "nothing"):
@@ -700,7 +699,7 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
     from sqlalchemy import or_
 
     findings: list[BindingFinding] = []
-    if getattr(adapter, "manages_workloads", False) is not True:
+    if adapter.manages_workloads is not True:
         return findings
     kinds = (*INTERACTIVE_SESSION_TYPES, "headless")
     rows = (

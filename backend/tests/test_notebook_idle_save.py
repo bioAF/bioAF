@@ -17,9 +17,10 @@ from sqlalchemy import select
 
 from app.adapters.models import ServiceState, StoredObject, TerminationResult
 from app.models.notebook_session import NotebookSession
+from tests.support.notebook_contract import NotebookContract
 
 
-class _Adapter:
+class _Adapter(NotebookContract):
     """Records the terminate call; reports one saved output."""
 
     manages_workloads = False

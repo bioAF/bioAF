@@ -525,7 +525,7 @@ class NotebookExecutionService:
                 ran=ran,
                 before_release=record_saved if ran else None,
                 # The bound identity (recorded instance and UIDs; strict outside a late-launch window).
-                **({"workload": bound} if getattr(adapter, "manages_workloads", False) is True else {}),
+                **({"workload": bound} if adapter.manages_workloads is True else {}),
             )
         except Exception as exc:
             logger.warning("Headless session %s was not released now (error_type=%s)", cs.id, type(exc).__name__)
@@ -857,12 +857,7 @@ def _lifecycle_set(cs: ComputeSession, key: str, value) -> None:
 
 
 async def _cluster_instance(adapter) -> str | None:
-    """The cluster instance the adapter's client targets, when the adapter can tell (None otherwise)."""
-    import inspect
-
-    read = getattr(type(adapter), "workload_cluster_instance", None)
-    if read is None or not inspect.iscoroutinefunction(read):
-        return None
+    """The cluster instance the adapter's client targets (``NotebookProvider.workload_cluster_instance``)."""
     try:
         value = await adapter.workload_cluster_instance()
     except Exception:

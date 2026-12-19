@@ -20,9 +20,10 @@ from app.adapters.models import NotebookWorkload, ServiceState, TerminationResul
 from app.models.notebook_session import NotebookSession
 from app.services.notebook_service import terminate_verified
 from tests.support.notebook_identity import bound
+from tests.support.notebook_contract import NotebookContract
 
 
-class _SlowAdapter:
+class _SlowAdapter(NotebookContract):
     manages_workloads = True
 
     def __init__(self):

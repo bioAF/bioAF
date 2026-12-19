@@ -19,6 +19,7 @@ from app.services.notebook_service import NotebookService
 from app.services.session_output_service import SessionOutputService
 from tests.support.notebook_identity import bound
 from tests.support.object_store import recording_store
+from tests.support.notebook_contract import NotebookContract
 
 pytestmark = pytest.mark.asyncio
 
@@ -117,7 +118,7 @@ async def test_a_partial_move_keeps_the_working_prefix_until_every_file_has_move
     assert count == 2  # registered once each, across the retry
 
 
-class _SavingAdapter:
+class _SavingAdapter(NotebookContract):
     """Saves (or fails to), then calls the caller's ``before_release`` with the saved files."""
 
     manages_workloads = False
@@ -237,7 +238,7 @@ async def test_a_later_confirmed_save_refreshes_a_registered_file_at_the_same_pa
     assert row.size_bytes == 999
 
 
-class _LostReleaseReplyAdapter:
+class _LostReleaseReplyAdapter(NotebookContract):
     """A confirmed save whose inventory is recorded, then the release reply is lost."""
 
     manages_workloads = True

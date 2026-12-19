@@ -132,12 +132,11 @@ class CellxgeneService:
 
         adapter = get_cellxgene_adapter()
         now = _now()
-        instance_of = getattr(adapter, "workload_cluster_instance", None)
         record = CellxgeneViewerWorkload(
             organization_id=org_id,
             publication_id=pub.id,
             attempt=uuid.uuid4().hex[:16],
-            cluster_instance=await instance_of() if callable(instance_of) else None,
+            cluster_instance=await adapter.workload_cluster_instance(),
             namespace="bioaf-cellxgene",
             deployment_name=f"cellxgene-{pub.id}",
             service_name=f"cellxgene-{pub.id}",
@@ -717,8 +716,7 @@ async def release_viewer_listeners(
     factory = session_factory or database.async_session_factory
     adapter = get_cellxgene_adapter()
     await close_viewer_creation(factory)
-    instance_of = getattr(adapter, "workload_cluster_instance", None)
-    current_instance = await instance_of() if callable(instance_of) else None
+    current_instance = await adapter.workload_cluster_instance()
     deadline = time.monotonic() + deadline_seconds
     released: set[str] = set()
     while True:
