@@ -590,14 +590,32 @@ class BucketAdminMetrics(BaseModel):
 
 
 class SessionInfo(BaseModel):
-    """Returned from launch_session: how to reach a freshly-launched session."""
+    """Returned from launch_session: how to reach a freshly-launched session, and what was created.
+
+    The workload fields are the launch's verified create result: the names, the UIDs the API server
+    returned, and the cluster instance the creates went through. Application identity decisions read
+    these, never ``provider_details``.
+    """
 
     session_id: str
     status: ServiceState
     access_url: str | None = None
     session_type: str | None = None
     created_at: str | None = None
+    pod_name: str | None = None
+    namespace: str | None = None
+    pod_uid: str | None = None
+    service_uid: str | None = None
+    cluster_instance: str | None = None
+    home_prefix: str | None = None
     provider_details: dict = Field(default_factory=dict)
+
+
+# What a status read established about the session's own Pod: ``owned`` (the verified Pod answered),
+# ``absent`` (a 404 from the recorded cluster), ``foreign`` (something else holds the name),
+# ``cluster_changed`` / ``cluster_unknown`` (the client is not, or cannot be shown to be, on the recorded
+# cluster), ``unbound`` (no recorded identity to read it by). Only ``owned`` and ``absent`` prove anything.
+PodState = Literal["owned", "absent", "foreign", "cluster_changed", "cluster_unknown", "unbound"]
 
 
 class SessionStatus(BaseModel):
@@ -608,7 +626,27 @@ class SessionStatus(BaseModel):
     access_url: str | None = None
     session_type: str | None = None
     user_id: str | None = None
+    pod_state: PodState | None = None
+    pod_name: str | None = None
+    pod_uid: str | None = None
+    # A reserved workload not created yet (the launch request may still be creating it).
+    workload_missing: bool = False
+    failure_message: str | None = None
     provider_details: dict = Field(default_factory=dict)
+
+
+class OwnedIdentity(BaseModel):
+    """What a verified read of a record's names found on its cluster (``read_owned_identity``).
+
+    ``bound``: objects that carry the session's identity, with their UIDs (a UID already recorded must
+    match). ``nothing``: none of them exists on the read cluster. ``foreign``: something under the names
+    is not the session's. ``unreadable``: the cluster could not be read, or is not the recorded one.
+    """
+
+    state: Literal["bound", "nothing", "foreign", "unreadable"]
+    cluster_instance: str | None = None
+    pod_uid: str | None = None
+    service_uid: str | None = None
 
 
 class NotebookWorkload(BaseModel):
@@ -713,6 +751,16 @@ class TerminationResult(BaseModel):
     output_files: list[StoredObject] = Field(default_factory=list)
     output_prefix: str = ""
     provider_details: dict = Field(default_factory=dict)
+    # Notebook termination evidence (application decisions read these, never provider_details):
+    # ``saved``: every owed save step succeeded (or none was owed, or the Pod was already gone);
+    # ``save_failed``: a save step failed and the Pod was kept; ``release``: what was released;
+    # ``pod_gone_before_save``: the Pod was absent before an owed save; ``home_recovery_prefix``: the home
+    # was saved beside the user's home (its restore was never confirmed).
+    saved: bool = False
+    save_failed: bool = False
+    release: WorkloadRelease | None = None
+    pod_gone_before_save: bool = False
+    home_recovery_prefix: str | None = None
     # None when the resource was saved (if a save was owed) and its deletion confirmed. Otherwise
     # the bounded reason the resource was kept: "save_failed" (running, files not saved),
     # "delete_unconfirmed" (files saved, deletion not confirmed) or "state_unknown".
@@ -816,6 +864,10 @@ class CellxgeneInstance(BaseModel):
     publication_id: int
     status: ServiceState
     access_url: str | None = None
+    # The verified create result: the UIDs the API server returned and the cluster instance they are on.
+    deployment_uid: str | None = None
+    service_uid: str | None = None
+    cluster_instance: str | None = None
     provider_details: dict = Field(default_factory=dict)
 
 

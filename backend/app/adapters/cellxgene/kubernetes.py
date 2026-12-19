@@ -427,16 +427,20 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         )
         logger.info("Created cellxgene service %s in %s", workload.service_name, namespace)
 
+        instance = self._gke.client_instance()
         return CellxgeneInstance(
             publication_id=publication_id,
             status=ServiceState.STARTING,
             access_url=None,
+            deployment_uid=_uid(created),
+            service_uid=_uid(created_service),
+            cluster_instance=instance,
             provider_details={
                 "pod_name": name,
                 "namespace": namespace,
                 "deployment_uid": _uid(created),
                 "service_uid": _uid(created_service),
-                "cluster_instance": self._gke.client_instance(),
+                "cluster_instance": instance,
             },
         )
 

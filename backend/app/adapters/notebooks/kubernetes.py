@@ -43,6 +43,7 @@ from app.adapters.models import (
     ConnectionDescription,
     ConnectionTarget,
     NotebookWorkload,
+    OwnedIdentity,
     ResourceRelease,
     SessionInfo,
     SessionStatus,
@@ -82,24 +83,44 @@ _SESSION_INFO_KEYS = {"session_id", "status", "access_url", "session_type", "cre
 _SESSION_STATUS_KEYS = {"session_id", "status", "access_url", "session_type", "user_id"}
 
 
+def _text(value) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _session_info_from_dict(d: dict) -> SessionInfo:
+    """The adapter's internal launch result as the normalized model (typed create result included)."""
     return SessionInfo(
         session_id=str(d.get("session_id", "")),
         status=to_service_state(d.get("status")),
         access_url=d.get("access_url"),
         session_type=d.get("session_type"),
         created_at=d.get("created_at"),
+        pod_name=_text(d.get("pod_name")),
+        namespace=_text(d.get("namespace")),
+        pod_uid=_text(d.get("pod_uid")),
+        service_uid=_text(d.get("service_uid")),
+        cluster_instance=_text(d.get("cluster_instance")),
+        home_prefix=_text(d.get("gcs_home_prefix")),
         provider_details={k: v for k, v in d.items() if k not in _SESSION_INFO_KEYS},
     )
 
 
 def _session_status_from_dict(d: dict) -> SessionStatus:
+    """The adapter's internal status read as the normalized model (what it proved about the Pod included)."""
+    pod_state = d.get("pod_state")
     return SessionStatus(
         session_id=str(d.get("session_id", "")),
         status=to_service_state(d.get("status")),
         access_url=d.get("access_url"),
         session_type=d.get("session_type"),
         user_id=d.get("user_id"),
+        pod_state=pod_state
+        if pod_state in ("owned", "absent", "foreign", "cluster_changed", "cluster_unknown")
+        else None,
+        pod_name=_text(d.get("pod_name")),
+        pod_uid=_text(d.get("pod_uid")),
+        workload_missing=bool(d.get("workload_missing")),
+        failure_message=_text(d.get("message")),
         provider_details={k: v for k, v in d.items() if k not in _SESSION_STATUS_KEYS},
     )
 
@@ -112,6 +133,12 @@ def _session_termination_from_dict(d: dict) -> TerminationResult:
             for o in d.get("output_files", [])
         ],
         output_prefix=d.get("gcs_output_prefix", ""),
+        saved=bool(d.get("saved")),
+        save_failed=bool(d.get("save_failed")),
+        release=WorkloadRelease.model_validate(d["release"]) if d.get("release") else None,
+        pod_gone_before_save=bool(d.get("pod_gone_before_save")),
+        home_recovery_prefix=_text(d.get("home_recovery_prefix")),
+        # Diagnostics and compatibility only; decisions read the typed fields above.
         provider_details={
             "session_id": d.get("session_id"),
             "stopped_at": d.get("stopped_at"),
@@ -1440,7 +1467,7 @@ class KubernetesNotebookProvider(NotebookProvider):
     def recorded_workload(self, ns) -> NotebookWorkload | None:
         return self.resolve_workload(ns)[0]
 
-    async def read_owned_identity(self, workload: NotebookWorkload) -> dict:
+    async def read_owned_identity(self, workload: NotebookWorkload) -> OwnedIdentity:
         """The current cluster instance and the UIDs of the live objects under a record's names that are its own.
 
         Used only where identity may be taken from what exists: the operator's upgrade step (on their
@@ -1454,14 +1481,14 @@ class KubernetesNotebookProvider(NotebookProvider):
         from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS, _pod_belongs, service_is_owned
 
         if self.is_local:
-            return {"state": "unreadable"}
+            return OwnedIdentity(state="unreadable")
         try:
             await self._get_api_client_async()
             core, instance = await k8s_call(self._pinned_core_client)
         except Exception:
-            return {"state": "unreadable"}
+            return OwnedIdentity(state="unreadable")
         if not instance:
-            return {"state": "unreadable"}
+            return OwnedIdentity(state="unreadable")
         # Recorded UIDs are kept: only what was never recorded may be read from the cluster.
         loose = workload.model_copy(update={"strict": False})
 
@@ -1475,20 +1502,20 @@ class KubernetesNotebookProvider(NotebookProvider):
         pod_name = workload.pod_name or notebook_pod_name(workload.session_id)
         pod, pod_status = await asyncio.to_thread(read, core.read_namespaced_pod, pod_name)
         if pod is None and pod_status != 404:
-            return {"state": "unreadable"}
+            return OwnedIdentity(state="unreadable")
         if pod is not None:
             if not _pod_belongs(pod, loose):
-                return {"state": "foreign", **found}
+                return OwnedIdentity(state="foreign", **found)
             found["pod_uid"] = pod.metadata.uid
         if workload.service_name and workload.session_type != "headless":
             svc, svc_status = await asyncio.to_thread(read, core.read_namespaced_service, workload.service_name)
             if svc is None and svc_status != 404:
-                return {"state": "unreadable"}
+                return OwnedIdentity(state="unreadable")
             if svc is not None:
                 if not service_is_owned(svc, loose):
-                    return {"state": "foreign", **found}
+                    return OwnedIdentity(state="foreign", **found)
                 found["service_uid"] = svc.metadata.uid
-        return {"state": "bound" if (found["pod_uid"] or found["service_uid"]) else "nothing", **found}
+        return OwnedIdentity(state="bound" if (found["pod_uid"] or found["service_uid"]) else "nothing", **found)
 
     async def live_pod_uid(self, workload: NotebookWorkload) -> str:
         """The UID of the running, not-deleting Pod carrying this workload's ownership labels (plan 03.5A).
@@ -1617,13 +1644,19 @@ class KubernetesNotebookProvider(NotebookProvider):
         The instance is read before and after the client is built; a refresh in between is retried, so the
         pair always describes one cluster: every create goes through this client, and its instance is the
         one recorded."""
+        if self._gke.client_entry()[0] is None:
+            try:
+                self._gke.get_api_client()  # build the cached client first, so the readings below agree at once
+            except Exception:
+                pass  # the core client getter below reports it (or supplies its own client)
         for _attempt in range(3):
-            # Under the connection's client lock (re-entrant): no rebuild can land between these reads.
-            with self._gke._client_lock:
-                before = self._gke.client_instance()
-                core = self._get_k8s_core_client()
-                if self._gke.client_instance() == before:
-                    return core, before
+            before_client, before = self._gke.client_entry()[0], self._gke.client_instance()
+            core = self._get_k8s_core_client()
+            after_client, after = self._gke.client_entry()[0], self._gke.client_instance()
+            # The same cached client and instance on both sides: no rebuild fell inside, so the core client
+            # wraps that client and ``before`` is its cluster. Any rebuild in between changes one of them.
+            if after_client is before_client and after == before:
+                return core, before
         raise NotebookClusterChangedError(
             "The cluster client changed repeatedly while bioAF prepared this action, so nothing was done. Try again."
         )

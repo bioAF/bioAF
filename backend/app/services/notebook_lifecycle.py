@@ -459,15 +459,13 @@ async def adopt_in_window(db: AsyncSession, adapter, ns, workload):
     if getattr(workload, "strict", True) or not callable(getattr(adapter, "read_owned_identity", None)):
         return workload
     found = await adapter.read_owned_identity(workload)
-    if found.get("state") not in ("bound", "nothing"):
-        logger.warning(
-            "Notebook session %s: its launch's objects could not be verified now (%s)", ns.id, found.get("state")
-        )
+    if found.state not in ("bound", "nothing"):
+        logger.warning("Notebook session %s: its launch's objects could not be verified now (%s)", ns.id, found.state)
         return None
     for key in ("pod_uid", "service_uid"):
-        if found.get(key) and not getattr(workload, key, None):
+        if getattr(found, key) and not getattr(workload, key, None):
             await _merge_lifecycle_where(
-                db, ns, {key: found[key]}, f"provider_metadata #>> '{{lifecycle,{key}}}' IS NULL"
+                db, ns, {key: getattr(found, key)}, f"provider_metadata #>> '{{lifecycle,{key}}}' IS NULL"
             )
     await db.commit()  # durable before any command or delete (a crash after acting leaves it recorded)
     await db.refresh(ns, ["provider_metadata"])
@@ -731,15 +729,15 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
                 findings.append(BindingFinding(ns.id, ns.session_type, "foreign", why or "no verifiable identity"))
                 continue
         found = await adapter.read_owned_identity(workload)
-        state = found.get("state")
+        state = found.state
         if state not in ("bound", "nothing"):
             findings.append(BindingFinding(ns.id, ns.session_type, state or "unreadable"))
             continue
         binding = {
-            "cluster_instance": found["cluster_instance"],
+            "cluster_instance": found.cluster_instance,
             "identity_bound": {"by": "upgrade", "at": datetime.now(timezone.utc).isoformat()},
-            **({"pod_uid": found["pod_uid"]} if found.get("pod_uid") else {}),
-            **({"service_uid": found["service_uid"]} if found.get("service_uid") else {}),
+            **({"pod_uid": found.pod_uid} if found.pod_uid else {}),
+            **({"service_uid": found.service_uid} if found.service_uid else {}),
         }
         if apply and not await _bind_once(db, ns, binding):
             # Bound (or launched) by something else since this step read it: the newer identity stands.
