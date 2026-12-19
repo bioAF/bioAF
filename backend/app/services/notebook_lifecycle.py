@@ -413,6 +413,54 @@ async def record_cleanup(db: AsyncSession, ns: NotebookSession, cleanup: dict) -
     await db.refresh(ns, ["provider_metadata"])
 
 
+async def _merge_lifecycle_where(db: AsyncSession, ns, patch: dict, condition: str, params: dict | None = None) -> bool:
+    """Merge ``patch`` into ``lifecycle`` in one conditional statement on the current row; True if it applied.
+
+    Decisions that depend on what is stored are made by the statement itself, never from a copy read
+    earlier (another worker may have changed the row meanwhile)."""
+    import json
+
+    from sqlalchemy import text
+
+    await db.flush()
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+            "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+            "|| CAST(:patch AS jsonb)) WHERE id = :id AND organization_id = :org AND (" + condition + ")"
+        ),
+        {"patch": json.dumps(patch), "id": ns.id, "org": ns.organization_id, **(params or {})},
+    )
+    return bool(result.rowcount)
+
+
+async def adopt_in_window(db: AsyncSession, adapter, ns, workload):
+    """Inside an open launch window: record the UIDs of the launch's own objects before anything acts on them.
+
+    Each UID is persisted only if none is recorded yet (the statement decides), so a retry, or anything
+    that appears later under the same names, is checked against exactly what was adopted. Outside the
+    window, or when nothing new can be read, the workload is returned unchanged."""
+    if getattr(workload, "strict", True) or not callable(getattr(adapter, "read_owned_identity", None)):
+        return workload
+    found = await adapter.read_owned_identity(workload)
+    if found.get("state") not in ("bound", "nothing"):
+        return workload
+    updates = {}
+    for key in ("pod_uid", "service_uid"):
+        if found.get(key) and not getattr(workload, key, None):
+            if await _merge_lifecycle_where(
+                db, ns, {key: found[key]}, f"provider_metadata #>> '{{lifecycle,{key}}}' IS NULL"
+            ):
+                updates[key] = found[key]
+    if updates:
+        await db.refresh(ns, ["provider_metadata"])
+        lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
+        workload = workload.model_copy(
+            update={"pod_uid": lifecycle.get("pod_uid"), "service_uid": lifecycle.get("service_uid")}
+        )
+    return workload
+
+
 async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetime) -> None:
     """Release a finished session's resources, verified, and record the outcome."""
     adapter = get_notebook_adapter()
@@ -432,7 +480,8 @@ async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetim
         if verdict.kind == "blocked":
             await record_cleanup(db, ns, verdict.cleanup or {})
         return
-    release = await asyncio.wait_for(adapter.release_session_resources(verdict.workload), timeout=ITEM_TIMEOUT_SECONDS)
+    workload = await adopt_in_window(db, adapter, ns, verdict.workload)
+    release = await asyncio.wait_for(adapter.release_session_resources(workload), timeout=ITEM_TIMEOUT_SECONDS)
     outcome = release.as_cleanup(now)
     lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
     if outcome.get("state") == "complete" and late_launch_open(lifecycle, now):
@@ -619,15 +668,13 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
 
     Every interactive session and headless run whose resources may still exist (not finished, or finished
     with cleanup not complete) and that has no recorded cluster instance is read on the current cluster
-    (``bind_at_upgrade``): its instance, and the UIDs of the objects under its names that carry its
+    (``read_owned_identity``): its instance, and the UIDs of the objects under its names that carry its
     identity, are recorded (``lifecycle.identity_bound``). Something under its names that is not its own,
     or an unreadable cluster, records nothing: the record stays ``blocked`` for an operator. Run only on
     the operator's confirmation that the cluster was not replaced since these records were made
     (``apply``); without it, nothing is written and the findings are reported.
     """
     from sqlalchemy import or_
-
-    from app.adapters.session_status import transition_in
 
     findings: list[BindingFinding] = []
     if getattr(adapter, "manages_workloads", False) is not True:
@@ -664,7 +711,7 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
             if workload is None:
                 findings.append(BindingFinding(ns.id, ns.session_type, "foreign", why or "no verifiable identity"))
                 continue
-        found = await adapter.bind_at_upgrade(workload)
+        found = await adapter.read_owned_identity(workload)
         state = found.get("state")
         if state not in ("bound", "nothing"):
             findings.append(BindingFinding(ns.id, ns.session_type, state or "unreadable"))
@@ -675,20 +722,36 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
             **({"pod_uid": found["pod_uid"]} if found.get("pod_uid") else {}),
             **({"service_uid": found["service_uid"]} if found.get("service_uid") else {}),
         }
-        cleanup = dict(((ns.provider_metadata or {}).get("lifecycle") or {}).get("cleanup") or {})
-        if cleanup.get("state") == "blocked" and cleanup.get("detail") == IDENTITY_STEP_DETAIL:
-            # Blocked only for want of this identity: the periodic pass resumes it (an owed save stays owed).
-            binding["cleanup"] = {**cleanup, "state": "pending", "detail": None}
-        if apply:
-            await transition_in(
-                db,
-                organization_id=ns.organization_id,
-                session_id=ns.id,
-                expected_statuses=None,
-                expected_job_ref=ns.compute_job_ref,
-                lifecycle=binding,
-            )
+        if apply and not await _bind_once(db, ns, binding):
+            # Bound (or launched) by something else since this step read it: the newer identity stands.
+            findings.append(BindingFinding(ns.id, ns.session_type, "changed", "its identity was recorded meanwhile"))
+            continue
         findings.append(BindingFinding(ns.id, ns.session_type, state))
     if apply:
         await db.commit()
     return findings
+
+
+async def _bind_once(db: AsyncSession, ns, binding: dict) -> bool:
+    """Record an upgrade binding only while no instance is recorded, in one statement; reopen a cleanup that
+    is blocked only for want of identity, as stored at that moment (a Stop meanwhile included)."""
+    import json
+
+    from sqlalchemy import text
+
+    await db.flush()
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+            "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+            "|| CAST(:binding AS jsonb) "
+            "|| CASE WHEN provider_metadata #>> '{lifecycle,cleanup,state}' = 'blocked' "
+            "AND provider_metadata #>> '{lifecycle,cleanup,detail}' = :detail "
+            "THEN jsonb_build_object('cleanup', (provider_metadata #> '{lifecycle,cleanup}') "
+            '|| \'{"state": "pending", "detail": null}\'::jsonb) ELSE \'{}\'::jsonb END) '
+            "WHERE id = :id AND organization_id = :org "
+            "AND provider_metadata #>> '{lifecycle,cluster_instance}' IS NULL"
+        ),
+        {"binding": json.dumps(binding), "detail": IDENTITY_STEP_DETAIL, "id": ns.id, "org": ns.organization_id},
+    )
+    return bool(result.rowcount)

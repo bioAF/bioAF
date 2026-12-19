@@ -346,6 +346,8 @@ class NotebookExecutionService:
         details = status.provider_details or {}
         pod_state, adopted, adopted_uid = details.get("pod_state"), details.get("pod_name"), details.get("pod_uid")
         if pod_state == "absent":
+            from app.services.notebook_lifecycle import late_launch_open
+
             failure = _lifecycle(cs).get("launch_error") or {}
             cs.status = "failed"
             cs.failure_reason = failure.get("reason") or cs.failure_reason
@@ -353,7 +355,11 @@ class NotebookExecutionService:
                 "the notebook execution did not start (its launch outcome was never recorded)"
             )
             cs.stopped_at = _now()
-            _record_cleanup(cs, "complete", save_outputs=False)
+            if late_launch_open(_lifecycle(cs)):
+                # Its launch window is still open: the late-launch watch keeps looking for its Pod.
+                _record_cleanup(cs, "pending", save_outputs=True)
+            else:
+                _record_cleanup(cs, "complete", save_outputs=False)
             await session.flush()
             return None
         if (
@@ -497,7 +503,7 @@ class NotebookExecutionService:
             return None
         state, bound, why = await _bind(adapter, cs)
         if state != "ok":
-            _block(cs, why)
+            _block(cs, why, owes_save=ran)
             await session.flush()
             return None
         working_bucket = await NotebookExecutionService._working_bucket(session)
@@ -744,8 +750,10 @@ async def _bind(adapter, cs: ComputeSession):
     return await bind_identity(adapter, _lifecycle(cs), _workload(cs))
 
 
-def _block(cs: ComputeSession, detail: str) -> None:
-    _record_cleanup(cs, "blocked", save_outputs=bool((_lifecycle(cs).get("cleanup") or {}).get("save_outputs")))
+def _block(cs: ComputeSession, detail: str, *, owes_save: bool = False) -> None:
+    """Left for an operator (or the upgrade identity step); an owed save stays owed for whatever unblocks it."""
+    owed = owes_save or bool((_lifecycle(cs).get("cleanup") or {}).get("save_outputs"))
+    _record_cleanup(cs, "blocked", save_outputs=owed)
     _lifecycle_set(cs, "detail", detail)
 
 

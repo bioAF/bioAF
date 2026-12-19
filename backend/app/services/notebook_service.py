@@ -636,11 +636,21 @@ async def _settle_reserved_launch(session: AsyncSession, ns: NotebookSession, **
     target = {"organization_id": ns.organization_id, "session_id": ns.id, "expected_job_ref": ns.compute_job_ref}
     await session.flush()
     if not await transition_in(session, expected_statuses=("pending",), **change, **target):
-        logger.warning("Notebook session %s finished while launching; queueing its resources for cleanup", ns.id)
-        late = {"cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}}
-        if (change.get("lifecycle") or {}).get("pod_uid"):
-            late["pod_uid"] = change["lifecycle"]["pod_uid"]  # what the late launch created, exactly
-        await transition_in(session, expected_statuses=("stopped", "failed"), lifecycle=late, **target)
+        # The launch's identity (instance, UIDs, its window closing) is recorded whatever moved the session
+        # meanwhile: readiness that got there first keeps its status, a Stop's cleanup then releases exactly
+        # what was created.
+        launched = change.get("lifecycle") or {}
+        identity = {
+            k: launched[k]
+            for k in ("pod_uid", "service_uid", "cluster_instance", "late_launch_until")
+            if k in launched and (launched[k] or k == "late_launch_until")
+        }
+        if await transition_in(session, expected_statuses=("starting", "running"), lifecycle=identity, **target):
+            logger.info("Notebook session %s was observed before its launch reply; its identity is recorded", ns.id)
+        else:
+            logger.warning("Notebook session %s finished while launching; queueing its resources for cleanup", ns.id)
+            late = {**identity, "cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}}
+            await transition_in(session, expected_statuses=("stopped", "failed"), lifecycle=late, **target)
     await session.refresh(ns)
 
 
@@ -718,12 +728,19 @@ async def terminate_verified(
         return TerminationResult()  # as before: nothing recorded to terminate
     if verdict.kind in ("blocked", "deferred"):
         cleanup = dict(verdict.cleanup or {})
-        if verdict.kind == "deferred" and ran:
+        if ran:
+            # Nothing was saved: whatever later unblocks it (the upgrade identity step, an operator, the
+            # cluster becoming readable) must save before anything is deleted.
             cleanup["save_outputs"] = True
         await record_cleanup(session, ns, cleanup)
         logger.warning("Session %s was not terminated now: %s", ns.id, cleanup.get("detail") or "deferred")
         return TerminationResult()
 
+    if verdict.kind == "ok" and verdict.workload is not None:
+        from app.services.notebook_lifecycle import adopt_in_window
+
+        # Inside an open launch window the launch's own objects are adopted (their UIDs recorded) first.
+        verdict.workload = await adopt_in_window(session, adapter, ns, verdict.workload)
     claim = None
     if verdict.kind == "ok" and ran:
         from app.services.notebook_lifecycle import claim_save
@@ -823,6 +840,11 @@ async def record_release(session: AsyncSession, ns: NotebookSession, result: Ter
     if not release:
         return
     cleanup = WorkloadRelease.model_validate(release).as_cleanup(datetime.now(timezone.utc))
+    from app.services.notebook_lifecycle import late_launch_open
+
+    if cleanup.get("state") == "complete" and late_launch_open(_lifecycle(ns)):
+        # A launch whose outcome is not recorded may still create its objects: nothing found is not final.
+        cleanup["state"] = "pending"
     if result.provider_details.get("saved"):
         cleanup["save_outputs"] = False
     if result.provider_details.get("pod_gone_before_save") and _lifecycle(ns).get("cleanup", {}).get("save_outputs"):

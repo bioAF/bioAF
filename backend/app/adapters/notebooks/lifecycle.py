@@ -76,10 +76,27 @@ def _service_belongs(svc, w: NotebookWorkload) -> bool:
 
 
 def service_document_belongs(doc: dict, w: NotebookWorkload) -> bool:
-    """The same rule applied to a raw API response (as read for its LoadBalancer address)."""
+    """The same rule applied to a raw API response (as read for its address): its recorded UID included."""
+    uid = (doc.get("metadata") or {}).get("uid")
+    if w.service_uid and uid != w.service_uid:
+        return False  # a replacement Service never supplies the session's address
+    if w.strict and not w.service_uid:
+        return False
     labels = ((doc.get("metadata") or {}).get("labels")) or {}
     selector = ((doc.get("spec") or {}).get("selector")) or {}
     return _service_identity_ok(labels, selector, w)
+
+
+def _secret_belongs(secret, w: NotebookWorkload) -> bool:
+    """The access Secret's rule: the session's labels, and, when it names an owner, the recorded Pod.
+
+    Its UID is not recorded (it is created before the Pod); an owner reference to any other Pod than the
+    one recorded marks a replacement's Secret."""
+    if not _pod_belongs(secret, w.model_copy(update={"pod_uid": None, "strict": False})):
+        return False
+    owners = (getattr(secret.metadata, "owner_references", None) or []) if secret.metadata else []
+    owner_uids = {getattr(o, "uid", None) for o in owners if getattr(o, "kind", None) == "Pod"}
+    return not owner_uids or not w.pod_uid or w.pod_uid in owner_uids
 
 
 def _release_one(
@@ -194,7 +211,7 @@ def release_access_secret(core, w: NotebookWorkload, *, request_timeout: float =
         access_secret_name(w.session_id),
         core.read_namespaced_secret,
         core.delete_namespaced_secret,
-        lambda s: _pod_belongs(s, w.model_copy(update={"pod_uid": None})),
+        lambda s: _secret_belongs(s, w),
         w,
         request_timeout,
     )

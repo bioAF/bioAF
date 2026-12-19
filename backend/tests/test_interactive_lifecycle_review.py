@@ -43,6 +43,7 @@ from tests.test_headless_lifecycle import _adapter, _launch, _poll
 from tests.test_notebook_save_integrity import _owned
 from tests.test_notebook_save_integrity import adapter as adapter
 from tests.test_notebook_terminate_safety import POD, _shell_output, _storage
+from tests.test_notebook_terminate_safety import working_bucket as working_bucket
 from tests.test_teardown_viewer_listeners import FakeCluster, _run, _svc
 
 pytestmark = pytest.mark.asyncio
@@ -720,6 +721,301 @@ async def test_a_delayed_interactive_launch_is_cleaned_up_once_it_appears(
     await _pass(factory, adapter, monkeypatch, now)
     assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["state"] == "pending"
     core.pods[f"bioaf-notebook-{ns.id}"] = notebook_pod(ns.id, ns.user_id, uid="late-uid")
+    core.services[f"bioaf-notebook-svc-{ns.id}"] = notebook_service(ns.id, uid="late-svc")
+    await _pass(factory, adapter, monkeypatch, now)
+    assert {d[1] for d in core.deletes()} == {"pod", "service"}
+
+
+# -- eleventh review ------------------------------------------------------------------------------
+
+
+def _exec_log(monkeypatch, core):
+    """Record exec commands and deletes, in order, through the real adapter."""
+    from tests.test_notebook_terminate_safety import _shell_output
+
+    log: list[str] = []
+
+    def stream(fn, **kw):
+        command = " ".join(kw.get("command") or [])
+        log.append("exec " + command)
+        return _shell_output(command, 0)
+
+    original = core.delete_namespaced_pod
+
+    def delete(name, namespace, body=None, **kw):
+        log.append("delete " + name)
+        return original(name, namespace, body, **kw)
+
+    core.delete_namespaced_pod = delete
+    monkeypatch.setattr("kubernetes.stream.stream", stream)
+    return log
+
+
+async def test_a_stop_before_the_upgrade_step_still_saves_once_it_is_bound(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, working_bucket
+):
+    """Eleventh review: a Stop blocked for want of identity recorded no owed save; after the upgrade step
+    the cleanup deleted the Pod without a single save command."""
+    from datetime import timedelta
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services import notebook_service as svc_module
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from app.services.notebook_service import NotebookService
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+    from tests.test_notebook_terminate_safety import _storage
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="running", unbound=True)
+    ns.gcs_home_prefix = f"s3://bioaf-working/notebooks/{ns.id}/"
+    await session.commit()
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id)], services=[notebook_service(ns.id)])
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    adapter._get_api_client_async = AsyncMock()
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
+    monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: _storage())
+    log = _exec_log(monkeypatch, core)
+    async with factory() as db:
+        row = await db.get(type(ns), ns.id)
+        await NotebookService.stop_session(db, row.id, admin_user.id)
+        await db.commit()
+    assert log == []  # nothing acted on before the step
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["save_outputs"] is True
+    async with factory() as db:
+        await bind_records_at_upgrade(db, adapter, apply=True)
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(minutes=5))
+    deletes = [i for i, line in enumerate(log) if line.startswith("delete")]
+    execs = [i for i, line in enumerate(log) if line.startswith("exec")]
+    assert execs and deletes and min(deletes) > max(execs), log
+
+
+async def test_the_upgrade_step_keeps_a_recorded_uid_and_never_binds_a_replacement(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Eleventh review: the step discarded recorded UIDs, then bound and deleted a replacement."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    lifecycle = {"reserved_at": T0.isoformat(), "pod_uid": "original-pod"}  # launched; its instance was not read
+    ns = await _seed(session, admin_user, status="failed", metadata={"lifecycle": lifecycle}, unbound=True)
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id, uid="replacement-pod")], services=[notebook_service(ns.id)])
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    adapter._get_api_client_async = AsyncMock()
+    async with factory() as db:
+        [finding] = await bind_records_at_upgrade(db, adapter, apply=True)
+    assert finding.state == "foreign"
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["pod_uid"] == "original-pod"
+
+
+async def test_the_upgrade_step_never_overwrites_a_newer_identity_and_reopens_a_concurrent_stop(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Eleventh review: the step overwrote an identity recorded meanwhile, reported success for an update
+    that matched nothing, and left a session stopped meanwhile blocked for good."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_lifecycle import IDENTITY_STEP_DETAIL, bind_records_at_upgrade
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    newer = await _seed(session, admin_user, status="running", unbound=True)
+    stopped = await _seed(session, admin_user, status="running", unbound=True)
+    core = FakeCore(
+        pods=[notebook_pod(newer.id, newer.user_id), notebook_pod(stopped.id, stopped.user_id, uid="pod-2")],
+        services=[notebook_service(newer.id), notebook_service(stopped.id, uid="svc-2")],
+    )
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    adapter._get_api_client_async = AsyncMock()
+    original = adapter.read_owned_identity
+
+    async def read_then_race(workload):
+        found = await original(workload)
+        async with factory() as db:  # meanwhile: one record is bound by something else, one is stopped
+            row = await db.get(type(newer), workload.session_id)
+            lc = dict(row.provider_metadata["lifecycle"])
+            if workload.session_id == newer.id:
+                lc["cluster_instance"] = "newer-instance"
+            else:
+                row.status = "stopped"
+                lc["cleanup"] = {"state": "blocked", "detail": IDENTITY_STEP_DETAIL, "save_outputs": True}
+            row.provider_metadata = {**row.provider_metadata, "lifecycle": lc}
+            await db.commit()
+        return found
+
+    adapter.read_owned_identity = read_then_race
+    async with factory() as db:
+        findings = {f.session_id: f.state for f in await bind_records_at_upgrade(db, adapter, apply=True)}
+    assert findings[newer.id] == "changed"
+    assert (await _row(factory, newer.id)).provider_metadata["lifecycle"]["cluster_instance"] == "newer-instance"
+    cleanup = (await _row(factory, stopped.id)).provider_metadata["lifecycle"]["cleanup"]
+    assert cleanup["state"] == "pending" and cleanup["save_outputs"] is True
+
+
+async def test_a_launch_windows_adopted_uids_are_kept_for_every_retry(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Eleventh review: cleanup inside the launch window did not persist what it adopted, so a retry
+    deleted a replacement Pod and Service."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import CLUSTER, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    lifecycle = {
+        "reserved_at": now.isoformat(),
+        "cluster": CLUSTER,
+        "cluster_instance": "instance-test",
+        "late_launch_until": (now + timedelta(hours=1)).isoformat(),
+        "cleanup": {"state": "pending"},
+    }
+    ns = await _seed(session, admin_user, status="failed", metadata={"lifecycle": lifecycle}, unbound=True)
+    core = FakeCore(
+        pods=[notebook_pod(ns.id, ns.user_id, uid="launched")], services=[notebook_service(ns.id, uid="svc-l")]
+    )
+    core.errors[("delete", "pod", f"bioaf-notebook-{ns.id}")] = 500  # the first release fails
+    core.errors[("delete", "service", f"bioaf-notebook-svc-{ns.id}")] = 500
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, now)
+    recorded = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert (recorded["pod_uid"], recorded["service_uid"]) == ("launched", "svc-l")
+    core.errors.clear()
+    core.pods[f"bioaf-notebook-{ns.id}"] = notebook_pod(ns.id, ns.user_id, uid="replacement")
+    core.services[f"bioaf-notebook-svc-{ns.id}"] = notebook_service(ns.id, uid="svc-replacement")
+    calls_before = len(core.deletes())
+    await _pass(factory, adapter, monkeypatch, now)
+    assert [
+        c for c in core.deletes()[calls_before:] if c[0] == "delete" and c[4] in ("replacement", "svc-replacement")
+    ] == []
+    assert core.pods[f"bioaf-notebook-{ns.id}"].metadata.uid == "replacement"
+
+
+async def test_a_launch_settled_after_a_stop_or_readiness_keeps_its_uids(session, admin_user, db_engine):
+    """Eleventh review: a concurrent Stop dropped the Service UID; readiness finishing first left both UIDs
+    unrecorded, so Stop and save were impossible afterwards."""
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_service import _complete_reserved_launch
+    from tests.test_notebook_lifecycle_state import _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    for status in ("stopped", "running"):
+        ns = await _seed(session, admin_user, status=status, metadata={"lifecycle": {"reserved_at": "x"}}, unbound=True)
+        result = SimpleNamespace(
+            status="starting",
+            access_url=None,
+            provider_details={"pod_uid": "p-1", "service_uid": "s-1", "cluster_instance": "instance-test"},
+        )
+        async with factory() as db:
+            row = await db.get(type(ns), ns.id)
+            await _complete_reserved_launch(db, row, result)
+            await db.commit()
+        lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+        assert (lifecycle["pod_uid"], lifecycle["service_uid"], lifecycle["cluster_instance"]) == (
+            "p-1",
+            "s-1",
+            "instance-test",
+        ), status
+        assert (await _row(factory, ns.id)).status == status  # whatever moved it stands
+
+
+async def test_an_access_secret_whose_owner_patch_failed_is_still_released(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Eleventh review: strict UID checks refused the Secret (its UID is never recorded) and cleanup
+    reported complete with it left behind."""
+    from datetime import timedelta
+
+    from kubernetes.client import V1ObjectMeta, V1Secret
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="failed")
+    core = FakeCore()
+    core.delete_is_immediate = True
+    name = f"bioaf-notebook-access-{ns.id}"
+    core.secrets[name] = V1Secret(
+        metadata=V1ObjectMeta(
+            name=name,
+            namespace="bioaf-notebooks",
+            uid="secret-uid",
+            labels={"bioaf.io/session": str(ns.id), "bioaf.io/user": str(ns.user_id), "bioaf.io/type": "jupyter"},
+        )
+    )
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=1))
+    assert name not in core.secrets
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["state"] == "complete"
+
+
+async def test_a_replacement_service_never_supplies_the_sessions_address(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Eleventh review: a replacement Service's address made the session ``running``."""
+    from datetime import timedelta
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user)  # starting; recorded svc-uid-1
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id)], services=[notebook_service(ns.id, uid="svc-replacement")])
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core, url="http://9.9.9.9:8888")
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(minutes=2))
+    row = await _row(factory, ns.id)
+    assert row.access_url != "http://9.9.9.9:8888"
+    assert row.status != "running"
+
+
+async def test_a_stop_during_a_launch_whose_worker_then_dies_still_cleans_up_its_objects(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, working_bucket
+):
+    """Eleventh review: Stop found nothing yet and recorded ``complete``; the launch worker then created the
+    Pod, Service and Secret and died, and nothing ever released them."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services import notebook_service as svc_module
+    from app.services.notebook_service import NotebookService
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import CLUSTER, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    lifecycle = {
+        "reserved_at": now.isoformat(),
+        "cluster": CLUSTER,
+        "cluster_instance": "instance-test",
+        "late_launch_until": (now + timedelta(hours=1)).isoformat(),
+    }
+    ns = await _seed(session, admin_user, status="pending", metadata={"lifecycle": lifecycle}, unbound=True)
+    core = FakeCore()
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
+    async with factory() as db:
+        await NotebookService.stop_session(db, ns.id, admin_user.id)
+        await db.commit()
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["state"] == "pending"
+    core.pods[f"bioaf-notebook-{ns.id}"] = notebook_pod(ns.id, ns.user_id, uid="late")
     core.services[f"bioaf-notebook-svc-{ns.id}"] = notebook_service(ns.id, uid="late-svc")
     await _pass(factory, adapter, monkeypatch, now)
     assert {d[1] for d in core.deletes()} == {"pod", "service"}

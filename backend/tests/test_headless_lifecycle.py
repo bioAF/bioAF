@@ -1445,3 +1445,83 @@ async def test_a_late_pods_confirmed_save_is_never_repeated(session, admin_user,
     with patch.object(nes, "get_notebook_adapter", return_value=retry):
         await NotebookExecutionService.reconcile_pending(factory)
     assert retry.terminate_session.await_args.kwargs["ran"] is False  # released only: never a second save
+
+
+# -- eleventh review ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ending", ["idle stop", "timeout"])
+@pytest.mark.asyncio
+async def test_real_adapter_a_headless_end_before_the_upgrade_step_saves_once_bound(
+    session, admin_user, monkeypatch, k8s, db_engine, ending
+):
+    """Eleventh review: blocked for want of identity, the run recorded no owed save; after the upgrade
+    step its Pod was deleted without a single save command."""
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    cs.provider_metadata = {"pod_name": f"bioaf-notebook-{cs.id}", "namespace": "bioaf-notebooks"}
+    cs.compute_job_ref = f"bioaf-notebook-{cs.id}"
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=30 if ending == "timeout" else 2)
+    await session.commit()
+    running = _executed_pod(cs.id, admin_user.id, admin_user.organization_id, uid="own")
+    from kubernetes.client import V1ContainerStateRunning
+
+    running.status.container_statuses[0].state.terminated = None
+    running.status.container_statuses[0].state.running = V1ContainerStateRunning()
+    core = FakeCore(pods=[running])
+    core.delete_is_immediate = True
+    _on_instance(k8s, "instance-a")
+    log, stream = _real(k8s, core)
+    from tests.test_notebook_terminate_safety import _storage
+
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=k8s),
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+    ):
+        if ending == "idle stop":
+            await NotebookExecutionService.stop_idle(session, cs)
+        else:
+            await NotebookExecutionService._fail(session, cs, "deadline", ran=True)
+        await session.commit()
+        assert log == []
+        assert nes._lifecycle(cs)["cleanup"]["save_outputs"] is True
+        async with async_sessionmaker(db_engine, expire_on_commit=False)() as db:
+            await bind_records_at_upgrade(db, k8s, apply=True)
+        await NotebookExecutionService.reconcile_pending(async_sessionmaker(db_engine, expire_on_commit=False))
+    assert _saved_before_deleted(log), log
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_headless_crash_recovery_keeps_watching_for_the_whole_launch_window(
+    session, admin_user, monkeypatch, k8s, db_engine
+):
+    """Eleventh review: at 31 minutes absence closed cleanup though the launch window had 29 to run."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    started = datetime.now(timezone.utc) - timedelta(minutes=31)
+    cs.compute_job_ref = None
+    cs.status = "pending"
+    cs.started_at = started
+    cs.provider_metadata = {
+        "lifecycle": {
+            "launch": "pending",
+            "reserved_at": started.isoformat(),
+            "cluster_instance": "instance-a",
+            "late_launch_until": (started + timedelta(hours=1)).isoformat(),
+        }
+    }
+    await session.commit()
+    core = FakeCore()
+    core.delete_is_immediate = True
+    _on_instance(k8s, "instance-a")
+    cs, _ = await _poll_real(session, cs, k8s, core)
+    await session.commit()
+    assert nes._lifecycle(cs)["cleanup"]["state"] == "pending"  # still watched
+    core.pods[f"bioaf-notebook-{cs.id}"] = _executed_pod(cs.id, admin_user.id, admin_user.organization_id)
+    log = await _reconcile_real(db_engine, k8s, core)
+    assert _saved_before_deleted(log), log

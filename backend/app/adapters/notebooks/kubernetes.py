@@ -1234,8 +1234,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         # One client for every create, and the instance recorded is that client's: built together with no
         # await between them, so a concurrent refresh cannot put the Pod on one cluster and the record on
         # another. A client for any other instance than the reservation's creates nothing.
-        core_client = self._get_k8s_core_client()
-        pinned_instance = self._gke.client_instance()
+        core_client, pinned_instance = await k8s_call(self._pinned_core_client)
         self._require_instance(session_spec.get("cluster_instance"))
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
         workload = launch_workload(session_spec, namespace).model_copy(update={"cluster_instance": pinned_instance})
@@ -1442,13 +1441,13 @@ class KubernetesNotebookProvider(NotebookProvider):
     def recorded_workload(self, ns) -> NotebookWorkload | None:
         return self.resolve_workload(ns)[0]
 
-    async def bind_at_upgrade(self, workload: NotebookWorkload) -> dict:
-        """The upgrade identity step for one record from before identities were recorded.
+    async def read_owned_identity(self, workload: NotebookWorkload) -> dict:
+        """The current cluster instance and the UIDs of the live objects under a record's names that are its own.
 
-        Run only by the operator's explicit upgrade step, on their confirmation that the cluster was not
-        replaced since these records were made. Reads the current cluster instance and the live objects
-        under the record's names; each one that carries the session's identity (labels, organization,
-        selector) contributes its UID. Returns ``{"state", "cluster_instance", "pod_uid", "service_uid"}``:
+        Used only where identity may be taken from what exists: the operator's upgrade step (on their
+        confirmation that the cluster was not replaced) and an open launch window on the recorded instance.
+        Each object that carries the session's identity (labels, organization, selector) contributes its
+        UID; a UID already recorded must match (a different one is a replacement, never adopted). Returns ``{"state", "cluster_instance", "pod_uid", "service_uid"}``:
         ``bound`` (something of it was found and recorded), ``nothing`` (none of it exists: the instance
         alone is recorded), ``foreign`` (something under its names is not its own: nothing is recorded),
         ``unreadable``.
@@ -1459,13 +1458,13 @@ class KubernetesNotebookProvider(NotebookProvider):
             return {"state": "unreadable"}
         try:
             await self._get_api_client_async()
-            core = self._get_k8s_core_client()
-            instance = self._gke.client_instance()
+            core, instance = await k8s_call(self._pinned_core_client)
         except Exception:
             return {"state": "unreadable"}
         if not instance:
             return {"state": "unreadable"}
-        loose = workload.model_copy(update={"pod_uid": None, "service_uid": None, "strict": False})
+        # Recorded UIDs are kept: only what was never recorded may be read from the cluster.
+        loose = workload.model_copy(update={"strict": False})
 
         def read(fn, name):
             try:
@@ -1599,6 +1598,21 @@ class KubernetesNotebookProvider(NotebookProvider):
             logger.warning("Cluster instance unavailable for a notebook record (%s)", type(exc).__name__)
             return None
         return self._gke.client_instance()
+
+    def _pinned_core_client(self):
+        """A core client and the cluster instance it targets, read together (run through ``k8s_call``).
+
+        The instance is read before and after the client is built; a refresh in between is retried, so the
+        pair always describes one cluster: every create goes through this client, and its instance is the
+        one recorded."""
+        for _attempt in range(3):
+            before = self._gke.client_instance()
+            core = self._get_k8s_core_client()
+            if self._gke.client_instance() == before:
+                return core, before
+        raise NotebookClusterChangedError(
+            "The cluster client changed repeatedly while bioAF prepared this action, so nothing was done. Try again."
+        )
 
     def _require_instance(self, expected: str | None) -> None:
         """Refuse to act through a client for another cluster instance than ``expected`` (when recorded)."""
