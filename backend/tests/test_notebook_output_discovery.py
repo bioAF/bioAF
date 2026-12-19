@@ -166,3 +166,42 @@ class TestOutputRegistration:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
+
+
+# -- amendment step 4: one output eligibility rule ------------------------------------------------
+
+_ELIGIBILITY = [
+    # (filename, a backend listing keeps it, registered by Stop/recovery, registered by the manual route)
+    ("results.csv", True, True, True),
+    ("analysis/plot.png", True, True, True),
+    ("data/input.h5ad", True, True, False),  # the route's own exclusion (inputs)
+    (".bash_history", False, False, False),
+    (".DS_Store", False, False, False),
+    (".hidden", True, False, False),  # dotfiles without an extension: application rule
+    (".gitignore", False, False, False),
+    (".config.yaml", True, True, True),
+    (".git/config", False, False, False),
+    ("__pycache__", False, False, False),
+    (".ipynb_checkpoints", False, False, False),
+    (".cache", False, False, False),
+    (".ssh", True, False, False),
+]
+
+
+@pytest.mark.parametrize("filename,listed,registered,manual", _ELIGIBILITY)
+def test_output_eligibility_is_one_rule_with_the_routes_extra_exclusion(filename, listed, registered, manual):
+    """The backend listing skips only system files (adapter); the application decides eligibility once, for
+    Stop, recovery and the manual route (which keeps its extra exclusion of inputs under data/)."""
+    from app.adapters.session_files import listing_skips
+    from app.services.session_output_service import MANUAL_ROUTE_EXCLUDED_PREFIXES, output_eligible
+
+    assert (not listing_skips(filename)) is listed
+    assert output_eligible(filename) is registered
+    assert output_eligible(filename, extra_prefixes=MANUAL_ROUTE_EXCLUDED_PREFIXES) is manual
+
+
+def test_the_registration_route_keeps_no_copy_of_the_output_rules():
+    from app.api import notebook_sessions
+
+    for name in ("_file_type_from_extension", "_EXCLUDED_FILENAMES", "_EXCLUDED_PREFIXES"):
+        assert not hasattr(notebook_sessions, name), name

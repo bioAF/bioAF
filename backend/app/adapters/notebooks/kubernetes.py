@@ -2165,7 +2165,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         One discovery contract: a backend that lists from inside the Pod (GCS: ``gsutil ls``) supplies
         the shell and reads its output; any other lists through the adapter.
         """
-        from app.adapters.session_files import _EXCLUDED_FILENAMES, _EXCLUDED_PREFIXES
+        from app.adapters.session_files import listing_skips
 
         listing = storage_adapter.in_pod_listing_shell(list_prefix)
         if isinstance(listing, str):
@@ -2201,9 +2201,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         files: list[dict] = []
         for obj in objects:
             filename = obj.storage_uri.rsplit("/", 1)[-1] if "/" in obj.storage_uri else obj.storage_uri
-            if not filename or filename in _EXCLUDED_FILENAMES:
-                continue
-            if any(filename.startswith(p.rstrip("/")) for p in _EXCLUDED_PREFIXES):
+            if not filename or listing_skips(filename):
                 continue
             files.append({"gcs_uri": obj.storage_uri, "size_bytes": obj.size_bytes or 0, "filename": filename})
         return SessionFileDiscovery(complete=True, files=files)

@@ -15,17 +15,26 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("bioaf.session_outputs")
 
-# System/hidden files to skip during output registration
-_EXCLUDED_FILENAMES = {
-    ".bash_history",
-    ".Rhistory",
-    ".bash_logout",
-    ".bashrc",
-    ".profile",
-    ".gitconfig",
-    ".DS_Store",
-}
-_EXCLUDED_PREFIXES = (".git/", "__pycache__/", ".ipynb_checkpoints/", ".cache/", ".local/")
+# The manual registration route's own exclusion: a session's inputs, staged under data/.
+MANUAL_ROUTE_EXCLUDED_PREFIXES = ("data/",)
+
+
+def output_eligible(filename: str, *, extra_prefixes: tuple[str, ...] = ()) -> bool:
+    """The one rule for which saved files are a session's outputs (Stop, recovery and the manual route).
+
+    System files and directories (the backend listing's own filter) and hidden files without an extension are
+    never outputs; ``extra_prefixes`` adds a caller's own exclusions (the manual route's inputs)."""
+    from app.adapters.session_files import listing_skips
+
+    if listing_skips(filename):
+        return False
+    if filename.startswith("."):
+        base = filename.lstrip(".")
+        if not base or "." not in base:
+            return False
+    return not any(filename.startswith(prefix) for prefix in extra_prefixes)
+
+
 # Below ``sessions/{id}/``: the saved copy of a home whose restore was never confirmed. It is kept for
 # reconciliation (docs/operations/notebook-sessions.md), never registered as a session output.
 _UNREGISTERED_SESSION_PATHS = ("home-unverified/",)
@@ -138,14 +147,7 @@ class SessionOutputService:
                     )
                 continue
             existing.add(key)
-            # Skip excluded files
-            if filename in _EXCLUDED_FILENAMES or filename.startswith("."):
-                if filename in _EXCLUDED_FILENAMES:
-                    continue
-                base = filename.lstrip(".")
-                if not base or "." not in base:
-                    continue
-            if any(filename.startswith(p.rstrip("/")) for p in _EXCLUDED_PREFIXES):
+            if not output_eligible(filename):
                 continue
 
             file_record = await FileService.create_file_record(

@@ -21,7 +21,7 @@ from app.adapters.storage.digest import ForwardStream, forward_source
 from app.adapters.storage.digest import is_seekable as _seekable
 from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
-from app.adapters.session_files import _EXCLUDED_FILENAMES, _EXCLUDED_PREFIXES
+from app.adapters.session_files import listing_skips
 from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
 from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_word
@@ -168,9 +168,7 @@ def parse_gsutil_ls_output(raw_output: str) -> list[dict]:
             size_bytes = int(match.group(1))
             gcs_uri = match.group(2)
             filename = gcs_uri.rsplit("/", 1)[-1] if "/" in gcs_uri else gcs_uri
-            if not filename or filename in _EXCLUDED_FILENAMES:
-                continue
-            if any(filename.startswith(p.rstrip("/")) for p in _EXCLUDED_PREFIXES):
+            if not filename or listing_skips(filename):
                 continue
             files.append({"gcs_uri": gcs_uri, "size_bytes": size_bytes, "filename": filename})
     return files

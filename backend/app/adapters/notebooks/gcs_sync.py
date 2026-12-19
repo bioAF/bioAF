@@ -7,5 +7,4 @@ notebook adapter names no storage provider. These names are kept for existing im
 
 from __future__ import annotations
 
-from app.adapters.session_files import _EXCLUDED_FILENAMES, _EXCLUDED_PREFIXES  # noqa: F401
 from app.adapters.storage.gcs import gsutil_listing_is_empty, parse_gsutil_ls_output  # noqa: F401

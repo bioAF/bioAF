@@ -504,36 +504,8 @@ async def get_session_provenance(
     }
 
 
-# System files and directories to exclude from output registration
-_EXCLUDED_FILENAMES = {
-    ".bash_history",
-    ".Rhistory",
-    ".bash_logout",
-    ".bashrc",
-    ".profile",
-    ".gitconfig",
-    ".ssh",
-    ".local",
-    ".cache",
-    ".ipython",
-}
-_EXCLUDED_PREFIXES = ("data/", ".git/", "__pycache__/", ".ipynb_checkpoints/")
-
-
 class OutputRegistrationRequest(BaseModel):
     outputs: list[dict]
-
-
-def _file_type_from_extension(filename: str) -> str:
-    """Derive file_type from filename extension."""
-    parts = filename.rsplit(".", 1)
-    if len(parts) < 2:
-        return "unknown"
-    ext = parts[1].lower()
-    # Handle double extensions
-    if filename.lower().endswith(".fastq.gz"):
-        return "fastq"
-    return ext
 
 
 @router.post("/sessions/{session_id}/register-outputs")
@@ -552,7 +524,11 @@ async def register_outputs(
     from app.adapters.models import StorageStore
     from app.adapters.registry import get_storage_adapter
     from app.exceptions import ValidationError as DomainValidationError
-    from app.services.session_output_service import SessionOutputService
+    from app.services.session_output_service import (
+        MANUAL_ROUTE_EXCLUDED_PREFIXES,
+        SessionOutputService,
+        output_eligible,
+    )
 
     notebook_session = await NotebookService.get_session(session, session_id)
     if not notebook_session or notebook_session.organization_id != int(current_user["org_id"]):
@@ -570,14 +546,8 @@ async def register_outputs(
     refused = 0
     for output in body.outputs:
         filename = output.get("filename", "")
-        # Exclude system files, and /data/ inputs (this endpoint's own exclusions).
-        if filename in _EXCLUDED_FILENAMES or filename.startswith("."):
-            if filename in _EXCLUDED_FILENAMES:
-                continue
-            base = filename.lstrip(".")
-            if not base or "." not in base:
-                continue
-        if any(filename.startswith(prefix) for prefix in _EXCLUDED_PREFIXES):
+        # The shared output rule, with this endpoint's own exclusion of /data/ inputs.
+        if not output_eligible(filename, extra_prefixes=MANUAL_ROUTE_EXCLUDED_PREFIXES):
             continue
         uri = str(output.get("gcs_uri") or "")
         inside = any(uri.startswith(prefix) for prefix in namespaces) and "/../" not in uri and not uri.endswith("/..")
