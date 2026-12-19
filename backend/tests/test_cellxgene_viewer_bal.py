@@ -265,7 +265,7 @@ async def test_a_refresh_between_apps_and_core_never_splits_a_deploy_across_clus
     a = (MagicMock(name="apps-a"), MagicMock(name="core-a"))
     b = (MagicMock(name="apps-b"), MagicMock(name="core-b"))
     instance_a = GkeConnection.instance_of("https://a", "ca-a")
-    current = {"cluster": a, "instance": instance_a}
+    current: dict = {"cluster": a, "instance": instance_a}
 
     def apps():
         clients = current["cluster"][0]
