@@ -11,7 +11,8 @@
   replacement cluster's same-named resources are never touched. **After upgrading, run the notebook
   identity step once** (`python -m app.cli.bind_notebook_identity`, then with
   `--confirm-cluster-not-replaced`): sessions started before this release are not stopped or cleaned up
-  until it records their identity.
+  until it records their identity. Until then, their browser access and terminal instructions are
+  refused as well.
 - Save a session that is stopped during a manual sync once the sync finishes, instead of releasing
   it unsaved, and never save a stopped session twice when only its release needs retrying.
 - Never act on a replacement cluster that reuses the old cluster's name, and on EKS start a session
@@ -28,7 +29,9 @@
 - Track each publication's viewer through a scheduled, restart-safe lifecycle that keeps the same
   startup time limits, and keep a viewer recorded for operators when its File is deleted.
 - On AWS, remove viewer load balancers before a compute teardown destroys the cluster, so their ELBs
-  and security groups no longer block VPC deletion.
+  and security groups no longer block VPC deletion. The removal checks only the cluster the destroy
+  plan deletes, and refuses the teardown if that cluster cannot be confirmed.
+- Publish a viewer's address only from the Service bioAF verified for that viewer.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
