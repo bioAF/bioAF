@@ -724,7 +724,7 @@ async def release_viewer_listeners(
     current_instance = target_instance or await adapter.workload_cluster_instance()
     if not current_instance:
         raise ViewerListenerCleanupIncomplete(
-            "The cluster to be destroyed could not be confirmed, so its viewer load balancers were not touched and "
+            "The cluster to be destroyed cannot be confirmed, so its viewer load balancers were not touched and "
             "nothing was destroyed. See docs/operations/cellxgene-viewers.md."
         )
     deadline = time.monotonic() + deadline_seconds

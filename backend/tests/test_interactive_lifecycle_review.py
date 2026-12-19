@@ -1447,3 +1447,54 @@ async def test_a_release_decided_before_a_save_became_owed_releases_nothing(
     await _pass(factory, adapter, monkeypatch, None)
     assert core.deletes() == [], core.deletes()
     assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["save_outputs"] is True
+
+
+async def test_a_service_arriving_alone_inside_the_window_is_settled_and_no_namesake_after_it(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """After Stop, a launch whose reply was lost delivers only its Service, between one pass and the next. It
+    is adopted (verified) and released on a later pass with no launch reply; the cleanup stays pending while
+    the window is open; after it closes, a namesake Service is never adopted or deleted."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session,
+        admin_user,
+        status="stopped",
+        metadata={"lifecycle": _window_lifecycle(cleanup={"state": "pending"})},
+        unbound=True,
+    )
+    core = FakeCore()
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, None)  # nothing yet: not final inside the window
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["state"] == "pending"
+
+    late = notebook_service(ns.id, uid="svc-late")
+    core.services[late.metadata.name] = late
+    await _pass(factory, adapter, monkeypatch, None)
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert lifecycle["service_uid"] == "svc-late"
+    assert [c[4] for c in core.deletes() if c[1] == "service"] == ["svc-late"]
+    assert lifecycle["cleanup"]["state"] == "pending"
+
+    async with factory() as db:  # the window passes
+        row = await db.get(type(ns), ns.id)
+        past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        row.provider_metadata = {
+            **row.provider_metadata,
+            "lifecycle": {**row.provider_metadata["lifecycle"], "late_launch_until": past},
+        }
+        await db.commit()
+    namesake = notebook_service(ns.id, uid="svc-namesake")
+    core.services[namesake.metadata.name] = namesake
+    await _pass(factory, adapter, monkeypatch, None)
+    assert namesake.metadata.name in core.services
+    assert all(c[4] != "svc-namesake" for c in core.deletes())
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["service_uid"] == "svc-late"

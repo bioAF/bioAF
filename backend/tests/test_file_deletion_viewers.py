@@ -40,9 +40,11 @@ class _Viewers:
     async def observe_viewer(self, workload):
         raise AssertionError("a retained viewer is never observed")
 
-    async def list_viewer_services(self):
+    async def list_viewer_services(self, *, expected_instance=None):
+        from app.adapters.models import ViewerInventory
+
         listing, self.listing = self.listing, []
-        return listing
+        return ViewerInventory(cluster_instance=await self.workload_cluster_instance(), services=listing)
 
     async def workload_cluster_instance(self):
         return "inst"  # the cluster the retained viewer's record names
