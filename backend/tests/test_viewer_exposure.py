@@ -53,6 +53,10 @@ class Cluster:
         self.apps.delete_namespaced_deployment.side_effect = self._delete("deployment")
         self.core.delete_namespaced_service.side_effect = self._delete("service")
         self.core.list_namespaced_pod.side_effect = self._pods
+        # No key Secret yet (a Secret read otherwise answers another application's object).
+        from kubernetes.client.rest import ApiException
+
+        self.core.read_namespaced_secret.side_effect = ApiException(status=404)
         self.apps.list_namespaced_replica_set.side_effect = self._sets
 
     def _sets(self, namespace, label_selector):
@@ -116,7 +120,7 @@ def _adapter(cluster: Cluster) -> KubernetesCellxgeneProvider:
     adapter._resolve_image = AsyncMock(return_value="img@sha256:" + "a" * 64)
     # The real credential path: the cluster's configuration carries the stored key (ClusterHandle.config),
     # and only GKE key mode may stage it.
-    adapter._gke._cluster_config = {"gcp_service_account_key": SA_KEY}
+    adapter._gke._cluster_config = {"gcp_service_account_key": SA_KEY, "gcp_credential_source": "service_account_key"}
     adapter._service_address = AsyncMock(return_value="203.0.113.7")
     # Namespace and runner binding are covered in test_interactive_runner_identity.py.
     adapter.ensure_cellxgene_namespace = AsyncMock()

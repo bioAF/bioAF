@@ -99,6 +99,10 @@ async def update_gcp_config(
         # Sensitive key: route through PlatformConfigService so the value
         # is encrypted at rest. Other gcp_* fields stay on the local _upsert.
         await PlatformConfigService.set(session, "gcp_service_account_key", body.service_account_key)
+        # The key's version: a staged key Secret is replaced only by a newer key, never backwards.
+        from datetime import datetime, timezone
+
+        await _upsert(session, "gcp_service_account_key_version", datetime.now(timezone.utc).isoformat())
 
     # Reset validation status whenever config changes
     await _upsert(session, "gcp_validation_status", "")

@@ -368,6 +368,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         # cluster configuration each launch loads, never from a value carried by the request.
         "notebook_runner_sa_email",
         "notebook_runner_role_arn",
+        # The stored key's version (set when it is saved): a staged key is never replaced backwards.
+        "gcp_service_account_key_version",
     ]
 
     def __init__(self, session_factory=None, *, mode: ComputeMode | None = None):
@@ -753,64 +755,24 @@ class KubernetesNotebookProvider(NotebookProvider):
         return recorded_identity(candidates, workload="notebook session")
 
     def _ensure_gcs_secret(self, namespace: str, core_client, cfg: Mapping[str, Any]) -> bool:
-        """Create a K8s Secret with the GCP SA key for GCS access, through ``core_client`` with the key from
-        ``cfg``: the client and configuration of one cluster (``ClusterHandle``).
-
-        Returns True if the secret exists (created or already present).
-        """
-        import base64 as _b64
-
-        from kubernetes.client.rest import ApiException
-
-        if not self._gke.uses_credential("gcp_service_account_key"):
-            return False
-        sa_key = cfg.get("gcp_service_account_key", "")
-        if not sa_key:
-            return False
-
-        secret_name = "bioaf-gcs-sa-key"
-        encoded = _b64.b64encode(sa_key.encode()).decode()
+        """The key Secret for GCS access through ``core_client`` with the key from ``cfg`` (the client and
+        configuration of one cluster, ``ClusterHandle``), by the one staging rule (``key_secret.stage_gcp_key``:
+        key mode only, bioAF's Secret only, never backwards). True when it may be mounted."""
+        from app.adapters.kubernetes import key_secret
 
         try:
-            existing = core_client.read_namespaced_secret(name=secret_name, namespace=namespace)
-        except ApiException as e:
-            if e.status != 404:
-                logger.warning("Error checking GCS secret: %s", e)
-                return False
-            existing = None
-        if existing is not None:
-            if ((getattr(existing, "data", None) or {}).get("key.json")) != encoded:
-                # A rotated key: replaced over the version read (a concurrent writer's change is not overwritten).
-                version = getattr(getattr(existing, "metadata", None), "resource_version", None)
-                metadata: dict = {"name": secret_name, "labels": {"bioaf.io/managed": "true"}}
-                if version:
-                    metadata["resourceVersion"] = version
-                core_client.replace_namespaced_secret(
-                    name=secret_name,
-                    namespace=namespace,
-                    body={
-                        "apiVersion": "v1",
-                        "kind": "Secret",
-                        "metadata": metadata,
-                        "type": "Opaque",
-                        "data": {"key.json": encoded},
-                    },
-                )
-                logger.info("Updated the GCS SA key secret in %s (the key was rotated)", namespace)
-            return True
-
-        core_client.create_namespaced_secret(
-            namespace=namespace,
-            body={
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "metadata": {"name": secret_name, "labels": {"bioaf.io/managed": "true"}},
-                "type": "Opaque",
-                "data": {"key.json": encoded},
-            },
-        )
-        logger.info("Created GCS SA key secret in %s", namespace)
-        return True
+            return key_secret.stage_gcp_key(
+                core_client,
+                namespace=namespace,
+                name="bioaf-gcs-sa-key",
+                cfg=cfg,
+                uses_key=self._gke.uses_credential("gcp_service_account_key"),
+            )
+        except key_secret.KeySecretConflict:
+            raise
+        except Exception as exc:
+            logger.warning("Error staging the GCS key secret (error_type=%s)", type(exc).__name__)
+            return False
 
     def _patch_sa_annotation(self, core_v1, namespace: str, gcp_sa_email: str) -> None:
         """Ensure the bioaf-notebook-runner KSA carries the pod-identity binding (the upgrade path, where it

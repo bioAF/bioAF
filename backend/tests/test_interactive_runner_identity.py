@@ -310,7 +310,13 @@ def _bound_to_a(provider, cfg_a: dict, cfg_b: dict, core: FakeCore):
 
 
 def _cluster(endpoint: str, **extra) -> dict:
-    return {"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": CA, **extra}
+    # Key mode, so the stored key is staged where the cluster backend uses it (GKE).
+    return {
+        "gke_cluster_endpoint": endpoint,
+        "gke_cluster_ca_cert": CA,
+        "gcp_credential_source": "service_account_key",
+        **extra,
+    }
 
 
 @pytest.mark.parametrize("cluster_backend", ["gke", "eks"])
@@ -373,7 +379,9 @@ async def test_a_refresh_during_deploy_never_selects_another_clusters_runner_or_
     annotation = IRSA if cluster_backend == "eks" else WI
     assert core.accounts["bioaf-cellxgene-runner"][annotation] == runner_a
     if cluster_backend == "gke":
-        assert core.secrets["gcp-sa-key"].string_data == {"key.json": "key-a"}
+        import base64
+
+        assert base64.b64decode(core.secrets["gcp-sa-key"]["data"]["key.json"]).decode() == "key-a"
     else:
         assert "gcp-sa-key" not in core.secrets
 

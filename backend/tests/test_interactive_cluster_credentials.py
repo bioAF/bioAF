@@ -20,6 +20,8 @@ from app.settings_contract import ComputeMode
 
 SA_KEY = '{"type": "service_account", "project_id": "bioaf-test", "private_key": "CANARY-KEY"}'
 CA_B64 = "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg=="
+# Key mode: the only mode in which a stored key is staged (review of 6c12d335, finding 4).
+KEY_MODE = {"gcp_credential_source": "service_account_key"}
 
 
 def _backend(cluster_backend: str):
@@ -117,7 +119,9 @@ async def test_eks_cellxgene_never_reads_or_writes_a_google_key_secret():
         patch("app.platform.cloud_provider.backend_for", _backend("eks")),
         patch.object(provider, "_read_platform_config", read),
     ):
-        has_key = await provider._ensure_gcp_secret("bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY})
+        has_key = await provider._ensure_gcp_secret(
+            "bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}
+        )
 
     assert has_key is False
     read.assert_not_called()
@@ -126,10 +130,15 @@ async def test_eks_cellxgene_never_reads_or_writes_a_google_key_secret():
 
 @pytest.mark.asyncio
 async def test_gke_cellxgene_key_mode_still_stages_the_key_secret():
+    from kubernetes.client.rest import ApiException
+
     provider = KubernetesCellxgeneProvider(session_factory=MagicMock())
     core = MagicMock()
+    core.read_namespaced_secret.side_effect = ApiException(status=404)
     with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
-        has_key = await provider._ensure_gcp_secret("bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY})
+        has_key = await provider._ensure_gcp_secret(
+            "bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}
+        )
 
     assert has_key is True
     assert core.replace_namespaced_secret.called or core.create_namespaced_secret.called
@@ -145,7 +154,7 @@ def test_notebook_key_secret_follows_the_cluster_backend_not_a_cached_key(mode_a
 
     core.read_namespaced_secret.side_effect = ApiException(status=404)
     with patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)):
-        has_key = provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": SA_KEY})
+        has_key = provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE})
 
     if cluster_backend == "eks":
         assert has_key is False
@@ -167,10 +176,14 @@ def test_the_notebook_key_secret_is_replaced_when_the_key_rotates(mode_adapter_f
     old = MagicMock()
     old.data = {"key.json": base64.b64encode(b'{"old": 1}').decode()}
     old.metadata.resource_version = "7"
+    old.metadata.labels = {"bioaf.io/managed": "true"}
+    old.metadata.annotations = None
     core = MagicMock()
     core.read_namespaced_secret.return_value = old
     with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
-        assert provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": '{"new": 2}'})
+        assert provider._ensure_gcs_secret(
+            "bioaf-notebooks", core, {"gcp_service_account_key": '{"new": 2}', **KEY_MODE}
+        )
     body = core.replace_namespaced_secret.call_args.kwargs["body"]
     assert base64.b64decode(body["data"]["key.json"]) == b'{"new": 2}'
     assert body["metadata"]["resourceVersion"] == "7"  # replaced only over the version read
@@ -182,9 +195,10 @@ def test_the_notebook_key_secret_is_left_alone_when_the_key_is_current(mode_adap
     provider = mode_adapter_factory(KubernetesNotebookProvider, None, mode=ComputeMode.KUBERNETES)
     current = MagicMock()
     current.data = {"key.json": base64.b64encode(b'{"k": 1}').decode()}
+    current.metadata.labels = {"bioaf.io/managed": "true"}
     core = MagicMock()
     core.read_namespaced_secret.return_value = current
     with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
-        assert provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": '{"k": 1}'})
+        assert provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": '{"k": 1}', **KEY_MODE})
     core.replace_namespaced_secret.assert_not_called()
     core.create_namespaced_secret.assert_not_called()

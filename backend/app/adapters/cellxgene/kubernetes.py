@@ -150,6 +150,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         "cellxgene_runner_sa_email",
         # EKS: the cellxgene runner role's ARN mirror, checked against the shared runner key.
         "cellxgene_runner_role_arn",
+        # The stored key's version (set when it is saved): a staged key is never replaced backwards.
+        "gcp_service_account_key_version",
     ]
 
     def capabilities(self) -> ProviderCapabilities:
@@ -212,45 +214,20 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         return uri
 
     async def _ensure_gcp_secret(self, namespace: str, core_v1, cfg: Mapping[str, Any]) -> bool:
-        """Create or update a K8s Secret with the GCP service account key, through ``core_v1`` with the key
-        from ``cfg``: the client and configuration of one cluster (``ClusterHandle``), never a separate read.
+        """The key Secret for the viewer's download through ``core_v1`` with the key from ``cfg`` (one cluster's
+        client and configuration), by the one staging rule shared with notebooks (``key_secret.stage_gcp_key``:
+        key mode only, bioAF's Secret only, never backwards). False: the Pod authenticates with workload
+        identity and must not mount the Secret."""
+        from app.adapters.kubernetes import key_secret
 
-        Returns True if the secret exists (created or already present). Returns
-        False in ``vm_default`` mode, where no key is stored and the pod must
-        authenticate via Workload Identity instead. The caller must not mount
-        the ``gcp-sa-key`` secret when this returns False, or the pod will fail
-        to start with ``secret "gcp-sa-key" not found``.
-        """
-        if not self._gke.uses_credential("gcp_service_account_key"):
-            # EKS: pods authenticate through IRSA; a leftover Google key is never read or staged.
-            return False
-        sa_key = cfg.get("gcp_service_account_key", "")
-        if not sa_key or sa_key == "null":
-            logger.info("No GCP service account key (vm_default mode); cellxgene pod will use Workload Identity")
-            return False
-
-        secret_name = "gcp-sa-key"
-
-        secret = client.V1Secret(
-            metadata=client.V1ObjectMeta(
-                name=secret_name,
-                namespace=namespace,
-                labels={"bioaf.io/managed": "true"},
-            ),
-            string_data={"key.json": sa_key},
+        return await k8s_call(
+            key_secret.stage_gcp_key,
+            core_v1,
+            namespace=namespace,
+            name="gcp-sa-key",
+            cfg=cfg,
+            uses_key=self._gke.uses_credential("gcp_service_account_key"),
         )
-
-        try:
-            await k8s_call(core_v1.read_namespaced_secret, name=secret_name, namespace=namespace)
-            await k8s_call(core_v1.replace_namespaced_secret, name=secret_name, namespace=namespace, body=secret)
-            logger.info("Updated GCP SA secret in %s", namespace)
-        except ApiException as e:
-            if e.status == 404:
-                await k8s_call(core_v1.create_namespaced_secret, namespace=namespace, body=secret)
-                logger.info("Created GCP SA secret in %s", namespace)
-            else:
-                raise
-        return True
 
     async def deploy(  # type: ignore[override]
         self,
