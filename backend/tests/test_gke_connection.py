@@ -356,3 +356,48 @@ class TestGetApiClientAsyncFingerprint:
                     result = await conn.get_api_client_async()
         assert result is fresh
         assert conn._cached_cluster_fingerprint == ("https://new", "caNew")
+
+
+class TestClientAndFingerprintArePaired:
+    """Thirteenth review: a reload landing between the fingerprint and the build paired cluster A's
+    fingerprint with a client for cluster B."""
+
+    def _cfg(self, endpoint):
+        return {"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": _CA_B64, "gcp_credential_source": "vm_default"}
+
+    def _build_records(self, conn, built):
+        def build(cfg=None):
+            used = (cfg if cfg is not None else conn._cluster_config)["gke_cluster_endpoint"]
+            built.append(used)
+            client = MagicMock()
+            client.built_for = used
+            return client
+
+        return build
+
+    def test_a_reload_during_a_rebuild_never_mismatches_the_pair(self):
+        conn = _conn(refresh_strategy="fingerprint")
+        conn._cluster_config = self._cfg("https://a")
+        built: list[str] = []
+
+        def reload_then_refuse():
+            conn._cluster_config = self._cfg("https://b")  # a concurrent load_cluster_config lands here
+            raise Exception("not in cluster")
+
+        with patch(_INCLUSTER, side_effect=reload_then_refuse):
+            with patch.object(conn, "build_out_of_cluster_client", side_effect=self._build_records(conn, built)):
+                client = conn.client_for_loaded_config()
+        assert conn._cached_cluster_fingerprint[0] == client.built_for
+
+    def test_a_token_refresh_records_the_fingerprint_of_the_config_it_built_from(self, monkeypatch):
+        conn = _conn()
+        conn._api_client = MagicMock()
+        conn._cached_cluster_fingerprint = ("https://a", _CA_B64)
+        conn._cluster_config = self._cfg("https://b")  # reloaded since the cached client was built
+        conn._client_created_at = 1.0
+        monkeypatch.setattr("app.adapters.kubernetes.connection.time.monotonic", lambda: 10.0**9)
+        built: list[str] = []
+        with patch(_INCLUSTER, side_effect=Exception("not in cluster")):
+            with patch.object(conn, "build_out_of_cluster_client", side_effect=self._build_records(conn, built)):
+                client = conn.get_api_client()
+        assert conn._cached_cluster_fingerprint[0] == client.built_for == "https://b"

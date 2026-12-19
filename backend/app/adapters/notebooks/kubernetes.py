@@ -1618,10 +1618,12 @@ class KubernetesNotebookProvider(NotebookProvider):
         pair always describes one cluster: every create goes through this client, and its instance is the
         one recorded."""
         for _attempt in range(3):
-            before = self._gke.client_instance()
-            core = self._get_k8s_core_client()
-            if self._gke.client_instance() == before:
-                return core, before
+            # Under the connection's client lock (re-entrant): no rebuild can land between these reads.
+            with self._gke._client_lock:
+                before = self._gke.client_instance()
+                core = self._get_k8s_core_client()
+                if self._gke.client_instance() == before:
+                    return core, before
         raise NotebookClusterChangedError(
             "The cluster client changed repeatedly while bioAF prepared this action, so nothing was done. Try again."
         )

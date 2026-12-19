@@ -14,6 +14,7 @@ import asyncio
 import base64
 import hashlib
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -244,6 +245,10 @@ class GkeConnection:
         # (endpoint, ca_cert) identity the cached client was built for; used by
         # the fingerprint refresh strategy to rebuild when the cluster changes.
         self._cached_cluster_fingerprint: tuple[str, str] = ("", "")
+        # The client and the fingerprint it was built for are one pair: built from one config snapshot and
+        # stored, read and invalidated together under this lock, so no concurrent refresh can pair one
+        # cluster's fingerprint with another cluster's client.
+        self._client_lock = threading.RLock()
         self._cluster_auth_provider = None
 
     @property
@@ -271,9 +276,10 @@ class GkeConnection:
 
     def client_instance(self) -> str | None:
         """The cluster instance the cached out-of-cluster client was built for (None: none built)."""
-        if self._api_client is None:
-            return None
-        return self.instance_of(*self._cached_cluster_fingerprint)
+        with self._client_lock:
+            if self._api_client is None:
+                return None
+            return self.instance_of(*self._cached_cluster_fingerprint)
 
     def uses_credential(self, key: str) -> bool:
         """Whether the resolved cluster backend uses the stored credential ``key`` at all.
@@ -314,7 +320,8 @@ class GkeConnection:
             self._cluster_config = await PlatformConfigService.get_many(session, keys)
 
         if force and self._invalidate_client_on_force:
-            self._api_client = None
+            with self._client_lock:
+                self._api_client = None
 
         return self._cluster_config
 
@@ -324,13 +331,13 @@ class GkeConnection:
             return False
         return (time.monotonic() - self._client_created_at) > self._cluster_auth.token_ttl_seconds
 
-    def build_out_of_cluster_client(self) -> client.ApiClient:
+    def build_out_of_cluster_client(self, cfg: dict | None = None) -> client.ApiClient:
         """Build a K8s ApiClient using platform_config credentials.
 
-        Requires cluster config to have been loaded first so _cluster_config is
-        populated.
+        From ``cfg`` (a snapshot the caller also fingerprints) or, when omitted, the loaded config.
+        Requires cluster config to have been loaded first so _cluster_config is populated.
         """
-        cfg = self._cluster_config or {}
+        cfg = dict(cfg if cfg is not None else (self._cluster_config or {}))
 
         endpoint = self._cluster_auth.cluster_endpoint(cfg)
         ca_cert_b64 = self._cluster_auth.cluster_ca_cert(cfg)
@@ -352,10 +359,41 @@ class GkeConnection:
         """Get or create a K8s ApiClient, trying incluster first (sync).
 
         Uses the cached client when present and the token is not near expiry;
-        does not reload cluster config from the DB.
+        does not reload cluster config from the DB. A rebuild stores the client with the fingerprint of the
+        config snapshot it was built from (under the client lock).
         """
-        if self._api_client is not None and not self.is_token_expired():
+        with self._client_lock:
+            if self._api_client is not None and not self.is_token_expired():
+                return self._api_client
+
+            if self.is_token_expired():
+                logger.info("GCP access token approaching expiry, refreshing K8s client")
+                self._api_client = None
+
+            try:
+                config.load_incluster_config()
+                self._api_client = bound_requests(client.ApiClient())
+                logger.info("Using incluster K8s config")
+            except Exception:
+                logger.info("Not running in cluster, using platform_config credentials")
+                try:
+                    self._rebuild_from_snapshot()
+                    logger.info("K8s client built for endpoint %s", self._cached_cluster_fingerprint[0])
+                except Exception as exc:
+                    # Credential handling: the class only, never the error text or traceback.
+                    logger.error("Failed to build out-of-cluster K8s client (error_type=%s)", type(exc).__name__)
+                    raise
+
             return self._api_client
+
+    def _rebuild_from_snapshot(self) -> client.ApiClient:
+        """Build from one snapshot of the loaded config and store the client with that snapshot's fingerprint."""
+        with self._client_lock:
+            cfg = dict(self._cluster_config or {})
+            api_client = self.build_out_of_cluster_client(cfg)
+            self._api_client = api_client
+            self._cached_cluster_fingerprint = self._cluster_fingerprint(cfg)
+            return api_client
 
         if self.is_token_expired():
             logger.info("GCP access token approaching expiry, refreshing K8s client")
@@ -380,9 +418,9 @@ class GkeConnection:
 
         return self._api_client
 
-    def _cluster_fingerprint(self) -> tuple[str, str]:
-        """(endpoint, ca_cert) identity of the cluster in the current config."""
-        cfg = self._cluster_config or {}
+    def _cluster_fingerprint(self, cfg: dict | None = None) -> tuple[str, str]:
+        """(endpoint, ca_cert) identity of the cluster in ``cfg`` (default: the current config)."""
+        cfg = cfg if cfg is not None else (self._cluster_config or {})
         return (
             self._cluster_auth.cluster_endpoint(cfg),
             self._cluster_auth.cluster_ca_cert(cfg),
@@ -417,11 +455,8 @@ class GkeConnection:
             # Reload config in case it was stale at startup.
             await self.load_cluster_config(force=True)
             try:
-                self._api_client = await asyncio.to_thread(self.build_out_of_cluster_client)
-                logger.info(
-                    "K8s client built for endpoint %s",
-                    self._cluster_auth.cluster_endpoint(self._cluster_config or {}),
-                )
+                await asyncio.to_thread(self._rebuild_from_snapshot)
+                logger.info("K8s client built for endpoint %s", self._cached_cluster_fingerprint[0])
             except Exception as exc:
                 # Credential handling: the class only, never the error text or traceback.
                 logger.error("Failed to build out-of-cluster K8s client (error_type=%s)", type(exc).__name__)
@@ -439,12 +474,43 @@ class GkeConnection:
         """The cached client, rebuilt when the loaded config names another cluster or the token aged.
 
         Synchronous (building a client can mint a token), so callers that must stay bounded run it
-        off the event loop after an async ``load_cluster_config(force=True)``.
+        off the event loop after an async ``load_cluster_config(force=True)``. The decision and the rebuild
+        use one config snapshot, and the client is stored with that snapshot's fingerprint, under the client
+        lock: a concurrent reload can never pair one cluster's fingerprint with another cluster's client.
         """
-        current_fp = self._cluster_fingerprint()
+        with self._client_lock:
+            cfg = dict(self._cluster_config or {})
+            current_fp = self._cluster_fingerprint(cfg)
 
-        cluster_changed = self._api_client is not None and self._cached_cluster_fingerprint != current_fp
-        if self._api_client is not None and not self.is_token_expired() and not cluster_changed:
+            cluster_changed = self._api_client is not None and self._cached_cluster_fingerprint != current_fp
+            if self._api_client is not None and not self.is_token_expired() and not cluster_changed:
+                return self._api_client
+
+            if self.is_token_expired():
+                logger.info("GCP access token approaching expiry, refreshing K8s client")
+            elif cluster_changed:
+                logger.info(
+                    "Cluster identity changed in platform_config, rebuilding K8s client (old endpoint=%s, new endpoint=%s)",
+                    self._cached_cluster_fingerprint[0],
+                    current_fp[0],
+                )
+            self._api_client = None
+
+            try:
+                config.load_incluster_config()
+                self._api_client = bound_requests(client.ApiClient())
+                logger.info("Using incluster K8s config")
+            except Exception:
+                logger.info("Not running in cluster, using platform_config credentials")
+                try:
+                    self._api_client = self.build_out_of_cluster_client(cfg)
+                    self._cached_cluster_fingerprint = current_fp
+                    logger.info("K8s client built for endpoint %s", current_fp[0])
+                except Exception as exc:
+                    # Credential handling: the class only, never the error text or traceback.
+                    logger.error("Failed to build out-of-cluster K8s client (error_type=%s)", type(exc).__name__)
+                    raise
+
             return self._api_client
 
         if self.is_token_expired():
