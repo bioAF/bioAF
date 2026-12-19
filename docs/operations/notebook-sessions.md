@@ -103,7 +103,8 @@ A headless run's session and its link from the validation study are committed be
 created, so a restart or a lost launch reply never starts a second run. Its outputs are saved under
 its numeric session ID, it never writes the user's interactive home, and every end (success, failure,
 deadline, failed launch) saves what it can and releases the Pod, sidecar included, after checking the
-Pod is that run's. A launch with no recorded outcome fails after 30 minutes; a run still unfinished
+Pod is that run's. A launch with no recorded outcome is looked up after 30 minutes (and fails if its Pod is
+confirmed absent; the late-launch watch then runs to the end of its one-hour window); a run still unfinished
 after 24 hours fails. Unfinished runs are observed by the notebook lifecycle job whether or not the driver still polls,
 one observer at a time, least recently observed first (`lifecycle.observed_at`), so long runs never
 crowd out later ones. Results whose registration did not finish are finished from the record
@@ -113,9 +114,9 @@ run's files are saved but never registered, including by the periodic pass. Ever
 run's Pod and deletes it through one refreshed client pinned to one cluster instance. A run's status
 is read only from its own Pod (labels, organization, recorded UID); another Pod under its name reports
 `pod_state: foreign` and decides nothing. A launch that raises (its reply may have been lost) fails at once with its classified launch reason,
-as before, and deletes nothing. The run keeps a late-launch watch (`cleanup.late_launch_until`, the
-30-minute start window): the periodic pass looks for the run's own Pod, and one that appears is saved
-(never registered: the run failed) and released. A confirmed absence after the window closes the
+as before, and deletes nothing. The run keeps a late-launch watch for its launch window (`lifecycle.late_launch_until`,
+one hour from its reservation): the periodic pass looks for the run's own Pod, and one that appears is
+saved (never registered: the run failed) and released. A confirmed absence after the window closes the
 watch; a Pod that cannot be verified is left `blocked` for an operator at the run deadline. A launch
 whose outcome was never recorded (the worker died) is looked up at the start deadline: an existing Pod
 that is the run's is adopted (`launch: adopted`), pinned to its UID, and observed like any other.

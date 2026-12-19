@@ -60,26 +60,38 @@ async def observe_session(
         observed = uncertain
     else:
         if verdict.kind == "ok":
-            read = adapter.get_session_status(
-                session_id=ns.id,
-                pod_name=verdict.workload.pod_name,
-                namespace=verdict.workload.namespace,
-                session_type=ns.session_type,
-                workload=verdict.workload,
-            )
+            # Inside an open launch window the launch's own objects are adopted (UIDs recorded) before they
+            # are read for readiness, so a session never becomes running without its recorded identity.
+            adopted = await adopt_in_window(db, adapter, ns, verdict.workload)
+            if adopted is not None:
+                verdict.workload = adopted
         else:
-            read = adapter.get_session_status(
-                session_id=ns.id,
-                pod_name=ns.compute_job_ref,
-                namespace=ns.provider_namespace or "bioaf-notebooks",
-                session_type=ns.session_type,
-            )
-        try:
-            observed = await asyncio.wait_for(read, timeout=STATUS_READ_TIMEOUT_SECONDS)
-        except Exception as exc:  # including a read that hangs past its bound
-            # Uncertainty, not failure: the overall startup deadline still applies.
-            logger.warning("Session %s status read failed (%s)", ns.id, type(exc).__name__)
+            adopted = None
+        if verdict.kind == "ok" and adopted is None:
+            logger.warning("Session %s: its launch's objects are not verified yet; not reporting it ready", ns.id)
             observed = uncertain
+        else:
+            if verdict.kind == "ok":
+                read = adapter.get_session_status(
+                    session_id=ns.id,
+                    pod_name=verdict.workload.pod_name,
+                    namespace=verdict.workload.namespace,
+                    session_type=ns.session_type,
+                    workload=verdict.workload,
+                )
+            else:
+                read = adapter.get_session_status(
+                    session_id=ns.id,
+                    pod_name=ns.compute_job_ref,
+                    namespace=ns.provider_namespace or "bioaf-notebooks",
+                    session_type=ns.session_type,
+                )
+            try:
+                observed = await asyncio.wait_for(read, timeout=STATUS_READ_TIMEOUT_SECONDS)
+            except Exception as exc:  # including a read that hangs past its bound
+                # Uncertainty, not failure: the overall startup deadline still applies.
+                logger.warning("Session %s status read failed (%s)", ns.id, type(exc).__name__)
+                observed = uncertain
 
     target = {"organization_id": ns.organization_id, "session_id": ns.id, "expected_job_ref": ns.compute_job_ref}
     details = observed.provider_details or {}
@@ -435,30 +447,34 @@ async def _merge_lifecycle_where(db: AsyncSession, ns, patch: dict, condition: s
 
 
 async def adopt_in_window(db: AsyncSession, adapter, ns, workload):
-    """Inside an open launch window: record the UIDs of the launch's own objects before anything acts on them.
+    """The one way identity is taken from what exists inside an open launch window: persisted, then used.
 
-    Each UID is persisted only if none is recorded yet (the statement decides), so a retry, or anything
-    that appears later under the same names, is checked against exactly what was adopted. Outside the
-    window, or when nothing new can be read, the workload is returned unchanged."""
+    The launch's own objects on the recorded instance are read; each UID not yet recorded is written only if
+    none is recorded at that moment (the statement decides), and the result is committed before anything
+    acts. The workload returned carries exactly the UIDs then recorded (a worker that lost the race uses the
+    winner's) and is strict, so nothing is ever acted on by its labels. A read that fails, or finds something
+    under the names that is not the session's, returns None: the caller does nothing now (retried later).
+    Outside a window (a strict workload) it is returned unchanged.
+    """
     if getattr(workload, "strict", True) or not callable(getattr(adapter, "read_owned_identity", None)):
         return workload
     found = await adapter.read_owned_identity(workload)
     if found.get("state") not in ("bound", "nothing"):
-        return workload
-    updates = {}
+        logger.warning(
+            "Notebook session %s: its launch's objects could not be verified now (%s)", ns.id, found.get("state")
+        )
+        return None
     for key in ("pod_uid", "service_uid"):
         if found.get(key) and not getattr(workload, key, None):
-            if await _merge_lifecycle_where(
+            await _merge_lifecycle_where(
                 db, ns, {key: found[key]}, f"provider_metadata #>> '{{lifecycle,{key}}}' IS NULL"
-            ):
-                updates[key] = found[key]
-    if updates:
-        await db.refresh(ns, ["provider_metadata"])
-        lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
-        workload = workload.model_copy(
-            update={"pod_uid": lifecycle.get("pod_uid"), "service_uid": lifecycle.get("service_uid")}
-        )
-    return workload
+            )
+    await db.commit()  # durable before any command or delete (a crash after acting leaves it recorded)
+    await db.refresh(ns, ["provider_metadata"])
+    lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
+    return workload.model_copy(
+        update={"pod_uid": lifecycle.get("pod_uid"), "service_uid": lifecycle.get("service_uid"), "strict": True}
+    )
 
 
 async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetime) -> None:
@@ -481,6 +497,9 @@ async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetim
             await record_cleanup(db, ns, verdict.cleanup or {})
         return
     workload = await adopt_in_window(db, adapter, ns, verdict.workload)
+    if workload is None:
+        await record_cleanup(db, ns, {"state": "pending"})
+        return
     release = await asyncio.wait_for(adapter.release_session_resources(workload), timeout=ITEM_TIMEOUT_SECONDS)
     outcome = release.as_cleanup(now)
     lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
@@ -750,8 +769,22 @@ async def _bind_once(db: AsyncSession, ns, binding: dict) -> bool:
             "THEN jsonb_build_object('cleanup', (provider_metadata #> '{lifecycle,cleanup}') "
             '|| \'{"state": "pending", "detail": null}\'::jsonb) ELSE \'{}\'::jsonb END) '
             "WHERE id = :id AND organization_id = :org "
-            "AND provider_metadata #>> '{lifecycle,cluster_instance}' IS NULL"
+            "AND provider_metadata #>> '{lifecycle,cluster_instance}' IS NULL "
+            # Still the workload that was verified, and no UID recorded meanwhile that differs from it.
+            "AND compute_job_ref IS NOT DISTINCT FROM :ref "
+            "AND (provider_metadata #>> '{lifecycle,pod_uid}' IS NULL "
+            "OR provider_metadata #>> '{lifecycle,pod_uid}' = CAST(:pod_uid AS text)) "
+            "AND (provider_metadata #>> '{lifecycle,service_uid}' IS NULL "
+            "OR provider_metadata #>> '{lifecycle,service_uid}' = CAST(:service_uid AS text))"
         ),
-        {"binding": json.dumps(binding), "detail": IDENTITY_STEP_DETAIL, "id": ns.id, "org": ns.organization_id},
+        {
+            "binding": json.dumps(binding),
+            "detail": IDENTITY_STEP_DETAIL,
+            "id": ns.id,
+            "org": ns.organization_id,
+            "ref": ns.compute_job_ref,
+            "pod_uid": binding.get("pod_uid"),
+            "service_uid": binding.get("service_uid"),
+        },
     )
     return bool(result.rowcount)

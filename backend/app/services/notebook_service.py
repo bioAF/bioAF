@@ -740,7 +740,12 @@ async def terminate_verified(
         from app.services.notebook_lifecycle import adopt_in_window
 
         # Inside an open launch window the launch's own objects are adopted (their UIDs recorded) first.
-        verdict.workload = await adopt_in_window(session, adapter, ns, verdict.workload)
+        adopted = await adopt_in_window(session, adapter, ns, verdict.workload)
+        if adopted is None:
+            # Not verifiable now: nothing is done; the retry saves first when it ran.
+            await mark_cleanup_pending(session, ns, save_outputs=ran)
+            return TerminationResult()
+        verdict.workload = adopted
     claim = None
     if verdict.kind == "ok" and ran:
         from app.services.notebook_lifecycle import claim_save

@@ -515,10 +515,10 @@ class KubernetesNotebookProvider(NotebookProvider):
         from app.adapters.registry import get_storage_adapter
 
         if workload is not None:
-            await self._get_api_client_async()
-            self._require_instance(workload.cluster_instance)
+            core_client, _instance = await self._client_on(workload.cluster_instance)
             pod_name, namespace = workload.pod_name, workload.namespace
-        core_client = await k8s_call(self._get_k8s_core_client)
+        else:
+            core_client = await k8s_call(self._get_k8s_core_client)
         if workload is not None:
             ownership = await asyncio.to_thread(pod_ownership, core_client, workload)
             if ownership != "owned":
@@ -1234,8 +1234,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         # One client for every create, and the instance recorded is that client's: built together with no
         # await between them, so a concurrent refresh cannot put the Pod on one cluster and the record on
         # another. A client for any other instance than the reservation's creates nothing.
-        core_client, pinned_instance = await k8s_call(self._pinned_core_client)
-        self._require_instance(session_spec.get("cluster_instance"))
+        core_client, pinned_instance = await self._client_on(session_spec.get("cluster_instance"))
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
         workload = launch_workload(session_spec, namespace).model_copy(update={"cluster_instance": pinned_instance})
         if secret_name:
@@ -1507,11 +1506,8 @@ class KubernetesNotebookProvider(NotebookProvider):
             # The notebook gateway loads adapters at start, before compute exists on a new installation; read
             # the cluster now if none is recorded yet (a database read only while the endpoint is missing).
             await self._gke.load_cluster_config()
-            if workload.cluster_instance:
-                # A grant is only for the cluster instance the session was reserved on (fresh config).
-                await self._get_api_client_async()
-                self._require_instance(workload.cluster_instance)
-            core = await k8s_call(self._get_k8s_core_client)
+            # A grant is only for the cluster instance the session was reserved on (fresh config, pinned client).
+            core, _instance = await self._client_on(workload.cluster_instance)
             pod = await asyncio.to_thread(
                 core.read_namespaced_pod,
                 workload.pod_name,
@@ -1599,6 +1595,22 @@ class KubernetesNotebookProvider(NotebookProvider):
             return None
         return self._gke.client_instance()
 
+    async def _client_on(self, expected: str | None):
+        """A core client pinned to ``expected`` (when recorded), and the instance it targets.
+
+        The one way an action on a recorded workload gets its client: refreshed, then the client and its
+        instance read together (``_pinned_core_client``), then compared, so no refresh can fall between the
+        check and the client every command and delete then uses."""
+        if expected:
+            await self._get_api_client_async()  # fresh config before comparing (as before, only when recorded)
+        core, instance = await k8s_call(self._pinned_core_client)
+        if expected and instance != expected:
+            raise NotebookClusterChangedError(
+                "The cluster this session ran on has been replaced or is not the one bioAF is connected to, "
+                "so bioAF did not act on it. An administrator can recover its resources."
+            )
+        return core, instance
+
     def _pinned_core_client(self):
         """A core client and the cluster instance it targets, read together (run through ``k8s_call``).
 
@@ -1629,9 +1641,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         """Delete the session's pod and Service, each verified and independently; see lifecycle."""
         from app.adapters.notebooks.lifecycle import release_workload
 
-        await self._get_api_client_async()
-        self._require_instance(workload.cluster_instance)
-        core_client = await k8s_call(self._get_k8s_core_client)
+        core_client, _instance = await self._client_on(workload.cluster_instance)
         return await asyncio.to_thread(release_workload, core_client, workload)
 
     async def _update_session_in_db(
@@ -1686,10 +1696,10 @@ class KubernetesNotebookProvider(NotebookProvider):
         # (The bare legacy path, which names no owner and verifies nothing, is unchanged.)
         expected_instance = (workload.cluster_instance if workload is not None else None) or cluster_instance
         pinned_instance = expected_instance
+        pinned_core = None
         if workload is not None or user_id is not None or expected_instance:
-            await self._get_api_client_async()
-            self._require_instance(expected_instance)
-            pinned_instance = expected_instance or self._gke.client_instance()
+            pinned_core, current = await self._client_on(expected_instance)
+            pinned_instance = expected_instance or current
         if workload is not None and not workload.cluster_instance and pinned_instance:
             workload = workload.model_copy(update={"cluster_instance": pinned_instance})
         if session_type == "headless":
@@ -1697,7 +1707,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             # passes; its results are /outputs and its executed notebook. Addressed by numeric id.
             gcs_home_prefix = ""
             pod_name = pod_name or notebook_pod_name(session_id)
-        core_client = await k8s_call(self._get_k8s_core_client)
+        core_client = pinned_core if pinned_core is not None else await k8s_call(self._get_k8s_core_client)
         pod_name_for_exec = pod_name if ran else ""
         if workload is not None:
             # A launch that never recorded its names is addressed by the naming rule (never an empty name).

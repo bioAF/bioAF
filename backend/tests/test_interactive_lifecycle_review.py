@@ -1019,3 +1019,232 @@ async def test_a_stop_during_a_launch_whose_worker_then_dies_still_cleans_up_its
     core.services[f"bioaf-notebook-svc-{ns.id}"] = notebook_service(ns.id, uid="late-svc")
     await _pass(factory, adapter, monkeypatch, now)
     assert {d[1] for d in core.deletes()} == {"pod", "service"}
+
+
+# -- twelfth review -------------------------------------------------------------------------------
+
+
+def _window_lifecycle(**extra):
+    from datetime import datetime, timedelta, timezone
+
+    from tests.test_notebook_lifecycle_state import CLUSTER
+
+    now = datetime.now(timezone.utc)
+    return {
+        "reserved_at": now.isoformat(),
+        "cluster": CLUSTER,
+        "cluster_instance": "instance-test",
+        "late_launch_until": (now + timedelta(hours=1)).isoformat(),
+        **extra,
+    }
+
+
+async def test_a_refresh_between_the_check_and_the_client_never_deletes_on_another_cluster(
+    mode_adapter_factory, monkeypatch
+):
+    """Twelfth review: release checked the instance, then a refresh handed it a client for another cluster."""
+    from app.adapters.notebooks.kubernetes import NotebookClusterChangedError, notebook_workload
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s
+
+    other = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
+    adapter = _k8s(mode_adapter_factory, monkeypatch, FakeCore())
+    current = {"instance": "instance-test", "core": FakeCore()}
+
+    def instance():
+        seen = current["instance"]
+        current.update(instance="other-instance", core=other)  # a concurrent refresh lands right after the check
+        return seen
+
+    adapter._gke.client_instance = instance
+    adapter._get_k8s_core_client = lambda: current["core"]
+    adapter._get_api_client_async = AsyncMock()
+    workload = notebook_workload(42, 7, "jupyter").model_copy(
+        update={"cluster_instance": "instance-test", "pod_uid": "pod-uid-1", "service_uid": "svc-uid-1"}
+    )
+    with pytest.raises(NotebookClusterChangedError):
+        await adapter.release_session_resources(workload)
+    assert other.deletes() == []
+
+
+@pytest.mark.parametrize("case", ["another worker adopted first", "identity unreadable"])
+async def test_launch_window_cleanup_acts_only_on_the_uids_recorded(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, case
+):
+    """Twelfth review: a worker that lost the adoption race went on by labels (replacements deleted), and a
+    failed identity read still let cleanup proceed."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session,
+        admin_user,
+        status="failed",
+        metadata={"lifecycle": _window_lifecycle(cleanup={"state": "pending"})},
+        unbound=True,
+    )
+    core = FakeCore(
+        pods=[notebook_pod(ns.id, ns.user_id, uid="replacement")], services=[notebook_service(ns.id, uid="svc-r")]
+    )
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    original = adapter.read_owned_identity
+
+    async def racing(workload):
+        if case == "identity unreadable":
+            return {"state": "unreadable"}
+        found = await original(workload)
+        async with factory() as db:  # the other worker recorded the launch's own UIDs first
+            row = await db.get(type(ns), ns.id)
+            lc = {**row.provider_metadata["lifecycle"], "pod_uid": "original", "service_uid": "svc-o"}
+            row.provider_metadata = {**row.provider_metadata, "lifecycle": lc}
+            await db.commit()
+        return found
+
+    adapter.read_owned_identity = racing
+    await _pass(factory, adapter, monkeypatch, None)
+    assert core.deletes() == [], core.deletes()
+    if case == "another worker adopted first":
+        assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["pod_uid"] == "original"
+
+
+async def test_a_crash_after_deleting_leaves_the_adopted_uids_recorded(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Twelfth review: adopted UIDs were committed after the deletes; a crash in between let the next
+    attempt adopt (and delete) replacements."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _pass, _row, _seed
+
+    class _Crash(BaseException):
+        pass
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session,
+        admin_user,
+        status="failed",
+        metadata={"lifecycle": _window_lifecycle(cleanup={"state": "pending"})},
+        unbound=True,
+    )
+    core = FakeCore(
+        pods=[notebook_pod(ns.id, ns.user_id, uid="launched")], services=[notebook_service(ns.id, uid="svc-l")]
+    )
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    delete = core.delete_namespaced_pod
+
+    def delete_then_crash(name, namespace, body=None, **kw):
+        delete(name, namespace, body, **kw)
+        raise _Crash()
+
+    core.delete_namespaced_pod = delete_then_crash
+    with pytest.raises(_Crash):
+        await _pass(factory, adapter, monkeypatch, None)
+    recorded = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert (recorded["pod_uid"], recorded["service_uid"]) == ("launched", "svc-l")  # durable before the delete
+    core.delete_namespaced_pod = delete
+    core.pods[f"bioaf-notebook-{ns.id}"] = notebook_pod(ns.id, ns.user_id, uid="replacement")
+    before = len(core.deletes())
+    await _pass(factory, adapter, monkeypatch, None)
+    assert all(c[4] != "replacement" for c in core.deletes()[before:] if c[1] == "pod")
+    assert core.pods[f"bioaf-notebook-{ns.id}"].metadata.uid == "replacement"
+
+
+async def test_readiness_inside_the_launch_window_records_the_uids_before_running(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Twelfth review: readiness made the session ``running`` before the launch reply, with no UIDs recorded."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="starting", metadata={"lifecycle": _window_lifecycle()}, unbound=True)
+    core = FakeCore(
+        pods=[notebook_pod(ns.id, ns.user_id, uid="launched")], services=[notebook_service(ns.id, uid="svc-l")]
+    )
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core, url="http://1.2.3.4:8888")
+    await _pass(factory, adapter, monkeypatch, None)
+    row = await _row(factory, ns.id)
+    lifecycle = row.provider_metadata["lifecycle"]
+    assert (lifecycle.get("pod_uid"), lifecycle.get("service_uid")) == ("launched", "svc-l")
+
+
+@pytest.mark.parametrize("race", ["pod uid recorded meanwhile", "workload changed meanwhile"])
+async def test_the_upgrade_step_refuses_a_record_that_changed_during_verification(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, race
+):
+    """Twelfth review: the step overwrote a Pod UID recorded meanwhile, and reported ``bound`` after the
+    record's workload reference changed."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="running", unbound=True)
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id)], services=[notebook_service(ns.id)])
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    adapter._get_api_client_async = AsyncMock()
+    original = adapter.read_owned_identity
+
+    async def racing(workload):
+        found = await original(workload)
+        async with factory() as db:
+            row = await db.get(type(ns), ns.id)
+            if race == "pod uid recorded meanwhile":
+                lc = {**row.provider_metadata["lifecycle"], "pod_uid": "recorded-meanwhile"}
+                row.provider_metadata = {**row.provider_metadata, "lifecycle": lc}
+            else:
+                row.compute_job_ref = "bioaf-notebook-relaunched"
+            await db.commit()
+        return found
+
+    adapter.read_owned_identity = racing
+    async with factory() as db:
+        [finding] = await bind_records_at_upgrade(db, adapter, apply=True)
+    assert finding.state == "changed"
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert "cluster_instance" not in lifecycle
+    if race == "pod uid recorded meanwhile":
+        assert lifecycle["pod_uid"] == "recorded-meanwhile"
+
+
+async def test_an_access_secret_attached_to_an_unverified_pod_is_never_deleted(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Twelfth review: with no Pod UID recorded, a Secret naming some Pod owner was deleted anyway."""
+    from datetime import timedelta
+
+    from kubernetes.client import V1ObjectMeta, V1OwnerReference, V1Secret
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_identity import bound
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session, admin_user, status="failed", metadata={"lifecycle": bound({}, pod_uid=None)}, unbound=True
+    )
+    core = FakeCore()
+    name = f"bioaf-notebook-access-{ns.id}"
+    core.secrets[name] = V1Secret(
+        metadata=V1ObjectMeta(
+            name=name,
+            namespace="bioaf-notebooks",
+            uid="secret-uid",
+            labels={"bioaf.io/session": str(ns.id), "bioaf.io/user": str(ns.user_id), "bioaf.io/type": "jupyter"},
+            owner_references=[V1OwnerReference(api_version="v1", kind="Pod", name="x", uid="some-pod")],
+        )
+    )
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=1))
+    assert name in core.secrets

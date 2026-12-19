@@ -96,7 +96,10 @@ def _secret_belongs(secret, w: NotebookWorkload) -> bool:
         return False
     owners = (getattr(secret.metadata, "owner_references", None) or []) if secret.metadata else []
     owner_uids = {getattr(o, "uid", None) for o in owners if getattr(o, "kind", None) == "Pod"}
-    return not owner_uids or not w.pod_uid or w.pod_uid in owner_uids
+    if not owner_uids:
+        return True  # never attached to a Pod (its owner patch failed): the session's labels decide
+    # Attached to a Pod: only the session's recorded Pod proves it is this session's Secret.
+    return bool(w.pod_uid) and w.pod_uid in owner_uids
 
 
 def _release_one(
