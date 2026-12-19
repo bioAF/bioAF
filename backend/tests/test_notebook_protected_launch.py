@@ -150,7 +150,7 @@ class _LaunchCore(FakeCore):
 
 async def _launch(adapter, monkeypatch, core, spec):
     monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
-    monkeypatch.setattr(adapter, "_ensure_gcs_secret", lambda ns: False)
+    monkeypatch.setattr(adapter, "_ensure_gcs_secret", lambda ns, core=None: False)
 
     async def ready_namespace(*a, **k):
         return None

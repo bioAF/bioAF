@@ -15,7 +15,8 @@ import base64
 import hashlib
 import tempfile
 import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable
 
 from kubernetes import client, config
 from app.logging_config import get_app_logger
@@ -213,6 +214,22 @@ def api_client_for(endpoint: str, ca_cert: bytes, auth_header_name: str, authori
     return api_client
 
 
+class ClusterTargetMismatch(RuntimeError):
+    """The client is not on the cluster instance the operation is bound to (replaced, or unreadable)."""
+
+
+@dataclass(frozen=True)
+class ClusterHandle:
+    """One operation's view of one cluster: the instance, and every client the operation uses, all built from
+    the same cached client inside one consistency window (``GkeConnection.acquire``)."""
+
+    instance: str | None
+    core: Any = None
+    apps: Any = None
+    rbac: Any = None
+    api_client: Any = None
+
+
 class GkeConnection:
     """Managed-Kubernetes connection + auth shared by the K8s BAL providers.
 
@@ -293,6 +310,60 @@ class GkeConnection:
     def client_instance(self) -> str | None:
         """The cluster instance the cached out-of-cluster client was built for (None: none built)."""
         return self.client_entry()[1]
+
+    async def acquire(
+        self,
+        expected: str | None,
+        *,
+        refresh: bool = True,
+        core: Callable[[], Any] | None = None,
+        apps: Callable[[], Any] | None = None,
+        rbac: Callable[[], Any] | None = None,
+        api: Callable[[], Any] | None = None,
+    ) -> ClusterHandle:
+        """The one way an operation gets its clients: verified against ``expected`` and consistent.
+
+        ``refresh`` reloads the config first (off the event loop) when there is an expected instance to
+        check. Then, on a worker thread, the requested clients are built from the cached client inside one
+        window: the cached client and its instance are read before and after, and a rebuild in between is
+        retried, so every client in the handle targets the instance it reports. A handle whose instance is
+        not ``expected`` raises ``ClusterTargetMismatch``. Each retry of an operation acquires anew.
+        """
+        if expected and refresh:
+            await self.get_api_client_async()
+
+        def optional(getter):
+            # The raw API client serves address reads only: when it cannot be built the operation goes on
+            # without it (its address reads report unreadable), never with a client from elsewhere.
+            try:
+                return getter()
+            except Exception:
+                return None
+
+        def bind() -> ClusterHandle:
+            if self.client_entry()[0] is None:
+                try:
+                    self.get_api_client()  # build the cached client first, so the window agrees at once
+                except Exception:
+                    pass  # the getters below report it (or supply their own clients)
+            for _attempt in range(3):
+                before_client, before = self.client_entry()[0], self.client_instance()
+                handle = ClusterHandle(
+                    instance=before,
+                    core=core() if core else None,
+                    apps=apps() if apps else None,
+                    rbac=rbac() if rbac else None,
+                    api_client=optional(api) if api else None,
+                )
+                after_client, after = self.client_entry()[0], self.client_instance()
+                if after_client is before_client and after == before:
+                    return handle
+            raise ClusterTargetMismatch("the cluster client changed repeatedly while an operation acquired it")
+
+        handle = await k8s_call(bind)
+        if expected and handle.instance != expected:
+            raise ClusterTargetMismatch("the client is not on the cluster instance this operation is bound to")
+        return handle
 
     def uses_credential(self, key: str) -> bool:
         """Whether the resolved cluster backend uses the stored credential ``key`` at all.

@@ -605,7 +605,7 @@ class KubernetesNotebookProvider(NotebookProvider):
     # -- Namespace setup --
 
     async def ensure_notebook_namespace(
-        self, namespace: str = DEFAULT_NOTEBOOK_NAMESPACE, gcp_sa_email: str = ""
+        self, namespace: str = DEFAULT_NOTEBOOK_NAMESPACE, gcp_sa_email: str = "", handle=None
     ) -> None:
         """Ensure the notebook namespace and runner service account exist, bound to ``gcp_sa_email``.
 
@@ -615,16 +615,21 @@ class KubernetesNotebookProvider(NotebookProvider):
         """
         from kubernetes.client.rest import ApiException
 
+        # The caller's acquisition (a launch sets up and creates on one cluster), or this call's own.
+        if handle is None:
+            handle = await self._acquire(None, refresh=False, rbac=True)
         eks = on_eks()
-        if self._namespace_ready and self._namespace_instance != self._gke.client_instance():
+        if self._namespace_ready and self._namespace_instance != handle.instance:
             # Set up on another cluster instance: a replacement starts with no namespace or account.
             self._namespace_ready = False
         if self._namespace_ready:
-            await self._bind_runner(namespace, gcp_sa_email, eks)
+            await self._bind_runner(namespace, gcp_sa_email, eks, handle.core)
             return
+        if handle.rbac is None:
+            # Setup needs RBAC too: acquired for the same verified instance as the caller's handle.
+            handle = await self._acquire(handle.instance, refresh=False, rbac=True)
 
-        core_v1 = await k8s_call(self._get_k8s_core_client)
-        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
+        core_v1, rbac_v1 = handle.core, handle.rbac
 
         try:
             await k8s_call(core_v1.read_namespace, name=namespace)
@@ -645,9 +650,9 @@ class KubernetesNotebookProvider(NotebookProvider):
                 binding="bioaf-notebook-runner-binding",
                 service_account=NOTEBOOK_RUNNER_SERVICE_ACCOUNT,
             )
-            await self._bind_runner(namespace, gcp_sa_email, eks)
+            await self._bind_runner(namespace, gcp_sa_email, eks, core_v1)
             self._namespace_ready = True
-            self._namespace_instance = self._gke.client_instance()
+            self._namespace_instance = handle.instance
             return
         except ApiException as e:
             if e.status != 404:
@@ -682,15 +687,15 @@ class KubernetesNotebookProvider(NotebookProvider):
         logger.info("Created service account bioaf-notebook-runner in %s", namespace)
 
         if eks:
-            await self._bind_runner(namespace, gcp_sa_email, eks)
+            await self._bind_runner(namespace, gcp_sa_email, eks, core_v1)
         self._namespace_ready = True
-        self._namespace_instance = self._gke.client_instance()
+        self._namespace_instance = handle.instance
 
-    async def _bind_runner(self, namespace: str, identity: str, eks: bool) -> None:
-        """Patch the runner binding (GKE, failures logged) or confirm it (EKS, failures raised)."""
+    async def _bind_runner(self, namespace: str, identity: str, eks: bool, core_v1) -> None:
+        """Patch the runner binding (GKE, failures logged) or confirm it (EKS, failures raised), on the
+        operation's cluster (``core_v1``)."""
         if not eks and not identity:
             return
-        core_v1 = await k8s_call(self._get_k8s_core_client)
         if eks:
             await k8s_call(
                 confirm_service_account_annotations,
@@ -711,7 +716,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             candidates.append(cfg.get("notebook_runner_role_arn"))
         return recorded_identity(candidates, workload="notebook session")
 
-    def _ensure_gcs_secret(self, namespace: str) -> bool:
+    def _ensure_gcs_secret(self, namespace: str, core_client=None) -> bool:
         """Create a K8s Secret with the GCP SA key for GCS access.
 
         Returns True if the secret exists (created or already present).
@@ -727,7 +732,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         if not sa_key:
             return False
 
-        core_client = self._get_k8s_core_client()
+        core_client = core_client if core_client is not None else self._get_k8s_core_client()
         secret_name = "bioaf-gcs-sa-key"
 
         try:
@@ -1231,17 +1236,18 @@ class KubernetesNotebookProvider(NotebookProvider):
 
     async def _k8s_launch_session(self, session_spec: dict) -> dict:
         """Launch a notebook pod on the GKE interactive node pool."""
-        await self._get_api_client_async()
-        # The reservation recorded the instance; a client for any other one (a replacement) creates nothing.
-        self._require_instance(session_spec.get("cluster_instance"))
+        # One acquisition for the whole launch: namespace setup, the credentials Secret and every create use
+        # clients for one cluster, verified against the reservation's instance (a client for any other one,
+        # a replacement, creates nothing), and the instance recorded is that cluster's.
+        handle = await self._acquire(session_spec.get("cluster_instance"))
 
         session_id = session_spec.get("session_id", 0)
         namespace = DEFAULT_NOTEBOOK_NAMESPACE
 
-        await self.ensure_notebook_namespace(namespace, gcp_sa_email=self._runner_identity(session_spec))
+        await self.ensure_notebook_namespace(namespace, gcp_sa_email=self._runner_identity(session_spec), handle=handle)
 
         # Ensure GCS credentials secret exists for bucket access
-        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace)
+        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, handle.core)
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
         gcs_home_prefix = pod_manifest.pop("_gcs_home_prefix")
@@ -1261,10 +1267,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         else:
             container_port = 8787
 
-        # One client for every create, and the instance recorded is that client's: built together with no
-        # await between them, so a concurrent refresh cannot put the Pod on one cluster and the record on
-        # another. A client for any other instance than the reservation's creates nothing.
-        core_client, pinned_instance = await self._client_on(session_spec.get("cluster_instance"))
+        core_client, pinned_instance = handle.core, handle.instance
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
         workload = launch_workload(session_spec, namespace).model_copy(update={"cluster_instance": pinned_instance})
         if secret_name:
@@ -1486,8 +1489,10 @@ class KubernetesNotebookProvider(NotebookProvider):
         if self.is_local:
             return OwnedIdentity(state="unreadable")
         try:
+            # Fresh config, then clients verified against the recorded instance (a launch window): never another
+            # cluster's UIDs. The upgrade step has no recorded instance and reads the current one.
             await self._get_api_client_async()
-            core, instance = await k8s_call(self._pinned_core_client)
+            core, instance = await self._client_on(workload.cluster_instance, refresh=False)
         except Exception:
             return OwnedIdentity(state="unreadable")
         if not instance:
@@ -1567,7 +1572,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         if self.is_local:
             return {}
-        core = await k8s_call(self._get_k8s_core_client)
+        core = (await self._acquire(None, refresh=False)).core
 
         def read() -> dict[int, list[str]]:
             found: dict[int, list[str]] = {}
@@ -1625,55 +1630,32 @@ class KubernetesNotebookProvider(NotebookProvider):
             return None
         return self._gke.client_instance()
 
-    async def _client_on(self, expected: str | None):
-        """A core client pinned to ``expected`` (when recorded), and the instance it targets.
+    async def _acquire(self, expected: str | None, *, refresh: bool = True, rbac: bool = False, api: bool = False):
+        """This operation's clients, from the shared connection (``GkeConnection.acquire``): verified against
+        ``expected`` (when recorded) and all built from one cached client, so every create, read, exec and
+        delete in the operation reaches the cluster the handle reports."""
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
 
-        The one way an action on a recorded workload gets its client: refreshed, then the client and its
-        instance read together (``_pinned_core_client``), then compared, so no refresh can fall between the
-        check and the client every command and delete then uses."""
-        if expected:
-            await self._get_api_client_async()  # fresh config before comparing (as before, only when recorded)
-        core, instance = await k8s_call(self._pinned_core_client)
-        if expected and instance != expected:
+        if expected and refresh:
+            await self._get_api_client_async()  # fresh config before comparing (the adapter's refresh seam)
+        try:
+            return await self._gke.acquire(
+                expected,
+                refresh=False,
+                core=self._get_k8s_core_client,
+                rbac=self._get_k8s_rbac_client if rbac else None,
+                api=self._get_api_client if api else None,
+            )
+        except ClusterTargetMismatch as exc:
             raise NotebookClusterChangedError(
                 "The cluster this session ran on has been replaced or is not the one bioAF is connected to, "
                 "so bioAF did not act on it. An administrator can recover its resources."
-            )
-        return core, instance
+            ) from exc
 
-    def _pinned_core_client(self):
-        """A core client and the cluster instance it targets, read together (run through ``k8s_call``).
-
-        The instance is read before and after the client is built; a refresh in between is retried, so the
-        pair always describes one cluster: every create goes through this client, and its instance is the
-        one recorded."""
-        if self._gke.client_entry()[0] is None:
-            try:
-                self._gke.get_api_client()  # build the cached client first, so the readings below agree at once
-            except Exception:
-                pass  # the core client getter below reports it (or supplies its own client)
-        for _attempt in range(3):
-            before_client, before = self._gke.client_entry()[0], self._gke.client_instance()
-            core = self._get_k8s_core_client()
-            after_client, after = self._gke.client_entry()[0], self._gke.client_instance()
-            # The same cached client and instance on both sides: no rebuild fell inside, so the core client
-            # wraps that client and ``before`` is its cluster. Any rebuild in between changes one of them.
-            if after_client is before_client and after == before:
-                return core, before
-        raise NotebookClusterChangedError(
-            "The cluster client changed repeatedly while bioAF prepared this action, so nothing was done. Try again."
-        )
-
-    def _require_instance(self, expected: str | None) -> None:
-        """Refuse to act through a client for another cluster instance than ``expected`` (when recorded)."""
-        if not expected:
-            return
-        current = self._gke.client_instance()
-        if current != expected:
-            raise NotebookClusterChangedError(
-                "The cluster this session ran on has been replaced or is not the one bioAF is connected to, "
-                "so bioAF did not act on it. An administrator can recover its resources."
-            )
+    async def _client_on(self, expected: str | None, *, refresh: bool = True):
+        """The operation's Core client and the instance it targets (``_acquire``)."""
+        handle = await self._acquire(expected, refresh=refresh)
+        return handle.core, handle.instance
 
     async def release_session_resources(self, workload: NotebookWorkload) -> WorkloadRelease:
         """Delete the session's pod and Service, each verified and independently; see lifecycle."""
@@ -2178,21 +2160,31 @@ class KubernetesNotebookProvider(NotebookProvider):
         URL so callers read access_url off the normalized SessionStatus rather
         than reaching into the K8s client themselves.
         """
-        if session_type == "headless" and workload is not None and workload.cluster_instance:
-            # Read only the run's recorded cluster: the cached client may still target another one,
-            # whose namesake Pod must never decide this run's state.
-            try:
-                await self._get_api_client_async()
-                current = self._gke.client_instance()
-            except Exception:
-                current = None
-            if current != workload.cluster_instance:
-                state = "cluster_unknown" if current is None else "cluster_changed"
-                return {"session_id": session_id, "status": "unknown", "pod_name": pod_name, "pod_state": state}
-        core_client = await k8s_call(self._get_k8s_core_client)
-        if session_type in INTERACTIVE_SESSION_TYPES:
+        # Read only the recorded cluster, through clients acquired for this observation (the Core client and
+        # the raw Service reads from one cached client): another cluster's namesakes never decide this state.
+        # Headless reads refresh first, as before; interactive ones (session lists read many) compare the
+        # cached client with the record, and a stale one reads as changed until refreshed.
+        interactive = session_type in INTERACTIVE_SESSION_TYPES
+        expected = workload.cluster_instance if workload is not None else None
+        try:
+            handle = await self._acquire(expected, refresh=session_type == "headless", api=interactive)
+        except NotebookClusterChangedError:
+            return {"session_id": session_id, "status": "unknown", "pod_name": pod_name, "pod_state": "cluster_changed"}
+        except Exception:
+            if not expected:
+                raise
+            return {"session_id": session_id, "status": "unknown", "pod_name": pod_name, "pod_state": "cluster_unknown"}
+        core_client = handle.core
+        if interactive:
             return await asyncio.to_thread(
-                self._interactive_status, core_client, session_id, pod_name, namespace, session_type, workload
+                self._interactive_status,
+                core_client,
+                session_id,
+                pod_name,
+                namespace,
+                session_type,
+                workload,
+                handle.api_client,
             )
 
         if session_type == "headless":
@@ -2268,6 +2260,7 @@ class KubernetesNotebookProvider(NotebookProvider):
         namespace: str,
         session_type: str,
         workload: NotebookWorkload | None = None,
+        api_client=None,
     ) -> dict:
         """A Jupyter/RStudio session's status from the shared launch assessment (blocking).
 
@@ -2323,7 +2316,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             port = 8888 if session_type == "jupyter" else 8787
             if workload is not None:
                 # Ownership and the address from one Service response (see _verified_service_url).
-                url, why = self._verified_service_url(workload, port)
+                url, why = self._verified_service_url(workload, port, api_client)
                 if why == "service not verified":
                     logger.warning(
                         "Service for session %s is not verified as its own; no address published", session_id
@@ -2377,7 +2370,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             return "running"
         return "starting"
 
-    def _service_document(self, service_name: str, namespace: str) -> tuple[int | None, dict | None]:
+    def _service_document(self, service_name: str, namespace: str, api_client=None) -> tuple[int | None, dict | None]:
         """One raw read of a Service: (HTTP status, document), or (None, None) on any error.
 
         Uses raw httpx instead of the python K8s client (which returns a stale ``ingress: None``
@@ -2386,7 +2379,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         from app.adapters.kubernetes.connection import service_get
 
         try:
-            api_client = self._get_api_client()
+            # The operation's own client (from the same acquisition as its Core reads), else the cached one.
+            api_client = api_client if api_client is not None else self._get_api_client()
             if not api_client_auth_header(api_client):
                 return None, None
             resp = service_get(api_client, namespace, service_name)
@@ -2407,7 +2401,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         _, doc = self._service_document(service_name, namespace)
         return self._ingress_url(doc, container_port)
 
-    def _verified_service_url(self, workload: NotebookWorkload, container_port: int) -> tuple[str | None, str]:
+    def _verified_service_url(
+        self, workload: NotebookWorkload, container_port: int, api_client
+    ) -> tuple[str | None, str]:
         """The address of ``workload``'s Service, from the same response that proves it is the session's.
 
         One read: ownership (the shared Service rule) and the address come from one document, so a
@@ -2415,7 +2411,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         """
         from app.adapters.notebooks.lifecycle import service_document_belongs
 
-        status, doc = self._service_document(workload.service_name, workload.namespace)
+        if api_client is None:
+            return None, "service unreadable"  # no raw client for this observation's cluster
+        status, doc = self._service_document(workload.service_name, workload.namespace, api_client)
         if doc is None:
             return None, "service absent" if status == 404 else "service unreadable"
         if not service_document_belongs(doc, workload):
@@ -2425,7 +2423,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
     async def _k8s_list_sessions(self, filters: dict | None = None) -> list[dict]:
         """List notebook pods in the namespace."""
-        core_client = await k8s_call(self._get_k8s_core_client)
+        core_client = (await self._acquire(None, refresh=False)).core
         namespace = DEFAULT_NOTEBOOK_NAMESPACE
 
         label_selector = "bioaf.io/pool=interactive"

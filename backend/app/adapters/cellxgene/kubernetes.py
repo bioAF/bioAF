@@ -203,7 +203,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             raise RuntimeError("Cellxgene image not built yet. Enable the cellxgene component to trigger a build.")
         return uri
 
-    async def _ensure_gcp_secret(self, namespace: str) -> bool:
+    async def _ensure_gcp_secret(self, namespace: str, core_v1=None) -> bool:
         """Create or update a K8s Secret with the GCP service account key.
 
         Returns True if the secret exists (created or already present). Returns
@@ -221,7 +221,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             logger.info("No GCP service account key (vm_default mode); cellxgene pod will use Workload Identity")
             return False
 
-        core_v1 = await k8s_call(self._get_k8s_core_client)
+        if core_v1 is None:
+            core_v1 = (await self._acquire(None, refresh=False)).core
         secret_name = "gcp-sa-key"
 
         secret = client.V1Secret(
@@ -259,9 +260,11 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         A create whose reply is lost is read back and adopted only when it carries this attempt's
         labels. The returned provider_details name the UIDs the cluster assigned.
         """
-        await self._get_api_client_async()
         workload = workload or viewer_workload(publication_id)
-        self._require_instance(workload.cluster_instance)
+        # One acquisition for the whole deploy: namespace setup, the key Secret, the Deployment and the
+        # Service are created through clients for one cluster, verified against the recorded instance, and
+        # the instance reported is that cluster's (never read again after the creates).
+        handle = await self._acquire(workload.cluster_instance, apps=True)
         image = await self._resolve_image()
 
         namespace = workload.namespace
@@ -275,14 +278,13 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         if on_eks():
             candidates.append(cfg.get("cellxgene_runner_role_arn"))
         runner_identity = recorded_identity(candidates, workload="cellxgene viewer")
-        await self.ensure_cellxgene_namespace(namespace, gcp_sa_email=runner_identity)
-        has_gcs_key = await self._ensure_gcp_secret(namespace)
+        await self.ensure_cellxgene_namespace(namespace, gcp_sa_email=runner_identity, handle=handle)
+        has_gcs_key = await self._ensure_gcp_secret(namespace, core_v1=handle.core)
 
         name = workload.deployment_name
         labels = viewer_labels(workload)
         local_path = "/data/dataset.h5ad"
-        apps_v1 = await k8s_call(self._get_k8s_apps_client)
-        core_v1 = await k8s_call(self._get_k8s_core_client)
+        apps_v1, core_v1 = handle.apps, handle.core
 
         # The data-download init container runs the storage backend's CLI image and
         # copy command (CopyStager seam): GCS -> google/cloud-sdk:slim + gcloud
@@ -427,7 +429,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         )
         logger.info("Created cellxgene service %s in %s", workload.service_name, namespace)
 
-        instance = self._gke.client_instance()
+        instance = handle.instance
         return CellxgeneInstance(
             publication_id=publication_id,
             status=ServiceState.STARTING,
@@ -458,12 +460,28 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 return existing
             raise
 
-    def _require_instance(self, expected: str | None) -> None:
-        """Refuse to act through a client for another cluster instance than the recorded one."""
-        if expected and self._gke.client_instance() != expected:
+    async def _acquire(
+        self, expected: str | None, *, refresh: bool = True, apps: bool = False, rbac: bool = False, api: bool = False
+    ):
+        """This operation's clients, from the shared connection (``GkeConnection.acquire``): Apps, Core and the
+        raw API client from one cached client, verified against ``expected`` (when recorded)."""
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
+        if refresh:
+            await self._get_api_client_async()  # fresh config (the adapter's refresh seam)
+        try:
+            return await self._gke.acquire(
+                expected,
+                refresh=False,
+                core=self._get_k8s_core_client,
+                apps=self._get_k8s_apps_client if apps else None,
+                rbac=self._get_k8s_rbac_client if rbac else None,
+                api=self._get_api_client if api else None,
+            )
+        except ClusterTargetMismatch as exc:
             raise ViewerClusterChangedError(
                 "The cluster this viewer ran on has been replaced or is not the one bioAF is connected to."
-            )
+            ) from exc
 
     async def workload_cluster_instance(self) -> str | None:
         """The cluster instance this adapter's client targets now (fresh config), or None if unreadable."""
@@ -477,10 +495,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
     async def observe_viewer(self, workload: ViewerWorkload) -> ViewerObservation:
         """One bounded read of the viewer: ownership, readiness, diagnosis and the Service address."""
         try:
-            await self._get_api_client_async()
-            self._require_instance(workload.cluster_instance)
-            apps_v1 = await k8s_call(self._get_k8s_apps_client)
-            core_v1 = await k8s_call(self._get_k8s_core_client)
+            handle = await self._acquire(workload.cluster_instance, apps=True, api=True)
+            apps_v1, core_v1 = handle.apps, handle.core
         except ViewerClusterChangedError:
             return ViewerObservation(phase="foreign", detail="cluster replaced")
         except Exception as exc:
@@ -509,7 +525,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             if _owned(svc, workload) and selector == {"app": workload.deployment_name}:
                 service_present = True
                 observation["service_uid"] = _uid(svc)
-                address = await self._service_address(workload)
+                address = await self._service_address(workload, handle.api_client)
         except Exception:
             pass
         reported = (getattr(getattr(dep, "status", None), "ready_replicas", None) or 0) >= 1
@@ -554,10 +570,11 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 return True
         return False
 
-    async def _service_address(self, workload: ViewerWorkload) -> str | None:
-        """The Service's load-balancer IP or hostname, read from the API server document."""
+    async def _service_address(self, workload: ViewerWorkload, api_client) -> str | None:
+        """The Service's load-balancer IP or hostname, read from the API server document (the operation's client)."""
+        if api_client is None:
+            return None  # no raw client for this operation's cluster: the address is unreadable now
         try:
-            api_client = await k8s_call(self._get_api_client)
             resp = await asyncio.to_thread(service_get, api_client, workload.namespace, workload.service_name)
         except Exception:
             return None
@@ -601,8 +618,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
 
         An absent namespace has none. Labels are reported as found; callers verify ownership.
         """
-        await self._get_api_client_async()
-        core_v1 = await k8s_call(self._get_k8s_core_client)
+        core_v1 = (await self._acquire(None)).core
         try:
             listed = await k8s_call(
                 core_v1.list_namespaced_service, namespace=namespace, label_selector="bioaf.io/managed=true"
@@ -640,10 +656,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         controller remove the load balancer while the cluster still exists).
         """
         try:
-            await self._get_api_client_async()
-            self._require_instance(workload.cluster_instance)
-            apps_v1 = await k8s_call(self._get_k8s_apps_client)
-            core_v1 = await k8s_call(self._get_k8s_core_client)
+            handle = await self._acquire(workload.cluster_instance, apps=True)
+            apps_v1, core_v1 = handle.apps, handle.core
         except ViewerClusterChangedError:
             blocked = ResourceRelease(state="blocked", detail="cluster replaced")
             return ViewerRelease(deployment=blocked, service=blocked, pods=blocked)
@@ -778,7 +792,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
     # -- Namespace setup --
 
     async def ensure_cellxgene_namespace(
-        self, namespace: str = DEFAULT_CELLXGENE_NAMESPACE, gcp_sa_email: str = ""
+        self, namespace: str = DEFAULT_CELLXGENE_NAMESPACE, gcp_sa_email: str = "", handle=None
     ) -> None:
         """Ensure the cellxgene namespace and service account exist.
 
@@ -788,16 +802,21 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         even on the already-set-up path, since the namespace may have been
         created before Workload Identity was configured.
         """
+        # The caller's acquisition (a deploy sets up and creates on one cluster), or this call's own.
+        if handle is None:
+            handle = await self._acquire(None, refresh=False, rbac=True)
         eks = on_eks()
-        if self._namespace_ready and self._namespace_instance != self._gke.client_instance():
+        if self._namespace_ready and self._namespace_instance != handle.instance:
             # Set up on another cluster instance: a replacement starts with no namespace or account.
             self._namespace_ready = False
         if self._namespace_ready:
-            await self._bind_runner(namespace, gcp_sa_email, eks)
+            await self._bind_runner(namespace, gcp_sa_email, eks, handle.core)
             return
+        if handle.rbac is None:
+            # Setup needs RBAC too: acquired for the same verified instance as the caller's handle.
+            handle = await self._acquire(handle.instance, refresh=False, rbac=True)
 
-        core_v1 = await k8s_call(self._get_k8s_core_client)
-        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
+        core_v1, rbac_v1 = handle.core, handle.rbac
 
         try:
             await k8s_call(core_v1.read_namespace, name=namespace)
@@ -818,9 +837,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 binding="bioaf-cellxgene-runner-binding",
                 service_account=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
             )
-            await self._bind_runner(namespace, gcp_sa_email, eks)
+            await self._bind_runner(namespace, gcp_sa_email, eks, core_v1)
             self._namespace_ready = True
-            self._namespace_instance = self._gke.client_instance()
+            self._namespace_instance = handle.instance
             return
         except ApiException as e:
             if e.status != 404:
@@ -855,15 +874,15 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         logger.info("Created service account bioaf-cellxgene-runner in %s", namespace)
 
         if eks:
-            await self._bind_runner(namespace, gcp_sa_email, eks)
+            await self._bind_runner(namespace, gcp_sa_email, eks, core_v1)
         self._namespace_ready = True
-        self._namespace_instance = self._gke.client_instance()
+        self._namespace_instance = handle.instance
 
-    async def _bind_runner(self, namespace: str, identity: str, eks: bool) -> None:
-        """Patch the runner binding (GKE, failures logged) or confirm it (EKS, failures raised)."""
+    async def _bind_runner(self, namespace: str, identity: str, eks: bool, core_v1) -> None:
+        """Patch the runner binding (GKE, failures logged) or confirm it (EKS, failures raised), on the
+        operation's cluster (``core_v1``)."""
         if not eks and not identity:
             return
-        core_v1 = await k8s_call(self._get_k8s_core_client)
         if eks:
             await k8s_call(
                 confirm_service_account_annotations,
