@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from kubernetes.client.rest import ApiException
 
-from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 from app.settings_contract import ComputeMode
 
@@ -135,10 +135,14 @@ async def test_the_cellxgene_pod_does_not_mount_a_kubernetes_api_token():
         patch.object(provider, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
         patch.object(provider, "_ensure_gcp_secret", AsyncMock(return_value=False)),
         patch.object(provider, "_get_k8s_core_client", return_value=MagicMock()),
+        # The staging configuration (verified target, key mode) is covered in test_key_secret_staging.py.
+        patch("app.adapters.kubernetes.key_secret.staging_config", AsyncMock(return_value={})),
+        patch.object(provider._gke, "get_api_client", MagicMock()),
         patch.object(provider, "_get_k8s_apps_client", return_value=apps),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch("app.runtime.spawn"),
     ):
-        await provider.deploy(3, "gs://b/k", "Dataset")
+        provider._gke.client_instance = lambda: "instance-a"  # the recorded attempt's cluster
+        await provider.deploy(3, "gs://b/k", "Dataset", workload=viewer_workload(3, cluster_instance="instance-a"))
     spec = apps.create_namespaced_deployment.call_args[1]["body"].spec.template.spec
     assert spec.automount_service_account_token is False

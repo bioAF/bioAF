@@ -255,6 +255,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         labels. The returned provider_details name the UIDs the cluster assigned.
         """
         workload = workload or viewer_workload(publication_id)
+        if not workload.cluster_instance:
+            # Every later observation and release is verified against the recorded target; none is recorded.
+            raise ViewerClusterChangedError("The viewer's cluster was not recorded; nothing was created.")
         # One acquisition for the whole deploy: namespace setup, the key Secret, the Deployment and the
         # Service are created through clients for one cluster, verified against the recorded instance, and
         # the instance reported is that cluster's (never read again after the creates).
@@ -523,7 +526,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         return self._gke.client_instance()
 
     async def observe_viewer(self, workload: ViewerWorkload) -> ViewerObservation:
-        """One bounded read of the viewer: ownership, readiness, diagnosis and the Service address."""
+        """One bounded read of the viewer: ownership, readiness, diagnosis and the Service address.
+
+        Only on the recorded cluster instance: without one, nothing read now (absent or present) is evidence
+        about this viewer, which is reported unverifiable (``foreign``), never absent."""
+        if not workload.cluster_instance:
+            return ViewerObservation(phase="foreign", detail="no recorded cluster")
         try:
             handle = await self._acquire(workload.cluster_instance, apps=True, api=True)
             apps_v1, core_v1 = handle.apps, handle.core
@@ -701,8 +709,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         Each delete carries the live object's UID as a precondition and only after its ownership is
         verified; a namesake is never deleted (``blocked``). 404 counts as absence only on the recorded
         cluster instance. ``service_only`` releases just the Service (compute teardown: it lets the cloud
-        controller remove the load balancer while the cluster still exists).
+        controller remove the load balancer while the cluster still exists). Without a recorded cluster instance
+        nothing is read or deleted (``blocked``): absence there would prove nothing.
         """
+        if not workload.cluster_instance:
+            unverified = ResourceRelease(state="blocked", detail="no recorded cluster")
+            return ViewerRelease(deployment=unverified, service=unverified, pods=unverified)
         try:
             handle = await self._acquire(workload.cluster_instance, apps=True)
             apps_v1, core_v1 = handle.apps, handle.core
@@ -787,13 +799,14 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             else ResourceRelease(state="terminating")
         )
 
-    async def teardown(self, publication_id: int) -> CellxgeneInstance:
-        """Release a publication's viewer under the verified legacy names (no recorded attempt).
+    async def teardown(self, publication_id: int, *, workload: ViewerWorkload | None = None) -> CellxgeneInstance:
+        """Release a publication's viewer (``workload``: the recorded attempt, with its cluster instance).
 
-        Raises when any resource could not be released (as before: a failure must surface), never
-        deleting a namesake. Prefer ``release_viewer`` with the recorded workload.
+        Raises when any resource could not be released (as before: a failure must surface), never deleting a
+        namesake; by publication alone (no recorded cluster) nothing is verifiable, so it raises. Prefer
+        ``release_viewer`` with the recorded workload.
         """
-        release = await self.release_viewer(viewer_workload(publication_id))
+        release = await self.release_viewer(workload or viewer_workload(publication_id))
         if release.failed or release.blocked:
             raise RuntimeError(f"cellxgene viewer {publication_id} was not released: {release.summary()}")
         return CellxgeneInstance(
@@ -802,8 +815,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             provider_details={"stopped_at": datetime.now(timezone.utc).isoformat(), "release": release.summary()},
         )
 
-    async def get_status(self, publication_id: int) -> CellxgeneInstance:
-        observation = await self.observe_viewer(viewer_workload(publication_id))
+    async def get_status(self, publication_id: int, *, workload: ViewerWorkload | None = None) -> CellxgeneInstance:
+        """The viewer's status through ``observe_viewer`` (unknown without a recorded cluster instance)."""
+        observation = await self.observe_viewer(workload or viewer_workload(publication_id))
         status = {"ready": ServiceState.RUNNING, "starting": ServiceState.STARTING}.get(
             observation.phase, ServiceState.UNKNOWN
         )

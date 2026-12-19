@@ -496,6 +496,7 @@ async def test_each_viewer_attempt_mounts_its_own_key_and_a_rotation_never_reach
     core_release.read_namespaced_service = MagicMock(side_effect=ApiException(status=404))
     core_release.list_namespaced_pod = MagicMock(return_value=SimpleNamespace(items=[]))
     with patch.object(provider, "_acquire", AsyncMock(return_value=handle)):
-        release = await provider.release_viewer(viewer_workload(1, attempt="a1", organization_id=1))
+        workload = viewer_workload(1, attempt="a1", organization_id=1, cluster_instance="instance-a")
+        release = await provider.release_viewer(workload)
     assert release.key_secret.state == "absent" and release.complete
     assert first not in core.secrets and second in core.secrets

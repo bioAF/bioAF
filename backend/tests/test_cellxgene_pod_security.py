@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
 
 SERVICE = 65532
 
@@ -22,6 +22,7 @@ SERVICE = 65532
 def adapter():
     provider = KubernetesCellxgeneProvider()
     provider._cluster_config = {"gke_cluster_endpoint": "https://10.0.0.1", "gke_cluster_ca_cert": ""}
+    provider._gke.client_instance = lambda: "instance-a"  # the recorded attempt's cluster
     return provider
 
 
@@ -44,7 +45,7 @@ async def _pod_spec(adapter, *, has_key: bool, uri: str = "gs://bucket/data.h5ad
         p.start()
     try:
         adapter._namespace_ready = True
-        await adapter.deploy(1, uri, "Dataset")
+        await adapter.deploy(1, uri, "Dataset", workload=viewer_workload(1, cluster_instance="instance-a"))
     finally:
         for p in reversed(patches):
             p.stop()

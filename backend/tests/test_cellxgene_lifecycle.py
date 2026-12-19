@@ -254,6 +254,9 @@ async def test_a_lost_launch_reply_is_released_after_its_ownership_is_checked(se
     assert pub.status == "failed" and rec.state == "releasing"
     await _pass(world)
     _, [rec] = await _state(world, pub_id)
+    assert rec.state == "releasing"  # absent so far; a late create may still land (its window is open)
+    await _pass(world, at=_later(90))
+    _, [rec] = await _state(world, pub_id)
     assert rec.state == "released"
     assert world["fake"].released[0].attempt == rec.attempt
 

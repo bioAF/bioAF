@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from kubernetes.client.rest import ApiException
 
-from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
 from app.adapters.kubernetes.service_account import ServiceAccountBindingError
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 from app.adapters.pod_identity.aws import EksIrsaPodIdentityProvider
@@ -253,7 +253,10 @@ async def _deploy(provider, core: FakeCore, cluster_backend: str):
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch("app.runtime.spawn"),
     ):
-        await provider.deploy(9, "s3://b/k", "Dataset")
+        # The recorded attempt names the cluster its client targets (publish records it before any create).
+        provider._gke.client_instance = lambda: "instance-a"
+        workload = viewer_workload(9, cluster_instance="instance-a")
+        await provider.deploy(9, "s3://b/k", "Dataset", workload=workload)
     return apps
 
 

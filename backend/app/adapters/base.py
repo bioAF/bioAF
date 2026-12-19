@@ -1208,12 +1208,13 @@ class CellxgeneProvider(ABC):
         """
 
     @abstractmethod
-    async def teardown(self, publication_id: int) -> CellxgeneInstance:
-        """Tear down a cellxgene instance. Returns a CellxgeneInstance (stopped)."""
+    async def teardown(self, publication_id: int, *, workload: ViewerWorkload | None = None) -> CellxgeneInstance:
+        """Tear down a cellxgene instance (``workload``: the recorded attempt). Returns a CellxgeneInstance
+        (stopped)."""
 
     @abstractmethod
-    async def get_status(self, publication_id: int) -> CellxgeneInstance:
-        """Get the status of a cellxgene instance."""
+    async def get_status(self, publication_id: int, *, workload: ViewerWorkload | None = None) -> CellxgeneInstance:
+        """Get the status of a cellxgene instance (``workload``: the recorded attempt)."""
 
     async def workload_cluster_instance(self) -> str | None:
         """The cluster instance this backend's client targets now, or None (no cluster)."""

@@ -25,6 +25,10 @@ READINESS_BUDGET = timedelta(minutes=5)
 ADDRESS_BUDGET = timedelta(minutes=3)
 # A release that keeps failing is retried on every pass; this many attempts then leave it for an operator.
 MAX_RELEASE_ATTEMPTS = 50
+# After a create whose outcome is unknown (an exception: a lost reply, a timeout), the API server may still apply
+# it: the attempt stays under reconciliation this long, so a late object is released by the attempt's labels
+# (never created again) before absence closes the attempt.
+LATE_CREATE_WINDOW = timedelta(hours=1)
 ACTIVE_STATES = ("creating", "observing", "releasing")
 
 
@@ -146,6 +150,15 @@ class CellxgeneService:
             state="creating",
         )
         session.add(record)
+        if record.cluster_instance is None:
+            # Without the verified deployment target, a later observation or release could not tell this
+            # viewer's absence from absence on another cluster: nothing is created.
+            logger.error("cellxgene publication %d: its cluster could not be verified; not deployed", pub.id)
+            pub.status = "failed"
+            record.state = "released"
+            record.observation = {"refused": "cluster unverified"}
+            await session.flush()
+            return pub
         if record.dataset_version is None:
             # Without the object's version there is no evidence of which bytes a viewer would serve:
             # nothing is created, and the publication fails through its existing failure path.
@@ -219,10 +232,15 @@ class CellxgeneService:
             if record.state == "creating":
                 record.state = "observing"
         elif record.state == "creating":
-            # Anything a lost reply created is released by the reconciler (verified ownership first).
+            # Anything a lost reply created is released by the reconciler (verified ownership first), including
+            # a create the API server applies later: the attempt stays open through its late-create window.
             await _transition(session, pub.id, org_id, ("publishing",), status="failed")
             record.state = "releasing"
             record.cleanup_cause = "failed_launch"
+            record.observation = {
+                **(record.observation or {}),
+                "late_create_until": (_now() + LATE_CREATE_WINDOW).isoformat(),
+            }
         record.updated_at = _now()
         await session.flush()
         from sqlalchemy.orm.attributes import set_committed_value
@@ -525,9 +543,25 @@ def _legacy_record(pub: CellxgenePublication) -> CellxgeneViewerWorkload:
     )
 
 
-def _record_release(record: CellxgeneViewerWorkload, release: ViewerRelease) -> None:
-    record.attempts = (record.attempts or 0) + 1
+def _late_create_open(record: CellxgeneViewerWorkload, now: datetime) -> bool:
+    until = (record.observation or {}).get("late_create_until")
+    if not until:
+        return False
+    try:
+        return now < datetime.fromisoformat(until)
+    except ValueError:
+        return True  # unreadable: kept open (released only once it is certainly past)
+
+
+def _record_release(record: CellxgeneViewerWorkload, release: ViewerRelease, now: datetime | None = None) -> None:
+    """The one interpretation of a viewer release: released only when everything is gone and no create whose
+    outcome was unknown can still land (``late_create_until``); a namesake or an unverifiable cluster is
+    retained for an operator; a release that keeps failing is retained after ``MAX_RELEASE_ATTEMPTS``."""
+    now = now or _now()
     record.observation = {**(record.observation or {}), "release": release.summary()}
+    if release.complete and _late_create_open(record, now):
+        return  # absent so far; a late create may still land, and is released then (bounded by the window)
+    record.attempts = (record.attempts or 0) + 1
     if release.complete:
         record.state = "released"
         record.released_at = _now()
@@ -540,7 +574,7 @@ def _record_release(record: CellxgeneViewerWorkload, release: ViewerRelease) -> 
 
 async def _settle_release(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, now: datetime) -> None:
     release = await adapter.release_viewer(viewer_workload_for(record))
-    _record_release(record, release)
+    _record_release(record, release, now)
     if record.state == "released" and record.cleanup_cause == "unpublish":
         await _transition(
             db,

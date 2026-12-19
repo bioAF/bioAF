@@ -265,3 +265,81 @@ async def test_each_backend_stages_exactly_the_published_version_with_its_own_cr
     else:
         assert "1700000000000001" in command and "generation" in command
         assert "gcp-sa" in volumes
+
+
+# -- review of 18327fd9 (findings 1 and 3): the recorded cluster, and late creates under reconciliation ------
+
+
+async def _records(world):
+    from sqlalchemy import select
+
+    from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
+
+    async with world["factory"]() as db:
+        return list((await db.execute(select(CellxgeneViewerWorkload))).scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_a_publication_whose_cluster_cannot_be_verified_creates_nothing(session, world):
+    """Finding 1: without a verified deployment target nothing is created; the attempt is closed as refused."""
+    cluster = Cluster()
+    adapter = _adapter(cluster)
+    adapter.workload_cluster_instance = AsyncMock(return_value=None)
+    with patch.object(svc, "get_cellxgene_adapter", return_value=adapter):
+        pub = await CellxgeneService.publish_dataset(session, world["org"], world["user"], world["file"], None, "DS")
+        await session.commit()
+    assert not cluster.objects and cluster.services_created == []
+    assert (await _pub(world, pub.id)).status == "failed"
+    [record] = await _records(world)
+    assert record.state == "released" and record.observation == {"refused": "cluster unverified"}
+
+
+@pytest.mark.parametrize("operation", ["observe", "release"])
+@pytest.mark.asyncio
+async def test_an_attempt_without_a_recorded_cluster_is_never_observed_absent_or_released(world, operation):
+    """Finding 1: absence on whatever cluster the client reaches now proves nothing about an attempt whose
+    cluster was never recorded; it is never reported absent or released, and nothing is deleted."""
+    from app.adapters.cellxgene.kubernetes import viewer_workload
+
+    cluster = Cluster()
+    adapter = _adapter(cluster)
+    workload = viewer_workload(7, attempt="a1", organization_id=world["org"])
+    if operation == "observe":
+        observation = await adapter.observe_viewer(workload)
+        assert observation.phase not in ("absent", "ready")
+    else:
+        release = await adapter.release_viewer(workload)
+        assert not release.complete and release.blocked
+    cluster.apps.delete_namespaced_deployment.assert_not_called()
+    cluster.core.delete_namespaced_service.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_delayed_create_that_lands_after_the_first_cleanup_is_still_released(session, world):
+    """Finding 3: the Deployment create's reply is lost and the object lands only after the first cleanup pass
+    found nothing. The attempt stays under reconciliation through its late-create window: the late object is
+    released by the attempt's labels, nothing is created again, and only then is the attempt closed."""
+    cluster = Cluster()
+    created: list = []
+    landing: list = []
+    real_create = cluster.apps.create_namespaced_deployment.side_effect
+
+    def delayed_create(namespace, body):
+        created.append(body.metadata.name)
+        landing.append((namespace, body))
+        raise TimeoutError("the create reply was lost; the API server has not applied it yet")
+
+    cluster.apps.create_namespaced_deployment.side_effect = delayed_create
+    pub_id = await _publish(session, world, cluster)
+    assert (await _pub(world, pub_id)).status == "failed"
+    await _pass(world, cluster, minutes=0)  # nothing exists yet
+    [record] = await _records(world)
+    assert record.state == "releasing"
+    real_create(*landing.pop())  # the delayed create lands now
+    assert [k for k in cluster.objects if k[0] == "deployment"]
+    await _pass(world, cluster, minutes=10)
+    assert not [k for k in cluster.objects if k[0] == "deployment"]
+    await _pass(world, cluster, minutes=90)  # the window has passed: absence is now final
+    [record] = await _records(world)
+    assert record.state == "released"
+    assert created == [f"cellxgene-{pub_id}"] and cluster.services_created == []

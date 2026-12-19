@@ -17,7 +17,12 @@ from kubernetes.client.rest import ApiException
 
 from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
 
-W = viewer_workload(9, attempt="a1", organization_id=1, deployment_uid="dep-uid", service_uid="svc-uid")
+# Every attempt records the cluster it was created on (publish refuses without one); the adapter fixture's
+# client targets that instance.
+INSTANCE = "instance-a"
+W = viewer_workload(
+    9, attempt="a1", organization_id=1, deployment_uid="dep-uid", service_uid="svc-uid", cluster_instance=INSTANCE
+)
 LABELS = {
     "bioaf.io/managed": "true",
     "bioaf.io/publication": "9",
@@ -59,6 +64,7 @@ def adapter():
     provider._gke._api_client = MagicMock()
     provider._gke._client_created_at = time.monotonic()
     provider._get_api_client_async = AsyncMock()
+    provider._gke.client_instance = lambda: INSTANCE
     return provider
 
 
@@ -207,6 +213,7 @@ async def test_release_never_deletes_a_namesake(adapter):
 async def test_nothing_is_done_through_another_cluster_instance(adapter):
     apps, core = _clients(adapter, dep=_obj("deployment", "dep-uid"), svc=_obj("service", "svc-uid"))
     adapter._gke._cached_cluster_fingerprint = ("https://10.0.0.9", "Q0E=")
+    adapter._gke.client_instance = lambda: "another-instance"
     release = await adapter.release_viewer(W.model_copy(update={"cluster_instance": "recorded-instance"}))
     assert release.blocked
     apps.delete_namespaced_deployment.assert_not_called()
@@ -233,7 +240,7 @@ async def test_a_lost_create_reply_is_adopted_only_for_this_attempt(adapter):
     storage = MagicMock()
     storage.staging_image.return_value = "google/cloud-sdk:slim"
     storage.cli_copy_in.return_value = "gcloud storage cp gs://b/k /data/dataset.h5ad"
-    fresh = viewer_workload(9, attempt="a1", organization_id=1)
+    fresh = viewer_workload(9, attempt="a1", organization_id=1, cluster_instance=INSTANCE)
     with (
         patch.object(adapter, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
         patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),
@@ -309,7 +316,8 @@ async def test_a_deploy_reports_the_cluster_its_creates_went_to(adapter):
         patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
     ):
-        created = await adapter.deploy(9, "gs://b/k", "DS", workload=viewer_workload(9, attempt="a1"))
+        workload = viewer_workload(9, attempt="a1", cluster_instance=GkeConnection.instance_of("https://a", "ca-a"))
+        created = await adapter.deploy(9, "gs://b/k", "DS", workload=workload)
     assert created.cluster_instance == GkeConnection.instance_of("https://a", "ca-a")
     assert (created.deployment_uid, created.service_uid) == ("dep-1", "svc-1")
 
