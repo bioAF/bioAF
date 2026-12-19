@@ -311,3 +311,39 @@ async def test_a_deploy_reports_the_cluster_its_creates_went_to(adapter):
         created = await adapter.deploy(9, "gs://b/k", "DS", workload=viewer_workload(9, attempt="a1"))
     assert created.cluster_instance == GkeConnection.instance_of("https://a", "ca-a")
     assert (created.deployment_uid, created.service_uid) == ("dep-1", "svc-1")
+
+
+# -- amendment step 5: the address comes from the verified Service -------------------------------
+
+
+def _doc(uid="svc-uid", selector=None, labels=None, ingress=({"hostname": "lb.example"},)):
+    return {
+        "metadata": {"uid": uid, "labels": dict(LABELS if labels is None else labels)},
+        "spec": {"selector": {"app": "cellxgene-9"} if selector is None else selector},
+        "status": {"loadBalancer": {"ingress": list(ingress)}},
+    }
+
+
+@pytest.mark.parametrize(
+    "doc,address",
+    [
+        (_doc(), "lb.example"),
+        (_doc(uid="replacement-uid"), None),
+        (_doc(uid=None), None),
+        (_doc(selector={"app": "something-else"}), None),
+        (_doc(labels={**LABELS, "bioaf.io/attempt": "a2"}), None),
+        (_doc(labels={**LABELS, "bioaf.io/organization": "2"}), None),
+    ],
+    ids=["same service", "replaced", "no uid", "other selector", "other attempt", "other organization"],
+)
+@pytest.mark.asyncio
+async def test_the_address_is_taken_only_from_the_service_that_was_verified(adapter, doc, address):
+    """The address response must be the verified Service itself (its UID, attempt, organization and selector);
+    a Service changed between the ownership read and the address read supplies no address."""
+    sets, pods = _chain("dep-uid")
+    _clients(adapter, dep=_obj("deployment", "dep-uid", ready=1), svc=_obj("service", "svc-uid"), pods=pods, sets=sets)
+    response = SimpleNamespace(status_code=200, json=lambda: doc)
+    with patch("app.adapters.cellxgene.kubernetes.service_get", return_value=response):
+        observation = await adapter.observe_viewer(W)
+    assert observation.phase == "ready"
+    assert observation.address == address

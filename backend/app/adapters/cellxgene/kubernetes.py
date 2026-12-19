@@ -90,11 +90,8 @@ def _uid(obj) -> str | None:
     return uid if isinstance(uid, str) else None
 
 
-def _owned(obj, workload: ViewerWorkload) -> bool:
-    """The viewer ownership rule: managed, this publication, this attempt (when recorded), this
-    organization (when labelled), and the recorded UID (when recorded). Kind is decided by the caller."""
-    meta = getattr(obj, "metadata", None)
-    labels = (getattr(meta, "labels", None) or {}) if meta else {}
+def _labels_owned(labels, workload: ViewerWorkload) -> bool:
+    """The label part of the viewer ownership rule (managed, publication, attempt, organization)."""
     if not isinstance(labels, dict):
         return False
     if labels.get("bioaf.io/managed") != "true" or labels.get("bioaf.io/publication") != str(workload.publication_id):
@@ -102,7 +99,15 @@ def _owned(obj, workload: ViewerWorkload) -> bool:
     if workload.attempt and labels.get("bioaf.io/attempt") != workload.attempt:
         return False
     org = labels.get("bioaf.io/organization")
-    if org is not None and workload.organization_id is not None and org != str(workload.organization_id):
+    return org is None or workload.organization_id is None or org == str(workload.organization_id)
+
+
+def _owned(obj, workload: ViewerWorkload) -> bool:
+    """The viewer ownership rule: managed, this publication, this attempt (when recorded), this
+    organization (when labelled), and the recorded UID (when recorded). Kind is decided by the caller."""
+    meta = getattr(obj, "metadata", None)
+    labels = (getattr(meta, "labels", None) or {}) if meta else {}
+    if not _labels_owned(labels, workload):
         return False
     uid = _uid(obj)
     recorded = None
@@ -525,7 +530,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             if _owned(svc, workload) and selector == {"app": workload.deployment_name}:
                 service_present = True
                 observation["service_uid"] = _uid(svc)
-                address = await self._service_address(workload, handle.api_client)
+                address = await self._service_address(workload, handle.api_client, _uid(svc))
         except Exception:
             pass
         reported = (getattr(getattr(dep, "status", None), "ready_replicas", None) or 0) >= 1
@@ -570,17 +575,29 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 return True
         return False
 
-    async def _service_address(self, workload: ViewerWorkload, api_client) -> str | None:
-        """The Service's load-balancer IP or hostname, read from the API server document (the operation's client)."""
-        if api_client is None:
-            return None  # no raw client for this operation's cluster: the address is unreadable now
+    async def _service_address(self, workload: ViewerWorkload, api_client, verified_uid: str | None) -> str | None:
+        """The Service's load-balancer IP or hostname, read from the API server document (the operation's client).
+
+        Only from the Service just verified: the document supplying the address must carry its UID and pass
+        the same ownership and selector checks; a Service changed in between supplies no address."""
+        if api_client is None or not verified_uid:
+            return None  # no raw client for this operation's cluster, or nothing verified: unreadable now
         try:
             resp = await asyncio.to_thread(service_get, api_client, workload.namespace, workload.service_name)
         except Exception:
             return None
         if resp.status_code != 200:
             return None
-        ingress = resp.json().get("status", {}).get("loadBalancer", {}).get("ingress") or []
+        document = resp.json() or {}
+        meta = document.get("metadata") or {}
+        selector = (document.get("spec") or {}).get("selector") or {}
+        if (
+            meta.get("uid") != verified_uid
+            or not _labels_owned(meta.get("labels") or {}, workload)
+            or selector != {"app": workload.deployment_name}
+        ):
+            return None
+        ingress = (document.get("status") or {}).get("loadBalancer", {}).get("ingress") or []
         if not ingress:
             return None
         return ingress[0].get("ip") or ingress[0].get("hostname") or None
