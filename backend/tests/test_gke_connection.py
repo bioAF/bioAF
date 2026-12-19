@@ -549,3 +549,72 @@ class TestHandleConfiguration:
         with patch.object(type(conn._cluster_auth), "bearer_token", return_value="t"):
             client = conn.build_out_of_cluster_client()
         assert dict(client._bioaf_config) == conn._cluster_config
+
+
+class TestSigningInputs:
+    """Review of 4aefd563 (finding 6): a cached client is rebuilt when any input its token was signed with
+    changes (EKS region or cluster name, GKE credential source or key), not only the endpoint and CA."""
+
+    def _conn(self, provider):
+        conn = _conn()
+        conn._cluster_auth_provider = provider
+        return conn
+
+    def _rebuilt(self, conn, cfg_before, cfg_after):
+        built = []
+
+        def build():
+            cfg = conn._cluster_config
+            client = MagicMock(name=f"client-{len(built)}")
+            client._bioaf_fingerprint = conn._cluster_fingerprint(cfg)
+            client._bioaf_config = dict(cfg)
+            client._bioaf_signing = conn._signing_inputs(cfg)
+            built.append(client)
+            return client
+
+        conn._cluster_config = cfg_before
+        with (
+            patch(_INCLUSTER, side_effect=Exception("not in cluster")),
+            patch.object(conn, "build_out_of_cluster_client", side_effect=build),
+        ):
+            first = conn.client_for_loaded_config()
+            conn._cluster_config = cfg_after
+            second = conn.client_for_loaded_config()
+        return first, second
+
+    @pytest.mark.parametrize("change", [{"aws_region": "eu-west-2"}, {"gke_cluster_name": "other"}])
+    def test_an_eks_signing_input_change_rebuilds_the_client(self, change):
+        from app.adapters.cluster_auth.aws import EksClusterAuthProvider
+
+        conn = self._conn(EksClusterAuthProvider())
+        cfg = {"gke_cluster_endpoint": "https://a", "gke_cluster_ca_cert": _CA_B64, "gke_cluster_name": "c"}
+        cfg["aws_region"] = "us-east-1"
+        first, second = self._rebuilt(conn, cfg, {**cfg, **change})
+        assert first is not second
+
+    @pytest.mark.parametrize(
+        "change", [{"gcp_service_account_key": '{"k": 2}'}, {"gcp_credential_source": "vm_default"}]
+    )
+    def test_a_gke_credential_change_rebuilds_the_client(self, change):
+        from app.adapters.cluster_auth.gcp import GkeClusterAuthProvider
+
+        conn = self._conn(GkeClusterAuthProvider())
+        cfg = {"gke_cluster_endpoint": "https://a", "gke_cluster_ca_cert": _CA_B64}
+        cfg.update(gcp_credential_source="service_account_key", gcp_service_account_key='{"k": 1}')
+        first, second = self._rebuilt(conn, cfg, {**cfg, **change})
+        assert first is not second
+
+    def test_unchanged_inputs_reuse_the_client(self):
+        from app.adapters.cluster_auth.aws import EksClusterAuthProvider
+
+        conn = self._conn(EksClusterAuthProvider())
+        cfg = {"gke_cluster_endpoint": "https://a", "gke_cluster_ca_cert": _CA_B64, "gke_cluster_name": "c"}
+        first, second = self._rebuilt(conn, cfg, dict(cfg))
+        assert first is second
+
+    def test_the_signing_inputs_never_carry_the_key_itself(self):
+        from app.adapters.cluster_auth.gcp import GkeClusterAuthProvider
+
+        conn = self._conn(GkeClusterAuthProvider())
+        inputs = conn._signing_inputs({"gcp_service_account_key": "SECRET-KEY-MATERIAL"})
+        assert "SECRET-KEY-MATERIAL" not in repr(inputs)

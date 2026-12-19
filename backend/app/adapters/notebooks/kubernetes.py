@@ -364,7 +364,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         "gke_cluster_location",
         "aws_account_id",
         "aws_region",
-        # EKS: the notebook runner role's ARN mirror, checked against the shared runner key.
+        # The shared runner setting (GKE service account, EKS role) and, on EKS, its ARN mirror: read with the
+        # cluster configuration each launch loads, never from a value carried by the request.
+        "notebook_runner_sa_email",
         "notebook_runner_role_arn",
     ]
 
@@ -742,10 +744,10 @@ class KubernetesNotebookProvider(NotebookProvider):
         else:
             await k8s_call(self._patch_sa_annotation, core_v1, namespace, identity)
 
-    def _runner_identity(self, session_spec: dict, cfg: Mapping[str, Any]) -> str:
-        """The runner identity: the service's recorded value, and on EKS also the role ARN mirror read from
-        ``cfg``, the launch's cluster configuration (``ClusterHandle.config``)."""
-        candidates = [session_spec.get("notebook_runner_sa_email", "")]
+    def _runner_identity(self, cfg: Mapping[str, Any]) -> str:
+        """The runner identity from ``cfg``, the launch's freshly loaded cluster configuration
+        (``ClusterHandle.config``): the shared runner setting, and on EKS also its role ARN mirror."""
+        candidates = [cfg.get("notebook_runner_sa_email", "")]
         if on_eks():
             candidates.append(cfg.get("notebook_runner_role_arn"))
         return recorded_identity(candidates, workload="notebook session")
@@ -767,14 +769,35 @@ class KubernetesNotebookProvider(NotebookProvider):
             return False
 
         secret_name = "bioaf-gcs-sa-key"
+        encoded = _b64.b64encode(sa_key.encode()).decode()
 
         try:
-            core_client.read_namespaced_secret(name=secret_name, namespace=namespace)
-            return True
+            existing = core_client.read_namespaced_secret(name=secret_name, namespace=namespace)
         except ApiException as e:
             if e.status != 404:
                 logger.warning("Error checking GCS secret: %s", e)
                 return False
+            existing = None
+        if existing is not None:
+            if ((getattr(existing, "data", None) or {}).get("key.json")) != encoded:
+                # A rotated key: replaced over the version read (a concurrent writer's change is not overwritten).
+                version = getattr(getattr(existing, "metadata", None), "resource_version", None)
+                metadata: dict = {"name": secret_name, "labels": {"bioaf.io/managed": "true"}}
+                if version:
+                    metadata["resourceVersion"] = version
+                core_client.replace_namespaced_secret(
+                    name=secret_name,
+                    namespace=namespace,
+                    body={
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": metadata,
+                        "type": "Opaque",
+                        "data": {"key.json": encoded},
+                    },
+                )
+                logger.info("Updated the GCS SA key secret in %s (the key was rotated)", namespace)
+            return True
 
         core_client.create_namespaced_secret(
             namespace=namespace,
@@ -783,7 +806,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "kind": "Secret",
                 "metadata": {"name": secret_name, "labels": {"bioaf.io/managed": "true"}},
                 "type": "Opaque",
-                "data": {"key.json": _b64.b64encode(sa_key.encode()).decode()},
+                "data": {"key.json": encoded},
             },
         )
         logger.info("Created GCS SA key secret in %s", namespace)
@@ -1279,7 +1302,7 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         # The runner and the staged key come from the handle's configuration: the cluster its clients reach,
         # never settings another operation's refresh loaded for another cluster.
-        runner = self._runner_identity(session_spec, handle.config)
+        runner = self._runner_identity(handle.config)
         await self.ensure_notebook_namespace(namespace, gcp_sa_email=runner, handle=handle)
 
         # Ensure GCS credentials secret exists for bucket access
@@ -1711,8 +1734,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         delete in the operation reaches the cluster the handle reports."""
         from app.adapters.kubernetes.connection import ClusterTargetMismatch
 
-        if expected and refresh:
-            await self._get_api_client_async()  # fresh config before comparing (the adapter's refresh seam)
+        if refresh:
+            await self._get_api_client_async()  # fresh config (the adapter's refresh seam), before any comparison
         try:
             return await self._gke.acquire(
                 expected,

@@ -128,6 +128,10 @@ def _spec(identity: str | None) -> dict:
 
 
 async def _launch(provider, core: FakeCore, cluster_backend: str, spec: dict):
+    # The shared runner setting is part of the cluster configuration the launch loads (never the request).
+    runner = spec.pop("notebook_runner_sa_email", None)
+    if runner is not None:
+        provider._cluster_config = {**(provider._cluster_config or {}), "notebook_runner_sa_email": runner}
     with (
         patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)),
         patch.object(provider, "_get_k8s_core_client", return_value=core),
@@ -372,3 +376,32 @@ async def test_a_refresh_during_deploy_never_selects_another_clusters_runner_or_
         assert core.secrets["gcp-sa-key"].string_data == {"key.json": "key-a"}
     else:
         assert "gcp-sa-key" not in core.secrets
+
+
+# -- review of 4aefd563 (finding 6): the runner comes from the launch's fresh configuration ---------------
+
+
+@pytest.mark.parametrize("cluster_backend", ["gke", "eks"])
+@pytest.mark.asyncio
+async def test_a_changed_runner_setting_is_used_by_the_next_launch(mode_adapter_factory, cluster_backend):
+    """The shared runner setting is read with the cluster configuration each launch loads (no ARN mirror),
+    never from a value carried by the request or an earlier load."""
+    old_runner = OTHER if cluster_backend == "eks" else "old@proj.iam.gserviceaccount.com"
+    new_runner = ROLE if cluster_backend == "eks" else "new@proj.iam.gserviceaccount.com"
+    annotation = IRSA if cluster_backend == "eks" else WI
+    core = FakeCore(accounts={"bioaf-notebook-runner": {annotation: old_runner}})
+    provider = _notebook(mode_adapter_factory, cluster_backend, {"notebook_runner_sa_email": old_runner})
+
+    async def refresh():
+        provider._gke._cluster_config = {"notebook_runner_sa_email": new_runner}  # the setting changed
+
+    spec = _spec(old_runner)  # a value carried by the request is never the authority
+    spec.pop("cluster_instance", None)
+    with (
+        patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)),
+        patch.object(provider, "_get_k8s_core_client", return_value=core),
+        patch.object(provider, "_get_k8s_rbac_client", return_value=MagicMock()),
+        patch.object(provider, "_get_api_client_async", AsyncMock(side_effect=refresh)),
+    ):
+        await provider._k8s_launch_session(spec)
+    assert core.accounts["bioaf-notebook-runner"][annotation] == new_runner

@@ -128,13 +128,11 @@ class NotebookExecutionService:
             "parameters": params,
         }
 
-        config_map = await PlatformConfigService.get_many(session, ["working_bucket_name", "notebook_runner_sa_email"])
+        # The runner identity is not carried here: the adapter reads it with the cluster configuration it loads.
+        config_map = await PlatformConfigService.get_many(session, ["working_bucket_name"])
         bucket_name = (config_map.get("working_bucket_name") or "").strip()
         if bucket_name and bucket_name != "null":
             spec["working_bucket"] = bucket_name
-        sa_email = (config_map.get("notebook_runner_sa_email") or "").strip()
-        if sa_email and sa_email != "null":
-            spec["notebook_runner_sa_email"] = sa_email
         # Run on the built notebook image (the same default the interactive launch resolves). Without
         # it the adapter falls back to a bare "bioaf-scrna:latest" that the cluster cannot pull.
         from app.services.notebook_image_service import scientific_image

@@ -475,6 +475,7 @@ class GkeConnection:
         )
         api_client._bioaf_fingerprint = self._cluster_fingerprint(cfg)
         api_client._bioaf_config = frozen_config(cfg)
+        api_client._bioaf_signing = self._signing_inputs(cfg)
         self._client_created_at = time.monotonic()
         return api_client
 
@@ -517,6 +518,10 @@ class GkeConnection:
         if self.is_token_expired():
             logger.info("GCP access token approaching expiry, refreshing K8s client")
         return self._build_and_store()
+
+    def _signing_inputs(self, cfg) -> tuple[str, ...]:
+        """The inputs the cluster auth signs the bearer token with (``ClusterAuthProvider.signing_inputs``)."""
+        return tuple(self._cluster_auth.signing_inputs(dict(cfg or {})))
 
     def _cluster_fingerprint(self, cfg: dict | None = None) -> tuple[str, str]:
         """(endpoint, ca_cert) identity of the cluster in ``cfg`` (default: the current config)."""
@@ -582,7 +587,12 @@ class GkeConnection:
         current_fp = self._cluster_fingerprint(self._cluster_config or {})
         cached, cached_fp = self._entry
         cluster_changed = cached is not None and cached_fp != current_fp
-        if cached is not None and not self.is_token_expired() and not cluster_changed:
+        stamped_signing = getattr(cached, "_bioaf_signing", None)
+        # A token minted from other inputs (an EKS region or cluster name, a rotated GKE key) is not reused.
+        signing_changed = isinstance(stamped_signing, tuple) and stamped_signing != self._signing_inputs(
+            self._cluster_config
+        )
+        if cached is not None and not self.is_token_expired() and not cluster_changed and not signing_changed:
             return cached
         if self.is_token_expired():
             logger.info("GCP access token approaching expiry, refreshing K8s client")

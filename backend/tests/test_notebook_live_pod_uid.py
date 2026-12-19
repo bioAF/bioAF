@@ -32,7 +32,12 @@ async def _uid(read):
         core.read_namespaced_pod.side_effect = read
     else:
         core.read_namespaced_pod.return_value = read
-    with patch.object(provider, "_get_k8s_core_client", return_value=core):
+    from unittest.mock import AsyncMock
+
+    with (
+        patch.object(provider, "_get_k8s_core_client", return_value=core),
+        patch.object(provider, "_get_api_client_async", AsyncMock()),  # every acquisition refreshes first
+    ):
         return await provider.live_pod_uid(W), core
 
 

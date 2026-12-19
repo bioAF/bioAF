@@ -80,3 +80,7 @@ class EksClusterAuthProvider(ClusterAuthProvider):
 
             raise ValidationError("EKS cluster name not configured (gke_cluster_name missing).")
         return _get_eks_token(cluster_name, region)
+
+    def signing_inputs(self, cluster_config: dict) -> tuple[str, ...]:
+        # The STS presigned URL is signed for this region and names this cluster.
+        return (str(cluster_config.get("gke_cluster_name") or ""), str(cluster_config.get("aws_region") or ""))

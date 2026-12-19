@@ -164,17 +164,13 @@ class NotebookService:
                 spec["image"] = image
 
             # Pass working bucket name so the adapter uses the correct GCS path
-            config_map = await PlatformConfigService.get_many(
-                session, ["working_bucket_name", "notebook_runner_sa_email"]
-            )
+            # The runner identity is not carried here: the adapter reads it with the cluster configuration
+            # it loads for the launch.
+            config_map = await PlatformConfigService.get_many(session, ["working_bucket_name"])
 
             bucket_name = (config_map.get("working_bucket_name") or "").strip()
             if bucket_name and bucket_name != "null":
                 spec["working_bucket"] = bucket_name
-
-            sa_email = (config_map.get("notebook_runner_sa_email") or "").strip()
-            if sa_email and sa_email != "null":
-                spec["notebook_runner_sa_email"] = sa_email
 
             # RStudio requires session credentials for PAM auth
             if session_type == "rstudio":

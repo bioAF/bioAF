@@ -39,3 +39,15 @@ class GkeClusterAuthProvider(ClusterAuthProvider):
 
     def bearer_token(self, cluster_config: dict) -> str:
         return _get_gcp_token(cluster_config)
+
+    def signing_inputs(self, cluster_config: dict) -> tuple[str, ...]:
+        # What ``credential_injector.load_gcp_credentials`` reads: the source, the stored key (a digest),
+        # and the identities it may impersonate.
+        from app.adapters.cluster_auth.base import digest
+
+        return (
+            str(cluster_config.get("gcp_credential_source") or ""),
+            digest(cluster_config.get("gcp_service_account_key")),
+            str(cluster_config.get("gcp_service_account_email") or ""),
+            str(cluster_config.get("gcp_bootstrap_sa_email") or ""),
+        )

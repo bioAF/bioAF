@@ -153,3 +153,38 @@ def test_notebook_key_secret_follows_the_cluster_backend_not_a_cached_key(mode_a
     else:
         assert has_key is True
         core.create_namespaced_secret.assert_called_once()
+
+
+# -- review of 4aefd563 (finding 6): a rotated key reaches the staged Secret ------------------------------
+
+
+def test_the_notebook_key_secret_is_replaced_when_the_key_rotates(mode_adapter_factory):
+    import base64
+
+    from kubernetes.client.rest import ApiException  # noqa: F401
+
+    provider = mode_adapter_factory(KubernetesNotebookProvider, None, mode=ComputeMode.KUBERNETES)
+    old = MagicMock()
+    old.data = {"key.json": base64.b64encode(b'{"old": 1}').decode()}
+    old.metadata.resource_version = "7"
+    core = MagicMock()
+    core.read_namespaced_secret.return_value = old
+    with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
+        assert provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": '{"new": 2}'})
+    body = core.replace_namespaced_secret.call_args.kwargs["body"]
+    assert base64.b64decode(body["data"]["key.json"]) == b'{"new": 2}'
+    assert body["metadata"]["resourceVersion"] == "7"  # replaced only over the version read
+
+
+def test_the_notebook_key_secret_is_left_alone_when_the_key_is_current(mode_adapter_factory):
+    import base64
+
+    provider = mode_adapter_factory(KubernetesNotebookProvider, None, mode=ComputeMode.KUBERNETES)
+    current = MagicMock()
+    current.data = {"key.json": base64.b64encode(b'{"k": 1}').decode()}
+    core = MagicMock()
+    core.read_namespaced_secret.return_value = current
+    with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
+        assert provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": '{"k": 1}'})
+    core.replace_namespaced_secret.assert_not_called()
+    core.create_namespaced_secret.assert_not_called()
