@@ -366,11 +366,14 @@ class TestClientAndFingerprintArePaired:
         return {"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": _CA_B64, "gcp_credential_source": "vm_default"}
 
     def _build_records(self, conn, built):
-        def build(cfg=None):
-            used = (cfg if cfg is not None else conn._cluster_config)["gke_cluster_endpoint"]
+        def build():
+            # As the real build does: it reads the loaded config once and stamps the client with it.
+            cfg = conn._cluster_config
+            used = cfg["gke_cluster_endpoint"]
             built.append(used)
             client = MagicMock()
             client.built_for = used
+            client._bioaf_fingerprint = conn._cluster_fingerprint(cfg)
             return client
 
         return build
