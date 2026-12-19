@@ -326,10 +326,9 @@ class NotebookExecutionService:
             cs.stopped_at = _now()
             if late_launch_open(_lifecycle(cs)):
                 # Its launch window is still open: the late-launch watch keeps looking for its Pod.
-                _record_cleanup(cs, "pending", save_outputs=True)
+                await _cleanup(session, cs, "pending", save_outputs=True)
             else:
-                _record_cleanup(cs, "complete", save_outputs=False)
-            await session.flush()
+                await _cleanup(session, cs, "complete", save_outputs=False)
             return None
         # Only a verified read of the run's own Pod (``owned``, with its name and UID) supplies identity.
         if pod_state != "owned" or status.status == ServiceState.UNKNOWN or not adopted or not adopted_uid:
@@ -365,14 +364,12 @@ class NotebookExecutionService:
         pod_state, name, uid = status.pod_state, status.pod_name, status.pod_uid
         if pod_state == "absent":
             if until is None or _now() >= until:
-                _record_cleanup(cs, "complete", save_outputs=False)
-                await session.flush()
+                await _cleanup(session, cs, "complete", save_outputs=False)
             return
         verifiable = pod_state == "owned" and bool(name) and bool(uid or lifecycle.get("pod_uid"))
         if not verifiable or status.status == ServiceState.UNKNOWN:
             if past_deadline:
-                _block(cs, "a late Pod could not be verified as this run's; review it")
-                await session.flush()
+                await _block(session, cs, "a late Pod could not be verified as this run's; review it")
             return
         if not cs.compute_job_ref or not lifecycle.get("pod_uid"):
             # The shared adoption (its launch stays ``unknown``: it still failed to launch), committed first.
@@ -466,16 +463,14 @@ class NotebookExecutionService:
             return None
         state, bound, why = await _bind(adapter, cs)
         if state != "ok":
-            _block(cs, why, owes_save=ran)
-            await session.flush()
+            await _block(session, cs, why, owes_save=ran)
             return None
         if adapter.manages_workloads is True and not bound.strict:
             # Inside an open launch window: revalidated through the shared adoption before any command.
             bound = await _adopt_and_hold(session, cs, adapter)
             if bound is None or not bound.pod_uid:
-                owed = ran or bool((_lifecycle(cs).get("cleanup") or {}).get("save_outputs"))
-                _record_cleanup(cs, "pending", save_outputs=owed)
-                await session.flush()
+                # Pending; an owed save stays owed (the shared cleanup write keeps it).
+                await _cleanup(session, cs, "pending", save_outputs=True if ran else None)
                 return None
         claim = None
         if ran and adapter.manages_workloads is True:
@@ -512,8 +507,7 @@ class NotebookExecutionService:
             # saved files' inventory (the same as Stop's).
             from app.services.notebook_service import NotebookService
 
-            _record_cleanup(cs, "pending", save_outputs=False)
-            await session.flush()
+            await _cleanup(session, cs, "pending", save_outputs=False)
             if register:
                 await NotebookService.record_outputs_pending(session, cs, files, working_bucket=working_bucket)
             await session.commit()
@@ -551,26 +545,27 @@ class NotebookExecutionService:
             # A save whose files were recorded is confirmed: the retry only releases (never a second save
             # whose newer bytes would sit beside the recorded ones).
             if ran and not confirmed:
-                _save_not_confirmed(cs, attempts)
+                await _save_not_confirmed(session, cs, attempts)
             else:
-                _record_cleanup(cs, "pending", save_outputs=False)
-            await session.flush()
+                await _cleanup(session, cs, "pending", save_outputs=False)
             return None
-        released = (
-            result.release is not None
-            and result.release.pod.state == "absent"
-            and (result.release.service.state == "absent")
-        )
-        saved = result.saved or not ran
+        if ran and not result.saved and not result.pod_gone_before_save:
+            # Still owed (bounded: after MAX_SAVE_ATTEMPTS the run is left for an operator).
+            await _save_not_confirmed(session, cs, attempts)
+            return result
+        # The shared release record: complete only once everything is gone and no launch window is open,
+        # blocked when something under its names is not its own, a confirmed save cleared, lost work kept.
+        from app.services.notebook_service import record_release
+
+        if result.release is None:
+            await _cleanup(session, cs, "pending", save_outputs=False if result.saved else None)
+        else:
+            await record_release(session, cs, result)
         if result.pod_gone_before_save:
             # The Pod, the only copy of its unsaved results, is gone: nothing more can be saved.
-            _record_cleanup(cs, "complete" if released else "pending", save_outputs=False)
-            _lifecycle_set(cs, "work_lost", "the pod was gone before its results were saved")
-        elif not saved:
-            _save_not_confirmed(cs, attempts)
-        else:
-            _record_cleanup(cs, "complete" if released else "pending", save_outputs=False)
-        await session.flush()
+            await _cleanup(
+                session, cs, None, save_outputs=False, work_lost="the pod was gone before its results were saved"
+            )
         return result
 
     @staticmethod
@@ -756,20 +751,31 @@ async def _bind(adapter, cs: ComputeSession):
     return await bind_identity(adapter, _lifecycle(cs), _workload(cs))
 
 
-def _block(cs: ComputeSession, detail: str, *, owes_save: bool = False) -> None:
+async def _block(session: AsyncSession, cs: ComputeSession, detail: str, *, owes_save: bool = False) -> None:
     """Left for an operator (or the upgrade identity step); an owed save stays owed for whatever unblocks it."""
-    owed = owes_save or bool((_lifecycle(cs).get("cleanup") or {}).get("save_outputs"))
-    _record_cleanup(cs, "blocked", save_outputs=owed)
-    _lifecycle_set(cs, "detail", detail)
+    await _cleanup(session, cs, "blocked", save_outputs=True if owes_save else None, detail=detail)
 
 
-def _save_not_confirmed(cs: ComputeSession, attempts: int) -> None:
+async def _save_not_confirmed(session: AsyncSession, cs: ComputeSession, attempts: int) -> None:
     """The save is still owed; after ``MAX_SAVE_ATTEMPTS`` the run is left for an operator."""
     attempts += 1
-    _record_cleanup(cs, "blocked" if attempts >= MAX_SAVE_ATTEMPTS else "pending", save_outputs=True)
-    _lifecycle_set(cs, "save_attempts", attempts)
+    extra = {"save_attempts": attempts}
     if attempts >= MAX_SAVE_ATTEMPTS:
-        _lifecycle_set(cs, "detail", f"its results could not be saved after {attempts} attempts; review the Pod")
+        extra["detail"] = f"its results could not be saved after {attempts} attempts; review the Pod"
+    await _cleanup(session, cs, "blocked" if attempts >= MAX_SAVE_ATTEMPTS else "pending", save_outputs=True, **extra)
+
+
+async def _cleanup(session: AsyncSession, cs: ComputeSession, state: str | None, *, save_outputs, **extra) -> None:
+    """The run's cleanup record through the shared write (``notebook_lifecycle.record_cleanup``): conditional on
+    its workload reference, and an owed save is kept unless ``save_outputs`` is False (a confirmed save).
+    ``state`` None keeps the stored state (with the other recorded fields) and adds ``extra``."""
+    from app.services.notebook_lifecycle import record_cleanup
+
+    record = dict((_lifecycle(cs).get("cleanup") or {})) if state is None else {"state": state}
+    if save_outputs is not None:
+        record["save_outputs"] = save_outputs
+    record.update(extra)
+    await record_cleanup(session, cs, record)
 
 
 def _parse(value):
@@ -923,24 +929,6 @@ def _workload(cs: ComputeSession):
 
 def _lifecycle(cs: ComputeSession) -> dict:
     return dict((cs.provider_metadata or {}).get("lifecycle") or {})
-
-
-def _record_cleanup(cs: ComputeSession, state: str, *, save_outputs: bool) -> None:
-    lifecycle = _lifecycle(cs)
-    lifecycle["cleanup"] = {"state": state, "save_outputs": save_outputs, "updated_at": _now().isoformat()}
-    cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": lifecycle}
-
-
-def _lifecycle_set_top(cs: ComputeSession, key: str, value) -> None:
-    cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": {**_lifecycle(cs), key: value}}
-
-
-def _lifecycle_set(cs: ComputeSession, key: str, value) -> None:
-    lifecycle = _lifecycle(cs)
-    cleanup = dict(lifecycle.get("cleanup") or {})
-    cleanup[key] = value
-    lifecycle["cleanup"] = cleanup
-    cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": lifecycle}
 
 
 async def _cluster_instance(adapter) -> str | None:

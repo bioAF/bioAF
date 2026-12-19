@@ -1665,3 +1665,40 @@ async def test_real_adapter_a_headless_save_is_owed_and_claimed_before_its_first
     assert lifecycle["cleanup"]["save_outputs"] is True
     assert (lifecycle.get("save_claim") or {}).get("token")
     assert f"bioaf-notebook-{sid}" in core.pods
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_late_pod_released_inside_its_window_stays_pending_until_it_closes(
+    session, admin_user, monkeypatch, k8s, db_engine
+):
+    """A release inside an open launch window is not final (the launch may still create what it named): the
+    cleanup stays pending, through the shared release record, and completes once the window has passed."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    core = FakeCore()
+    core.delete_is_immediate = True
+    _on_instance(k8s, "instance-a")
+
+    async def launch(spec):
+        raise TimeoutError("the create is still landing")
+
+    k8s.launch_session = launch
+    cs = await _launch(session, admin_user, monkeypatch, k8s)
+    await session.commit()
+    sid = cs.id
+    core.pods[f"bioaf-notebook-{sid}"] = _executed_pod(sid, admin_user.id, admin_user.organization_id)
+    log = await _reconcile_real(db_engine, k8s, core)
+    assert _saved_before_deleted(log), log
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        row = await db.get(ComputeSession, sid)
+        assert nes._lifecycle(row)["cleanup"]["state"] == "pending"
+        past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        row.provider_metadata = {
+            **row.provider_metadata,
+            "lifecycle": {**nes._lifecycle(row), "late_launch_until": past},
+        }
+        await db.commit()
+    await _reconcile_real(db_engine, k8s, core)
+    async with factory() as db:
+        assert nes._lifecycle(await db.get(ComputeSession, sid))["cleanup"]["state"] == "complete"
