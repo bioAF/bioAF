@@ -221,6 +221,19 @@ class NotebookService:
 
                 spec["input_files"] = input_files_spec
 
+            if reserved:
+                # Recorded and committed before anything is created: the home destination (the Pod is given
+                # exactly this) and the validated input links. A launch whose reply is lost and that is
+                # adopted later still saves its home there and keeps its provenance.
+                from app.adapters.registry import get_storage_adapter
+                from app.adapters.session_files import notebook_home_prefix
+
+                home = notebook_home_prefix(get_storage_adapter(), spec.get("working_bucket"), user_id)
+                spec["home_prefix"] = home
+                notebook_session.gcs_home_prefix = home
+                _add_input_files(session, notebook_session, input_file_ids)
+                await session.commit()
+
             result = await notebook_adapter.launch_session(spec)
 
             notebook_session.slurm_job_id = str(result.session_id or "")
@@ -230,9 +243,9 @@ class NotebookService:
             notebook_session.k8s_namespace = result.namespace
             # Backend-neutral handle + provider detail (BAL Phase 4); dual-written.
             if reserved:
-                notebook_session.gcs_home_prefix = result.home_prefix
+                # The recorded destination stands (a reply never replaces or clears it); inputs are linked.
+                notebook_session.gcs_home_prefix = notebook_session.gcs_home_prefix or result.home_prefix
                 await _complete_reserved_launch(session, notebook_session, result)
-                _add_input_files(session, notebook_session, input_file_ids)
                 return await _finish_launch_record(
                     session, notebook_session, user_id, session_type, resource_profile, experiment_id, project_id
                 )

@@ -452,3 +452,76 @@ async def test_an_incomplete_launch_of_a_pending_session_fails_it_with_its_pod_r
     assert row.status == "failed"
     assert row.provider_metadata["lifecycle"]["pod_uid"] == "pod-uid-late"
     assert row.provider_metadata["lifecycle"]["cleanup"]["state"] == "pending"
+
+
+# -- review of 6c12d335 (finding 1): the home destination and inputs are recorded before anything exists ----
+
+
+async def _input_file(session, admin_user):
+    from app.models.file import File
+
+    f = File(
+        organization_id=admin_user.organization_id,
+        filename="counts.h5ad",
+        storage_uri="gs://bioaf-working/counts.h5ad",
+        file_type="h5ad",
+    )
+    session.add(f)
+    await session.commit()
+    return f
+
+
+async def _launch_with_inputs(session, admin_user, adapter, monkeypatch, file_ids):
+    from app.services import notebook_service as svc_module
+    from app.services.notebook_service import NotebookService
+
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
+    monkeypatch.setattr(svc_module.QuotaService, "check_quota", AsyncMock(return_value=(True, "")))
+    ns = await NotebookService.launch_session(
+        session,
+        user_id=admin_user.id,
+        org_id=admin_user.organization_id,
+        session_type="jupyter",
+        resource_profile="small",
+        input_file_ids=file_ids,
+    )
+    await session.commit()
+    return ns
+
+
+class _SeesSpec(_Adapter):
+    async def launch_session(self, spec):
+        self.spec = spec
+        return await super().launch_session(spec)
+
+
+@pytest.mark.parametrize("reply", ["returned without a home", "lost"])
+@pytest.mark.asyncio
+async def test_the_home_destination_and_inputs_are_committed_before_the_provider_creates_anything(
+    session, admin_user, factory, monkeypatch, reply
+):
+    from sqlalchemy import select as _select
+
+    from app.adapters.registry import get_storage_adapter
+    from app.models.notebook_session_file import NotebookSessionFile
+    from app.platform.platform_config_service import PlatformConfigService
+
+    await PlatformConfigService.set(session, "working_bucket_name", "bioaf-working")
+    await session.commit()
+    f = await _input_file(session, admin_user)
+    adapter = _SeesSpec(factory, launch_error=RuntimeError("reply lost") if reply == "lost" else None)
+    ns = await _launch_with_inputs(session, admin_user, adapter, monkeypatch, [f.id])
+
+    expected = get_storage_adapter().build_uri("bioaf-working", f"notebooks/{admin_user.id}/")
+    seen = adapter.row_at_launch
+    assert seen.gcs_home_prefix == expected  # committed before the provider call
+    assert adapter.spec["home_prefix"] == expected  # the destination the Pod is given
+    async with factory() as db:
+        links = (
+            (await db.execute(_select(NotebookSessionFile.file_id).where(NotebookSessionFile.session_id == ns.id)))
+            .scalars()
+            .all()
+        )
+        row = await db.get(NotebookSession, ns.id)
+    assert links == [f.id]  # once
+    assert row.gcs_home_prefix == expected  # kept whatever the reply (or its absence) said

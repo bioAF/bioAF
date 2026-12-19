@@ -25,3 +25,13 @@ def listing_skips(filename: str) -> bool:
     return filename in OUTPUT_SYSTEM_FILENAMES or any(
         filename.startswith(prefix.rstrip("/")) for prefix in OUTPUT_SYSTEM_PREFIXES
     )
+
+
+# The working bucket a launch falls back to when none is configured (the notebook adapter's historical default).
+DEFAULT_WORKING_BUCKET = "bioaf-working"
+
+
+def notebook_home_prefix(storage, working_bucket: str | None, user_id) -> str:
+    """Where an interactive session's home is saved and restored: one rule for the application (which
+    records it with the reservation, before anything is created) and the launch (which is given it)."""
+    return storage.build_uri(working_bucket or DEFAULT_WORKING_BUCKET, f"notebooks/{user_id}/")

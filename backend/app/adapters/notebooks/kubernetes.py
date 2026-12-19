@@ -844,8 +844,13 @@ class KubernetesNotebookProvider(NotebookProvider):
         # the amazon/aws-cli staging image has no gsutil and cannot read gs://).
         from app.adapters.registry import get_storage_adapter
 
+        from app.adapters.session_files import notebook_home_prefix
+
         storage_adapter = get_storage_adapter()
-        gcs_home_prefix = storage_adapter.build_uri(working_bucket, f"notebooks/{user_id}/")
+        # The destination the application recorded with the reservation (else the same rule).
+        gcs_home_prefix = session_spec.get("home_prefix") or notebook_home_prefix(
+            storage_adapter, working_bucket, user_id
+        )
 
         # Determine container command based on session type
         if session_type == "jupyter":
