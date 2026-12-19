@@ -598,3 +598,35 @@ async def test_a_worker_never_launches_for_a_study_that_left_reproducing(session
         await ValidationDriverService._handle_reproducing(stale_db, stale)
         await stale_db.commit()
     launched.assert_not_awaited()
+
+
+# -- ninth review ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pod_created", ["after its launch", "at its launch"])
+async def test_interactive_cleanup_without_an_instance_acts_only_on_its_own_pod(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, pod_created
+):
+    """Ninth review: the reservation's instance lookup failed and the launch reply was lost; cleanup then
+    deleted a replacement cluster's Pod and Service on the cluster name alone."""
+    from datetime import timedelta
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="failed")
+    created = T0 + timedelta(days=3) if pod_created == "after its launch" else T0 + timedelta(seconds=30)
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id, created=created)], services=[notebook_service(ns.id)])
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=3))
+    row = await _row(factory, ns.id)
+    cleanup = (row.provider_metadata or {})["lifecycle"]["cleanup"]
+    if pod_created == "after its launch":
+        assert core.deletes() == [], core.deletes()  # a namesake: never touched
+        assert cleanup["state"] == "blocked"
+    else:
+        assert {d[1] for d in core.deletes()} == {"pod", "service"}  # its own resources are released

@@ -8,6 +8,8 @@ leaves the pod terminating until the test removes it.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from kubernetes.client import (
     V1Container,
     V1ContainerState,
@@ -50,6 +52,9 @@ def container_status(name: str, state: str, *, reason: str | None = None, restar
     )
 
 
+POD_CREATED = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
 def notebook_pod(
     session_id: int = 42,
     user_id: int = 7,
@@ -64,6 +69,7 @@ def notebook_pod(
     init_reason: str | None = None,
     deleting: bool = False,
     labels: dict | None = None,
+    created=None,
 ) -> V1Pod:
     statuses = [container_status("notebook", notebook, reason=notebook_reason)] if notebook else None
     init_statuses = [container_status("gcs-sync-init", init, reason=init_reason)] if init else None
@@ -72,6 +78,8 @@ def notebook_pod(
             name=f"bioaf-notebook-{session_id}",
             namespace=NAMESPACE,
             uid=uid,
+            # As the API server stamps it; well before any test session's launch unless a test says otherwise.
+            creation_timestamp=created or POD_CREATED,
             labels=labels
             if labels is not None
             else {
@@ -92,12 +100,15 @@ def notebook_pod(
     )
 
 
-def notebook_service(session_id: int = 42, *, uid: str = "svc-uid-1", selector: dict | None = None, labels=None):
+def notebook_service(
+    session_id: int = 42, *, uid: str = "svc-uid-1", selector: dict | None = None, labels=None, created=None
+):
     return V1Service(
         metadata=V1ObjectMeta(
             name=f"bioaf-notebook-svc-{session_id}",
             namespace=NAMESPACE,
             uid=uid,
+            creation_timestamp=created or POD_CREATED,
             labels=labels if labels is not None else {"bioaf.io/session": str(session_id)},
         ),
         spec=V1ServiceSpec(selector=selector if selector is not None else {"bioaf.io/session": str(session_id)}),

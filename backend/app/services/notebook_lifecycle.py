@@ -142,6 +142,37 @@ async def observe_session(
 # -- the one guard before any exec or deletion ----------------------------------------------------
 
 
+async def bind_identity(adapter, lifecycle: dict, workload, launched_at) -> tuple[str, object, str]:
+    """The one cluster identity rule for interactive sessions and headless runs: ``(state, workload, why)``.
+
+    A record with its cluster instance is acted on through it (the adapter refuses a client for another
+    instance). A record without one (made before instances were recorded, or whose lookup failed) is
+    bound only by evidence (``bind_unrecorded_workload``): the session's own Pod, created within its
+    launch window, on the current cluster. States: ``ok`` (act on the returned workload, which carries the
+    instance and Pod UID it was bound to), ``absent`` (nothing of it on the current cluster; conclusive
+    only for a record from before instances were recorded, not for one whose lookup failed), ``blocked`` (never automatically), ``deferred`` (later).
+    """
+    if getattr(adapter, "manages_workloads", False) is not True:
+        return "ok", workload, ""
+    recorded = lifecycle.get("cluster_instance")
+    if recorded:
+        return "ok", workload.model_copy(update={"cluster_instance": recorded}), ""
+    bind = getattr(adapter, "bind_unrecorded_workload", None)
+    if not callable(bind):
+        return "ok", workload, ""
+    state, instance, uid = await bind(workload, launched_at)
+    if state == "bound":
+        return "ok", workload.model_copy(update={"cluster_instance": instance, "pod_uid": workload.pod_uid or uid}), ""
+    if state == "unreadable":
+        return "deferred", None, "the cluster could not be read to confirm this session's resources"
+    if state == "absent" and not lifecycle.get("instance_lookup"):
+        # Recorded before instances were: nothing on the current cluster is conclusive, as before.
+        return "absent", workload, "nothing of this session exists on the current cluster"
+    if state == "absent":
+        return "blocked", None, "no cluster instance was recorded, and nothing of it is on the current cluster"
+    return "blocked", None, "no cluster instance was recorded, and what holds its names is not provably its own"
+
+
 class Verdict:
     """``ok`` (act on ``workload``), ``unmanaged`` (no lifecycle: act as before), or a ``cleanup``
     record to store instead of acting: ``blocked`` (never automatically) or ``pending`` (later)."""
@@ -198,6 +229,16 @@ async def verify_workload(adapter, ns: NotebookSession, *, now: datetime | None 
             )
     recorded_instance = lifecycle.get("cluster_instance")
     instance_of = getattr(adapter, "workload_cluster_instance", None)
+    if not recorded_instance:
+        # The shared rule (also for headless runs): bound by evidence, or not acted on.
+        launched_at = ns.started_at or ns.created_at or now
+        state, bound, why = await bind_identity(adapter, lifecycle, workload, launched_at)
+        if state in ("ok", "absent"):
+            return Verdict("ok", workload=bound)
+        logger.warning("Notebook session %s: %s; not acting automatically", ns.id, why)
+        if state == "deferred":
+            return Verdict("deferred", cleanup={"state": "pending", "updated_at": now.isoformat()})
+        return Verdict("blocked", cleanup={"state": "blocked", "detail": why, "updated_at": now.isoformat()})
     if recorded_instance and callable(instance_of):
         current_instance = await instance_of()
         if current_instance is None:

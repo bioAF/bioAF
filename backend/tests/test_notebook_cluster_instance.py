@@ -128,11 +128,14 @@ async def test_an_unreadable_instance_defers_cleanup(mode_adapter_factory):
 
 
 @pytest.mark.asyncio
-async def test_a_record_without_an_instance_keeps_the_name_check(mode_adapter_factory):
+async def test_a_record_without_an_instance_is_acted_on_only_once_bound_by_evidence(mode_adapter_factory):
+    """Ninth review: the name check alone let cleanup act on a replacement cluster. A record without an
+    instance is bound by its own Pod (created within its launch window); here nothing can be read, so
+    the work is deferred, never done on the name alone."""
     ns = _session({"cluster": "p/us-east1/bioaf"})
     adapter = _verifying_adapter(mode_adapter_factory, cluster="p/us-east1/bioaf", instance="bbbb")
     verdict = await verify_workload(adapter, ns)
-    assert verdict.kind == "ok"
+    assert verdict.kind == "deferred"
 
 
 @pytest.mark.asyncio

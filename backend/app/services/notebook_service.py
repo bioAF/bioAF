@@ -649,6 +649,10 @@ async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, 
     change: dict = {"status": status, "access_url": result.access_url}
     pod_uid = (result.provider_details or {}).get("pod_uid")
     lifecycle: dict = {"pod_uid": pod_uid} if isinstance(pod_uid, str) and pod_uid else {}
+    instance = (result.provider_details or {}).get("cluster_instance")
+    if isinstance(instance, str) and instance and not _lifecycle(ns).get("cluster_instance"):
+        # The reservation could not read it; the create reports the instance it went through.
+        lifecycle["cluster_instance"] = instance
     if status == "failed":
         lifecycle["cleanup"] = {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
         change.update(failure_reason="unknown", failure_message="The session failed to start.")
@@ -845,7 +849,9 @@ async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession)
     # The instance behind the name (endpoint and CA): a same-name replacement keeps ``cluster``.
     instance_of = getattr(adapter, "workload_cluster_instance", None)
     instance = await instance_of() if callable(instance_of) else None
-    lifecycle = {"reserved_at": datetime.now(timezone.utc).isoformat(), "cluster": cluster}
+    # ``instance_lookup``: this reservation tried to record its cluster instance (absence without one is
+    # then never conclusive; see notebook_lifecycle.bind_identity).
+    lifecycle = {"reserved_at": datetime.now(timezone.utc).isoformat(), "cluster": cluster, "instance_lookup": True}
     if instance:
         lifecycle["cluster_instance"] = instance
     ns.compute_job_ref = workload.pod_name

@@ -132,8 +132,8 @@ async def test_a_launch_that_raises_releases_what_it_may_have_created(session, a
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     assert cs.status == "failed"  # at once, with the launch reason (as on GCP; seventh review)
     adapter.terminate_session.assert_not_awaited()
-    cleanup = nes._lifecycle(cs)["cleanup"]
-    assert cleanup["state"] == "pending" and cleanup["late_launch_until"]  # watched for a late Pod
+    assert nes._lifecycle(cs)["cleanup"]["state"] == "pending"
+    assert nes._lifecycle(cs)["late_launch_until"]  # watched for a late Pod
     assert NotebookExecutionService.failed_to_launch(cs)
 
 
@@ -1123,7 +1123,9 @@ async def test_real_adapter_recovery_never_acts_without_the_runs_cluster_identit
     from tests.support.notebook_k8s_fakes import FakeCore
 
     cs = await _unrecorded_without_instance(session, admin_user, monkeypatch, hours=30)
-    core = FakeCore(pods=[_executed_pod(cs.id, admin_user.id, admin_user.organization_id, uid="namesake")])
+    namesake = _executed_pod(cs.id, admin_user.id, admin_user.organization_id, uid="namesake")
+    namesake.metadata.creation_timestamp = datetime.now(timezone.utc)  # created long after this launch
+    core = FakeCore(pods=[namesake])
     core.delete_is_immediate = True
     _on_instance(k8s, "some-other-instance")
     cs, log = await _poll_real(session, cs, k8s, core)
@@ -1146,17 +1148,25 @@ async def test_real_adapter_absence_without_the_runs_cluster_identity_closes_not
 
 
 @pytest.mark.asyncio
-async def test_real_adapter_a_launch_without_a_readable_cluster_instance_is_refused(
+async def test_real_adapter_a_launch_without_a_readable_cluster_instance_proceeds_as_before(
     session, admin_user, monkeypatch, k8s
 ):
-    from app.exceptions import ConflictError
-
+    """Ninth review: refusing the launch changed GCP behavior (the study went to ``error``). The launch
+    proceeds; the instance its create went through is recorded, and without one the run is bound by
+    evidence before anything acts on it."""
     _on_instance(k8s, None)
-    launched = AsyncMock()
+    launched = AsyncMock(
+        return_value=SessionInfo(
+            session_id="s",
+            status=ServiceState.RUNNING,
+            provider_details={"pod_name": "bioaf-notebook-x", "namespace": "bioaf-notebooks", "cluster_instance": "c"},
+        )
+    )
     k8s.launch_session = launched
-    with pytest.raises(ConflictError):
-        await _launch(session, admin_user, monkeypatch, k8s)
-    launched.assert_not_awaited()
+    cs = await _launch(session, admin_user, monkeypatch, k8s)
+    launched.assert_awaited_once()
+    assert cs.status == "running"
+    assert nes._lifecycle(cs)["cluster_instance"] == "c"  # what the create reported
 
 
 @pytest.mark.asyncio
@@ -1190,6 +1200,13 @@ async def test_real_adapter_a_late_pod_that_never_started_is_released_without_sa
         },
     )
     log = await _reconcile_real(db_engine, k8s, core)
+    assert log == [], log  # not started yet: nothing to save, and nothing is deleted (ninth review)
+    assert f"bioaf-notebook-{cs.id}" in core.pods
+    async with async_sessionmaker(db_engine)() as db:  # still never started at the run deadline
+        row = await db.get(ComputeSession, cs.id)
+        row.started_at = datetime.now(timezone.utc) - timedelta(hours=25)
+        await db.commit()
+    log = await _reconcile_real(db_engine, k8s, core)
     assert not any(line.startswith("exec") for line in log), log
     assert f"bioaf-notebook-{cs.id}" not in core.pods
     async with async_sessionmaker(db_engine)() as db:
@@ -1217,3 +1234,124 @@ async def test_a_failed_runs_save_that_keeps_failing_is_left_for_an_operator(
     async with factory() as db:
         row = await db.get(ComputeSession, cs.id)
         assert nes._lifecycle(row)["cleanup"]["state"] == "blocked"
+
+
+# -- ninth review ---------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_run_from_before_the_upgrade_never_acts_on_a_replacement(
+    session, admin_user, monkeypatch, k8s
+):
+    """Ninth review: a run created by the previous release (no lifecycle) ran three commands in, and
+    deleted, a replacement cluster's namesake Pod, then read ``completed``."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    cs.provider_metadata = {"pod_name": f"bioaf-notebook-{cs.id}", "namespace": "bioaf-notebooks"}
+    cs.compute_job_ref = f"bioaf-notebook-{cs.id}"
+    cs.started_at = datetime.now(timezone.utc) - timedelta(hours=2)
+    await session.commit()
+    namesake = _executed_pod(cs.id, admin_user.id, admin_user.organization_id, uid="replacement")
+    namesake.metadata.creation_timestamp = datetime.now(timezone.utc)  # the replacement cluster's
+    core = FakeCore(pods=[namesake])
+    core.delete_is_immediate = True
+    _on_instance(k8s, "replacement-cluster")
+    cs, log = await _poll_real(session, cs, k8s, core)
+    assert log == [], log
+    assert f"bioaf-notebook-{cs.id}" in core.pods
+    assert cs.status != "completed"
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_pre_upgrade_run_is_still_finished_through_its_own_pod(
+    session, admin_user, monkeypatch, k8s
+):
+    """The plan's verified legacy recovery: the run's own Pod (created at its launch) is bound and saved."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    launched = datetime.now(timezone.utc) - timedelta(hours=2)
+    cs.provider_metadata = {"pod_name": f"bioaf-notebook-{cs.id}", "namespace": "bioaf-notebooks"}
+    cs.compute_job_ref = f"bioaf-notebook-{cs.id}"
+    cs.started_at = launched
+    await session.commit()
+    own = _executed_pod(cs.id, admin_user.id, admin_user.organization_id, uid="own")
+    own.metadata.creation_timestamp = launched + timedelta(seconds=20)
+    core = FakeCore(pods=[own])
+    core.delete_is_immediate = True
+    _on_instance(k8s, "instance-a")
+    cs, log = await _poll_real(session, cs, k8s, core)
+    assert _saved_before_deleted(log), log
+    assert nes._lifecycle(cs)["cluster_instance"] == "instance-a" and nes._lifecycle(cs)["pod_uid"] == "own"
+
+
+@pytest.mark.parametrize("first", ["pending", "delete fails"])
+@pytest.mark.asyncio
+async def test_real_adapter_a_late_pod_that_starts_later_is_saved_before_it_is_deleted(
+    session, admin_user, monkeypatch, k8s, db_engine, first
+):
+    """Ninth review: a late Pod first seen pending (or whose first delete failed) started, then was
+    deleted unsaved."""
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+
+    core = FakeCore()
+    core.delete_is_immediate = True
+    _on_instance(k8s, "instance-a")
+
+    async def launch(spec):
+        raise TimeoutError("the create is still landing")
+
+    k8s.launch_session = launch
+    cs = await _launch(session, admin_user, monkeypatch, k8s)
+    await session.commit()
+    name = f"bioaf-notebook-{cs.id}"
+    labels = {
+        "bioaf.io/session": str(cs.id),
+        "bioaf.io/user": str(admin_user.id),
+        "bioaf.io/type": "headless",
+        "bioaf.io/organization": str(admin_user.organization_id),
+    }
+    if first == "pending":
+        core.pods[name] = notebook_pod(
+            cs.id, admin_user.id, "headless", phase="Pending", notebook="waiting", labels=labels
+        )
+        assert await _reconcile_real(db_engine, k8s, core) == []
+    else:
+        # Past the run deadline and still not started: released without a save, but that delete fails.
+        async with async_sessionmaker(db_engine)() as db:
+            row = await db.get(ComputeSession, cs.id)
+            row.started_at = datetime.now(timezone.utc) - timedelta(hours=25)
+            await db.commit()
+        core.pods[name] = notebook_pod(
+            cs.id, admin_user.id, "headless", phase="Pending", notebook="waiting", labels=labels
+        )
+        core.errors[("delete", "pod", name)] = 500
+        log = await _reconcile_real(db_engine, k8s, core)
+        assert name in core.pods and not any(line.startswith("exec") for line in log)
+        del core.errors[("delete", "pod", name)]
+    core.pods[name] = _executed_pod(cs.id, admin_user.id, admin_user.organization_id)  # it started and ran
+    log = await _reconcile_real(db_engine, k8s, core)
+    assert _saved_before_deleted(log), log  # it started: saved before it is deleted
+    assert name not in core.pods
+
+
+@pytest.mark.asyncio
+async def test_a_completed_run_whose_saves_keep_failing_fails_and_is_never_touched_again(
+    session, admin_user, monkeypatch, db_engine
+):
+    """Ninth review: the run stayed ``running`` through eight attempts, and a worker later resumed
+    saving and deleted a Pod marked ``blocked``."""
+    adapter = _adapter(status=ServiceState.STOPPED, terminate=TerminationResult(provider_details={"save_failed": True}))
+    cs = await _launch(session, admin_user, monkeypatch, adapter)
+    await session.commit()
+    for _ in range(nes.MAX_SAVE_ATTEMPTS + 3):
+        cs = await _poll(session, cs, adapter)
+        await session.commit()
+    assert adapter.terminate_session.await_count == nes.MAX_SAVE_ATTEMPTS
+    assert cs.status == "failed"
+    assert nes._lifecycle(cs)["cleanup"]["state"] == "blocked"
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        await NotebookExecutionService.reconcile_pending(factory)
+    assert adapter.terminate_session.await_count == nes.MAX_SAVE_ATTEMPTS

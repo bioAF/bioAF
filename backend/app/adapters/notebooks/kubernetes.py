@@ -1351,6 +1351,8 @@ class KubernetesNotebookProvider(NotebookProvider):
             "gcs_home_prefix": gcs_home_prefix,
             # Recorded so every later exec and delete addresses exactly this Pod, not a replacement.
             "pod_uid": pod_uid if isinstance(pod_uid, str) else None,
+            # The cluster instance the create went through (recorded when the reservation could not read it).
+            "cluster_instance": self._gke.client_instance(),
         }
 
     @staticmethod
@@ -1429,6 +1431,71 @@ class KubernetesNotebookProvider(NotebookProvider):
 
     def recorded_workload(self, ns) -> NotebookWorkload | None:
         return self.resolve_workload(ns)[0]
+
+    async def bind_unrecorded_workload(self, workload: NotebookWorkload, launched_at: datetime) -> tuple:
+        """Evidence for a record with no cluster instance (from before instances were recorded, or a
+        reservation whose lookup failed): ``(state, cluster_instance, pod_uid)``.
+
+        ``bound``: the current cluster holds a Pod under the session's name that carries its identity
+        (labels, organization) and was created no later than its launch window, so it is the Pod that
+        launch created, not a later namesake (a replacement cluster's, or another session's). ``absent``: neither
+        the Pod nor the Service exists on the current cluster. ``unproven``: something exists that is not
+        provably the session's. ``unreadable``: the cluster could not be read. Only ``bound`` lets a caller act.
+        """
+        from datetime import timedelta
+
+        from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS, _pod_belongs
+
+        if self.is_local:
+            return ("unreadable", None, None)
+        try:
+            await self._get_api_client_async()
+            instance = self._gke.client_instance()
+            core = await k8s_call(self._get_k8s_core_client)
+        except Exception:
+            return ("unreadable", None, None)
+
+        def read(fn, name):
+            try:
+                return fn(name=name, namespace=workload.namespace, _request_timeout=REQUEST_TIMEOUT_SECONDS), None
+            except Exception as exc:  # 404 is absence; anything else is unreadable
+                return None, getattr(exc, "status", None)
+
+        # A launch that never recorded its names is addressed by the naming rule (never an empty name).
+        if not workload.pod_name:
+            workload = workload.model_copy(update={"pod_name": notebook_pod_name(workload.session_id)})
+        pod, pod_status = await asyncio.to_thread(read, core.read_namespaced_pod, workload.pod_name)
+        if pod is None and pod_status != 404:
+            return ("unreadable", instance, None)
+        if launched_at.tzinfo is None:
+            launched_at = launched_at.replace(tzinfo=timezone.utc)
+
+        def from_this_launch(obj) -> bool:
+            # Created no later than this launch's window; anything later is a namesake (a replacement
+            # cluster's, or a later session's).
+            meta = obj.metadata
+            created = getattr(meta, "creation_timestamp", None) if meta else None
+            if created is None or getattr(meta, "deletion_timestamp", None):
+                return False
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            return created <= launched_at + timedelta(minutes=30)
+
+        if pod is None:
+            if workload.session_type == "headless" or not workload.service_name:
+                return ("absent", instance, None)
+            from app.adapters.notebooks.lifecycle import service_is_owned
+
+            svc, svc_status = await asyncio.to_thread(read, core.read_namespaced_service, workload.service_name)
+            if svc is None:
+                return ("absent" if svc_status == 404 else "unreadable", instance, None)
+            # Only its Service is left: bound by the same evidence (its identity and its creation time).
+            if service_is_owned(svc, workload) and from_this_launch(svc):
+                return ("bound", instance, None)
+            return ("unproven", instance, None)
+        if not _pod_belongs(pod, workload) or not from_this_launch(pod):
+            return ("unproven", instance, None)
+        return ("bound", instance, pod.metadata.uid)
 
     async def live_pod_uid(self, workload: NotebookWorkload) -> str:
         """The UID of the running, not-deleting Pod carrying this workload's ownership labels (plan 03.5A).
