@@ -15,6 +15,15 @@
   refused as well.
 - Save a session that is stopped during a manual sync once the sync finishes, instead of releasing
   it unsaved, and never save a stopped session twice when only its release needs retrying.
+- Save a session again when a second Stop or idle stop arrives while its first save is still running,
+  so changes made after that save started are not lost. Its Pod is kept until the later save.
+- Run one save or cleanup of a session at a time. After a crash, a session's cleanup waits for the
+  dead worker's claim to expire (45 minutes) before it releases the Pod.
+- Skip a manual sync (reported as not attempted) until bioAF has confirmed the session's Pod.
+- Leave for an operator, never delete, an object that carries a session's labels but appears after its
+  launch window closed; one that appears inside the window is confirmed and released on a later pass.
+- Refuse terminal instructions and browser access for a Pod whose Organization label, owner or state
+  no longer matches the session, checked on every request.
 - Never act on a replacement cluster that reuses the old cluster's name, and on EKS start a session
   only after its runner role is confirmed (no Google key is read there).
 
@@ -23,6 +32,8 @@
 - Commit a validation reproduction run before its Pod is created, save its results under its own
   session, never touch the user's interactive home, and release its Pod on every ending, including
   an idle stop and recovery after a crash.
+- Keep a run's completed or stopped result when a delayed launch error or a slower worker arrives
+  afterwards.
 
 ### cellxgene
 
@@ -32,6 +43,7 @@
   and security groups no longer block VPC deletion. The removal checks only the cluster the destroy
   plan deletes, and refuses the teardown if that cluster cannot be confirmed.
 - Publish a viewer's address only from the Service bioAF verified for that viewer.
+- Stage a viewer's runner identity and key from the same cluster its viewer is created on.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
