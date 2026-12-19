@@ -363,12 +363,21 @@ async def _manual_sync(session: AsyncSession, notebook_session) -> None:
         if verdict.kind in ("blocked", "deferred"):
             outcome.update(state="not_attempted", detail=(verdict.cleanup or {}).get("detail") or verdict.kind)
         else:
-            from app.services.notebook_lifecycle import claim_save, release_save_claim
+            from app.services.notebook_lifecycle import adopt_in_window, claim_save, release_save_claim
 
+            workload = verdict.workload
+            if verdict.kind == "ok" and workload is not None:
+                # The identity Stop and recovery act on: inside a launch window the launch's own Pod is adopted
+                # (its UID recorded and committed) first; no command runs without a recorded Pod UID.
+                workload = await adopt_in_window(session, adapter, notebook_session, workload)
+                if workload is not None and not workload.pod_uid:
+                    workload = None
             # One save at a time: Stop, idle stops and cleanup hold the same claim. A manual sync never
             # records an owed save of its own.
-            claim = await claim_save(session, notebook_session, obligation=False)
-            if claim is None:
+            claim = None
+            if verdict.kind == "ok" and workload is None:
+                outcome.update(state="not_attempted", detail="the session's workload could not be confirmed yet")
+            elif (claim := await claim_save(session, notebook_session, obligation=False)) is None:
                 outcome.update(state="not_attempted", detail="another save is in progress")
             else:
                 try:
@@ -377,7 +386,7 @@ async def _manual_sync(session: AsyncSession, notebook_session) -> None:
                         pod_name=notebook_session.compute_job_ref,
                         namespace=notebook_session.provider_namespace or "bioaf-notebooks",
                         gcs_prefix=notebook_session.gcs_home_prefix,
-                        workload=verdict.workload,
+                        workload=workload,
                     )
                     outcome["state"] = "saved"
                 finally:

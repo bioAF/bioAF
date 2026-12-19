@@ -193,3 +193,94 @@ async def test_a_failed_claim_against_another_stop_records_its_save_as_owed_agai
     assert adapter.calls == 0
     cleanup = (await _lifecycle(factory, ns.id))["cleanup"]
     assert cleanup["save_outputs"] is True and cleanup["save_again"] is True and cleanup["state"] == "pending"
+
+
+# -- review of bb8ce971 (finding 7): manual sync acts only on a verified, recorded identity ------------
+
+
+class _SyncAdapter(_SlowAdapter):
+    def __init__(self, found):
+        super().__init__()
+        self.found = found
+        self.synced: list = []
+
+    async def read_owned_identity(self, workload):
+        return self.found
+
+    async def sync_session_storage(self, **kwargs):
+        self.synced.append(kwargs["workload"])
+
+
+def _window_open() -> dict:
+    """A running session inside its launch window whose Pod UID was never recorded (a lost create reply)."""
+    until = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    return {"late_launch_until": until}
+
+
+async def _sync(factory, sid, adapter, monkeypatch):
+    from app.api import notebook_sessions
+
+    monkeypatch.setattr(notebook_sessions, "get_notebook_adapter", lambda: adapter)
+    async with factory() as db:
+        await notebook_sessions._manual_sync(db, await db.get(NotebookSession, sid))
+    return await _lifecycle(factory, sid)
+
+
+@pytest.mark.parametrize("state", ["nothing", "unreadable"])
+@pytest.mark.asyncio
+async def test_a_manual_sync_without_a_recorded_pod_uid_runs_no_command(
+    session, admin_user, db_engine, monkeypatch, state
+):
+    from app.adapters.models import OwnedIdentity
+    from tests.support.notebook_identity import INSTANCE
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, **_window_open())
+    lifecycle = await _lifecycle(factory, ns.id)
+    lifecycle.pop("pod_uid", None)
+    ns.provider_metadata = {**ns.provider_metadata, "lifecycle": {k: v for k, v in lifecycle.items() if k != "pod_uid"}}
+    await session.commit()
+    adapter = _SyncAdapter(OwnedIdentity(state=state, cluster_instance=INSTANCE))
+    after = await _sync(factory, ns.id, adapter, monkeypatch)
+    assert adapter.synced == []
+    assert after["manual_sync"]["state"] == "not_attempted"
+    assert "pod_uid" not in after
+
+
+@pytest.mark.asyncio
+async def test_a_manual_sync_inside_the_window_adopts_durably_then_syncs_that_pod(
+    session, admin_user, db_engine, monkeypatch
+):
+    from app.adapters.models import OwnedIdentity
+    from tests.support.notebook_identity import INSTANCE
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, **_window_open())
+    lifecycle = await _lifecycle(factory, ns.id)
+    ns.provider_metadata = {**ns.provider_metadata, "lifecycle": {k: v for k, v in lifecycle.items() if k != "pod_uid"}}
+    await session.commit()
+    found = OwnedIdentity(state="bound", cluster_instance=INSTANCE, pod_name="bioaf-notebook-x", pod_uid="late-uid")
+    adapter = _SyncAdapter(found)
+    after = await _sync(factory, ns.id, adapter, monkeypatch)
+    [workload] = adapter.synced
+    assert workload.strict is True and workload.pod_uid == "late-uid"
+    assert after["pod_uid"] == "late-uid" and after["manual_sync"]["state"] == "saved"
+
+
+@pytest.mark.asyncio
+async def test_the_adapter_refuses_a_manual_sync_without_a_strict_recorded_identity(mode_adapter_factory):
+    from unittest.mock import MagicMock
+
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider, notebook_workload
+    from app.settings_contract import ComputeMode
+
+    provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
+    provider._api_client = MagicMock()
+    workload = notebook_workload(5, 7, "jupyter").model_copy(update={"cluster_instance": "i", "strict": False})
+    provider._client_on = MagicMock(side_effect=AssertionError("no client is acquired"))
+    with pytest.raises(RuntimeError):
+        await provider.sync_session_storage(5, pod_name="p", gcs_prefix="gs://b/h/", workload=workload)
+    with pytest.raises(RuntimeError):
+        await provider.sync_session_storage(
+            5, pod_name="p", gcs_prefix="gs://b/h/", workload=workload.model_copy(update={"strict": True})
+        )

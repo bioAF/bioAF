@@ -562,6 +562,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         from app.adapters.notebooks.lifecycle import pod_ownership
         from app.adapters.registry import get_storage_adapter
 
+        if workload is not None and not (workload.strict and workload.pod_uid):
+            # The same identity Stop requires: a recorded Pod UID, never a Pod matched by its labels.
+            raise RuntimeError("manual sync skipped: the session's Pod UID is not recorded")
         if workload is not None:
             core_client, _instance = await self._client_on(workload.cluster_instance)
             pod_name, namespace = workload.pod_name, workload.namespace
