@@ -396,7 +396,7 @@ async def test_a_refresh_during_deploy_never_selects_another_clusters_runner_or_
             await provider.deploy(9, "s3://b/k", "Dataset", workload=workload)
     annotation = IRSA if cluster_backend == "eks" else WI
     assert core.accounts.get("bioaf-cellxgene-runner", {}).get(annotation) in (None, runner_a)
-    assert "gcp-sa-key" not in core.secrets
+    assert not [name for name in core.secrets if "key" in name]
     assert apps.create_namespaced_deployment.called is (cluster_backend == "eks")
 
 

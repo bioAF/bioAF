@@ -25,8 +25,11 @@ def adapter():
 @pytest.fixture
 def mock_k8s(adapter):
     """Patch all K8s client accessors with mocks."""
+    from kubernetes.client.rest import ApiException
+
     mock_apps = MagicMock()
     mock_core = MagicMock()
+    mock_core.read_namespaced_secret.side_effect = ApiException(status=404)  # no key Secret (key mode is off)
     mock_rbac = MagicMock()
 
     with (

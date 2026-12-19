@@ -395,7 +395,7 @@ async def test_a_launch_no_longer_starts_its_own_readiness_task(mode_adapter_fac
         return None
 
     monkeypatch.setattr(provider, "ensure_notebook_namespace", noop)
-    monkeypatch.setattr(provider, "_ensure_gcs_secret", lambda ns, core, cfg: False)
+    monkeypatch.setattr(provider, "_ensure_gcs_secret", lambda *a: False)
     spawned = []
 
     def record(coro, role=None, **k):

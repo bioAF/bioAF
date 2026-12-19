@@ -732,11 +732,16 @@ class WorkloadRelease(BaseModel):
     # session's is reported (``blocked``) but never deleted and does not hold the session's cleanup;
     # one that could not be released yet keeps it pending.
     secret: ResourceRelease = ResourceRelease(state="absent")
+    # The session's own key Secret (key mode only), under the same rule as the access Secret.
+    key_secret: ResourceRelease = ResourceRelease(state="absent")
 
     @property
     def complete(self) -> bool:
         return (
-            self.pod.state == "absent" and self.service.state == "absent" and self.secret.state in ("absent", "blocked")
+            self.pod.state == "absent"
+            and self.service.state == "absent"
+            and self.secret.state in ("absent", "blocked")
+            and self.key_secret.state in ("absent", "blocked")
         )
 
     @property
@@ -754,6 +759,8 @@ class WorkloadRelease(BaseModel):
         record = {"state": state, "pod": self.pod.state, "service": self.service.state, "updated_at": at.isoformat()}
         if self.secret.state != "absent":
             record["secret"] = self.secret.state
+        if self.key_secret.state != "absent":
+            record["key_secret"] = self.key_secret.state
         return record
 
 
@@ -867,21 +874,26 @@ class ViewerRelease(BaseModel):
     deployment: ResourceRelease
     service: ResourceRelease
     pods: ResourceRelease = ResourceRelease(state="absent")
+    # The attempt's own key Secret (key mode only).
+    key_secret: ResourceRelease = ResourceRelease(state="absent")
+
+    def _all(self) -> tuple[ResourceRelease, ...]:
+        return (self.deployment, self.service, self.pods, self.key_secret)
 
     @property
     def complete(self) -> bool:
-        return all(r.state == "absent" for r in (self.deployment, self.service, self.pods))
+        return all(r.state == "absent" for r in self._all())
 
     @property
     def blocked(self) -> bool:
-        return any(r.state == "blocked" for r in (self.deployment, self.service, self.pods))
+        return any(r.state == "blocked" for r in self._all())
 
     @property
     def failed(self) -> bool:
-        return any(r.state == "failed" for r in (self.deployment, self.service, self.pods))
+        return any(r.state == "failed" for r in self._all())
 
     def summary(self) -> dict:
-        return {k: getattr(self, k).state for k in ("deployment", "service", "pods")}
+        return {k: getattr(self, k).state for k in ("deployment", "service", "pods", "key_secret")}
 
 
 class ViewerService(BaseModel):

@@ -1,20 +1,21 @@
-"""The Google key Secret staged for notebook and viewer Pods (review of 6c12d335, finding 4).
+"""The Google key staged for notebook and viewer Pods (reviews of 6c12d335 finding 4, 18327fd9 finding 2).
 
 One staging rule for both adapters: only in key mode (``gcp_credential_source: service_account_key``) and
-only on GKE; only into a Secret bioAF owns (never another application's); and never backwards (a launch whose
-configuration predates a rotation never replaces the newer key). Simulated Kubernetes, dummy credentials.
+only on GKE; each workload its own immutable Secret, created from the configuration current at its launch,
+never replaced (a rotation reaches only workloads launched after it), and never another application's or
+another workload's Secret. Simulated Kubernetes, dummy credentials.
 """
 
 from __future__ import annotations
 
 import base64
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from kubernetes.client.rest import ApiException
 
-from app.adapters.kubernetes.key_secret import KeySecretConflict, stage_gcp_key
+from app.adapters.kubernetes.key_secret import KeySecretConflict, stage_workload_key
 
 KEY_V1 = '{"type": "service_account", "private_key": "DUMMY-1"}'
 KEY_V2 = '{"type": "service_account", "private_key": "DUMMY-2"}'
@@ -39,9 +40,18 @@ class _Core:
 
     def create_namespaced_secret(self, namespace, body):
         self.calls.append(("create", body))
+        if self.existing is not None:
+            raise ApiException(status=409)
 
     def replace_namespaced_secret(self, name, namespace, body):
         self.calls.append(("replace", body))
+
+
+LABELS = {"bioaf.io/session": "41", "bioaf.io/organization": "1"}
+
+
+def _stage(core, cfg, *, uses_key=True, owned=lambda obj: True):
+    return stage_workload_key(core, namespace="n", name="s", cfg=cfg, uses_key=uses_key, labels=LABELS, owned=owned)
 
 
 def _secret(key, *, labels=None, version=None, resource_version="5"):
@@ -49,7 +59,7 @@ def _secret(key, *, labels=None, version=None, resource_version="5"):
     return SimpleNamespace(
         data={"key.json": base64.b64encode(key.encode()).decode()},
         metadata=SimpleNamespace(
-            labels={"bioaf.io/managed": "true"} if labels is None else labels,
+            labels={"bioaf.io/managed": "true", **LABELS} if labels is None else labels,
             annotations=annotations,
             resource_version=resource_version,
         ),
@@ -58,63 +68,55 @@ def _secret(key, *, labels=None, version=None, resource_version="5"):
 
 def test_vm_default_never_stages_or_mounts_a_stored_key():
     core = _Core()
-    assert stage_gcp_key(core, namespace="n", name="s", cfg=_cfg(source="vm_default"), uses_key=True) is False
+    assert _stage(core, _cfg(source="vm_default")) is False
     assert core.calls == []
 
 
 def test_a_cluster_that_never_uses_the_key_stages_nothing():
     core = _Core()
-    assert stage_gcp_key(core, namespace="n", name="s", cfg=_cfg(), uses_key=False) is False
+    assert _stage(core, _cfg(), uses_key=False) is False
     assert core.calls == []
 
 
-def test_key_mode_creates_the_secret_labelled_and_versioned():
+def test_key_mode_creates_the_workloads_own_immutable_secret_labelled_and_versioned():
     core = _Core()
-    assert stage_gcp_key(core, namespace="n", name="s", cfg=_cfg(), uses_key=True) is True
+    assert _stage(core, _cfg()) is True
     [(kind, body)] = core.calls
-    assert kind == "create"
-    assert body["metadata"]["labels"]["bioaf.io/managed"] == "true"
+    assert kind == "create" and body["immutable"] is True
+    assert body["metadata"]["labels"] == {**LABELS, "bioaf.io/managed": "true"}
     assert body["metadata"]["annotations"]["bioaf.io/key-version"] == "2026-12-19T10:00:00+00:00"
     assert base64.b64decode(body["data"]["key.json"]).decode() == KEY_V1
 
 
-def test_another_applications_secret_is_never_overwritten_or_mounted():
-    core = _Core(_secret(KEY_V1, labels={"app": "someone-else"}))
+@pytest.mark.parametrize(
+    "labels", [{"app": "someone-else"}, {"bioaf.io/managed": "true", "bioaf.io/session": "99"}], ids=["app", "workload"]
+)
+def test_another_applications_or_workloads_secret_is_never_adopted_or_replaced(labels):
+    core = _Core(_secret(KEY_V1, labels=labels))
     with pytest.raises(KeySecretConflict):
-        stage_gcp_key(core, namespace="n", name="s", cfg=_cfg(KEY_V2), uses_key=True)
-    assert core.calls == []
+        _stage(core, _cfg(KEY_V2), owned=lambda obj: obj.metadata.labels.get("bioaf.io/session") == "41")
+    assert [kind for kind, _ in core.calls] == ["create"]
 
 
-def test_a_delayed_launch_never_replaces_a_newer_rotated_key():
-    newer = _secret(KEY_V2, version="2026-12-19T12:00:00+00:00")
-    core = _Core(newer)
-    assert stage_gcp_key(
-        core, namespace="n", name="s", cfg=_cfg(KEY_V1, version="2026-12-19T10:00:00+00:00"), uses_key=True
-    )
-    assert core.calls == []  # the newer key stands (and is mounted)
-
-
-def test_a_rotated_key_replaces_an_older_one_over_the_version_read():
-    core = _Core(_secret(KEY_V1, version="2026-12-19T10:00:00+00:00", resource_version="9"))
-    assert stage_gcp_key(
-        core, namespace="n", name="s", cfg=_cfg(KEY_V2, version="2026-12-19T12:00:00+00:00"), uses_key=True
-    )
-    [(kind, body)] = core.calls
-    assert kind == "replace" and body["metadata"]["resourceVersion"] == "9"
-    assert base64.b64decode(body["data"]["key.json"]).decode() == KEY_V2
+def test_a_lost_create_reply_adopts_the_workloads_own_secret_and_never_replaces_it():
+    core = _Core(_secret(KEY_V1))
+    assert _stage(core, _cfg(KEY_V2, version="2026-12-19T12:00:00+00:00")) is True
+    assert [kind for kind, _ in core.calls] == ["create"]  # never replaced, whatever key it holds
 
 
 @pytest.mark.asyncio
 async def test_both_adapters_stage_through_the_one_rule(mode_adapter_factory):
-    from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+    from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
     from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
     from app.settings_contract import ComputeMode
 
     notebook = mode_adapter_factory(KubernetesNotebookProvider, None, mode=ComputeMode.KUBERNETES)
     viewer = KubernetesCellxgeneProvider(session_factory=MagicMock())
-    with patch("app.adapters.kubernetes.key_secret.stage_gcp_key", return_value=False) as rule:
-        assert notebook._ensure_gcs_secret("n", _Core(), _cfg(source="vm_default")) is False
-        assert await viewer._ensure_gcp_secret("n", _Core(), _cfg(source="vm_default")) is False
+    spec = {"session_id": 41, "user_id": 7, "organization_id": 1, "session_type": "jupyter"}
+    with patch("app.adapters.kubernetes.key_secret.stage_workload_key", return_value=False) as rule:
+        assert notebook._ensure_gcs_secret("n", _Core(), _cfg(source="vm_default"), spec) is False
+        workload = viewer_workload(1, attempt="a1", organization_id=1)
+        assert await viewer._ensure_gcp_secret("n", _Core(), _cfg(source="vm_default"), workload) is False
     assert rule.call_count == 2
 
 
@@ -130,25 +132,7 @@ async def test_saving_a_new_key_records_its_version(session, admin_user):
     assert version
 
 
-# -- review of 8d8c59b6 (finding 2): current configuration and an always-current version ----------------
-
-
-def test_equal_content_still_advances_the_recorded_version_so_an_older_key_cannot_return():
-    """A (v1) staged; the key changed to B (v2) and back to A (v3). A launch with A v3 finds the same content:
-    the Secret now records v3, so a delayed launch carrying B (v2) leaves A in place."""
-    core = _Core(_secret(KEY_V1, version="2026-12-19T10:00:00+00:00", resource_version="4"))
-    assert stage_gcp_key(
-        core, namespace="n", name="s", cfg=_cfg(KEY_V1, version="2026-12-19T14:00:00+00:00"), uses_key=True
-    )
-    [(kind, body)] = core.calls
-    assert kind == "replace" and body["metadata"]["annotations"]["bioaf.io/key-version"] == "2026-12-19T14:00:00+00:00"
-    assert base64.b64decode(body["data"]["key.json"]).decode() == KEY_V1
-    core.existing = _secret(KEY_V1, version="2026-12-19T14:00:00+00:00")
-    core.calls.clear()
-    assert stage_gcp_key(
-        core, namespace="n", name="s", cfg=_cfg(KEY_V2, version="2026-12-19T12:00:00+00:00"), uses_key=True
-    )
-    assert core.calls == []
+# -- review of 8d8c59b6 (finding 2): current configuration ---------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -204,7 +188,7 @@ async def test_a_launch_stages_from_the_configuration_current_when_it_stages(ses
         patch.object(provider, "_poll_session_ready", create=True),
     ):
         await provider._k8s_launch_session(spec)
-    assert "bioaf-gcs-sa-key" not in core.secrets
+    assert not [name for name in core.secrets if "key" in name]
 
 
 # -- review of fda5b510 (finding 1): staging only for a verified target, never from stale settings --------
@@ -267,3 +251,251 @@ async def test_a_connection_refuses_settings_without_the_verified_instance():
         await conn.current_config(_handle("instance-a", _cfg(KEY_V1)))
     with pytest.raises(ClusterTargetMismatch):
         await conn.current_config(_handle(None, _cfg(KEY_V1)))
+
+
+# -- review of 18327fd9 (finding 2): a rotation never reaches a running container -------------------------
+
+
+class _KeyCore:
+    """Secrets (immutable ones refuse replacement), Pods with their manifests, and every Secret write."""
+
+    def __init__(self):
+        from tests.test_interactive_runner_identity import FakeCore
+
+        self._base = FakeCore(accounts={"bioaf-notebook-runner": {}})
+        self.secrets: dict[str, dict] = {}
+        self.pods: dict[str, dict] = {}
+        self.writes: list[tuple[str, str]] = []
+
+    def read_namespaced_secret(self, name, namespace, **kw):
+        if name not in self.secrets:
+            raise ApiException(status=404)
+        body = self.secrets[name]
+        meta = body["metadata"]
+        owners = [SimpleNamespace(kind=o["kind"], uid=o["uid"]) for o in meta.get("ownerReferences", [])]
+        return SimpleNamespace(
+            data=body.get("data"),
+            metadata=SimpleNamespace(
+                name=name,
+                labels=meta.get("labels"),
+                annotations=meta.get("annotations"),
+                owner_references=owners,
+                uid=f"secret-uid-{name}",
+                deletion_timestamp=None,
+                resource_version="1",
+            ),
+        )
+
+    def create_namespaced_secret(self, namespace, body):
+        name = body["metadata"]["name"]
+        if name in self.secrets:
+            raise ApiException(status=409)
+        self.secrets[name] = body
+        self.writes.append(("create", name))
+
+    def replace_namespaced_secret(self, name, namespace, body):
+        self.writes.append(("replace", name))
+        if self.secrets.get(name, {}).get("immutable"):
+            raise ApiException(status=422)
+        self.secrets[name] = body
+
+    def patch_namespaced_secret(self, name, namespace, body):
+        self.writes.append(("patch", name))
+        self.secrets[name]["metadata"].update(body["metadata"])
+
+    def delete_namespaced_secret(self, name, namespace, body=None, **kw):
+        self.writes.append(("delete", name))
+        self.secrets.pop(name, None)
+
+    def create_namespaced_pod(self, namespace, body):
+        name = body["metadata"]["name"]
+        self.pods[name] = body
+        return SimpleNamespace(metadata=SimpleNamespace(uid=f"uid-{name}", name=name))
+
+    def create_namespaced_service(self, namespace, body):
+        name = body["metadata"]["name"] if isinstance(body, dict) else body.metadata.name
+        return SimpleNamespace(metadata=SimpleNamespace(uid=f"svc-uid-{name}"))
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+def _key_volume(pod: dict) -> str | None:
+    for volume in pod["spec"]["volumes"]:
+        if volume.get("name") == "gcp-sa-key":
+            return volume["secret"]["secretName"]
+    return None
+
+
+def _decoded(body: dict) -> str:
+    return base64.b64decode(body["data"]["key.json"]).decode()
+
+
+@pytest.mark.parametrize("session_type", ["jupyter", "headless"])
+@pytest.mark.asyncio
+async def test_a_rotated_key_reaches_only_sessions_launched_after_it(
+    session, db_engine, mode_adapter_factory, session_type
+):
+    """Session 41 launches with key generation 1; the key rotates to generation 2; session 42 launches. Each
+    Pod mounts its own immutable Secret holding the key current at its launch: session 41's container never
+    receives generation 2, no Secret is ever replaced, and the shared Secret is never written."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.adapters.kubernetes.connection import GkeConnection
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.settings_contract import ComputeMode
+    from tests.test_interactive_runner_identity import _backend
+
+    ca = "Y2EtYQ=="
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    settings = {
+        "gke_cluster_endpoint": "https://a",
+        "gke_cluster_ca_cert": ca,
+        "gcp_credential_source": "service_account_key",
+        "gcp_service_account_key": KEY_V1,
+        "gcp_service_account_key_version": "2026-12-19T10:00:00+00:00",
+        "notebook_runner_sa_email": "runner@proj.iam.gserviceaccount.com",
+    }
+    for key, value in settings.items():
+        await PlatformConfigService.set(session, key, value)
+    await session.commit()
+    provider = mode_adapter_factory(KubernetesNotebookProvider, factory, mode=ComputeMode.KUBERNETES)
+    await provider._gke.load_cluster_config(force=True)
+    client = MagicMock(name="client-a")
+    client._bioaf_config = dict(provider._gke._cluster_config)
+    provider._gke._entry = (client, ("https://a", ca))
+    provider._gke._client_created_at = __import__("time").monotonic()
+    core = _KeyCore()
+
+    async def refresh():
+        await provider._gke.load_cluster_config(force=True)
+
+    async def launch(session_id):
+        spec = {"session_type": session_type, "session_id": session_id, "user_id": 7, "organization_id": 1}
+        spec.update(cpu_cores=1, memory_gb=2, cluster_instance=GkeConnection.instance_of("https://a", ca))
+        if session_type == "headless":
+            spec["notebook_json"] = {"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+        with (
+            patch("app.platform.cloud_provider.backend_for", _backend("gke")),
+            patch.object(provider, "_get_k8s_core_client", return_value=core),
+            patch.object(provider, "_get_k8s_rbac_client", return_value=MagicMock()),
+            patch.object(provider, "_get_api_client_async", side_effect=refresh),
+            patch.object(provider, "_poll_session_ready", create=True),
+        ):
+            await provider._k8s_launch_session(spec)
+
+    await launch(41)
+    async with factory() as db:
+        await PlatformConfigService.set(db, "gcp_service_account_key", KEY_V2)
+        await PlatformConfigService.set(db, "gcp_service_account_key_version", "2026-12-19T12:00:00+00:00")
+        await db.commit()
+    await launch(42)
+
+    first, second = _key_volume(core.pods["bioaf-notebook-41"]), _key_volume(core.pods["bioaf-notebook-42"])
+    assert first and second and first != second
+    assert (_decoded(core.secrets[first]), _decoded(core.secrets[second])) == (KEY_V1, KEY_V2)
+    assert core.secrets[first]["immutable"] is True and core.secrets[second]["immutable"] is True
+    assert not [w for w in core.writes if w[0] == "replace"]
+    assert "bioaf-gcs-sa-key" not in core.secrets
+    # Each key Secret is owned by its Pod (deleted with it) and carries the session's ownership labels.
+    for name, pod in ((first, "bioaf-notebook-41"), (second, "bioaf-notebook-42")):
+        meta = core.secrets[name]["metadata"]
+        assert [o["uid"] for o in meta["ownerReferences"]] == [f"uid-{pod}"]
+        assert meta["labels"]["bioaf.io/session"] == pod.rsplit("-", 1)[1]
+
+
+def test_the_release_deletes_the_sessions_own_key_secret_and_only_that_one():
+    """The key Secret is released by its own step (verified by the session's labels and owning Pod) and holds
+    the cleanup until it is gone; another session's key Secret is never touched."""
+    from app.adapters.models import ResourceRelease, WorkloadRelease
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from app.adapters.notebooks.lifecycle import key_secret_name, release_steps
+
+    core = _KeyCore()
+    for sid in (41, 42):
+        core.secrets[key_secret_name(sid)] = {
+            "metadata": {
+                "name": key_secret_name(sid),
+                "labels": {
+                    "bioaf.io/session": str(sid),
+                    "bioaf.io/user": "7",
+                    "bioaf.io/type": "jupyter",
+                    "bioaf.io/organization": "1",
+                    "bioaf.io/managed": "true",
+                },
+                "ownerReferences": [{"kind": "Pod", "uid": f"pod-uid-{sid}"}],
+            },
+            "data": {"key.json": ""},
+        }
+    w = notebook_workload(41, 7, "jupyter", organization_id=1).model_copy(update={"pod_uid": "pod-uid-41"})
+    [step] = [s for s in release_steps(core, w) if s.kind == "key_secret"]
+    assert step.run().state == "absent"
+    assert key_secret_name(41) not in core.secrets and key_secret_name(42) in core.secrets
+    held = ResourceRelease(state="terminating")
+    gone = ResourceRelease(state="absent")
+    assert not WorkloadRelease(pod=gone, service=gone, key_secret=held).complete
+
+
+@pytest.mark.asyncio
+async def test_each_viewer_attempt_mounts_its_own_key_and_a_rotation_never_reaches_a_running_viewer():
+    """Attempt a1 deploys with key generation 1; the key rotates; attempt a2 deploys with generation 2. Each
+    Deployment mounts its attempt's immutable Secret (owned by the Deployment); nothing is replaced, the shared
+    name is never written, and releasing a1 deletes only a1's key Secret."""
+    from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
+    from app.adapters.kubernetes.connection import ClusterHandle, frozen_config
+    from tests.test_interactive_runner_identity import _backend
+
+    core = _KeyCore()
+    apps = MagicMock()
+    created: dict = {}
+
+    def create_deployment(namespace, body):
+        uid = f"dep-uid-{body.metadata.labels['bioaf.io/attempt']}"
+        created[body.metadata.labels["bioaf.io/attempt"]] = body
+        return SimpleNamespace(metadata=SimpleNamespace(uid=uid, name=body.metadata.name))
+
+    apps.create_namespaced_deployment.side_effect = create_deployment
+    provider = KubernetesCellxgeneProvider(session_factory=MagicMock())
+    provider._namespace_ready = True
+    configs = iter(
+        [_cfg(KEY_V1, version="2026-12-19T10:00:00+00:00"), _cfg(KEY_V2, version="2026-12-19T12:00:00+00:00")]
+    )
+    handle = ClusterHandle(instance="instance-a", core=core, apps=apps, config=frozen_config({}))
+
+    async def current(*a, **kw):
+        return next(configs)
+
+    with (
+        patch("app.platform.cloud_provider.backend_for", _backend("gke")),
+        patch.object(provider, "_acquire", AsyncMock(return_value=handle)),
+        patch.object(provider, "_resolve_image", AsyncMock(return_value="img:1")),
+        patch.object(provider, "ensure_cellxgene_namespace", AsyncMock()),
+        patch("app.adapters.kubernetes.key_secret.staging_config", side_effect=current),
+    ):
+        for attempt in ("a1", "a2"):
+            w = viewer_workload(1, attempt=attempt, organization_id=1, cluster_instance="instance-a")
+            await provider.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=w)
+
+    def mounted(attempt):
+        [volume] = [v for v in created[attempt].spec.template.spec.volumes if v.name == "gcp-sa"]
+        return volume.secret.secret_name
+
+    first, second = mounted("a1"), mounted("a2")
+    assert first != second
+    assert (_decoded(core.secrets[first]), _decoded(core.secrets[second])) == (KEY_V1, KEY_V2)
+    assert core.secrets[first]["immutable"] is True
+    assert not [w for w in core.writes if w[0] == "replace"]
+    assert "gcp-sa-key" not in core.secrets
+    owners = core.secrets[first]["metadata"]["ownerReferences"]
+    assert [(o["kind"], o["uid"]) for o in owners] == [("Deployment", "dep-uid-a1")]
+    assert core.secrets[first]["metadata"]["labels"]["bioaf.io/attempt"] == "a1"
+
+    apps.read_namespaced_deployment.side_effect = ApiException(status=404)
+    core_release = core
+    core_release.read_namespaced_service = MagicMock(side_effect=ApiException(status=404))
+    core_release.list_namespaced_pod = MagicMock(return_value=SimpleNamespace(items=[]))
+    with patch.object(provider, "_acquire", AsyncMock(return_value=handle)):
+        release = await provider.release_viewer(viewer_workload(1, attempt="a1", organization_id=1))
+    assert release.key_secret.state == "absent" and release.complete
+    assert first not in core.secrets and second in core.secrets

@@ -109,6 +109,18 @@ async def test_eks_tokens_are_signed_for_the_configured_region(session, db_engin
     minted.assert_called_once_with("bioaf-eks", "us-west-1")
 
 
+_SESSION = {"session_id": 41, "user_id": 7, "organization_id": 1, "session_type": "jupyter"}
+
+
+def _viewer():
+    from app.adapters.cellxgene.kubernetes import viewer_workload
+
+    return viewer_workload(1, attempt="a1", organization_id=1)
+
+
+_VIEWER = _viewer()
+
+
 @pytest.mark.asyncio
 async def test_eks_cellxgene_never_reads_or_writes_a_google_key_secret():
     """Stale key settings on EKS: no Secret read, replace or create, and no key read from storage."""
@@ -120,7 +132,7 @@ async def test_eks_cellxgene_never_reads_or_writes_a_google_key_secret():
         patch.object(provider, "_read_platform_config", read),
     ):
         has_key = await provider._ensure_gcp_secret(
-            "bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}
+            "bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}, _VIEWER
         )
 
     assert has_key is False
@@ -137,11 +149,12 @@ async def test_gke_cellxgene_key_mode_still_stages_the_key_secret():
     core.read_namespaced_secret.side_effect = ApiException(status=404)
     with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
         has_key = await provider._ensure_gcp_secret(
-            "bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}
+            "bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}, _VIEWER
         )
 
     assert has_key is True
-    assert core.replace_namespaced_secret.called or core.create_namespaced_secret.called
+    core.create_namespaced_secret.assert_called_once()
+    core.replace_namespaced_secret.assert_not_called()
 
 
 @pytest.mark.parametrize("cluster_backend", ["eks", "gke"])
@@ -154,7 +167,9 @@ def test_notebook_key_secret_follows_the_cluster_backend_not_a_cached_key(mode_a
 
     core.read_namespaced_secret.side_effect = ApiException(status=404)
     with patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)):
-        has_key = provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE})
+        has_key = provider._ensure_gcs_secret(
+            "bioaf-notebooks", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}, _SESSION
+        )
 
     if cluster_backend == "eks":
         assert has_key is False
@@ -164,41 +179,5 @@ def test_notebook_key_secret_follows_the_cluster_backend_not_a_cached_key(mode_a
         core.create_namespaced_secret.assert_called_once()
 
 
-# -- review of 4aefd563 (finding 6): a rotated key reaches the staged Secret ------------------------------
-
-
-def test_the_notebook_key_secret_is_replaced_when_the_key_rotates(mode_adapter_factory):
-    import base64
-
-    from kubernetes.client.rest import ApiException  # noqa: F401
-
-    provider = mode_adapter_factory(KubernetesNotebookProvider, None, mode=ComputeMode.KUBERNETES)
-    old = MagicMock()
-    old.data = {"key.json": base64.b64encode(b'{"old": 1}').decode()}
-    old.metadata.resource_version = "7"
-    old.metadata.labels = {"bioaf.io/managed": "true"}
-    old.metadata.annotations = None
-    core = MagicMock()
-    core.read_namespaced_secret.return_value = old
-    with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
-        assert provider._ensure_gcs_secret(
-            "bioaf-notebooks", core, {"gcp_service_account_key": '{"new": 2}', **KEY_MODE}
-        )
-    body = core.replace_namespaced_secret.call_args.kwargs["body"]
-    assert base64.b64decode(body["data"]["key.json"]) == b'{"new": 2}'
-    assert body["metadata"]["resourceVersion"] == "7"  # replaced only over the version read
-
-
-def test_the_notebook_key_secret_is_left_alone_when_the_key_is_current(mode_adapter_factory):
-    import base64
-
-    provider = mode_adapter_factory(KubernetesNotebookProvider, None, mode=ComputeMode.KUBERNETES)
-    current = MagicMock()
-    current.data = {"key.json": base64.b64encode(b'{"k": 1}').decode()}
-    current.metadata.labels = {"bioaf.io/managed": "true"}
-    core = MagicMock()
-    core.read_namespaced_secret.return_value = current
-    with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
-        assert provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": '{"k": 1}', **KEY_MODE})
-    core.replace_namespaced_secret.assert_not_called()
-    core.create_namespaced_secret.assert_not_called()
+# -- review of 18327fd9 (finding 2): a rotated key never replaces a running session's key -----------------
+# (Each workload's own immutable Secret: tests/test_key_secret_staging.py.)

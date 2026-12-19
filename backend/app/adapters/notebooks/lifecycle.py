@@ -21,6 +21,12 @@ def access_secret_name(session_id) -> str:
     return f"bioaf-notebook-access-{int(session_id)}"
 
 
+def key_secret_name(session_id) -> str:
+    """The per-session Secret holding the Google key as it was at the session's launch (key mode only): immutable,
+    owned by (and deleted with) the Pod, so a later rotation never reaches the session's containers."""
+    return f"bioaf-notebook-key-{int(session_id)}"
+
+
 # Each provider request; one release makes at most three per resource (read, delete, confirm).
 REQUEST_TIMEOUT_SECONDS = 15.0
 
@@ -86,8 +92,14 @@ def service_document_belongs(doc: dict, w: NotebookWorkload) -> bool:
     return _service_identity_ok(labels, selector, w)
 
 
+def secret_is_owned(secret, w: NotebookWorkload) -> bool:
+    """The per-session Secret rule (access and key Secrets) for a Secret already read (lost-create adoption)."""
+    return _secret_belongs(secret, w)
+
+
 def _secret_belongs(secret, w: NotebookWorkload) -> bool:
-    """The access Secret's rule: the session's labels, and, when it names an owner, the recorded Pod.
+    """The per-session Secrets' rule (access and key): the session's labels, and, when it names an owner, the
+    recorded Pod.
 
     Its UID is not recorded (it is created before the Pod); an owner reference to any other Pod than the
     one recorded marks a replacement's Secret."""
@@ -201,20 +213,31 @@ def pod_is_owned(pod, w: NotebookWorkload) -> bool:
 
 
 def release_steps(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS) -> list[ReleaseStep]:
-    """The release's three deletes (Pod, Service, access Secret), each verified and independent, as separate
+    """The release's deletes (Pod, Service, access Secret, key Secret), each verified and independent, as separate
     steps (each inspect, then delete) so a caller confirms its authority right before each delete is issued
     (``release_session_resources``)."""
     return [
         _pod_step(core, w, request_timeout),
         _service_step(core, w, request_timeout),
         _secret_step(core, w, request_timeout),
+        _key_secret_step(core, w, request_timeout),
     ]
 
 
 def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS) -> WorkloadRelease:
     """Delete the session's pod and Service, each independently; complete only when both are gone."""
     outcomes = {step.kind: step.run() for step in release_steps(core, w, request_timeout=request_timeout)}
-    return WorkloadRelease(pod=outcomes["pod"], service=outcomes["service"], secret=outcomes["secret"])
+    return workload_release(outcomes)
+
+
+def workload_release(outcomes: dict[str, ResourceRelease]) -> WorkloadRelease:
+    """The release's outcome from each step's (keyed by ``ReleaseStep.kind``)."""
+    return WorkloadRelease(
+        pod=outcomes["pod"],
+        service=outcomes["service"],
+        secret=outcomes["secret"],
+        key_secret=outcomes["key_secret"],
+    )
 
 
 def _pod_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseStep:
@@ -260,6 +283,19 @@ def _secret_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseSt
     return ReleaseStep(
         "secret",
         access_secret_name(w.session_id),
+        core.read_namespaced_secret,
+        core.delete_namespaced_secret,
+        lambda s: _secret_belongs(s, w),
+        w,
+        request_timeout,
+    )
+
+
+def _key_secret_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseStep:
+    # Every session type may carry one (key mode only); absent otherwise.
+    return ReleaseStep(
+        "key_secret",
+        key_secret_name(w.session_id),
         core.read_namespaced_secret,
         core.delete_namespaced_secret,
         lambda s: _secret_belongs(s, w),

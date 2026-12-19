@@ -1025,7 +1025,9 @@ async def record_outcome(
         if release is not None:
             # What the release found stays visible (a conflict blocks; nothing is complete while a save is owed).
             outcome = release_outcome(release, lifecycle)
-            record.update({k: v for k, v in outcome.items() if k in ("pod", "service", "secret", "detail")})
+            record.update(
+                {k: v for k, v in outcome.items() if k in ("pod", "service", "secret", "key_secret", "detail")}
+            )
             if outcome.get("state") == "blocked":
                 record["state"] = "blocked"
         if record["state"] != "blocked" and max_save_attempts is not None and attempts >= max_save_attempts:

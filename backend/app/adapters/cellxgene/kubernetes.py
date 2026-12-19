@@ -79,6 +79,13 @@ def viewer_workload(
     )
 
 
+def viewer_key_secret_name(workload: ViewerWorkload) -> str:
+    """The attempt's own key Secret (key mode only): immutable, owned by (deleted with) its Deployment, so a later
+    rotation never reaches the viewer's containers; per attempt, so a new attempt never meets an old one's."""
+    base = f"{workload.deployment_name}-key"
+    return f"{base}-{workload.attempt}" if workload.attempt else base
+
+
 def viewer_labels(workload: ViewerWorkload) -> dict[str, str]:
     labels = {"bioaf.io/managed": "true", "bioaf.io/publication": str(workload.publication_id)}
     if workload.attempt:
@@ -213,20 +220,24 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             raise RuntimeError("Cellxgene image not built yet. Enable the cellxgene component to trigger a build.")
         return uri
 
-    async def _ensure_gcp_secret(self, namespace: str, core_v1, cfg: Mapping[str, Any]) -> bool:
-        """The key Secret for the viewer's download through ``core_v1`` with the key from ``cfg`` (one cluster's
-        client and configuration), by the one staging rule shared with notebooks (``key_secret.stage_gcp_key``:
-        key mode only, bioAF's Secret only, never backwards). False: the Pod authenticates with workload
-        identity and must not mount the Secret."""
+    async def _ensure_gcp_secret(
+        self, namespace: str, core_v1, cfg: Mapping[str, Any], workload: ViewerWorkload
+    ) -> bool:
+        """The attempt's own key Secret for the viewer's download through ``core_v1`` with the key from ``cfg``
+        (one cluster's client and configuration), by the one staging rule shared with notebooks
+        (``key_secret.stage_workload_key``: key mode only, immutable, this attempt's own, never replaced). False:
+        the Pod authenticates with workload identity and must not mount a key."""
         from app.adapters.kubernetes import key_secret
 
         return await k8s_call(
-            key_secret.stage_gcp_key,
+            key_secret.stage_workload_key,
             core_v1,
             namespace=namespace,
-            name="gcp-sa-key",
+            name=viewer_key_secret_name(workload),
             cfg=cfg,
             uses_key=self._gke.uses_credential("gcp_service_account_key"),
+            labels=viewer_labels(workload),
+            owned=lambda obj: _owned(obj, workload),
         )
 
     async def deploy(  # type: ignore[override]
@@ -277,7 +288,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             raise ViewerClusterChangedError(
                 "The cluster could not be confirmed while the viewer was being created."
             ) from exc
-        has_gcs_key = await self._ensure_gcp_secret(namespace, handle.core, current) if current is not None else False
+        has_gcs_key = (
+            await self._ensure_gcp_secret(namespace, handle.core, current, workload) if current is not None else False
+        )
 
         name = workload.deployment_name
         labels = viewer_labels(workload)
@@ -333,7 +346,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 client.V1Volume(
                     name="gcp-sa",
                     # Readable by the pod's group (fsGroup 65532), never by other users.
-                    secret=client.V1SecretVolumeSource(secret_name="gcp-sa-key", default_mode=0o440),
+                    secret=client.V1SecretVolumeSource(
+                        secret_name=viewer_key_secret_name(workload), default_mode=0o440
+                    ),
                 )
             )
         else:
@@ -408,6 +423,23 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             lambda obj: _owned(obj, workload),
         )
         logger.info("Created cellxgene deployment %s in %s", name, namespace)
+        if has_gcs_key and _uid(created):
+            # Owned by the Deployment: Kubernetes deletes the key with it (the release also deletes it).
+            try:
+                await k8s_call(
+                    core_v1.patch_namespaced_secret,
+                    name=viewer_key_secret_name(workload),
+                    namespace=namespace,
+                    body={
+                        "metadata": {
+                            "ownerReferences": [
+                                {"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": _uid(created)}
+                            ]
+                        }
+                    },
+                )
+            except Exception:
+                logger.warning("The key Secret of cellxgene %s is not owned by its Deployment; it stays labelled", name)
 
         service = client.V1Service(
             metadata=client.V1ObjectMeta(name=workload.service_name, namespace=namespace, labels=labels),
@@ -663,7 +695,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         return ViewerInventory(cluster_instance=handle.instance, services=found)
 
     async def release_viewer(self, workload: ViewerWorkload, *, service_only: bool = False) -> ViewerRelease:
-        """Delete the viewer's owned Deployment (with its Pods) and Service, each independently, and confirm.
+        """Delete the viewer's owned Deployment (with its Pods), Service and key Secret, each independently, and
+        confirm.
 
         Each delete carries the live object's UID as a precondition and only after its ownership is
         verified; a namesake is never deleted (``blocked``). 404 counts as absence only on the recorded
@@ -692,7 +725,10 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             propagation="Foreground",
         )
         pods = await self._pods_gone(core_v1, workload)
-        return ViewerRelease(deployment=deployment, service=service, pods=pods)
+        key = await self._release_one(
+            core_v1.read_namespaced_secret, core_v1.delete_namespaced_secret, viewer_key_secret_name(workload), workload
+        )
+        return ViewerRelease(deployment=deployment, service=service, pods=pods, key_secret=key)
 
     @staticmethod
     async def _release_one(read, delete, name, workload, *, propagation: str | None = None) -> ResourceRelease:

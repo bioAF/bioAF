@@ -84,6 +84,7 @@ def _clients(adapter, *, dep=None, svc=None, pods=(), sets=()):
     apps.read_namespaced_deployment.side_effect = (lambda **_: dep) if dep else ApiException(status=404)
     core.read_namespaced_service.side_effect = (lambda **_: svc) if svc else ApiException(status=404)
     core.list_namespaced_pod.return_value = SimpleNamespace(items=list(pods))
+    core.read_namespaced_secret.side_effect = ApiException(status=404)  # no key Secret (key mode is off)
     adapter._get_k8s_apps_client = lambda: apps
     adapter._get_k8s_core_client = lambda: core
     return apps, core

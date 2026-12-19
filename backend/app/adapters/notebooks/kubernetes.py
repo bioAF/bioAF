@@ -29,7 +29,13 @@ from app.platform.notebook_jupyter_auth import JUPYTER_CONFIG_DIR, JUPYTER_CONFI
 from app.adapters.base import NotebookProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.kubernetes.connection import GkeConnection, api_client_auth_header, k8s_call, k8s_exec
-from app.adapters.notebooks.lifecycle import access_secret_name, pod_is_owned, service_is_owned
+from app.adapters.notebooks.lifecycle import (
+    access_secret_name,
+    key_secret_name,
+    pod_is_owned,
+    secret_is_owned,
+    service_is_owned,
+)
 from app.adapters.kubernetes.service_account import (
     confirm_service_account_annotations,
     ensure_service_account,
@@ -754,19 +760,23 @@ class KubernetesNotebookProvider(NotebookProvider):
             candidates.append(cfg.get("notebook_runner_role_arn"))
         return recorded_identity(candidates, workload="notebook session")
 
-    def _ensure_gcs_secret(self, namespace: str, core_client, cfg: Mapping[str, Any]) -> bool:
-        """The key Secret for GCS access through ``core_client`` with the key from ``cfg`` (the client and
-        configuration of one cluster, ``ClusterHandle``), by the one staging rule (``key_secret.stage_gcp_key``:
-        key mode only, bioAF's Secret only, never backwards). True when it may be mounted."""
+    def _ensure_gcs_secret(self, namespace: str, core_client, cfg: Mapping[str, Any], session_spec: dict) -> bool:
+        """The session's own key Secret for GCS access through ``core_client`` with the key from ``cfg`` (the
+        client and configuration of one cluster, ``ClusterHandle``), by the one staging rule
+        (``key_secret.stage_workload_key``: key mode only, immutable, this session's own, never replaced, so a
+        later rotation never reaches its containers). True when it may be mounted."""
         from app.adapters.kubernetes import key_secret
 
+        discovery = launch_workload(session_spec, namespace).model_copy(update={"strict": False})
         try:
-            return key_secret.stage_gcp_key(
+            return key_secret.stage_workload_key(
                 core_client,
                 namespace=namespace,
-                name="bioaf-gcs-sa-key",
+                name=key_secret_name(session_spec.get("session_id", 0)),
                 cfg=cfg,
                 uses_key=self._gke.uses_credential("gcp_service_account_key"),
+                labels=ownership_labels(session_spec),
+                owned=lambda obj: secret_is_owned(obj, discovery),
             )
         except key_secret.KeySecretConflict:
             raise
@@ -1182,7 +1192,8 @@ class KubernetesNotebookProvider(NotebookProvider):
                     cmd[2] = _GCS_AUTH_PREFIX + str(cmd[2])
             notebook_container.setdefault("env", []).append(gcs_env)
             notebook_container["volumeMounts"].append(gcs_vol_mount)
-            volumes.append({"name": "gcp-sa-key", "secret": {"secretName": "bioaf-gcs-sa-key"}})
+            # The session's own immutable key Secret (``key_secret_name``), never a shared one a rotation replaces.
+            volumes.append({"name": "gcp-sa-key", "secret": {"secretName": key_secret_name(session_id)}})
 
         # GCS sync sidecar: sleeps until exec'd at shutdown to sync /outputs/
         # and capture scripts. Uses google/cloud-sdk:slim which has gsutil.
@@ -1287,7 +1298,9 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "The cluster could not be confirmed while the session was being started."
             ) from exc
         has_gcs_secret = (
-            await k8s_call(self._ensure_gcs_secret, namespace, handle.core, current) if current is not None else False
+            await k8s_call(self._ensure_gcs_secret, namespace, handle.core, current, session_spec)
+            if current is not None
+            else False
         )
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
@@ -1349,12 +1362,15 @@ class KubernetesNotebookProvider(NotebookProvider):
             raise
         logger.info("Created pod %s in %s", pod_name, namespace)
         pod_uid = getattr(getattr(created_pod, "metadata", None), "uid", None)
-        if secret_name and isinstance(pod_uid, str):
-            # Owned by the Pod: Kubernetes deletes the Secret with it.
+        owned_secrets = [
+            name for name in (secret_name, key_secret_name(session_id) if has_gcs_secret else None) if name
+        ]
+        for owned_secret in owned_secrets if isinstance(pod_uid, str) else []:
+            # Owned by the Pod: Kubernetes deletes the Secret with it (the release also deletes it by its labels).
             try:
                 await k8s_call(
                     core_client.patch_namespaced_secret,
-                    name=secret_name,
+                    name=owned_secret,
                     namespace=namespace,
                     body={
                         "metadata": {
@@ -1363,7 +1379,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     },
                 )
             except Exception:
-                logger.warning("Access secret for session %s is not owned by its pod; it stays labelled", session_id)
+                logger.warning("A Secret of session %s is not owned by its pod; it stays labelled", session_id)
 
         service_uid = None
         # A headless run exposes no server: skip the LoadBalancer Service and the readiness poll
@@ -1744,13 +1760,14 @@ class KubernetesNotebookProvider(NotebookProvider):
         return handle.core, handle.instance
 
     async def release_session_resources(self, workload: NotebookWorkload, confirm_release=None) -> WorkloadRelease:
-        """Delete the session's Pod, Service and access Secret, each verified and independently (see lifecycle).
+        """Delete the session's Pod, Service, access Secret and key Secret, each verified and independently (see
+        lifecycle).
 
         ``confirm_release`` (the caller's authority: its claim, workload and obligation) is awaited after each
         resource is read and right before its delete is issued (under the UID read): a worker that lost its
         claim at any point (paused, displaced, expired) deletes nothing further. What was not deleted is
         reported as not released (retried by the current owner)."""
-        from app.adapters.notebooks.lifecycle import release_steps
+        from app.adapters.notebooks.lifecycle import release_steps, workload_release
 
         core_client, _instance = await self._client_on(workload.cluster_instance)
         outcomes: dict[str, ResourceRelease] = {}
@@ -1765,7 +1782,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 outcomes[step.kind] = held
                 continue
             outcomes[step.kind] = await asyncio.to_thread(step.delete, uid)
-        return WorkloadRelease(pod=outcomes["pod"], service=outcomes["service"], secret=outcomes["secret"])
+        return workload_release(outcomes)
 
     async def _update_session_in_db(
         self,

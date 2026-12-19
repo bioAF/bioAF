@@ -171,7 +171,8 @@ def test_an_rstudio_session_has_no_access_secret_to_release():
     core.delete_is_immediate = True
     release = release_workload(core, notebook_workload(42, 7, "rstudio"))
     assert release.secret.state == "absent"
-    assert core.secret_calls == []
+    # Only its key Secret (any session type may carry one) is read; no access Secret is looked for.
+    assert [c for c in core.secret_calls if "access" in c[1]] == []
 
 
 @pytest.mark.asyncio
