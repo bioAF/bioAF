@@ -15,7 +15,9 @@ import base64
 import hashlib
 import tempfile
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Callable
 
 from kubernetes import client, config
@@ -218,10 +220,20 @@ class ClusterTargetMismatch(RuntimeError):
     """The client is not on the cluster instance the operation is bound to (replaced, or unreadable)."""
 
 
+_EMPTY_CONFIG: Mapping[str, Any] = MappingProxyType({})
+
+
+def frozen_config(cfg: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """A read-only copy of one loaded cluster configuration (a later reload or edit cannot change it)."""
+    return MappingProxyType(dict(cfg or {}))
+
+
 @dataclass(frozen=True)
 class ClusterHandle:
-    """One operation's view of one cluster: the instance, and every client the operation uses, all built from
-    the same cached client inside one consistency window (``GkeConnection.acquire``)."""
+    """One operation's view of one cluster: the instance, every client the operation uses, all built from
+    the same cached client inside one consistency window (``GkeConnection.acquire``), and ``config``: the
+    read-only configuration of that same cluster. Runner selection and credential staging read ``config``,
+    never the connection's current settings, which another operation's refresh may have replaced."""
 
     instance: str | None
     core: Any = None
@@ -229,6 +241,7 @@ class ClusterHandle:
     rbac: Any = None
     batch: Any = None
     api_client: Any = None
+    config: Mapping[str, Any] = field(default=_EMPTY_CONFIG)
 
 
 class GkeConnection:
@@ -349,9 +362,13 @@ class GkeConnection:
                 except Exception:
                     pass  # the getters below report it (or supply their own clients)
             for _attempt in range(3):
+                entry = self._entry
                 before_client, before = self.client_entry()[0], self.client_instance()
+                if before_client is not entry[0]:
+                    continue  # a rebuild landed between the two reads
                 handle = ClusterHandle(
                     instance=before,
+                    config=self._config_for(entry),
                     core=core() if core else None,
                     apps=apps() if apps else None,
                     rbac=rbac() if rbac else None,
@@ -367,6 +384,23 @@ class GkeConnection:
         if expected and handle.instance != expected:
             raise ClusterTargetMismatch("the client is not on the cluster instance this operation is bound to")
         return handle
+
+    def _config_for(self, entry: tuple[client.ApiClient | None, tuple[str, str]]) -> Mapping[str, Any]:
+        """The configuration of the cluster ``entry``'s client reaches, read-only.
+
+        The current loaded configuration when it names that same cluster (a rotated key or a changed
+        runner record on the same cluster is used at once); otherwise the configuration the client was
+        built from. A client of a known cluster whose configuration is not available is refused: another
+        cluster's settings are never staged through it.
+        """
+        api_client, fingerprint = entry
+        cfg = self._cluster_config  # one reference: a reload replaces the dict, never mutates it
+        if api_client is None or fingerprint == ("", "") or self._cluster_fingerprint(cfg or {}) == fingerprint:
+            return frozen_config(cfg)
+        stamped = getattr(api_client, "_bioaf_config", None)
+        if isinstance(stamped, Mapping):
+            return frozen_config(stamped)
+        raise ClusterTargetMismatch("the configuration of the cluster this client reaches is not available")
 
     def uses_credential(self, key: str) -> bool:
         """Whether the resolved cluster backend uses the stored credential ``key`` at all.
@@ -440,6 +474,7 @@ class GkeConnection:
             endpoint, base64.b64decode(ca_cert_b64), self._cluster_auth.auth_header_name, f"Bearer {token}"
         )
         api_client._bioaf_fingerprint = self._cluster_fingerprint(cfg)
+        api_client._bioaf_config = frozen_config(cfg)
         self._client_created_at = time.monotonic()
         return api_client
 

@@ -236,7 +236,9 @@ async def test_a_replacement_cluster_gets_its_namespace_set_up_again(mode_adapte
         assert core.create_namespace.call_count == 1
         await ensure()
         assert core.create_namespace.call_count == 1  # same instance: cached
-        provider._gke._cached_cluster_fingerprint = ("https://10.0.0.2", CA_B)
+        replacement = MagicMock(name="client-for-the-replacement")  # a rebuild, as the real build stamps it
+        replacement._bioaf_config = {"gke_cluster_endpoint": "https://10.0.0.2", "gke_cluster_ca_cert": CA_B}
+        provider._gke._entry = (replacement, ("https://10.0.0.2", CA_B))
         await ensure()
     assert core.create_namespace.call_count == 2
 

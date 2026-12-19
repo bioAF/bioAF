@@ -38,7 +38,7 @@ def adapter(mode_adapter_factory, monkeypatch):
     provider._api_client = MagicMock()
     provider._client_created_at = time.monotonic()
     monkeypatch.setattr(provider, "ensure_notebook_namespace", AsyncMock())
-    monkeypatch.setattr(provider, "_ensure_gcs_secret", lambda ns, core=None: False)
+    monkeypatch.setattr(provider, "_ensure_gcs_secret", lambda ns, core, cfg: False)
     return provider
 
 

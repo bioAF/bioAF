@@ -8,7 +8,9 @@ GCP service account key).
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from typing import Any
 
 from kubernetes import client
 from kubernetes.client.rest import ApiException
@@ -209,8 +211,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             raise RuntimeError("Cellxgene image not built yet. Enable the cellxgene component to trigger a build.")
         return uri
 
-    async def _ensure_gcp_secret(self, namespace: str, core_v1=None) -> bool:
-        """Create or update a K8s Secret with the GCP service account key.
+    async def _ensure_gcp_secret(self, namespace: str, core_v1, cfg: Mapping[str, Any]) -> bool:
+        """Create or update a K8s Secret with the GCP service account key, through ``core_v1`` with the key
+        from ``cfg``: the client and configuration of one cluster (``ClusterHandle``), never a separate read.
 
         Returns True if the secret exists (created or already present). Returns
         False in ``vm_default`` mode, where no key is stored and the pod must
@@ -221,14 +224,11 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         if not self._gke.uses_credential("gcp_service_account_key"):
             # EKS: pods authenticate through IRSA; a leftover Google key is never read or staged.
             return False
-        config = await self._read_platform_config("gcp_service_account_key")
-        sa_key = config.get("gcp_service_account_key", "")
+        sa_key = cfg.get("gcp_service_account_key", "")
         if not sa_key or sa_key == "null":
             logger.info("No GCP service account key (vm_default mode); cellxgene pod will use Workload Identity")
             return False
 
-        if core_v1 is None:
-            core_v1 = (await self._acquire(None, refresh=False)).core
         secret_name = "gcp-sa-key"
 
         secret = client.V1Secret(
@@ -279,13 +279,15 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         # bucket read on GCP; an IRSA role on AWS). The generic app identity has no
         # such binding for this KSA, so the init container's copy would 403 on the
         # dataset bucket without it.
-        cfg = self._cluster_config or {}
+        # The runner and the staged key come from the handle's configuration: the cluster its clients reach,
+        # never settings another operation's refresh loaded for another cluster.
+        cfg = handle.config
         candidates = [cfg.get("cellxgene_runner_sa_email")]
         if on_eks():
             candidates.append(cfg.get("cellxgene_runner_role_arn"))
         runner_identity = recorded_identity(candidates, workload="cellxgene viewer")
         await self.ensure_cellxgene_namespace(namespace, gcp_sa_email=runner_identity, handle=handle)
-        has_gcs_key = await self._ensure_gcp_secret(namespace, core_v1=handle.core)
+        has_gcs_key = await self._ensure_gcp_secret(namespace, handle.core, cfg)
 
         name = workload.deployment_name
         labels = viewer_labels(workload)

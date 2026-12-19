@@ -12,7 +12,8 @@ gke_cluster_ca_cert) and a GCP access token from the credential injector
 import asyncio
 from dataclasses import dataclass, field
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 import logging
 import posixpath
 import shlex
@@ -725,16 +726,17 @@ class KubernetesNotebookProvider(NotebookProvider):
         else:
             await k8s_call(self._patch_sa_annotation, core_v1, namespace, identity)
 
-    def _runner_identity(self, session_spec: dict) -> str:
-        """The runner identity: the service's recorded value, and on EKS also the role ARN mirror."""
-        cfg = self._cluster_config or {}
+    def _runner_identity(self, session_spec: dict, cfg: Mapping[str, Any]) -> str:
+        """The runner identity: the service's recorded value, and on EKS also the role ARN mirror read from
+        ``cfg``, the launch's cluster configuration (``ClusterHandle.config``)."""
         candidates = [session_spec.get("notebook_runner_sa_email", "")]
         if on_eks():
             candidates.append(cfg.get("notebook_runner_role_arn"))
         return recorded_identity(candidates, workload="notebook session")
 
-    def _ensure_gcs_secret(self, namespace: str, core_client=None) -> bool:
-        """Create a K8s Secret with the GCP SA key for GCS access.
+    def _ensure_gcs_secret(self, namespace: str, core_client, cfg: Mapping[str, Any]) -> bool:
+        """Create a K8s Secret with the GCP SA key for GCS access, through ``core_client`` with the key from
+        ``cfg``: the client and configuration of one cluster (``ClusterHandle``).
 
         Returns True if the secret exists (created or already present).
         """
@@ -744,12 +746,10 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         if not self._gke.uses_credential("gcp_service_account_key"):
             return False
-        cfg = self._cluster_config or {}
         sa_key = cfg.get("gcp_service_account_key", "")
         if not sa_key:
             return False
 
-        core_client = core_client if core_client is not None else self._get_k8s_core_client()
         secret_name = "bioaf-gcs-sa-key"
 
         try:
@@ -1261,10 +1261,13 @@ class KubernetesNotebookProvider(NotebookProvider):
         session_id = session_spec.get("session_id", 0)
         namespace = DEFAULT_NOTEBOOK_NAMESPACE
 
-        await self.ensure_notebook_namespace(namespace, gcp_sa_email=self._runner_identity(session_spec), handle=handle)
+        # The runner and the staged key come from the handle's configuration: the cluster its clients reach,
+        # never settings another operation's refresh loaded for another cluster.
+        runner = self._runner_identity(session_spec, handle.config)
+        await self.ensure_notebook_namespace(namespace, gcp_sa_email=runner, handle=handle)
 
         # Ensure GCS credentials secret exists for bucket access
-        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, handle.core)
+        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, handle.core, handle.config)
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
         gcs_home_prefix = pod_manifest.pop("_gcs_home_prefix")

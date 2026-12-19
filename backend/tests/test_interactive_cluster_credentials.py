@@ -116,9 +116,8 @@ async def test_eks_cellxgene_never_reads_or_writes_a_google_key_secret():
     with (
         patch("app.platform.cloud_provider.backend_for", _backend("eks")),
         patch.object(provider, "_read_platform_config", read),
-        patch.object(provider, "_get_k8s_core_client", return_value=core),
     ):
-        has_key = await provider._ensure_gcp_secret("bioaf-cellxgene")
+        has_key = await provider._ensure_gcp_secret("bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY})
 
     assert has_key is False
     read.assert_not_called()
@@ -129,12 +128,8 @@ async def test_eks_cellxgene_never_reads_or_writes_a_google_key_secret():
 async def test_gke_cellxgene_key_mode_still_stages_the_key_secret():
     provider = KubernetesCellxgeneProvider(session_factory=MagicMock())
     core = MagicMock()
-    with (
-        patch("app.platform.cloud_provider.backend_for", _backend("gke")),
-        patch.object(provider, "_read_platform_config", AsyncMock(return_value={"gcp_service_account_key": SA_KEY})),
-        patch.object(provider, "_get_k8s_core_client", return_value=core),
-    ):
-        has_key = await provider._ensure_gcp_secret("bioaf-cellxgene")
+    with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
+        has_key = await provider._ensure_gcp_secret("bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY})
 
     assert has_key is True
     assert core.replace_namespaced_secret.called or core.create_namespaced_secret.called
@@ -145,16 +140,12 @@ def test_notebook_key_secret_follows_the_cluster_backend_not_a_cached_key(mode_a
     """A cached config that still carries a key (loaded before a provider change, or injected) never
     creates or mounts the Google key on EKS."""
     provider = mode_adapter_factory(KubernetesNotebookProvider, None, mode=ComputeMode.KUBERNETES)
-    provider._cluster_config = {"gcp_service_account_key": SA_KEY}
     core = MagicMock()
     from kubernetes.client.rest import ApiException
 
     core.read_namespaced_secret.side_effect = ApiException(status=404)
-    with (
-        patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)),
-        patch.object(provider, "_get_k8s_core_client", return_value=core),
-    ):
-        has_key = provider._ensure_gcs_secret("bioaf-notebooks")
+    with patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)):
+        has_key = provider._ensure_gcs_secret("bioaf-notebooks", core, {"gcp_service_account_key": SA_KEY})
 
     if cluster_backend == "eks":
         assert has_key is False

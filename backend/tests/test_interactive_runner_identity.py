@@ -281,3 +281,94 @@ async def test_eks_cellxgene_with_an_unconfirmed_binding_creates_no_viewer(confi
         apps = await _deploy(_cellxgene("eks", config), core, "eks")
     apps.create_namespaced_deployment.assert_not_called()
     assert "service" not in core.created
+
+
+# -- review of bb8ce971 (finding 1): one configuration per launch -----------------------------------
+
+CA = "Y2EtYQ=="  # any stable CA text: the fingerprint is computed from it as stored
+
+
+def _bound_to_a(provider, cfg_a: dict, cfg_b: dict, core: FakeCore):
+    """The cached client was built for cluster A from ``cfg_a``; acquiring it lands a refresh to ``cfg_b``."""
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    client_a = MagicMock(name="client-a")
+    client_a._bioaf_config = dict(cfg_a)
+    provider._gke._entry = (client_a, (cfg_a["gke_cluster_endpoint"], CA))
+    provider._gke._client_created_at = time.monotonic()
+    provider._gke._cluster_config = dict(cfg_a)
+
+    def core_during_refresh():
+        provider._gke._cluster_config = dict(cfg_b)  # another operation's refresh lands mid-launch
+        return core
+
+    return GkeConnection.instance_of(cfg_a["gke_cluster_endpoint"], CA), core_during_refresh
+
+
+def _cluster(endpoint: str, **extra) -> dict:
+    return {"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": CA, **extra}
+
+
+@pytest.mark.parametrize("cluster_backend", ["gke", "eks"])
+@pytest.mark.asyncio
+async def test_a_refresh_during_launch_never_stages_another_clusters_credentials(mode_adapter_factory, cluster_backend):
+    import base64
+
+    cfg_a = _cluster("https://a", gcp_service_account_key="key-a", notebook_runner_role_arn=ROLE)
+    cfg_b = _cluster("https://b", gcp_service_account_key="key-b", notebook_runner_role_arn=OTHER)
+    core = FakeCore(accounts={"bioaf-notebook-runner": {}})
+    provider = _notebook(mode_adapter_factory, cluster_backend)
+    instance_a, core_getter = _bound_to_a(provider, cfg_a, cfg_b, core)
+    spec = {**_spec(ROLE if cluster_backend == "eks" else "runner-a@proj.iam.gserviceaccount.com")}
+    spec["cluster_instance"] = instance_a
+    with (
+        patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)),
+        patch.object(provider, "_get_k8s_core_client", side_effect=core_getter),
+        patch.object(provider, "_get_k8s_rbac_client", return_value=MagicMock()),
+        patch.object(provider, "_get_api_client_async", AsyncMock()),
+    ):
+        result = await provider._k8s_launch_session(spec)
+    assert result["cluster_instance"] == instance_a
+    if cluster_backend == "eks":
+        assert core.accounts["bioaf-notebook-runner"][IRSA] == ROLE
+    else:
+        staged = core.secrets["bioaf-gcs-sa-key"]["data"]["key.json"]
+        assert base64.b64decode(staged).decode() == "key-a"
+
+
+@pytest.mark.parametrize("cluster_backend", ["gke", "eks"])
+@pytest.mark.asyncio
+async def test_a_refresh_during_deploy_never_selects_another_clusters_runner_or_key(cluster_backend):
+    from app.adapters.cellxgene.kubernetes import viewer_workload
+
+    runner_a = ROLE if cluster_backend == "eks" else "cxg-a@proj.iam.gserviceaccount.com"
+    runner_b = OTHER if cluster_backend == "eks" else "cxg-b@proj.iam.gserviceaccount.com"
+    cfg_a = _cluster("https://a", gcp_service_account_key="key-a", cellxgene_runner_sa_email=runner_a)
+    cfg_b = _cluster("https://b", gcp_service_account_key="key-b", cellxgene_runner_sa_email=runner_b)
+    core = FakeCore(accounts={})
+    provider = _cellxgene(cluster_backend, {})
+    instance_a, core_getter = _bound_to_a(provider, cfg_a, cfg_b, core)
+    apps = MagicMock()
+    storage = MagicMock()
+    storage.staging_image.return_value = "img"
+    storage.cli_copy_in.return_value = "copy"
+    storage.cli_auth_command.return_value = ""
+    workload = viewer_workload(9, attempt="a1", organization_id=1).model_copy(update={"cluster_instance": instance_a})
+    with (
+        patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)),
+        patch.object(provider, "_get_api_client_async", AsyncMock()),
+        patch.object(provider, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
+        patch.object(provider, "_read_platform_config", AsyncMock(return_value=dict(cfg_b))),
+        patch.object(provider, "_get_k8s_core_client", side_effect=core_getter),
+        patch.object(provider, "_get_k8s_apps_client", return_value=apps),
+        patch.object(provider, "_get_k8s_rbac_client", return_value=MagicMock()),
+        patch("app.adapters.registry.get_storage_adapter", return_value=storage),
+        patch("app.runtime.spawn"),
+    ):
+        await provider.deploy(9, "s3://b/k", "Dataset", workload=workload)
+    annotation = IRSA if cluster_backend == "eks" else WI
+    assert core.accounts["bioaf-cellxgene-runner"][annotation] == runner_a
+    if cluster_backend == "gke":
+        assert core.secrets["gcp-sa-key"].string_data == {"key.json": "key-a"}
+    else:
+        assert "gcp-sa-key" not in core.secrets

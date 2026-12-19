@@ -406,13 +406,20 @@ class TestClientAndFingerprintArePaired:
         assert conn._cached_cluster_fingerprint[0] == client.built_for == "https://b"
 
 
+def _stamped_client(endpoint: str):
+    """A cached client as the real build leaves it: stamped with the configuration it was built from."""
+    client = MagicMock(name=f"client-{endpoint}")
+    client._bioaf_config = {"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": _CA_B64}
+    return client
+
+
 class TestAcquireOncePerOperation:
     """Plan amendment step 2: one acquisition per operation, verified, every client from one cached client."""
 
     def _conn(self, endpoint="https://a"):
         conn = _conn()
         conn._cluster_config = {"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": _CA_B64}
-        conn._entry = (MagicMock(name=f"client-{endpoint}"), (endpoint, _CA_B64))
+        conn._entry = (_stamped_client(endpoint), (endpoint, _CA_B64))
         return conn
 
     @pytest.mark.asyncio
@@ -423,7 +430,7 @@ class TestAcquireOncePerOperation:
         def apps():
             client = conn._entry[0]
             if not swapped:  # a concurrent refresh lands between the Apps and Core builds
-                conn._entry = (MagicMock(name="client-b"), ("https://b", _CA_B64))
+                conn._entry = (_stamped_client("https://b"), ("https://b", _CA_B64))
                 swapped.append(True)
             return ("apps", client)
 
@@ -474,9 +481,71 @@ class TestAcquireOncePerOperation:
         def batch():
             client = conn._entry[0]
             if not swapped:
-                conn._entry = (MagicMock(name="client-b"), ("https://b", _CA_B64))
+                conn._entry = (_stamped_client("https://b"), ("https://b", _CA_B64))
                 swapped.append(True)
             return client
 
         handle = await conn.acquire(None, core=lambda: conn._entry[0], batch=batch)
         assert handle.core is handle.batch
+
+
+class TestHandleConfiguration:
+    """Review of bb8ce971 (finding 1): the handle carries the configuration of the cluster its clients reach,
+    so runner selection and credential staging never read another cluster's settings."""
+
+    def _stamped(self, cfg):
+        client = MagicMock(name=f"client-{cfg['gke_cluster_endpoint']}")
+        client._bioaf_config = dict(cfg)
+        return client
+
+    def _cfg(self, endpoint, key):
+        return {"gke_cluster_endpoint": endpoint, "gke_cluster_ca_cert": _CA_B64, "gcp_service_account_key": key}
+
+    @pytest.mark.asyncio
+    async def test_a_reload_for_another_cluster_never_reaches_a_handle_for_this_one(self):
+        conn = _conn()
+        cfg_a = self._cfg("https://a", "key-a")
+        conn._entry = (self._stamped(cfg_a), ("https://a", _CA_B64))
+        conn._cluster_config = self._cfg("https://b", "key-b")  # another operation's refresh landed
+        handle = await conn.acquire(GkeConnection.instance_of("https://a", _CA_B64), refresh=False, core=lambda: "c")
+        assert handle.config["gcp_service_account_key"] == "key-a"
+        assert handle.config["gke_cluster_endpoint"] == "https://a"
+
+    @pytest.mark.asyncio
+    async def test_the_current_configuration_of_the_same_cluster_is_used(self):
+        """A rotated key on the same cluster (same endpoint and CA) is the one staged."""
+        conn = _conn()
+        conn._entry = (self._stamped(self._cfg("https://a", "old")), ("https://a", _CA_B64))
+        conn._cluster_config = self._cfg("https://a", "rotated")
+        handle = await conn.acquire(None, core=lambda: "c")
+        assert handle.config["gcp_service_account_key"] == "rotated"
+
+    @pytest.mark.asyncio
+    async def test_the_handle_configuration_cannot_be_changed_by_a_later_reload(self):
+        conn = _conn()
+        cfg = self._cfg("https://a", "key-a")
+        conn._entry = (self._stamped(cfg), ("https://a", _CA_B64))
+        conn._cluster_config = cfg
+        handle = await conn.acquire(None, core=lambda: "c")
+        cfg["gcp_service_account_key"] = "changed"
+        conn._cluster_config = self._cfg("https://b", "key-b")
+        assert handle.config["gcp_service_account_key"] == "key-a"
+        with pytest.raises(TypeError):
+            handle.config["gcp_service_account_key"] = "x"  # type: ignore[index]
+
+    @pytest.mark.asyncio
+    async def test_a_client_without_its_configuration_for_another_cluster_is_refused(self):
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
+        conn = _conn()
+        conn._entry = (MagicMock(name="unstamped"), ("https://a", _CA_B64))
+        conn._cluster_config = self._cfg("https://b", "key-b")
+        with pytest.raises(ClusterTargetMismatch):
+            await conn.acquire(None, core=lambda: "c")
+
+    def test_a_built_client_is_stamped_with_the_configuration_it_read(self):
+        conn = _conn()
+        conn._cluster_config = {"gke_cluster_endpoint": "https://a", "gke_cluster_ca_cert": _CA_B64}
+        with patch.object(type(conn._cluster_auth), "bearer_token", return_value="t"):
+            client = conn.build_out_of_cluster_client()
+        assert dict(client._bioaf_config) == conn._cluster_config
