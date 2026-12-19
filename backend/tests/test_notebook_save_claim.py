@@ -188,7 +188,7 @@ async def test_a_failed_claim_against_another_stop_records_its_save_as_owed_agai
     adapter = _SlowAdapter()
     async with factory() as db:
         row = await db.get(NotebookSession, ns.id)
-        await terminate_verified(db, row, adapter, ran=True)
+        await terminate_verified(db, row, adapter, ran=True, fresh=True)  # a second Stop: a new request
         await db.commit()
     assert adapter.calls == 0
     cleanup = (await _lifecycle(factory, ns.id))["cleanup"]
@@ -284,3 +284,34 @@ async def test_the_adapter_refuses_a_manual_sync_without_a_strict_recorded_ident
         await provider.sync_session_storage(
             5, pod_name="p", gcs_prefix="gs://b/h/", workload=workload.model_copy(update={"strict": True})
         )
+
+
+# -- review of 4aefd563 (finding 7): a manual sync records its outcome only under its own claim -----------
+
+
+@pytest.mark.parametrize("loss", ["expired", "taken over"])
+@pytest.mark.asyncio
+async def test_a_manual_sync_that_lost_its_claim_records_no_success(session, admin_user, db_engine, monkeypatch, loss):
+    from app.adapters.models import OwnedIdentity
+    from tests.support.notebook_identity import INSTANCE
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user)
+
+    class _Losing(_SyncAdapter):
+        async def sync_session_storage(self, **kwargs):
+            await super().sync_session_storage(**kwargs)
+            async with factory() as db:
+                row = await db.get(NotebookSession, ns.id)
+                lifecycle = dict(row.provider_metadata["lifecycle"])
+                stale = (datetime.now(timezone.utc) - timedelta(minutes=46)).isoformat()
+                claim = dict(lifecycle["save_claim"])
+                claim.update(at=stale) if loss == "expired" else claim.update(token="another-worker")
+                lifecycle["save_claim"] = claim
+                row.provider_metadata = {**row.provider_metadata, "lifecycle": lifecycle}
+                await db.commit()
+
+    adapter = _Losing(OwnedIdentity(state="bound", cluster_instance=INSTANCE))
+    after = await _sync(factory, ns.id, adapter, monkeypatch)
+    assert len(adapter.synced) == 1
+    assert (after.get("manual_sync") or {}).get("state") != "saved"

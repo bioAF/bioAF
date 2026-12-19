@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.models import ServiceState, SessionStatus
@@ -383,20 +384,51 @@ async def _load(db: AsyncSession, session_id: int) -> NotebookSession | None:
 # old belongs to a worker that died mid-save, and a retry may take over.
 SAVE_CLAIM_SECONDS = 45 * 60
 
+# A claim this close to expiry authorizes no delete: the longest bounded release (each Kubernetes call is
+# bounded; a release is a few of them) finishes well inside it, so no other worker can take the claim over
+# (that needs it expired) while a delete it authorized is still running.
+RELEASE_MARGIN_SECONDS = 10 * 60
+
+# ``pod_uid`` not checked (a claim decided before any Pod UID is known, or a legacy record).
+ANY_POD = object()
+
+_LIFECYCLE = "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
+_CLEANUP = "COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb)"
+_CLAIMABLE = (
+    "(provider_metadata #>> '{lifecycle,save_claim,at}' IS NULL "
+    "OR provider_metadata #>> '{lifecycle,save_claim,at}' < :cutoff)"
+)
+# The holder owes the save (a Stop, an idle stop, recovery); a release or a manual sync owes none. A claim
+# recorded before holders were told apart was always a save.
+_HOLDER_OWES = "(provider_metadata #>> '{lifecycle,save_claim,obligation}' IS DISTINCT FROM 'false')"
+# The holder has authorized its release (``authorize_release``): the work it saved is the session's last save.
+_RELEASING = "(provider_metadata #>> '{lifecycle,save_claim,releasing}' = 'true')"
+_PENDING = "jsonb_build_object('state', 'pending', 'updated_at', CAST(:now AS text))"
+
+
+def claim_cutoff(now: datetime, *, margin: bool) -> str:
+    """The oldest claim time that still holds at ``now``: for a write (``margin`` False) unexpired; for
+    authorizing a delete (``margin`` True) at least ``RELEASE_MARGIN_SECONDS`` before expiry."""
+    seconds = SAVE_CLAIM_SECONDS - (RELEASE_MARGIN_SECONDS if margin else 0)
+    return (now - timedelta(seconds=seconds)).isoformat()
+
 
 async def claim_save(
-    db: AsyncSession, ns: NotebookSession, *, now: datetime | None = None, obligation: bool = True
+    db: AsyncSession, ns: NotebookSession, *, now: datetime | None = None, obligation: bool = True, fresh: bool = False
 ) -> str | None:
-    """Claim the session's save and record that a save is owed, committed before any side effect.
+    """Claim the session's save, committed with its complete recovery obligation before any side effect.
 
-    One conditional update: it claims only while no unexpired claim is held, and it sets
-    ``cleanup.save_outputs`` so a crash mid-save still leaves the obligation for every worker. Returns
-    the claim token, or None when another worker holds the claim (the caller then does nothing now).
+    One conditional update. Claimable (no claim, or an expired one): the claim is taken and, for a caller that
+    owes the save, ``cleanup.save_outputs`` and ``state: pending`` are recorded with it, so a crash mid-save
+    leaves the obligation for every recovery pass to find. Returns the token, or None.
 
-    The claim records whether its holder owes the save. An owing caller that finds the claim held by
-    anyone (a save, a release, a manual sync) records its save as owed instead, with ``save_again``: the
-    holder's own confirmed save does not clear it (``record_confirmed_save``), so what changed since that
-    save started is saved by a later claimant before anything is deleted, never released unsaved.
+    Held by another worker, an owing caller records nothing new when it retries existing work (``fresh``
+    False: recovery, a duplicate poll, the run's own ending): the holder owes that same save. A new save
+    request (``fresh``: a Stop or idle stop) behind a holder that owes a save records ``save_again``, which the
+    holder's confirmed save does not clear. Behind a holder that owes none (a release, a manual sync) the save
+    is recorded as owed. Once the holder has authorized its release (``authorize_release``), nothing is
+    recorded: its confirmed save is the session's last, and its delete is not undone by a later request.
+    A manual sync (``obligation`` False) only ever claims an unheld session.
     """
     import json
     import uuid
@@ -405,31 +437,31 @@ async def claim_save(
 
     now = now or datetime.now(timezone.utc)
     token = uuid.uuid4().hex
-    claim = {"token": token, "at": now.isoformat(), "obligation": obligation}
-    claimable = (
-        "(provider_metadata #>> '{lifecycle,save_claim,at}' IS NULL "
-        "OR provider_metadata #>> '{lifecycle,save_claim,at}' < :cutoff)"
+    claim = {"token": token, "at": now.isoformat(), "obligation": obligation, "kind": "save" if obligation else "sync"}
+    claimed = f"{_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:claim AS jsonb))"
+    if obligation:
+        # This save covers everything up to now: an earlier ``save_again`` is answered by it.
+        claimed += (
+            f" || jsonb_build_object('cleanup', ({_CLEANUP} - 'save_again') "
+            f"|| jsonb_build_object('save_outputs', true) || {_PENDING})"
+        )
+    owed_again = (
+        f"{_LIFECYCLE} || jsonb_build_object('cleanup', {_CLEANUP} "
+        f"|| jsonb_build_object('save_outputs', true, 'save_again', true) || {_PENDING})"
     )
-    lifecycle = "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
-    cleanup = "COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb)"
-    # This save covers everything up to now: an earlier ``save_again`` is answered by it.
-    claimed = f"{lifecycle} || jsonb_build_object('save_claim', CAST(:claim AS jsonb))" + (
-        f" || jsonb_build_object('cleanup', ({cleanup} - 'save_again') || jsonb_build_object('save_outputs', true))"
-        if obligation
-        else ""
-    )
-    owed = (
-        f"{lifecycle} || jsonb_build_object('cleanup', {cleanup} || jsonb_build_object("
-        "'save_outputs', true, 'save_again', true, 'state', 'pending', 'updated_at', CAST(:now AS text)))"
-    )
+    owed = f"{_LIFECYCLE} || jsonb_build_object('cleanup', {_CLEANUP} || jsonb_build_object('save_outputs', true) || {_PENDING})"
+    applies = _CLAIMABLE
+    if obligation:
+        applies = f"({_CLAIMABLE} OR (NOT COALESCE({_RELEASING}, false) AND (NOT {_HOLDER_OWES} OR :fresh)))"
     await db.flush()
     result = await db.execute(
         text(
             "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-            f"|| jsonb_build_object('lifecycle', CASE WHEN {claimable} THEN {claimed} ELSE {owed} END) "
-            "WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref"
-            + ("" if obligation else f" AND {claimable}")
-            + " RETURNING provider_metadata #>> '{lifecycle,save_claim,token}'"
+            f"|| jsonb_build_object('lifecycle', CASE WHEN {_CLAIMABLE} THEN {claimed} "
+            f"WHEN :fresh AND {_HOLDER_OWES} THEN {owed_again} ELSE {owed} END) "
+            "WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
+            f"AND {applies} "
+            "RETURNING provider_metadata #>> '{lifecycle,save_claim,token}'"
         ),
         {
             "claim": json.dumps(claim),
@@ -437,49 +469,29 @@ async def claim_save(
             "org": ns.organization_id,
             "ref": ns.compute_job_ref,
             "now": now.isoformat(),
+            "fresh": bool(fresh),
             "cutoff": (now - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat(),
         },
     )
     held = result.scalar_one_or_none()
     if held != token:
         if result.rowcount:
-            # Recorded behind the holder: a later claimant saves (the periodic pass, once the claim is gone).
             logger.info("Notebook session %s: another worker holds the claim; its save is owed for later", ns.id)
             await db.commit()
             await db.refresh(ns, ["provider_metadata"])
         else:
             # Nothing was written; the caller's transaction is left as it was.
-            logger.info("Notebook session %s: another save holds the claim; not saving now", ns.id)
+            logger.info("Notebook session %s: another worker holds the claim; nothing new is owed", ns.id)
         return None
     await db.commit()
     await db.refresh(ns, ["provider_metadata"])
     return token
 
 
-# A claim this close to expiry starts no delete: the longest bounded release (each Kubernetes call is
-# bounded; a release is a few of them) finishes well inside it, so no other worker can take the claim over
-# (that needs it expired) while a delete it authorized is still running.
-RELEASE_MARGIN_SECONDS = 10 * 60
-
-# ``pod_uid`` not checked (a claim decided before any Pod UID is known, or a legacy record).
-ANY_POD = object()
-
-
-def claim_cutoff(now: datetime, *, margin: bool) -> str:
-    """The oldest claim time that still holds at ``now``: for a write (``margin`` False) unexpired; for
-    starting a delete (``margin`` True) at least ``RELEASE_MARGIN_SECONDS`` before expiry."""
-    seconds = SAVE_CLAIM_SECONDS - (RELEASE_MARGIN_SECONDS if margin else 0)
-    return (now - timedelta(seconds=seconds)).isoformat()
-
-
 async def claim_release(db: AsyncSession, ns) -> str | None:
-    """Claim a release that owes no save, exclusively, committed before anything is deleted.
-
-    The same claim as ``claim_save`` (one holder at a time, taken over only once expired), taken only while
-    no save is owed under the same workload reference. While it is held no save starts: an owing caller
-    records its save as owed behind it (``claim_save``), which this release then sees before it deletes
-    and before it records its outcome. Returns the token, or None (held by another, or a save is owed).
-    """
+    """Claim a release that owes no save, exclusively, committed (with ``state: pending``) before anything is
+    deleted. The same claim as ``claim_save``, taken only while no save is owed under the same workload
+    reference. Returns the token, or None (held by another, or a save is owed)."""
     import json
     import uuid
 
@@ -492,11 +504,10 @@ async def claim_release(db: AsyncSession, ns) -> str | None:
     result = await db.execute(
         text(
             "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-            "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
-            "|| jsonb_build_object('save_claim', CAST(:claim AS jsonb))) "
+            f"|| jsonb_build_object('lifecycle', {_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:claim AS jsonb)) "
+            f"|| jsonb_build_object('cleanup', {_CLEANUP} || {_PENDING})) "
             "WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
-            "AND (provider_metadata #>> '{lifecycle,save_claim,at}' IS NULL "
-            "OR provider_metadata #>> '{lifecycle,save_claim,at}' < :cutoff) "
+            f"AND {_CLAIMABLE} "
             "AND provider_metadata #>> '{lifecycle,cleanup,save_outputs}' IS DISTINCT FROM 'true' "
             "RETURNING provider_metadata #>> '{lifecycle,save_claim,token}'"
         ),
@@ -505,6 +516,7 @@ async def claim_release(db: AsyncSession, ns) -> str | None:
             "id": ns.id,
             "org": ns.organization_id,
             "ref": ns.compute_job_ref,
+            "now": now.isoformat(),
             "cutoff": (now - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat(),
         },
     )
@@ -520,58 +532,50 @@ class DecisionNoLongerHolds(Exception):
     """Raised into the adapter's ``before_release``: this worker's claim or reference changed; keep the Pod."""
 
 
-async def claim_holds(
-    db: AsyncSession,
-    ns,
-    *,
-    claim: str,
-    read_ref,
-    owes_none: bool,
-    pod_uid=ANY_POD,
-    now: datetime | None = None,
+async def authorize_release(
+    db: AsyncSession, ns, *, claim: str, read_ref, owes_none: bool, pod_uid=ANY_POD, now: datetime | None = None
 ) -> bool:
-    """Whether a delete may start now under ``claim``: read from the stored row at this moment.
+    """Move this worker's claim from saving to releasing, in one committed statement, right before a delete.
 
-    The same workload reference and recorded Pod UID as decided, this worker's claim still stored and at
-    least ``RELEASE_MARGIN_SECONDS`` from expiry (no other worker can take it over before the delete ends),
-    and, for a release that owes no save, none owed meanwhile. Anything else needs a fresh decision.
+    It applies only to this worker's claim at least ``RELEASE_MARGIN_SECONDS`` from expiry (no other worker
+    can take it over before the delete ends), under the same workload reference and recorded Pod UID, and,
+    for a release that owes no save (or follows this worker's confirmed save), while none is owed. From then
+    on a new save request records nothing (``claim_save``), so the transition to deletion is serialized
+    against every competing request: one ordered before it stops the delete, one after it cannot be lost.
     """
     from sqlalchemy import text
 
-    row = (
-        await db.execute(
-            text(
-                "SELECT compute_job_ref, provider_metadata -> 'lifecycle' FROM compute_sessions "
-                "WHERE id = :id AND organization_id = :org"
-            ),
-            {"id": ns.id, "org": ns.organization_id},
-        )
-    ).one_or_none()
-    if row is None or row[0] != read_ref:
-        return False
-    lifecycle = row[1] or {}
-    held = lifecycle.get("save_claim") or {}
-    if held.get("token") != claim or str(held.get("at") or "") < claim_cutoff(
-        now or datetime.now(timezone.utc), margin=True
-    ):
-        return False
-    if pod_uid is not ANY_POD and lifecycle.get("pod_uid") != pod_uid:
-        return False
-    return not (owes_none and (lifecycle.get("cleanup") or {}).get("save_outputs") is True)
-
-
-def confirm_release_for(db: AsyncSession, ns, *, claim: str, owes_none, pod_uid=ANY_POD):
-    """The adapter's ``confirm_release`` for a terminate decided now under ``claim`` (``claim_holds``).
-
-    ``owes_none`` is read when the adapter asks (a callable): a release that owes no save, or one that
-    follows this worker's confirmed save, starts no delete once a save is owed again."""
-    read_ref = ns.compute_job_ref
-
-    async def confirm_release() -> bool:
-        owes = owes_none() if callable(owes_none) else owes_none
-        return await claim_holds(db, ns, claim=claim, read_ref=read_ref, owes_none=owes, pod_uid=pod_uid)
-
-    return confirm_release
+    conditions = (
+        "id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
+        "AND provider_metadata #>> '{lifecycle,save_claim,token}' = :claim "
+        "AND provider_metadata #>> '{lifecycle,save_claim,at}' >= :cutoff"
+    )
+    params: dict = {
+        "id": ns.id,
+        "org": ns.organization_id,
+        "ref": read_ref,
+        "claim": claim,
+        "cutoff": claim_cutoff(now or datetime.now(timezone.utc), margin=True),
+    }
+    if pod_uid is not ANY_POD:
+        conditions += " AND provider_metadata #>> '{lifecycle,pod_uid}' IS NOT DISTINCT FROM CAST(:pod_uid AS text)"
+        params["pod_uid"] = pod_uid
+    if owes_none:
+        conditions += " AND provider_metadata #>> '{lifecycle,cleanup,save_outputs}' IS DISTINCT FROM 'true'"
+    await db.flush()
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+            f"'{{lifecycle,save_claim,releasing}}', 'true'::jsonb) WHERE {conditions} RETURNING id"
+        ),
+        params,
+    )
+    authorized = result.scalar_one_or_none() is not None
+    await db.commit()
+    await db.refresh(ns, ["provider_metadata"])
+    if not authorized:
+        logger.info("Notebook session %s: its release is no longer authorized (claim, workload or a save owed)", ns.id)
+    return authorized
 
 
 async def record_confirmed_save(
@@ -584,15 +588,15 @@ async def record_confirmed_save(
     register: bool,
     pod_uid=ANY_POD,
 ) -> None:
-    """The one record of a confirmed save, interactive and headless: committed before the Pod is deleted.
+    """The one record of a confirmed save: committed before the Pod is deleted.
 
     One statement, guarded by the claim (unexpired, still this worker's), the workload reference and the Pod
     UID the save ran on: the owed save is cleared, the release still owed is queued (``pending``) and, for
     results that are registered, the saved files' inventory is recorded, together. A crash after it leaves
     only the release (recovery never saves again, and never reports the saved work lost). A save owed again
     behind this saver (``claim_save``'s ``save_again``) stays owed: the release that follows then owes no
-    save (``claim_holds`` with ``owes_none``), so nothing is deleted before the later save. A claim that no
-    longer holds writes nothing and raises ``DecisionNoLongerHolds``: the Pod is kept, nothing counts as saved.
+    save, so ``authorize_release`` refuses the delete before the later save. A claim that no longer holds
+    writes nothing and raises ``DecisionNoLongerHolds``: the Pod is kept, nothing counts as saved.
     ``claim`` None only for a workload this service does not manage (no claim is taken there).
     """
     now = datetime.now(timezone.utc)
@@ -622,7 +626,7 @@ async def record_confirmed_save(
 
 
 async def release_save_claim(db: AsyncSession, ns: NotebookSession, token: str) -> None:
-    """Clear this save's claim (only its own), in the caller's transaction."""
+    """Clear this worker's claim (only its own), in the caller's transaction."""
     from sqlalchemy import text
 
     await db.flush()
@@ -674,6 +678,234 @@ async def record_cleanup(
     if not applied and claim is not None:
         logger.info("Notebook session %s: its claim no longer holds; its outcome was not recorded", ns.id)
     return applied
+
+
+async def record_under_claim(db: AsyncSession, ns, lifecycle: dict, *, claim: str, pod_uid=ANY_POD) -> bool:
+    """Merge ``lifecycle`` keys (not the cleanup record) only while ``claim`` is still this worker's, unexpired,
+    under the same workload reference and Pod UID; committed. True if it applied (a manual sync's outcome)."""
+    now = datetime.now(timezone.utc)
+    if "cleanup" in lifecycle:
+        raise ValueError("the cleanup record is written through record_cleanup")
+    guards: dict = {"claim": claim, "claim_cutoff": claim_cutoff(now, margin=False)}
+    if pod_uid is not ANY_POD:
+        guards["expected_pod_uid"] = pod_uid
+    await db.flush()
+    applied = await transition_in(
+        db,
+        organization_id=ns.organization_id,
+        session_id=ns.id,
+        expected_statuses=None,
+        expected_job_ref=ns.compute_job_ref,
+        lifecycle=lifecycle,
+        **guards,
+    )
+    await db.commit()
+    await db.refresh(ns, ["provider_metadata"])
+    return applied
+
+
+# -- the one save-and-release orchestration ---------------------------------------------------------------
+
+
+@dataclass
+class Settlement:
+    """What one save-and-release attempt did (``settle``), read from the record it left.
+
+    ``acted``: this worker held the claim and called the backend. ``save_confirmed``: a save was confirmed and
+    recorded under this worker's claim, ``files`` its inventory. ``save_owed``: a save is owed after the call
+    (the stored record). ``work_lost``: the Pod was gone before an owed save. ``release_complete``: everything
+    is released (stored ``state: complete``). Callers decide registration, statuses and deadlines from it.
+    """
+
+    acted: bool = False
+    result: object | None = None
+    save_confirmed: bool = False
+    files: list = field(default_factory=list)
+    save_owed: bool = False
+    work_lost: bool = False
+    release_complete: bool = False
+    cleanup_state: str | None = None
+    output_prefix: str = ""
+
+
+def _stored_cleanup(ns) -> dict:
+    return dict(((ns.provider_metadata or {}).get("lifecycle") or {}).get("cleanup") or {})
+
+
+def _settlement(ns, **known) -> Settlement:
+    cleanup = _stored_cleanup(ns)
+    return Settlement(
+        save_owed=cleanup.get("save_outputs") is True,
+        release_complete=cleanup.get("state") == "complete",
+        cleanup_state=cleanup.get("state"),
+        **known,
+    )
+
+
+async def settle(
+    db: AsyncSession,
+    ns,
+    adapter,
+    workload,
+    *,
+    target_id: str,
+    terminate_kwargs: dict,
+    ran: bool,
+    fresh: bool,
+    register: bool,
+    working_bucket: str,
+    managed: bool = True,
+    saved_is_final: bool = False,
+    max_save_attempts: int | None = None,
+) -> Settlement:
+    """The one save-and-release orchestration for interactive sessions and headless runs.
+
+    The caller has verified the workload (and adopted it inside its launch window). Then, here only:
+    whether a save runs (a persisted owed save always does; with ``saved_is_final`` a confirmed save is never
+    repeated); one exclusive claim (``claim_save`` with ``fresh`` for a new request, else ``claim_release``),
+    committed with the recovery obligation before any command; the confirmed save recorded through
+    ``record_confirmed_save``; the delete authorized by ``authorize_release``; one interpretation of the
+    outcome (``record_outcome``), recorded only under the claim; the claim released. ``managed`` False (a
+    backend that manages no workloads) takes no claim. Registration, statuses, deadlines and driver outcomes
+    stay with the callers, from the returned ``Settlement``.
+    """
+    stored = _stored_cleanup(ns)
+    if stored.get("save_outputs") is True:
+        ran = True  # a persisted obligation to save wins over any caller's inference
+    elif saved_is_final and stored.get("save_outputs") is False:
+        ran = False  # a confirmed save is final for a run that cannot change after it
+    claim = None
+    if managed:
+        claim = await claim_save(db, ns, fresh=fresh) if ran else await claim_release(db, ns)
+        if claim is None:
+            return _settlement(ns)
+    pod_uid = workload.pod_uid if workload is not None else ANY_POD
+    read_ref = ns.compute_job_ref
+    confirmed: list[list] = []
+
+    async def record_saved(files: list[dict]) -> None:
+        # Reached only after every save step succeeded; once recorded the save is confirmed, whatever happens
+        # to the release that follows.
+        await record_confirmed_save(
+            db, ns, files, claim=claim, working_bucket=working_bucket, register=register, pod_uid=pod_uid
+        )
+        confirmed.append(list(files))
+
+    async def confirm_release() -> bool:
+        # A release that owes no save, or one after this worker's confirmed save: a save owed again stops it.
+        assert claim is not None
+        return await authorize_release(
+            db, ns, claim=claim, read_ref=read_ref, owes_none=(not ran or bool(confirmed)), pod_uid=pod_uid
+        )
+
+    kwargs = dict(terminate_kwargs)
+    kwargs["ran"] = ran
+    if workload is not None:
+        kwargs["workload"] = workload
+    if ran:
+        kwargs["before_release"] = record_saved
+    if claim is not None:
+        kwargs["confirm_release"] = confirm_release
+    result = None
+    try:
+        try:
+            result = await adapter.terminate_session(target_id, **kwargs)
+        except Exception as exc:
+            logger.warning("Notebook session %s was not released now (error_type=%s)", ns.id, type(exc).__name__)
+        reported_saved = getattr(result, "saved", False) and not getattr(result, "pod_gone_before_save", False)
+        if not confirmed and not managed and result is not None and reported_saved:
+            # A backend that manages no workloads reports its save itself (no claim, no recorded callback).
+            confirmed.append(
+                [
+                    {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
+                    for o in getattr(result, "output_files", None) or []
+                ]
+            )
+        await record_outcome(
+            db,
+            ns,
+            result,
+            ran=ran,
+            save_confirmed=bool(confirmed),
+            claim=claim,
+            pod_uid=pod_uid,
+            max_save_attempts=max_save_attempts,
+        )
+    finally:
+        if claim is not None:
+            await release_save_claim(db, ns, claim)
+    cleanup = _stored_cleanup(ns)
+    return _settlement(
+        ns,
+        acted=True,
+        result=result,
+        save_confirmed=bool(confirmed),
+        files=confirmed[-1] if confirmed else [],
+        work_lost=bool(cleanup.get("work_lost")) and ran and not confirmed,
+        output_prefix=(getattr(result, "output_prefix", "") or "") if result is not None else "",
+    )
+
+
+SAVE_ATTEMPTS_EXHAUSTED = "its work could not be saved after {attempts} attempts; review the Pod"
+WORK_LOST = "the pod was gone before its work was saved"
+
+
+async def record_outcome(
+    db: AsyncSession,
+    ns,
+    result,
+    *,
+    ran: bool,
+    save_confirmed: bool,
+    claim: str | None,
+    pod_uid=ANY_POD,
+    max_save_attempts: int | None = None,
+) -> bool:
+    """The one interpretation of a save-and-release call (``result`` None: the call failed), recorded only
+    under ``claim``. True if recorded.
+
+    - A save that ran and was not confirmed (failed, kept, claim lost, the call failed) is still owed: retried,
+      bounded by ``max_save_attempts`` (then left for an operator).
+    - A Pod gone before an owed save: the release is recorded with the loss (``work_lost``) and no save owed.
+    - Otherwise (a confirmed save, or a release that owed none): the release outcome (``release_outcome``),
+      no save owed, recorded only while none is owed again; nothing released yet stays pending.
+    """
+    stored = _stored_cleanup(ns)
+    guard = {"claim": claim, "pod_uid": pod_uid}
+    gone_unsaved = result is not None and bool(getattr(result, "pod_gone_before_save", False))
+    release = getattr(result, "release", None) if result is not None else None
+    lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
+    if ran and not save_confirmed and not gone_unsaved:
+        attempts = int(stored.get("save_attempts") or 0) + 1
+        record: dict = {"state": "pending", "save_outputs": True, "save_attempts": attempts}
+        if release is not None:
+            # What the release found stays visible (a conflict blocks; nothing is complete while a save is owed).
+            outcome = release_outcome(release, lifecycle)
+            record.update({k: v for k, v in outcome.items() if k in ("pod", "service", "secret", "detail")})
+            if outcome.get("state") == "blocked":
+                record["state"] = "blocked"
+        if record["state"] != "blocked" and max_save_attempts is not None and attempts >= max_save_attempts:
+            record.update(state="blocked", detail=SAVE_ATTEMPTS_EXHAUSTED.format(attempts=attempts))
+        return await record_cleanup(db, ns, record, **guard)
+    if release is None:
+        # Nothing released this time: the release is still owed (and a confirmed save stays confirmed).
+        return await record_cleanup(
+            db, ns, {"state": "pending", "save_outputs": False}, owes_none=claim is not None, **guard
+        )
+    cleanup = release_outcome(release, lifecycle)
+    cleanup["save_outputs"] = False
+    owes_none = claim is not None
+    if ran and not save_confirmed:
+        # The only copy of the owed work went with its Pod; nothing can save it now. Kept visible.
+        logger.warning("Notebook session %s: its pod was gone before its work was saved", ns.id)
+        cleanup["work_lost"] = WORK_LOST
+        owes_none = False
+    home = getattr(result, "home_recovery_prefix", None)
+    if home:
+        # The home was saved beside the user's home (its restore was never confirmed): an operator
+        # reconciles it with the last verified home (docs/operations/notebook-sessions.md).
+        cleanup["home_recovery_prefix"] = home
+    return await record_cleanup(db, ns, cleanup, owes_none=owes_none, **guard)
 
 
 async def _merge_lifecycle_where(db: AsyncSession, ns, patch: dict, condition: str, params: dict | None = None) -> bool:
@@ -820,51 +1052,11 @@ async def _record_adoption(
 
 
 async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetime) -> None:
-    """Release a finished session's resources, verified, and record the outcome."""
-    adapter = get_notebook_adapter()
-    cleanup = ((ns.provider_metadata or {}).get("lifecycle") or {}).get("cleanup") or {}
+    """Settle a finished session's resources through the one interactive path (``terminate_and_save_outputs``:
+    the shared checks, then ``settle``), saving first when a save is owed. A retry, never a new request."""
+    from app.services.notebook_service import NotebookService
 
-    if cleanup.get("save_outputs"):
-        # The shared stop path verifies first, saves what it can, then releases.
-        from app.services.notebook_service import NotebookService
-
-        await NotebookService.terminate_and_save_outputs(db, ns, ran=True, adapter=adapter)
-        return
-
-    verdict = await verify_workload(adapter, ns, now=now)
-    if verdict.kind == "unmanaged":
-        return
-    if verdict.kind != "ok":
-        if verdict.kind == "blocked":
-            await record_cleanup(db, ns, verdict.cleanup or {})
-        return
-    workload = await adopt_in_window(db, adapter, ns, verdict.workload, now=now)
-    if workload is None:
-        await record_cleanup(db, ns, {"state": "pending"})
-        return
-    # Exclusive, like a save: while it is held no save starts on the Pod this release deletes. Claimed on
-    # the real clock (``now`` is the pass's start, which a long pass leaves behind).
-    claim = await claim_release(db, ns)
-    if claim is None:
-        return
-    try:
-        if not await claim_holds(
-            db, ns, claim=claim, read_ref=ns.compute_job_ref, owes_none=True, pod_uid=workload.pod_uid
-        ):
-            logger.info("Notebook session %s: its release-only decision no longer holds; not releasing now", ns.id)
-            return
-        release = await asyncio.wait_for(adapter.release_session_resources(workload), timeout=ITEM_TIMEOUT_SECONDS)
-        outcome = release_outcome(release, (ns.provider_metadata or {}).get("lifecycle") or {}, now)
-        if outcome.get("state") == "blocked":
-            logger.warning(
-                "Notebook session %s: resources under its recorded names belong to something else; "
-                "an operator should review them",
-                ns.id,
-            )
-        # Recorded only under this claim, the Pod acted on, and while no save became owed (else afresh later).
-        await record_cleanup(db, ns, outcome, claim=claim, owes_none=True, pod_uid=workload.pod_uid)
-    finally:
-        await release_save_claim(db, ns, claim)
+    await NotebookService.terminate_and_save_outputs(db, ns, ran=False, adapter=get_notebook_adapter(), fresh=False)
 
 
 async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
@@ -912,10 +1104,12 @@ async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
     )
     # Two queues, so a backlog of never-inspected older sessions never delays a pending retry:
     # pending cleanup, least recently attempted first; then first inspections, oldest first.
+    owed = func.jsonb_extract_path_text(NotebookSession.provider_metadata, "lifecycle", "cleanup", "save_outputs")
     pending = await _ids(
         factory,
         select(NotebookSession.id)
-        .where(*finished_rows, state == "pending")
+        # Pending, or a save still owed whatever state an older record shows (an operator's ``blocked`` stays).
+        .where(*finished_rows, or_(state == "pending", and_(owed == "true", state.is_distinct_from("blocked"))))
         .order_by(_cleanup_updated().asc().nulls_first(), NotebookSession.id)
         .limit(CLEANUP_BATCH),
     )

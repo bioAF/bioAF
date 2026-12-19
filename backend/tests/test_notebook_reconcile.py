@@ -133,8 +133,17 @@ class FakeAdapter(NotebookContract):
         return self.releases.pop(0) if self.releases else _release()
 
     async def terminate_session(self, session_id, **kw):
+        """As the real adapter orders it: a save's files recorded through the caller, the delete authorized by
+        the caller, then the release (``release_session_resources``, scripted)."""
         self.terminated.append(kw)
-        return TerminationResult(release=_release().model_dump())
+        if kw.get("ran") and kw.get("before_release") is not None:
+            await kw["before_release"]([])
+        confirm = kw.get("confirm_release")
+        if confirm is not None and not await confirm():
+            return TerminationResult(release=_release("failed", "failed").model_dump())
+        workload = kw.get("workload")
+        release = await self.release_session_resources(workload) if workload is not None else _release()
+        return TerminationResult(saved=True, release=release.model_dump())
 
 
 async def _pass(factory, adapter, monkeypatch, now=NOW):
@@ -263,7 +272,7 @@ async def test_a_session_that_failed_while_running_saves_its_outputs_before_rele
 
     [call] = adapter.terminated
     assert call["ran"] is True and call["user_id"] == ns.user_id
-    assert adapter.released == []  # terminate released them, after saving
+    assert adapter.released == [ns.id]  # released inside the one terminate call, after its save was recorded
     row = await _row(factory, ns.id)
     assert row.status == "failed"
     assert _cleanup(row)["state"] == "complete"

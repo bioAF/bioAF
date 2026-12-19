@@ -2608,6 +2608,8 @@ class KubernetesNotebookProvider(NotebookProvider):
             "stopped_at": datetime.now(timezone.utc).isoformat(),
             "output_files": [],
             "gcs_output_prefix": "",
+            # Simulated sessions keep no work to save: none was owed (``TerminationResult.saved``).
+            "saved": True,
         }
 
     def _local_get_session_status(self, session_id: str) -> dict:

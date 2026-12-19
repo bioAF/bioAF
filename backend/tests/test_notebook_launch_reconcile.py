@@ -113,9 +113,16 @@ async def test_a_lost_create_reply_for_the_sessions_own_object_is_adopted(adapte
 @pytest.mark.parametrize("kind", ["pod", "service"])
 @pytest.mark.asyncio
 async def test_a_create_that_really_failed_still_fails_the_launch(adapter, kind):
+    """A failed Pod create propagates as is; a failed Service create after the Pod was accepted reports that
+    Pod (``LaunchIncomplete``, its cause kept) and deletes nothing (review of 4aefd563, finding 1)."""
+    from app.adapters.models import LaunchIncomplete
+
     core = LaunchCore(refused={kind})
-    with pytest.raises(TimeoutError):
+    with pytest.raises(LaunchIncomplete if kind == "service" else TimeoutError) as raised:
         await _launch(adapter, core)
+    if kind == "service":
+        assert isinstance(raised.value.__cause__, TimeoutError)
+        assert "bioaf-notebook-42" in core.pods
     assert "bioaf-notebook-svc-42" not in core.services or kind != "service"
 
 
@@ -180,12 +187,14 @@ async def test_a_failed_launch_never_deletes_another_sessions_secret_by_name(ada
 
 
 @pytest.mark.asyncio
-async def test_a_failed_launch_removes_its_own_secret_under_its_uid(adapter):
+async def test_a_failed_launch_leaves_its_secret_to_the_shared_cleanup(adapter):
+    """Review of 4aefd563 (finding 1): the launch no longer deletes what it created; the periodic, claimed
+    cleanup releases the labelled Secret with the session's workload (``release_workload`` above)."""
     core = LaunchCore(refused={"pod"})
     with pytest.raises(TimeoutError):
         await _launch(adapter, core)
-    assert SECRET not in core.secrets
-    assert ("delete", SECRET, f"secret-uid-{SECRET}") in core.secret_calls
+    assert SECRET in core.secrets
+    assert not [c for c in core.secret_calls if c[0] == "delete"]
 
 
 def _foreign_secret():

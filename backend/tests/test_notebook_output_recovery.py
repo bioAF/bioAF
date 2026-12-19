@@ -278,10 +278,13 @@ async def test_a_lost_release_reply_after_a_confirmed_save_never_saves_again(ses
         row = await db.get(NotebookSession, sid)
         assert row is not None
         lifecycle = (row.provider_metadata or {})["lifecycle"]
-    # The save was confirmed (its inventory is durable): what is owed now is only the release.
+    # The save was confirmed (its inventory recorded, then registered): what is owed now is only the release.
     assert lifecycle["cleanup"]["state"] == "pending"
     assert lifecycle["cleanup"]["save_outputs"] is False
-    assert lifecycle["outputs_pending"]["files"] == files
+    async with factory() as db:
+        registered = (await db.execute(select(File.id).where(File.source_notebook_session_id == sid))).all()
+    assert len(registered) == len(files)
+    assert len(adapter.terminate_calls) == 1  # saved once
 
 
 # -- fourth review --------------------------------------------------------------------------------
@@ -419,10 +422,12 @@ async def test_a_second_stop_during_a_crashed_stops_claim_registers_nothing_earl
         with pytest.raises(_Crash):
             await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=_CrashAfterRecording(files))
     await session.rollback()
-    async with factory() as db:  # the second Stop: the crashed worker's claim still holds
+    async with factory() as db:  # the second Stop (a new request): the crashed worker's claim still holds
         row = await db.get(NotebookSession, sid)
         assert row is not None
-        await NotebookService.terminate_and_save_outputs(db, row, ran=True, adapter=_ConfirmedAdapter(files))
+        await NotebookService.terminate_and_save_outputs(
+            db, row, ran=True, adapter=_ConfirmedAdapter(files), fresh=True
+        )
         row.status = "stopped"
         await db.commit()
     with patch("app.adapters.registry.get_storage_adapter", return_value=store):

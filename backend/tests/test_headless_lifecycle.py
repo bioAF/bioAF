@@ -1761,7 +1761,7 @@ async def test_a_displaced_headless_claimant_deletes_nothing_and_never_clears_th
         assert deleted == []
     assert lifecycle["cleanup"]["save_outputs"] is True
     assert lifecycle["cleanup"].get("state") != "complete"
-    assert result is None or result.saved is False
+    assert result is None or result.save_owed  # the newer claimant's save stands over this attempt
 
 
 @pytest.mark.asyncio
@@ -1909,3 +1909,152 @@ async def test_a_stale_poller_never_overwrites_another_workers_completed_result(
             await NotebookExecutionService.poll_execution(db, row)
         await db.commit()
     assert (await _stored(db_engine, sid)).status == "completed"
+
+
+# -- review of 4aefd563 (findings 3 and 5): headless runs settle through the shared orchestration ---------
+
+
+class _SaveInterrupted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("ending", ["failed", "idle stop"])
+@pytest.mark.asyncio
+async def test_real_adapter_an_interrupted_headless_save_is_recovered_once_its_claim_expires(
+    session, admin_user, monkeypatch, k8s, db_engine, ending
+):
+    """The first save command is interrupted (the worker dies). The claim carries the complete recovery
+    obligation, so once it expires a recovery pass finds the run, saves and releases its Pod."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+    from tests.test_notebook_terminate_safety import _ago, _set_claim, _storage
+
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    sid = cs.id
+    cs.compute_job_ref = f"bioaf-notebook-{sid}"
+    cs.status = "running"
+    cs.provider_metadata = {
+        "pod_name": cs.compute_job_ref,
+        "lifecycle": {"launch": "accepted", "cluster_instance": "instance-a", "pod_uid": "pod-uid-1"},
+    }
+    await session.commit()
+    core = FakeCore(pods=[_executed_pod(sid, admin_user.id, admin_user.organization_id)])
+    core.delete_is_immediate = True
+    _on_instance(k8s, "instance-a")
+    log, stream = _real(k8s, core)
+
+    def interrupted(fn, **kw):
+        raise _SaveInterrupted()
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=k8s),
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=interrupted),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+    ):
+        async with factory() as db:
+            run = await db.get(ComputeSession, sid)
+            with pytest.raises(_SaveInterrupted):
+                if ending == "failed":
+                    await NotebookExecutionService._fail(db, run, "boom", ran=True)
+                else:
+                    await NotebookExecutionService.stop_idle(db, run)
+    await _set_claim(factory, sid, at=_ago(46))  # the dead worker's claim expires
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=k8s),
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+    ):
+        for _ in range(2):
+            await NotebookExecutionService.reconcile_pending(factory)
+    assert any(line.startswith("exec") for line in log), log
+    assert f"bioaf-notebook-{sid}" not in core.pods
+    async with factory() as db:
+        assert nes._lifecycle(await db.get(ComputeSession, sid))["cleanup"]["state"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_an_overlapping_poller_never_completes_a_run_while_its_save_is_owed(
+    session, admin_user, monkeypatch, db_engine
+):
+    """Poller B arrives while poller A saves: B retries the same ending (records nothing, completes nothing);
+    A completes the run once its save is confirmed."""
+    from tests.test_notebook_terminate_safety import _gone
+
+    cs = await _bound_run(session, admin_user, monkeypatch, status="running")
+    sid = cs.id
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    adapter.get_session_status = AsyncMock(return_value=SessionStatus(session_id="s", status=ServiceState.STOPPED))
+    calls: list = []
+    seen_by_b: list = []
+
+    async def terminate_session(session_id, **kw):
+        calls.append(kw["ran"])
+        if len(calls) == 1:
+            async with factory() as other:  # poller B, while A's save runs
+                run = await other.get(ComputeSession, sid)
+                await NotebookExecutionService.poll_execution(other, run)
+                await other.commit()
+                seen_by_b.append((run.status, dict(nes._lifecycle(run).get("cleanup") or {})))
+        await kw["before_release"]([])
+        assert await kw["confirm_release"]()
+        return TerminationResult(saved=True, release=_gone())
+
+    adapter.terminate_session = terminate_session
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=adapter),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+    ):
+        async with factory() as db:
+            await NotebookExecutionService.poll_execution(db, await db.get(ComputeSession, sid))
+            await db.commit()
+    assert calls == [True]  # B ran no second save
+    assert seen_by_b and seen_by_b[0][0] != "completed"
+    assert "save_again" not in seen_by_b[0][1]
+    stored = await _stored(db_engine, sid)
+    assert stored.status == "completed"
+    assert nes._lifecycle(stored)["cleanup"].get("save_outputs") is not True
+
+
+@pytest.mark.asyncio
+async def test_a_headless_save_confirmed_near_claim_expiry_stays_confirmed(session, admin_user, monkeypatch, db_engine):
+    from tests.test_notebook_terminate_safety import _ago, _saving_terminate, _set_claim
+
+    cs = await _bound_run(session, admin_user, monkeypatch)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    deleted: list = []
+
+    async def aged():
+        await _set_claim(factory, cs.id, at=_ago(40))  # past the delete margin after the save was recorded
+
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    adapter.terminate_session = _saving_terminate(deleted, between=aged)
+    settled, lifecycle = await _headless_terminate(db_engine, cs.id, adapter)
+    assert deleted == []
+    assert settled.save_confirmed and not settled.save_owed
+    assert lifecycle["cleanup"]["save_outputs"] is False and lifecycle["cleanup"]["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_runs_confirmed_save_is_never_repeated(session, admin_user, monkeypatch, db_engine):
+    """A run whose save was confirmed (another worker, then a crash before its status) errors on the next
+    poll: it is released, never saved again."""
+    cs = await _bound_run(session, admin_user, monkeypatch, status="running")
+    sid = cs.id
+    await _another_worker(db_engine, sid, lifecycle={"cleanup": {"state": "pending", "save_outputs": False}})
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    adapter.get_session_status = AsyncMock(
+        return_value=SessionStatus(session_id="s", status=ServiceState.ERROR, failure_message="boom")
+    )
+    adapter.terminate_session = AsyncMock(return_value=TerminationResult(release=None))
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=adapter),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+    ):
+        async with async_sessionmaker(db_engine, expire_on_commit=False)() as db:
+            await NotebookExecutionService.poll_execution(db, await db.get(ComputeSession, sid))
+            await db.commit()
+    assert adapter.terminate_session.await_args.kwargs["ran"] is False
+    assert (await _stored(db_engine, sid)).status == "failed"

@@ -94,8 +94,9 @@ class SessionMonitorService:
                 return
         else:
             # The same save, registration and release as Stop (never a bare terminate).
+            # A new save request (an idle stop), not a retry of existing work.
             await NotebookService.terminate_and_save_outputs(
-                session, ns, ran=True, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)
+                session, ns, ran=True, adapter=get_notebook_adapter(), session_id_arg=str(ns.id), fresh=True
             )
 
             now = datetime.now(timezone.utc)

@@ -166,7 +166,7 @@ async def test_a_pod_gone_before_its_owed_save_is_reported_not_counted_as_saved(
 async def test_the_record_keeps_the_loss_visible(session, admin_user):
     from app.adapters.models import ServiceState, TerminationResult
     from app.models.notebook_session import NotebookSession
-    from app.services.notebook_service import record_release
+    from app.services.notebook_lifecycle import record_outcome
 
     ns = NotebookSession(
         user_id=admin_user.id,
@@ -188,7 +188,8 @@ async def test_the_record_keeps_the_loss_visible(session, admin_user):
         saved=True,
         pod_gone_before_save=True,
     )
-    await record_release(session, ns, result)
+    # The one interpretation: an owed save whose Pod was gone before it ran (no confirmed save, no claim).
+    await record_outcome(session, ns, result, ran=True, save_confirmed=False, claim=None)
     await session.commit()
     cleanup = (ns.provider_metadata or {})["lifecycle"]["cleanup"]
     assert cleanup["state"] == "complete"

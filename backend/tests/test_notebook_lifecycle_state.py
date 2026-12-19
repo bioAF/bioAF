@@ -290,7 +290,13 @@ class _Adapter(NotebookContract):
         )
 
     async def terminate_session(self, session_id, **kwargs):
-        return TerminationResult(release=self.release)
+        # As the real adapter orders it: a save's files recorded through the caller, the delete authorized.
+        if kwargs.get("ran") and kwargs.get("before_release") is not None:
+            await kwargs["before_release"]([])
+        confirm = kwargs.get("confirm_release")
+        if confirm is not None and not await confirm():
+            return TerminationResult(release=_release("failed", "failed"))
+        return TerminationResult(saved=True, release=self.release)
 
 
 async def _launch(session, admin_user, adapter, monkeypatch):
