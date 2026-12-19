@@ -20,6 +20,11 @@
   that arrives once the Pod's deletion has started is not saved again: the confirmed save is the last.
 - Keep a session's Pod when its launch fails after the Pod was created: bioAF records the Pod and its
   cleanup saves any owed work before releasing it, instead of the launch deleting it.
+- Record a session's home destination and input files when it is reserved, so a session whose launch
+  reply was lost still saves its home and keeps its inputs.
+- Show a session as stopped as soon as Stop (or an idle stop) is accepted; its save and release follow,
+  and are finished by the periodic cleanup if the server restarts meanwhile.
+- Keep the recovered-home location and any lost-work note on a session through every later cleanup.
 - Run one save or cleanup of a session at a time. After a crash, a session's cleanup waits for the
   dead worker's claim to expire (45 minutes) before it releases the Pod.
 - Skip a manual sync (reported as not attempted) until bioAF has confirmed the session's Pod.
@@ -49,8 +54,11 @@
 - Publish a viewer's address only from the Service bioAF verified for that viewer.
 - Stage a viewer's runner identity and key from the same cluster its viewer is created on.
 - Reconnect to the cluster when its AWS region or Google credentials change, use a changed notebook
-  runner setting on the next launch, and update the stored Google key in the notebook namespace after
-  it is rotated.
+  runner setting on the next launch, and update the stored Google key in the notebook and viewer
+  namespaces after it is rotated (never back to an older key).
+- Stage the stored Google key for notebook and viewer Pods only when the deployment uses key
+  credentials, and refuse to start one when a Secret under bioAF's key Secret name belongs to
+  something else.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
