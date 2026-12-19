@@ -16,7 +16,10 @@
 - Save a session that is stopped during a manual sync once the sync finishes, instead of releasing
   it unsaved, and never save a stopped session twice when only its release needs retrying.
 - Save a session again when a second Stop or idle stop arrives while its first save is still running,
-  so changes made after that save started are not lost. Its Pod is kept until the later save.
+  so changes made after that save started are not lost. Its Pod is kept until the later save. A Stop
+  that arrives once the Pod's deletion has started is not saved again: the confirmed save is the last.
+- Keep a session's Pod when its launch fails after the Pod was created: bioAF records the Pod and its
+  cleanup saves any owed work before releasing it, instead of the launch deleting it.
 - Run one save or cleanup of a session at a time. After a crash, a session's cleanup waits for the
   dead worker's claim to expire (45 minutes) before it releases the Pod.
 - Skip a manual sync (reported as not attempted) until bioAF has confirmed the session's Pod.
@@ -33,7 +36,8 @@
   session, never touch the user's interactive home, and release its Pod on every ending, including
   an idle stop and recovery after a crash.
 - Keep a run's completed or stopped result when a delayed launch error or a slower worker arrives
-  afterwards.
+  afterwards, never save a run twice once its results were saved, and finish runs whose save was
+  interrupted by a crash once the interrupted worker's claim expires.
 
 ### cellxgene
 
@@ -44,6 +48,9 @@
   plan deletes, and refuses the teardown if that cluster cannot be confirmed.
 - Publish a viewer's address only from the Service bioAF verified for that viewer.
 - Stage a viewer's runner identity and key from the same cluster its viewer is created on.
+- Reconnect to the cluster when its AWS region or Google credentials change, use a changed notebook
+  runner setting on the next launch, and update the stored Google key in the notebook namespace after
+  it is rotated.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
