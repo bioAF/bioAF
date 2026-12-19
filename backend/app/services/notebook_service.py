@@ -366,58 +366,40 @@ class NotebookService:
         )
         if settled.output_prefix:
             notebook_session.gcs_output_prefix = settled.output_prefix
-        # Only a confirmed save is registered, and only while no later save is owed (that save replaces it).
-        if settled.save_confirmed and settled.files and not settled.save_owed:
-            await NotebookService.finish_outputs(
-                session, notebook_session, settled.files, working_bucket=working_bucket
-            )
+        # The recorded inventory, through its one owner (never files this worker holds).
+        if settled.save_confirmed:
+            await NotebookService.finish_outputs(session, notebook_session)
         if settled.result is None:
             return TerminationResult()
         # ``saved`` as this attempt settled it: confirmed under its claim, with no later save owed.
         return settled.result.model_copy(update={"saved": settled.save_confirmed and not settled.save_owed})
 
     @staticmethod
-    async def record_outputs_pending(
-        session: AsyncSession, notebook_session: NotebookSession, output_files: list[dict], *, working_bucket: str
-    ) -> None:
-        """Record a confirmed save's files (``lifecycle.outputs_pending``) in the caller's transaction."""
-        from app.adapters.session_status import transition_in
+    async def finish_outputs(session: AsyncSession, notebook_session: NotebookSession, *_legacy, **_legacy_kw) -> bool:
+        """Register the session's recorded output inventory (ADR-040) and move it to the results store: the one
+        registration owner (Stop, recovery, headless endings and their recovery).
 
-        await session.flush()
-
-        pending = {
-            "files": output_files,
-            "working_bucket": working_bucket,
-            "at": datetime.now(timezone.utc).isoformat(),
-        }
-        await transition_in(
-            session,
-            organization_id=notebook_session.organization_id,
-            session_id=notebook_session.id,
-            expected_statuses=None,
-            expected_job_ref=notebook_session.compute_job_ref,
-            lifecycle={"outputs_pending": pending},
-        )
-        await session.refresh(notebook_session, ["provider_metadata"])
-
-    @staticmethod
-    async def finish_outputs(
-        session: AsyncSession, notebook_session: NotebookSession, output_files: list[dict], *, working_bucket: str
-    ) -> bool:
-        """Register a saved session's outputs (ADR-040) and move them to the results store.
-
-        The saved files are recorded first (``lifecycle.outputs_pending``, in the caller's transaction,
-        with the release that may already have removed the Pod), so a failure, or a crash, leaves any
-        worker able to finish without the Pod (``notebook_lifecycle`` retries it). Registration is by
-        exact path, so a retry never duplicates; a partial move keeps the working prefix and the pending
-        record until every File has moved. Returns True once nothing is left to do.
+        Only what is recorded is processed (``lifecycle.outputs_pending``, written with a confirmed save by
+        ``notebook_lifecycle.record_confirmed_save``), never files a caller holds: a displaced worker finishes
+        the winner's inventory, not its own. Nothing is registered while a later save is owed (that save
+        replaces the inventory). Registration is by exact path, so a retry never duplicates; a partial move
+        keeps the inventory for a retry. The inventory is cleared only if it is still the one processed (its
+        ``id``). Returns True once nothing is left to do.
         """
-        from app.adapters.session_status import transition_in
+        from sqlalchemy import text
+
         from app.services.session_output_service import SessionOutputService
 
-        await NotebookService.record_outputs_pending(
-            session, notebook_session, output_files, working_bucket=working_bucket
-        )
+        await session.flush()
+        await session.refresh(notebook_session, ["provider_metadata"])
+        lifecycle = dict((notebook_session.provider_metadata or {}).get("lifecycle") or {})
+        pending = lifecycle.get("outputs_pending")
+        if not isinstance(pending, dict):
+            return True
+        if (lifecycle.get("cleanup") or {}).get("save_outputs") is True:
+            return False  # a later save is owed: it replaces this inventory, which is then registered
+        output_files = list(pending.get("files") or [])
+        working_bucket = pending.get("working_bucket") or ""
         try:
             async with session.begin_nested():
                 await SessionOutputService.register_outputs(
@@ -454,13 +436,20 @@ class NotebookService:
                     return False
                 notebook_session.gcs_output_prefix = final_prefix
         await session.flush()
-        await transition_in(
-            session,
-            organization_id=notebook_session.organization_id,
-            session_id=notebook_session.id,
-            expected_statuses=None,
-            expected_job_ref=notebook_session.compute_job_ref,
-            lifecycle={"outputs_pending": None},
+        # Cleared only while it is still the inventory processed here (a newer save's inventory stands).
+        await session.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                "'{lifecycle,outputs_pending}', 'null'::jsonb) WHERE id = :id AND organization_id = :org "
+                "AND provider_metadata #>> '{lifecycle,outputs_pending,id}' IS NOT DISTINCT FROM CAST(:inventory AS text) "
+                "AND provider_metadata #>> '{lifecycle,outputs_pending,at}' IS NOT DISTINCT FROM CAST(:at AS text)"
+            ),
+            {
+                "id": notebook_session.id,
+                "org": notebook_session.organization_id,
+                "inventory": pending.get("id"),
+                "at": pending.get("at"),
+            },
         )
         await session.refresh(notebook_session, ["provider_metadata"])
         return True

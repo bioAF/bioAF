@@ -255,19 +255,17 @@ class NotebookExecutionService:
         if cs.status in ("completed", "failed", "stopped"):
             return cs
 
-        pending_outputs = _lifecycle(cs).get("outputs_pending")
-        owed = (_lifecycle(cs).get("cleanup") or {}).get("save_outputs") is True
-        if isinstance(pending_outputs, dict) and not owed:
-            # The results were saved and the Pod may be gone: finish registration and the move from the
-            # record, never from the Pod (whose absence would otherwise read as lost work).
-            files = list(pending_outputs.get("files") or [])
-            if await NotebookExecutionService._finish_outputs(
-                session, cs, files, pending_outputs.get("working_bucket") or ""
-            ):
+        if isinstance(_lifecycle(cs).get("outputs_pending"), dict):
+            # Results were recorded and the Pod may be gone: finish from the record through its one owner,
+            # never from the Pod (whose absence would otherwise read as lost work); the run completes once
+            # they are registered.
+            from app.services.notebook_lifecycle import work_remains
+            from app.services.notebook_service import NotebookService
+
+            if await NotebookService.finish_outputs(session, cs):
                 await _transition(session, cs, "completed")
-            if (_lifecycle(cs).get("cleanup") or {}).get("state") != "complete":
-                # The save was confirmed, but the release may never have run (a crash between recording
-                # the files and deleting the Pod): release now, without saving again.
+            if work_remains(_lifecycle(cs)):
+                # A release (or a save, if one is owed) that never ran: decided by the claim, from the row.
                 await NotebookExecutionService._terminate(session, cs, ran=False)
             return cs
 
@@ -419,17 +417,13 @@ class NotebookExecutionService:
             return False
         await session.commit()  # durable before any remote work
         settled = await NotebookExecutionService._terminate(session, cs, ran=True)
-        if settled is None or not settled.save_confirmed or settled.save_owed:
+        if settled is None or not settled.save_confirmed:
             return True
-        files = settled.files
         if settled.output_prefix:
             cs.gcs_output_prefix = settled.output_prefix
-        if files:
-            from app.services.notebook_service import NotebookService
+        from app.services.notebook_service import NotebookService
 
-            await NotebookService.finish_outputs(
-                session, cs, files, working_bucket=await NotebookExecutionService._working_bucket(session)
-            )
+        await NotebookService.finish_outputs(session, cs)  # the recorded inventory, through its one owner
         return True
 
     @staticmethod
@@ -504,18 +498,6 @@ class NotebookExecutionService:
             managed=managed,
             max_save_attempts=MAX_SAVE_ATTEMPTS,
         )
-
-    @staticmethod
-    async def _finish_outputs(
-        session: AsyncSession, cs: ComputeSession, files: list[dict], working_bucket: str
-    ) -> bool:
-        """Register and move the run's saved results through the same owner as interactive Stop."""
-        from app.services.notebook_service import NotebookService
-
-        done = await NotebookService.finish_outputs(session, cs, files, working_bucket=working_bucket)
-        if not done:
-            await _transition(session, cs, "running")
-        return done
 
     @staticmethod
     async def reconcile_pending(session_factory, *, limit: int = 20) -> int:
@@ -608,20 +590,13 @@ class NotebookExecutionService:
                             await NotebookExecutionService._watch_late_launch(db, cs, get_notebook_adapter())
                             await db.commit()
                             continue
-                        pending_outputs = _lifecycle(cs).get("outputs_pending")
-                        owed = (_lifecycle(cs).get("cleanup") or {}).get("save_outputs") is True
-                        if isinstance(pending_outputs, dict) and cs.status != "failed" and not owed:
-                            # A finished run's confirmed results not yet registered or moved (an idle stop):
-                            # finished from the record; the run's status stands. A failed run's files are
-                            # never registered.
+                        if cs.status != "failed":
+                            # A finished run's recorded results not yet registered or moved (an idle stop),
+                            # through their one owner; the run's status stands. A failed run's files are never
+                            # registered (headless registration eligibility).
                             from app.services.notebook_service import NotebookService
 
-                            await NotebookService.finish_outputs(
-                                db,
-                                cs,
-                                list(pending_outputs.get("files") or []),
-                                working_bucket=pending_outputs.get("working_bucket") or "",
-                            )
+                            await NotebookService.finish_outputs(db, cs)
                         from app.services.notebook_lifecycle import work_remains
 
                         if work_remains(_lifecycle(cs)):
@@ -641,7 +616,6 @@ class NotebookExecutionService:
     @staticmethod
     async def _finalize_success(session: AsyncSession, cs: ComputeSession) -> None:
         """The run's notebook finished: save, register and complete it, from the shared ``Settlement``."""
-        working_bucket = await NotebookExecutionService._working_bucket(session)
         settled = await NotebookExecutionService._terminate(session, cs, ran=True)
         if settled is not None and settled.work_lost:
             # Finished, but its results went with the Pod: a failure, so the caller's fallback applies.
@@ -665,9 +639,9 @@ class NotebookExecutionService:
             return
         if settled.output_prefix:
             cs.gcs_output_prefix = settled.output_prefix
-        if settled.files and not await NotebookExecutionService._finish_outputs(
-            session, cs, settled.files, working_bucket
-        ):
+        from app.services.notebook_service import NotebookService
+
+        if not await NotebookService.finish_outputs(session, cs):
             return  # registered and moved later from the record (still running until then)
         await _transition(session, cs, "completed")
 

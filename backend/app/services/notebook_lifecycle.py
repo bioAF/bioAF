@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, func, or_, select
@@ -634,7 +635,13 @@ async def record_confirmed_save(
         # finishes cannot lose it), and kept by every later cleanup write (``EVIDENCE_KEYS``).
         lifecycle["cleanup"]["home_recovery_prefix"] = home_recovery_prefix
     if register:
-        lifecycle["outputs_pending"] = {"files": files, "working_bucket": working_bucket, "at": now.isoformat()}
+        # ``id`` names this inventory: registration clears only the inventory it processed.
+        lifecycle["outputs_pending"] = {
+            "id": uuid.uuid4().hex,
+            "files": files,
+            "working_bucket": working_bucket,
+            "at": now.isoformat(),
+        }
     await db.flush()
     guards: dict = {}
     if claim is not None:
@@ -776,7 +783,8 @@ class Settlement:
     """What one save-and-release attempt did (``settle``), read from the record it left.
 
     ``acted``: this worker held the claim and called the backend. ``save_confirmed``: a save was confirmed and
-    recorded under this worker's claim, ``files`` its inventory. ``save_owed``: a save is owed after the call
+    recorded under this worker's claim (its inventory is in the record; registration reads only that, through
+    ``NotebookService.finish_outputs``). ``save_owed``: a save is owed after the call
     (the stored record). ``work_lost``: the Pod was gone before an owed save. ``release_complete``: everything
     is released (stored ``state: complete``). Callers decide registration, statuses and deadlines from it.
     """
@@ -784,7 +792,6 @@ class Settlement:
     acted: bool = False
     result: object | None = None
     save_confirmed: bool = False
-    files: list = field(default_factory=list)
     save_owed: bool = False
     work_lost: bool = False
     release_complete: bool = False
@@ -884,12 +891,14 @@ async def settle(
             logger.warning("Notebook session %s was not released now (error_type=%s)", ns.id, type(exc).__name__)
         reported_saved = getattr(result, "saved", False) and not getattr(result, "pod_gone_before_save", False)
         if not confirmed and not managed and result is not None and reported_saved:
-            # A backend that manages no workloads reports its save itself (no claim, no recorded callback).
-            confirmed.append(
+            # A backend that manages no workloads reports its save itself (no claim, no callback): recorded
+            # through the same confirmed-save record, so registration reads it like any other.
+            await record_saved(
                 [
                     {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
                     for o in getattr(result, "output_files", None) or []
-                ]
+                ],
+                getattr(result, "home_recovery_prefix", None),
             )
         await record_outcome(
             db,
@@ -910,7 +919,6 @@ async def settle(
         acted=True,
         result=result,
         save_confirmed=bool(confirmed),
-        files=confirmed[-1] if confirmed else [],
         work_lost=bool(cleanup.get("work_lost")) and ran and not confirmed,
         output_prefix=(getattr(result, "output_prefix", "") or "") if result is not None else "",
     )
@@ -1239,17 +1247,12 @@ async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
                     select(NotebookSession.id).where(NotebookSession.id == session_id).with_for_update(skip_locked=True)
                 )
                 ns = await _load(db, session_id) if held is not None else None
-                lifecycle = ((ns.provider_metadata or {}).get("lifecycle") or {}) if ns else {}
-                pending = lifecycle.get("outputs_pending")
-                # Only once no further save is owed: a save still owed (a Stop that died, or one waiting on a
-                # crashed worker's claim) replaces this record with what it saves, which is then registered.
-                owed = (lifecycle.get("cleanup") or {}).get("save_outputs") is True
-                if ns is not None and ns.status in FINISHED and isinstance(pending, dict) and not owed:
+                # Only a finished session's (one still running keeps working; its next save replaces the
+                # inventory). Whether the recorded inventory may be registered now is the owner's decision.
+                if ns is not None and ns.status in FINISHED:
                     from app.services.notebook_service import NotebookService
 
-                    await NotebookService.finish_outputs(
-                        db, ns, list(pending.get("files") or []), working_bucket=pending.get("working_bucket") or ""
-                    )
+                    await NotebookService.finish_outputs(db, ns)
                     await db.commit()
                     counts["cleaned"] += 1
         except Exception:

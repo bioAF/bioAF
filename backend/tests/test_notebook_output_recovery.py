@@ -52,6 +52,14 @@ async def _world(session, admin_user):
     return ns, store, files
 
 
+async def _recorded_then_finished(session, ns, files, *, working_bucket):
+    """A confirmed save's inventory as the shared record writes it, then its one registration owner."""
+    from app.services.notebook_lifecycle import record_confirmed_save
+
+    await record_confirmed_save(session, ns, files, claim=None, working_bucket=working_bucket, register=True)
+    return await NotebookService.finish_outputs(session, ns)
+
+
 async def _pending(factory, sid):
     async with factory() as db:
         row = await db.get(NotebookSession, sid)
@@ -76,7 +84,7 @@ async def test_a_failed_registration_is_finished_later_without_the_pod(session, 
         patch("app.adapters.registry.get_storage_adapter", return_value=store),
         patch.object(SessionOutputService, "register_outputs", AsyncMock(side_effect=RuntimeError("db hiccup"))),
     ):
-        assert await NotebookService.finish_outputs(session, ns, files, working_bucket=WORK) is False
+        assert await _recorded_then_finished(session, ns, files, working_bucket=WORK) is False
     await session.commit()
     pending, _ = await _pending(factory, sid)
     assert [f["gcs_uri"] for f in pending["files"]] == [f["gcs_uri"] for f in files]
@@ -105,7 +113,7 @@ async def test_a_partial_move_keeps_the_working_prefix_until_every_file_has_move
     ns.gcs_output_prefix = f"gs://{WORK}/sessions/{sid}/outputs/"
     store.fail("copy_create_only", times=1, exc=RuntimeError("results store unavailable"))
     with patch("app.adapters.registry.get_storage_adapter", return_value=store):
-        assert await NotebookService.finish_outputs(session, ns, files, working_bucket=WORK) is False
+        assert await _recorded_then_finished(session, ns, files, working_bucket=WORK) is False
         await session.commit()
         pending, prefix = await _pending(factory, sid)
         assert pending is not None and prefix == f"gs://{WORK}/sessions/{sid}/outputs/"
@@ -394,7 +402,7 @@ async def test_output_recovery_rotates_past_sessions_that_keep_failing(session, 
         ids.append(ns.id)
     attempted: list[int] = []
 
-    async def finish(db, ns, files, *, working_bucket):
+    async def finish(db, ns, *_a, **_k):
         attempted.append(ns.id)
         return False  # keeps failing
 
@@ -501,7 +509,7 @@ async def test_a_locked_session_never_blocks_output_recovery_of_the_others(sessi
         ids.append(row.id)
     attempted: list[int] = []
 
-    async def finish(db, ns, files, *, working_bucket):
+    async def finish(db, ns, *_a, **_k):
         attempted.append(ns.id)
         return False
 

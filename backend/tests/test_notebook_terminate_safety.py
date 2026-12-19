@@ -1626,3 +1626,44 @@ async def test_a_delayed_recovery_worker_decides_from_the_current_record(session
             await delayed_db.commit()
     cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
     assert cleanup["state"] == "complete" and "work_lost" not in cleanup and cleanup.get("save_outputs") is not True
+
+
+# -- review of 6c12d335 (finding 3): registration processes only the persisted inventory -----------------
+
+
+@pytest.mark.asyncio
+async def test_a_displaced_worker_never_registers_its_files_over_the_winners_inventory(
+    session, admin_user, factory, working_bucket
+):
+    """Worker A recorded its save, was displaced, and a newer worker recorded its own confirmed inventory.
+    A's registration processes what is recorded (the winner's) and never its local files, and clears only that
+    inventory."""
+    from sqlalchemy import select
+
+    from app.models.file import File
+    from app.models.notebook_session import NotebookSession
+    from app.services.notebook_lifecycle import record_confirmed_save
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+
+    async def a_newer_worker_saves():
+        token = await _take_over(factory, ns.id)
+        async with factory() as db:
+            row = await db.get(NotebookSession, ns.id)
+            winner = [{"filename": "winner.csv", "gcs_uri": "s3://bioaf-working/winner.csv", "size_bytes": 2}]
+            await record_confirmed_save(db, row, winner, claim=token, working_bucket="bioaf-working", register=True)
+
+    adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, between=a_newer_worker_saves))
+    await _stop(factory, ns.id, adapter)
+    async with factory() as db:
+        names = (
+            (await db.execute(select(File.filename).where(File.source_notebook_session_id == ns.id))).scalars().all()
+        )
+    assert "a.csv" not in names
+    assert names.count("winner.csv") <= 1
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    pending = lifecycle.get("outputs_pending")
+    assert pending is None or [f["filename"] for f in pending["files"]] == ["winner.csv"]
+    assert deleted == []
