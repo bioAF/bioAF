@@ -134,7 +134,14 @@ recorded is not this session's, whatever its labels. A late Pod whose notebook h
 alone until it starts or the run deadline; then a save is attempted (never released unsaved), a save
 that fails `5` times (`cleanup.save_attempts`) leaves the run `blocked` with its Pod kept, a finished run
 in that state is failed, and nothing acts on a `blocked` run automatically again. A confirmed save
-(`cleanup.save_outputs: false`, committed with the saved files) is never repeated. Polls and idle stops decide from the locked row,
+(`cleanup.save_outputs: false`, committed with the saved files) is never repeated. Objects adopted inside a launch
+window have their UIDs recorded before anything acts on them, so every retry is pinned to them; a Stop
+that finds nothing while the window is open leaves cleanup pending. A launch's identity (instance, Pod
+and Service UIDs) is recorded even when readiness or a Stop moved the session first. A Service's address
+is accepted only from the Service with the recorded UID. The Jupyter access Secret (its UID is never
+recorded) is released by its labels, unless it names an owner other than the recorded Pod. A Stop, idle
+stop or timeout that is blocked for want of identity still records the owed save, so the cleanup that
+follows the upgrade step saves before it deletes. Polls and idle stops decide from the locked row,
 so a run another worker already finished is never changed or terminated again, and the idle monitor
 announces a stop only when one happened. A headless run past the idle
 timeout is stopped through its own path (its organization, cluster instance and Pod UID), saved,
@@ -173,7 +180,9 @@ docker compose exec backend python -m app.cli.bind_notebook_identity --confirm-c
 The first command only reports. Confirm only if the compute cluster was not replaced (destroyed and
 recreated under the same name) since those sessions started: each record's current instance, and the
 UIDs of the objects under its names that carry its identity, are then recorded
-(`lifecycle.identity_bound`). A record whose names hold something that is not its own, or that could
+(`lifecycle.identity_bound`). A UID already recorded must match; the binding is written only while the
+record still has no instance (a record bound or launched meanwhile reports `changed`), and a cleanup
+blocked only for want of identity is reopened as stored at that moment. A record whose names hold something that is not its own, or that could
 not be read, is not bound and stays `blocked`: inspect it (`kubectl get pod,svc -n bioaf-notebooks -l
 bioaf.io/session=<id> --show-labels`) and remove its resources by hand if they are its own. Until the
 step runs, Stop of an older session marks it stopped without saving or deleting anything; running the
