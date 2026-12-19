@@ -52,7 +52,8 @@ def _trial(filename: str) -> str | None:
 # serial and as two concurrent invocations; the step-05 credential and identity files likewise, 2026-12-12;
 # the cluster configuration files, 2026-12-13; the cluster observation files, 2026-12-13; the pipeline
 # diagnostics files, 2026-12-14, parallel, shuffled, serial and two concurrent invocations; the step 10
-# notebook and cellxgene lifecycle files, 2026-12-17, likewise).
+# notebook and cellxgene lifecycle files, 2026-12-17, likewise; the key-staging and idle-save files, which
+# took a second connection in the step 10 review rounds, 2026-12-19, parallel and serial).
 # test_terraform_lock_providers.py is classified
 # single_connection but its recovery path opens its own sessions, so it takes committed reset.
 MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
@@ -226,6 +227,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_internal_schema_pilot_responses.py",
         "test_k8s_request_timeouts.py",
         "test_k8s_service_read_trust.py",
+        "test_key_secret_staging.py",
         "test_keyring_recovery.py",
         "test_lab_document_uploads.py",
         "test_lab_documents_api.py",
@@ -274,15 +276,16 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_notebook_file_mounting.py",
         "test_notebook_gateway.py",
         "test_notebook_gateway_jupyter.py",
+        "test_notebook_idle_save.py",
         "test_notebook_launch_readiness.py",
         "test_notebook_launch_routes.py",
         "test_notebook_lifecycle_review.py",
         "test_notebook_lifecycle_state.py",
         "test_notebook_live_pod_uid.py",
         "test_notebook_manual_sync.py",
-        "test_notebook_output_recovery.py",
         "test_notebook_output_discovery.py",
         "test_notebook_output_provenance.py",
+        "test_notebook_output_recovery.py",
         "test_notebook_protected_launch.py",
         "test_notebook_readiness_ownership.py",
         "test_notebook_reconcile.py",
@@ -525,7 +528,6 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_notebook_exposure_containment.py",
         "test_notebook_gateway_port.py",
         "test_notebook_gcs_bucket.py",
-        "test_notebook_idle_save.py",
         "test_notebook_image_service.py",
         "test_notebook_pool_capacity.py",
         "test_notebook_save_integrity.py",
