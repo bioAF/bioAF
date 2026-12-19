@@ -71,7 +71,9 @@
   name belongs to something else.
 - Publish a viewer only when bioAF can confirm which cluster it is created on, and never count a
   viewer as removed from a cluster other than that one. A viewer whose creation result was lost stays
-  under cleanup for an hour, so an object the cluster creates late is still removed.
+  under cleanup for an hour, so an object the cluster creates late is still removed. A viewer
+  published before bioAF recorded viewer clusters has no recorded cluster: Unpublish leaves it for an
+  operator instead of removing it.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
