@@ -1618,3 +1618,50 @@ async def test_a_late_headless_launch_reply_never_undoes_a_stop_or_replaces_the_
         assert lifecycle["pod_uid"] == "adopted-uid"
         assert lifecycle["cleanup"]["save_outputs"] is True
         assert lifecycle["late_launch_until"] is None
+
+
+# -- amendment step 4: one save and release decision ----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_headless_save_is_owed_and_claimed_before_its_first_command(
+    session, admin_user, monkeypatch, k8s, db_engine
+):
+    """An interruption during the first save command leaves the owed save and its claim committed, so no
+    worker can release the Pod unsaved or start a second save while the claim holds."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+    from tests.test_notebook_terminate_safety import _storage
+
+    class _Crash(BaseException):
+        pass
+
+    cs = await _launch(session, admin_user, monkeypatch, _adapter())
+    sid = cs.id
+    cs.compute_job_ref = f"bioaf-notebook-{sid}"
+    cs.status = "running"
+    cs.provider_metadata = {
+        "pod_name": cs.compute_job_ref,
+        "lifecycle": {"launch": "accepted", "cluster_instance": "instance-a", "pod_uid": "pod-uid-1"},
+    }
+    await session.commit()
+    core = FakeCore(pods=[_executed_pod(sid, admin_user.id, admin_user.organization_id)])
+    _on_instance(k8s, "instance-a")
+    _real(k8s, core)
+
+    def crash(fn, **kw):
+        raise _Crash()
+
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=k8s),
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=crash),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+    ):
+        with pytest.raises(_Crash):
+            await NotebookExecutionService.poll_execution(session, cs)
+    await session.rollback()
+    async with async_sessionmaker(db_engine)() as db:
+        lifecycle = nes._lifecycle(await db.get(ComputeSession, sid))
+    assert lifecycle["cleanup"]["save_outputs"] is True
+    assert (lifecycle.get("save_claim") or {}).get("token")
+    assert f"bioaf-notebook-{sid}" in core.pods

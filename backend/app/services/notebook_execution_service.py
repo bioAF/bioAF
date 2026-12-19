@@ -477,6 +477,28 @@ class NotebookExecutionService:
                 _record_cleanup(cs, "pending", save_outputs=owed)
                 await session.flush()
                 return None
+        claim = None
+        if ran and adapter.manages_workloads is True:
+            from app.services.notebook_lifecycle import claim_save
+
+            # The shared claim, committed before any command: the save is owed (a crash mid-save leaves the
+            # obligation to every worker) and only one save runs at a time. Held by another: nothing now.
+            claim = await claim_save(session, cs)
+            if claim is None:
+                return None
+        try:
+            return await NotebookExecutionService._terminate_bound(
+                session, cs, adapter, bound, ran=ran, register=register
+            )
+        finally:
+            if claim is not None:
+                from app.services.notebook_lifecycle import release_save_claim
+
+                await release_save_claim(session, cs, claim)
+
+    @staticmethod
+    async def _terminate_bound(session: AsyncSession, cs: ComputeSession, adapter, bound, *, ran: bool, register: bool):
+        """``_terminate`` once the run's identity is bound (and its save claimed, when it ran)."""
         working_bucket = await NotebookExecutionService._working_bucket(session)
         attempts = int(((_lifecycle(cs).get("cleanup") or {}).get("save_attempts")) or 0)
 
