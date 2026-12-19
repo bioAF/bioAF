@@ -96,10 +96,12 @@ class SessionMonitorService:
             # The same save, registration and release as Stop (never a bare terminate).
             from app.services.notebook_lifecycle import request_stop
 
-            # The idle stop's intent is committed before any remote work; then a new save request.
-            await request_stop(session, ns, owes_save=True)
+            # The idle stop's intent (decided from the current row) is committed before any remote work; a
+            # workload that changed meanwhile gets none, and nothing is announced.
+            if await request_stop(session, ns) == "conflict":
+                return
             await NotebookService.terminate_and_save_outputs(
-                session, ns, ran=True, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)
+                session, ns, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)
             )
 
         try:

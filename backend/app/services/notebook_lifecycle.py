@@ -423,91 +423,108 @@ class Acquired:
 
 
 async def acquire(
-    db: AsyncSession, ns, *, fresh: bool, default_owed: bool, now: datetime | None = None
+    db: AsyncSession,
+    ns,
+    *,
+    workload=None,
+    statuses: tuple[str, ...] | None = None,
+    default_owed: bool = False,
+    sync: bool = False,
+    allow_blocked: bool = False,
+    now: datetime | None = None,
 ) -> Acquired | None:
-    """The one ownership decision for a save or release, taken from the current row in one committed statement.
+    """The one acquisition, for a save or release and for a manual sync: one committed statement that checks the
+    current row and takes the claim together, so nothing is decided from a copy read earlier.
 
-    Whether a save is owed is decided here, never from a copy a caller read earlier: a new save request
-    (``fresh``: a Stop or idle stop of a session that ran) owes one; otherwise the stored record decides
-    (``save_outputs`` true owes, false is a confirmed save and owes none), and ``default_owed`` only when nothing
-    is recorded (a headless run's own ending). Claimable (no claim, or an expired one):
+    It applies only while the row still has the workload reference read, a status in ``statuses``, a cleanup
+    that is not left for an operator (``blocked``), and the identity the caller verified (``workload``'s
+    recorded cluster instance and Pod UID). Whether a save is owed is the stored record's (``save_outputs``
+    true owes; false is a confirmed save); ``default_owed`` only when nothing is recorded (a headless run's
+    own ending). Claimable (no claim, or an expired one):
 
-    - owed: a save claim, committed with the complete recovery obligation (``save_outputs``, ``state: pending``)
-      before any command, so a crash mid-save leaves it for every recovery pass;
-    - not owed: a release claim (``state: pending``);
-    - a release in progress whose worker's claim expired is taken over only by a release (an interrupted
-      release is finished, never turned back into a save of a Pod being deleted).
+    - owed: a save claim, committed with the complete recovery obligation (``save_outputs``, ``state:
+      pending``) before any command;
+    - not owed: a release claim (``state: pending``); an authorized release whose worker's claim expired is
+      taken over only by a release;
+    - ``sync`` (a manual sync): a claim that owes nothing and changes no obligation.
 
-    Held by another worker: a retry records nothing (the holder owns that same work); a new request behind a
-    holder that owes a save records ``save_again`` (the holder's confirmed save does not clear it); behind a
-    holder that owes none (a release, a manual sync) the owed save is recorded; behind a release in progress
-    nothing is recorded (its confirmed save is the session's last). Returns the claim, or None.
+    Held by another worker nothing is claimed; an owed save is recorded behind a holder that owes none (a
+    release not yet authorized, a manual sync), so that holder never deletes before it. Returns the claim, or
+    None.
     """
     import json
-    import uuid
 
     from sqlalchemy import text
 
     now = now or datetime.now(timezone.utc)
     token = uuid.uuid4().hex
     stored = "provider_metadata #>> '{lifecycle,cleanup,save_outputs}'"
-    owed = (
-        f"(CASE WHEN :fresh THEN true WHEN {stored} = 'true' THEN true WHEN {stored} = 'false' THEN false "
-        "ELSE :default_owed END)"
-    )
+    owed = f"(CASE WHEN {stored} = 'true' THEN true WHEN {stored} = 'false' THEN false ELSE :default_owed END)"
     releasing = f"COALESCE({_RELEASING}, false)"
-    takes_save = f"({_CLAIMABLE} AND NOT {releasing} AND {owed})"
-    save_claim = json.dumps({"token": token, "at": now.isoformat(), "obligation": True, "kind": "save"})
-    release_claim = json.dumps({"token": token, "at": now.isoformat(), "obligation": False, "kind": "release"})
-    claimed_save = (
-        f"{_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:save_claim AS jsonb)) "
-        f"|| jsonb_build_object('cleanup', ({_CLEANUP} - 'save_again') "
-        f"|| jsonb_build_object('save_outputs', true) || {_PENDING})"
-    )
-    # An interrupted release keeps its ``releasing`` mark: its successor only releases.
-    claimed_release = (
-        f"{_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:release_claim AS jsonb) "
-        f"|| CASE WHEN {releasing} THEN '{{\"releasing\": true}}'::jsonb ELSE '{{}}'::jsonb END) "
-        f"|| jsonb_build_object('cleanup', {_CLEANUP} || {_PENDING})"
-    )
-    owed_again = (
-        f"{_LIFECYCLE} || jsonb_build_object('cleanup', {_CLEANUP} "
-        f"|| jsonb_build_object('save_outputs', true, 'save_again', true) || {_PENDING})"
-    )
-    owed_behind = (
-        f"{_LIFECYCLE} || jsonb_build_object('cleanup', {_CLEANUP} || jsonb_build_object('save_outputs', true) "
-        f"|| {_PENDING})"
-    )
-    applies = (
-        f"({_CLAIMABLE} OR (NOT {releasing} AND ((:fresh AND {_HOLDER_OWES}) OR (NOT {_HOLDER_OWES} AND {owed}))))"
-    )
+    current = "id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref"
+    if not allow_blocked:
+        # Left for an operator: only a user's explicit Stop, re-verified just now, may retry it.
+        current += " AND provider_metadata #>> '{lifecycle,cleanup,state}' IS DISTINCT FROM 'blocked'"
+    params: dict = {
+        "id": ns.id,
+        "org": ns.organization_id,
+        "ref": ns.compute_job_ref,
+        "now": now.isoformat(),
+        "default_owed": bool(default_owed),
+        "cutoff": (now - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat(),
+    }
+    if statuses is not None:
+        current += " AND status = ANY(:statuses)"
+        params["statuses"] = list(statuses)
+    if workload is not None:
+        current += (
+            " AND provider_metadata #>> '{lifecycle,cluster_instance}' IS NOT DISTINCT FROM CAST(:instance AS text)"
+            " AND provider_metadata #>> '{lifecycle,pod_uid}' IS NOT DISTINCT FROM CAST(:pod_uid AS text)"
+        )
+        params.update(instance=workload.cluster_instance, pod_uid=workload.pod_uid)
+    if sync:
+        params["claim"] = json.dumps({"token": token, "at": now.isoformat(), "obligation": False, "kind": "sync"})
+        lifecycle = f"{_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:claim AS jsonb))"
+        applies = f"{_CLAIMABLE}"
+    else:
+        params["save_claim"] = json.dumps({"token": token, "at": now.isoformat(), "obligation": True, "kind": "save"})
+        params["release_claim"] = json.dumps(
+            {"token": token, "at": now.isoformat(), "obligation": False, "kind": "release"}
+        )
+        claimed_save = (
+            f"{_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:save_claim AS jsonb)) "
+            f"|| jsonb_build_object('cleanup', ({_CLEANUP} - 'save_again') "
+            f"|| jsonb_build_object('save_outputs', true) || {_PENDING})"
+        )
+        # An interrupted release keeps its ``releasing`` mark: its successor only releases.
+        claimed_release = (
+            f"{_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:release_claim AS jsonb) "
+            f"|| CASE WHEN {releasing} THEN '{{\"releasing\": true}}'::jsonb ELSE '{{}}'::jsonb END) "
+            f"|| jsonb_build_object('cleanup', {_CLEANUP} || {_PENDING})"
+        )
+        owed_behind = (
+            f"{_LIFECYCLE} || jsonb_build_object('cleanup', {_CLEANUP} "
+            f"|| jsonb_build_object('save_outputs', true) || {_PENDING})"
+        )
+        lifecycle = (
+            f"CASE WHEN {_CLAIMABLE} AND NOT {releasing} AND {owed} THEN {claimed_save} "
+            f"WHEN {_CLAIMABLE} THEN {claimed_release} ELSE {owed_behind} END"
+        )
+        applies = f"({_CLAIMABLE} OR (NOT {releasing} AND NOT {_HOLDER_OWES} AND {owed}))"
     await db.flush()
     result = await db.execute(
         text(
             "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-            f"|| jsonb_build_object('lifecycle', CASE WHEN {takes_save} THEN {claimed_save} "
-            f"WHEN {_CLAIMABLE} THEN {claimed_release} "
-            f"WHEN :fresh AND {_HOLDER_OWES} THEN {owed_again} ELSE {owed_behind} END) "
-            f"WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref AND {applies} "
+            f"|| jsonb_build_object('lifecycle', {lifecycle}) WHERE {current} AND {applies} "
             "RETURNING provider_metadata #>> '{lifecycle,save_claim,token}', "
             "provider_metadata #>> '{lifecycle,save_claim,kind}'"
         ),
-        {
-            "save_claim": save_claim,
-            "release_claim": release_claim,
-            "id": ns.id,
-            "org": ns.organization_id,
-            "ref": ns.compute_job_ref,
-            "now": now.isoformat(),
-            "fresh": bool(fresh),
-            "default_owed": bool(default_owed),
-            "cutoff": (now - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat(),
-        },
+        params,
     )
     row = result.one_or_none()
     if row is None:
-        # Nothing was written; the caller's transaction is left as it was.
-        logger.info("Notebook session %s: another worker holds the claim; nothing new is owed", ns.id)
+        # Nothing was written: changed, blocked, held, or nothing to do now. The caller does no remote work.
+        logger.info("Notebook session %s: not claimed (changed, blocked or held by another worker)", ns.id)
         return None
     await db.commit()
     await db.refresh(ns, ["provider_metadata"])
@@ -515,45 +532,6 @@ async def acquire(
         logger.info("Notebook session %s: another worker holds the claim; its save is owed for later", ns.id)
         return None
     return Acquired(token=token, owes_save=row[1] == "save")
-
-
-async def claim_save(
-    db: AsyncSession, ns: NotebookSession, *, now: datetime | None = None, obligation: bool = True, fresh: bool = False
-) -> str | None:
-    """A save claim through ``acquire`` (the token only when a save is owed under it), or a manual sync's
-    claim (``obligation`` False), which only ever claims an unheld session and owes nothing."""
-    if obligation:
-        acquired = await acquire(db, ns, fresh=fresh, default_owed=True, now=now)
-        return acquired.token if acquired is not None and acquired.owes_save else None
-    import json
-    import uuid
-
-    from sqlalchemy import text
-
-    now = now or datetime.now(timezone.utc)
-    token = uuid.uuid4().hex
-    claim = {"token": token, "at": now.isoformat(), "obligation": False, "kind": "sync"}
-    await db.flush()
-    result = await db.execute(
-        text(
-            "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-            f"|| jsonb_build_object('lifecycle', {_LIFECYCLE} || jsonb_build_object('save_claim', CAST(:claim AS jsonb))) "
-            f"WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref AND {_CLAIMABLE} "
-            "RETURNING provider_metadata #>> '{lifecycle,save_claim,token}'"
-        ),
-        {
-            "claim": json.dumps(claim),
-            "id": ns.id,
-            "org": ns.organization_id,
-            "ref": ns.compute_job_ref,
-            "cutoff": (now - timedelta(seconds=SAVE_CLAIM_SECONDS)).isoformat(),
-        },
-    )
-    if result.scalar_one_or_none() != token:
-        return None
-    await db.commit()
-    await db.refresh(ns, ["provider_metadata"])
-    return token
 
 
 class DecisionNoLongerHolds(Exception):
@@ -719,15 +697,20 @@ async def record_cleanup(
     return applied
 
 
-async def record_under_claim(db: AsyncSession, ns, lifecycle: dict, *, claim: str, pod_uid=ANY_POD) -> bool:
+async def record_under_claim(
+    db: AsyncSession, ns, lifecycle: dict, *, claim: str, pod_uid=ANY_POD, cluster_instance=ANY_POD
+) -> bool:
     """Merge ``lifecycle`` keys (not the cleanup record) only while ``claim`` is still this worker's, unexpired,
-    under the same workload reference and Pod UID; committed. True if it applied (a manual sync's outcome)."""
+    under the same workload reference, Pod UID and cluster instance; committed. True if it applied (a manual
+    sync's outcome)."""
     now = datetime.now(timezone.utc)
     if "cleanup" in lifecycle:
         raise ValueError("the cleanup record is written through record_cleanup")
     guards: dict = {"claim": claim, "claim_cutoff": claim_cutoff(now, margin=False)}
     if pod_uid is not ANY_POD:
         guards["expected_pod_uid"] = pod_uid
+    if cluster_instance is not ANY_POD:
+        guards["expected_instance"] = cluster_instance
     await db.flush()
     applied = await transition_in(
         db,
@@ -743,27 +726,58 @@ async def record_under_claim(db: AsyncSession, ns, lifecycle: dict, *, claim: st
     return applied
 
 
-async def request_stop(db: AsyncSession, ns, *, owes_save: bool) -> None:
-    """Commit a Stop's intent before any remote work: the session is ``stopped`` and its release (and, for one
-    that ran, its save) is owed, in one statement. A worker that dies after this leaves a finished session
-    whose obligation the periodic pass finds and settles from the record. (Stop, both idle stops.)"""
+STOPPABLE = ("pending", "starting", "running", "idle", "failed")
+
+
+async def request_stop(db: AsyncSession, ns) -> str:
+    """Commit a Stop's intent before any remote work, decided from the current row in one statement.
+
+    While the row still has the workload reference read and a status that can be stopped, it becomes
+    ``stopped`` with its release owed and, when it was ``running`` or ``idle`` at that moment (it ran), its save
+    owed. Returns ``stopped``; ``finished`` when it was already stopped (its recorded obligation stands and is
+    settled as recorded); ``conflict`` when the workload changed or the record is gone: the caller does no
+    remote work. A worker that dies after this leaves a finished session the periodic pass settles.
+    (Stop, both idle stops.)"""
+    from sqlalchemy import text
+
     now = datetime.now(timezone.utc)
+    read_ref = ns.compute_job_ref
     await db.flush()
-    cleanup: dict = {"state": "pending", "updated_at": now.isoformat()}
-    if owes_save:
-        cleanup["save_outputs"] = True
-    await transition_in(
-        db,
-        organization_id=ns.organization_id,
-        session_id=ns.id,
-        expected_statuses=None,
-        expected_job_ref=ns.compute_job_ref,
-        status="stopped",
-        stopped_at=now,
-        lifecycle={"cleanup": cleanup},
+    result = await db.execute(
+        text(
+            "WITH cur AS (SELECT id, status FROM compute_sessions WHERE id = :id AND organization_id = :org "
+            "AND compute_job_ref IS NOT DISTINCT FROM :ref FOR UPDATE) "
+            "UPDATE compute_sessions c SET status = 'stopped', stopped_at = :stopped_at, "
+            "provider_metadata = COALESCE(c.provider_metadata, '{}'::jsonb) || jsonb_build_object('lifecycle', "
+            "COALESCE(c.provider_metadata -> 'lifecycle', '{}'::jsonb) || jsonb_build_object('cleanup', "
+            "COALESCE(c.provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb) "
+            "|| jsonb_build_object('state', 'pending', 'updated_at', CAST(:now AS text)) "
+            "|| CASE WHEN cur.status IN ('running', 'idle') THEN jsonb_build_object('save_outputs', true) "
+            "ELSE '{}'::jsonb END)) "
+            "FROM cur WHERE c.id = cur.id AND cur.status = ANY(:stoppable) RETURNING cur.status"
+        ),
+        {
+            "id": ns.id,
+            "org": ns.organization_id,
+            "ref": read_ref,
+            "now": now.isoformat(),
+            "stopped_at": now,
+            "stoppable": list(STOPPABLE),
+        },
     )
+    stopped = result.scalar_one_or_none() is not None
     await db.commit()
-    await db.refresh(ns)
+    try:
+        await db.refresh(ns)  # re-read from the row (an identity-mapped copy would be stale)
+    except Exception:
+        logger.warning("Notebook session %s is gone; nothing was stopped", ns.id)
+        return "conflict"
+    if stopped:
+        return "stopped"
+    if ns.compute_job_ref != read_ref or ns.status != "stopped":
+        logger.warning("Notebook session %s changed before its Stop was recorded; nothing was stopped", ns.id)
+        return "conflict"
+    return "finished"
 
 
 def work_remains(lifecycle: dict | None) -> bool:
@@ -821,19 +835,20 @@ async def settle(
     *,
     target_id: str,
     terminate_kwargs: dict,
-    fresh: bool,
+    statuses: tuple[str, ...] | None,
     default_owed: bool,
     register: bool,
     working_bucket: str,
     managed: bool = True,
     max_save_attempts: int | None = None,
+    allow_blocked: bool = False,
 ) -> Settlement:
     """The one save-and-release orchestration for interactive sessions and headless runs.
 
     The caller has verified the workload (and adopted it inside its launch window). Then, here only:
-    ownership and whether a save runs, decided from the current row by ``acquire`` (``fresh``: a new save
-    request; ``default_owed``: only when nothing is recorded) and committed with the recovery obligation before
-    any command; the confirmed save recorded through
+    ownership and whether a save runs, decided from the current row by ``acquire`` together with the current
+    status (``statuses``), eligibility and the verified identity (``default_owed``: only when nothing is
+    recorded), committed with the recovery obligation before any command; the confirmed save recorded through
     ``record_confirmed_save``; the delete authorized by ``authorize_release``; one interpretation of the
     outcome (``record_outcome``), recorded only under the claim; the claim released. ``managed`` False (a
     backend that manages no workloads) takes no claim. Registration, statuses, deadlines and driver outcomes
@@ -841,14 +856,16 @@ async def settle(
     """
     claim = None
     if managed:
-        acquired = await acquire(db, ns, fresh=fresh, default_owed=default_owed)
+        acquired = await acquire(
+            db, ns, workload=workload, statuses=statuses, default_owed=default_owed, allow_blocked=allow_blocked
+        )
         if acquired is None:
             return _settlement(ns)
         claim, ran = acquired.token, acquired.owes_save
     else:
         # A backend that manages no workloads takes no claim; the same rule, on the record as loaded.
         stored = _stored_cleanup(ns).get("save_outputs")
-        ran = bool(fresh) or stored is True or (stored is None and default_owed)
+        ran = stored is True or (stored is None and default_owed)
     pod_uid = workload.pod_uid if workload is not None else ANY_POD
     read_ref = ns.compute_job_ref
     confirmed: list[list] = []
@@ -1007,6 +1024,32 @@ async def _merge_lifecycle_where(db: AsyncSession, ns, patch: dict, condition: s
     return bool(result.rowcount)
 
 
+async def link_inputs(db: AsyncSession, ns) -> None:
+    """A confirmed workload's input provenance links, once, from the inputs remembered with its reservation
+    (``lifecycle.input_file_ids``): interactive and headless, on a launch reply or an adoption. A launch that
+    never created anything links nothing."""
+    from app.models.notebook_session_file import NotebookSessionFile
+
+    wanted = [int(f) for f in (((ns.provider_metadata or {}).get("lifecycle") or {}).get("input_file_ids") or [])]
+    if not wanted:
+        return
+    have = set(
+        (
+            await db.execute(
+                select(NotebookSessionFile.file_id).where(
+                    NotebookSessionFile.session_id == ns.id, NotebookSessionFile.access_type == "input"
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for fid in wanted:
+        if fid not in have:
+            db.add(NotebookSessionFile(session_id=ns.id, file_id=fid, access_type="input"))
+    await db.flush()
+
+
 async def adopt_in_window(
     db: AsyncSession, adapter, ns, workload, *, now: datetime | None = None, launch: str | None = None, on_adopted=None
 ):
@@ -1044,8 +1087,11 @@ async def adopt_in_window(
     applied = await _record_adoption(
         db, ns, read_lifecycle, read_ref, found, pod_name=pod_name, launch=launch, now=_deadline_clock(now)
     )
-    if applied and on_adopted is not None:
-        await on_adopted()
+    if applied:
+        # The workload is confirmed: its intended inputs become its provenance (once), in the same transaction.
+        await link_inputs(db, ns)
+        if on_adopted is not None:
+            await on_adopted()
     await db.commit()  # durable before any command or delete (a crash after acting leaves it recorded)
     await db.refresh(ns)
     lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
@@ -1134,7 +1180,7 @@ async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetim
     the shared checks, then ``settle``), saving first when a save is owed. A retry, never a new request."""
     from app.services.notebook_service import NotebookService
 
-    await NotebookService.terminate_and_save_outputs(db, ns, ran=False, adapter=get_notebook_adapter(), fresh=False)
+    await NotebookService.terminate_and_save_outputs(db, ns, adapter=get_notebook_adapter())
 
 
 async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:

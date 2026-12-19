@@ -1259,6 +1259,8 @@ class KubernetesNotebookProvider(NotebookProvider):
 
     async def _k8s_launch_session(self, session_spec: dict) -> dict:
         """Launch a notebook pod on the GKE interactive node pool."""
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
         # One acquisition for the whole launch: namespace setup, the credentials Secret and every create use
         # clients for one cluster, verified against the reservation's instance (a client for any other one,
         # a replacement, creates nothing), and the instance recorded is that cluster's.
@@ -1272,8 +1274,13 @@ class KubernetesNotebookProvider(NotebookProvider):
         runner = self._runner_identity(handle.config)
         await self.ensure_notebook_namespace(namespace, gcp_sa_email=runner, handle=handle)
 
-        # Ensure GCS credentials secret exists for bucket access
-        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, handle.core, handle.config)
+        # The key Secret from the configuration as stored now (for this cluster): a mode or key changed since the
+        # cluster was acquired is the one staged (or not).
+        try:
+            current = await self._gke.current_config(handle)
+        except ClusterTargetMismatch as exc:
+            raise NotebookClusterChangedError("The cluster changed while the session was being started.") from exc
+        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, handle.core, current)
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
         gcs_home_prefix = pod_manifest.pop("_gcs_home_prefix")
@@ -1731,19 +1738,25 @@ class KubernetesNotebookProvider(NotebookProvider):
     async def release_session_resources(self, workload: NotebookWorkload, confirm_release=None) -> WorkloadRelease:
         """Delete the session's Pod, Service and access Secret, each verified and independently (see lifecycle).
 
-        ``confirm_release`` (the caller's authority: its claim, workload and obligation) is awaited right before
-        each delete, not once: a worker that lost its claim at any point (paused, displaced, expired) deletes
-        nothing further. What was not deleted is reported as not released (retried by the current owner)."""
+        ``confirm_release`` (the caller's authority: its claim, workload and obligation) is awaited after each
+        resource is read and right before its delete is issued (under the UID read): a worker that lost its
+        claim at any point (paused, displaced, expired) deletes nothing further. What was not deleted is
+        reported as not released (retried by the current owner)."""
         from app.adapters.notebooks.lifecycle import release_steps
 
         core_client, _instance = await self._client_on(workload.cluster_instance)
         outcomes: dict[str, ResourceRelease] = {}
         held = _not_confirmed_release().pod
-        for name, step in release_steps(core_client, workload):
-            if confirm_release is not None and not await confirm_release():
-                outcomes[name] = held
+        for step in release_steps(core_client, workload):
+            final, uid = await asyncio.to_thread(step.inspect)
+            if final is not None:
+                outcomes[step.kind] = final  # nothing to delete (gone, terminating, someone else's, unreadable)
                 continue
-            outcomes[name] = await asyncio.to_thread(step)
+            # After the read and right before the delete is issued: the caller's authority, again.
+            if confirm_release is not None and not await confirm_release():
+                outcomes[step.kind] = held
+                continue
+            outcomes[step.kind] = await asyncio.to_thread(step.delete, uid)
         return WorkloadRelease(pod=outcomes["pod"], service=outcomes["service"], secret=outcomes["secret"])
 
     async def _update_session_in_db(

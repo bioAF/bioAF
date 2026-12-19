@@ -515,6 +515,7 @@ async def test_the_home_destination_and_inputs_are_committed_before_the_provider
     expected = get_storage_adapter().build_uri("bioaf-working", f"notebooks/{admin_user.id}/")
     seen = adapter.row_at_launch
     assert seen.gcs_home_prefix == expected  # committed before the provider call
+    assert seen.provider_metadata["lifecycle"]["input_file_ids"] == [f.id]  # intended inputs, with the reservation
     assert adapter.spec["home_prefix"] == expected  # the destination the Pod is given
     async with factory() as db:
         links = (
@@ -523,5 +524,60 @@ async def test_the_home_destination_and_inputs_are_committed_before_the_provider
             .all()
         )
         row = await db.get(NotebookSession, ns.id)
-    assert links == [f.id]  # once
+    # Provenance links only once the workload is confirmed: by the launch reply (or later by an adoption).
+    assert links == ([] if reply == "lost" else [f.id])
     assert row.gcs_home_prefix == expected  # kept whatever the reply (or its absence) said
+
+
+@pytest.mark.asyncio
+async def test_a_launch_rejected_before_creating_anything_reports_no_inputs(session, admin_user, factory, monkeypatch):
+    """Review of 8d8c59b6 (finding 7): as on ``origin/main``, a rejected launch has no input provenance."""
+    from sqlalchemy import select as _select
+
+    from app.exceptions import ValidationError
+    from app.models.notebook_session_file import NotebookSessionFile
+
+    f = await _input_file(session, admin_user)
+    adapter = _SeesSpec(factory, launch_error=ValidationError("the image was refused"))
+    with pytest.raises(ValidationError):
+        await _launch_with_inputs(session, admin_user, adapter, monkeypatch, [f.id])
+    async with factory() as db:
+        links = (await db.execute(_select(NotebookSessionFile.file_id))).scalars().all()
+    assert links == []
+
+
+@pytest.mark.asyncio
+async def test_an_adopted_launch_links_its_intended_inputs_once(session, admin_user, factory, monkeypatch):
+    from sqlalchemy import select as _select
+
+    from app.adapters.models import OwnedIdentity
+    from app.models.notebook_session_file import NotebookSessionFile
+    from app.services import notebook_lifecycle
+    from tests.support.notebook_identity import INSTANCE
+
+    f = await _input_file(session, admin_user)
+    adapter = _SeesSpec(factory, launch_error=RuntimeError("reply lost"))
+    ns = await _launch_with_inputs(session, admin_user, adapter, monkeypatch, [f.id])
+    adapter.read_owned_identity = AsyncMock(
+        return_value=OwnedIdentity(
+            state="bound", cluster_instance=INSTANCE, pod_name=POD.format(ns.id), pod_uid="adopted-uid"
+        )
+    )
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        row.provider_metadata = {
+            **row.provider_metadata,
+            "lifecycle": {**row.provider_metadata["lifecycle"], "cluster_instance": INSTANCE},
+        }
+        await db.commit()
+        workload, _ = KubernetesNotebookProvider.resolve_workload(MagicMock(is_local=False), row)
+        workload = workload.model_copy(update={"cluster_instance": INSTANCE, "strict": False})
+        for _ in range(2):
+            await notebook_lifecycle.adopt_in_window(db, adapter, row, workload)
+    async with factory() as db:
+        links = (
+            (await db.execute(_select(NotebookSessionFile.file_id).where(NotebookSessionFile.session_id == ns.id)))
+            .scalars()
+            .all()
+        )
+    assert links == [f.id]

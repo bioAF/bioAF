@@ -231,7 +231,15 @@ class NotebookService:
                 home = notebook_home_prefix(get_storage_adapter(), spec.get("working_bucket"), user_id)
                 spec["home_prefix"] = home
                 notebook_session.gcs_home_prefix = home
-                _add_input_files(session, notebook_session, input_file_ids)
+                if input_file_ids:
+                    # Intended inputs, with the reservation: linked once the launch or an adoption confirms
+                    # the workload (``notebook_lifecycle.link_inputs``), never for a launch that created nothing.
+                    lifecycle = dict((notebook_session.provider_metadata or {}).get("lifecycle") or {})
+                    lifecycle["input_file_ids"] = [int(fid) for fid in input_file_ids]
+                    notebook_session.provider_metadata = {
+                        **(notebook_session.provider_metadata or {}),
+                        "lifecycle": lifecycle,
+                    }
                 await session.commit()
 
             result = await notebook_adapter.launch_session(spec)
@@ -326,10 +334,11 @@ class NotebookService:
         from app.services.notebook_lifecycle import request_stop
 
         old_status = notebook_session.status
-        ran = old_status in ("running", "idle")
-        # The Stop's intent (stopped, its save owed when it ran) is committed before any remote work.
-        await request_stop(session, notebook_session, owes_save=ran)
-        await NotebookService.terminate_and_save_outputs(session, notebook_session, ran=ran)
+        # The Stop's intent is decided from the current row and committed before any remote work; then the
+        # obligation it recorded is settled. A workload that changed meanwhile gets no remote work at all.
+        if await request_stop(session, notebook_session) != "conflict":
+            # A user's explicit Stop may retry a session left blocked once it verifies again (never recovery).
+            await NotebookService.terminate_and_save_outputs(session, notebook_session, explicit=True)
 
         await log_action(
             session,
@@ -347,18 +356,17 @@ class NotebookService:
         session: AsyncSession,
         notebook_session: NotebookSession,
         *,
-        ran: bool,
         adapter=None,
         session_id_arg: str | None = None,
-        fresh: bool = False,
+        explicit: bool = False,
     ) -> TerminationResult:
-        """Save the session's work (when it ran or a save is owed), register its outputs, release its resources.
+        """Settle a stopped or failed session's recorded obligation: save first when one is owed, register its
+        outputs, release its resources.
 
-        The one interactive path for Stop, both idle stops and every periodic cleanup (with a save owed or
-        release-only): ``settle_session`` (the shared identity checks, then ``notebook_lifecycle.settle``).
-        ``fresh`` marks a new save request (a Stop or idle stop), as opposed to a retry of existing work.
-        Outputs are registered only from a save confirmed under the claim while no later save is owed. The
-        caller sets the session's status.
+        The one interactive path after Stop and both idle stops (whose intent ``request_stop`` recorded) and for
+        every periodic cleanup: ``settle_session`` (the shared identity checks, then
+        ``notebook_lifecycle.settle``). Whether a save runs is the record's, decided at acquisition; outputs
+        are registered from the recorded inventory by its one owner.
         """
         # Look up working bucket for output sync
         working_bucket = ""
@@ -372,10 +380,9 @@ class NotebookService:
             session,
             notebook_session,
             adapter or get_notebook_adapter(),
-            ran=ran,
-            fresh=fresh,
             working_bucket=working_bucket,
             session_id_arg=session_id_arg,
+            explicit=explicit,
         )
         if settled.output_prefix:
             notebook_session.gcs_output_prefix = settled.output_prefix
@@ -555,26 +562,29 @@ class NotebookService:
                     idle_duration = (now - ns.idle_since).total_seconds() / 3600
                     if idle_duration >= idle_timeout_hours:
                         logger.info("Auto-stopping idle session %d (idle %.1fh)", ns.id, idle_duration)
-                        defer_event(
-                            session,
-                            SESSION_IDLE,
-                            {
-                                "event_type": SESSION_IDLE,
-                                "org_id": ns.organization_id,
-                                "user_id": ns.user_id,
-                                "target_user_id": ns.user_id,
-                                "entity_type": "notebook_session",
-                                "entity_id": ns.id,
-                                "title": f"Idle session auto-stopped after {idle_duration:.1f}h",
-                                "message": f"Your {ns.session_type} session was stopped due to inactivity",
-                                "summary": f"Notebook session {ns.id} auto-stopped (idle {idle_duration:.1f}h)",
-                            },
-                        )
                         from app.services.notebook_lifecycle import request_stop
 
-                        # The same intent, save, registration and release as Stop (never a bare terminate).
-                        await request_stop(session, ns, owes_save=True)
-                        await NotebookService.terminate_and_save_outputs(session, ns, ran=True)
+                        # The same intent (from the current row), save, registration and release as Stop;
+                        # announced only when this check stopped it.
+                        outcome = await request_stop(session, ns)
+                        if outcome == "stopped":
+                            defer_event(
+                                session,
+                                SESSION_IDLE,
+                                {
+                                    "event_type": SESSION_IDLE,
+                                    "org_id": ns.organization_id,
+                                    "user_id": ns.user_id,
+                                    "target_user_id": ns.user_id,
+                                    "entity_type": "notebook_session",
+                                    "entity_id": ns.id,
+                                    "title": f"Idle session auto-stopped after {idle_duration:.1f}h",
+                                    "message": f"Your {ns.session_type} session was stopped due to inactivity",
+                                    "summary": f"Notebook session {ns.id} auto-stopped (idle {idle_duration:.1f}h)",
+                                },
+                            )
+                        if outcome != "conflict":
+                            await NotebookService.terminate_and_save_outputs(session, ns)
 
             await session.flush()
             await session.commit()
@@ -669,6 +679,10 @@ async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, 
         change.update(failure_reason="unknown", failure_message="The session failed to start.")
     change["lifecycle"] = lifecycle
     await _settle_reserved_launch(session, ns, identity=identity, **change)
+    if result.pod_uid or status != "failed":
+        from app.services.notebook_lifecycle import link_inputs
+
+        await link_inputs(session, ns)  # the reply confirms the workload
 
 
 async def _fail_reserved_launch(
@@ -676,6 +690,10 @@ async def _fail_reserved_launch(
 ) -> None:
     # Resources may exist even though the call failed (accepted, then the response was lost); ``identity`` is
     # what an incomplete launch reported it created.
+    if identity and identity.get("pod_uid"):
+        from app.services.notebook_lifecycle import link_inputs
+
+        await link_inputs(session, ns)  # an incomplete launch's Pod exists: its inputs are its provenance
     await _settle_reserved_launch(
         session,
         ns,
@@ -692,17 +710,18 @@ async def terminate_verified(
     ns: NotebookSession,
     adapter,
     *,
-    ran: bool,
     working_bucket: str | None = None,
     session_id_arg: str | None = None,
-    fresh: bool = False,
-    **_legacy,
 ) -> TerminationResult:
     """``settle_session``, reporting the backend's result (an empty one when nothing was acted on)."""
     settled = await settle_session(
-        session, ns, adapter, ran=ran, fresh=fresh, working_bucket=working_bucket or "", session_id_arg=session_id_arg
+        session, ns, adapter, working_bucket=working_bucket or "", session_id_arg=session_id_arg
     )
     return settled.result or TerminationResult()
+
+
+# Interactive sessions are settled once stopped (their intent recorded) or failed.
+SETTLED_STATUSES = ("stopped", "failed")
 
 
 async def settle_session(
@@ -710,40 +729,33 @@ async def settle_session(
     ns: NotebookSession,
     adapter,
     *,
-    ran: bool,
-    fresh: bool = False,
     working_bucket: str = "",
     session_id_arg: str | None = None,
+    explicit: bool = False,
 ):
     """The interactive entry to the one save-and-release orchestration (``notebook_lifecycle.settle``).
 
     The shared identity and cluster checks come first (``verify_workload``): a conflict or a changed cluster
-    blocks, an unconfirmable cluster defers, and nothing is exec'd into or deleted (a save it owes stays
-    owed). Inside an open launch window the launch's objects are adopted first. Then ``settle`` claims,
-    saves, records, authorizes the delete and interprets the outcome, for every interactive caller.
+    blocks, an unconfirmable cluster defers, and nothing is exec'd into or deleted (an owed save stays owed:
+    the shared cleanup write keeps it). Inside an open launch window the launch's objects are adopted first.
+    Then ``settle`` acquires, against the current row (a stopped or failed status, not blocked, the verified
+    identity), and saves, records, authorizes each delete and interprets the outcome.
     """
     from app.services.notebook_lifecycle import Settlement, adopt_in_window, record_cleanup, settle, verify_workload
 
-    # A caller that says the session ran (a Stop, an idle stop) makes a new save request; whether a save is owed
-    # otherwise is decided by ``acquire`` from the current row, never from this copy.
-    new_request = ran or fresh
     verdict = await verify_workload(adapter, ns)
     if verdict.kind == "unmanaged" and not (ns.slurm_job_id or ns.compute_job_ref):
         return Settlement()  # as before: nothing recorded to terminate
     if verdict.kind in ("blocked", "deferred"):
         cleanup = dict(verdict.cleanup or {})
-        if ran:
-            # Nothing was saved: whatever later unblocks it (the upgrade identity step, an operator, the
-            # cluster becoming readable) must save before anything is deleted.
-            cleanup["save_outputs"] = True
         await record_cleanup(session, ns, cleanup)
         logger.warning("Session %s was not terminated now: %s", ns.id, cleanup.get("detail") or "deferred")
         return Settlement()
     if verdict.kind == "ok" and verdict.workload is not None:
         adopted = await adopt_in_window(session, adapter, ns, verdict.workload)
         if adopted is None:
-            # Not verifiable now: nothing is done; the retry saves first when it ran.
-            await record_cleanup(session, ns, {"state": "pending", **({"save_outputs": True} if ran else {})})
+            # Not verifiable now: nothing is done; a retry decides again (an owed save stays owed).
+            await record_cleanup(session, ns, {"state": "pending"})
             return Settlement()
         verdict.workload = adopted
     workload = verdict.workload
@@ -766,11 +778,12 @@ async def settle_session(
         workload,
         target_id=target_id,
         terminate_kwargs=terminate_kwargs,
-        fresh=new_request,
+        statuses=SETTLED_STATUSES,
         default_owed=False,
         register=True,
         working_bucket=working_bucket,
         managed=verdict.kind == "ok",
+        allow_blocked=explicit,
     )
 
 

@@ -34,6 +34,9 @@ def key_mode(cfg: Mapping[str, Any]) -> bool:
 def stage_gcp_key(core, *, namespace: str, name: str, cfg: Mapping[str, Any], uses_key: bool) -> bool:
     """Make the key Secret ``name`` hold the configuration's current key; True when it may be mounted.
 
+    ``cfg`` must be the configuration read right before staging (the adapters re-read it: a mode or key
+    changed after the operation acquired its cluster is the one that counts).
+
     ``uses_key``: the cluster backend reads the key at all (GKE; never EKS). Raises ``KeySecretConflict`` for
     another application's Secret under the name, and lets any other read failure propagate (unknown is not
     absent).
@@ -58,11 +61,15 @@ def stage_gcp_key(core, *, namespace: str, name: str, cfg: Mapping[str, Any], us
     meta = getattr(existing, "metadata", None)
     if ((getattr(meta, "labels", None) or {}).get(MANAGED_LABEL)) != "true":
         raise KeySecretConflict(f"the Secret {name} in {namespace} is not bioAF's; its key was not staged")
-    if ((getattr(existing, "data", None) or {}).get(KEY_FIELD)) == encoded:
-        return True
     stored_version = str(((getattr(meta, "annotations", None) or {}).get(VERSION_ANNOTATION)) or "")
     if stored_version and (not version or version <= stored_version):
         return True  # the Secret already holds a key at least as new as this launch's: never replaced backwards
+    if ((getattr(existing, "data", None) or {}).get(KEY_FIELD)) == encoded and (
+        not version or version == stored_version
+    ):
+        return True
+    # A newer key, or the same key under a newer version (A, B, A): the recorded version always advances, so a
+    # launch carrying an intermediate key can never restore it.
     resource_version = getattr(meta, "resource_version", None)
     if resource_version:
         metadata["resourceVersion"] = resource_version

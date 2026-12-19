@@ -27,6 +27,7 @@ from app.services import cellxgene_service as svc
 from app.services.cellxgene_service import ViewerListenerCleanupIncomplete, release_viewer_listeners
 from app.services.terraform_cloud import AwsTerraformCloud, GcpTerraformCloud
 from app.services.terraform_executor import TerraformExecutor
+from tests.support.notebook_stop import stop_and_verify
 
 ABSENT = ResourceRelease(state="absent")
 # The cluster the destroy plans below delete (its endpoint and CA), and its instance fingerprint.
@@ -397,7 +398,6 @@ async def test_an_owed_notebook_save_survives_a_teardown_that_clears_the_cluster
     so the owed save stays visible (and is reported as lost if the Pod went with the cluster)."""
     from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
     from app.models.notebook_session import NotebookSession
-    from app.services.notebook_service import terminate_verified
     from app.settings_contract import ComputeMode
 
     ns = NotebookSession(
@@ -426,7 +426,7 @@ async def test_an_owed_notebook_save_survives_a_teardown_that_clears_the_cluster
     adapter = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
     adapter.workload_cluster = AsyncMock(return_value=None)  # the teardown cleared the cluster settings
     adapter.terminate_session = AsyncMock()
-    await terminate_verified(session, ns, adapter, ran=True)
+    await stop_and_verify(session, ns, adapter)
     await session.commit()
     adapter.terminate_session.assert_not_awaited()
     cleanup = (ns.provider_metadata or {})["lifecycle"]["cleanup"]

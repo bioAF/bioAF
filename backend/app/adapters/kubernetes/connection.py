@@ -402,6 +402,20 @@ class GkeConnection:
             return frozen_config(stamped)
         raise ClusterTargetMismatch("the configuration of the cluster this client reaches is not available")
 
+    async def current_config(self, handle: ClusterHandle) -> Mapping[str, Any]:
+        """The configuration as stored now, re-read, for the cluster ``handle`` reaches: what credential staging
+        must use (a mode or key changed after the operation acquired its cluster is the one that counts). A
+        configuration that now names another cluster is refused (``ClusterTargetMismatch``). Without a
+        database (a seeded configuration) the loaded configuration is the current one."""
+        if self._session_factory is not None:
+            await self.load_cluster_config(force=True)
+        cfg = self._cluster_config or {}
+        if handle.instance and self.instance_of(*self._cluster_fingerprint(cfg)) not in (None, handle.instance):
+            raise ClusterTargetMismatch("the configuration now names another cluster than this operation's")
+        if handle.instance and self.instance_of(*self._cluster_fingerprint(cfg)) is None:
+            return handle.config  # no cluster in the stored settings now: nothing newer to compare with
+        return frozen_config(cfg)
+
     def uses_credential(self, key: str) -> bool:
         """Whether the resolved cluster backend uses the stored credential ``key`` at all.
 

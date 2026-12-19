@@ -7,7 +7,6 @@ writes to the database; callers record the typed outcomes.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 
 from kubernetes.client import V1DeleteOptions, V1Preconditions
 from kubernetes.client.exceptions import ApiException
@@ -107,52 +106,67 @@ def _labels_only(w: NotebookWorkload) -> NotebookWorkload:
     return w.model_copy(update={"pod_uid": None, "service_uid": None, "strict": False})
 
 
-def _release_one(
-    kind: str,
-    name: str,
-    read: Callable,
-    delete: Callable,
-    belongs: Callable[[object], bool],
-    w: NotebookWorkload,
-    timeout: float,
-    unrecorded: Callable[[object], bool] | None = None,
-) -> ResourceRelease:
-    try:
-        obj = read(name=name, namespace=w.namespace, _request_timeout=timeout)
-    except Exception as exc:
-        if _status(exc) == 404:
-            return ResourceRelease(state="absent")
-        logger.warning("Could not read notebook %s %s for session %s: %s", kind, name, w.session_id, _failure(exc))
-        return ResourceRelease(state="failed", detail=f"read: {_failure(exc)}")
+class ReleaseStep:
+    """One resource's release in two parts, so a caller can confirm its authority between them: ``inspect``
+    (read and verify; a final outcome, or the UID to delete) and ``delete`` (under that UID's precondition)."""
 
-    if not belongs(obj):
-        if unrecorded is not None and unrecorded(obj):
-            # The session's labels, but no UID was ever recorded for it: not proven, and not a conflict.
-            logger.info("Notebook %s %s carries session %s's labels but no recorded UID", kind, name, w.session_id)
-            return ResourceRelease(state="unrecorded", detail="its UID was never recorded")
-        logger.warning("Notebook %s %s does not carry session %s's identity; not deleting it", kind, name, w.session_id)
-        return ResourceRelease(state="blocked", detail="identity mismatch")
-    if obj.metadata.deletion_timestamp:
+    def __init__(self, kind, name, read, delete, belongs, w: NotebookWorkload, timeout: float, unrecorded=None):
+        self.kind, self.name, self._read, self._delete = kind, name, read, delete
+        self._belongs, self._w, self._timeout, self._unrecorded = belongs, w, timeout, unrecorded
+
+    def inspect(self) -> tuple[ResourceRelease | None, str | None]:
+        """``(final outcome, None)`` when nothing is to be deleted now, else ``(None, uid)``."""
+        kind, name, w = self.kind, self.name, self._w
+        try:
+            obj = self._read(name=name, namespace=w.namespace, _request_timeout=self._timeout)
+        except Exception as exc:
+            if _status(exc) == 404:
+                return ResourceRelease(state="absent"), None
+            logger.warning("Could not read notebook %s %s for session %s: %s", kind, name, w.session_id, _failure(exc))
+            return ResourceRelease(state="failed", detail=f"read: {_failure(exc)}"), None
+        if not self._belongs(obj):
+            if self._unrecorded is not None and self._unrecorded(obj):
+                # The session's labels, but no UID was ever recorded for it: not proven, and not a conflict.
+                logger.info("Notebook %s %s carries session %s's labels but no recorded UID", kind, name, w.session_id)
+                return ResourceRelease(state="unrecorded", detail="its UID was never recorded"), None
+            logger.warning(
+                "Notebook %s %s does not carry session %s's identity; not deleting it", kind, name, w.session_id
+            )
+            return ResourceRelease(state="blocked", detail="identity mismatch"), None
+        if obj.metadata.deletion_timestamp:
+            return ResourceRelease(state="terminating"), None
+        return None, obj.metadata.uid
+
+    def delete(self, uid: str | None) -> ResourceRelease:
+        """Delete the inspected object under its UID (a replacement since the read is never deleted)."""
+        kind, name, w = self.kind, self.name, self._w
+        body = V1DeleteOptions(preconditions=V1Preconditions(uid=uid)) if uid else None
+        try:
+            self._delete(name=name, namespace=w.namespace, body=body, _request_timeout=self._timeout)
+        except Exception as exc:
+            if _status(exc) == 404:
+                return ResourceRelease(state="absent")
+            # 409: the UID precondition failed, i.e. it was replaced after the read; re-verify next time.
+            logger.warning(
+                "Could not delete notebook %s %s for session %s: %s", kind, name, w.session_id, _failure(exc)
+            )
+            return ResourceRelease(state="failed", detail=f"delete: {_failure(exc)}")
+        logger.info("Deletion requested for notebook %s %s (session %s)", kind, name, w.session_id)
+        # Absent only when the API server says so; anything else is checked again next time.
+        try:
+            self._read(name=name, namespace=w.namespace, _request_timeout=self._timeout)
+        except Exception as exc:
+            if _status(exc) == 404:
+                return ResourceRelease(state="absent")
         return ResourceRelease(state="terminating")
 
-    uid = obj.metadata.uid
-    body = V1DeleteOptions(preconditions=V1Preconditions(uid=uid)) if uid else None
-    try:
-        delete(name=name, namespace=w.namespace, body=body, _request_timeout=timeout)
-    except Exception as exc:
-        if _status(exc) == 404:
-            return ResourceRelease(state="absent")
-        # 409: the UID precondition failed, i.e. it was replaced after the read; re-verify next time.
-        logger.warning("Could not delete notebook %s %s for session %s: %s", kind, name, w.session_id, _failure(exc))
-        return ResourceRelease(state="failed", detail=f"delete: {_failure(exc)}")
-    logger.info("Deletion requested for notebook %s %s (session %s)", kind, name, w.session_id)
-    # Absent only when the API server says so; anything else is checked again next time.
-    try:
-        read(name=name, namespace=w.namespace, _request_timeout=timeout)
-    except Exception as exc:
-        if _status(exc) == 404:
-            return ResourceRelease(state="absent")
-    return ResourceRelease(state="terminating")
+    def run(self) -> ResourceRelease:
+        final, uid = self.inspect()
+        return final if final is not None else self.delete(uid)
+
+
+def _release_one(kind, name, read, delete, belongs, w: NotebookWorkload, timeout: float, unrecorded=None):
+    return ReleaseStep(kind, name, read, delete, belongs, w, timeout, unrecorded).run()
 
 
 def pod_ownership(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS) -> str:
@@ -186,24 +200,25 @@ def pod_is_owned(pod, w: NotebookWorkload) -> bool:
     return _pod_belongs(pod, w)
 
 
-def release_steps(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS):
+def release_steps(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS) -> list[ReleaseStep]:
     """The release's three deletes (Pod, Service, access Secret), each verified and independent, as separate
-    steps so a caller can confirm its authority again right before each one (``release_session_resources``)."""
-    return (
-        ("pod", lambda: _release_pod(core, w, request_timeout)),
-        ("service", lambda: _release_service(core, w, request_timeout)),
-        ("secret", lambda: release_access_secret(core, w, request_timeout=request_timeout)),
-    )
+    steps (each inspect, then delete) so a caller confirms its authority right before each delete is issued
+    (``release_session_resources``)."""
+    return [
+        _pod_step(core, w, request_timeout),
+        _service_step(core, w, request_timeout),
+        _secret_step(core, w, request_timeout),
+    ]
 
 
 def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS) -> WorkloadRelease:
     """Delete the session's pod and Service, each independently; complete only when both are gone."""
-    outcomes = {name: step() for name, step in release_steps(core, w, request_timeout=request_timeout)}
+    outcomes = {step.kind: step.run() for step in release_steps(core, w, request_timeout=request_timeout)}
     return WorkloadRelease(pod=outcomes["pod"], service=outcomes["service"], secret=outcomes["secret"])
 
 
-def _release_pod(core, w: NotebookWorkload, request_timeout: float) -> ResourceRelease:
-    return _release_one(
+def _pod_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseStep:
+    return ReleaseStep(
         "pod",
         w.pod_name,
         core.read_namespaced_pod,
@@ -216,8 +231,8 @@ def _release_pod(core, w: NotebookWorkload, request_timeout: float) -> ResourceR
     )
 
 
-def _release_service(core, w: NotebookWorkload, request_timeout: float) -> ResourceRelease:
-    return _release_one(
+def _service_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseStep:
+    return ReleaseStep(
         "service",
         w.service_name,
         core.read_namespaced_service,
@@ -229,16 +244,20 @@ def _release_service(core, w: NotebookWorkload, request_timeout: float) -> Resou
     )
 
 
-def release_access_secret(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS):
-    """Delete the session's Jupyter access Secret, verified by its labels and under its UID.
+class _NothingToRelease(ReleaseStep):
+    """A resource this session type never has (RStudio has no access Secret)."""
 
-    Normally deleted with its Pod (owner reference); released here too in case that reference was never
-    set (a failed patch, a lost create reply, a failed launch), under the same label rule as the Pod.
-    RStudio sessions have none.
-    """
+    def __init__(self, kind: str):
+        self.kind = kind
+
+    def inspect(self) -> tuple[ResourceRelease | None, str | None]:
+        return ResourceRelease(state="absent"), None
+
+
+def _secret_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseStep:
     if w.session_type != "jupyter":
-        return ResourceRelease(state="absent")
-    return _release_one(
+        return _NothingToRelease("secret")
+    return ReleaseStep(
         "secret",
         access_secret_name(w.session_id),
         core.read_namespaced_secret,
@@ -247,6 +266,16 @@ def release_access_secret(core, w: NotebookWorkload, *, request_timeout: float =
         w,
         request_timeout,
     )
+
+
+def release_access_secret(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS):
+    """Delete the session's Jupyter access Secret, verified by its labels and under its UID.
+
+    Normally deleted with its Pod (owner reference); released here too in case that reference was never
+    set (a failed patch, a lost create reply, a failed launch), under the same label rule as the Pod.
+    RStudio sessions have none.
+    """
+    return _secret_step(core, w, request_timeout).run()
 
 
 # -- launch assessment ---------------------------------------------------------------------------

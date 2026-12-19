@@ -360,8 +360,8 @@ async def _manual_sync(session: AsyncSession, notebook_session) -> None:
     from app.adapters.session_status import transition_in
     from app.services.notebook_lifecycle import (
         ANY_POD,
+        acquire,
         adopt_in_window,
-        claim_save,
         record_under_claim,
         release_save_claim,
         verify_workload,
@@ -383,13 +383,23 @@ async def _manual_sync(session: AsyncSession, notebook_session) -> None:
                 workload = await adopt_in_window(session, adapter, notebook_session, workload)
                 if workload is not None and not workload.pod_uid:
                     workload = None
-            # One save at a time: Stop, idle stops and cleanup hold the same claim. A manual sync never
-            # records an owed save of its own.
+            # The one acquisition (as Stop and cleanup take it), against the current row: still running or idle,
+            # not blocked, on the identity verified. A manual sync never records an owed save of its own.
+            acquired = None
             if verdict.kind == "ok" and workload is None:
                 outcome.update(state="not_attempted", detail="the session's workload could not be confirmed yet")
-            elif (claim := await claim_save(session, notebook_session, obligation=False)) is None:
-                outcome.update(state="not_attempted", detail="another save is in progress")
+            elif (
+                acquired := await acquire(
+                    session,
+                    notebook_session,
+                    workload=workload if verdict.kind == "ok" else None,
+                    statuses=("running", "idle"),
+                    sync=True,
+                )
+            ) is None:
+                outcome.update(state="not_attempted", detail="another save is in progress or the session changed")
             else:
+                claim = acquired.token
                 try:
                     await adapter.sync_session_storage(
                         session_id=notebook_session.id,
@@ -406,8 +416,14 @@ async def _manual_sync(session: AsyncSession, notebook_session) -> None:
                     outcome.update(state="failed", detail=type(exc).__name__)
                 try:
                     pod_uid = workload.pod_uid if workload is not None else ANY_POD
+                    instance = workload.cluster_instance if workload is not None else ANY_POD
                     if not await record_under_claim(
-                        session, notebook_session, {"manual_sync": outcome}, claim=claim, pod_uid=pod_uid
+                        session,
+                        notebook_session,
+                        {"manual_sync": outcome},
+                        claim=claim,
+                        pod_uid=pod_uid,
+                        cluster_instance=instance,
                     ):
                         logger.warning(
                             "Manual sync of notebook session %s lost its claim; its outcome is not recorded",

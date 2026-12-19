@@ -98,6 +98,7 @@ def _transition_statement(
     expected_pod_uid=_UNSET,
     confirm_save: bool = False,
     owe_save: bool = False,
+    expected_instance=_UNSET,
 ):
     """The one conditional UPDATE every lifecycle transition uses (None when nothing to write).
 
@@ -201,6 +202,9 @@ def _transition_statement(
             " AND provider_metadata #>> '{lifecycle,pod_uid}' IS NOT DISTINCT FROM CAST(:expected_pod_uid AS text)"
         )
         params["expected_pod_uid"] = expected_pod_uid
+    if expected_instance is not _UNSET:
+        guards += " AND provider_metadata #>> '{lifecycle,cluster_instance}' IS NOT DISTINCT FROM CAST(:expected_instance AS text)"
+        params["expected_instance"] = expected_instance
     sql = (
         f"UPDATE compute_sessions SET {', '.join(assignments)} "
         f"WHERE id = :id AND organization_id = :org {status_clause}"

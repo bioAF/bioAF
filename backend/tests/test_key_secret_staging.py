@@ -128,3 +128,80 @@ async def test_saving_a_new_key_records_its_version(session, admin_user):
     await update_gcp_config(body, current_user={"sub": str(admin_user.id)}, session=session)
     version = await PlatformConfigService.get(session, "gcp_service_account_key_version")
     assert version
+
+
+# -- review of 8d8c59b6 (finding 2): current configuration and an always-current version ----------------
+
+
+def test_equal_content_still_advances_the_recorded_version_so_an_older_key_cannot_return():
+    """A (v1) staged; the key changed to B (v2) and back to A (v3). A launch with A v3 finds the same content:
+    the Secret now records v3, so a delayed launch carrying B (v2) leaves A in place."""
+    core = _Core(_secret(KEY_V1, version="2026-12-19T10:00:00+00:00", resource_version="4"))
+    assert stage_gcp_key(
+        core, namespace="n", name="s", cfg=_cfg(KEY_V1, version="2026-12-19T14:00:00+00:00"), uses_key=True
+    )
+    [(kind, body)] = core.calls
+    assert kind == "replace" and body["metadata"]["annotations"]["bioaf.io/key-version"] == "2026-12-19T14:00:00+00:00"
+    assert base64.b64decode(body["data"]["key.json"]).decode() == KEY_V1
+    core.existing = _secret(KEY_V1, version="2026-12-19T14:00:00+00:00")
+    core.calls.clear()
+    assert stage_gcp_key(
+        core, namespace="n", name="s", cfg=_cfg(KEY_V2, version="2026-12-19T12:00:00+00:00"), uses_key=True
+    )
+    assert core.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_launch_stages_from_the_configuration_current_when_it_stages(session, db_engine, mode_adapter_factory):
+    """The launch acquired its cluster while key mode was set; the deployment switched to ``vm_default`` before
+    the key was staged. Nothing is staged or mounted (the configuration is read again right before staging)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.adapters.kubernetes.connection import GkeConnection
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+    from app.platform.platform_config_service import PlatformConfigService
+    from app.settings_contract import ComputeMode
+    from tests.test_interactive_runner_identity import FakeCore, _backend
+
+    ca = "Y2EtYQ=="
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    for key, value in {
+        "gke_cluster_endpoint": "https://a",
+        "gke_cluster_ca_cert": ca,
+        "gcp_credential_source": "service_account_key",
+        "gcp_service_account_key": KEY_V1,
+        "gcp_service_account_key_version": "2026-12-19T10:00:00+00:00",
+        "notebook_runner_sa_email": "runner@proj.iam.gserviceaccount.com",
+    }.items():
+        await PlatformConfigService.set(session, key, value)
+    await session.commit()
+    provider = mode_adapter_factory(KubernetesNotebookProvider, factory, mode=ComputeMode.KUBERNETES)
+    await provider._gke.load_cluster_config(force=True)
+    client = MagicMock(name="client-a")
+    client._bioaf_config = dict(provider._gke._cluster_config)
+    provider._gke._entry = (client, ("https://a", ca))
+    provider._gke._client_created_at = __import__("time").monotonic()
+    core = FakeCore(accounts={"bioaf-notebook-runner": {}})
+    real_namespace = provider.ensure_notebook_namespace
+
+    async def namespace_then_the_mode_changes(*a, **kw):
+        await real_namespace(*a, **kw)
+        async with factory() as db:
+            await PlatformConfigService.set(db, "gcp_credential_source", "vm_default")
+            await db.commit()
+
+    async def refresh():
+        await provider._gke.load_cluster_config(force=True)
+
+    spec = {"session_type": "jupyter", "session_id": 42, "user_id": 7, "organization_id": 1, "cpu_cores": 1}
+    spec.update(memory_gb=2, cluster_instance=GkeConnection.instance_of("https://a", ca))
+    with (
+        patch("app.platform.cloud_provider.backend_for", _backend("gke")),
+        patch.object(provider, "_get_k8s_core_client", return_value=core),
+        patch.object(provider, "_get_k8s_rbac_client", return_value=MagicMock()),
+        patch.object(provider, "_get_api_client_async", side_effect=refresh),
+        patch.object(provider, "ensure_notebook_namespace", side_effect=namespace_then_the_mode_changes),
+        patch.object(provider, "_poll_session_ready", create=True),
+    ):
+        await provider._k8s_launch_session(spec)
+    assert "bioaf-gcs-sa-key" not in core.secrets

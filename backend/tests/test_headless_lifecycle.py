@@ -1760,25 +1760,22 @@ async def test_a_displaced_headless_claimant_deletes_nothing_and_never_clears_th
     result, lifecycle = await _headless_terminate(db_engine, cs.id, adapter)
     assert lifecycle["cleanup"].get("state") != "complete"
     if point == "between":
-        assert deleted == []
-        assert lifecycle["cleanup"]["save_outputs"] is True
-        assert result is None or result.save_owed  # the newer claimant's save stands over this attempt
-    else:
-        assert lifecycle["cleanup"]["save_outputs"] is False  # its confirmed save stays confirmed
+        assert deleted == []  # the successor (decided from the row) only releases
+    assert lifecycle["cleanup"]["save_outputs"] is False  # its confirmed save stays confirmed
 
 
 @pytest.mark.asyncio
 async def test_a_headless_release_that_owes_no_save_holds_the_claim(session, admin_user, monkeypatch, db_engine):
     """A run released without a save (it never ran) claims exclusively too: no save starts beside it."""
-    from app.services.notebook_lifecycle import claim_save
+    from app.services.notebook_lifecycle import acquire
 
     cs = await _bound_run(session, admin_user, monkeypatch)
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     competing: list = []
 
     async def terminate_session(session_id, **kw):
-        async with factory() as db:
-            competing.append(await claim_save(db, await db.get(ComputeSession, cs.id)))
+        async with factory() as db:  # a worker that owes the run's save, while the release runs
+            competing.append(await acquire(db, await db.get(ComputeSession, cs.id), default_owed=True))
         confirm = kw.get("confirm_release")
         assert confirm is not None
         if not await confirm():
@@ -2114,3 +2111,57 @@ async def test_a_headless_ending_commits_its_obligation_with_its_status(
     assert stored.status in ("failed", "stopped")
     cleanup = nes._lifecycle(stored)["cleanup"]
     assert cleanup["save_outputs"] is True and cleanup["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_recovery_of_an_adopted_runs_interrupted_idle_stop_registers_its_outputs(
+    session, admin_user, monkeypatch, db_engine
+):
+    """Review of 8d8c59b6 (finding 6): an adopted run (its launch reply lost, its Pod adopted) whose idle stop was
+    interrupted is settled like any run: saved, registered, released (not the failed-launch watch)."""
+    from sqlalchemy import select
+
+    from tests.test_notebook_terminate_safety import _gone
+
+    cs = await _bound_run(session, admin_user, monkeypatch, status="stopped")
+    sid = cs.id
+    until = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+    await _another_worker(
+        db_engine,
+        sid,
+        lifecycle={
+            "launch": "adopted",
+            "late_launch_until": until,
+            "cleanup": {"state": "pending", "save_outputs": True},
+        },
+    )
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    out = {
+        "filename": "result.csv",
+        "gcs_uri": f"gs://bioaf-working/sessions/{sid}/outputs/result.csv",
+        "size_bytes": 3,
+    }
+
+    async def terminate_session(session_id, **kw):
+        assert kw["ran"] is True
+        await kw["before_release"]([out])
+        assert await kw["confirm_release"]()
+        return TerminationResult(saved=True, release=_gone())
+
+    adapter.terminate_session = terminate_session
+    adapter.get_session_status = AsyncMock(
+        return_value=SessionStatus(session_id="s", status=ServiceState.RUNNING, pod_state="owned", pod_uid="pod-uid-1")
+    )
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=adapter),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+        patch(
+            "app.services.session_output_service.SessionOutputService.move_outputs_to_results_bucket",
+            AsyncMock(return_value=""),
+        ),
+    ):
+        await NotebookExecutionService.reconcile_pending(factory)
+    async with factory() as db:
+        names = (await db.execute(select(File.filename).where(File.source_notebook_session_id == sid))).scalars().all()
+    assert names == ["result.csv"]

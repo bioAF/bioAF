@@ -337,13 +337,20 @@ async def test_a_refresh_during_launch_never_stages_another_clusters_credentials
         patch.object(provider, "_get_k8s_rbac_client", return_value=MagicMock()),
         patch.object(provider, "_get_api_client_async", AsyncMock()),
     ):
-        result = await provider._k8s_launch_session(spec)
-    assert result["cluster_instance"] == instance_a
+        # The stored settings now name cluster B: re-read before staging, the launch on A is refused (review of
+        # 8d8c59b6): nothing of B's is staged, and nothing is created.
+        from app.adapters.notebooks.kubernetes import NotebookClusterChangedError
+
+        with pytest.raises(NotebookClusterChangedError):
+            await provider._k8s_launch_session(spec)
+    assert "pod" not in core.created
+    assert all(
+        base64.b64decode(secret["data"]["key.json"]).decode() != "key-b"
+        for secret in core.secrets.values()
+        if isinstance(secret, dict) and "key.json" in (secret.get("data") or {})
+    )
     if cluster_backend == "eks":
-        assert core.accounts["bioaf-notebook-runner"][IRSA] == ROLE
-    else:
-        staged = core.secrets["bioaf-gcs-sa-key"]["data"]["key.json"]
-        assert base64.b64decode(staged).decode() == "key-a"
+        assert core.accounts["bioaf-notebook-runner"].get(IRSA) in (None, ROLE)
 
 
 @pytest.mark.parametrize("cluster_backend", ["gke", "eks"])
@@ -375,15 +382,16 @@ async def test_a_refresh_during_deploy_never_selects_another_clusters_runner_or_
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch("app.runtime.spawn"),
     ):
-        await provider.deploy(9, "s3://b/k", "Dataset", workload=workload)
-    annotation = IRSA if cluster_backend == "eks" else WI
-    assert core.accounts["bioaf-cellxgene-runner"][annotation] == runner_a
-    if cluster_backend == "gke":
-        import base64
+        # The stored settings now name cluster B: re-read before staging, the deploy on A is refused (review of
+        # 8d8c59b6): no runner of B's is selected, nothing of B's is staged, no viewer is created.
+        from app.adapters.cellxgene.kubernetes import ViewerClusterChangedError
 
-        assert base64.b64decode(core.secrets["gcp-sa-key"]["data"]["key.json"]).decode() == "key-a"
-    else:
-        assert "gcp-sa-key" not in core.secrets
+        with pytest.raises(ViewerClusterChangedError):
+            await provider.deploy(9, "s3://b/k", "Dataset", workload=workload)
+    annotation = IRSA if cluster_backend == "eks" else WI
+    assert core.accounts.get("bioaf-cellxgene-runner", {}).get(annotation) in (None, runner_a)
+    assert "gcp-sa-key" not in core.secrets
+    apps.create_namespaced_deployment.assert_not_called()
 
 
 # -- review of 4aefd563 (finding 6): the runner comes from the launch's fresh configuration ---------------

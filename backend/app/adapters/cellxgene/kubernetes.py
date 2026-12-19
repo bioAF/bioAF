@@ -264,7 +264,14 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             candidates.append(cfg.get("cellxgene_runner_role_arn"))
         runner_identity = recorded_identity(candidates, workload="cellxgene viewer")
         await self.ensure_cellxgene_namespace(namespace, gcp_sa_email=runner_identity, handle=handle)
-        has_gcs_key = await self._ensure_gcp_secret(namespace, handle.core, cfg)
+        # The key Secret from the configuration as stored now (for this cluster), not the one read at acquisition.
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
+        try:
+            current = await self._gke.current_config(handle)
+        except ClusterTargetMismatch as exc:
+            raise ViewerClusterChangedError("The cluster changed while the viewer was being created.") from exc
+        has_gcs_key = await self._ensure_gcp_secret(namespace, handle.core, current)
 
         name = workload.deployment_name
         labels = viewer_labels(workload)

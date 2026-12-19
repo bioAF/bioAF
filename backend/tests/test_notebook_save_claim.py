@@ -18,9 +18,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.adapters.models import NotebookWorkload, ServiceState, TerminationResult
 from app.models.notebook_session import NotebookSession
-from app.services.notebook_service import terminate_verified
 from tests.support.notebook_identity import bound
 from tests.support.notebook_contract import NotebookContract
+from tests.support.notebook_stop import stop_and_verify
 
 
 class _SlowAdapter(NotebookContract):
@@ -92,7 +92,7 @@ async def test_a_second_save_while_one_runs_does_nothing_and_the_obligation_is_d
     async def first():
         async with factory() as db:
             row = await db.get(NotebookSession, ns.id)
-            result = await terminate_verified(db, row, adapter, ran=True)
+            result = await stop_and_verify(db, row, adapter)
             await db.commit()
             return result
 
@@ -107,7 +107,7 @@ async def test_a_second_save_while_one_runs_does_nothing_and_the_obligation_is_d
     async with factory() as db:
         row = await db.get(NotebookSession, ns.id)
         try:
-            second = await asyncio.wait_for(terminate_verified(db, row, adapter, ran=True), 5)
+            second = await asyncio.wait_for(stop_and_verify(db, row, adapter), 5)
         finally:
             adapter.finish.set()
         await db.commit()
@@ -128,7 +128,7 @@ async def test_an_expired_claim_does_not_block_a_retry(session, admin_user, db_e
     adapter.finish.set()
     async with factory() as db:
         row = await db.get(NotebookSession, ns.id)
-        await terminate_verified(db, row, adapter, ran=True)
+        await stop_and_verify(db, row, adapter)
         await db.commit()
     assert adapter.calls == 1
 
@@ -147,9 +147,8 @@ async def test_stop_during_a_manual_sync_leaves_the_save_owed_and_cleanup_saves_
     adapter.finish.set()
 
     async with factory() as db:
-        row = await db.get(NotebookSession, ns.id)
-        row.status = "stopped"
-        stopped = await terminate_verified(db, row, adapter, ran=True)
+        row = await db.get(NotebookSession, ns.id)  # running: the Stop records its intent and owed save
+        stopped = await stop_and_verify(db, row, adapter)
         await db.commit()
     assert adapter.calls == 0  # never while the manual sync runs
     assert stopped.provider_details == {}
@@ -179,20 +178,22 @@ async def test_stop_during_a_manual_sync_leaves_the_save_owed_and_cleanup_saves_
 
 
 @pytest.mark.asyncio
-async def test_a_failed_claim_against_another_stop_records_its_save_as_owed_again(session, admin_user, db_engine):
-    """A second Stop while another Stop holds the claim acts on nothing, and records its save as owed again
-    (``save_again``): the holder's confirmed save does not clear it (review of bb8ce971)."""
+async def test_a_stop_while_another_worker_holds_the_claim_records_its_intent_and_acts_on_nothing(
+    session, admin_user, db_engine
+):
+    """A Stop while another worker holds the claim records its intent from the current row (stopped, its save
+    owed) and acts on nothing; it adds no second obligation (review of 8d8c59b6)."""
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     now = datetime.now(timezone.utc).isoformat()
     ns = await _seed(session, admin_user, save_claim={"token": "stop", "at": now, "obligation": True})
     adapter = _SlowAdapter()
     async with factory() as db:
         row = await db.get(NotebookSession, ns.id)
-        await terminate_verified(db, row, adapter, ran=True, fresh=True)  # a second Stop: a new request
+        await stop_and_verify(db, row, adapter)  # a second Stop: a new request
         await db.commit()
     assert adapter.calls == 0
     cleanup = (await _lifecycle(factory, ns.id))["cleanup"]
-    assert cleanup["save_outputs"] is True and cleanup["save_again"] is True and cleanup["state"] == "pending"
+    assert cleanup["save_outputs"] is True and "save_again" not in cleanup and cleanup["state"] == "pending"
 
 
 # -- review of bb8ce971 (finding 7): manual sync acts only on a verified, recorded identity ------------
@@ -315,3 +316,34 @@ async def test_a_manual_sync_that_lost_its_claim_records_no_success(session, adm
     after = await _sync(factory, ns.id, adapter, monkeypatch)
     assert len(adapter.synced) == 1
     assert (after.get("manual_sync") or {}).get("state") != "saved"
+
+
+# -- review of 8d8c59b6 (finding 3): a manual sync claims only a running session on its recorded identity ---
+
+
+@pytest.mark.parametrize("change", ["stopped", "cluster replaced"])
+@pytest.mark.asyncio
+async def test_a_manual_sync_read_before_a_change_runs_nothing(session, admin_user, db_engine, monkeypatch, change):
+    from app.adapters.models import OwnedIdentity
+    from app.api import notebook_sessions
+    from tests.support.notebook_identity import INSTANCE
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user)
+    adapter = _SyncAdapter(OwnedIdentity(state="bound", cluster_instance=INSTANCE))
+    monkeypatch.setattr(notebook_sessions, "get_notebook_adapter", lambda: adapter)
+    async with factory() as db:
+        stale = await db.get(NotebookSession, ns.id)  # read while running
+        async with factory() as other:
+            row = await other.get(NotebookSession, ns.id)
+            if change == "stopped":
+                row.status = "stopped"
+            else:
+                row.provider_metadata = {
+                    **row.provider_metadata,
+                    "lifecycle": {**row.provider_metadata["lifecycle"], "cluster_instance": "a-replacement"},
+                }
+            await other.commit()
+        await notebook_sessions._manual_sync(db, stale)
+    assert adapter.synced == []
+    assert ((await _lifecycle(factory, ns.id)).get("manual_sync") or {}).get("state") != "saved"

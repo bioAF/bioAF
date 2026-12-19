@@ -20,6 +20,7 @@ from app.services.session_output_service import SessionOutputService
 from tests.support.notebook_identity import bound
 from tests.support.object_store import recording_store
 from tests.support.notebook_contract import NotebookContract
+from tests.support.notebook_stop import stop_and_settle
 
 pytestmark = pytest.mark.asyncio
 
@@ -164,6 +165,7 @@ async def test_the_inventory_is_committed_before_the_pod_is_released_and_survive
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     ns, store, files = await _world(session, admin_user)
     sid = ns.id
+    ns.status = "running"  # a Stop of a session that ran: its save is owed
     await PlatformConfigService.set(session, "working_bucket_name", WORK)
     await session.commit()
     seen = {}
@@ -175,9 +177,7 @@ async def test_the_inventory_is_committed_before_the_pod_is_released_and_survive
         patch("app.adapters.registry.get_storage_adapter", return_value=store),
         patch.object(SessionOutputService, "register_outputs", AsyncMock(side_effect=RuntimeError("crash"))),
     ):
-        await NotebookService.terminate_and_save_outputs(
-            session, ns, ran=True, adapter=_SavingAdapter(files, check=check)
-        )
+        await stop_and_settle(session, ns, adapter=_SavingAdapter(files, check=check))
     assert seen["pending"] is not None  # durable before the Pod went
     await session.rollback()  # the caller's own transaction is lost
     pending, _ = await _pending(factory, sid)
@@ -198,16 +198,14 @@ async def test_an_unsuccessful_save_registers_nothing_and_a_retry_registers_its_
     await PlatformConfigService.set(session, "working_bucket_name", WORK)
     await session.commit()
     with patch("app.adapters.registry.get_storage_adapter", return_value=store):
-        await NotebookService.terminate_and_save_outputs(
-            session, ns, ran=True, adapter=_SavingAdapter(files, saved=False)
-        )
+        await stop_and_settle(session, ns, adapter=_SavingAdapter(files, saved=False))
         await session.commit()
         assert (await session.execute(select(File.id).where(File.source_notebook_session_id == sid))).all() == []
 
         updated = [dict(f, size_bytes=f["size_bytes"] + 100) for f in files]
         for f in updated:
             store.put(f["gcs_uri"], b"x" * f["size_bytes"])
-        await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=_SavingAdapter(updated))
+        await stop_and_settle(session, ns, adapter=_SavingAdapter(updated))
         await session.commit()
     sizes = sorted(
         (await session.execute(select(File.size_bytes).where(File.source_notebook_session_id == sid))).scalars()
@@ -276,11 +274,12 @@ async def test_a_lost_release_reply_after_a_confirmed_save_never_saves_again(ses
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     ns, store, files = await _world(session, admin_user)
     sid = ns.id
+    ns.status = "running"  # a Stop of a session that ran: its save is owed
     await PlatformConfigService.set(session, "working_bucket_name", WORK)
     await session.commit()
     adapter = _LostReleaseReplyAdapter(files)
     with patch("app.adapters.registry.get_storage_adapter", return_value=store):
-        await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=adapter)
+        await stop_and_settle(session, ns, adapter=adapter)
         await session.commit()
     async with factory() as db:
         row = await db.get(NotebookSession, sid)
@@ -323,9 +322,11 @@ class _ConfirmedAdapter(_LostReleaseReplyAdapter):
         return TerminationResult(status=ServiceState.STOPPED, output_files=outputs, saved=True, release=release)
 
 
-async def test_a_crash_during_stop_never_registers_a_still_running_sessions_first_save(session, admin_user, db_engine):
-    """Fourth review: recovery moved the first save to results while the session ran on; a later Stop's
-    newer bytes were then never registered."""
+async def test_a_crash_during_stop_leaves_its_confirmed_save_to_be_registered_once(session, admin_user, db_engine):
+    """Fourth review asked that a still-running session's first save never be taken as its result. A Stop now
+    commits ``stopped`` before any remote work (review of 6c12d335), so a session never runs on after its Stop:
+    the confirmed save is the session's last, and recovery registers it exactly once (a second Stop adds
+    nothing)."""
     from app.platform.platform_config_service import PlatformConfigService
 
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
@@ -336,41 +337,16 @@ async def test_a_crash_during_stop_never_registers_a_still_running_sessions_firs
     await session.commit()
     with patch("app.adapters.registry.get_storage_adapter", return_value=store):
         with pytest.raises(_Crash):
-            await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=_CrashAfterRecording(files))
+            await stop_and_settle(session, ns, adapter=_CrashAfterRecording(files))
     await session.rollback()
-
+    async with factory() as db:
+        assert (await db.get(NotebookSession, sid)).status == "stopped"
     with patch("app.adapters.registry.get_storage_adapter", return_value=store):
-        await _pass(factory)  # the session still runs: its first save is not its result
+        await _pass(factory)
+        await _pass(factory)
     async with factory() as db:
-        assert (await db.execute(select(File.id).where(File.source_notebook_session_id == sid))).all() == []
-
-    async with factory() as db:  # the dead worker's claim expires (45 minutes) before the next Stop
-        from datetime import datetime, timedelta, timezone
-
-        row = await db.get(NotebookSession, sid)
-        assert row is not None
-        lifecycle = dict((row.provider_metadata or {})["lifecycle"])
-        lifecycle["save_claim"] = {
-            **lifecycle["save_claim"],
-            "at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
-        }
-        row.provider_metadata = {**(row.provider_metadata or {}), "lifecycle": lifecycle}
-        await db.commit()
-    newer = [dict(f, size_bytes=f["size_bytes"] + 50) for f in files]
-    for f in newer:
-        store.put(f["gcs_uri"], b"n" * f["size_bytes"])
-    async with factory() as db:
-        row = await db.get(NotebookSession, sid)
-        assert row is not None
-        with patch("app.adapters.registry.get_storage_adapter", return_value=store):
-            await NotebookService.terminate_and_save_outputs(db, row, ran=True, adapter=_ConfirmedAdapter(newer))
-        await db.commit()
-    async with factory() as db:
-        sizes = sorted(
-            s or 0
-            for s in (await db.execute(select(File.size_bytes).where(File.source_notebook_session_id == sid))).scalars()
-        )
-    assert sizes == sorted(f["size_bytes"] for f in newer)
+        registered = (await db.execute(select(File.id).where(File.source_notebook_session_id == sid))).all()
+    assert len(registered) == len(files)
 
 
 async def test_output_recovery_rotates_past_sessions_that_keep_failing(session, admin_user, db_engine, monkeypatch):
@@ -428,20 +404,20 @@ async def test_a_second_stop_during_a_crashed_stops_claim_registers_nothing_earl
     await session.commit()
     with patch("app.adapters.registry.get_storage_adapter", return_value=store):
         with pytest.raises(_Crash):
-            await NotebookService.terminate_and_save_outputs(session, ns, ran=True, adapter=_CrashAfterRecording(files))
+            await stop_and_settle(session, ns, adapter=_CrashAfterRecording(files))
     await session.rollback()
-    async with factory() as db:  # the second Stop (a new request): the crashed worker's claim still holds
+    async with factory() as db:  # the second Stop: the session is already stopped, the crashed claim still holds
         row = await db.get(NotebookSession, sid)
         assert row is not None
-        await NotebookService.terminate_and_save_outputs(
-            db, row, ran=True, adapter=_ConfirmedAdapter(files), fresh=True
-        )
-        row.status = "stopped"
+        second = _ConfirmedAdapter(files)
+        await stop_and_settle(db, row, adapter=second)
         await db.commit()
+    assert second.terminate_calls == []  # it adds no save and claims nothing
     with patch("app.adapters.registry.get_storage_adapter", return_value=store):
         await _pass(factory)
-    async with factory() as db:
-        assert (await db.execute(select(File.id).where(File.source_notebook_session_id == sid))).all() == []
+    async with factory() as db:  # the first Stop's confirmed save is the session's last: registered once
+        registered = (await db.execute(select(File.id).where(File.source_notebook_session_id == sid))).all()
+    assert len(registered) == len(files)
 
 
 async def test_registering_an_output_again_after_it_moved_skips_it(session, admin_user):

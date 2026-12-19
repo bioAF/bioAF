@@ -365,7 +365,11 @@ class NotebookExecutionService:
         status = await _status(adapter, cs)
         pod_state, name, uid = status.pod_state, status.pod_name, status.pod_uid
         if pod_state == "absent":
-            if until is None or _now() >= until:
+            if lifecycle.get("pod_uid"):
+                # A late Pod that was adopted is gone: settled through the shared outcome (an owed save is
+                # recorded as lost work, never silently cleared).
+                await NotebookExecutionService._terminate(session, cs, ran=True, register=False)
+            elif until is None or _now() >= until:
                 await _cleanup(session, cs, "complete", save_outputs=False)
             return
         verifiable = pod_state == "owned" and bool(name) and bool(uid or lifecycle.get("pod_uid"))
@@ -490,7 +494,7 @@ class NotebookExecutionService:
                 "pod_uid": _lifecycle(cs).get("pod_uid"),
             },
             # A run's ending owes its save unless the record already decided (a confirmed save is final).
-            fresh=False,
+            statuses=None,
             default_owed=ran,
             register=register,
             working_bucket=working_bucket,
@@ -583,25 +587,27 @@ class NotebookExecutionService:
                         await db.refresh(cs)
                         if cs.status not in ("failed", "completed", "stopped"):
                             continue
-                        if _lifecycle(cs).get("late_launch_until") and (_lifecycle(cs).get("cleanup") or {}).get(
+                        # Only a run that failed to launch is watched for a late Pod; an adopted run (its launch
+                        # reply lost, its Pod adopted) is settled and registered like any other run.
+                        if NotebookExecutionService.failed_to_launch(cs) and (_lifecycle(cs).get("cleanup") or {}).get(
                             "state"
                         ) not in ("complete", "blocked"):
                             await NotebookExecutionService._watch_late_launch(db, cs, get_notebook_adapter())
                             await db.commit()
                             continue
-                        if cs.status != "failed":
-                            # A finished run's recorded results not yet registered or moved (an idle stop),
-                            # through their one owner; the run's status stands. A failed run's files are never
-                            # registered (headless registration eligibility).
-                            from app.services.notebook_service import NotebookService
-
-                            await NotebookService.finish_outputs(db, cs)
                         from app.services.notebook_lifecycle import work_remains
 
                         if work_remains(_lifecycle(cs)):
                             # The shared rule: a save owed (whatever state an older record shows) or a release
                             # owed. Whether the save runs is decided by the claim, from the current row.
                             await NotebookExecutionService._terminate(db, cs, ran=False, register=cs.status != "failed")
+                        if cs.status != "failed":
+                            # A finished run's recorded results (a save just settled, or one an earlier worker
+                            # recorded) through their one owner; the run's status stands. A failed run's files
+                            # are never registered (headless registration eligibility).
+                            from app.services.notebook_service import NotebookService
+
+                            await NotebookService.finish_outputs(db, cs)
                     await db.commit()
                     if cs.status in ("completed", "failed") and (_lifecycle(cs).get("cleanup") or {}).get("state") in (
                         "complete",
@@ -804,9 +810,7 @@ async def _adopt_and_hold(session: AsyncSession, cs: ComputeSession, adapter, *,
     if adapter.manages_workloads is not True or bound.strict:
         return bound
     status_before = cs.status
-    adopted = await adopt_in_window(
-        session, adapter, cs, bound, launch=launch, on_adopted=lambda: _link_inputs(session, cs)
-    )
+    adopted = await adopt_in_window(session, adapter, cs, bound, launch=launch)
     if adopted is None:
         return None
     held = await session.scalar(
@@ -825,27 +829,9 @@ async def _adopt_and_hold(session: AsyncSession, cs: ComputeSession, adapter, *,
 
 
 async def _link_inputs(session: AsyncSession, cs: ComputeSession) -> None:
-    """The run's input provenance links (once), from the inputs remembered with its reservation."""
-    from app.models.notebook_session_file import NotebookSessionFile
+    from app.services.notebook_lifecycle import link_inputs
 
-    wanted = [int(f) for f in (_lifecycle(cs).get("input_file_ids") or [])]
-    if not wanted:
-        return
-    have = set(
-        (
-            await session.execute(
-                select(NotebookSessionFile.file_id).where(
-                    NotebookSessionFile.session_id == cs.id, NotebookSessionFile.access_type == "input"
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    for fid in wanted:
-        if fid not in have:
-            session.add(NotebookSessionFile(session_id=cs.id, file_id=fid, access_type="input"))
-    await session.flush()
+    await link_inputs(session, cs)
 
 
 async def _status(adapter, cs: ComputeSession):
