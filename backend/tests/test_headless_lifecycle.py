@@ -2263,3 +2263,41 @@ async def test_an_interrupted_save_of_a_run_that_then_failed_leaves_no_outstandi
     lifecycle = nes._lifecycle(await _stored(db_engine, sid))
     assert not isinstance(lifecycle.get("outputs_pending"), dict)
     assert lifecycle["outputs_unregistered"]["id"] == "inv-1"
+
+
+# -- review of 18327fd9 (finding 7): input provenance owed durably, retried by recovery ---------------------
+
+
+def _failing_once(monkeypatch):
+    from app.services import notebook_lifecycle
+
+    real = getattr(notebook_lifecycle, "_insert_input_links", None)
+    calls: list = []
+
+    async def insert(db, ns, wanted):
+        calls.append(ns.id)
+        if len(calls) == 1:
+            raise RuntimeError("database hiccup")
+        return await real(db, ns, wanted)
+
+    monkeypatch.setattr(notebook_lifecycle, "_insert_input_links", insert, raising=False)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_a_headless_runs_failed_input_links_are_retried_by_recovery(session, admin_user, monkeypatch, db_engine):
+    """The first link fails (isolated: the launch stands); the obligation is recorded, and the periodic pass
+    retries it idempotently whatever the run's cleanup, until the links exist."""
+    fid = await _input_file(session, admin_user)
+    _failing_once(monkeypatch)
+    adapter = _adapter(status=ServiceState.RUNNING)
+    cs = await _launch(session, admin_user, monkeypatch, adapter, input_file_ids=[fid])
+    await session.commit()
+    assert await _inputs_of(db_engine, cs.id) == []
+    assert nes._lifecycle(await _stored(db_engine, cs.id))["input_links"] == "owed"
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    for _ in range(2):
+        with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+            await NotebookExecutionService.reconcile_pending(factory)
+    assert await _inputs_of(db_engine, cs.id) == [fid]
+    assert nes._lifecycle(await _stored(db_engine, cs.id))["input_links"] == "linked"

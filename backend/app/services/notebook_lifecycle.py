@@ -1078,27 +1078,90 @@ def unique_inputs(input_file_ids) -> list[int]:
     return list(dict.fromkeys(int(fid) for fid in (input_file_ids or [])))
 
 
-async def link_inputs(db: AsyncSession, ns) -> None:
-    """A confirmed workload's input provenance links, once, from the inputs remembered with its reservation
-    (``lifecycle.input_file_ids``): interactive and headless, on a launch reply that names the created Pod or an
-    adoption that found it. Idempotent (an existing link is kept) and isolated: a provenance failure is logged
-    and never undoes the caller's identity record or blocks its cleanup."""
-    from sqlalchemy.dialects.postgresql import insert
+_INPUT_LINKS = "provider_metadata #>> '{lifecycle,input_links}'"
 
-    from app.models.notebook_session_file import NotebookSessionFile
 
+async def _set_input_links(db: AsyncSession, ns, state: str, *, unless: str | None = None) -> None:
+    params = {"id": ns.id, "org": ns.organization_id, "state": state}
+    guard = ""
+    if unless is not None:
+        guard = f" AND {_INPUT_LINKS} IS DISTINCT FROM :unless"
+        params["unless"] = unless
+    await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+            "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+            "|| jsonb_build_object('input_links', CAST(:state AS text))) "
+            f"WHERE id = :id AND organization_id = :org{guard}"
+        ),
+        params,
+    )
+
+
+async def _insert_input_links(db: AsyncSession, ns, wanted: list[int]) -> None:
+    """The links, each once (an existing one is kept), only to Files of the session's organization."""
+    await db.execute(
+        text(
+            "INSERT INTO notebook_session_files (session_id, file_id, access_type) "
+            "SELECT :sid, f.id, 'input' FROM files f WHERE f.id = ANY(:ids) AND f.organization_id = :org "
+            "ON CONFLICT ON CONSTRAINT uq_notebook_session_files_session_file_access DO NOTHING"
+        ),
+        {"sid": ns.id, "ids": wanted, "org": ns.organization_id},
+    )
+
+
+async def link_inputs(db: AsyncSession, ns) -> bool:
+    """A confirmed workload's input provenance links, from the inputs remembered with its reservation
+    (``lifecycle.input_file_ids``): interactive and headless, on a launch reply that names the created Pod, an
+    adoption that found it, and every retry. True once they are linked.
+
+    The obligation (``lifecycle.input_links: owed``) is written in the caller's transaction first, so it is
+    committed with the evidence that created it; the links and ``linked`` are then written together in an
+    isolated savepoint. A provenance failure is logged, never undoes the caller's work or blocks its cleanup,
+    and stays owed: both recovery passes retry it (``retry_input_links``), independently of cleanup.
+    Idempotent: an existing link is kept.
+    """
     wanted = unique_inputs(((ns.provider_metadata or {}).get("lifecycle") or {}).get("input_file_ids"))
     if not wanted:
-        return
+        return True
+    await db.flush()
+    await _set_input_links(db, ns, "owed", unless="linked")
+    linked = True
     try:
         async with db.begin_nested():
-            await db.execute(
-                insert(NotebookSessionFile)
-                .values([{"session_id": ns.id, "file_id": fid, "access_type": "input"} for fid in wanted])
-                .on_conflict_do_nothing()
-            )
+            await _insert_input_links(db, ns, wanted)
+            await _set_input_links(db, ns, "linked")
     except Exception as exc:
-        logger.warning("Notebook session %s: its input links were not recorded (%s)", ns.id, type(exc).__name__)
+        linked = False
+        logger.warning("Notebook session %s: its input links were not recorded yet (%s)", ns.id, type(exc).__name__)
+    await db.refresh(ns, ["provider_metadata"])
+    return linked
+
+
+async def retry_input_links(factory, *, session_types: tuple[str, ...], limit: int = CLEANUP_BATCH) -> int:
+    """The recovery of owed input links (``input_links: owed``), whatever the session's status or cleanup: each
+    through ``link_inputs`` in its own short transaction. Returns how many are linked now."""
+    ids = await _ids(
+        factory,
+        select(NotebookSession.id)
+        .where(
+            NotebookSession.session_type.in_(session_types),
+            _lifecycle_field("input_links") == "owed",
+        )
+        .order_by(NotebookSession.id)
+        .limit(limit),
+    )
+    linked = 0
+    for session_id in ids:
+        try:
+            async with factory() as db:
+                ns = await db.get(NotebookSession, session_id)
+                if ns is not None and await link_inputs(db, ns):
+                    linked += 1
+                await db.commit()
+        except Exception:
+            logger.exception("Retrying the input links of notebook session %s failed", session_id)
+    return linked
 
 
 async def adopt_in_window(
@@ -1242,6 +1305,8 @@ async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
     """
     now = now or datetime.now(timezone.utc)
     counts = {"observed": 0, "cleaned": 0, "errors": 0}
+    # Owed input provenance, independently of cleanup (and of whether the backend manages workloads).
+    counts["linked"] = await retry_input_links(factory, session_types=tuple(INTERACTIVE_SESSION_TYPES))
     if getattr(get_notebook_adapter(), "manages_workloads", False) is not True:
         return counts
 

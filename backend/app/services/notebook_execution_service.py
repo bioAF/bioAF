@@ -523,6 +523,10 @@ class NotebookExecutionService:
 
         from app.services.notebook_lifecycle import WORK_REMAINS_SQL
 
+        from app.services.notebook_lifecycle import retry_input_links
+
+        # Owed input provenance, independently of the run's cleanup.
+        await retry_input_links(session_factory, session_types=(HEADLESS_SESSION_TYPE,))
         state = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "cleanup", "state")
         observed = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "observed_at")
         async with session_factory() as db:

@@ -669,3 +669,34 @@ async def test_a_rejected_launch_gets_no_provenance_from_later_recovery_passes(
     async with factory() as db:
         links = (await db.execute(_select(NotebookSessionFile.file_id))).scalars().all()
     assert links == []
+
+
+# -- review of 18327fd9 (finding 7): input provenance owed durably, retried by recovery ---------------------
+
+
+@pytest.mark.asyncio
+async def test_an_interactive_sessions_failed_input_links_are_retried_by_recovery(
+    session, admin_user, factory, monkeypatch
+):
+    """The launch's link fails (isolated: the session starts); the obligation is recorded with it, and the
+    periodic pass retries it idempotently, independently of the session's cleanup."""
+    from sqlalchemy import select as _select
+
+    from app.models.notebook_session_file import NotebookSessionFile
+    from tests.test_headless_lifecycle import _failing_once
+
+    async def links(sid):
+        async with factory() as db:
+            query = _select(NotebookSessionFile.file_id).where(NotebookSessionFile.session_id == sid)
+            return (await db.execute(query)).scalars().all()
+
+    f = await _input_file(session, admin_user)
+    _failing_once(monkeypatch)
+    adapter = _SeesSpec(factory)
+    ns = await _launch_with_inputs(session, admin_user, adapter, monkeypatch, [f.id])
+    assert await links(ns.id) == []
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["input_links"] == "owed"
+    for _ in range(2):
+        await _pass(factory, adapter, monkeypatch, None)
+    assert await links(ns.id) == [f.id]
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["input_links"] == "linked"
