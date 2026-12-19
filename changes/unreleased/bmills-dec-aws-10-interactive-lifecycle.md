@@ -24,7 +24,11 @@
   at that moment; its save and release follow, and are finished by the periodic cleanup if the server
   restarts meanwhile. A second Stop of a stopping session adds nothing. An idle stop leaves alone a
   session that failed or was left for an operator meanwhile, and announces nothing then.
-- Accept a repeated input file once when starting a session.
+- Accept a repeated input file once when starting a session, and retry recording a session's input
+  files on later cleanup passes when the first attempt fails.
+- Leave a session that another cleanup completed or left for an operator as it is when a slower
+  cleanup arrives afterwards. Stop retries a session that was already left for an operator when Stop
+  was pressed, never one that is left for an operator afterwards.
 - Keep the recovered-home location and any lost-work note on a session through every later cleanup.
 - Run one save or cleanup of a session at a time. After a crash, a session's cleanup waits for the
   dead worker's claim to expire (45 minutes) before it releases the Pod.
@@ -45,6 +49,8 @@
 - Keep a run's completed or stopped result when a delayed launch error or a slower worker arrives
   afterwards, never save a run twice once its results were saved, and finish runs whose save was
   interrupted by a crash once the interrupted worker's claim expires.
+- Never add a failed run's files to the File list, even when it fails while its results are being
+  saved; its saved files stay recorded on the run.
 
 ### cellxgene
 
@@ -55,12 +61,17 @@
   plan deletes, and refuses the teardown if that cluster cannot be confirmed.
 - Publish a viewer's address only from the Service bioAF verified for that viewer.
 - Stage a viewer's runner identity and key from the same cluster its viewer is created on.
-- Reconnect to the cluster when its AWS region or Google credentials change, use a changed notebook
-  runner setting on the next launch, and update the stored Google key in the notebook and viewer
-  namespaces after it is rotated (never back to an older key).
-- Stage the stored Google key for notebook and viewer Pods only when the deployment uses key
-  credentials and bioAF can confirm the cluster it is starting on, and refuse to start one when a
-  Secret under bioAF's key Secret name belongs to something else.
+- Reconnect to the cluster when its AWS region or Google credentials change, and use a changed
+  notebook runner setting on the next launch.
+- Give each notebook session and each viewer its own copy of the stored Google key, taken when it
+  starts and removed with it. A rotated key reaches only sessions and viewers started after the
+  rotation; running ones keep the key they started with until they stop.
+- Stage the stored Google key only when the deployment uses key credentials and bioAF can confirm
+  the cluster it is starting on, and refuse to start a session or viewer when a Secret under its key
+  name belongs to something else.
+- Publish a viewer only when bioAF can confirm which cluster it is created on, and never count a
+  viewer as removed from a cluster other than that one. A viewer whose creation result was lost stays
+  under cleanup for an hour, so an object the cluster creates late is still removed.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
