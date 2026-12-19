@@ -1231,9 +1231,14 @@ class KubernetesNotebookProvider(NotebookProvider):
         else:
             container_port = 8787
 
-        core_client = await k8s_call(self._get_k8s_core_client)
+        # One client for every create, and the instance recorded is that client's: built together with no
+        # await between them, so a concurrent refresh cannot put the Pod on one cluster and the record on
+        # another. A client for any other instance than the reservation's creates nothing.
+        core_client = self._get_k8s_core_client()
+        pinned_instance = self._gke.client_instance()
+        self._require_instance(session_spec.get("cluster_instance"))
         secret_name = access_secret_name(session_id) if session_type == "jupyter" else None
-        workload = launch_workload(session_spec, namespace)
+        workload = launch_workload(session_spec, namespace).model_copy(update={"cluster_instance": pinned_instance})
         if secret_name:
             await self._create_or_adopt(
                 "secret",
@@ -1297,6 +1302,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             except Exception:
                 logger.warning("Access secret for session %s is not owned by its pod; it stays labelled", session_id)
 
+        service_uid = None
         # A headless run exposes no server: skip the LoadBalancer Service and the readiness poll
         # (there is nothing to reach). Its completion is polled off the notebook container's exit.
         if session_type != "headless":
@@ -1323,7 +1329,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 },
             }
             try:
-                await self._create_or_adopt(
+                created_service = await self._create_or_adopt(
                     "service",
                     service_name,
                     core_client.read_namespaced_service,
@@ -1333,11 +1339,13 @@ class KubernetesNotebookProvider(NotebookProvider):
                     body=service_manifest,
                 )
             except Exception:
-                # The pod was accepted; release it rather than leave it holding a node.
+                # The pod was accepted; release it (exactly the Pod created here) rather than leave it holding a node.
                 logger.exception("Creating service %s failed; releasing pod %s", service_name, pod_name)
-                await self.release_session_resources(launch_workload(session_spec, namespace))
+                await self.release_session_resources(workload.model_copy(update={"pod_uid": pod_uid}))
                 raise
             logger.info("Created service %s in %s", service_name, namespace)
+            created_uid = getattr(getattr(created_service, "metadata", None), "uid", None)
+            service_uid = created_uid if isinstance(created_uid, str) else None
 
             # Readiness is observed by the periodic notebook pass and the session list
             # (app.services.notebook_lifecycle), not by a task tied to this process.
@@ -1351,8 +1359,9 @@ class KubernetesNotebookProvider(NotebookProvider):
             "gcs_home_prefix": gcs_home_prefix,
             # Recorded so every later exec and delete addresses exactly this Pod, not a replacement.
             "pod_uid": pod_uid if isinstance(pod_uid, str) else None,
-            # The cluster instance the create went through (recorded when the reservation could not read it).
-            "cluster_instance": self._gke.client_instance(),
+            "service_uid": service_uid,
+            # The cluster instance the creates went through (recorded when the reservation could not read it).
+            "cluster_instance": pinned_instance,
         }
 
     @staticmethod
@@ -1424,6 +1433,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 update={
                     "cluster_instance": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("cluster_instance"),
                     "pod_uid": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("pod_uid"),
+                    "service_uid": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("service_uid"),
                 }
             ),
             None,
@@ -1432,70 +1442,55 @@ class KubernetesNotebookProvider(NotebookProvider):
     def recorded_workload(self, ns) -> NotebookWorkload | None:
         return self.resolve_workload(ns)[0]
 
-    async def bind_unrecorded_workload(self, workload: NotebookWorkload, launched_at: datetime) -> tuple:
-        """Evidence for a record with no cluster instance (from before instances were recorded, or a
-        reservation whose lookup failed): ``(state, cluster_instance, pod_uid)``.
+    async def bind_at_upgrade(self, workload: NotebookWorkload) -> dict:
+        """The upgrade identity step for one record from before identities were recorded.
 
-        ``bound``: the current cluster holds a Pod under the session's name that carries its identity
-        (labels, organization) and was created no later than its launch window, so it is the Pod that
-        launch created, not a later namesake (a replacement cluster's, or another session's). ``absent``: neither
-        the Pod nor the Service exists on the current cluster. ``unproven``: something exists that is not
-        provably the session's. ``unreadable``: the cluster could not be read. Only ``bound`` lets a caller act.
+        Run only by the operator's explicit upgrade step, on their confirmation that the cluster was not
+        replaced since these records were made. Reads the current cluster instance and the live objects
+        under the record's names; each one that carries the session's identity (labels, organization,
+        selector) contributes its UID. Returns ``{"state", "cluster_instance", "pod_uid", "service_uid"}``:
+        ``bound`` (something of it was found and recorded), ``nothing`` (none of it exists: the instance
+        alone is recorded), ``foreign`` (something under its names is not its own: nothing is recorded),
+        ``unreadable``.
         """
-        from datetime import timedelta
-
-        from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS, _pod_belongs
+        from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS, _pod_belongs, service_is_owned
 
         if self.is_local:
-            return ("unreadable", None, None)
+            return {"state": "unreadable"}
         try:
             await self._get_api_client_async()
+            core = self._get_k8s_core_client()
             instance = self._gke.client_instance()
-            core = await k8s_call(self._get_k8s_core_client)
         except Exception:
-            return ("unreadable", None, None)
+            return {"state": "unreadable"}
+        if not instance:
+            return {"state": "unreadable"}
+        loose = workload.model_copy(update={"pod_uid": None, "service_uid": None, "strict": False})
 
         def read(fn, name):
             try:
                 return fn(name=name, namespace=workload.namespace, _request_timeout=REQUEST_TIMEOUT_SECONDS), None
-            except Exception as exc:  # 404 is absence; anything else is unreadable
+            except Exception as exc:
                 return None, getattr(exc, "status", None)
 
-        # A launch that never recorded its names is addressed by the naming rule (never an empty name).
-        if not workload.pod_name:
-            workload = workload.model_copy(update={"pod_name": notebook_pod_name(workload.session_id)})
-        pod, pod_status = await asyncio.to_thread(read, core.read_namespaced_pod, workload.pod_name)
+        found: dict = {"cluster_instance": instance, "pod_uid": None, "service_uid": None}
+        pod_name = workload.pod_name or notebook_pod_name(workload.session_id)
+        pod, pod_status = await asyncio.to_thread(read, core.read_namespaced_pod, pod_name)
         if pod is None and pod_status != 404:
-            return ("unreadable", instance, None)
-        if launched_at.tzinfo is None:
-            launched_at = launched_at.replace(tzinfo=timezone.utc)
-
-        def from_this_launch(obj) -> bool:
-            # Created no later than this launch's window; anything later is a namesake (a replacement
-            # cluster's, or a later session's).
-            meta = obj.metadata
-            created = getattr(meta, "creation_timestamp", None) if meta else None
-            if created is None or getattr(meta, "deletion_timestamp", None):
-                return False
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            return created <= launched_at + timedelta(minutes=30)
-
-        if pod is None:
-            if workload.session_type == "headless" or not workload.service_name:
-                return ("absent", instance, None)
-            from app.adapters.notebooks.lifecycle import service_is_owned
-
+            return {"state": "unreadable"}
+        if pod is not None:
+            if not _pod_belongs(pod, loose):
+                return {"state": "foreign", **found}
+            found["pod_uid"] = pod.metadata.uid
+        if workload.service_name and workload.session_type != "headless":
             svc, svc_status = await asyncio.to_thread(read, core.read_namespaced_service, workload.service_name)
-            if svc is None:
-                return ("absent" if svc_status == 404 else "unreadable", instance, None)
-            # Only its Service is left: bound by the same evidence (its identity and its creation time).
-            if service_is_owned(svc, workload) and from_this_launch(svc):
-                return ("bound", instance, None)
-            return ("unproven", instance, None)
-        if not _pod_belongs(pod, workload) or not from_this_launch(pod):
-            return ("unproven", instance, None)
-        return ("bound", instance, pod.metadata.uid)
+            if svc is None and svc_status != 404:
+                return {"state": "unreadable"}
+            if svc is not None:
+                if not service_is_owned(svc, loose):
+                    return {"state": "foreign", **found}
+                found["service_uid"] = svc.metadata.uid
+        return {"state": "bound" if (found["pod_uid"] or found["service_uid"]) else "nothing", **found}
 
     async def live_pod_uid(self, workload: NotebookWorkload) -> str:
         """The UID of the running, not-deleting Pod carrying this workload's ownership labels (plan 03.5A).
@@ -1691,7 +1686,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         core_client = await k8s_call(self._get_k8s_core_client)
         pod_name_for_exec = pod_name if ran else ""
         if workload is not None:
-            pod_name, namespace = workload.pod_name, workload.namespace
+            # A launch that never recorded its names is addressed by the naming rule (never an empty name).
+            pod_name, namespace = workload.pod_name or pod_name, workload.namespace
+            workload = workload.model_copy(update={"pod_name": pod_name})
             pod_name_for_exec = pod_name if ran else ""
         elif user_id is not None and session_type in (*INTERACTIVE_SESSION_TYPES, "headless") and pod_name:
             # A caller that names the owner but not a verified workload: same builder, legacy names. The

@@ -164,7 +164,14 @@ class NotebookExecutionService:
             spec["input_files"] = input_files_spec
 
         adapter = get_notebook_adapter()
-        lifecycle: dict = {"reserved_at": _now().isoformat(), "launch": "pending", "instance_lookup": True}
+        from app.services.notebook_lifecycle import LATE_LAUNCH_WINDOW
+
+        lifecycle: dict = {
+            "reserved_at": _now().isoformat(),
+            "launch": "pending",
+            "instance_lookup": True,
+            "late_launch_until": (_now() + LATE_LAUNCH_WINDOW).isoformat(),
+        }
         if input_file_ids:
             # Remembered with the reservation, so an adopted run (whose launch reply was lost) still links
             # its inputs when its Pod is found.
@@ -202,6 +209,7 @@ class NotebookExecutionService:
                         else {}
                     ),
                     "launch": "accepted",
+                    "late_launch_until": None,  # the outcome is recorded: the window closes
                     **(
                         {"pod_uid": result.provider_details["pod_uid"]}
                         if isinstance(result.provider_details.get("pod_uid"), str)
@@ -236,8 +244,7 @@ class NotebookExecutionService:
                 **_lifecycle(cs),
                 "launch": "unknown",
                 "launch_error": {"reason": reason, "message": msg},
-                # Kept until the watch's cleanup completes (a cleanup record is rewritten on every attempt).
-                "late_launch_until": (_now() + HEADLESS_START_DEADLINE).isoformat(),
+                # Kept open (from the reservation): its own Pod may still appear and is adopted by its labels.
             }
             lifecycle["cleanup"] = {"state": "pending", "save_outputs": True, "updated_at": _now().isoformat()}
             cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": lifecycle}
@@ -371,11 +378,11 @@ class NotebookExecutionService:
     async def _watch_late_launch(session: AsyncSession, cs: ComputeSession, adapter) -> None:
         """A failed launch whose reply was lost: watch for its own Pod until its cleanup completes.
 
-        Each pass reads the run's Pod (bound by the shared identity rule). Absent: nothing until the start
-        window ends, then the watch closes. Present but its notebook not yet started: it waits (nothing to
-        save yet, and deleting it could discard a run about to start); only at the run deadline is a Pod that
-        never started released unsaved. Started (running or finished): saved (never registered: the run
-        failed), then released; a release that fails is retried, saving again only if no save was confirmed.
+        Each pass reads the run's Pod through the shared identity rule (its recorded instance; adopted by
+        its labels only while the launch window is open). Absent: nothing until the window passes, then the
+        watch closes. Present but its notebook not yet started: left alone until it starts or the run
+        deadline. Then it is saved (never registered: the run failed) and released; it is never released
+        unsaved, a save already confirmed (committed) is never repeated, and failing saves are bounded.
         Anything unverifiable deletes nothing and is left ``blocked`` at the run deadline.
         """
         lifecycle = _lifecycle(cs)
@@ -403,17 +410,13 @@ class NotebookExecutionService:
             }
             await session.flush()
             await _link_inputs(session, cs)
-        if status.status == ServiceState.STARTING:
-            if not past_deadline:
-                return  # its notebook has not started: nothing to save yet, and nothing is deleted
-            await NotebookExecutionService._terminate(session, cs, ran=False, register=False)
-            return
-        result = await NotebookExecutionService._terminate(
-            session, cs, ran=not _lifecycle(cs).get("late_saved"), register=False
-        )
-        if NotebookExecutionService._results_saved(result):
-            _lifecycle_set_top(cs, "late_saved", True)
-            await session.flush()
+        if status.status == ServiceState.STARTING and not past_deadline:
+            return  # its notebook has not started: nothing to save yet, and nothing is deleted
+        # Never released unsaved: a save is attempted unless one was already confirmed (the committed
+        # record, ``cleanup.save_outputs: false``, which survives a crash or a lost release reply). A Pod
+        # that never started fails its save; those attempts are bounded, then it is left for an operator.
+        owed = (_lifecycle(cs).get("cleanup") or {}).get("save_outputs") is not False
+        await NotebookExecutionService._terminate(session, cs, ran=owed, register=False)
 
     @staticmethod
     def failed_to_launch(cs: ComputeSession) -> bool:
@@ -492,19 +495,9 @@ class NotebookExecutionService:
         if cleanup_state == "blocked":
             # Left for an operator: nothing acts on it automatically again.
             return None
-        state, _bound, why = await _bind(adapter, cs)
-        if state == "absent":
-            # Recorded before the lifecycle, and nothing of it is on the current cluster.
-            _record_cleanup(cs, "complete", save_outputs=False)
-            if ran:
-                _lifecycle_set(cs, "work_lost", "the pod was gone before its results were saved")
-            await session.flush()
-            return None
+        state, bound, why = await _bind(adapter, cs)
         if state != "ok":
-            if state == "blocked":
-                _block(cs, why)
-            else:
-                _record_cleanup(cs, "pending", save_outputs=ran)
+            _block(cs, why)
             await session.flush()
             return None
         working_bucket = await NotebookExecutionService._working_bucket(session)
@@ -539,6 +532,8 @@ class NotebookExecutionService:
                 pod_uid=_lifecycle(cs).get("pod_uid"),
                 ran=ran,
                 before_release=record_saved if ran else None,
+                # The bound identity (recorded instance and UIDs; strict outside a late-launch window).
+                **({"workload": bound} if getattr(adapter, "manages_workloads", False) is True else {}),
             )
         except Exception as exc:
             logger.warning("Headless session %s was not released now (error_type=%s)", cs.id, type(exc).__name__)
@@ -743,22 +738,10 @@ class NotebookExecutionService:
 
 
 async def _bind(adapter, cs: ComputeSession):
-    """The shared cluster identity rule (``notebook_lifecycle.bind_identity``) for this run; a binding found
-    by evidence is recorded (its cluster instance and Pod UID), so every later read and action uses it."""
+    """The shared cluster identity rule (``notebook_lifecycle.bind_identity``) for this run."""
     from app.services.notebook_lifecycle import bind_identity
 
-    lifecycle = _lifecycle(cs)
-    state, bound, why = await bind_identity(adapter, lifecycle, _workload(cs), cs.started_at or cs.created_at or _now())
-    if state == "ok" and bound is not None and not lifecycle.get("cluster_instance") and bound.cluster_instance:
-        cs.provider_metadata = {
-            **(cs.provider_metadata or {}),
-            "lifecycle": {
-                **lifecycle,
-                "cluster_instance": bound.cluster_instance,
-                **({"pod_uid": bound.pod_uid} if bound.pod_uid and not lifecycle.get("pod_uid") else {}),
-            },
-        }
-    return state, bound, why
+    return await bind_identity(adapter, _lifecycle(cs), _workload(cs))
 
 
 def _block(cs: ComputeSession, detail: str) -> None:
@@ -826,7 +809,7 @@ async def _status(adapter, cs: ComputeSession):
     answer decides nothing (``pod_state``: ``unbound``)."""
     from app.adapters.models import SessionStatus
 
-    state, _bound, _why = await _bind(adapter, cs)
+    state, bound, _why = await _bind(adapter, cs)
     if state != "ok":
         return SessionStatus(
             session_id=str(cs.id), status=ServiceState.UNKNOWN, provider_details={"pod_state": "unbound"}
@@ -836,7 +819,7 @@ async def _status(adapter, cs: ComputeSession):
         pod_name=cs.compute_job_ref or "",
         namespace=cs.provider_namespace or "bioaf-notebooks",
         session_type=HEADLESS_SESSION_TYPE,
-        workload=_workload(cs),
+        workload=bound,
     )
 
 

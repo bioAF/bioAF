@@ -7,6 +7,11 @@
   home beside the user's home (`sessions/<id>/home-unverified/`) instead of over it.
 - Register outputs that share a file name in different folders, and move each one to the results
   bucket so its working copy is removed only after the new reference is saved.
+- Act on a notebook session or headless run only through the cluster and objects recorded for it, so a
+  replacement cluster's same-named resources are never touched. **After upgrading, run the notebook
+  identity step once** (`python -m app.cli.bind_notebook_identity`, then with
+  `--confirm-cluster-not-replaced`): sessions started before this release are not stopped or cleaned up
+  until it records their identity.
 - Save a session that is stopped during a manual sync once the sync finishes, instead of releasing
   it unsaved, and never save a stopped session twice when only its release needs retrying.
 - Never act on a replacement cluster that reuses the old cluster's name, and on EKS start a session

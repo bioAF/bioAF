@@ -128,14 +128,15 @@ async def test_an_unreadable_instance_defers_cleanup(mode_adapter_factory):
 
 
 @pytest.mark.asyncio
-async def test_a_record_without_an_instance_is_acted_on_only_once_bound_by_evidence(mode_adapter_factory):
-    """Ninth review: the name check alone let cleanup act on a replacement cluster. A record without an
-    instance is bound by its own Pod (created within its launch window); here nothing can be read, so
-    the work is deferred, never done on the name alone."""
+async def test_a_record_without_an_instance_is_never_acted_on_automatically(mode_adapter_factory):
+    """Ninth and tenth reviews: the name check, and inferred evidence, let cleanup act on a replacement
+    cluster. A record without a recorded instance is blocked until the upgrade identity step binds it."""
+    from app.services.notebook_lifecycle import IDENTITY_STEP_DETAIL
+
     ns = _session({"cluster": "p/us-east1/bioaf"})
     adapter = _verifying_adapter(mode_adapter_factory, cluster="p/us-east1/bioaf", instance="bbbb")
     verdict = await verify_workload(adapter, ns)
-    assert verdict.kind == "deferred"
+    assert verdict.kind == "blocked" and (verdict.cleanup or {})["detail"] == IDENTITY_STEP_DETAIL
 
 
 @pytest.mark.asyncio
@@ -261,3 +262,41 @@ async def test_the_launch_records_the_pod_uid_and_cleanup_addresses_only_that_po
     provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
     workload, _ = provider.resolve_workload(ns)
     assert workload.pod_uid == "uid-77"
+
+
+@pytest.mark.parametrize(
+    "apply,states,code",
+    [(False, ["bound"], 3), (True, ["bound", "nothing"], 0), (True, ["bound", "foreign"], 3), (True, [], 0)],
+    ids=["report only", "all bound", "one not bound", "nothing to bind"],
+)
+def test_the_upgrade_identity_step_reports_and_exits_by_outcome(monkeypatch, capsys, apply, states, code):
+    import contextlib
+
+    from app.cli import bind_notebook_identity
+    from app.services.notebook_lifecycle import BindingFinding
+
+    seen = {}
+
+    async def bind(session, adapter, *, apply):
+        seen["apply"] = apply
+        return [BindingFinding(i + 1, "jupyter", state) for i, state in enumerate(states)]
+
+    @contextlib.asynccontextmanager
+    async def factory():
+        yield object()
+
+    async def initialize(*a, **k):
+        return None
+
+    monkeypatch.setattr("app.services.notebook_lifecycle.bind_records_at_upgrade", bind)
+    monkeypatch.setattr("app.adapters.registry.initialize_adapters", initialize)
+    monkeypatch.setattr("app.adapters.registry.get_notebook_adapter", lambda: object())
+    monkeypatch.setattr("app.database.async_session_factory", factory)
+    argv = ["--confirm-cluster-not-replaced"] if apply else []
+    assert bind_notebook_identity.main(argv) == code
+    assert seen["apply"] is apply
+    out = capsys.readouterr().out
+    if not apply and states:
+        assert "Nothing was written" in out
+    for state in states:
+        assert f": {state} (" in out

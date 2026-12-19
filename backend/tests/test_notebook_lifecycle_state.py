@@ -27,6 +27,7 @@ from app.adapters.models import (
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 from app.models.notebook_session import NotebookSession
 from app.settings_contract import ComputeMode
+from tests.support.notebook_identity import bound, on_instance
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service, serve_services_over_http
 
 POD, SVC = "bioaf-notebook-{}", "bioaf-notebook-svc-{}"
@@ -40,7 +41,7 @@ def factory(db_engine):
     return async_sessionmaker(db_engine, expire_on_commit=False)
 
 
-async def _seed(session, admin_user, *, status="starting", job_ref="auto", metadata=None):
+async def _seed(session, admin_user, *, status="starting", job_ref="auto", metadata=None, unbound=False):
     ns = NotebookSession(
         user_id=admin_user.id,
         organization_id=admin_user.organization_id,
@@ -63,6 +64,9 @@ async def _seed(session, admin_user, *, status="starting", job_ref="auto", metad
             "lifecycle": {"reserved_at": T0.isoformat(), "cluster": CLUSTER},
         }
     )
+    if not unbound:
+        # The recorded identity (bound at launch, or by the upgrade identity step for older records).
+        ns.provider_metadata = {**ns.provider_metadata, "lifecycle": bound(ns.provider_metadata.get("lifecycle"))}
     await session.commit()
     return ns
 
@@ -77,6 +81,7 @@ def _k8s(mode_adapter_factory, monkeypatch, core, url=None):
     provider._api_client = MagicMock()
     provider._client_created_at = time.monotonic()
     monkeypatch.setattr(provider, "_get_k8s_core_client", lambda: core)
+    on_instance(provider)
     # The real address resolver, answered by the fake cluster's Services (see the fakes module).
     provider.service_reads = serve_services_over_http(monkeypatch, provider, core, url)
 

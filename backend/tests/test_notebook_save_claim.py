@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from app.adapters.models import NotebookWorkload, ServiceState, TerminationResult
 from app.models.notebook_session import NotebookSession
 from app.services.notebook_service import terminate_verified
+from tests.support.notebook_identity import bound
 
 
 class _SlowAdapter:
@@ -64,7 +65,11 @@ async def _seed(session, admin_user, **lifecycle):
         compute_job_ref="bioaf-notebook-x",
         k8s_pod_name="bioaf-notebook-x",
         k8s_namespace="bioaf-notebooks",
-        provider_metadata={"pod_name": "bioaf-notebook-x", "namespace": "bioaf-notebooks", "lifecycle": lifecycle},
+        provider_metadata={
+            "pod_name": "bioaf-notebook-x",
+            "namespace": "bioaf-notebooks",
+            "lifecycle": bound(lifecycle),
+        },
     )
     session.add(ns)
     await session.commit()

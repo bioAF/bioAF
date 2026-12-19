@@ -25,6 +25,7 @@ from app.adapters.models import (
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 from app.models.notebook_session import NotebookSession
 from app.settings_contract import ComputeMode
+from tests.support.notebook_identity import bound, on_instance
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 
 NOW = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
@@ -37,7 +38,15 @@ def factory(db_engine):
 
 
 async def _seed(
-    session, admin_user, *, status="starting", session_type="jupyter", minutes_ago=1, lifecycle=None, url=None
+    session,
+    admin_user,
+    *,
+    status="starting",
+    session_type="jupyter",
+    minutes_ago=1,
+    lifecycle=None,
+    url=None,
+    unbound=False,
 ):
     ns = NotebookSession(
         user_id=admin_user.id,
@@ -60,6 +69,9 @@ async def _seed(
             "cluster": CLUSTER,
             **lifecycle,
         }
+    if not unbound:
+        # The recorded identity (bound at launch, or by the upgrade identity step for older records).
+        meta["lifecycle"] = bound(meta.get("lifecycle"))
     ns.provider_metadata = meta
     await session.commit()
     return ns
@@ -282,6 +294,7 @@ def _k8s(mode_adapter_factory, monkeypatch, core):
     provider._api_client = MagicMock()
     provider._client_created_at = time.monotonic()
     monkeypatch.setattr(provider, "_get_k8s_core_client", lambda: core)
+    on_instance(provider)
 
     async def cluster():
         return CLUSTER

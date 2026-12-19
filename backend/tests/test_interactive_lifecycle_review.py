@@ -316,6 +316,7 @@ async def test_headless_roundtrip_preserves_org(session, admin_user, monkeypatch
             provider_details={
                 "pod_name": pod.metadata.name,
                 "namespace": pod.metadata.namespace,
+                "pod_uid": pod.metadata.uid,  # as a real launch reports it (the identity it is acted on by)
             },
         )
 
@@ -603,30 +604,122 @@ async def test_a_worker_never_launches_for_a_study_that_left_reproducing(session
 # -- ninth review ---------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("pod_created", ["after its launch", "at its launch"])
-async def test_interactive_cleanup_without_an_instance_acts_only_on_its_own_pod(
-    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, pod_created
+async def test_an_unbound_interactive_record_is_never_acted_on_until_the_upgrade_step_binds_it(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
 ):
-    """Ninth review: the reservation's instance lookup failed and the launch reply was lost; cleanup then
-    deleted a replacement cluster's Pod and Service on the cluster name alone."""
+    """Ninth and tenth reviews: no inferred identity. A record without a recorded instance is never
+    acted on (a namesake would be indistinguishable); the operator's upgrade step records its identity,
+    after which cleanup resumes and releases exactly its own objects."""
+    from datetime import timedelta
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="failed", unbound=True)
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id)], services=[notebook_service(ns.id)])
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    adapter._get_api_client_async = AsyncMock()
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=3))
+    assert core.deletes() == []
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["state"] == "blocked"
+
+    async with factory() as db:
+        report = await bind_records_at_upgrade(db, adapter, apply=False)  # the report writes nothing
+    assert [(f.session_id, f.state) for f in report] == [(ns.id, "bound")]
+    assert "cluster_instance" not in (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    async with factory() as db:
+        await bind_records_at_upgrade(db, adapter, apply=True)
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert (lifecycle["pod_uid"], lifecycle["service_uid"]) == ("pod-uid-1", "svc-uid-1")
+    assert lifecycle["cleanup"]["state"] == "pending"  # blocked only for want of identity: resumed
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=3))
+    assert {d[1] for d in core.deletes()} == {"pod", "service"}
+
+
+async def test_the_upgrade_step_never_binds_a_record_whose_names_hold_something_else(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from tests.support.notebook_k8s_fakes import notebook_pod
+    from tests.test_notebook_lifecycle_state import _k8s, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="failed", unbound=True)
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id + 999)])  # another user's Pod under its name
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    adapter._get_api_client_async = AsyncMock()
+    async with factory() as db:
+        [finding] = await bind_records_at_upgrade(db, adapter, apply=True)
+    assert finding.state == "foreign"
+    assert "cluster_instance" not in (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+
+
+@pytest.mark.parametrize("case", ["replacement service", "replacement pod on retry", "appears after absence"])
+async def test_interactive_cleanup_acts_only_on_recorded_uids(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, case
+):
+    """Tenth review: a replacement Service, a replacement Pod on a retry, and objects appearing after an
+    absence were deleted. Identity is the recorded UIDs, per object, on every attempt."""
     from datetime import timedelta
 
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
-    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _seed
 
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
-    ns = await _seed(session, admin_user, status="failed")
-    created = T0 + timedelta(days=3) if pod_created == "after its launch" else T0 + timedelta(seconds=30)
-    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id, created=created)], services=[notebook_service(ns.id)])
+    ns = await _seed(session, admin_user, status="failed")  # bound: pod-uid-1, svc-uid-1
+    if case == "replacement service":
+        core = FakeCore(services=[notebook_service(ns.id, uid="svc-replacement")])
+    elif case == "replacement pod on retry":
+        core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id, uid="pod-replacement")])
+    else:
+        core = FakeCore()
     core.delete_is_immediate = True
     adapter = _k8s(mode_adapter_factory, monkeypatch, core)
     await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=3))
-    row = await _row(factory, ns.id)
-    cleanup = (row.provider_metadata or {})["lifecycle"]["cleanup"]
-    if pod_created == "after its launch":
-        assert core.deletes() == [], core.deletes()  # a namesake: never touched
-        assert cleanup["state"] == "blocked"
-    else:
-        assert {d[1] for d in core.deletes()} == {"pod", "service"}  # its own resources are released
+    if case == "appears after absence":
+        # Same names and labels, after the first pass found nothing (no launch window is open).
+        core.pods[f"bioaf-notebook-{ns.id}"] = notebook_pod(ns.id, ns.user_id, uid="pod-later")
+        core.services[f"bioaf-notebook-svc-{ns.id}"] = notebook_service(ns.id, uid="svc-later")
+        await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=3))
+    assert core.deletes() == [], core.deletes()
+
+
+async def test_a_delayed_interactive_launch_is_cleaned_up_once_it_appears(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Tenth review: after a lost launch reply cleanup read ``complete`` before the Pod appeared."""
+    from datetime import timedelta
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import CLUSTER, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    now = datetime.now(timezone.utc)
+    lifecycle = {
+        "reserved_at": now.isoformat(),
+        "cluster": CLUSTER,
+        "cluster_instance": "instance-test",
+        "late_launch_until": (now + timedelta(hours=1)).isoformat(),  # the reply was lost: still open
+        "cleanup": {"state": "pending"},
+    }
+    ns = await _seed(session, admin_user, status="failed", metadata={"lifecycle": lifecycle}, unbound=True)
+    core = FakeCore()
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, now)
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["state"] == "pending"
+    core.pods[f"bioaf-notebook-{ns.id}"] = notebook_pod(ns.id, ns.user_id, uid="late-uid")
+    core.services[f"bioaf-notebook-svc-{ns.id}"] = notebook_service(ns.id, uid="late-svc")
+    await _pass(factory, adapter, monkeypatch, now)
+    assert {d[1] for d in core.deletes()} == {"pod", "service"}

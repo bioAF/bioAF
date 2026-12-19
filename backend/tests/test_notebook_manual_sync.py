@@ -16,6 +16,7 @@ import pytest
 
 from app.adapters.notebooks.kubernetes import EXIT_MARKER, KubernetesNotebookProvider, notebook_workload
 from app.settings_contract import ComputeMode
+from tests.support.notebook_identity import bound
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 from tests.test_notebook_terminate_safety import _storage
 
@@ -96,7 +97,12 @@ async def _running(session, user, **metadata):
         k8s_pod_name="bioaf-notebook-x",
         k8s_namespace="bioaf-notebooks",
         compute_job_ref="bioaf-notebook-x",
-        provider_metadata={"namespace": "bioaf-notebooks", "pod_name": "bioaf-notebook-x", **metadata},
+        provider_metadata={
+            "namespace": "bioaf-notebooks",
+            "pod_name": "bioaf-notebook-x",
+            **metadata,
+            "lifecycle": bound(metadata.get("lifecycle")),
+        },
         gcs_home_prefix=f"gs://bioaf-working/notebooks/{user.id}/",
     )
     session.add(ns)

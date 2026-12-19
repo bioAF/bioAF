@@ -45,6 +45,8 @@ def _pod_belongs(pod, w: NotebookWorkload) -> bool:
     labels = (pod.metadata.labels or {}) if pod.metadata else {}
     if w.pod_uid and getattr(pod.metadata, "uid", None) != w.pod_uid:
         return False  # the same labels on another Pod (a replacement) are not this session's Pod
+    if w.strict and not w.pod_uid:
+        return False  # no UID was recorded for it: labels alone never prove it is this session's
     return (
         _same_organization(labels, w)
         and labels.get("bioaf.io/session") == str(w.session_id)
@@ -64,6 +66,10 @@ def _service_identity_ok(labels: dict, selector: dict, w: NotebookWorkload) -> b
 
 
 def _service_belongs(svc, w: NotebookWorkload) -> bool:
+    if w.service_uid and getattr(svc.metadata, "uid", None) != w.service_uid:
+        return False  # a replacement Service under the same name
+    if w.strict and not w.service_uid:
+        return False
     labels = (svc.metadata.labels or {}) if svc.metadata else {}
     selector = (svc.spec.selector or {}) if svc.spec else {}
     return _service_identity_ok(labels, selector, w)

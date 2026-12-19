@@ -17,6 +17,7 @@ from app.models.file import File
 from app.models.notebook_session import NotebookSession
 from app.services.notebook_service import NotebookService
 from app.services.session_output_service import SessionOutputService
+from tests.support.notebook_identity import bound
 from tests.support.object_store import recording_store
 
 pytestmark = pytest.mark.asyncio
@@ -37,7 +38,7 @@ async def _world(session, admin_user):
         memory_gb=2,
         status="stopped",
         compute_job_ref="bioaf-notebook-x",
-        provider_metadata={"lifecycle": {}},
+        provider_metadata={"lifecycle": bound()},
     )
     session.add(ns)
     await session.commit()

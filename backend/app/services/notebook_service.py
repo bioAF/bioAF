@@ -648,7 +648,13 @@ async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, 
     status = {"error": "failed", "running": "running"}.get(result.status, "starting")
     change: dict = {"status": status, "access_url": result.access_url}
     pod_uid = (result.provider_details or {}).get("pod_uid")
-    lifecycle: dict = {"pod_uid": pod_uid} if isinstance(pod_uid, str) and pod_uid else {}
+    # The outcome is recorded: the late-launch window closes, and the created objects' UIDs are the identity.
+    lifecycle: dict = {"late_launch_until": None}
+    if isinstance(pod_uid, str) and pod_uid:
+        lifecycle["pod_uid"] = pod_uid
+    service_uid = (result.provider_details or {}).get("service_uid")
+    if isinstance(service_uid, str) and service_uid:
+        lifecycle["service_uid"] = service_uid
     instance = (result.provider_details or {}).get("cluster_instance")
     if isinstance(instance, str) and instance and not _lifecycle(ns).get("cluster_instance"):
         # The reservation could not read it; the create reports the instance it went through.
@@ -851,7 +857,15 @@ async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession)
     instance = await instance_of() if callable(instance_of) else None
     # ``instance_lookup``: this reservation tried to record its cluster instance (absence without one is
     # then never conclusive; see notebook_lifecycle.bind_identity).
-    lifecycle = {"reserved_at": datetime.now(timezone.utc).isoformat(), "cluster": cluster, "instance_lookup": True}
+    from app.services.notebook_lifecycle import LATE_LAUNCH_WINDOW
+
+    reserved_at = datetime.now(timezone.utc)
+    lifecycle = {
+        "reserved_at": reserved_at.isoformat(),
+        "cluster": cluster,
+        "instance_lookup": True,
+        "late_launch_until": (reserved_at + LATE_LAUNCH_WINDOW).isoformat(),
+    }
     if instance:
         lifecycle["cluster_instance"] = instance
     ns.compute_job_ref = workload.pod_name

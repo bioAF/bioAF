@@ -122,18 +122,19 @@ that is the run's is adopted (`launch: adopted`), pinned to its UID, and observe
 Adoption needs the run's recorded cluster instance; a status read through a client for another
 instance reports `pod_state: cluster_changed` (or `cluster_unknown`) and decides nothing. A run's
 input links are remembered with its reservation and written on success or adoption.  Interactive sessions and headless runs share one cluster identity rule
-(`notebook_lifecycle.bind_identity`). A record with its cluster instance is acted on only through a
-client for that instance. A record without one (made before instances were recorded, or whose lookup
-failed) is acted on only once bound by evidence: the session's own Pod (or, when only it is left, its
-Service), carrying its labels and created no later than 30 minutes after its launch, on the current
-cluster; the instance and Pod UID it was bound to are then used. Anything else under its names is a
-namesake (a replacement cluster's, or a later session's) and is never touched: the record is
-`blocked`. An unreadable cluster defers the work. Nothing on the current cluster is conclusive only for
-a record from before instances were recorded. Launches record the instance their create went through
-when the reservation could not read it. A late Pod whose notebook has not started is left alone until
-it starts (then saved, unregistered, and released) or until the run deadline (then released unsaved);
-a save that fails `5` times (`cleanup.save_attempts`) leaves the run `blocked` with its Pod kept, a
-finished run in that state is failed, and nothing acts on a `blocked` run automatically again. Polls and idle stops decide from the locked row,
+(`notebook_lifecycle.bind_identity`), and identity is only ever recorded, never inferred. A record is
+acted on only through a client for its recorded cluster instance (from the reservation, from the create
+when the reservation could not read it, or from the upgrade identity step below), and its objects only
+under the UIDs recorded for them (from the launch, a lost create's adoption, the late-launch watch, or
+the upgrade step). A record without an instance is never acted on automatically (`blocked`). From the
+reservation until the launch outcome is recorded (`lifecycle.late_launch_until`, one hour; a lost reply
+leaves it open), the launch's own objects on the recorded instance may be adopted by their labels;
+nothing found yet is not final until it passes. Outside that window an object whose UID was never
+recorded is not this session's, whatever its labels. A late Pod whose notebook has not started is left
+alone until it starts or the run deadline; then a save is attempted (never released unsaved), a save
+that fails `5` times (`cleanup.save_attempts`) leaves the run `blocked` with its Pod kept, a finished run
+in that state is failed, and nothing acts on a `blocked` run automatically again. A confirmed save
+(`cleanup.save_outputs: false`, committed with the saved files) is never repeated. Polls and idle stops decide from the locked row,
 so a run another worker already finished is never changed or terminated again, and the idle monitor
 announces a stop only when one happened. A headless run past the idle
 timeout is stopped through its own path (its organization, cluster instance and Pod UID), saved,
@@ -156,7 +157,27 @@ bioAF removes exactly the binding it created. A namespace that predates the runn
 
 ## Upgrade and rollback
 
-No migration is needed for Notebook Sessions. Running sessions keep working: Pods launched earlier
-save as before (no restore record), and older records without a cluster instance keep the name check.
+No database migration is needed for Notebook Sessions, but one upgrade step is.
+
+### Binding records from before the upgrade
+
+Sessions and headless runs started before this release recorded no cluster instance and no Pod or
+Service UIDs, so nothing recorded can prove which cluster's objects are theirs. bioAF does not act on
+them (Stop, idle stop, cleanup, status) until this step records it. Run it once after upgrading:
+
+```
+docker compose exec backend python -m app.cli.bind_notebook_identity
+docker compose exec backend python -m app.cli.bind_notebook_identity --confirm-cluster-not-replaced
+```
+
+The first command only reports. Confirm only if the compute cluster was not replaced (destroyed and
+recreated under the same name) since those sessions started: each record's current instance, and the
+UIDs of the objects under its names that carry its identity, are then recorded
+(`lifecycle.identity_bound`). A record whose names hold something that is not its own, or that could
+not be read, is not bound and stays `blocked`: inspect it (`kubectl get pod,svc -n bioaf-notebooks -l
+bioaf.io/session=<id> --show-labels`) and remove its resources by hand if they are its own. Until the
+step runs, Stop of an older session marks it stopped without saving or deleting anything; running the
+step and then the periodic pass completes those stops. Pods launched earlier save as before once bound
+(no restore record).
 Rolling back keeps saved bytes and records; an earlier release ignores the new record keys and the
 `home-unverified/` copies (reconcile those by hand first, above).

@@ -209,3 +209,40 @@ async def test_a_ticket_is_never_issued_through_another_cluster_instance(adapter
     )
     with pytest.raises(ConnectionUnavailableError):
         await adapter.live_pod_uid(workload)
+
+
+# -- tenth review ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("refresh", ["before the creates", "during the pod create"])
+@pytest.mark.asyncio
+async def test_a_concurrent_client_refresh_never_splits_the_pod_from_its_recorded_instance(adapter, refresh):
+    """Tenth review: a Pod was created on cluster B while cluster A was recorded, and the reverse."""
+    cluster_a, cluster_b = LaunchCore(), LaunchCore()
+    current = {"core": cluster_a, "instance": "A"}
+
+    def switch():
+        current.update(core=cluster_b, instance="B")
+
+    adapter._get_k8s_core_client = lambda: current["core"]
+    adapter._get_k8s_rbac_client = lambda: MagicMock()
+    adapter._gke.client_instance = lambda: current["instance"]
+
+    async def namespace(*a, **kw):
+        if refresh == "before the creates":
+            switch()  # another request refreshed the shared client meanwhile
+
+    adapter.ensure_notebook_namespace = namespace
+    if refresh == "during the pod create":
+        create = cluster_a.create_namespaced_pod
+
+        def create_and_switch(namespace, body, **kw):
+            switch()
+            return create(namespace, body, **kw)
+
+        cluster_a.create_namespaced_pod = create_and_switch
+    result = await adapter._k8s_launch_session(dict(SPEC))
+    on = {"A": cluster_a, "B": cluster_b}[result["cluster_instance"]]
+    assert "bioaf-notebook-42" in on.pods  # the Pod is on the cluster recorded
+    other = cluster_b if on is cluster_a else cluster_a
+    assert "bioaf-notebook-42" not in other.pods

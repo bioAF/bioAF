@@ -142,35 +142,57 @@ async def observe_session(
 # -- the one guard before any exec or deletion ----------------------------------------------------
 
 
-async def bind_identity(adapter, lifecycle: dict, workload, launched_at) -> tuple[str, object, str]:
+IDENTITY_STEP_DETAIL = (
+    "no cluster instance is recorded for it; run the upgrade identity step "
+    "(docs/operations/notebook-sessions.md#binding-records-from-before-the-upgrade)"
+)
+
+
+# From a reservation until its launch outcome is recorded: the launch's own objects may appear on the
+# recorded instance without recorded UIDs (a lost create reply), and may be adopted by their labels. A
+# recorded outcome closes it; a lost reply leaves it open. Absence is final only once it has passed.
+LATE_LAUNCH_WINDOW = timedelta(hours=1)
+
+
+def late_launch_open(lifecycle: dict, now: datetime | None = None) -> bool:
+    """Whether a launch whose reply was lost is still inside its window for adopting what it created."""
+    until = lifecycle.get("late_launch_until")
+    if not until:
+        return False
+    try:
+        return (now or datetime.now(timezone.utc)) < datetime.fromisoformat(until)
+    except (TypeError, ValueError):
+        return False
+
+
+async def bind_identity(adapter, lifecycle: dict, workload, now: datetime | None = None) -> tuple[str, object, str]:
     """The one cluster identity rule for interactive sessions and headless runs: ``(state, workload, why)``.
 
-    A record with its cluster instance is acted on through it (the adapter refuses a client for another
-    instance). A record without one (made before instances were recorded, or whose lookup failed) is
-    bound only by evidence (``bind_unrecorded_workload``): the session's own Pod, created within its
-    launch window, on the current cluster. States: ``ok`` (act on the returned workload, which carries the
-    instance and Pod UID it was bound to), ``absent`` (nothing of it on the current cluster; conclusive
-    only for a record from before instances were recorded, not for one whose lookup failed), ``blocked`` (never automatically), ``deferred`` (later).
+    Identity is only ever recorded, never inferred: the cluster instance (from the reservation, the
+    create, or the upgrade identity step) and the UIDs of what was created (from the launch, a lost
+    create's adoption, the late-launch watch, or the upgrade identity step). A record without its
+    instance is never acted on automatically (``blocked`` until the upgrade step binds it). With it, the
+    returned workload carries the recorded instance and UIDs and is strict: an object whose UID was never
+    recorded is not adopted by its labels, except inside an open late-launch window, where the launch's
+    own objects may still appear on the recorded instance.
     """
     if getattr(adapter, "manages_workloads", False) is not True:
         return "ok", workload, ""
     recorded = lifecycle.get("cluster_instance")
-    if recorded:
-        return "ok", workload.model_copy(update={"cluster_instance": recorded}), ""
-    bind = getattr(adapter, "bind_unrecorded_workload", None)
-    if not callable(bind):
-        return "ok", workload, ""
-    state, instance, uid = await bind(workload, launched_at)
-    if state == "bound":
-        return "ok", workload.model_copy(update={"cluster_instance": instance, "pod_uid": workload.pod_uid or uid}), ""
-    if state == "unreadable":
-        return "deferred", None, "the cluster could not be read to confirm this session's resources"
-    if state == "absent" and not lifecycle.get("instance_lookup"):
-        # Recorded before instances were: nothing on the current cluster is conclusive, as before.
-        return "absent", workload, "nothing of this session exists on the current cluster"
-    if state == "absent":
-        return "blocked", None, "no cluster instance was recorded, and nothing of it is on the current cluster"
-    return "blocked", None, "no cluster instance was recorded, and what holds its names is not provably its own"
+    if not recorded:
+        return "blocked", None, IDENTITY_STEP_DETAIL
+    return (
+        "ok",
+        workload.model_copy(
+            update={
+                "cluster_instance": recorded,
+                "pod_uid": lifecycle.get("pod_uid") or workload.pod_uid,
+                "service_uid": lifecycle.get("service_uid") or getattr(workload, "service_uid", None),
+                "strict": not late_launch_open(lifecycle, now),
+            }
+        ),
+        "",
+    )
 
 
 class Verdict:
@@ -229,16 +251,11 @@ async def verify_workload(adapter, ns: NotebookSession, *, now: datetime | None 
             )
     recorded_instance = lifecycle.get("cluster_instance")
     instance_of = getattr(adapter, "workload_cluster_instance", None)
-    if not recorded_instance:
-        # The shared rule (also for headless runs): bound by evidence, or not acted on.
-        launched_at = ns.started_at or ns.created_at or now
-        state, bound, why = await bind_identity(adapter, lifecycle, workload, launched_at)
-        if state in ("ok", "absent"):
-            return Verdict("ok", workload=bound)
+    state, bound, why = await bind_identity(adapter, lifecycle, workload, now)
+    if state != "ok":
         logger.warning("Notebook session %s: %s; not acting automatically", ns.id, why)
-        if state == "deferred":
-            return Verdict("deferred", cleanup={"state": "pending", "updated_at": now.isoformat()})
         return Verdict("blocked", cleanup={"state": "blocked", "detail": why, "updated_at": now.isoformat()})
+    workload = bound
     if recorded_instance and callable(instance_of):
         current_instance = await instance_of()
         if current_instance is None:
@@ -416,13 +433,18 @@ async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetim
             await record_cleanup(db, ns, verdict.cleanup or {})
         return
     release = await asyncio.wait_for(adapter.release_session_resources(verdict.workload), timeout=ITEM_TIMEOUT_SECONDS)
+    outcome = release.as_cleanup(now)
+    lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
+    if outcome.get("state") == "complete" and late_launch_open(lifecycle, now):
+        # A launch whose reply was lost may still create its objects: nothing found yet is not final.
+        outcome["state"] = "pending"
     if release.blocked:
         logger.warning(
             "Notebook session %s: resources under its recorded names belong to something else; "
             "an operator should review them",
             ns.id,
         )
-    await record_cleanup(db, ns, release.as_cleanup(now))
+    await record_cleanup(db, ns, outcome)
 
 
 async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
@@ -580,3 +602,93 @@ async def report_unrecorded_resources(factory) -> None:
             ", ".join(sorted(labelled[session_id])),
             session_id,
         )
+
+
+# -- the upgrade identity step ------------------------------------------------------------------
+
+
+class BindingFinding:
+    __slots__ = ("session_id", "session_type", "state", "detail")
+
+    def __init__(self, session_id: int, session_type: str, state: str, detail: str = ""):
+        self.session_id, self.session_type, self.state, self.detail = session_id, session_type, state, detail
+
+
+async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> list[BindingFinding]:
+    """The operator's one-time upgrade step: record identity for every record made before it was recorded.
+
+    Every interactive session and headless run whose resources may still exist (not finished, or finished
+    with cleanup not complete) and that has no recorded cluster instance is read on the current cluster
+    (``bind_at_upgrade``): its instance, and the UIDs of the objects under its names that carry its
+    identity, are recorded (``lifecycle.identity_bound``). Something under its names that is not its own,
+    or an unreadable cluster, records nothing: the record stays ``blocked`` for an operator. Run only on
+    the operator's confirmation that the cluster was not replaced since these records were made
+    (``apply``); without it, nothing is written and the findings are reported.
+    """
+    from sqlalchemy import or_
+
+    from app.adapters.session_status import transition_in
+
+    findings: list[BindingFinding] = []
+    if getattr(adapter, "manages_workloads", False) is not True:
+        return findings
+    kinds = (*INTERACTIVE_SESSION_TYPES, "headless")
+    rows = (
+        (
+            await db.execute(
+                select(NotebookSession)
+                .where(
+                    NotebookSession.session_type.in_(kinds),
+                    func.jsonb_extract_path_text(
+                        NotebookSession.provider_metadata, "lifecycle", "cluster_instance"
+                    ).is_(None),
+                    or_(
+                        NotebookSession.status.notin_(FINISHED),
+                        _cleanup_state().is_(None),
+                        _cleanup_state() != "complete",
+                    ),
+                )
+                .order_by(NotebookSession.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for ns in rows:
+        if ns.session_type == "headless":
+            from app.services.notebook_execution_service import _workload
+
+            workload = _workload(ns)
+        else:
+            workload, why = adapter.resolve_workload(ns)
+            if workload is None:
+                findings.append(BindingFinding(ns.id, ns.session_type, "foreign", why or "no verifiable identity"))
+                continue
+        found = await adapter.bind_at_upgrade(workload)
+        state = found.get("state")
+        if state not in ("bound", "nothing"):
+            findings.append(BindingFinding(ns.id, ns.session_type, state or "unreadable"))
+            continue
+        binding = {
+            "cluster_instance": found["cluster_instance"],
+            "identity_bound": {"by": "upgrade", "at": datetime.now(timezone.utc).isoformat()},
+            **({"pod_uid": found["pod_uid"]} if found.get("pod_uid") else {}),
+            **({"service_uid": found["service_uid"]} if found.get("service_uid") else {}),
+        }
+        cleanup = dict(((ns.provider_metadata or {}).get("lifecycle") or {}).get("cleanup") or {})
+        if cleanup.get("state") == "blocked" and cleanup.get("detail") == IDENTITY_STEP_DETAIL:
+            # Blocked only for want of this identity: the periodic pass resumes it (an owed save stays owed).
+            binding["cleanup"] = {**cleanup, "state": "pending", "detail": None}
+        if apply:
+            await transition_in(
+                db,
+                organization_id=ns.organization_id,
+                session_id=ns.id,
+                expected_statuses=None,
+                expected_job_ref=ns.compute_job_ref,
+                lifecycle=binding,
+            )
+        findings.append(BindingFinding(ns.id, ns.session_type, state))
+    if apply:
+        await db.commit()
+    return findings

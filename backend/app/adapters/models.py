@@ -634,6 +634,11 @@ class NotebookWorkload(BaseModel):
     # The Pod's UID as created (None for older records): a Pod under the name with any other UID is a
     # replacement, never exec'd into or deleted.
     pod_uid: str | None = None
+    # The Service's UID as created (None for older records): the same rule for the Service.
+    service_uid: str | None = None
+    # Only recorded UIDs prove ownership: an object whose UID was never recorded is not adopted by its
+    # labels (set when the launch outcome is known and no late-launch window is open).
+    strict: bool = False
 
 
 ReleaseState = Literal["absent", "terminating", "failed", "blocked"]
