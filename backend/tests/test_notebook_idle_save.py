@@ -154,3 +154,62 @@ async def test_current_monitor_selection_is_characterized(
 
     await SessionMonitorService.poll_notebook_sessions(session, idle_timeout_hours=4)
     assert bool(adapter.calls) is stopped
+
+
+# -- review of fda5b510 (finding 4): an idle stop only while its selection still holds ---------------------
+
+
+@pytest.mark.asyncio
+async def test_the_marked_idle_stop_never_stops_a_session_that_failed_and_was_blocked_meanwhile(
+    session, admin_user, working_bucket, monkeypatch
+):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services import notebook_service as svc
+
+    ns = await _seed(session, admin_user, status="idle", idle_since=datetime.now(timezone.utc) - timedelta(hours=5))
+    adapter = _Adapter()
+    monkeypatch.setattr(svc, "get_notebook_adapter", lambda: adapter)
+    events: list = []
+    monkeypatch.setattr(svc, "defer_event", lambda *a, **k: events.append(a))
+    real_request = __import__("app.services.notebook_lifecycle", fromlist=["x"]).request_stop
+    engine = session.bind
+
+    async def failed_and_blocked_first(db, row, **kw):
+        async with async_sessionmaker(engine, expire_on_commit=False)() as other:
+            r = await other.get(type(row), row.id)
+            r.status = "failed"
+            r.provider_metadata = {"lifecycle": {"cleanup": {"state": "blocked", "detail": "cluster changed"}}}
+            await other.commit()
+        return await real_request(db, row, **kw)
+
+    monkeypatch.setattr("app.services.notebook_lifecycle.request_stop", failed_and_blocked_first)
+    await svc.NotebookService.check_idle_sessions(session, idle_timeout_hours=4)
+    await session.refresh(ns)
+    assert ns.status == "failed" and adapter.calls == [] and events == []
+
+
+@pytest.mark.asyncio
+async def test_the_monitor_announces_nothing_when_an_explicit_stop_finished_first(
+    session, admin_user, working_bucket, monkeypatch
+):
+    from app.adapters import registry
+    from app.services import session_monitor
+    from app.services.session_monitor import SessionMonitorService
+
+    ns = await _seed(
+        session, admin_user, status="running", last_activity_at=datetime.now(timezone.utc) - timedelta(hours=5)
+    )
+    adapter = _Adapter()
+    monkeypatch.setattr(registry, "get_notebook_adapter", lambda: adapter)
+    monkeypatch.setattr("app.services.notebook_service.get_notebook_adapter", lambda: adapter)
+    events: list = []
+    monkeypatch.setattr(session_monitor, "defer_event", lambda *a, **k: events.append(a))
+    stale = ns
+    from app.services.notebook_service import NotebookService
+
+    await NotebookService.stop_session(session, ns.id, ns.user_id)  # the user's Stop completes first
+    await session.commit()
+    calls_after_stop = len(adapter.calls)
+    await SessionMonitorService._terminate_idle_session(session, stale)
+    assert events == [] and len(adapter.calls) == calls_after_stop

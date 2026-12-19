@@ -120,7 +120,14 @@ def _adapter(cluster: Cluster) -> KubernetesCellxgeneProvider:
     adapter._resolve_image = AsyncMock(return_value="img@sha256:" + "a" * 64)
     # The real credential path: the cluster's configuration carries the stored key (ClusterHandle.config),
     # and only GKE key mode may stage it.
-    adapter._gke._cluster_config = {"gcp_service_account_key": SA_KEY, "gcp_credential_source": "service_account_key"}
+    # A verified cluster (the cached client's endpoint and CA), in key mode with the stored key.
+    adapter._gke._cluster_config = {
+        "gke_cluster_endpoint": "https://viewer-cluster",
+        "gke_cluster_ca_cert": "Y2E=",
+        "gcp_service_account_key": SA_KEY,
+        "gcp_credential_source": "service_account_key",
+    }
+    adapter._gke._entry = (adapter._gke._api_client, ("https://viewer-cluster", "Y2E="))
     adapter._service_address = AsyncMock(return_value="203.0.113.7")
     # Namespace and runner binding are covered in test_interactive_runner_identity.py.
     adapter.ensure_cellxgene_namespace = AsyncMock()

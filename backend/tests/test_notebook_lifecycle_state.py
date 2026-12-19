@@ -492,7 +492,9 @@ async def _launch_with_inputs(session, admin_user, adapter, monkeypatch, file_id
 class _SeesSpec(_Adapter):
     async def launch_session(self, spec):
         self.spec = spec
-        return await super().launch_session(spec)
+        reply = await super().launch_session(spec)
+        # As the real adapter replies to a create: the created Pod's UID (positive evidence of the workload).
+        return reply.model_copy(update={"pod_uid": f"pod-uid-{spec['session_id']}"})
 
 
 @pytest.mark.parametrize("reply", ["returned without a home", "lost"])
@@ -581,3 +583,89 @@ async def test_an_adopted_launch_links_its_intended_inputs_once(session, admin_u
             .all()
         )
     assert links == [f.id]
+
+
+# -- review of fda5b510 (findings 3 and 6): inputs once, linked only on positive evidence ------------------
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_input_id_is_one_input_and_the_session_still_stops_and_recovers(
+    session, admin_user, factory, monkeypatch
+):
+    from sqlalchemy import select as _select
+
+    from app.models.notebook_session_file import NotebookSessionFile
+    from app.services import notebook_service as svc_module
+
+    f = await _input_file(session, admin_user)
+    adapter = _SeesSpec(factory)
+    ns = await _launch_with_inputs(session, admin_user, adapter, monkeypatch, [f.id, f.id])
+    assert adapter.spec["input_files"] and len(adapter.spec["input_files"]) == 1
+    async with factory() as db:
+        links = (
+            (await db.execute(_select(NotebookSessionFile.file_id).where(NotebookSessionFile.session_id == ns.id)))
+            .scalars()
+            .all()
+        )
+    assert links == [f.id]
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
+    async with factory() as db:
+        await svc_module.NotebookService.stop_session(db, ns.id, ns.user_id)
+        await db.commit()
+    assert (await _row(factory, ns.id)).status == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_a_provenance_failure_never_undoes_the_identity_or_blocks_cleanup(session, admin_user, factory):
+    """The links are written in an isolated savepoint: a failing link is logged and the caller's work stands."""
+    from app.services.notebook_lifecycle import link_inputs
+
+    ns = await _seed(session, admin_user, status="running")
+    ns.provider_metadata = {
+        **ns.provider_metadata,
+        "lifecycle": {**ns.provider_metadata["lifecycle"], "input_file_ids": [987654321]},  # no such File
+    }
+    await session.commit()
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await link_inputs(db, row)
+        row.status = "stopped"
+        await db.commit()
+    assert (await _row(factory, ns.id)).status == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_launch_gets_no_provenance_from_later_recovery_passes(
+    session, admin_user, factory, monkeypatch, mode_adapter_factory
+):
+    """Rejected before creating anything: the scheduled passes find no Pod (an empty inventory confirms
+    nothing) and never link its inputs."""
+    from sqlalchemy import select as _select
+
+    from app.exceptions import ValidationError
+    from app.models.notebook_session_file import NotebookSessionFile
+
+    f = await _input_file(session, admin_user)
+    with pytest.raises(ValidationError):
+        await _launch_with_inputs(
+            session, admin_user, _SeesSpec(factory, launch_error=ValidationError("refused")), monkeypatch, [f.id]
+        )
+    async with factory() as db:
+        row = (await db.execute(_select(NotebookSession))).scalars().first()
+        row.provider_metadata = {
+            **row.provider_metadata,
+            # The cluster the passes' adapter reports, so recovery reaches the adoption inside the window.
+            "lifecycle": {
+                **row.provider_metadata["lifecycle"],
+                "cluster": CLUSTER,
+                "cluster_instance": "instance-test",
+            },
+        }
+        await db.commit()
+    core = FakeCore()
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    for _ in range(2):
+        await _pass(factory, adapter, monkeypatch, None)
+    async with factory() as db:
+        links = (await db.execute(_select(NotebookSessionFile.file_id))).scalars().all()
+    assert links == []

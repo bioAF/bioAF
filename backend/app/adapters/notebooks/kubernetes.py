@@ -1276,11 +1276,19 @@ class KubernetesNotebookProvider(NotebookProvider):
 
         # The key Secret from the configuration as stored now (for this cluster): a mode or key changed since the
         # cluster was acquired is the one staged (or not).
+        from app.adapters.kubernetes.key_secret import staging_config
+
         try:
-            current = await self._gke.current_config(handle)
+            current = await staging_config(
+                self._gke, handle, uses_key=self._gke.uses_credential("gcp_service_account_key")
+            )
         except ClusterTargetMismatch as exc:
-            raise NotebookClusterChangedError("The cluster changed while the session was being started.") from exc
-        has_gcs_secret = await k8s_call(self._ensure_gcs_secret, namespace, handle.core, current)
+            raise NotebookClusterChangedError(
+                "The cluster could not be confirmed while the session was being started."
+            ) from exc
+        has_gcs_secret = (
+            await k8s_call(self._ensure_gcs_secret, namespace, handle.core, current) if current is not None else False
+        )
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
         gcs_home_prefix = pod_manifest.pop("_gcs_home_prefix")

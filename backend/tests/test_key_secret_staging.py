@@ -205,3 +205,65 @@ async def test_a_launch_stages_from_the_configuration_current_when_it_stages(ses
     ):
         await provider._k8s_launch_session(spec)
     assert "bioaf-gcs-sa-key" not in core.secrets
+
+
+# -- review of fda5b510 (finding 1): staging only for a verified target, never from stale settings --------
+
+
+def _handle(instance, cfg):
+    from app.adapters.kubernetes.connection import ClusterHandle, frozen_config
+
+    return ClusterHandle(instance=instance, config=frozen_config(cfg))
+
+
+class _Connection:
+    def __init__(self, current_instance, current_cfg):
+        self.current_instance, self.current_cfg = current_instance, current_cfg
+
+    async def current_config(self, handle):
+        from app.adapters.kubernetes.connection import ClusterTargetMismatch, frozen_config
+
+        if not handle.instance or self.current_instance != handle.instance:
+            raise ClusterTargetMismatch("not verified")
+        return frozen_config(self.current_cfg)
+
+
+@pytest.mark.asyncio
+async def test_a_client_without_a_verified_instance_never_stages_a_refreshed_key():
+    """An in-cluster client names no instance; the settings now carry another cluster's key: refused."""
+    from app.adapters.kubernetes.connection import ClusterTargetMismatch
+    from app.adapters.kubernetes.key_secret import staging_config
+
+    with pytest.raises(ClusterTargetMismatch):
+        await staging_config(_Connection("replacement", _cfg(KEY_V2)), _handle(None, _cfg(KEY_V1)), uses_key=True)
+
+
+@pytest.mark.asyncio
+async def test_settings_that_lost_their_cluster_never_fall_back_to_the_previous_key():
+    """Switching to ``vm_default`` with the endpoint and CA gone: the earlier key-mode snapshot is never used."""
+    from app.adapters.kubernetes.connection import ClusterTargetMismatch
+    from app.adapters.kubernetes.key_secret import staging_config
+
+    with pytest.raises(ClusterTargetMismatch):
+        await staging_config(_Connection(None, _cfg(source="vm_default")), _handle("a", _cfg(KEY_V1)), uses_key=True)
+
+
+@pytest.mark.asyncio
+async def test_a_verified_target_stages_from_its_current_settings_and_eks_never_stages():
+    from app.adapters.kubernetes.key_secret import staging_config
+
+    current = await staging_config(_Connection("a", _cfg(KEY_V2)), _handle("a", _cfg(KEY_V1)), uses_key=True)
+    assert current["gcp_service_account_key"] == KEY_V2
+    assert await staging_config(_Connection("a", _cfg(KEY_V2)), _handle("a", _cfg(KEY_V1)), uses_key=False) is None
+
+
+@pytest.mark.asyncio
+async def test_a_connection_refuses_settings_without_the_verified_instance():
+    from app.adapters.kubernetes.connection import ClusterTargetMismatch, GkeConnection
+
+    conn = GkeConnection(config_keys=["gke_cluster_endpoint", "gke_cluster_ca_cert"])
+    conn._cluster_config = {"gcp_credential_source": "vm_default"}  # the endpoint and CA are gone
+    with pytest.raises(ClusterTargetMismatch):
+        await conn.current_config(_handle("instance-a", _cfg(KEY_V1)))
+    with pytest.raises(ClusterTargetMismatch):
+        await conn.current_config(_handle(None, _cfg(KEY_V1)))

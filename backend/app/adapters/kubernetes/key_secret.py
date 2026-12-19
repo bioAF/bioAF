@@ -75,3 +75,23 @@ def stage_gcp_key(core, *, namespace: str, name: str, cfg: Mapping[str, Any], us
         metadata["resourceVersion"] = resource_version
     core.replace_namespaced_secret(name=name, namespace=namespace, body=body)
     return True
+
+
+async def staging_config(connection, handle, *, uses_key: bool) -> Mapping[str, Any] | None:
+    """The configuration a key may be staged from, for notebooks and viewers alike; None: stage nothing.
+
+    A cluster that never uses the key stages nothing. Otherwise the stored settings are re-read for the
+    operation's verified cluster (``GkeConnection.current_config``) and staging follows them. When that target
+    cannot be verified (no instance on the handle; settings that no longer name it: another cluster, an
+    endpoint or CA gone), nothing stale is ever staged: an operation whose cluster was in key mode is refused
+    (``ClusterTargetMismatch``), one that was not stages nothing."""
+    from app.adapters.kubernetes.connection import ClusterTargetMismatch
+
+    if not uses_key:
+        return None
+    try:
+        return await connection.current_config(handle)
+    except ClusterTargetMismatch:
+        if key_mode(handle.config):
+            raise
+        return None

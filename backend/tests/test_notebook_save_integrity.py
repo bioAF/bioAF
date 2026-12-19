@@ -189,7 +189,7 @@ async def test_the_record_keeps_the_loss_visible(session, admin_user):
         pod_gone_before_save=True,
     )
     # The one interpretation: an owed save whose Pod was gone before it ran (no confirmed save, no claim).
-    await record_outcome(session, ns, result, ran=True, save_confirmed=False, claim=None)
+    await record_outcome(session, ns, result, ran=True, save_confirmed=False, ownership=None)
     await session.commit()
     cleanup = (ns.provider_metadata or {})["lifecycle"]["cleanup"]
     assert cleanup["state"] == "complete"

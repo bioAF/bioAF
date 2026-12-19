@@ -359,7 +359,6 @@ async def _manual_sync(session: AsyncSession, notebook_session) -> None:
 
     from app.adapters.session_status import transition_in
     from app.services.notebook_lifecycle import (
-        ANY_POD,
         acquire,
         adopt_in_window,
         record_under_claim,
@@ -415,15 +414,9 @@ async def _manual_sync(session: AsyncSession, notebook_session) -> None:
                     )
                     outcome.update(state="failed", detail=type(exc).__name__)
                 try:
-                    pod_uid = workload.pod_uid if workload is not None else ANY_POD
-                    instance = workload.cluster_instance if workload is not None else ANY_POD
+                    # Recorded only while the ownership it was acquired under still holds (the shared rule).
                     if not await record_under_claim(
-                        session,
-                        notebook_session,
-                        {"manual_sync": outcome},
-                        claim=claim,
-                        pod_uid=pod_uid,
-                        cluster_instance=instance,
+                        session, notebook_session, {"manual_sync": outcome}, ownership=acquired.ownership
                     ):
                         logger.warning(
                             "Manual sync of notebook session %s lost its claim; its outcome is not recorded",

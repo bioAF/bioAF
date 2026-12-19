@@ -31,6 +31,8 @@ async def _pod_spec(adapter, *, has_key: bool, uri: str = "gs://bucket/data.h5ad
         patch.object(adapter, "_get_api_client_async", new_callable=AsyncMock),
         patch.object(adapter, "_resolve_image", new_callable=AsyncMock, return_value="img@sha256:" + "a" * 64),
         patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=has_key),
+        # The staging configuration (verified target, key mode) is covered in test_key_secret_staging.py.
+        patch("app.adapters.kubernetes.key_secret.staging_config", new_callable=AsyncMock, return_value={}),
         patch.object(adapter, "_get_k8s_apps_client", return_value=mock_apps),
         patch.object(adapter, "_get_k8s_core_client", return_value=MagicMock()),
         patch.object(adapter, "_get_k8s_rbac_client", return_value=MagicMock()),

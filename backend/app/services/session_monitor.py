@@ -98,7 +98,10 @@ class SessionMonitorService:
 
             # The idle stop's intent (decided from the current row) is committed before any remote work; a
             # workload that changed meanwhile gets none, and nothing is announced.
-            if await request_stop(session, ns) == "conflict":
+            # Only while its selection still holds (still running, not failed or blocked meanwhile): anything
+            # else (an explicit Stop that got there first included) is not this scheduler's, and nothing is
+            # settled or announced.
+            if await request_stop(session, ns, idle_from=("running",)) != "stopped":
                 return
             await NotebookService.terminate_and_save_outputs(
                 session, ns, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)

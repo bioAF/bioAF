@@ -99,6 +99,7 @@ def _transition_statement(
     confirm_save: bool = False,
     owe_save: bool = False,
     expected_instance=_UNSET,
+    ownership: tuple[str, dict] | None = None,
 ):
     """The one conditional UPDATE every lifecycle transition uses (None when nothing to write).
 
@@ -205,6 +206,11 @@ def _transition_statement(
     if expected_instance is not _UNSET:
         guards += " AND provider_metadata #>> '{lifecycle,cluster_instance}' IS NOT DISTINCT FROM CAST(:expected_instance AS text)"
         params["expected_instance"] = expected_instance
+    if ownership is not None:
+        # The one lifecycle ownership rule (``notebook_lifecycle.Ownership``), as a condition and its parameters.
+        condition, ownership_params = ownership
+        guards += f" AND {condition}"
+        params.update(ownership_params)
     sql = (
         f"UPDATE compute_sessions SET {', '.join(assignments)} "
         f"WHERE id = :id AND organization_id = :org {status_clause}"

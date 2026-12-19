@@ -74,6 +74,9 @@ class NotebookExecutionService:
         ID) and the caller's link (``on_reserved``, awaited with the session before the commit) are
         committed before the provider is called, so a restart or a lost reply never starts a duplicate.
         """
+        from app.services.notebook_lifecycle import unique_inputs
+
+        input_file_ids = unique_inputs(input_file_ids) or None  # a repeated ID is one input
         template = await TemplateNotebookService.get_template(session, org_id, template_id)
         if not template:
             raise NotFoundError(f"Template {template_id} not found")
@@ -187,7 +190,10 @@ class NotebookExecutionService:
         try:
             result = await adapter.launch_session(spec)
             await _record_launch_reply(session, cs, result)
-            await _link_inputs(session, cs)
+            if result.pod_uid or adapter.manages_workloads is not True:
+                # Positive evidence of the workload (the created Pod's UID; a backend that manages none reports
+                # its launch only): its intended inputs become its provenance.
+                await _link_inputs(session, cs)
         except (ConflictError, NotFoundError, ValidationError) as e:
             # The reservation is committed, so the refusal is recorded on it before it propagates; only while
             # the run is still the pending reservation (another worker may have adopted, finished or stopped it).
@@ -513,9 +519,10 @@ class NotebookExecutionService:
 
         from sqlalchemy import text
 
+        from app.services.notebook_lifecycle import WORK_REMAINS_SQL
+
         state = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "cleanup", "state")
         observed = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "observed_at")
-        owed = func.jsonb_extract_path_text(ComputeSession.provider_metadata, "lifecycle", "cleanup", "save_outputs")
         async with session_factory() as db:
             ids = (
                 (
@@ -531,10 +538,9 @@ class NotebookExecutionService:
                                 and_(
                                     ComputeSession.status.in_(("failed", "completed", "stopped")),
                                     or_(
-                                        state == "pending",
-                                        # A save still owed, whatever state an older record shows (only an
-                                        # operator's ``blocked`` is left alone).
-                                        and_(owed == "true", state.is_distinct_from("blocked")),
+                                        # The one recovery rule (``WORK_REMAINS_SQL``), never an operator's
+                                        # ``blocked``; or recorded outputs not yet registered.
+                                        and_(text(WORK_REMAINS_SQL), state.is_distinct_from("blocked")),
                                         func.jsonb_typeof(
                                             ComputeSession.provider_metadata["lifecycle"]["outputs_pending"]
                                         )
@@ -718,21 +724,19 @@ async def _cleanup(
     state: str | None,
     *,
     save_outputs,
-    claim: str | None = None,
-    owes_none: bool = False,
     **extra,
 ) -> bool:
-    """The run's cleanup record through the shared write (``notebook_lifecycle.record_cleanup``): conditional on
-    its workload reference (and, under a claim, on that claim), and an owed save is kept unless
-    ``save_outputs`` is False (a confirmed save). ``state`` None keeps the stored state (with the other
-    recorded fields) and adds ``extra``. True if it applied."""
+    """The run's cleanup record through the shared write (``notebook_lifecycle.record_cleanup``), for the run's
+    own launch and adoption outcomes (claimed outcomes are recorded by ``settle``): conditional on its workload
+    reference, and an owed save is kept unless ``save_outputs`` is False (a confirmed save). ``state`` None keeps
+    the stored state (with the other recorded fields) and adds ``extra``. True if it applied."""
     from app.services.notebook_lifecycle import record_cleanup
 
     record = dict((_lifecycle(cs).get("cleanup") or {})) if state is None else {"state": state}
     if save_outputs is not None:
         record["save_outputs"] = save_outputs
     record.update(extra)
-    return await record_cleanup(session, cs, record, claim=claim, owes_none=owes_none)
+    return await record_cleanup(session, cs, record)
 
 
 def _parse(value):

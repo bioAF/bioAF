@@ -100,6 +100,9 @@ class NotebookService:
         input_file_ids: list[int] | None = None,
         environment_version_id: int | None = None,
     ) -> NotebookSession:
+        from app.services.notebook_lifecycle import unique_inputs
+
+        input_file_ids = unique_inputs(input_file_ids) or None  # a repeated ID is one input
         # Check quota
         runtime.require_admission("notebook launch")
         allowed, message = await QuotaService.check_quota(session, user_id, estimated_hours=1.0, isolate_denial=True)
@@ -566,7 +569,8 @@ class NotebookService:
 
                         # The same intent (from the current row), save, registration and release as Stop;
                         # announced only when this check stopped it.
-                        outcome = await request_stop(session, ns)
+                        # Only while its selection still holds (still idle, not failed or blocked meanwhile).
+                        outcome = await request_stop(session, ns, idle_from=("idle",))
                         if outcome == "stopped":
                             defer_event(
                                 session,
@@ -583,7 +587,7 @@ class NotebookService:
                                     "summary": f"Notebook session {ns.id} auto-stopped (idle {idle_duration:.1f}h)",
                                 },
                             )
-                        if outcome != "conflict":
+                        if outcome == "stopped":
                             await NotebookService.terminate_and_save_outputs(session, ns)
 
             await session.flush()
@@ -679,10 +683,10 @@ async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, 
         change.update(failure_reason="unknown", failure_message="The session failed to start.")
     change["lifecycle"] = lifecycle
     await _settle_reserved_launch(session, ns, identity=identity, **change)
-    if result.pod_uid or status != "failed":
+    if result.pod_uid:
         from app.services.notebook_lifecycle import link_inputs
 
-        await link_inputs(session, ns)  # the reply confirms the workload
+        await link_inputs(session, ns)  # the reply names the created Pod: positive evidence of the workload
 
 
 async def _fail_reserved_launch(

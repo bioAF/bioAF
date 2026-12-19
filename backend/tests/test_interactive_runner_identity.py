@@ -341,9 +341,12 @@ async def test_a_refresh_during_launch_never_stages_another_clusters_credentials
         # 8d8c59b6): nothing of B's is staged, and nothing is created.
         from app.adapters.notebooks.kubernetes import NotebookClusterChangedError
 
-        with pytest.raises(NotebookClusterChangedError):
+        if cluster_backend == "gke":
+            with pytest.raises(NotebookClusterChangedError):
+                await provider._k8s_launch_session(spec)
+        else:  # EKS stages no key: the launch goes on, on A, with A's runner
             await provider._k8s_launch_session(spec)
-    assert "pod" not in core.created
+    assert ("pod" in core.created) is (cluster_backend == "eks")
     assert all(
         base64.b64decode(secret["data"]["key.json"]).decode() != "key-b"
         for secret in core.secrets.values()
@@ -386,12 +389,15 @@ async def test_a_refresh_during_deploy_never_selects_another_clusters_runner_or_
         # 8d8c59b6): no runner of B's is selected, nothing of B's is staged, no viewer is created.
         from app.adapters.cellxgene.kubernetes import ViewerClusterChangedError
 
-        with pytest.raises(ViewerClusterChangedError):
+        if cluster_backend == "gke":
+            with pytest.raises(ViewerClusterChangedError):
+                await provider.deploy(9, "s3://b/k", "Dataset", workload=workload)
+        else:  # EKS stages no key: the deploy goes on, on A, with A's runner
             await provider.deploy(9, "s3://b/k", "Dataset", workload=workload)
     annotation = IRSA if cluster_backend == "eks" else WI
     assert core.accounts.get("bioaf-cellxgene-runner", {}).get(annotation) in (None, runner_a)
     assert "gcp-sa-key" not in core.secrets
-    apps.create_namespaced_deployment.assert_not_called()
+    assert apps.create_namespaced_deployment.called is (cluster_backend == "eks")
 
 
 # -- review of 4aefd563 (finding 6): the runner comes from the launch's fresh configuration ---------------

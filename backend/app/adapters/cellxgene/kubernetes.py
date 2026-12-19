@@ -267,11 +267,17 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         # The key Secret from the configuration as stored now (for this cluster), not the one read at acquisition.
         from app.adapters.kubernetes.connection import ClusterTargetMismatch
 
+        from app.adapters.kubernetes.key_secret import staging_config
+
         try:
-            current = await self._gke.current_config(handle)
+            current = await staging_config(
+                self._gke, handle, uses_key=self._gke.uses_credential("gcp_service_account_key")
+            )
         except ClusterTargetMismatch as exc:
-            raise ViewerClusterChangedError("The cluster changed while the viewer was being created.") from exc
-        has_gcs_key = await self._ensure_gcp_secret(namespace, handle.core, current)
+            raise ViewerClusterChangedError(
+                "The cluster could not be confirmed while the viewer was being created."
+            ) from exc
+        has_gcs_key = await self._ensure_gcp_secret(namespace, handle.core, current) if current is not None else False
 
         name = workload.deployment_name
         labels = viewer_labels(workload)

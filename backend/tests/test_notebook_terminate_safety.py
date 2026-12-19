@@ -1663,7 +1663,12 @@ async def test_a_displaced_worker_never_registers_its_files_over_the_winners_inv
         async with factory() as db:
             row = await db.get(NotebookSession, ns.id)
             winner = [{"filename": "winner.csv", "gcs_uri": "s3://bioaf-working/winner.csv", "size_bytes": 2}]
-            await record_confirmed_save(db, row, winner, claim=token, working_bucket="bioaf-working", register=True)
+            from app.services.notebook_lifecycle import Ownership
+
+            ownership = Ownership.of(row).claimed(token)
+            await record_confirmed_save(
+                db, row, winner, ownership=ownership, working_bucket="bioaf-working", register=True
+            )
 
     adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, between=a_newer_worker_saves))
     await _stop(factory, ns.id, adapter)
@@ -1895,3 +1900,73 @@ async def test_real_adapter_a_takeover_during_the_resource_read_stops_that_delet
     assert successor, reads
     assert [c for c in core.deletes() if c[1] == "pod"] == []
     assert core.pods
+
+
+# -- review of fda5b510 (findings 2 and 5): one ownership rule for every guarded transition ----------------
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"cleanup": {"state": "blocked", "detail": "cluster changed", "save_outputs": False}},
+        {"cluster_instance": "a-replacement"},
+        {"service_uid": "a-replacement-service"},
+    ],
+    ids=["blocked by another worker", "cluster instance changed", "service uid changed"],
+)
+@pytest.mark.asyncio
+async def test_a_claimant_whose_ownership_changed_mid_settlement_deletes_nothing_and_records_nothing(
+    session, admin_user, factory, working_bucket, monkeypatch, change
+):
+    """Worker A holds the claim; meanwhile another worker blocks the session or its recorded identity changes.
+    A's delete authorization and outcome check the same rule as its acquisition: nothing is deleted, nothing is
+    recorded complete, and later recovery passes leave it as the other worker left it."""
+    from tests.test_notebook_lifecycle_state import _pass, _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    deleted: list = []
+
+    async def another_worker_changes_it():
+        await _set_row(factory, ns.id, lifecycle=change)
+
+    adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, between=another_worker_changes_it))
+    await _stop(factory, ns.id, adapter)
+    assert deleted == []
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    assert lifecycle["cleanup"].get("state") != "complete"
+    if "cleanup" in change:
+        recovery_calls: list = []
+        recovery = _stub_adapter(terminate_session=_recording_saver(recovery_calls))
+        await _set_claim(factory, ns.id, at=_ago(46))
+        for _ in range(2):
+            await _pass(factory, recovery, monkeypatch, None)
+        assert recovery_calls == []  # a blocked session is left for an operator
+        assert (await _lifecycle_of(factory, ns.id))["cleanup"]["state"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_a_delayed_recovery_worker_never_reopens_a_completed_cleanup(
+    session, admin_user, factory, working_bucket
+):
+    from datetime import datetime, timezone
+
+    from app.models.notebook_session import NotebookSession
+    from app.services import notebook_lifecycle
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="failed")
+    await _set_row(factory, ns.id, lifecycle={"cleanup": {"state": "pending"}})
+    async with factory() as delayed:
+        stale = await delayed.get(NotebookSession, ns.id)  # read while cleanup was pending
+        await _set_row(
+            factory, ns.id, lifecycle={"cleanup": {"state": "complete", "pod": "absent", "service": "absent"}}
+        )
+
+        async def provider_error(session_id, **kw):
+            raise RuntimeError("the provider failed")
+
+        failing = _stub_adapter(terminate_session=provider_error)
+        with patch.object(notebook_lifecycle, "get_notebook_adapter", lambda: failing):
+            await notebook_lifecycle.cleanup_session(delayed, stale, now=datetime.now(timezone.utc))
+            await delayed.commit()
+    assert (await _lifecycle_of(factory, ns.id))["cleanup"]["state"] == "complete"
