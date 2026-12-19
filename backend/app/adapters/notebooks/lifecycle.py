@@ -186,9 +186,24 @@ def pod_is_owned(pod, w: NotebookWorkload) -> bool:
     return _pod_belongs(pod, w)
 
 
+def release_steps(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS):
+    """The release's three deletes (Pod, Service, access Secret), each verified and independent, as separate
+    steps so a caller can confirm its authority again right before each one (``release_session_resources``)."""
+    return (
+        ("pod", lambda: _release_pod(core, w, request_timeout)),
+        ("service", lambda: _release_service(core, w, request_timeout)),
+        ("secret", lambda: release_access_secret(core, w, request_timeout=request_timeout)),
+    )
+
+
 def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS) -> WorkloadRelease:
     """Delete the session's pod and Service, each independently; complete only when both are gone."""
-    pod = _release_one(
+    outcomes = {name: step() for name, step in release_steps(core, w, request_timeout=request_timeout)}
+    return WorkloadRelease(pod=outcomes["pod"], service=outcomes["service"], secret=outcomes["secret"])
+
+
+def _release_pod(core, w: NotebookWorkload, request_timeout: float) -> ResourceRelease:
+    return _release_one(
         "pod",
         w.pod_name,
         core.read_namespaced_pod,
@@ -199,7 +214,10 @@ def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQU
         # Unrecorded only when no Pod UID was ever recorded (a recorded one that differs is a conflict).
         unrecorded=(lambda p: _pod_belongs(p, _labels_only(w))) if not w.pod_uid else None,
     )
-    service = _release_one(
+
+
+def _release_service(core, w: NotebookWorkload, request_timeout: float) -> ResourceRelease:
+    return _release_one(
         "service",
         w.service_name,
         core.read_namespaced_service,
@@ -209,8 +227,6 @@ def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQU
         request_timeout,
         unrecorded=(lambda s: _service_belongs(s, _labels_only(w))) if not w.service_uid else None,
     )
-    secret = release_access_secret(core, w, request_timeout=request_timeout)
-    return WorkloadRelease(pod=pod, service=service, secret=secret)
 
 
 def release_access_secret(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS):

@@ -414,8 +414,10 @@ class NotebookExecutionService:
         if held is None:
             return False
         await session.refresh(cs)
-        if not await _transition(session, cs, "stopped"):
+        # The ending and its owed save are one transition: a crash before the claim leaves it for recovery.
+        if not await _transition(session, cs, "stopped", lifecycle=_owed_ending(), owe_save=True):
             return False
+        await session.commit()  # durable before any remote work
         settled = await NotebookExecutionService._terminate(session, cs, ran=True)
         if settled is None or not settled.save_confirmed or settled.save_owed:
             return True
@@ -434,8 +436,11 @@ class NotebookExecutionService:
     async def _fail(session: AsyncSession, cs: ComputeSession, message: str, *, ran: bool) -> None:
         """Mark the run failed, save what it produced (never registered) and release its Pod. Only a run still
         pending or running: one another worker finished or stopped is left as it is."""
-        if not await _transition(session, cs, "failed", failure_message=message):
+        if not await _transition(
+            session, cs, "failed", failure_message=message, lifecycle=_owed_ending(), owe_save=ran
+        ):
             return
+        await session.commit()  # durable before any remote work
         # A failed run's files are saved but never registered: no inventory is recorded for them.
         await NotebookExecutionService._terminate(session, cs, ran=ran, register=False)
 
@@ -491,12 +496,12 @@ class NotebookExecutionService:
                 "cluster_instance": _lifecycle(cs).get("cluster_instance"),
                 "pod_uid": _lifecycle(cs).get("pod_uid"),
             },
-            ran=ran,
+            # A run's ending owes its save unless the record already decided (a confirmed save is final).
             fresh=False,
+            default_owed=ran,
             register=register,
             working_bucket=working_bucket,
             managed=managed,
-            saved_is_final=True,
             max_save_attempts=MAX_SAVE_ATTEMPTS,
         )
 
@@ -617,13 +622,12 @@ class NotebookExecutionService:
                                 list(pending_outputs.get("files") or []),
                                 working_bucket=pending_outputs.get("working_bucket") or "",
                             )
-                        cleanup = _lifecycle(cs).get("cleanup") or {}
-                        if cleanup.get("state") != "complete":
-                            # Owed, or never recorded (a crash before any record): release, saving first
-                            # only when a save is still owed.
-                            await NotebookExecutionService._terminate(
-                                db, cs, ran=cleanup.get("save_outputs") is True, register=cs.status != "failed"
-                            )
+                        from app.services.notebook_lifecycle import work_remains
+
+                        if work_remains(_lifecycle(cs)):
+                            # The shared rule: a save owed (whatever state an older record shows) or a release
+                            # owed. Whether the save runs is decided by the claim, from the current row.
+                            await NotebookExecutionService._terminate(db, cs, ran=False, register=cs.status != "failed")
                     await db.commit()
                     if cs.status in ("completed", "failed") and (_lifecycle(cs).get("cleanup") or {}).get("state") in (
                         "complete",
@@ -671,6 +675,12 @@ class NotebookExecutionService:
 _TERMINAL = frozenset({"completed", "failed", "stopped"})
 
 
+def _owed_ending() -> dict:
+    """The release a run's ending commits with its status (its save is owed through ``owe_save``: unless the
+    stored record already confirmed one, decided by the statement)."""
+    return {"cleanup": {"state": "pending", "updated_at": _now().isoformat()}}
+
+
 async def _transition(
     session: AsyncSession,
     cs: ComputeSession,
@@ -680,6 +690,7 @@ async def _transition(
     failure_reason: str | None = None,
     failure_message: str | None = None,
     lifecycle: dict | None = None,
+    owe_save: bool = False,
 ) -> bool:
     """Every status change of a headless run: one conditional statement (``transition_in``) that applies only
     while the stored run is still in ``expect`` under the same workload reference. Its work commits (claims,
@@ -701,6 +712,7 @@ async def _transition(
         status=status,
         stopped_at=_now() if status in _TERMINAL else None,
         lifecycle=lifecycle,
+        owe_save=owe_save,
         **fields,
     )
     await session.refresh(cs)

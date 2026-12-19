@@ -68,6 +68,14 @@ async def update_compute_session(
 _UNSET = object()
 # The recorded identity a late launch reply may fill (``identity_fill``) but never replace.
 IDENTITY_KEYS = frozenset({"pod_uid", "service_uid", "cluster_instance"})
+# Evidence operators need, kept by every later cleanup write unless that write sets it itself: the work a
+# Pod took with it, and where a home whose restore was never confirmed was saved.
+EVIDENCE_KEYS = ("work_lost", "home_recovery_prefix")
+_KEPT_EVIDENCE = (
+    "jsonb_strip_nulls(jsonb_build_object("
+    + ", ".join(f"'{key}', provider_metadata #> '{{lifecycle,cleanup,{key}}}'" for key in EVIDENCE_KEYS)
+    + "))"
+)
 
 
 def _transition_statement(
@@ -89,6 +97,7 @@ def _transition_statement(
     owes_none: bool = False,
     expected_pod_uid=_UNSET,
     confirm_save: bool = False,
+    owe_save: bool = False,
 ):
     """The one conditional UPDATE every lifecycle transition uses (None when nothing to write).
 
@@ -101,7 +110,8 @@ def _transition_statement(
     UID is the one acted on. A displaced, expired or superseded worker's write applies to nothing.
 
     ``confirm_save`` records a confirmed save: the owed save is cleared unless one was recorded behind the
-    saver while it held the claim (``save_again``), which stays owed for a later claimant."""
+    saver while it held the claim (``save_again``), which stays owed for a later claimant. ``owe_save`` records
+    a save as owed unless the stored record already confirmed one (decided by the statement, on the row)."""
     import json
 
     params: dict = {
@@ -135,7 +145,7 @@ def _transition_statement(
             if "save_outputs" in lifecycle["cleanup"]:
                 raise ValueError("a confirmed save decides save_outputs itself")
             merged = (
-                f"({merged}) || jsonb_build_object('cleanup', jsonb_build_object('save_outputs', "
+                f"({merged}) || jsonb_build_object('cleanup', {_KEPT_EVIDENCE} || jsonb_build_object('save_outputs', "
                 "COALESCE(provider_metadata #>> '{lifecycle,cleanup,save_again}', '') = 'true') "
                 "|| CAST(:cleanup AS jsonb))"
             )
@@ -145,10 +155,17 @@ def _transition_statement(
             # confirms it (save_outputs: false). The rule lives here, in the one update every
             # writer uses, so concurrent writers cannot drop it.
             merged = (
-                f"({merged}) || jsonb_build_object('cleanup', "
+                f"({merged}) || jsonb_build_object('cleanup', {_KEPT_EVIDENCE} || "
                 "(CASE WHEN provider_metadata #>> '{lifecycle,cleanup,save_outputs}' = 'true' "
                 "THEN jsonb_build_object('save_outputs', true) ELSE '{}'::jsonb END) "
-                "|| CAST(:cleanup AS jsonb))"
+                "|| CAST(:cleanup AS jsonb)"
+                + (
+                    " || jsonb_build_object('save_outputs', "
+                    "COALESCE(provider_metadata #>> '{lifecycle,cleanup,save_outputs}', '') <> 'false')"
+                    if owe_save
+                    else ""
+                )
+                + ")"
             )
             params["cleanup"] = json.dumps(lifecycle["cleanup"])
     fill = {k: v for k, v in (identity_fill or {}).items() if v}

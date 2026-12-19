@@ -1015,8 +1015,9 @@ class NotebookProvider(ABC):
         """
         return OwnedIdentity(state="unreadable")
 
-    async def release_session_resources(self, workload: NotebookWorkload) -> WorkloadRelease:
-        """Delete ``workload``'s resources after verifying they still belong to it."""
+    async def release_session_resources(self, workload: NotebookWorkload, confirm_release=None) -> WorkloadRelease:
+        """Delete ``workload``'s resources after verifying they still belong to it; ``confirm_release`` (when
+        given) is the caller's authority, confirmed again right before each delete."""
         raise NotImplementedError
 
     @abstractmethod

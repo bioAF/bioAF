@@ -94,14 +94,13 @@ class SessionMonitorService:
                 return
         else:
             # The same save, registration and release as Stop (never a bare terminate).
-            # A new save request (an idle stop), not a retry of existing work.
-            await NotebookService.terminate_and_save_outputs(
-                session, ns, ran=True, adapter=get_notebook_adapter(), session_id_arg=str(ns.id), fresh=True
-            )
+            from app.services.notebook_lifecycle import request_stop
 
-            now = datetime.now(timezone.utc)
-            ns.status = "stopped"
-            ns.stopped_at = now
+            # The idle stop's intent is committed before any remote work; then a new save request.
+            await request_stop(session, ns, owes_save=True)
+            await NotebookService.terminate_and_save_outputs(
+                session, ns, ran=True, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)
+            )
 
         try:
             defer_event(

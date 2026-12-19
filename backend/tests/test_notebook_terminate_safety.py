@@ -903,11 +903,23 @@ async def _take_over(factory, ns_id):
     from app.services.notebook_lifecycle import claim_save
 
     await _set_claim(factory, ns_id, at=_ago(46))
-    async with factory() as db:
+    async with factory() as db:  # a new Stop: a new save request
         row = await db.get(NotebookSession, ns_id)
-        token = await claim_save(db, row)
+        token = await claim_save(db, row, fresh=True)
     assert token is not None
     return token
+
+
+async def _take_over_release(factory, ns_id):
+    """The claim expired and a recovery worker took the authorized release over (the real acquisition)."""
+    from app.models.notebook_session import NotebookSession
+    from app.services.notebook_lifecycle import acquire
+
+    await _set_claim(factory, ns_id, at=_ago(46))
+    async with factory() as db:
+        acquired = await acquire(db, await db.get(NotebookSession, ns_id), fresh=False, default_owed=False)
+    assert acquired is not None and acquired.owes_save is False
+    return acquired.token
 
 
 def _saving_terminate(deleted, *, before_save=None, between=None, after_confirm=None, crash=None):
@@ -1123,22 +1135,25 @@ async def test_a_claimant_displaced_before_it_deletes_releases_nothing_and_keeps
 async def test_a_claimant_displaced_after_it_deleted_records_nothing_over_the_newer_claimant(
     session, admin_user, factory, working_bucket
 ):
-    """Its completion (saved, released, the obligation cleared) and its registration are guarded by its claim."""
+    """Displaced after its delete was authorized: only a release can take an authorized release over, so its
+    confirmed save stays confirmed (registered once); its own outcome is not recorded over the successor's
+    claim (review of 6c12d335)."""
     from tests.test_notebook_lifecycle_state import _seed
 
     ns = await _seed(session, admin_user, status="running")
     deleted: list = []
+    successor: list = []
 
     async def displaced():
-        await _take_over(factory, ns.id)
+        successor.append(await _take_over_release(factory, ns.id))
 
     adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, after_confirm=displaced))
-    result = await _stop(factory, ns.id, adapter)
+    await _stop(factory, ns.id, adapter)
     lifecycle = await _lifecycle_of(factory, ns.id)
-    assert lifecycle["cleanup"]["save_outputs"] is True
-    assert lifecycle["cleanup"].get("state") != "complete"
-    assert result.saved is False
-    assert await _registered(factory, ns.id) == 0
+    assert lifecycle["cleanup"]["save_outputs"] is False  # never turned back into an owed save
+    assert lifecycle["cleanup"].get("state") == "pending"  # the successor has not released yet
+    assert lifecycle["save_claim"]["token"] == successor[0]
+    assert await _registered(factory, ns.id) == 1
 
 
 @pytest.mark.asyncio
@@ -1190,42 +1205,44 @@ async def test_a_claimant_displaced_while_it_records_its_inventory_commits_nothi
 async def test_a_stop_interrupted_after_its_confirmed_save_is_recovered_without_saving_again_or_losing_work(
     session, admin_user, factory, working_bucket, monkeypatch, crash
 ):
-    """The confirmed save, its inventory and the release still owed are committed together (as headless runs
-    do): recovery only releases, never saves again before the delete, never reports the work lost after it."""
-    from datetime import datetime, timezone
-
+    """A user Stop dies after its confirmed save (before or after the delete). Nothing is set by hand: the Stop's
+    intent (stopped, with its obligation) was committed before any remote work, so once the dead worker's
+    claim expires the periodic pass finds the session, only releases, registers the confirmed outputs and never
+    reports the work lost; a later Stop records nothing lost either (review of 6c12d335, finding 5)."""
     from app.models.notebook_session import NotebookSession
-    from app.services import notebook_lifecycle
+    from app.services import notebook_service as svc_module
     from tests.test_notebook_lifecycle_state import _seed
 
     ns = await _seed(session, admin_user, status="running")
     deleted: list = []
     adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, crash=crash))
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
     with pytest.raises(SystemExit):
-        await _stop(factory, ns.id, adapter)
-    async with factory() as db:  # the dead worker's session: its claim stays until it expires
-        await db.execute(
-            __import__("sqlalchemy").text(
-                "UPDATE compute_sessions SET status = 'stopped', provider_metadata = jsonb_set(provider_metadata, "
-                "'{lifecycle,save_claim}', 'null'::jsonb) WHERE id = :id"
-            ),
-            {"id": ns.id},
-        )
-        await db.commit()
+        async with factory() as db:
+            await svc_module.NotebookService.stop_session(db, ns.id, ns.user_id)
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        assert row.status == "stopped"  # the Stop's intent, committed before the remote work
     lifecycle = await _lifecycle_of(factory, ns.id)
     assert lifecycle["cleanup"]["save_outputs"] is False and lifecycle["cleanup"]["state"] == "pending"
     assert lifecycle["outputs_pending"]["files"][0]["filename"] == "a.csv"
+    await _set_claim(factory, ns.id, at=_ago(46))  # the dead worker's claim expires
 
     # Recovery may only release (the stub's terminate refuses a save).
     recovery = _stub_adapter(release_session_resources=AsyncMock(return_value=_gone()))
-    monkeypatch.setattr(notebook_lifecycle, "get_notebook_adapter", lambda: recovery)
-    async with factory() as db:
-        row = await db.get(NotebookSession, ns.id)
-        await notebook_lifecycle.cleanup_session(db, row, now=datetime.now(timezone.utc))
-        await db.commit()
+    from tests.test_notebook_lifecycle_state import _pass
+
+    for _ in range(2):
+        await _pass(factory, recovery, monkeypatch, None)
     recovery.release_session_resources.assert_awaited_once()
     cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
     assert cleanup["state"] == "complete" and "work_lost" not in cleanup
+    assert await _registered(factory, ns.id) == 1
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: recovery)
+    async with factory() as db:  # the user presses Stop again
+        await svc_module.NotebookService.stop_session(db, ns.id, ns.user_id)
+        await db.commit()
+    assert "work_lost" not in (await _lifecycle_of(factory, ns.id))["cleanup"]
 
 
 @pytest.mark.asyncio
@@ -1315,26 +1332,26 @@ async def _recover(factory, ns_id, adapter, monkeypatch, stream, execs):
 async def test_real_adapter_a_second_stop_during_the_delete_is_never_lost(
     session, admin_user, db_engine, monkeypatch, mode_adapter_factory, working_bucket
 ):
-    """The first Stop confirmed its save and authorized its delete; a second Stop arrives while the adapter
-    reacquires its client for the delete. It records nothing (the delete stands on the confirmed save), and
-    recovery neither saves nor reports the work lost."""
+    """The first Stop confirmed its save and authorized its delete; a second Stop arrives while the deletes
+    run. It records nothing (the delete stands on the confirmed save), and recovery neither saves nor reports
+    the work lost."""
+    from app.services import notebook_lifecycle
     from app.services import notebook_service as svc_module
 
     factory, ns, core, adapter, execs, stream = await _real_stop_world(
         session, admin_user, db_engine, monkeypatch, mode_adapter_factory
     )
     monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
-    real_client_on = adapter._client_on
-    calls: list = []
+    real_authorize = notebook_lifecycle.authorize_release
     second: list = []
 
-    async def client_on(expected, **kw):
-        calls.append(expected)
-        if len(calls) == 2:  # the release's own acquisition, after the delete was authorized
+    async def authorize_then_a_second_stop(*a, **kw):
+        authorized = await real_authorize(*a, **kw)
+        if authorized and not second:  # the delete is authorized and about to run
             second.append(await _second_stop(factory, ns.id))
-        return await real_client_on(expected, **kw)
+        return authorized
 
-    monkeypatch.setattr(adapter, "_client_on", client_on)
+    monkeypatch.setattr(notebook_lifecycle, "authorize_release", authorize_then_a_second_stop)
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
         patch("kubernetes.stream.stream", side_effect=stream),
@@ -1345,7 +1362,7 @@ async def test_real_adapter_a_second_stop_during_the_delete_is_never_lost(
     assert not core.pods  # the first Stop's delete ran
     lifecycle = await _lifecycle_of(factory, ns.id)
     assert lifecycle["cleanup"].get("save_outputs") is not True and "save_again" not in lifecycle["cleanup"]
-    monkeypatch.setattr(adapter, "_client_on", real_client_on)
+    monkeypatch.setattr(notebook_lifecycle, "authorize_release", real_authorize)
     assert await _recover(factory, ns.id, adapter, monkeypatch, stream, execs) == []
     cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
     assert "work_lost" not in cleanup and cleanup["state"] == "complete"
@@ -1433,3 +1450,179 @@ async def test_overlapping_recovery_workers_save_once_and_converge(session, admi
     cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
     assert cleanup["state"] == "complete" and cleanup.get("save_outputs") is not True
     assert "save_again" not in cleanup
+
+
+# -- review of 6c12d335 (finding 7): recovery evidence survives every later cleanup write -----------------
+
+
+def _saving_with_recovery_home(*, crash=False):
+    from app.adapters.models import TerminationResult
+
+    async def terminate_session(session_id, **kw):
+        files = [{"filename": "a.csv", "gcs_uri": "s3://w/a.csv", "size_bytes": 1}]
+        await kw["before_release"](files, home_recovery_prefix="s3://w/sessions/1/home-unverified/")
+        if crash:
+            raise RuntimeError("the release's reply was lost")
+        assert await kw["confirm_release"]()
+        return TerminationResult(saved=True, release=_gone(), home_recovery_prefix="s3://w/sessions/1/home-unverified/")
+
+    return terminate_session
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_home_is_recorded_with_the_confirmed_save_even_if_the_release_is_interrupted(
+    session, admin_user, factory, working_bucket
+):
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="running")
+    await _stop(factory, ns.id, _stub_adapter(terminate_session=_saving_with_recovery_home(crash=True)))
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert cleanup["home_recovery_prefix"] == "s3://w/sessions/1/home-unverified/"
+    assert cleanup["save_outputs"] is False and cleanup["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_later_cleanup_writes_keep_the_recovery_home_and_the_lost_work_record(
+    session, admin_user, factory, working_bucket, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    from app.models.notebook_session import NotebookSession
+    from app.services import notebook_lifecycle
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="stopped")
+    lifecycle = {
+        **ns.provider_metadata["lifecycle"],
+        "cleanup": {"state": "pending", "work_lost": "the pod was gone", "home_recovery_prefix": "s3://w/h/"},
+    }
+    ns.provider_metadata = {**ns.provider_metadata, "lifecycle": lifecycle}
+    await session.commit()
+    adapter = _stub_adapter(release_session_resources=AsyncMock(return_value=_gone()))
+    monkeypatch.setattr(notebook_lifecycle, "get_notebook_adapter", lambda: adapter)
+    async with factory() as db:
+        await notebook_lifecycle.cleanup_session(
+            db, await db.get(NotebookSession, ns.id), now=datetime.now(timezone.utc)
+        )
+        await db.commit()
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert cleanup["state"] == "complete"
+    assert cleanup["work_lost"] == "the pod was gone" and cleanup["home_recovery_prefix"] == "s3://w/h/"
+
+
+# -- review of 6c12d335 (findings 2 and 6): one ownership decision, taken from the current row -------------
+
+
+@pytest.mark.asyncio
+async def test_real_adapter_a_worker_resumed_after_its_release_was_taken_over_deletes_nothing(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, working_bucket
+):
+    """The Stop is paused while acquiring its client for the delete; its claim expires and a recovery worker
+    takes the release over. The resumed worker re-checks its claim before each delete and deletes nothing;
+    the successor then releases (once)."""
+    from app.services import notebook_service as svc_module
+
+    factory, ns, core, adapter, execs, stream = await _real_stop_world(
+        session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+    )
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
+    real_client_on = adapter._client_on
+    calls: list = []
+    successor: list = []
+
+    async def client_on(expected, **kw):
+        calls.append(expected)
+        if len(calls) == 2:  # paused while acquiring the client for its delete; another worker takes over
+            successor.append(await _take_over_release(factory, ns.id))
+        return await real_client_on(expected, **kw)
+
+    monkeypatch.setattr(adapter, "_client_on", client_on)
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        await svc_module.NotebookService.stop_session(session, ns.id, ns.user_id)
+        await session.commit()
+    assert successor and core.deletes() == []  # the resumed worker deleted nothing
+    assert core.pods and core.services
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    assert lifecycle["save_claim"]["token"] == successor[0]  # its outcome was not recorded over the successor
+    monkeypatch.setattr(adapter, "_client_on", real_client_on)
+    await _set_claim(factory, ns.id, at=_ago(46))  # the successor's own pass (modelled by the next recovery)
+    assert await _recover(factory, ns.id, adapter, monkeypatch, stream, execs) == []  # only releases
+    assert not core.pods and not core.services
+    assert sorted(c[1] for c in core.deletes()) == ["pod", "service"]
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert cleanup["state"] == "complete" and "work_lost" not in cleanup
+
+
+@pytest.mark.asyncio
+async def test_an_authorized_release_is_taken_over_only_by_a_release(session, admin_user, factory):
+    """Once a release is authorized its claim expiring hands it only to another release: a new save request
+    records nothing and claims nothing; a release keeps the release-in-progress mark."""
+    from app.models.notebook_session import NotebookSession
+    from app.services.notebook_lifecycle import acquire, claim_save
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="stopped")
+    ns.provider_metadata = {
+        **ns.provider_metadata,
+        "lifecycle": {
+            **ns.provider_metadata["lifecycle"],
+            "cleanup": {"state": "pending", "save_outputs": False},
+            "save_claim": {"token": "dead", "at": _ago(46), "obligation": True, "releasing": True},
+        },
+    }
+    await session.commit()
+    async with factory() as db:  # a new Stop: it takes the interrupted release over, as a release
+        acquired = await acquire(db, await db.get(NotebookSession, ns.id), fresh=True, default_owed=True)
+    assert acquired is not None and acquired.owes_save is False
+    lifecycle = await _lifecycle_of(factory, ns.id)
+    assert lifecycle["save_claim"]["kind"] == "release" and lifecycle["save_claim"]["releasing"] is True
+    assert lifecycle["cleanup"]["save_outputs"] is False  # no save is owed again
+    async with factory() as db:  # held now: a save request behind a release in progress records nothing
+        assert await claim_save(db, await db.get(NotebookSession, ns.id), fresh=True) is None
+    assert (await _lifecycle_of(factory, ns.id))["cleanup"]["save_outputs"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_delayed_recovery_worker_decides_from_the_current_record(session, admin_user, factory, working_bucket):
+    """A recovery worker read the record while a save was owed, then waited; another worker saved and released
+    meanwhile. The delayed worker's claim decides from the current row: it saves nothing and loses nothing."""
+    from datetime import datetime, timezone
+
+    from app.models.notebook_session import NotebookSession
+    from app.services import notebook_lifecycle
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="failed")
+    ns.provider_metadata = {
+        **ns.provider_metadata,
+        "lifecycle": {**ns.provider_metadata["lifecycle"], "cleanup": {"state": "pending", "save_outputs": True}},
+    }
+    await session.commit()
+    async with factory() as delayed_db:
+        stale = await delayed_db.get(NotebookSession, ns.id)  # read while the save was owed
+        assert stale.provider_metadata["lifecycle"]["cleanup"]["save_outputs"] is True
+
+        async def saving(session_id, **kw):
+            await kw["before_release"]([{"filename": "a.csv", "gcs_uri": "s3://w/a.csv", "size_bytes": 1}])
+            assert await kw["confirm_release"]()
+            from app.adapters.models import TerminationResult
+
+            return TerminationResult(saved=True, release=_gone())
+
+        first = _stub_adapter(terminate_session=saving)
+        with patch.object(notebook_lifecycle, "get_notebook_adapter", lambda: first):
+            async with factory() as db:
+                await notebook_lifecycle.cleanup_session(
+                    db, await db.get(NotebookSession, ns.id), now=datetime.now(timezone.utc)
+                )
+                await db.commit()
+        late = _stub_adapter(release_session_resources=AsyncMock(return_value=_gone()))  # refuses any save
+        with patch.object(notebook_lifecycle, "get_notebook_adapter", lambda: late):
+            await notebook_lifecycle.cleanup_session(delayed_db, stale, now=datetime.now(timezone.utc))
+            await delayed_db.commit()
+    cleanup = (await _lifecycle_of(factory, ns.id))["cleanup"]
+    assert cleanup["state"] == "complete" and "work_lost" not in cleanup and cleanup.get("save_outputs") is not True

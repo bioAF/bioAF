@@ -1745,23 +1745,26 @@ async def _headless_terminate(db_engine, sid, adapter, *, ran=True):
 async def test_a_displaced_headless_claimant_deletes_nothing_and_never_clears_the_newer_obligation(
     session, admin_user, monkeypatch, db_engine, point
 ):
-    from tests.test_notebook_terminate_safety import _saving_terminate, _take_over
+    from tests.test_notebook_terminate_safety import _saving_terminate, _take_over, _take_over_release
 
     cs = await _bound_run(session, admin_user, monkeypatch)
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     deleted: list = []
 
     async def displaced():
-        await _take_over(factory, cs.id)
+        # Before its delete was authorized another worker's save may take over; after it, only a release.
+        await (_take_over if point == "between" else _take_over_release)(factory, cs.id)
 
     adapter = _managed(MagicMock(), cs, instance="instance-a")
     adapter.terminate_session = _saving_terminate(deleted, **{point: displaced})
     result, lifecycle = await _headless_terminate(db_engine, cs.id, adapter)
+    assert lifecycle["cleanup"].get("state") != "complete"
     if point == "between":
         assert deleted == []
-    assert lifecycle["cleanup"]["save_outputs"] is True
-    assert lifecycle["cleanup"].get("state") != "complete"
-    assert result is None or result.save_owed  # the newer claimant's save stands over this attempt
+        assert lifecycle["cleanup"]["save_outputs"] is True
+        assert result is None or result.save_owed  # the newer claimant's save stands over this attempt
+    else:
+        assert lifecycle["cleanup"]["save_outputs"] is False  # its confirmed save stays confirmed
 
 
 @pytest.mark.asyncio
@@ -1892,14 +1895,14 @@ async def test_a_stale_poller_never_overwrites_another_workers_completed_result(
     adapter = _managed(MagicMock(), cs, instance="instance-a")
     adapter.get_session_status = AsyncMock(return_value=SessionStatus(session_id="s", status=ServiceState.STOPPED))
     adapter.terminate_session = AsyncMock(return_value=TerminationResult(save_failed=True))
-    real_claim = notebook_lifecycle.claim_save
+    real_acquire = notebook_lifecycle.acquire
 
     async def claim_then_another_completes(db, row, **kw):
-        token = await real_claim(db, row, **kw)
+        acquired = await real_acquire(db, row, **kw)
         await _another_worker(db_engine, sid, status="completed")
-        return token
+        return acquired
 
-    monkeypatch.setattr(notebook_lifecycle, "claim_save", claim_then_another_completes)
+    monkeypatch.setattr(notebook_lifecycle, "acquire", claim_then_another_completes)
     async with async_sessionmaker(db_engine, expire_on_commit=False)() as db:
         row = await db.get(ComputeSession, sid)
         with (
@@ -2058,3 +2061,56 @@ async def test_a_failed_runs_confirmed_save_is_never_repeated(session, admin_use
             await db.commit()
     assert adapter.terminate_session.await_args.kwargs["ran"] is False
     assert (await _stored(db_engine, sid)).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_headless_recovery_saves_an_owed_save_even_when_cleanup_reads_complete(
+    session, admin_user, monkeypatch, db_engine
+):
+    """Review of 6c12d335 (finding 6): recovery skipped a persisted owed save because cleanup read complete."""
+    cs = await _bound_run(session, admin_user, monkeypatch, status="failed")
+    await _another_worker(db_engine, cs.id, lifecycle={"cleanup": {"state": "complete", "save_outputs": True}})
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    adapter.terminate_session = AsyncMock(return_value=TerminationResult(save_failed=True))
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=adapter),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+    ):
+        await NotebookExecutionService.reconcile_pending(async_sessionmaker(db_engine, expire_on_commit=False))
+    adapter.terminate_session.assert_awaited()
+    assert adapter.terminate_session.await_args.kwargs["ran"] is True
+
+
+@pytest.mark.parametrize("ending", ["failed", "idle stop"])
+@pytest.mark.asyncio
+async def test_a_headless_ending_commits_its_obligation_with_its_status(
+    session, admin_user, monkeypatch, db_engine, ending
+):
+    """The ending's status and its owed save are one transition: a crash before the claim still leaves the
+    run for recovery."""
+
+    class _Dies(BaseException):
+        pass
+
+    cs = await _bound_run(session, admin_user, monkeypatch, status="running")
+    sid = cs.id
+    from app.services import notebook_lifecycle
+
+    async def dies(*a, **kw):
+        raise _Dies()
+
+    monkeypatch.setattr(notebook_lifecycle, "acquire", dies)
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        async with factory() as db:
+            run = await db.get(ComputeSession, sid)
+            with pytest.raises(_Dies):
+                if ending == "failed":
+                    await NotebookExecutionService._fail(db, run, "boom", ran=True)
+                else:
+                    await NotebookExecutionService.stop_idle(db, run)
+    stored = await _stored(db_engine, sid)
+    assert stored.status in ("failed", "stopped")
+    cleanup = nes._lifecycle(stored)["cleanup"]
+    assert cleanup["save_outputs"] is True and cleanup["state"] == "pending"

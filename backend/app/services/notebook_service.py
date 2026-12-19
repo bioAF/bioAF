@@ -310,14 +310,13 @@ class NotebookService:
         if not notebook_session:
             raise NotFoundError("Session not found")
 
-        old_status = notebook_session.status
-        await NotebookService.terminate_and_save_outputs(
-            session, notebook_session, ran=old_status in ("running", "idle"), fresh=True
-        )
+        from app.services.notebook_lifecycle import request_stop
 
-        notebook_session.status = "stopped"
-        notebook_session.stopped_at = datetime.now(timezone.utc)
-        await session.flush()
+        old_status = notebook_session.status
+        ran = old_status in ("running", "idle")
+        # The Stop's intent (stopped, its save owed when it ran) is committed before any remote work.
+        await request_stop(session, notebook_session, owes_save=ran)
+        await NotebookService.terminate_and_save_outputs(session, notebook_session, ran=ran)
 
         await log_action(
             session,
@@ -569,10 +568,11 @@ class NotebookService:
                                 "summary": f"Notebook session {ns.id} auto-stopped (idle {idle_duration:.1f}h)",
                             },
                         )
-                        ns.status = "stopped"
-                        ns.stopped_at = now
-                        # The same save, registration and release as Stop (never a bare terminate).
-                        await NotebookService.terminate_and_save_outputs(session, ns, ran=True, fresh=True)
+                        from app.services.notebook_lifecycle import request_stop
+
+                        # The same intent, save, registration and release as Stop (never a bare terminate).
+                        await request_stop(session, ns, owes_save=True)
+                        await NotebookService.terminate_and_save_outputs(session, ns, ran=True)
 
             await session.flush()
             await session.commit()
@@ -722,6 +722,9 @@ async def settle_session(
     """
     from app.services.notebook_lifecycle import Settlement, adopt_in_window, record_cleanup, settle, verify_workload
 
+    # A caller that says the session ran (a Stop, an idle stop) makes a new save request; whether a save is owed
+    # otherwise is decided by ``acquire`` from the current row, never from this copy.
+    new_request = ran or fresh
     if (_lifecycle(ns).get("cleanup") or {}).get("save_outputs"):
         ran = True
     verdict = await verify_workload(adapter, ns)
@@ -763,8 +766,8 @@ async def settle_session(
         workload,
         target_id=target_id,
         terminate_kwargs=terminate_kwargs,
-        ran=ran,
-        fresh=fresh,
+        fresh=new_request,
+        default_owed=False,
         register=True,
         working_bucket=working_bucket,
         managed=verdict.kind == "ok",

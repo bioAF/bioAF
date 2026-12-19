@@ -1761,18 +1761,23 @@ class KubernetesNotebookProvider(NotebookProvider):
         handle = await self._acquire(expected, refresh=refresh)
         return handle.core, handle.instance
 
-    async def _confirmed_release(self, workload: NotebookWorkload, confirm_release) -> WorkloadRelease:
-        """``release_session_resources`` once the caller confirms its decision still holds (when it asks)."""
-        if confirm_release is not None and not await confirm_release():
-            return _not_confirmed_release()
-        return await self.release_session_resources(workload)
+    async def release_session_resources(self, workload: NotebookWorkload, confirm_release=None) -> WorkloadRelease:
+        """Delete the session's Pod, Service and access Secret, each verified and independently (see lifecycle).
 
-    async def release_session_resources(self, workload: NotebookWorkload) -> WorkloadRelease:
-        """Delete the session's pod and Service, each verified and independently; see lifecycle."""
-        from app.adapters.notebooks.lifecycle import release_workload
+        ``confirm_release`` (the caller's authority: its claim, workload and obligation) is awaited right before
+        each delete, not once: a worker that lost its claim at any point (paused, displaced, expired) deletes
+        nothing further. What was not deleted is reported as not released (retried by the current owner)."""
+        from app.adapters.notebooks.lifecycle import release_steps
 
         core_client, _instance = await self._client_on(workload.cluster_instance)
-        return await asyncio.to_thread(release_workload, core_client, workload)
+        outcomes: dict[str, ResourceRelease] = {}
+        held = _not_confirmed_release().pod
+        for name, step in release_steps(core_client, workload):
+            if confirm_release is not None and not await confirm_release():
+                outcomes[name] = held
+                continue
+            outcomes[name] = await asyncio.to_thread(step)
+        return WorkloadRelease(pod=outcomes["pod"], service=outcomes["service"], secret=outcomes["secret"])
 
     async def _update_session_in_db(
         self,
@@ -1865,7 +1870,9 @@ class KubernetesNotebookProvider(NotebookProvider):
             ownership, _live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)
             if ownership == "foreign":
                 # release_workload reports the pod blocked and deletes nothing that is not ours.
-                return self._terminated(session_id, [], "", await self._confirmed_release(workload, confirm_release))
+                return self._terminated(
+                    session_id, [], "", await self.release_session_resources(workload, confirm_release)
+                )
             if ownership == "unknown":
                 unread = ResourceRelease(state="failed", detail="pod ownership could not be read")
                 result = self._terminated(session_id, [], "", WorkloadRelease(pod=unread, service=unread))
@@ -2137,7 +2144,8 @@ class KubernetesNotebookProvider(NotebookProvider):
                 # The caller makes the saved files durable (its output inventory) before the Pod, the
                 # last place they could otherwise be recovered from, is deleted.
                 try:
-                    await before_release(output_files)
+                    # The confirmed save's evidence: its files, and where an unverified home went.
+                    await before_release(output_files, home_recovery_prefix=home_recovery or None)
                 except Exception as exc:
                     logger.warning(
                         "Keeping pod %s: its saved files could not be recorded (%s)", pod_name, type(exc).__name__
@@ -2149,10 +2157,8 @@ class KubernetesNotebookProvider(NotebookProvider):
                     result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
                     result["save_failed"] = True
                     return result
-            if confirm_release is not None and not await confirm_release():
-                # The decision this call acted on no longer holds: nothing is deleted, nothing reported saved.
-                return self._terminated(session_id, output_files, gcs_output_prefix, _not_confirmed_release())
-            release = await self.release_session_resources(workload)
+            # Each delete is authorized by the caller right before it runs (``release_session_resources``).
+            release = await self.release_session_resources(workload, confirm_release)
             result = self._terminated(session_id, output_files, gcs_output_prefix, release)
             # Saved, or nothing left to save: the saves ran and succeeded, the session never
             # ran, or its pod is already gone. Only now may an owed save be cleared.
