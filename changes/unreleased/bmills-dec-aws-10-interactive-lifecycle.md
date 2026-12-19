@@ -15,19 +15,19 @@
   refused as well.
 - Save a session that is stopped during a manual sync once the sync finishes, instead of releasing
   it unsaved, and never save a stopped session twice when only its release needs retrying.
-- Save a session again when a second Stop or idle stop arrives while its first save is still running,
-  so changes made after that save started are not lost. Its Pod is kept until the later save. A Stop
-  that arrives once the Pod's deletion has started is not saved again: the confirmed save is the last.
 - Keep a session's Pod when its launch fails after the Pod was created: bioAF records the Pod and its
   cleanup saves any owed work before releasing it, instead of the launch deleting it.
-- Record a session's home destination and input files when it is reserved, so a session whose launch
-  reply was lost still saves its home and keeps its inputs.
-- Show a session as stopped as soon as Stop (or an idle stop) is accepted; its save and release follow,
-  and are finished by the periodic cleanup if the server restarts meanwhile.
+- Record a session's home destination when it is reserved, so a session whose launch reply was lost
+  still saves its home; link its input files once its launch (or its later recovery) confirms it, so a
+  launch that created nothing lists no inputs.
+- Show a session as stopped as soon as Stop (or an idle stop) is accepted, and save it if it was running
+  at that moment; its save and release follow, and are finished by the periodic cleanup if the server
+  restarts meanwhile. A second Stop of a stopping session adds nothing.
 - Keep the recovered-home location and any lost-work note on a session through every later cleanup.
 - Run one save or cleanup of a session at a time. After a crash, a session's cleanup waits for the
   dead worker's claim to expire (45 minutes) before it releases the Pod.
-- Skip a manual sync (reported as not attempted) until bioAF has confirmed the session's Pod.
+- Skip a manual sync (reported as not attempted) until bioAF has confirmed the session's Pod, and once
+  the session is stopping or its cluster changed.
 - Leave for an operator, never delete, an object that carries a session's labels but appears after its
   launch window closed; one that appears inside the window is confirmed and released on a later pass.
 - Refuse terminal instructions and browser access for a Pod whose Organization label, owner or state
