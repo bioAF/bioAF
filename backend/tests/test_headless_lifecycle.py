@@ -1787,3 +1787,125 @@ async def test_a_headless_release_that_owes_no_save_holds_the_claim(session, adm
     _result, lifecycle = await _headless_terminate(db_engine, cs.id, adapter, ran=False)
     assert competing == [None]
     assert lifecycle["cleanup"]["save_outputs"] is True
+
+
+# -- review of bb8ce971 (finding 4): every launch outcome and status change is a guarded transition -------
+
+
+async def _another_worker(db_engine, sid, **changes):
+    """Another worker's committed change to the run (status, reference, recorded identity)."""
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        row = await db.get(ComputeSession, sid)
+        lifecycle = {**nes._lifecycle(row), **changes.pop("lifecycle", {})}
+        for key, value in changes.items():
+            setattr(row, key, value)
+        row.provider_metadata = {**(row.provider_metadata or {}), "lifecycle": lifecycle}
+        await db.commit()
+
+
+async def _stored(db_engine, sid):
+    async with async_sessionmaker(db_engine, expire_on_commit=False)() as db:
+        return await db.get(ComputeSession, sid)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError("reply lost"), __import__("app.exceptions", fromlist=["ValidationError"]).ValidationError("refused")],
+    ids=["delayed exception", "delayed refusal"],
+)
+@pytest.mark.asyncio
+async def test_a_delayed_launch_outcome_never_overwrites_a_run_another_worker_adopted_and_completed(
+    session, admin_user, monkeypatch, db_engine, error
+):
+    adapter = _adapter()
+
+    async def launch(spec):
+        sid = spec["session_id"]
+        await _another_worker(
+            db_engine,
+            sid,
+            status="completed",
+            compute_job_ref=f"bioaf-notebook-{sid}",
+            lifecycle={"pod_uid": "adopted-uid", "launch": "adopted"},
+        )
+        raise error
+
+    adapter.launch_session = launch
+    sid = None
+    try:
+        cs = await _launch(session, admin_user, monkeypatch, adapter)
+        sid = cs.id
+    except Exception:
+        pass
+    await session.commit()
+    if sid is None:
+        sid = (await session.execute(__import__("sqlalchemy").select(ComputeSession.id))).scalars().all()[-1]
+    row = await _stored(db_engine, sid)
+    assert row.status == "completed"
+    assert nes._lifecycle(row)["pod_uid"] == "adopted-uid"
+    assert nes._lifecycle(row)["launch"] == "adopted"
+
+
+@pytest.mark.asyncio
+async def test_a_poller_whose_adoption_raced_a_stop_never_revives_the_run(session, admin_user, monkeypatch, db_engine):
+    """The adoption commits (releasing the run's lock); a Stop that lands then stands."""
+    cs = await _launch(session, admin_user, monkeypatch, _adapter(launch_error=TimeoutError("reply lost")))
+    sid = cs.id
+    await session.commit()
+    await _another_worker(db_engine, sid, status="pending", lifecycle={"cluster_instance": "instance-a"})
+    found = SessionStatus(
+        session_id="s", status=ServiceState.RUNNING, pod_name=f"bioaf-notebook-{sid}", pod_uid="u1", pod_state="owned"
+    )
+    adapter = _managed(_adapter(), cs, uid="u1")
+    adapter.get_session_status = AsyncMock(return_value=found)
+    from app.services import notebook_lifecycle
+
+    real_adopt = notebook_lifecycle.adopt_in_window
+
+    async def adopt_then_stop(*a, **kw):
+        adopted = await real_adopt(*a, **kw)  # committed: the poller's row lock is released here
+        await _another_worker(db_engine, sid, status="stopped")
+        return adopted
+
+    monkeypatch.setattr(notebook_lifecycle, "adopt_in_window", adopt_then_stop)
+    async with async_sessionmaker(db_engine, expire_on_commit=False)() as db:
+        row = await db.get(ComputeSession, sid)
+        row.started_at = datetime.now(timezone.utc) - nes.HEADLESS_START_DEADLINE - timedelta(minutes=1)
+        await db.commit()
+        row = await db.get(ComputeSession, sid)
+        with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+            await NotebookExecutionService.poll_execution(db, row)
+        await db.commit()
+    assert (await _stored(db_engine, sid)).status == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_a_stale_poller_never_overwrites_another_workers_completed_result(
+    session, admin_user, monkeypatch, db_engine
+):
+    """The save claim commits (releasing the poll's lock); a result another worker records then stands."""
+    from app.services import notebook_lifecycle
+
+    cs = await _bound_run(session, admin_user, monkeypatch, status="pending")  # a recorded launch, not yet seen
+    sid = cs.id
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    adapter.get_session_status = AsyncMock(return_value=SessionStatus(session_id="s", status=ServiceState.STOPPED))
+    adapter.terminate_session = AsyncMock(return_value=TerminationResult(save_failed=True))
+    real_claim = notebook_lifecycle.claim_save
+
+    async def claim_then_another_completes(db, row, **kw):
+        token = await real_claim(db, row, **kw)
+        await _another_worker(db_engine, sid, status="completed")
+        return token
+
+    monkeypatch.setattr(notebook_lifecycle, "claim_save", claim_then_another_completes)
+    async with async_sessionmaker(db_engine, expire_on_commit=False)() as db:
+        row = await db.get(ComputeSession, sid)
+        with (
+            patch.object(nes, "get_notebook_adapter", return_value=adapter),
+            patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+        ):
+            await NotebookExecutionService.poll_execution(db, row)
+        await db.commit()
+    assert (await _stored(db_engine, sid)).status == "completed"

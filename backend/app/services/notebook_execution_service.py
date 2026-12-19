@@ -191,10 +191,9 @@ class NotebookExecutionService:
             await _record_launch_reply(session, cs, result)
             await _link_inputs(session, cs)
         except (ConflictError, NotFoundError, ValidationError) as e:
-            # The reservation is committed, so the refusal is recorded on it before it propagates.
-            cs.status = "failed"
-            cs.failure_message = str(e)
-            cs.stopped_at = _now()
+            # The reservation is committed, so the refusal is recorded on it before it propagates; only while
+            # the run is still the pending reservation (another worker may have adopted, finished or stopped it).
+            await _transition(session, cs, "failed", expect=("pending",), failure_message=str(e))
             await session.commit()
             raise
         except Exception as e:
@@ -206,19 +205,22 @@ class NotebookExecutionService:
             # after the Pod was created (or the create may still land): nothing is deleted here. The run
             # keeps a late-launch watch for the start window; the periodic pass looks for its own Pod and,
             # if one appears, saves it (never registered: the run failed) and releases it.
-            cs.status = "failed"
-            cs.failure_reason = reason
-            cs.failure_message = msg
-            cs.stopped_at = _now()
-            lifecycle = {
-                **_lifecycle(cs),
-                "launch": "unknown",
-                "launch_error": {"reason": reason, "message": msg},
-                # Kept open (from the reservation): its own Pod may still appear and is adopted by its labels.
-            }
-            lifecycle["cleanup"] = {"state": "pending", "save_outputs": True, "updated_at": _now().isoformat()}
-            cs.provider_metadata = {**(cs.provider_metadata or {}), "lifecycle": lifecycle}
-            await session.flush()
+            # One guarded transition, only while the run is still the pending reservation: a worker that
+            # adopted its Pod (recording its UID), finished or stopped it meanwhile stands. The launch window
+            # stays open (from the reservation): its own Pod may still appear and is adopted then.
+            await _transition(
+                session,
+                cs,
+                "failed",
+                expect=("pending",),
+                failure_reason=reason,
+                failure_message=msg,
+                lifecycle={
+                    "launch": "unknown",
+                    "launch_error": {"reason": reason, "message": msg},
+                    "cleanup": {"state": "pending", "save_outputs": True, "updated_at": _now().isoformat()},
+                },
+            )
 
         await session.flush()
         await log_action(
@@ -263,9 +265,7 @@ class NotebookExecutionService:
             if await NotebookExecutionService._finish_outputs(
                 session, cs, files, pending_outputs.get("working_bucket") or ""
             ):
-                cs.status = "completed"
-                cs.stopped_at = _now()
-                await session.flush()
+                await _transition(session, cs, "completed")
             if (_lifecycle(cs).get("cleanup") or {}).get("state") != "complete":
                 # The save was confirmed, but the release may never have run (a crash between recording
                 # the files and deleting the Pod): release now, without saving again.
@@ -291,8 +291,7 @@ class NotebookExecutionService:
                     session, cs, "the notebook execution did not finish within its time limit", ran=True
                 )
                 return cs
-            cs.status = "running"
-            await session.flush()
+            await _transition(session, cs, "running")
             return cs
         if state == ServiceState.ERROR:
             message = status.failure_message or "notebook execution failed"
@@ -318,12 +317,18 @@ class NotebookExecutionService:
             from app.services.notebook_lifecycle import late_launch_open
 
             failure = _lifecycle(cs).get("launch_error") or {}
-            cs.status = "failed"
-            cs.failure_reason = failure.get("reason") or cs.failure_reason
-            cs.failure_message = failure.get("message") or (
+            message = failure.get("message") or (
                 "the notebook execution did not start (its launch outcome was never recorded)"
             )
-            cs.stopped_at = _now()
+            if not await _transition(
+                session,
+                cs,
+                "failed",
+                expect=("pending",),
+                failure_reason=failure.get("reason") or cs.failure_reason,
+                failure_message=message,
+            ):
+                return None
             if late_launch_open(_lifecycle(cs)):
                 # Its launch window is still open: the late-launch watch keeps looking for its Pod.
                 await _cleanup(session, cs, "pending", save_outputs=True)
@@ -342,8 +347,8 @@ class NotebookExecutionService:
         bound = await _adopt_and_hold(session, cs, adapter, launch="adopted")
         if bound is None or not bound.pod_uid or not cs.compute_job_ref:
             return None
-        cs.status = "running"
-        await session.flush()
+        if not await _transition(session, cs, "running", expect=("pending",)):
+            return None
         return await _status(adapter, cs)  # read again through the recorded identity
 
     @staticmethod
@@ -410,11 +415,8 @@ class NotebookExecutionService:
         if held is None:
             return False
         await session.refresh(cs)
-        if cs.status not in ("pending", "running"):
+        if not await _transition(session, cs, "stopped"):
             return False
-        cs.status = "stopped"
-        cs.stopped_at = _now()
-        await session.flush()
         result = await NotebookExecutionService._terminate(session, cs, ran=True)
         if not NotebookExecutionService._results_saved(result):
             return True
@@ -433,11 +435,10 @@ class NotebookExecutionService:
 
     @staticmethod
     async def _fail(session: AsyncSession, cs: ComputeSession, message: str, *, ran: bool) -> None:
-        """Mark the run failed, save what it produced (never registered) and release its Pod."""
-        cs.status = "failed"
-        cs.failure_message = message
-        cs.stopped_at = _now()
-        await session.flush()
+        """Mark the run failed, save what it produced (never registered) and release its Pod. Only a run still
+        pending or running: one another worker finished or stopped is left as it is."""
+        if not await _transition(session, cs, "failed", failure_message=message):
+            return
         # A failed run's files are saved but never registered: no inventory is recorded for them.
         await NotebookExecutionService._terminate(session, cs, ran=ran, register=False)
 
@@ -587,8 +588,7 @@ class NotebookExecutionService:
 
         done = await NotebookService.finish_outputs(session, cs, files, working_bucket=working_bucket)
         if not done:
-            cs.status = "running"
-            await session.flush()
+            await _transition(session, cs, "running")
         return done
 
     @staticmethod
@@ -719,23 +719,23 @@ class NotebookExecutionService:
         terminate_result = await NotebookExecutionService._terminate(session, cs, ran=True)
         if terminate_result is not None and terminate_result.pod_gone_before_save:
             # Finished, but its results went with the Pod: a failure, so the caller's fallback applies.
-            cs.status = "failed"
-            cs.failure_message = "the notebook finished but its results were lost before they were saved"
-            cs.stopped_at = _now()
-            await session.flush()
+            await _transition(
+                session,
+                cs,
+                "failed",
+                failure_message="the notebook finished but its results were lost before they were saved",
+            )
             return
         if not NotebookExecutionService._results_saved(terminate_result):
             if (_lifecycle(cs).get("cleanup") or {}).get("state") == "blocked":
                 # Its saves kept failing (or its identity is unproven): left for an operator with its Pod, and
                 # the run fails so its caller's fallback applies; nothing retries it automatically.
-                cs.status = "failed"
-                cs.failure_message = "the notebook finished but its results could not be saved"
-                cs.stopped_at = _now()
-                await session.flush()
+                await _transition(
+                    session, cs, "failed", failure_message="the notebook finished but its results could not be saved"
+                )
                 return
             # The results are not confirmed saved: the Pod is kept and the run stays running for a retry.
-            cs.status = "running"
-            await session.flush()
+            await _transition(session, cs, "running")
             return
 
         output_files = [
@@ -749,9 +749,48 @@ class NotebookExecutionService:
         ):
             return  # registered and moved later from the record (still running until then)
 
-        cs.status = "completed"
-        cs.stopped_at = _now()
-        await session.flush()
+        await _transition(session, cs, "completed")
+
+
+_TERMINAL = frozenset({"completed", "failed", "stopped"})
+
+
+async def _transition(
+    session: AsyncSession,
+    cs: ComputeSession,
+    status: str,
+    *,
+    expect: tuple[str, ...] = ("pending", "running"),
+    failure_reason: str | None = None,
+    failure_message: str | None = None,
+    lifecycle: dict | None = None,
+) -> bool:
+    """Every status change of a headless run: one conditional statement (``transition_in``) that applies only
+    while the stored run is still in ``expect`` under the same workload reference. Its work commits (claims,
+    adoptions, confirmed saves), which releases the run's row lock, so a decision taken earlier is checked
+    against the stored row here: a run another worker completed, failed or stopped stands, and a stale
+    worker changes nothing. The row is reloaded after. True if it applied."""
+    from app.adapters.session_status import transition_in
+
+    fields: dict = {}
+    if failure_message is not None:
+        fields = {"failure_reason": failure_reason or cs.failure_reason, "failure_message": failure_message}
+    await session.flush()
+    applied = await transition_in(
+        session,
+        organization_id=cs.organization_id,
+        session_id=cs.id,
+        expected_statuses=expect,
+        expected_job_ref=cs.compute_job_ref,
+        status=status,
+        stopped_at=_now() if status in _TERMINAL else None,
+        lifecycle=lifecycle,
+        **fields,
+    )
+    await session.refresh(cs)
+    if not applied:
+        logger.info("Headless session %s is %s now; not moved to %s", cs.id, cs.status, status)
+    return applied
 
 
 async def _bind(adapter, cs: ComputeSession):
@@ -875,6 +914,7 @@ async def _adopt_and_hold(session: AsyncSession, cs: ComputeSession, adapter, *,
         return None
     if adapter.manages_workloads is not True or bound.strict:
         return bound
+    status_before = cs.status
     adopted = await adopt_in_window(
         session, adapter, cs, bound, launch=launch, on_adopted=lambda: _link_inputs(session, cs)
     )
@@ -886,6 +926,12 @@ async def _adopt_and_hold(session: AsyncSession, cs: ComputeSession, adapter, *,
     if held is None:
         return None
     await session.refresh(cs)
+    if cs.status != status_before:
+        # The adoption's commit released the run's lock and another worker moved the run on: it stands.
+        logger.info(
+            "Headless session %s changed (%s -> %s) during adoption; left to it", cs.id, status_before, cs.status
+        )
+        return None
     return adopted
 
 

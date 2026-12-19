@@ -82,6 +82,7 @@ def _transition_statement(
     failure_message: str | None,
     lifecycle: dict | None,
     started_at=None,
+    stopped_at=None,
     identity_fill: dict | None = None,
     claim: str | None = None,
     claim_cutoff: str | None = None,
@@ -119,6 +120,9 @@ def _transition_statement(
     if started_at is not None:
         assignments.append("started_at = COALESCE(started_at, :started_at)")
         params["started_at"] = started_at
+    if stopped_at is not None:
+        assignments.append("stopped_at = :stopped_at")
+        params["stopped_at"] = stopped_at
     if failure_reason is not None or failure_message is not None:
         assignments.append("failure_reason = :reason, failure_message = :msg")
         params.update(reason=failure_reason, msg=failure_message)
