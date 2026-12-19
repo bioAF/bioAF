@@ -53,7 +53,8 @@ class FakeViewers:
         return CellxgeneInstance(
             publication_id=publication_id,
             status=ServiceState.STARTING,
-            provider_details={"deployment_uid": "dep-uid", "service_uid": "svc-uid"},
+            deployment_uid="dep-uid",
+            service_uid="svc-uid",
         )
 
     on_deploy = None

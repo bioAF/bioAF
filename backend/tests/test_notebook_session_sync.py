@@ -165,7 +165,7 @@ async def test_a_running_session_whose_pod_is_gone_fails_with_cleanup_pending(se
         "failure_reason": "unknown",
         "failure_message": "The session's workload no longer exists in the cluster.",
     }
-    await _sync(ns, session, SessionStatus(session_id="1", status=ServiceState.ERROR, provider_details=details))
+    await _sync(ns, session, SessionStatus(session_id="1", status=ServiceState.ERROR, **details))
 
     ns = await _stored(session, ns)
     assert ns.status == "failed"

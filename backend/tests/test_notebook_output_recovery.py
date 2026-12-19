@@ -137,18 +137,14 @@ class _SavingAdapter:
             for f in self.files
         ]
         if not self.saved:
-            return TerminationResult(
-                status=ServiceState.STOPPED, output_files=outputs, provider_details={"save_failed": True}
-            )
+            return TerminationResult(status=ServiceState.STOPPED, output_files=outputs, save_failed=True)
         hook = kwargs.get("before_release")
         if hook is not None:
             await hook(self.files)
         if self.check is not None:
             await self.check()
         release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
-        return TerminationResult(
-            status=ServiceState.STOPPED, output_files=outputs, provider_details={"saved": True, "release": release}
-        )
+        return TerminationResult(status=ServiceState.STOPPED, output_files=outputs, saved=True, release=release)
 
 
 async def test_the_inventory_is_committed_before_the_pod_is_released_and_survives_a_rollback(
@@ -312,9 +308,7 @@ class _ConfirmedAdapter(_LostReleaseReplyAdapter):
             for f in self.files
         ]
         release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
-        return TerminationResult(
-            status=ServiceState.STOPPED, output_files=outputs, provider_details={"saved": True, "release": release}
-        )
+        return TerminationResult(status=ServiceState.STOPPED, output_files=outputs, saved=True, release=release)
 
 
 async def test_a_crash_during_stop_never_registers_a_still_running_sessions_first_save(session, admin_user, db_engine):

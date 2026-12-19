@@ -212,12 +212,11 @@ class CellxgeneService:
             logger.error("Failed to deploy cellxgene pod for publication %d: %s", pub.id, e)
 
         if deployed is not None:
-            details = deployed.provider_details or {}
-            record.deployment_uid = record.deployment_uid or details.get("deployment_uid")
-            record.service_uid = record.service_uid or details.get("service_uid")
+            record.deployment_uid = record.deployment_uid or deployed.deployment_uid
+            record.service_uid = record.service_uid or deployed.service_uid
             # The instance the create went to, when the publish-time lookup could not tell (a transient
             # failure): without it a later teardown could not verify this viewer's load balancer.
-            record.cluster_instance = record.cluster_instance or details.get("cluster_instance")
+            record.cluster_instance = record.cluster_instance or deployed.cluster_instance
             if record.state == "creating":
                 record.state = "observing"
         elif record.state == "creating":

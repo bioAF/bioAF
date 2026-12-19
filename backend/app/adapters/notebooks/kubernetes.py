@@ -120,7 +120,10 @@ def _session_status_from_dict(d: dict) -> SessionStatus:
         pod_name=_text(d.get("pod_name")),
         pod_uid=_text(d.get("pod_uid")),
         workload_missing=bool(d.get("workload_missing")),
-        failure_message=_text(d.get("message")),
+        failure_reason=_text(d.get("failure_reason")),
+        failure_message=_text(d.get("failure_message")) or _text(d.get("message")),
+        waiting_reason=_text(d.get("waiting_reason")),
+        waiting_message=_text(d.get("waiting_message")),
         provider_details={k: v for k, v in d.items() if k not in _SESSION_STATUS_KEYS},
     )
 
@@ -2237,9 +2240,11 @@ class KubernetesNotebookProvider(NotebookProvider):
             "pod_name": pod_name,
             "namespace": namespace,
         }
-        if workload is not None and pod.metadata is not None and pod.metadata.uid:
-            # The UID of the Pod verified above as the run's: an adopter pins every later command to it.
-            result["pod_uid"] = pod.metadata.uid
+        if workload is not None:
+            result["pod_state"] = "owned"  # verified above as the run's own Pod
+            if pod.metadata is not None and pod.metadata.uid:
+                # The UID of the Pod verified above as the run's: an adopter pins every later command to it.
+                result["pod_uid"] = pod.metadata.uid
         if session_type:
             result["session_type"] = session_type
 
@@ -2282,6 +2287,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 return {
                     **base,
                     "status": "error",
+                    "pod_state": "absent",
                     "workload_missing": True,
                     "failure_reason": "unknown",
                     "failure_message": "The session's workload no longer exists in the cluster.",
@@ -2292,7 +2298,10 @@ class KubernetesNotebookProvider(NotebookProvider):
         if workload is not None and not pod_is_owned(pod, workload):
             # Not this session's pod (another session, user, type or organization): never ready.
             logger.warning("Pod %s does not carry session %s's identity; not reporting it ready", pod_name, session_id)
-            return {**base, "status": "unknown", "ownership": "pod mismatch"}
+            return {**base, "status": "unknown", "ownership": "pod mismatch", "pod_state": "foreign"}
+        base["pod_state"] = "owned"
+        if getattr(pod, "metadata", None) is not None and isinstance(getattr(pod.metadata, "uid", None), str):
+            base["pod_uid"] = pod.metadata.uid
         assessment = assess_pod(pod, [])
         events: list[dict] = []
         if assessment.state != "ready":

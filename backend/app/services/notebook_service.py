@@ -228,32 +228,30 @@ class NotebookService:
             result = await notebook_adapter.launch_session(spec)
 
             notebook_session.slurm_job_id = str(result.session_id or "")
+            # Legacy column, stored as the backend reported it (local simulation's URL); no decision reads it.
             notebook_session.proxy_url = result.provider_details.get("url")
-            notebook_session.k8s_pod_name = result.provider_details.get("pod_name")
-            notebook_session.k8s_namespace = result.provider_details.get("namespace")
+            notebook_session.k8s_pod_name = result.pod_name
+            notebook_session.k8s_namespace = result.namespace
             # Backend-neutral handle + provider detail (BAL Phase 4); dual-written.
             if reserved:
-                notebook_session.gcs_home_prefix = result.provider_details.get("gcs_home_prefix")
+                notebook_session.gcs_home_prefix = result.home_prefix
                 await _complete_reserved_launch(session, notebook_session, result)
                 _add_input_files(session, notebook_session, input_file_ids)
                 return await _finish_launch_record(
                     session, notebook_session, user_id, session_type, resource_profile, experiment_id, project_id
                 )
 
-            notebook_session.compute_job_ref = result.provider_details.get("pod_name")
+            notebook_session.compute_job_ref = result.pod_name
             notebook_session.provider_metadata = {
                 **(notebook_session.provider_metadata or {}),
                 **{
                     k: v
-                    for k, v in {
-                        "pod_name": result.provider_details.get("pod_name"),
-                        "namespace": result.provider_details.get("namespace"),
-                    }.items()
+                    for k, v in {"pod_name": result.pod_name, "namespace": result.namespace}.items()
                     if v is not None
                 },
             }
             notebook_session.access_url = result.access_url
-            notebook_session.gcs_home_prefix = result.provider_details.get("gcs_home_prefix")
+            notebook_session.gcs_home_prefix = result.home_prefix
             adapter_status = result.status
             if adapter_status == "error":
                 notebook_session.status = "failed"
@@ -380,7 +378,7 @@ class NotebookService:
             for o in terminate_result.output_files
         ]
         # Only a confirmed save is registered: the bytes of an attempt that failed are not the results.
-        if output_files and (terminate_result.provider_details or {}).get("saved"):
+        if output_files and terminate_result.saved:
             await NotebookService.finish_outputs(session, notebook_session, output_files, working_bucket=working_bucket)
 
         return terminate_result
@@ -657,16 +655,14 @@ async def _settle_reserved_launch(session: AsyncSession, ns: NotebookSession, **
 async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, result) -> None:
     status = {"error": "failed", "running": "running"}.get(result.status, "starting")
     change: dict = {"status": status, "access_url": result.access_url}
-    pod_uid = (result.provider_details or {}).get("pod_uid")
     # The outcome is recorded: the late-launch window closes, and the created objects' UIDs are the identity.
     lifecycle: dict = {"late_launch_until": None}
-    if isinstance(pod_uid, str) and pod_uid:
-        lifecycle["pod_uid"] = pod_uid
-    service_uid = (result.provider_details or {}).get("service_uid")
-    if isinstance(service_uid, str) and service_uid:
-        lifecycle["service_uid"] = service_uid
-    instance = (result.provider_details or {}).get("cluster_instance")
-    if isinstance(instance, str) and instance and not _lifecycle(ns).get("cluster_instance"):
+    if result.pod_uid:
+        lifecycle["pod_uid"] = result.pod_uid
+    if result.service_uid:
+        lifecycle["service_uid"] = result.service_uid
+    instance = result.cluster_instance
+    if instance and not _lifecycle(ns).get("cluster_instance"):
         # The reservation could not read it; the create reports the instance it went through.
         lifecycle["cluster_instance"] = instance
     if status == "failed":
@@ -827,7 +823,7 @@ async def _terminate_claimed(
                 await mark_cleanup_pending(session, ns, save_outputs=ran)
         return TerminationResult()
     await record_release(session, ns, result)
-    if result.provider_details.get("save_failed"):
+    if result.save_failed:
         # The work was not saved and the pod was kept: the retry saves before it deletes.
         await mark_cleanup_pending(session, ns, save_outputs=True)
     return result
@@ -838,28 +834,26 @@ async def record_release(session: AsyncSession, ns: NotebookSession, result: Ter
 
     A confirmed save (the adapter's ``saved``) is the only thing that clears an owed save.
     """
-    from app.adapters.models import WorkloadRelease
     from app.services.notebook_lifecycle import record_cleanup
 
-    release = result.provider_details.get("release")
-    if not release:
+    if result.release is None:
         return
-    cleanup = WorkloadRelease.model_validate(release).as_cleanup(datetime.now(timezone.utc))
+    cleanup = result.release.as_cleanup(datetime.now(timezone.utc))
     from app.services.notebook_lifecycle import late_launch_open
 
     if cleanup.get("state") == "complete" and late_launch_open(_lifecycle(ns)):
         # A launch whose outcome is not recorded may still create its objects: nothing found is not final.
         cleanup["state"] = "pending"
-    if result.provider_details.get("saved"):
+    if result.saved:
         cleanup["save_outputs"] = False
-    if result.provider_details.get("pod_gone_before_save") and _lifecycle(ns).get("cleanup", {}).get("save_outputs"):
+    if result.pod_gone_before_save and _lifecycle(ns).get("cleanup", {}).get("save_outputs"):
         # The only copy of the owed work went with its Pod; nothing can save it now. Kept visible.
         logger.warning("Notebook session %s: its pod was gone before its work was saved", ns.id)
         cleanup["work_lost"] = "the pod was gone before its work was saved"
-    if result.provider_details.get("home_recovery_prefix"):
+    if result.home_recovery_prefix:
         # The home was saved beside the user's home (its restore was never confirmed): an operator
         # reconciles it with the last verified home (docs/operations/notebook-sessions.md).
-        cleanup["home_recovery_prefix"] = result.provider_details["home_recovery_prefix"]
+        cleanup["home_recovery_prefix"] = result.home_recovery_prefix
     await record_cleanup(session, ns, cleanup)
 
 

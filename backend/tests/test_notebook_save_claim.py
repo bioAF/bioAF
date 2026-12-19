@@ -50,7 +50,7 @@ class _SlowAdapter:
         self.calls += 1
         self.started.set()
         await self.finish.wait()
-        return TerminationResult(status=ServiceState.STOPPED, provider_details={"saved": True})
+        return TerminationResult(status=ServiceState.STOPPED, saved=True)
 
 
 async def _seed(session, admin_user, **lifecycle):

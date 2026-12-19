@@ -94,12 +94,18 @@ async def observe_session(
                 observed = uncertain
 
     target = {"organization_id": ns.organization_id, "session_id": ns.id, "expected_job_ref": ns.compute_job_ref}
-    details = observed.provider_details or {}
+    # The typed launch evidence (never provider_details).
+    details = {
+        "failure_reason": observed.failure_reason,
+        "failure_message": observed.failure_message,
+        "waiting_reason": observed.waiting_reason,
+        "waiting_message": observed.waiting_message,
+    }
     applied = False
     if ns.status in STARTING:
         started = launch_started_at(ns.provider_metadata, started_at=ns.started_at, created_at=ns.created_at)
         status = observed.status
-        if ns.status == "pending" and details.get("workload_missing"):
+        if ns.status == "pending" and observed.workload_missing:
             # Reserved but not created yet (the launch request may still be creating it): only
             # the overall deadline ends this, never the absence itself.
             status = ServiceState.STARTING

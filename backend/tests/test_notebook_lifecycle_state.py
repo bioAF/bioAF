@@ -284,12 +284,12 @@ class _Adapter:
         return SessionInfo(
             session_id=str(sid),
             status="starting",
-            provider_details={"pod_name": POD.format(sid), "namespace": "bioaf-notebooks"},
+            pod_name=POD.format(sid),
+            namespace="bioaf-notebooks",
         )
 
     async def terminate_session(self, session_id, **kwargs):
-        details = {"release": self.release.model_dump()} if self.release else {}
-        return TerminationResult(provider_details=details)
+        return TerminationResult(release=self.release)
 
 
 async def _launch(session, admin_user, adapter, monkeypatch):

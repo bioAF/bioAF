@@ -631,7 +631,11 @@ class SessionStatus(BaseModel):
     pod_uid: str | None = None
     # A reserved workload not created yet (the launch request may still be creating it).
     workload_missing: bool = False
+    # Why it failed (a failed status) or what it is waiting on (a starting one), safe to show.
+    failure_reason: str | None = None
     failure_message: str | None = None
+    waiting_reason: str | None = None
+    waiting_message: str | None = None
     provider_details: dict = Field(default_factory=dict)
 
 

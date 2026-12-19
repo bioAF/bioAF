@@ -157,14 +157,14 @@ async def test_repeat_legacy_unpublish(session, world):
 async def test_headless_save_retry_after_caller_stops(session, admin_user, monkeypatch, db_engine):
     adapter = _adapter(
         status=ServiceState.STOPPED,
-        terminate=TerminationResult(provider_details={"save_failed": True}),
+        terminate=TerminationResult(save_failed=True),
     )
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     await _poll(session, cs, adapter)
     await session.commit()
     healthy = _adapter(
         status=ServiceState.STOPPED,
-        terminate=TerminationResult(provider_details={"saved": True}),
+        terminate=TerminationResult(saved=True),
     )
     with patch.object(nes, "get_notebook_adapter", return_value=healthy):
         await NotebookExecutionService.reconcile_pending(async_sessionmaker(db_engine, expire_on_commit=False))
@@ -175,11 +175,7 @@ async def test_lost_pod_is_not_completed(session, admin_user, monkeypatch):
     adapter = _adapter(
         status=ServiceState.STOPPED,
         terminate=TerminationResult(
-            provider_details={
-                "saved": True,
-                "pod_gone_before_save": True,
-                "release": {"pod": {"state": "absent"}, "service": {"state": "absent"}},
-            }
+            saved=True, pod_gone_before_save=True, release={"pod": {"state": "absent"}, "service": {"state": "absent"}}
         ),
     )
     cs = await _launch(session, admin_user, monkeypatch, adapter)
@@ -314,11 +310,9 @@ async def test_headless_roundtrip_preserves_org(session, admin_user, monkeypatch
         return SessionInfo(
             session_id=str(sid),
             status=ServiceState.STARTING,
-            provider_details={
-                "pod_name": pod.metadata.name,
-                "namespace": pod.metadata.namespace,
-                "pod_uid": pod.metadata.uid,  # as a real launch reports it (the identity it is acted on by)
-            },
+            pod_name=pod.metadata.name,
+            namespace=pod.metadata.namespace,
+            pod_uid=pod.metadata.uid,
         )
 
     core = FakeCore()
@@ -567,7 +561,9 @@ async def test_the_instance_a_deploy_reports_is_recorded_when_the_first_lookup_f
         return CellxgeneInstance(
             publication_id=publication_id,
             status=ServiceState.STARTING,
-            provider_details={"deployment_uid": "dep", "service_uid": "svc", "cluster_instance": "instance-a"},
+            deployment_uid="dep",
+            service_uid="svc",
+            cluster_instance="instance-a",
         )
 
     fake.workload_cluster_instance = unreadable
@@ -917,7 +913,9 @@ async def test_a_launch_settled_after_a_stop_or_readiness_keeps_its_uids(session
         result = SimpleNamespace(
             status="starting",
             access_url=None,
-            provider_details={"pod_uid": "p-1", "service_uid": "s-1", "cluster_instance": "instance-test"},
+            pod_uid="p-1",
+            service_uid="s-1",
+            cluster_instance="instance-test",
         )
         async with factory() as db:
             row = await db.get(type(ns), ns.id)

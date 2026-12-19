@@ -399,9 +399,7 @@ async def _stop_with_outputs(session, user, *, fail_copy: bool = False):
         StoredObject(filename=u.rsplit("/", 1)[1], storage_uri=u, size_bytes=len(o.data))
         for u, o in store.objects.items()
     ]
-    notebooks = RecordingNotebooks(
-        result=TerminationResult(output_files=outputs, output_prefix=prefix, provider_details={"saved": True})
-    )
+    notebooks = RecordingNotebooks(result=TerminationResult(output_files=outputs, output_prefix=prefix, saved=True))
 
     with (
         patch("app.services.notebook_service.get_notebook_adapter", return_value=notebooks),
@@ -479,7 +477,7 @@ class LaunchingNotebooks:
     status: ServiceState
 
     async def launch_session(self, spec):
-        return SessionInfo(session_id="nb-1", status=self.status, provider_details={"pod_name": "nb-1"})
+        return SessionInfo(session_id="nb-1", status=self.status, pod_name="nb-1")
 
 
 @pytest.mark.asyncio

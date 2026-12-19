@@ -39,11 +39,12 @@ def _adapter(*, launch=None, status=ServiceState.RUNNING, terminate=None, launch
             or SessionInfo(
                 session_id="s",
                 status=ServiceState.RUNNING,
-                provider_details={"pod_name": "bioaf-notebook-x", "namespace": "bioaf-notebooks"},
+                pod_name="bioaf-notebook-x",
+                namespace="bioaf-notebooks",
             )
         )
     a.get_session_status = AsyncMock(return_value=SessionStatus(session_id="s", status=status))
-    a.terminate_session = AsyncMock(return_value=terminate or TerminationResult(provider_details={"saved": True}))
+    a.terminate_session = AsyncMock(return_value=terminate or TerminationResult(saved=True))
     return a
 
 
@@ -84,9 +85,7 @@ async def test_finalizing_addresses_the_numeric_session_not_the_pod(session, adm
 @pytest.mark.asyncio
 async def test_a_failed_execution_saves_and_releases_but_registers_nothing(session, admin_user, monkeypatch):
     out = StoredObject(filename="partial.csv", storage_uri="gs://w/sessions/1/outputs/partial.csv", size_bytes=1)
-    adapter = _adapter(
-        status=ServiceState.ERROR, terminate=TerminationResult(output_files=[out], provider_details={"saved": True})
-    )
+    adapter = _adapter(status=ServiceState.ERROR, terminate=TerminationResult(output_files=[out], saved=True))
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     with patch("app.services.session_output_service.SessionOutputService.register_outputs", AsyncMock()) as register:
         cs = await _poll(session, cs, adapter)
@@ -107,9 +106,7 @@ async def test_the_session_and_caller_link_are_committed_before_the_launch(sessi
             seen["row"] = row is not None
             seen["lifecycle"] = ((row.provider_metadata or {}).get("lifecycle") or {}) if row else {}
             seen["link"] = linked.get("id")
-        return SessionInfo(
-            session_id="s", status=ServiceState.RUNNING, provider_details={"pod_name": "bioaf-notebook-x"}
-        )
+        return SessionInfo(session_id="s", status=ServiceState.RUNNING, pod_name="bioaf-notebook-x")
 
     linked: dict = {}
 
@@ -147,9 +144,7 @@ async def test_a_launch_outcome_never_recorded_fails_after_the_startup_deadline(
     await session.flush()
     # The run's Pod is confirmed absent (fifth review: a Pod that exists is adopted, not failed).
     adapter.get_session_status = AsyncMock(
-        return_value=SessionStatus(
-            session_id="s", status=ServiceState.UNKNOWN, provider_details={"pod_state": "absent"}
-        )
+        return_value=SessionStatus(session_id="s", status=ServiceState.UNKNOWN, pod_state="absent")
     )
     cs = await _poll(session, cs, adapter)
     assert cs.status == "failed"
@@ -181,7 +176,7 @@ async def test_a_running_execution_within_its_deadline_keeps_running(session, ad
 async def test_a_save_that_fails_keeps_the_pod_and_is_retried_by_the_periodic_pass(
     session, admin_user, monkeypatch, db_engine
 ):
-    adapter = _adapter(status=ServiceState.STOPPED, terminate=TerminationResult(provider_details={"save_failed": True}))
+    adapter = _adapter(status=ServiceState.STOPPED, terminate=TerminationResult(save_failed=True))
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     cs = await _poll(session, cs, adapter)
     assert cs.status == "running"  # not completed: the results are not saved yet
@@ -191,9 +186,7 @@ async def test_a_save_that_fails_keeps_the_pod_and_is_retried_by_the_periodic_pa
     # exactly the state the application committed.
     healthy = _adapter(
         status=ServiceState.STOPPED,
-        terminate=TerminationResult(
-            provider_details={"saved": True, "release": {"pod": {"state": "absent"}, "service": {"state": "absent"}}}
-        ),
+        terminate=TerminationResult(saved=True, release={"pod": {"state": "absent"}, "service": {"state": "absent"}}),
     )
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     with patch.object(nes, "get_notebook_adapter", return_value=healthy):
@@ -359,7 +352,7 @@ async def test_headless_results_whose_registration_failed_are_finished_without_t
         files = [{"filename": out.filename, "gcs_uri": out.storage_uri, "size_bytes": 3}]
         await kwargs["before_release"](files)
         release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
-        return TerminationResult(output_files=[out], provider_details={"saved": True, "release": release})
+        return TerminationResult(output_files=[out], saved=True, release=release)
 
     adapter = _adapter(status=ServiceState.STOPPED)
     adapter.terminate_session = AsyncMock(side_effect=terminate)
@@ -388,7 +381,7 @@ def _saving_terminate(out, *, after=None):
         if after is not None:
             raise after
         release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
-        return TerminationResult(output_files=[out], provider_details={"saved": True, "release": release})
+        return TerminationResult(output_files=[out], saved=True, release=release)
 
     return terminate
 
@@ -411,9 +404,7 @@ async def test_a_crash_after_the_inventory_is_recorded_still_releases_the_pod(se
 
     recovery = _adapter(
         status=ServiceState.STOPPED,
-        terminate=TerminationResult(
-            provider_details={"release": {"pod": {"state": "absent"}, "service": {"state": "absent"}}}
-        ),
+        terminate=TerminationResult(release={"pod": {"state": "absent"}, "service": {"state": "absent"}}),
     )
     cs = await _poll(session, cs, recovery)
     assert cs.status == "completed"
@@ -567,9 +558,7 @@ async def test_a_crash_before_releasing_a_failed_or_idle_stopped_run_still_relea
 
     await _crash_in_terminate(session, cs, adapter, end)
     released = _adapter(
-        terminate=TerminationResult(
-            provider_details={"release": {"pod": {"state": "absent"}, "service": {"state": "absent"}}}
-        )
+        terminate=TerminationResult(release={"pod": {"state": "absent"}, "service": {"state": "absent"}})
     )
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     with patch.object(nes, "get_notebook_adapter", return_value=released):
@@ -695,7 +684,9 @@ async def test_a_lost_launch_outcome_adopts_the_runs_pod_and_saves_its_results(s
         return_value=SessionStatus(
             session_id="s",
             status=ServiceState.STOPPED,
-            provider_details={"pod_name": f"bioaf-notebook-{cs.id}", "pod_uid": "pod-uid-1"},
+            pod_name=f"bioaf-notebook-{cs.id}",
+            pod_uid="pod-uid-1",
+            pod_state="owned",
         )
     )
     finished.terminate_session = AsyncMock(side_effect=_saving_terminate(_OUT))
@@ -716,9 +707,7 @@ async def test_a_lost_launch_outcome_with_no_pod_fails_without_a_save(session, a
     await session.commit()
     gone = _adapter()
     gone.get_session_status = AsyncMock(
-        return_value=SessionStatus(
-            session_id="s", status=ServiceState.UNKNOWN, provider_details={"pod_state": "absent"}
-        )
+        return_value=SessionStatus(session_id="s", status=ServiceState.UNKNOWN, pod_state="absent")
     )
     cs = await _poll(session, cs, gone)
     assert cs.status == "failed"
@@ -1180,7 +1169,9 @@ async def test_real_adapter_a_launch_without_a_readable_cluster_instance_proceed
         return_value=SessionInfo(
             session_id="s",
             status=ServiceState.RUNNING,
-            provider_details={"pod_name": "bioaf-notebook-x", "namespace": "bioaf-notebooks", "cluster_instance": "c"},
+            pod_name="bioaf-notebook-x",
+            namespace="bioaf-notebooks",
+            cluster_instance="c",
         )
     )
     k8s.launch_session = launched
@@ -1258,7 +1249,7 @@ async def test_real_adapter_a_late_pod_that_never_started_is_never_released_unsa
 async def test_a_failed_runs_save_that_keeps_failing_is_left_for_an_operator(
     session, admin_user, monkeypatch, db_engine
 ):
-    adapter = _adapter(terminate=TerminationResult(provider_details={"save_failed": True}))
+    adapter = _adapter(terminate=TerminationResult(save_failed=True))
     cs = await _launch(session, admin_user, monkeypatch, _adapter())
     cs.status = "failed"
     cs.provider_metadata = {
@@ -1388,7 +1379,7 @@ async def test_a_completed_run_whose_saves_keep_failing_fails_and_is_never_touch
 ):
     """Ninth review: the run stayed ``running`` through eight attempts, and a worker later resumed
     saving and deleted a Pod marked ``blocked``."""
-    adapter = _adapter(status=ServiceState.STOPPED, terminate=TerminationResult(provider_details={"save_failed": True}))
+    adapter = _adapter(status=ServiceState.STOPPED, terminate=TerminationResult(save_failed=True))
     cs = await _launch(session, admin_user, monkeypatch, adapter)
     await session.commit()
     for _ in range(nes.MAX_SAVE_ATTEMPTS + 3):
@@ -1420,7 +1411,9 @@ async def test_a_late_pods_confirmed_save_is_never_repeated(session, admin_user,
     found = SessionStatus(
         session_id="s",
         status=ServiceState.STOPPED,
-        provider_details={"pod_name": f"bioaf-notebook-{cs.id}", "pod_uid": "late-uid"},
+        pod_name=f"bioaf-notebook-{cs.id}",
+        pod_uid="late-uid",
+        pod_state="owned",
     )
     first = _adapter()
     first.get_session_status = AsyncMock(return_value=found)
@@ -1437,9 +1430,7 @@ async def test_a_late_pods_confirmed_save_is_never_repeated(session, admin_user,
             pass
     assert first.terminate_session.await_args.kwargs["ran"] is True
     retry = _adapter(
-        terminate=TerminationResult(
-            provider_details={"saved": True, "release": {"pod": {"state": "absent"}, "service": {"state": "absent"}}}
-        )
+        terminate=TerminationResult(saved=True, release={"pod": {"state": "absent"}, "service": {"state": "absent"}})
     )
     retry.get_session_status = AsyncMock(return_value=found)
     with patch.object(nes, "get_notebook_adapter", return_value=retry):

@@ -254,7 +254,9 @@ async def test_the_launch_records_the_pod_uid_and_cleanup_addresses_only_that_po
             return SessionInfo(
                 session_id=str(sid),
                 status="starting",
-                provider_details={"pod_name": POD.format(sid), "namespace": "bioaf-notebooks", "pod_uid": "uid-77"},
+                pod_name=POD.format(sid),
+                namespace="bioaf-notebooks",
+                pod_uid="uid-77",
             )
 
     ns = await _launch(session, admin_user, UidAdapter(factory), monkeypatch)

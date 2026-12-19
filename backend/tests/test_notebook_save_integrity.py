@@ -179,7 +179,9 @@ async def test_the_record_keeps_the_loss_visible(session, admin_user):
     release = {"pod": {"state": "absent"}, "service": {"state": "absent"}}
     result = TerminationResult(
         status=ServiceState.STOPPED,
-        provider_details={"release": release, "saved": True, "pod_gone_before_save": True},
+        release=release,
+        saved=True,
+        pod_gone_before_save=True,
     )
     await record_release(session, ns, result)
     await session.commit()

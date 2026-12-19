@@ -188,36 +188,28 @@ class NotebookExecutionService:
 
         try:
             result = await adapter.launch_session(spec)
-            cs.compute_job_ref = result.provider_details.get("pod_name")
-            cs.k8s_pod_name = result.provider_details.get("pod_name")
-            cs.k8s_namespace = result.provider_details.get("namespace")
+            cs.compute_job_ref = result.pod_name
+            cs.k8s_pod_name = result.pod_name
+            cs.k8s_namespace = result.namespace
             cs.provider_metadata = {
                 **{
                     k: v
-                    for k, v in {
-                        "pod_name": result.provider_details.get("pod_name"),
-                        "namespace": result.provider_details.get("namespace"),
-                    }.items()
+                    for k, v in {"pod_name": result.pod_name, "namespace": result.namespace}.items()
                     if v is not None
                 },
                 "lifecycle": {
                     **_lifecycle(cs),
                     **(
-                        {"cluster_instance": result.provider_details["cluster_instance"]}
-                        if isinstance(result.provider_details.get("cluster_instance"), str)
-                        and not _lifecycle(cs).get("cluster_instance")
+                        {"cluster_instance": result.cluster_instance}
+                        if result.cluster_instance and not _lifecycle(cs).get("cluster_instance")
                         else {}
                     ),
                     "launch": "accepted",
                     "late_launch_until": None,  # the outcome is recorded: the window closes
-                    **(
-                        {"pod_uid": result.provider_details["pod_uid"]}
-                        if isinstance(result.provider_details.get("pod_uid"), str)
-                        else {}
-                    ),
+                    **({"pod_uid": result.pod_uid} if result.pod_uid else {}),
                 },
             }
-            cs.gcs_home_prefix = result.provider_details.get("gcs_home_prefix")
+            cs.gcs_home_prefix = result.home_prefix
             cs.status = "failed" if result.status == ServiceState.ERROR else "running"
             await _link_inputs(session, cs)
         except (ConflictError, NotFoundError, ValidationError) as e:
@@ -325,7 +317,7 @@ class NotebookExecutionService:
             await session.flush()
             return cs
         if state == ServiceState.ERROR:
-            message = (status.provider_details or {}).get("message") or "notebook execution failed"
+            message = status.failure_message or "notebook execution failed"
             await NotebookExecutionService._fail(session, cs, message, ran=True)
             return cs
 
@@ -343,8 +335,7 @@ class NotebookExecutionService:
         through the verified save-and-release path.
         """
         status = await _status(adapter, cs)
-        details = status.provider_details or {}
-        pod_state, adopted, adopted_uid = details.get("pod_state"), details.get("pod_name"), details.get("pod_uid")
+        pod_state, adopted, adopted_uid = status.pod_state, status.pod_name, status.pod_uid
         if pod_state == "absent":
             from app.services.notebook_lifecycle import late_launch_open
 
@@ -362,12 +353,8 @@ class NotebookExecutionService:
                 _record_cleanup(cs, "complete", save_outputs=False)
             await session.flush()
             return None
-        if (
-            pod_state in ("foreign", "cluster_changed", "cluster_unknown")
-            or status.status == ServiceState.UNKNOWN
-            or not adopted
-            or not adopted_uid
-        ):
+        # Only a verified read of the run's own Pod (``owned``, with its name and UID) supplies identity.
+        if pod_state != "owned" or status.status == ServiceState.UNKNOWN or not adopted or not adopted_uid:
             started = cs.started_at or _now()
             if final and _now() - started >= HEADLESS_RUN_DEADLINE:
                 await NotebookExecutionService._fail(
@@ -395,14 +382,13 @@ class NotebookExecutionService:
         until = _parse(lifecycle.get("late_launch_until"))
         past_deadline = _now() - (cs.started_at or _now()) >= HEADLESS_RUN_DEADLINE
         status = await _status(adapter, cs)
-        details = status.provider_details or {}
-        pod_state, name, uid = details.get("pod_state"), details.get("pod_name"), details.get("pod_uid")
+        pod_state, name, uid = status.pod_state, status.pod_name, status.pod_uid
         if pod_state == "absent":
             if until is None or _now() >= until:
                 _record_cleanup(cs, "complete", save_outputs=False)
                 await session.flush()
             return
-        verifiable = pod_state is None and bool(name) and bool(uid or lifecycle.get("pod_uid"))
+        verifiable = pod_state == "owned" and bool(name) and bool(uid or lifecycle.get("pod_uid"))
         if not verifiable or status.status == ServiceState.UNKNOWN:
             if past_deadline:
                 _block(cs, "a late Pod could not be verified as this run's; review it")
@@ -551,11 +537,13 @@ class NotebookExecutionService:
                 _record_cleanup(cs, "pending", save_outputs=False)
             await session.flush()
             return None
-        details = result.provider_details or {}
-        release = details.get("release") or {}
-        released = bool(release) and all((release.get(k) or {}).get("state") == "absent" for k in ("pod", "service"))
-        saved = details.get("saved") is True or not ran
-        if details.get("pod_gone_before_save"):
+        released = (
+            result.release is not None
+            and result.release.pod.state == "absent"
+            and (result.release.service.state == "absent")
+        )
+        saved = result.saved or not ran
+        if result.pod_gone_before_save:
             # The Pod, the only copy of its unsaved results, is gone: nothing more can be saved.
             _record_cleanup(cs, "complete" if released else "pending", save_outputs=False)
             _lifecycle_set(cs, "work_lost", "the pod was gone before its results were saved")
@@ -581,8 +569,7 @@ class NotebookExecutionService:
 
     @staticmethod
     def _results_saved(result) -> bool:
-        details = (result.provider_details or {}) if result is not None else {}
-        return details.get("saved") is True and not details.get("pod_gone_before_save")
+        return result is not None and result.saved and not result.pod_gone_before_save
 
     @staticmethod
     async def reconcile_pending(session_factory, *, limit: int = 20) -> int:
@@ -706,7 +693,7 @@ class NotebookExecutionService:
 
         working_bucket = await NotebookExecutionService._working_bucket(session)
         terminate_result = await NotebookExecutionService._terminate(session, cs, ran=True)
-        if terminate_result is not None and (terminate_result.provider_details or {}).get("pod_gone_before_save"):
+        if terminate_result is not None and terminate_result.pod_gone_before_save:
             # Finished, but its results went with the Pod: a failure, so the caller's fallback applies.
             cs.status = "failed"
             cs.failure_message = "the notebook finished but its results were lost before they were saved"
@@ -819,9 +806,7 @@ async def _status(adapter, cs: ComputeSession):
 
     state, bound, _why = await _bind(adapter, cs)
     if state != "ok":
-        return SessionStatus(
-            session_id=str(cs.id), status=ServiceState.UNKNOWN, provider_details={"pod_state": "unbound"}
-        )
+        return SessionStatus(session_id=str(cs.id), status=ServiceState.UNKNOWN, pod_state="unbound")
     return await adapter.get_session_status(
         str(cs.id),
         pod_name=cs.compute_job_ref or "",

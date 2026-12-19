@@ -133,7 +133,7 @@ class FakeAdapter:
 
     async def terminate_session(self, session_id, **kw):
         self.terminated.append(kw)
-        return TerminationResult(provider_details={"release": _release().model_dump()})
+        return TerminationResult(release=_release().model_dump())
 
 
 async def _pass(factory, adapter, monkeypatch, now=NOW):

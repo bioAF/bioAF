@@ -294,9 +294,7 @@ async def test_stop_records_a_failed_save_as_a_pending_retry_with_saving(session
     kept = WorkloadRelease(
         pod=ResourceRelease(state="failed", detail="outputs not saved"), service=ResourceRelease(state="failed")
     )
-    adapter.terminate_session = AsyncMock(
-        return_value=TerminationResult(provider_details={"release": kept.model_dump(), "save_failed": True})
-    )
+    adapter.terminate_session = AsyncMock(return_value=TerminationResult(release=kept.model_dump(), save_failed=True))
     monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
 
     await svc_module.NotebookService.stop_session(session, ns.id, ns.user_id)
@@ -692,12 +690,10 @@ async def test_a_retried_save_registers_each_output_once(session, admin_user, db
         filename="result.csv", storage_uri=f"gs://w/sessions/{ns.id}/outputs/result.csv", size_bytes=12
     )
     adapter = FakeAdapter()
-    failed = TerminationResult(
-        output_files=[output], provider_details={"release": kept.model_dump(), "save_failed": True}
-    )
+    failed = TerminationResult(output_files=[output], release=kept.model_dump(), save_failed=True)
     # Two saves that failed (nothing registered: their bytes are not the results), then two confirmed
     # saves of the same output (step 10 review): registered exactly once.
-    saved = TerminationResult(output_files=[output], provider_details={"release": kept.model_dump(), "saved": True})
+    saved = TerminationResult(output_files=[output], release=kept.model_dump(), saved=True)
     adapter.terminate_session = AsyncMock(side_effect=[failed, failed, saved, saved])
     monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
 
