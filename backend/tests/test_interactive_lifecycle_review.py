@@ -1586,3 +1586,38 @@ async def test_a_pod_first_appearing_after_the_deadline_is_never_adopted_even_by
     assert "pod_uid" not in stored
     assert core.deletes() == []
     assert pod.metadata.name in core.pods
+
+
+# -- review of 18327fd9 (finding 6): upgrade selection uses the one outstanding-work rule -----------------
+
+
+async def test_the_upgrade_step_selects_a_finished_record_whose_save_is_still_owed(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """A pre-upgrade record whose release finished but whose save is still owed (``save_outputs: true``) still
+    has outstanding work: the upgrade step selects it like recovery would (``WORK_REMAINS_SQL``)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from tests.test_notebook_lifecycle_state import _k8s, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    owed = await _seed(session, admin_user, status="stopped", unbound=True)
+    settled = await _seed(session, admin_user, status="stopped", unbound=True)
+    for ns, cleanup in (
+        (owed, {"state": "complete", "save_outputs": True}),
+        (settled, {"state": "complete", "save_outputs": False}),
+    ):
+        async with factory() as db:
+            row = await db.get(type(ns), ns.id)
+            row.provider_metadata = {
+                **row.provider_metadata,
+                "lifecycle": {**row.provider_metadata["lifecycle"], "cleanup": cleanup},
+            }
+            await db.commit()
+    adapter = _k8s(mode_adapter_factory, monkeypatch, FakeCore())
+    adapter._get_api_client_async = AsyncMock()
+    async with factory() as db:
+        report = await bind_records_at_upgrade(db, adapter, apply=False)
+    assert [f.session_id for f in report] == [owed.id]
+    assert "cluster_instance" not in (await _row(factory, settled.id)).provider_metadata["lifecycle"]

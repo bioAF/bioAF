@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.models import ServiceState, SessionStatus
@@ -1406,8 +1406,8 @@ class BindingFinding:
 async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> list[BindingFinding]:
     """The operator's one-time upgrade step: record identity for every record made before it was recorded.
 
-    Every interactive session and headless run whose resources may still exist (not finished, or finished
-    with cleanup not complete) and that has no recorded cluster instance is read on the current cluster
+    Every interactive session and headless run with work outstanding (not finished, or ``WORK_REMAINS_SQL``:
+    a save owed or a cleanup not complete, the same rule recovery selects by) and that has no recorded cluster instance is read on the current cluster
     (``read_owned_identity``): its instance, and the UIDs of the objects under its names that carry its
     identity, are recorded (``lifecycle.identity_bound``). Something under its names that is not its own,
     or an unreadable cluster, records nothing: the record stays ``blocked`` for an operator. Run only on
@@ -1428,11 +1428,9 @@ async def bind_records_at_upgrade(db: AsyncSession, adapter, *, apply: bool) -> 
                     func.jsonb_extract_path_text(
                         NotebookSession.provider_metadata, "lifecycle", "cluster_instance"
                     ).is_(None),
-                    or_(
-                        NotebookSession.status.notin_(FINISHED),
-                        _cleanup_state().is_(None),
-                        _cleanup_state() != "complete",
-                    ),
+                    # Not finished, or the one recovery rule (``WORK_REMAINS_SQL``: a save owed or a cleanup
+                    # not complete; a record blocked for want of identity is what this step unblocks).
+                    or_(NotebookSession.status.notin_(FINISHED), text(WORK_REMAINS_SQL)),
                 )
                 .order_by(NotebookSession.id)
             )
