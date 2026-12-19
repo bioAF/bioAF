@@ -380,11 +380,10 @@ class NotebookExecutionService:
                 return
         if status.status == ServiceState.STARTING and not past_deadline:
             return  # its notebook has not started: nothing to save yet, and nothing is deleted
-        # Never released unsaved: a save is attempted unless one was already confirmed (the committed
-        # record, ``cleanup.save_outputs: false``, which survives a crash or a lost release reply). A Pod
-        # that never started fails its save; those attempts are bounded, then it is left for an operator.
-        owed = (_lifecycle(cs).get("cleanup") or {}).get("save_outputs") is not False
-        await NotebookExecutionService._terminate(session, cs, ran=owed, register=False)
+        # Never released unsaved: the claim decides from the current row (a save is owed unless one was already
+        # confirmed). A Pod that never started fails its save; those attempts are bounded, then it is left for
+        # an operator.
+        await NotebookExecutionService._terminate(session, cs, ran=True, register=False)
 
     @staticmethod
     def failed_to_launch(cs: ComputeSession) -> bool:

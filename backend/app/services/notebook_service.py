@@ -727,8 +727,6 @@ async def settle_session(
     # A caller that says the session ran (a Stop, an idle stop) makes a new save request; whether a save is owed
     # otherwise is decided by ``acquire`` from the current row, never from this copy.
     new_request = ran or fresh
-    if (_lifecycle(ns).get("cleanup") or {}).get("save_outputs"):
-        ran = True
     verdict = await verify_workload(adapter, ns)
     if verdict.kind == "unmanaged" and not (ns.slurm_job_id or ns.compute_job_ref):
         return Settlement()  # as before: nothing recorded to terminate
