@@ -2165,3 +2165,101 @@ async def test_recovery_of_an_adopted_runs_interrupted_idle_stop_registers_its_o
     async with factory() as db:
         names = (await db.execute(select(File.filename).where(File.source_notebook_session_id == sid))).scalars().all()
     assert names == ["result.csv"]
+
+
+# -- review of 18327fd9 (finding 5): registration eligibility is the current run status, decided by its owner --
+
+
+def _saving_then(sid, out, between):
+    async def terminate_session(session_id, **kw):
+        from tests.test_notebook_terminate_safety import _gone
+
+        await kw["before_release"]([out])
+        await between()
+        assert await kw["confirm_release"]()
+        return TerminationResult(saved=True, release=_gone())
+
+    return terminate_session
+
+
+async def _files_of(db_engine, sid):
+    from sqlalchemy import select
+
+    async with async_sessionmaker(db_engine, expire_on_commit=False)() as db:
+        return (await db.execute(select(File.filename).where(File.source_notebook_session_id == sid))).scalars().all()
+
+
+@pytest.mark.asyncio
+async def test_a_run_failed_by_a_competing_timeout_never_registers_the_success_paths_save(
+    session, admin_user, monkeypatch, db_engine
+):
+    """The success path saves (inventory recorded); before it registers, a competing worker's timeout fails the
+    run. The registration owner checks the current run status: nothing is registered, the save is kept on
+    record (not pending registration), and the run stays failed."""
+    cs = await _bound_run(session, admin_user, monkeypatch, status="running")
+    sid = cs.id
+    out = {
+        "filename": "result.csv",
+        "gcs_uri": f"gs://bioaf-working/sessions/{sid}/outputs/result.csv",
+        "size_bytes": 3,
+    }
+
+    async def competing_timeout():
+        await _another_worker(db_engine, sid, status="failed", failure_message="time limit")
+
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    adapter.terminate_session = _saving_then(sid, out, competing_timeout)
+    adapter.get_session_status = AsyncMock(
+        return_value=SessionStatus(session_id="s", status=ServiceState.STOPPED, pod_state="owned", pod_uid="pod-uid-1")
+    )
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    with (
+        patch.object(nes, "get_notebook_adapter", return_value=adapter),
+        patch.object(NotebookExecutionService, "_working_bucket", AsyncMock(return_value="bioaf-working")),
+        patch(
+            "app.services.session_output_service.SessionOutputService.move_outputs_to_results_bucket",
+            AsyncMock(return_value=""),
+        ),
+    ):
+        async with factory() as db:
+            row = await db.get(ComputeSession, sid)
+            await NotebookExecutionService.poll_execution(db, row)
+            await db.commit()
+        await NotebookExecutionService.reconcile_pending(factory)
+    assert await _files_of(db_engine, sid) == []
+    stored = await _stored(db_engine, sid)
+    lifecycle = nes._lifecycle(stored)
+    assert stored.status == "failed"
+    assert not isinstance(lifecycle.get("outputs_pending"), dict)
+    assert [f["filename"] for f in lifecycle["outputs_unregistered"]["files"]] == ["result.csv"]
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_save_of_a_run_that_then_failed_leaves_no_outstanding_inventory(
+    session, admin_user, monkeypatch, db_engine
+):
+    """A success path's save was recorded, then its worker died; the run was failed meanwhile. Recovery settles
+    the inventory through the registration owner: never registered, no longer outstanding, kept on record."""
+    cs = await _bound_run(session, admin_user, monkeypatch, status="failed")
+    sid = cs.id
+    out = {
+        "filename": "result.csv",
+        "gcs_uri": f"gs://bioaf-working/sessions/{sid}/outputs/result.csv",
+        "size_bytes": 3,
+    }
+    await _another_worker(
+        db_engine,
+        sid,
+        lifecycle={
+            "cleanup": {"state": "complete", "save_outputs": False},
+            "outputs_pending": {"id": "inv-1", "files": [out], "working_bucket": "bioaf-working", "at": "t"},
+        },
+    )
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    adapter = _managed(MagicMock(), cs, instance="instance-a")
+    with patch.object(nes, "get_notebook_adapter", return_value=adapter):
+        await NotebookExecutionService.reconcile_pending(factory)
+    assert await _files_of(db_engine, sid) == []
+    lifecycle = nes._lifecycle(await _stored(db_engine, sid))
+    assert not isinstance(lifecycle.get("outputs_pending"), dict)
+    assert lifecycle["outputs_unregistered"]["id"] == "inv-1"

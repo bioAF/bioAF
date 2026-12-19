@@ -401,25 +401,55 @@ class NotebookService:
         """Register the session's recorded output inventory (ADR-040) and move it to the results store: the one
         registration owner (Stop, recovery, headless endings and their recovery).
 
-        Only what is recorded is processed (``lifecycle.outputs_pending``, written with a confirmed save by
+        Only what is recorded is processed (``lifecycle.outputs_pending``, written with every confirmed save by
         ``notebook_lifecycle.record_confirmed_save``), never files a caller holds: a displaced worker finishes
-        the winner's inventory, not its own. Nothing is registered while a later save is owed (that save
-        replaces the inventory). Registration is by exact path, so a retry never duplicates; a partial move
-        keeps the inventory for a retry. The inventory is cleared only if it is still the one processed (its
-        ``id``). Returns True once nothing is left to do.
+        the winner's inventory, not its own. Eligibility is decided here, from the current run status read
+        under the row lock (``registers_outputs``), never by a caller: a headless run that failed keeps its save
+        on record (``outputs_unregistered``) and registers nothing. The lock is held until the caller commits,
+        so a competing worker cannot fail the run between this decision and the caller's own transition.
+        Nothing is registered while a later save is owed (that save replaces the inventory). Registration is by
+        exact path, so a retry never duplicates; a partial move keeps the inventory for a retry. The inventory
+        is cleared only if it is still the one processed (its ``id``). Returns True once nothing is left to do.
         """
         from sqlalchemy import text
 
         from app.services.session_output_service import SessionOutputService
 
         await session.flush()
-        await session.refresh(notebook_session, ["provider_metadata"])
+        await session.execute(
+            select(NotebookSession.id)
+            .where(
+                NotebookSession.id == notebook_session.id,
+                NotebookSession.organization_id == notebook_session.organization_id,
+            )
+            .with_for_update()
+        )
+        await session.refresh(notebook_session, ["provider_metadata", "status"])
         lifecycle = dict((notebook_session.provider_metadata or {}).get("lifecycle") or {})
         pending = lifecycle.get("outputs_pending")
         if not isinstance(pending, dict):
             return True
         if (lifecycle.get("cleanup") or {}).get("save_outputs") is True:
             return False  # a later save is owed: it replaces this inventory, which is then registered
+        if not registers_outputs(notebook_session):
+            # Saved, never registered: the inventory stays on record (where the save is), no longer outstanding.
+            await session.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(jsonb_set(provider_metadata, "
+                    "'{lifecycle,outputs_unregistered}', provider_metadata #> '{lifecycle,outputs_pending}'), "
+                    "'{lifecycle,outputs_pending}', 'null'::jsonb) WHERE id = :id AND organization_id = :org "
+                    "AND provider_metadata #>> '{lifecycle,outputs_pending,id}' IS NOT DISTINCT FROM "
+                    "CAST(:inventory AS text)"
+                ),
+                {"id": notebook_session.id, "org": notebook_session.organization_id, "inventory": pending.get("id")},
+            )
+            await session.refresh(notebook_session, ["provider_metadata"])
+            logger.info(
+                "Session %d is %s: its saved files are kept on record and not registered",
+                notebook_session.id,
+                notebook_session.status,
+            )
+            return True
         output_files = list(pending.get("files") or [])
         working_bucket = pending.get("working_bucket") or ""
         try:
@@ -733,6 +763,17 @@ async def terminate_verified(
 # Interactive sessions are settled once stopped (their intent recorded) or failed.
 SETTLED_STATUSES = ("stopped", "failed")
 
+# The run statuses whose saved files are registered (ADR-040). Interactive: every settled session's work is the
+# user's. Headless: a run that succeeded (still ``running`` only on its own success path, which completes it in
+# the same transaction) or was stopped; a failed run's files are kept on record but never registered.
+_REGISTERING_STATUSES = {"headless": ("running", "completed", "stopped")}
+
+
+def registers_outputs(ns) -> bool:
+    """Whether ``ns``'s saved files are registered, from its status as read (``finish_outputs`` reads it under
+    the row lock)."""
+    return ns.status in _REGISTERING_STATUSES.get(ns.session_type, SETTLED_STATUSES)
+
 
 async def settle_session(
     session: AsyncSession,
@@ -800,7 +841,6 @@ async def settle_session(
         terminate_kwargs=terminate_kwargs,
         statuses=SETTLED_STATUSES,
         default_owed=False,
-        register=True,
         working_bucket=working_bucket,
         managed=verdict.kind == "ok",
     )

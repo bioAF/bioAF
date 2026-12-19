@@ -58,7 +58,7 @@ async def _recorded_then_finished(session, ns, files, *, working_bucket):
     from app.services.notebook_lifecycle import Ownership, record_confirmed_save
 
     ownership = Ownership.unclaimed(ns, statuses=None)
-    await record_confirmed_save(session, ns, files, ownership=ownership, working_bucket=working_bucket, register=True)
+    await record_confirmed_save(session, ns, files, ownership=ownership, working_bucket=working_bucket)
     return await NotebookService.finish_outputs(session, ns)
 
 

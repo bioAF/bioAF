@@ -1666,9 +1666,7 @@ async def test_a_displaced_worker_never_registers_its_files_over_the_winners_inv
             from app.services.notebook_lifecycle import Ownership
 
             ownership = Ownership.of(row).claimed(token)
-            await record_confirmed_save(
-                db, row, winner, ownership=ownership, working_bucket="bioaf-working", register=True
-            )
+            await record_confirmed_save(db, row, winner, ownership=ownership, working_bucket="bioaf-working")
 
     adapter = _stub_adapter(terminate_session=_saving_terminate(deleted, between=a_newer_worker_saves))
     await _stop(factory, ns.id, adapter)

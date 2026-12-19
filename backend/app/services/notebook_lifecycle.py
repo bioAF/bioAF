@@ -651,15 +651,15 @@ async def record_confirmed_save(
     *,
     ownership: Ownership,
     working_bucket: str,
-    register: bool,
     home_recovery_prefix: str | None = None,
 ) -> None:
     """The one record of a confirmed save: committed before the Pod is deleted.
 
     One statement, guarded by ``ownership`` (the rule acquisition took the claim under: still this worker's
     claim, unexpired, the same reference, status and complete identity, not blocked): the owed save is
-    cleared, the release still owed is queued (``pending``) and, for results that are registered, the saved
-    files' inventory is recorded, together. A crash after it leaves only the release (recovery never saves
+    cleared, the release still owed is queued (``pending``) and the saved files' inventory is recorded, together
+    (whether it is registered is decided by its one owner, ``NotebookService.finish_outputs``, from the run's
+    status then). A crash after it leaves only the release (recovery never saves
     again, and never reports the saved work lost). Ownership that no longer holds writes nothing and raises
     ``DecisionNoLongerHolds``: the Pod is kept, nothing counts as saved. A workload this service does not
     manage holds no claim: its ``Ownership.unclaimed``.
@@ -670,14 +670,13 @@ async def record_confirmed_save(
         # Where the unverified home was saved: recorded with the save it belongs to (a release that never
         # finishes cannot lose it), and kept by every later cleanup write (``EVIDENCE_KEYS``).
         lifecycle["cleanup"]["home_recovery_prefix"] = home_recovery_prefix
-    if register:
-        # ``id`` names this inventory: registration clears only the inventory it processed.
-        lifecycle["outputs_pending"] = {
-            "id": uuid.uuid4().hex,
-            "files": files,
-            "working_bucket": working_bucket,
-            "at": now.isoformat(),
-        }
+    # ``id`` names this inventory: registration clears only the inventory it processed.
+    lifecycle["outputs_pending"] = {
+        "id": uuid.uuid4().hex,
+        "files": files,
+        "working_bucket": working_bucket,
+        "at": now.isoformat(),
+    }
     await db.flush()
     applied = await transition_in(
         db,
@@ -897,7 +896,6 @@ async def settle(
     terminate_kwargs: dict,
     statuses: tuple[str, ...] | None,
     default_owed: bool,
-    register: bool,
     working_bucket: str,
     managed: bool = True,
     max_save_attempts: int | None = None,
@@ -936,7 +934,6 @@ async def settle(
             files,
             ownership=ownership,
             working_bucket=working_bucket,
-            register=register,
             home_recovery_prefix=home_recovery_prefix,
         )
         confirmed.append(list(files))

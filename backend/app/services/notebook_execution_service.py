@@ -374,7 +374,8 @@ class NotebookExecutionService:
             if lifecycle.get("pod_uid"):
                 # A late Pod that was adopted is gone: settled through the shared outcome (an owed save is
                 # recorded as lost work, never silently cleared).
-                await NotebookExecutionService._terminate(session, cs, ran=True, register=False)
+                await NotebookExecutionService._terminate(session, cs, ran=True)
+                await _finish_outputs(session, cs)
             elif until is None or _now() >= until:
                 await _cleanup(session, cs, "complete", save_outputs=False)
             return
@@ -393,7 +394,8 @@ class NotebookExecutionService:
         # Never released unsaved: the claim decides from the current row (a save is owed unless one was already
         # confirmed). A Pod that never started fails its save; those attempts are bounded, then it is left for
         # an operator.
-        await NotebookExecutionService._terminate(session, cs, ran=True, register=False)
+        await NotebookExecutionService._terminate(session, cs, ran=True)
+        await _finish_outputs(session, cs)
 
     @staticmethod
     def failed_to_launch(cs: ComputeSession) -> bool:
@@ -444,8 +446,8 @@ class NotebookExecutionService:
         ):
             return
         await session.commit()  # durable before any remote work
-        # A failed run's files are saved but never registered: no inventory is recorded for them.
-        await NotebookExecutionService._terminate(session, cs, ran=ran, register=False)
+        await NotebookExecutionService._terminate(session, cs, ran=ran)
+        await _finish_outputs(session, cs)  # a failed run's save stays on record, never registered
 
     @staticmethod
     async def _working_bucket(session: AsyncSession) -> str:
@@ -454,12 +456,13 @@ class NotebookExecutionService:
         return "" if text_value in ("", "null") else text_value
 
     @staticmethod
-    async def _terminate(session: AsyncSession, cs: ComputeSession, *, ran: bool, register: bool = True):
+    async def _terminate(session: AsyncSession, cs: ComputeSession, *, ran: bool):
         """Save (when it ran) and release this run's Pod, addressed by its numeric session ID: the headless
         entry to the one save-and-release orchestration (``notebook_lifecycle.settle``), shared with
         interactive Stop. Here only what is the run's own: its identity binding (and adoption inside its launch
         window), never the interactive home, a confirmed save is final (the run cannot change after it), its
-        save attempts are bounded, and whether its files are registered. Returns the ``Settlement``, or None
+        save attempts are bounded. Whether its files are registered is never decided here: the registration owner
+        (``NotebookService.finish_outputs``) decides from the run's status. Returns the ``Settlement``, or None
         when nothing could act (blocked, unverifiable now).
         """
         from app.services.notebook_lifecycle import settle
@@ -502,7 +505,6 @@ class NotebookExecutionService:
             # A run's ending owes its save unless the record already decided (a confirmed save is final).
             statuses=None,
             default_owed=ran,
-            register=register,
             working_bucket=working_bucket,
             managed=managed,
             max_save_attempts=MAX_SAVE_ATTEMPTS,
@@ -606,14 +608,10 @@ class NotebookExecutionService:
                         if work_remains(_lifecycle(cs)):
                             # The shared rule: a save owed (whatever state an older record shows) or a release
                             # owed. Whether the save runs is decided by the claim, from the current row.
-                            await NotebookExecutionService._terminate(db, cs, ran=False, register=cs.status != "failed")
-                        if cs.status != "failed":
-                            # A finished run's recorded results (a save just settled, or one an earlier worker
-                            # recorded) through their one owner; the run's status stands. A failed run's files
-                            # are never registered (headless registration eligibility).
-                            from app.services.notebook_service import NotebookService
-
-                            await NotebookService.finish_outputs(db, cs)
+                            await NotebookExecutionService._terminate(db, cs, ran=False)
+                        # A finished run's recorded results (a save just settled, or one an earlier worker recorded)
+                        # through their one owner, which decides eligibility from the run's status; its status stands.
+                        await _finish_outputs(db, cs)
                     await db.commit()
                     if cs.status in ("completed", "failed") and (_lifecycle(cs).get("cleanup") or {}).get("state") in (
                         "complete",
@@ -658,6 +656,13 @@ class NotebookExecutionService:
 
 
 _TERMINAL = frozenset({"completed", "failed", "stopped"})
+
+
+async def _finish_outputs(session: AsyncSession, cs: ComputeSession) -> bool:
+    """The run's recorded inventory through its one registration owner (eligibility is decided there)."""
+    from app.services.notebook_service import NotebookService
+
+    return await NotebookService.finish_outputs(session, cs)
 
 
 def _owed_ending() -> dict:
