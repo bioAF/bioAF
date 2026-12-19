@@ -618,6 +618,16 @@ class SessionInfo(BaseModel):
 PodState = Literal["owned", "absent", "foreign", "cluster_changed", "cluster_unknown", "unbound"]
 
 
+class LaunchIncomplete(Exception):
+    """A launch that created some of its objects and then failed (an accepted create whose reply and read-back
+    were lost). ``info`` names what exists (the Pod's name and UID, the cluster instance, the home). The adapter
+    deletes nothing: the application records the identity and its shared, claimed cleanup decides."""
+
+    def __init__(self, info: "SessionInfo", message: str = "the launch did not finish"):
+        super().__init__(message)
+        self.info = info
+
+
 class SessionStatus(BaseModel):
     """Returned from get_session_status / list_sessions items."""
 

@@ -1362,20 +1362,8 @@ class KubernetesNotebookProvider(NotebookProvider):
                 body=pod_manifest,
             )
         except Exception:
-            if secret_name:
-                from app.adapters.notebooks.lifecycle import release_access_secret
-
-                # Only this session's Secret (its labels), under its live UID: never a namesake.
-                try:
-                    outcome = await asyncio.to_thread(release_access_secret, core_client, workload)
-                except Exception as exc:
-                    outcome = ResourceRelease(state="failed", detail=type(exc).__name__)
-                if outcome.state != "absent":
-                    logger.warning(
-                        "Access secret for session %s after a failed launch: %s (the cleanup pass retries it)",
-                        session_id,
-                        outcome.state,
-                    )
+            # Nothing is deleted here: a Pod whose create reply was lost may exist and need its access Secret.
+            # The application's shared, claimed cleanup releases the session's labelled objects.
             raise
         logger.info("Created pod %s in %s", pod_name, namespace)
         pod_uid = getattr(getattr(created_pod, "metadata", None), "uid", None)
@@ -1431,11 +1419,29 @@ class KubernetesNotebookProvider(NotebookProvider):
                     namespace=namespace,
                     body=service_manifest,
                 )
-            except Exception:
-                # The pod was accepted; release it (exactly the Pod created here) rather than leave it holding a node.
-                logger.exception("Creating service %s failed; releasing pod %s", service_name, pod_name)
-                await self.release_session_resources(workload.model_copy(update={"pod_uid": pod_uid}))
-                raise
+            except Exception as exc:
+                # The Pod was accepted: report it (its UID) and delete nothing. The cleanup decision is the
+                # application's (it may be running, or stopped with a save owed meanwhile).
+                logger.warning(
+                    "Creating service %s failed (error_type=%s); reporting pod %s to the application",
+                    service_name,
+                    type(exc).__name__,
+                    pod_name,
+                )
+                from app.adapters.models import LaunchIncomplete, SessionInfo
+
+                evidence = SessionInfo(
+                    session_id=str(session_id),
+                    status="starting",
+                    pod_name=pod_name,
+                    namespace=namespace,
+                    home_prefix=gcs_home_prefix,
+                    pod_uid=pod_uid if isinstance(pod_uid, str) else None,
+                    cluster_instance=pinned_instance,
+                )
+                raise LaunchIncomplete(
+                    evidence, f"the session's Service could not be created ({type(exc).__name__})"
+                ) from exc
             logger.info("Created service %s in %s", service_name, namespace)
             created_uid = getattr(getattr(created_service, "metadata", None), "uid", None)
             service_uid = created_uid if isinstance(created_uid, str) else None

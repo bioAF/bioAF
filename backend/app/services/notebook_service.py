@@ -276,9 +276,16 @@ class NotebookService:
             from app.adapters.failure_classification import classify_gce_vm_failure
 
             if reserved:
+                from app.adapters.models import LaunchIncomplete
+
                 reason, message = classify_gce_vm_failure(str(e))
                 logger.error("Failed to launch notebook session %d: %s", notebook_session.id, e)
-                await _fail_reserved_launch(session, notebook_session, reason, message)
+                # An incomplete launch reports what it created: recorded (filled only where nothing is), so the
+                # shared, claimed cleanup acts on exactly that Pod, after any save owed meanwhile.
+                identity = None
+                if isinstance(e, LaunchIncomplete):
+                    identity = {"pod_uid": e.info.pod_uid, "cluster_instance": e.info.cluster_instance}
+                await _fail_reserved_launch(session, notebook_session, reason, message, identity=identity)
                 if "not found or not accessible" in str(e):
                     await session.commit()
                     raise
@@ -665,11 +672,15 @@ async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, 
     await _settle_reserved_launch(session, ns, identity=identity, **change)
 
 
-async def _fail_reserved_launch(session: AsyncSession, ns: NotebookSession, reason: str, message: str) -> None:
-    # Resources may exist even though the call failed (accepted, then the response was lost).
+async def _fail_reserved_launch(
+    session: AsyncSession, ns: NotebookSession, reason: str, message: str, *, identity: dict | None = None
+) -> None:
+    # Resources may exist even though the call failed (accepted, then the response was lost); ``identity`` is
+    # what an incomplete launch reported it created.
     await _settle_reserved_launch(
         session,
         ns,
+        identity=identity,
         status="failed",
         failure_reason=reason,
         failure_message=message,

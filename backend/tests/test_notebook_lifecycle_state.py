@@ -364,3 +364,85 @@ async def test_stop_records_whether_its_resources_are_gone(
     assert row.status == "stopped"
     cleanup = row.provider_metadata["lifecycle"]["cleanup"]
     assert (cleanup["state"], cleanup["pod"], cleanup["service"]) == (expected, release[0], release[1])
+
+
+# -- review of 4aefd563 (finding 1): an incomplete launch reports its evidence; the application decides ----
+
+
+def _incomplete(session_id, *, uid="pod-uid-late"):
+    from app.adapters.models import LaunchIncomplete
+    from tests.support.notebook_identity import INSTANCE
+
+    info = SessionInfo(
+        session_id=str(session_id),
+        status="starting",
+        pod_name=POD.format(session_id),
+        namespace="bioaf-notebooks",
+        pod_uid=uid,
+        cluster_instance=INSTANCE,
+    )
+    try:
+        raise RuntimeError("the Service create reply and its read-back failed")
+    except RuntimeError as cause:
+        error = LaunchIncomplete(info)
+        error.__cause__ = cause
+        return error
+
+
+class _MovedDuringLaunch(_Adapter):
+    """Another worker moves the session while its launch is in flight, then the launch reports an incomplete
+    create (its Pod exists; its Service reply was lost)."""
+
+    def __init__(self, factory, **moved):
+        super().__init__(factory)
+        self.moved = moved
+
+    async def launch_session(self, spec):
+        sid = spec["session_id"]
+        async with self.factory() as db:
+            row = await db.get(NotebookSession, sid)
+            lifecycle = {**(row.provider_metadata or {}).get("lifecycle", {}), **self.moved.pop("lifecycle", {})}
+            for key, value in self.moved.items():
+                setattr(row, key, value)
+            row.provider_metadata = {**(row.provider_metadata or {}), "lifecycle": lifecycle}
+            await db.commit()
+        raise _incomplete(sid)
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_launch_of_a_session_already_running_keeps_it_running_and_records_its_pod(
+    session, admin_user, factory, monkeypatch
+):
+    adapter = _MovedDuringLaunch(factory, status="running")
+    ns = await _launch(session, admin_user, adapter, monkeypatch)
+    row = await _row(factory, ns.id)
+    assert row.status == "running"
+    assert row.provider_metadata["lifecycle"]["pod_uid"] == "pod-uid-late"
+    assert (row.provider_metadata["lifecycle"].get("cleanup") or {}).get("state") != "pending"
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_launch_of_a_stopped_session_owing_a_save_keeps_the_obligation_and_the_pod_identity(
+    session, admin_user, factory, monkeypatch
+):
+    adapter = _MovedDuringLaunch(
+        factory, status="stopped", lifecycle={"cleanup": {"state": "pending", "save_outputs": True}}
+    )
+    ns = await _launch(session, admin_user, adapter, monkeypatch)
+    row = await _row(factory, ns.id)
+    lifecycle = row.provider_metadata["lifecycle"]
+    assert row.status == "stopped"
+    assert lifecycle["pod_uid"] == "pod-uid-late"
+    assert lifecycle["cleanup"]["save_outputs"] is True and lifecycle["cleanup"]["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_launch_of_a_pending_session_fails_it_with_its_pod_recorded_for_cleanup(
+    session, admin_user, factory, monkeypatch
+):
+    adapter = _MovedDuringLaunch(factory)
+    ns = await _launch(session, admin_user, adapter, monkeypatch)
+    row = await _row(factory, ns.id)
+    assert row.status == "failed"
+    assert row.provider_metadata["lifecycle"]["pod_uid"] == "pod-uid-late"
+    assert row.provider_metadata["lifecycle"]["cleanup"]["state"] == "pending"
