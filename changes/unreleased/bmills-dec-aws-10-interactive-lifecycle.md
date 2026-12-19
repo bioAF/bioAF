@@ -22,7 +22,9 @@
   launch that created nothing lists no inputs.
 - Show a session as stopped as soon as Stop (or an idle stop) is accepted, and save it if it was running
   at that moment; its save and release follow, and are finished by the periodic cleanup if the server
-  restarts meanwhile. A second Stop of a stopping session adds nothing.
+  restarts meanwhile. A second Stop of a stopping session adds nothing. An idle stop leaves alone a
+  session that failed or was left for an operator meanwhile, and announces nothing then.
+- Accept a repeated input file once when starting a session.
 - Keep the recovered-home location and any lost-work note on a session through every later cleanup.
 - Run one save or cleanup of a session at a time. After a crash, a session's cleanup waits for the
   dead worker's claim to expire (45 minutes) before it releases the Pod.
@@ -57,8 +59,8 @@
   runner setting on the next launch, and update the stored Google key in the notebook and viewer
   namespaces after it is rotated (never back to an older key).
 - Stage the stored Google key for notebook and viewer Pods only when the deployment uses key
-  credentials, and refuse to start one when a Secret under bioAF's key Secret name belongs to
-  something else.
+  credentials and bioAF can confirm the cluster it is starting on, and refuse to start one when a
+  Secret under bioAF's key Secret name belongs to something else.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
