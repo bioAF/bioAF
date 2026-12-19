@@ -3098,6 +3098,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_key_secret_staging.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_keyring_file.py": {
    "category": "no_database",
    "evidence": [],
@@ -4138,6 +4148,7 @@
     "fixture:db_engine",
     "fixture:session",
     "async_sessionmaker",
+    "create_task",
     "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
