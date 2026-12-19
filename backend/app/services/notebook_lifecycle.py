@@ -172,15 +172,49 @@ IDENTITY_STEP_DETAIL = (
 LATE_LAUNCH_WINDOW = timedelta(hours=1)
 
 
+def _deadline_clock(now: datetime | None) -> datetime:
+    """The time a launch window is judged at: never earlier than the real clock (a pass that began inside the
+    window and reaches a session later does not reopen it)."""
+    real = datetime.now(timezone.utc)
+    return max(now, real) if now is not None else real
+
+
 def late_launch_open(lifecycle: dict, now: datetime | None = None) -> bool:
     """Whether a launch whose reply was lost is still inside its window for adopting what it created."""
     until = lifecycle.get("late_launch_until")
     if not until:
         return False
     try:
-        return (now or datetime.now(timezone.utc)) < datetime.fromisoformat(until)
+        return _deadline_clock(now) < datetime.fromisoformat(until)
     except (TypeError, ValueError):
         return False
+
+
+UNRECORDED_AFTER_WINDOW = (
+    "an object carrying this session's labels exists, but its UID was never recorded and its launch window "
+    "has closed; review it (bioAF does not delete it)"
+)
+
+
+def release_outcome(release, lifecycle: dict, now: datetime | None = None) -> dict:
+    """The one interpretation of a release for every caller (Stop, idle stops, recovery, headless runs).
+
+    ``complete`` only once everything is gone and no launch window is open (a launch whose reply was lost
+    may still create its objects); ``blocked`` for a confirmed conflict (another owner's labels, or a UID
+    other than the one recorded); an object never seen before (the session's labels, no UID recorded) is
+    ``pending`` inside the window, where a later pass adopts and releases it, and left for an operator
+    (``blocked``, never deleted) once the window has closed; anything else ``pending`` (retried)."""
+    at = now or datetime.now(timezone.utc)
+    outcome = release.as_cleanup(at)
+    window_open = late_launch_open(lifecycle, now)
+    if outcome.get("state") == "complete" and window_open:
+        outcome["state"] = "pending"
+    if release.unrecorded and not release.blocked:
+        if window_open:
+            outcome["state"] = "pending"
+        else:
+            outcome.update(state="blocked", detail=UNRECORDED_AFTER_WINDOW)
+    return outcome
 
 
 async def bind_identity(adapter, lifecycle: dict, workload, now: datetime | None = None) -> tuple[str, object, str]:
@@ -696,8 +730,9 @@ async def adopt_in_window(
         logger.warning("Notebook session %s: an object under its names is a replacement; not adopted", ns.id)
         return None
     pod_name = found.pod_name if (found.pod_uid and not read_ref) else None
+    # The deadline is rechecked when the adoption commits, on the real clock (never an earlier pass time).
     applied = await _record_adoption(
-        db, ns, read_lifecycle, read_ref, found, pod_name=pod_name, launch=launch, now=now or datetime.now(timezone.utc)
+        db, ns, read_lifecycle, read_ref, found, pod_name=pod_name, launch=launch, now=_deadline_clock(now)
     )
     if applied and on_adopted is not None:
         await on_adopted()
@@ -819,12 +854,8 @@ async def cleanup_session(db: AsyncSession, ns: NotebookSession, *, now: datetim
             logger.info("Notebook session %s: its release-only decision no longer holds; not releasing now", ns.id)
             return
         release = await asyncio.wait_for(adapter.release_session_resources(workload), timeout=ITEM_TIMEOUT_SECONDS)
-        outcome = release.as_cleanup(now)
-        lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
-        if outcome.get("state") == "complete" and late_launch_open(lifecycle, now):
-            # A launch whose reply was lost may still create its objects: nothing found yet is not final.
-            outcome["state"] = "pending"
-        if release.blocked:
+        outcome = release_outcome(release, (ns.provider_metadata or {}).get("lifecycle") or {}, now)
+        if outcome.get("state") == "blocked":
             logger.warning(
                 "Notebook session %s: resources under its recorded names belong to something else; "
                 "an operator should review them",

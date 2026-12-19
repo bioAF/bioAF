@@ -102,6 +102,11 @@ def _secret_belongs(secret, w: NotebookWorkload) -> bool:
     return bool(w.pod_uid) and w.pod_uid in owner_uids
 
 
+def _labels_only(w: NotebookWorkload) -> NotebookWorkload:
+    """``w`` without any recorded UID and not strict: the label rule alone (never an authorization)."""
+    return w.model_copy(update={"pod_uid": None, "service_uid": None, "strict": False})
+
+
 def _release_one(
     kind: str,
     name: str,
@@ -110,6 +115,7 @@ def _release_one(
     belongs: Callable[[object], bool],
     w: NotebookWorkload,
     timeout: float,
+    unrecorded: Callable[[object], bool] | None = None,
 ) -> ResourceRelease:
     try:
         obj = read(name=name, namespace=w.namespace, _request_timeout=timeout)
@@ -120,6 +126,10 @@ def _release_one(
         return ResourceRelease(state="failed", detail=f"read: {_failure(exc)}")
 
     if not belongs(obj):
+        if unrecorded is not None and unrecorded(obj):
+            # The session's labels, but no UID was ever recorded for it: not proven, and not a conflict.
+            logger.info("Notebook %s %s carries session %s's labels but no recorded UID", kind, name, w.session_id)
+            return ResourceRelease(state="unrecorded", detail="its UID was never recorded")
         logger.warning("Notebook %s %s does not carry session %s's identity; not deleting it", kind, name, w.session_id)
         return ResourceRelease(state="blocked", detail="identity mismatch")
     if obj.metadata.deletion_timestamp:
@@ -186,6 +196,8 @@ def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQU
         lambda p: _pod_belongs(p, w),
         w,
         request_timeout,
+        # Unrecorded only when no Pod UID was ever recorded (a recorded one that differs is a conflict).
+        unrecorded=(lambda p: _pod_belongs(p, _labels_only(w))) if not w.pod_uid else None,
     )
     service = _release_one(
         "service",
@@ -195,6 +207,7 @@ def release_workload(core, w: NotebookWorkload, *, request_timeout: float = REQU
         lambda s: _service_belongs(s, w),
         w,
         request_timeout,
+        unrecorded=(lambda s: _service_belongs(s, _labels_only(w))) if not w.service_uid else None,
     )
     secret = release_access_secret(core, w, request_timeout=request_timeout)
     return WorkloadRelease(pod=pod, service=service, secret=secret)

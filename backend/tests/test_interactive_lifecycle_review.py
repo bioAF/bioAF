@@ -1498,3 +1498,91 @@ async def test_a_service_arriving_alone_inside_the_window_is_settled_and_no_name
     assert namesake.metadata.name in core.services
     assert all(c[4] != "svc-namesake" for c in core.deletes())
     assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["service_uid"] == "svc-late"
+
+
+# -- review of bb8ce971 (finding 5): unseen objects are not conflicts; the real deadline decides ---------
+
+
+@pytest.mark.parametrize("arrives", ["pod and service", "service alone"])
+async def test_objects_arriving_between_the_inventory_and_the_release_are_adopted_later_not_blocked(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, arrives
+):
+    """The launch's objects land after this pass read its inventory (nothing) and before it released: never a
+    conflict (no UID was recorded to differ), so the cleanup stays pending and a later pass inside the window
+    adopts and releases them."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session,
+        admin_user,
+        status="stopped",
+        metadata={"lifecycle": _window_lifecycle(cleanup={"state": "pending"})},
+        unbound=True,
+    )
+    core = FakeCore()
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    real_read = adapter.read_owned_identity
+    landed: list = []
+
+    async def inventory_then_the_launch_lands(workload):
+        found = await real_read(workload)
+        if not landed:
+            landed.append(True)
+            if arrives == "pod and service":
+                pod = notebook_pod(ns.id, ns.user_id, uid="pod-late")
+                core.pods[pod.metadata.name] = pod
+            svc = notebook_service(ns.id, uid="svc-late")
+            core.services[svc.metadata.name] = svc
+        return found
+
+    monkeypatch.setattr(adapter, "read_owned_identity", inventory_then_the_launch_lands)
+    await _pass(factory, adapter, monkeypatch, None)
+    cleanup = (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]
+    assert cleanup["state"] == "pending", cleanup
+    assert core.deletes() == []
+
+    await _pass(factory, adapter, monkeypatch, None)  # inside the window: adopted, then released
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert lifecycle["service_uid"] == "svc-late"
+    assert lifecycle["cleanup"]["state"] != "blocked"
+    deleted = {c[4] for c in core.deletes()}
+    assert "svc-late" in deleted
+    if arrives == "pod and service":
+        assert lifecycle["pod_uid"] == "pod-late" and "pod-late" in deleted
+
+
+async def test_a_pod_first_appearing_after_the_deadline_is_never_adopted_even_by_a_pass_that_began_before_it(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """A pass that started inside the window reaches the session after the window closed: its earlier time
+    does not reopen the window. The Pod is not adopted and not deleted; an operator reviews it."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services import notebook_lifecycle
+    from tests.support.notebook_k8s_fakes import notebook_pod
+    from tests.test_notebook_lifecycle_state import _k8s, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    real_now = datetime.now(timezone.utc)
+    lifecycle = _window_lifecycle(
+        cleanup={"state": "pending"}, late_launch_until=(real_now - timedelta(minutes=1)).isoformat()
+    )
+    ns = await _seed(session, admin_user, status="stopped", metadata={"lifecycle": lifecycle}, unbound=True)
+    core = FakeCore()
+    core.delete_is_immediate = True
+    pod = notebook_pod(ns.id, ns.user_id, uid="pod-after-deadline")
+    core.pods[pod.metadata.name] = pod
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    monkeypatch.setattr(notebook_lifecycle, "get_notebook_adapter", lambda: adapter)
+    await notebook_lifecycle.reconcile_pass(factory, now=real_now - timedelta(minutes=5))  # began in the window
+    stored = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert "pod_uid" not in stored
+    assert core.deletes() == []
+    assert pod.metadata.name in core.pods

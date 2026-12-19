@@ -871,14 +871,12 @@ async def record_release(
     A confirmed save (the adapter's ``saved``) is the only thing that clears an owed save. Under a claim the
     record applies only while the claim is still this worker's (``owes_none``: and no save became owed).
     """
-    from app.services.notebook_lifecycle import ANY_POD, late_launch_open, record_cleanup
+    from app.services.notebook_lifecycle import ANY_POD, record_cleanup, release_outcome
 
     if result.release is None:
         return True
-    cleanup = result.release.as_cleanup(datetime.now(timezone.utc))
-    if cleanup.get("state") == "complete" and late_launch_open(_lifecycle(ns)):
-        # A launch whose outcome is not recorded may still create its objects: nothing found is not final.
-        cleanup["state"] = "pending"
+    # The shared interpretation: pending inside an open launch window, unseen objects adopted later.
+    cleanup = release_outcome(result.release, _lifecycle(ns))
     if result.saved:
         cleanup["save_outputs"] = False
     if result.pod_gone_before_save and _lifecycle(ns).get("cleanup", {}).get("save_outputs"):

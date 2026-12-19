@@ -698,15 +698,17 @@ class NotebookWorkload(BaseModel):
     strict: bool = True
 
 
-ReleaseState = Literal["absent", "terminating", "failed", "blocked"]
+ReleaseState = Literal["absent", "terminating", "failed", "blocked", "unrecorded"]
 
 
 class ResourceRelease(BaseModel):
     """One resource's release outcome.
 
     ``absent``: confirmed gone. ``terminating``: deletion accepted, not yet gone. ``failed``: not
-    released this time (read or delete error); retry. ``blocked``: the live object belongs to
-    something else, so it is never deleted automatically.
+    released this time (read or delete error); retry. ``blocked``: a confirmed conflict (another owner's
+    labels, or a UID other than the one recorded), never deleted automatically. ``unrecorded``: an object
+    carrying the session's labels whose UID was never recorded: not proven the session's, not a conflict
+    either (a launch's late object, adopted inside its window); never deleted while unrecorded.
     """
 
     state: ReleaseState
@@ -731,8 +733,13 @@ class WorkloadRelease(BaseModel):
     def blocked(self) -> bool:
         return "blocked" in (self.pod.state, self.service.state)
 
+    @property
+    def unrecorded(self) -> bool:
+        return "unrecorded" in (self.pod.state, self.service.state)
+
     def as_cleanup(self, at: datetime) -> dict:
-        """The ``provider_metadata.lifecycle.cleanup`` record for this outcome."""
+        """The raw ``provider_metadata.lifecycle.cleanup`` record for this outcome (an unrecorded object is not
+        a conflict: pending). Services interpret it through ``notebook_lifecycle.release_outcome``."""
         state = "complete" if self.complete else "blocked" if self.blocked else "pending"
         record = {"state": state, "pod": self.pod.state, "service": self.service.state, "updated_at": at.isoformat()}
         if self.secret.state != "absent":
