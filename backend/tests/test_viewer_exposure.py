@@ -674,9 +674,7 @@ async def test_a_teardown_proceeds_once_recovery_proved_every_create_landed(sess
     adapter.deploy = deploy_then_die
     with patch.object(svc, "get_cellxgene_adapter", return_value=adapter):
         with pytest.raises(_CreatorDied):
-            pub = await CellxgeneService.publish_dataset(
-                session, world["org"], world["user"], world["file"], None, "DS"
-            )
+            await CellxgeneService.publish_dataset(session, world["org"], world["user"], world["file"], None, "DS")
     await session.rollback()
     [record] = await _records(world)
     pub_id = record.publication_id
