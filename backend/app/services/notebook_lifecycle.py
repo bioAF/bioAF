@@ -381,7 +381,7 @@ async def _least_recently_attempted(factory, *conditions, field: str, now: datet
     """The one retry schedule for work that may keep failing (recorded outputs, owed input links): the oldest
     attempt first (never attempted before all), each stamped with this attempt (``lifecycle.<field>``) before it
     runs, so items that keep failing rotate to the back and never starve the rest. A row another worker holds
-    is not stamped (it is being worked on)."""
+    is not stamped (it is being worked on) and not returned: only the rows this call claimed are, in order."""
     ids = await _ids(
         factory,
         select(NotebookSession.id)
@@ -389,19 +389,21 @@ async def _least_recently_attempted(factory, *conditions, field: str, now: datet
         .order_by(_lifecycle_field(field).asc().nulls_first(), NotebookSession.id)
         .limit(limit),
     )
-    if ids:
-        async with factory() as db:
-            await db.execute(
-                text(
-                    "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-                    "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
-                    "|| jsonb_build_object(CAST(:field AS text), CAST(:now AS text))) WHERE id IN ("
-                    "SELECT id FROM compute_sessions WHERE id = ANY(:ids) FOR UPDATE SKIP LOCKED)"
-                ),
-                {"field": field, "now": now.isoformat(), "ids": list(ids)},
-            )
-            await db.commit()
-    return ids
+    if not ids:
+        return []
+    async with factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+                "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+                "|| jsonb_build_object(CAST(:field AS text), CAST(:now AS text))) WHERE id IN ("
+                "SELECT id FROM compute_sessions WHERE id = ANY(:ids) FOR UPDATE SKIP LOCKED) RETURNING id"
+            ),
+            {"field": field, "now": now.isoformat(), "ids": list(ids)},
+        )
+        claimed = {row[0] for row in result.all()}
+        await db.commit()
+    return [i for i in ids if i in claimed]
 
 
 async def _load(db: AsyncSession, session_id: int) -> NotebookSession | None:
@@ -1207,7 +1209,13 @@ async def retry_input_links(
     for session_id in ids:
         try:
             async with factory() as db:
-                ns = await db.get(NotebookSession, session_id)
+                # Held by another worker since it was claimed: skipped (never waited on); then rechecked, locked.
+                held = await db.scalar(
+                    select(NotebookSession.id)
+                    .where(NotebookSession.id == session_id, _lifecycle_field("input_links") == "owed")
+                    .with_for_update(skip_locked=True)
+                )
+                ns = await db.get(NotebookSession, session_id) if held is not None else None
                 if ns is not None and await link_inputs(db, ns):
                     linked += 1
                 await db.commit()
