@@ -136,7 +136,13 @@ def _assert_consistent(stored, linked, fid, competed):
 @pytest.mark.parametrize("boundary", ["before compatibility", "after compatibility", "after provenance"])
 @pytest.mark.parametrize("reply", ["complete", "partial"])
 async def test_a_competing_workload_change_never_gets_a_headless_runs_inputs_linked(
-    session, admin_user, monkeypatch, k8s, db_engine, reply, boundary  # noqa: F811
+    session,
+    admin_user,
+    monkeypatch,
+    k8s,
+    db_engine,
+    reply,
+    boundary,  # noqa: F811
 ):
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     fid = await _input_file(session, admin_user)
@@ -225,7 +231,13 @@ async def _audited_status(factory, sid):
 @pytest.mark.parametrize("stored_status", ["stopped", "failed", "completed"])
 @pytest.mark.parametrize("reply", ["complete", "partial"])
 async def test_a_conflicting_headless_result_returns_and_audits_the_stored_run(
-    session, admin_user, monkeypatch, k8s, db_engine, reply, stored_status  # noqa: F811
+    session,
+    admin_user,
+    monkeypatch,
+    k8s,
+    db_engine,
+    reply,
+    stored_status,  # noqa: F811
 ):
     """A launch result naming another workload than the one recorded meanwhile moves and links nothing; the caller
     gets the stored run, and the audit record says what is stored."""
@@ -275,7 +287,12 @@ async def test_a_conflicting_interactive_result_leaves_the_stored_session_in_mem
 
 @pytest.mark.parametrize("reply", ["complete", "partial"])
 async def test_the_validation_driver_falls_back_at_once_on_a_conflicting_result_for_a_failed_run(
-    session, admin_user, monkeypatch, k8s, db_engine, reply  # noqa: F811
+    session,
+    admin_user,
+    monkeypatch,
+    k8s,
+    db_engine,
+    reply,  # noqa: F811
 ):
     """The driver decides from the stored run: a run another worker failed while its launch was in flight degrades
     the study to Level 2 at once, as a launch failure."""
@@ -315,4 +332,3 @@ async def _study(session, admin_user, template_id):
     session.add(study)
     await session.commit()
     return study
-
