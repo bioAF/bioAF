@@ -1978,3 +1978,46 @@ async def test_a_secret_from_a_launch_whose_reply_was_lost_is_adopted_in_its_win
     assert lifecycle["access_secret_uid"] == "late-secret"
     assert name not in core.secrets
     assert ("delete", name, "late-secret") in core.secret_calls
+
+
+# -- review of 06db1679 ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["access", "key"])
+async def test_a_secret_identity_recorded_during_a_cleanup_claim_ends_that_claims_authority(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, kind
+):
+    """Finding 1: a worker holds the cleanup claim for a record with no Secret UID; a late launch reply then records
+    the Secret its launch created. A replacement Secret under the name carries the recorded Pod's owner reference.
+    The claim was taken under an identity that no longer holds: nothing is deleted and cleanup is not complete."""
+    from datetime import timedelta
+
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="failed")
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id)])
+    core.delete_is_immediate = True
+    name = _secret_name(kind, ns.id)
+    core.secrets[name] = _session_secret(ns, name, "replacement", owner_uid="pod-uid-1")
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    from app.services import notebook_lifecycle
+
+    authorize = notebook_lifecycle.authorize_release
+    filled = []
+
+    async def late_reply_while_claimed(db, row, **kwargs):
+        lifecycle = (await _row_of(factory, ns.id)).provider_metadata["lifecycle"]
+        if not filled and (lifecycle.get("save_claim") or {}).get("token"):
+            filled.append(True)  # the late reply's identity fill: only where nothing is recorded
+            await _set_lifecycle(factory, ns.id, {**lifecycle, f"{kind}_secret_uid": "original"})
+        return await authorize(db, row, **kwargs)
+
+    monkeypatch.setattr(notebook_lifecycle, "authorize_release", late_reply_while_claimed)
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=1))
+    assert filled, "the late reply never arrived during the claim"
+    assert core.secrets[name].metadata.uid == "replacement"
+    assert not [c for c in core.secret_calls if c[0] == "delete"]
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert lifecycle["cleanup"]["state"] != "complete"
+    assert lifecycle[f"{kind}_secret_uid"] == "original"

@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.models import ServiceState, SessionStatus
 from app.adapters.notebooks.readiness import INTERACTIVE_SESSION_TYPES, decide_launch, launch_started_at
 from app.adapters.registry import get_notebook_adapter
-from app.adapters.session_status import transition_in
+from app.adapters.session_status import IDENTITY_FIELDS, transition_in
 from app.models.notebook_session import NotebookSession
 
 logger = logging.getLogger("bioaf.notebook_lifecycle")
@@ -248,16 +248,16 @@ async def bind_identity(adapter, lifecycle: dict, workload, now: datetime | None
     )
 
 
-# The UIDs a notebook workload records for what its launch created (``session_status.IDENTITY_KEYS`` with the
-# cluster instance): every recording path (launch reply, partial launch, adoption, the upgrade step) and every
-# workload built from a record use exactly these; each object is acted on only under its own.
-UID_KEYS = ("pod_uid", "service_uid", "access_secret_uid", "key_secret_uid")
+# The UIDs a notebook workload records for what its launch created (``session_status.IDENTITY_FIELDS`` without the
+# cluster instance): every recording path (launch reply, partial launch, adoption, the upgrade step), every claim
+# and every workload built from a record use exactly these; each object is acted on only under its own.
+UID_KEYS = IDENTITY_FIELDS[1:]
 
 
 def launch_identity(info) -> dict:
     """The identity a launch result reports (a complete ``SessionInfo`` or a ``LaunchIncomplete``'s): the cluster
     instance and the UID of every object it created, recorded only where nothing is (``identity_fill``)."""
-    return {key: getattr(info, key, None) for key in ("cluster_instance", *UID_KEYS)}
+    return {key: getattr(info, key, None) for key in IDENTITY_FIELDS}
 
 
 def recorded_uids(lifecycle: dict | None, workload=None) -> dict:
@@ -479,7 +479,8 @@ class Ownership:
 
     The same workload reference, a status in ``statuses``, a cleanup not left for an operator (``blocked``:
     never overridden here; only an explicit Stop's intent reopens the block it found, in ``request_stop``), the
-    complete workload identity verified (``identity``: cluster instance, Pod UID, Service UID), for a worker
+    complete workload identity verified (``identity``: every ``IDENTITY_FIELDS`` value, so a Secret UID recorded
+    after the claim was taken ends it as a Pod or Service UID does), for a worker
     holding no claim yet work still remaining (``work_remains``: ``WORK_REMAINS_SQL``, so a delayed write never
     reopens a settled record) and, once claimed, this worker's claim (``token``) unexpired (``margin``: far
     enough from expiry to start a delete). A worker whose session was blocked or settled, whose identity
@@ -490,7 +491,7 @@ class Ownership:
     organization_id: int
     ref: str | None
     statuses: tuple[str, ...] | None = None
-    identity: tuple[str | None, str | None, str | None] | None = None
+    identity: tuple[str | None, ...] | None = None
     token: str | None = None
     work_remains: bool = False
     # A write made without a claim: never while another worker holds an unexpired claim.
@@ -502,18 +503,18 @@ class Ownership:
     ) -> "Ownership":
         identity = None
         if workload is not None:
-            identity = (workload.cluster_instance, workload.pod_uid, workload.service_uid)
+            identity = tuple(getattr(workload, key, None) for key in IDENTITY_FIELDS)
         return cls(ns.id, ns.organization_id, ns.compute_job_ref, statuses, identity, work_remains=work_remains)
 
     @classmethod
     def unclaimed(cls, ns, *, statuses: tuple[str, ...] | None) -> "Ownership":
         """The rule for a cleanup write made without a claim (a verification outcome, an adoption not verifiable
         now, a launch or adoption outcome): the same reference and status, not blocked, work still remaining,
-        the identity it observed (cluster instance, Pod and Service UIDs as read from ``ns``: an identity the
+        the identity it observed (every ``IDENTITY_FIELDS`` value as read from ``ns``: an identity the
         upgrade step or an adoption recorded meanwhile makes the observation stale) and no worker holding an
         unexpired claim (its own outcome is the one recorded)."""
         lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
-        identity = (lifecycle.get("cluster_instance"), lifecycle.get("pod_uid"), lifecycle.get("service_uid"))
+        identity = tuple(lifecycle.get(key) for key in IDENTITY_FIELDS)
         return cls(
             ns.id,
             ns.organization_id,
@@ -552,7 +553,7 @@ class Ownership:
             conditions.append("status = ANY(:own_statuses)")
             params["own_statuses"] = list(self.statuses)
         if self.identity is not None:
-            for key, value in zip(("cluster_instance", "pod_uid", "service_uid"), self.identity):
+            for key, value in zip(IDENTITY_FIELDS, self.identity, strict=True):
                 conditions.append(
                     f"provider_metadata #>> '{{lifecycle,{key}}}' IS NOT DISTINCT FROM CAST(:own_{key} AS text)"
                 )
