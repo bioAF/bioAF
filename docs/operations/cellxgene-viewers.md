@@ -126,7 +126,10 @@ A compute teardown passes the Service it listed as the observation discovery mus
 another object carrying the viewer's identity under that name (a replacement between the inventory and the
 read), the observation is rejected: nothing is recorded, the column is marked as a conflict
 (`observation.identity_conflicts`, never discovered again), the teardown refuses, and neither a later teardown
-nor an Unpublish deletes the replacement. A Service that is gone or unreadable by then records nothing (retried).
+nor an Unpublish deletes the replacement. The listed Service's UID is committed to the record before the read
+(`observation.observed_uids`), so a read that times out, or finds the Service gone, still leaves it: every later
+discovery (a retried teardown, Unpublish, the scheduled pass) may record only that UID for the Service, and an
+object with any other UID under the name becomes a conflict, never the viewer's.
 
 Each resource is decided on its own, and each keeps its own obligation:
 
@@ -171,8 +174,10 @@ never cleans it up automatically and it cannot be republished. An Unpublish alre
 completes.
 
 A publication from before attempt records gets one legacy record, whichever operation reaches it first
-(Unpublish, File deletion or a compute teardown): one idempotent creation that waits for a concurrent one and
-then works on the winning record, so concurrent operations never fail on a duplicate.
+(Unpublish, File deletion or a compute teardown): each first takes the publication's lock (a PostgreSQL
+transaction advisory lock per publication) before it decides anything, then one idempotent creation works on the
+winning record, and every lock after that follows the one order (viewer records, then publications). Concurrent
+operations never fail on a duplicate and never deadlock.
 
 ## Inventory and removal (operator)
 

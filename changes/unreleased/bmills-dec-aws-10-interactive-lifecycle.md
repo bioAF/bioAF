@@ -93,8 +93,16 @@
   even when its Deployment cannot be read yet.
 - Never let a compute teardown, or a later Unpublish, remove a viewer Service that was replaced while the
   teardown was checking it.
-- Never fail when two operations (Unpublish, File deletion, compute teardown) reach a pre-release viewer
-  at the same time.
+- Never fail or deadlock when two operations (Unpublish, File deletion, compute teardown) reach a
+  pre-release viewer at the same time.
+- Never let a retried compute teardown, or a later Unpublish, remove a viewer Service that took the name
+  after an earlier teardown listed another one but could not confirm it.
+- Stop a notebook cleanup that started before a late launch reported one of the session's Secrets, so a
+  Secret that replaced the session's is never deleted.
+- Record the Secrets a notebook or headless launch created even when a later launch step fails, or when
+  the session was failed or stopped before the launch answered.
+- Run no command in a notebook Pod (saves, output listing, manual sync) unless the session's cluster and
+  Pod are the ones recorded for it.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.

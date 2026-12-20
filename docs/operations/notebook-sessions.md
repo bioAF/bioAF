@@ -55,7 +55,10 @@ was denied or could not be read keeps the Pod and records that a save is still o
 notebook pass retries it. Only a listing that says the session's prefix holds no objects counts as
 empty. Competing saves (Stop, both idle checks, the periodic pass) are serialized by a claim
 committed before any command runs; a claim older than 45 minutes belongs to a worker that died and
-can be taken over.
+can be taken over. A claim holds only while the session's whole recorded identity is unchanged: its cluster
+instance and the UIDs of its Pod, Service, access Secret and key Secret. An identity recorded after the claim was
+taken (a late launch reply reporting a Secret, for example) ends that claim before its next write or delete, and
+the next claim acts under the new identity.
 
 ## The home restore
 
@@ -141,7 +144,10 @@ that finds nothing while the window is open leaves cleanup pending. A launch's i
 and Service UIDs) is recorded even when readiness or a Stop moved the session first. A Service's address
 is accepted only from the Service with the recorded UID. The session's Secrets (the Jupyter access Secret and,
 in key mode, the key Secret) are recorded the same way: the launch reports the UID of each Secret it created
-(also when a later create fails: `LaunchIncomplete` carries every identity created, the Secrets' included), an
+(also when any step after the first object fails, from the staged key Secret on: the Pod manifest, the access
+Secret, the Pod or the Service; `LaunchIncomplete` carries every identity created, the Secrets' included). The
+identities a launch reports are recorded only where nothing is recorded, whatever moved the session meanwhile
+(reconciliation, a Stop, an operator's block): a cleanup already complete is reopened, a block stays. An
 adoption inside the launch window records them with the Pod's, and the upgrade step binds them once. Each Secret
 is deleted only under its recorded UID, or as owned by nothing but the recorded Pod; one carrying the session's
 labels with neither is `unrecorded` (never deleted; inside the launch window it is adopted, afterwards it is left
@@ -160,11 +166,13 @@ scripts never count as the run's result. A headless launch that failed after sta
 one whose worker stopped is identified by a pass while its launch window is open, so the Secret is released under
 its UID once the window closes.
 
-The provider enforces delete authority itself, the same rule as the viewer's (`delete_authority`): a release, or
-containment's change of a public Service, acts only through the session's recorded cluster instance and only on
-objects under their recorded UIDs, whatever its caller passes (`strict` is forced; label-only objects are
-`unrecorded`). A workload without a recorded cluster is never acted on, and a terminate that names no verified
-workload deletes nothing.
+The provider enforces one authority rule itself, the same as the viewer's (`workload_authority`): a release,
+containment's change of a public Service and every command run in a Pod (a Stop's or a timeout's save, the output
+listing, a manual sync) act only through the session's recorded cluster instance and only on objects under their
+recorded UIDs, whatever the caller passes (`strict` is forced; label-only objects are `unrecorded`). A command
+also needs the session's recorded Pod UID and the live Pod read as owned under it before each command. A
+termination or manual sync without a verified workload, without a recorded cluster or with label-only
+verification runs no command and deletes nothing; an owed save stays owed.
 
 Known limitation: the run's shell ends with `|| true`, so a notebook that raises still exits 0. The
 validation driver's required-output check catches a run that produced no result.
