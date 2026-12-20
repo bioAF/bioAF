@@ -620,8 +620,9 @@ PodState = Literal["owned", "absent", "foreign", "cluster_changed", "cluster_unk
 
 class LaunchIncomplete(Exception):
     """A launch that created some of its objects and then failed (an accepted create whose reply and read-back
-    were lost). ``info`` names what exists (the Pod's name and UID, the cluster instance, the home). The adapter
-    deletes nothing: the application records the identity and its shared, claimed cleanup decides."""
+    were lost). ``info`` names what exists (the Pod's name and UID, the Secrets' UIDs, the cluster instance, the
+    home). The adapter deletes nothing: the application records the identity and its shared, claimed cleanup
+    decides. The one partial-launch contract: ``ViewerLaunchIncomplete`` is the same result for a viewer."""
 
     def __init__(self, info: "SessionInfo", message: str = "the launch did not finish"):
         super().__init__(message)
@@ -963,6 +964,17 @@ class CellxgeneInstance(BaseModel):
     key_secret_uid: str | None = None
     cluster_instance: str | None = None
     provider_details: dict = Field(default_factory=dict)
+
+
+class ViewerLaunchIncomplete(Exception):
+    """A viewer deploy that created some of its objects and then failed (``LaunchIncomplete``'s contract for a
+    viewer): ``info`` carries exactly the UIDs the API server returned for what was created (the key Secret, the
+    Deployment) and the cluster instance the creates went to. The adapter deletes nothing; the application records
+    these identities, and its cleanup releases each object only under them."""
+
+    def __init__(self, info: "CellxgeneInstance", message: str = "the viewer deploy did not finish"):
+        super().__init__(message)
+        self.info = info
 
 
 class RegionalQuotas(dict):

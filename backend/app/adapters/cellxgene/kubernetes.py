@@ -35,6 +35,7 @@ from app.adapters.models import (
     ViewerObservation,
     ViewerRelease,
     ViewerInventory,
+    ViewerLaunchIncomplete,
     ViewerService,
     ViewerWorkload,
 )
@@ -347,171 +348,196 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         has_gcs_key = staged is not None
         key_secret_uid = staged.uid if staged is not None else None
 
-        name = workload.deployment_name
-        labels = viewer_labels(workload)
-        local_path = "/data/dataset.h5ad"
-        apps_v1, core_v1 = handle.apps, handle.core
+        # What exists from here on is reported whatever fails next (the one partial-launch contract,
+        # ``ViewerLaunchIncomplete``): the application records exactly these identities, and nothing is deleted here.
+        deployment_uid: str | None = None
+        try:
+            name = workload.deployment_name
+            labels = viewer_labels(workload)
+            local_path = "/data/dataset.h5ad"
+            apps_v1, core_v1 = handle.apps, handle.core
 
-        # The data-download init container runs the storage backend's CLI image and
-        # copy command (CopyStager seam): GCS -> google/cloud-sdk:slim + gcloud
-        # storage; S3 -> amazon/aws-cli + aws s3 cp.
-        from app.adapters.registry import get_storage_adapter
+            # The data-download init container runs the storage backend's CLI image and
+            # copy command (CopyStager seam): GCS -> google/cloud-sdk:slim + gcloud
+            # storage; S3 -> amazon/aws-cli + aws s3 cp.
+            from app.adapters.registry import get_storage_adapter
 
-        storage = get_storage_adapter()
-        staging_image = storage.staging_image()
-        # The recorded version exactly (immutable), so the bytes served are the ones selected at publish.
-        copy_cmd = (
-            storage.cli_copy_in_version(storage_uri, local_path, workload.dataset_version)
-            if workload.dataset_version
-            else storage.cli_copy_in(storage_uri, local_path)
-        )
-
-        # Download auth: GCS service_account_key mode activates the mounted key
-        # (cli_auth_command); GCS vm_default + AWS IRSA authenticate ambiently
-        # (cli_auth_command == "") and do NOT mount the gcp-sa-key secret.
-        data_mount = client.V1VolumeMount(name="data", mount_path="/data")
-        # Plan 05D: both containers run as the service identity on a read-only root filesystem, each with a
-        # private writable home (the storage CLIs keep their configuration there). The pod's fsGroup makes the
-        # download emptyDir writable by the init container and readable by cellxgene.
-        download_home = "/home/download"
-        volumes = [
-            client.V1Volume(
-                name="data",
-                empty_dir=client.V1EmptyDirVolumeSource(size_limit="20Gi"),
-            ),
-            client.V1Volume(name="gcs-download-home", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
-            client.V1Volume(name="cellxgene-home", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
-            client.V1Volume(name="tmp", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
-        ]
-        download_mounts = [client.V1VolumeMount(name="gcs-download-home", mount_path=download_home)]
-        download_env = [
-            client.V1EnvVar(name="HOME", value=download_home),
-            # The Google Cloud SDK's configuration directory (it creates it); unused by the AWS CLI.
-            client.V1EnvVar(name="CLOUDSDK_CONFIG", value=f"{download_home}/.config/cloudsdk"),
-        ]
-        if has_gcs_key:
-            auth_cmd = storage.cli_auth_command("/gcp/key.json")
-            download_cmd = f"{auth_cmd} && {copy_cmd}"
-            init_volume_mounts = [
-                data_mount,
-                *download_mounts,
-                client.V1VolumeMount(name="gcp-sa", mount_path="/gcp", read_only=True),
-            ]
-            volumes.append(
-                client.V1Volume(
-                    name="gcp-sa",
-                    # Readable by the pod's group (fsGroup 65532), never by other users.
-                    secret=client.V1SecretVolumeSource(
-                        secret_name=viewer_key_secret_name(workload), default_mode=0o440
-                    ),
-                )
+            storage = get_storage_adapter()
+            staging_image = storage.staging_image()
+            # The recorded version exactly (immutable), so the bytes served are the ones selected at publish.
+            copy_cmd = (
+                storage.cli_copy_in_version(storage_uri, local_path, workload.dataset_version)
+                if workload.dataset_version
+                else storage.cli_copy_in(storage_uri, local_path)
             )
-        else:
-            download_cmd = copy_cmd
-            init_volume_mounts = [data_mount, *download_mounts]
 
-        deployment = client.V1Deployment(
-            metadata=client.V1ObjectMeta(name=name, namespace=namespace, labels=labels),
-            spec=client.V1DeploymentSpec(
-                replicas=1,
-                selector=client.V1LabelSelector(match_labels={"app": name}),
-                template=client.V1PodTemplateSpec(
-                    metadata=client.V1ObjectMeta(labels={"app": name, **labels}),
-                    spec=client.V1PodSpec(
-                        service_account_name=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
-                        # The viewer never calls the Kubernetes API, so its runner token is not mounted where
-                        # it serves datasets. Cloud identity does not use it (Workload Identity, IRSA).
-                        automount_service_account_token=False,
-                        security_context=client.V1PodSecurityContext(
-                            run_as_non_root=True,
-                            fs_group=SERVICE_UID,
-                            seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault"),
+            # Download auth: GCS service_account_key mode activates the mounted key
+            # (cli_auth_command); GCS vm_default + AWS IRSA authenticate ambiently
+            # (cli_auth_command == "") and do NOT mount the gcp-sa-key secret.
+            data_mount = client.V1VolumeMount(name="data", mount_path="/data")
+            # Plan 05D: both containers run as the service identity on a read-only root filesystem, each with a
+            # private writable home (the storage CLIs keep their configuration there). The pod's fsGroup makes the
+            # download emptyDir writable by the init container and readable by cellxgene.
+            download_home = "/home/download"
+            volumes = [
+                client.V1Volume(
+                    name="data",
+                    empty_dir=client.V1EmptyDirVolumeSource(size_limit="20Gi"),
+                ),
+                client.V1Volume(name="gcs-download-home", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
+                client.V1Volume(name="cellxgene-home", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
+                client.V1Volume(name="tmp", empty_dir=client.V1EmptyDirVolumeSource(size_limit="1Gi")),
+            ]
+            download_mounts = [client.V1VolumeMount(name="gcs-download-home", mount_path=download_home)]
+            download_env = [
+                client.V1EnvVar(name="HOME", value=download_home),
+                # The Google Cloud SDK's configuration directory (it creates it); unused by the AWS CLI.
+                client.V1EnvVar(name="CLOUDSDK_CONFIG", value=f"{download_home}/.config/cloudsdk"),
+            ]
+            if has_gcs_key:
+                auth_cmd = storage.cli_auth_command("/gcp/key.json")
+                download_cmd = f"{auth_cmd} && {copy_cmd}"
+                init_volume_mounts = [
+                    data_mount,
+                    *download_mounts,
+                    client.V1VolumeMount(name="gcp-sa", mount_path="/gcp", read_only=True),
+                ]
+                volumes.append(
+                    client.V1Volume(
+                        name="gcp-sa",
+                        # Readable by the pod's group (fsGroup 65532), never by other users.
+                        secret=client.V1SecretVolumeSource(
+                            secret_name=viewer_key_secret_name(workload), default_mode=0o440
                         ),
-                        node_selector={"bioaf.io/pool": "interactive"},
-                        tolerations=[
-                            client.V1Toleration(
-                                key="bioaf.io/pool",
-                                value="interactive",
-                                effect="NoSchedule",
-                            )
-                        ],
-                        init_containers=[
-                            client.V1Container(
-                                name="gcs-download",
-                                image=staging_image,
-                                command=["/bin/sh", "-c", download_cmd],
-                                env=download_env,
-                                volume_mounts=init_volume_mounts,
-                                security_context=_service_security_context(),
-                            )
-                        ],
-                        containers=[
-                            client.V1Container(
-                                name="cellxgene",
-                                image=image,
-                                args=["launch", "--host", "0.0.0.0", local_path],
-                                ports=[client.V1ContainerPort(container_port=5005)],
-                                env=[client.V1EnvVar(name="HOME", value="/home/cellxgene")],
-                                volume_mounts=[
-                                    client.V1VolumeMount(name="data", mount_path="/data", read_only=True),
-                                    client.V1VolumeMount(name="cellxgene-home", mount_path="/home/cellxgene"),
-                                    client.V1VolumeMount(name="tmp", mount_path="/tmp"),
-                                ],
-                                security_context=_service_security_context(),
-                                resources=client.V1ResourceRequirements(
-                                    requests={"cpu": "1", "memory": "4Gi"},
-                                    limits={"cpu": "2", "memory": "8Gi"},
-                                ),
-                            )
-                        ],
-                        volumes=volumes,
+                    )
+                )
+            else:
+                download_cmd = copy_cmd
+                init_volume_mounts = [data_mount, *download_mounts]
+
+            deployment = client.V1Deployment(
+                metadata=client.V1ObjectMeta(name=name, namespace=namespace, labels=labels),
+                spec=client.V1DeploymentSpec(
+                    replicas=1,
+                    selector=client.V1LabelSelector(match_labels={"app": name}),
+                    template=client.V1PodTemplateSpec(
+                        metadata=client.V1ObjectMeta(labels={"app": name, **labels}),
+                        spec=client.V1PodSpec(
+                            service_account_name=CELLXGENE_RUNNER_SERVICE_ACCOUNT,
+                            # The viewer never calls the Kubernetes API, so its runner token is not mounted where
+                            # it serves datasets. Cloud identity does not use it (Workload Identity, IRSA).
+                            automount_service_account_token=False,
+                            security_context=client.V1PodSecurityContext(
+                                run_as_non_root=True,
+                                fs_group=SERVICE_UID,
+                                seccomp_profile=client.V1SeccompProfile(type="RuntimeDefault"),
+                            ),
+                            node_selector={"bioaf.io/pool": "interactive"},
+                            tolerations=[
+                                client.V1Toleration(
+                                    key="bioaf.io/pool",
+                                    value="interactive",
+                                    effect="NoSchedule",
+                                )
+                            ],
+                            init_containers=[
+                                client.V1Container(
+                                    name="gcs-download",
+                                    image=staging_image,
+                                    command=["/bin/sh", "-c", download_cmd],
+                                    env=download_env,
+                                    volume_mounts=init_volume_mounts,
+                                    security_context=_service_security_context(),
+                                )
+                            ],
+                            containers=[
+                                client.V1Container(
+                                    name="cellxgene",
+                                    image=image,
+                                    args=["launch", "--host", "0.0.0.0", local_path],
+                                    ports=[client.V1ContainerPort(container_port=5005)],
+                                    env=[client.V1EnvVar(name="HOME", value="/home/cellxgene")],
+                                    volume_mounts=[
+                                        client.V1VolumeMount(name="data", mount_path="/data", read_only=True),
+                                        client.V1VolumeMount(name="cellxgene-home", mount_path="/home/cellxgene"),
+                                        client.V1VolumeMount(name="tmp", mount_path="/tmp"),
+                                    ],
+                                    security_context=_service_security_context(),
+                                    resources=client.V1ResourceRequirements(
+                                        requests={"cpu": "1", "memory": "4Gi"},
+                                        limits={"cpu": "2", "memory": "8Gi"},
+                                    ),
+                                )
+                            ],
+                            volumes=volumes,
+                        ),
                     ),
                 ),
-            ),
-        )
-        created = await self._create_or_adopt(
-            apps_v1.create_namespaced_deployment,
-            apps_v1.read_namespaced_deployment,
-            name,
-            namespace,
-            deployment,
-            lambda obj: viewer_deployment_owned(obj, workload),
-        )
-        logger.info("Created cellxgene deployment %s in %s", name, namespace)
-        if staged is not None and _uid(created):
-            # Owned by the Deployment (Kubernetes deletes the key with it), under the one Secret rule and only the
-            # staged object (its UID); otherwise the release deletes it under its recorded UID.
-            from app.adapters.kubernetes.key_secret import attach_owner
+            )
+            created = await self._create_or_adopt(
+                apps_v1.create_namespaced_deployment,
+                apps_v1.read_namespaced_deployment,
+                name,
+                namespace,
+                deployment,
+                lambda obj: viewer_deployment_owned(obj, workload),
+            )
+            logger.info("Created cellxgene deployment %s in %s", name, namespace)
+            deployment_uid = _uid(created)
+            if staged is not None and _uid(created):
+                # Owned by the Deployment (Kubernetes deletes the key with it), under the one Secret rule and only the
+                # staged object (its UID); otherwise the release deletes it under its recorded UID.
+                from app.adapters.kubernetes.key_secret import attach_owner
 
-            owned_by = workload.model_copy(update={"deployment_uid": _uid(created)})
-            if not await k8s_call(
-                attach_owner,
-                core_v1,
-                namespace=namespace,
-                name=viewer_key_secret_name(workload),
-                uid=staged.uid,
-                owned=lambda obj: viewer_secret_owned(obj, owned_by),
-                owner={"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": _uid(created)},
-            ):
-                logger.warning("The key Secret of cellxgene %s is not owned by its Deployment; it stays labelled", name)
+                owned_by = workload.model_copy(update={"deployment_uid": _uid(created)})
+                if not await k8s_call(
+                    attach_owner,
+                    core_v1,
+                    namespace=namespace,
+                    name=viewer_key_secret_name(workload),
+                    uid=staged.uid,
+                    owned=lambda obj: viewer_secret_owned(obj, owned_by),
+                    owner={"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": _uid(created)},
+                ):
+                    logger.warning(
+                        "The key Secret of cellxgene %s is not owned by its Deployment; it stays labelled", name
+                    )
 
-        service = client.V1Service(
-            metadata=client.V1ObjectMeta(name=workload.service_name, namespace=namespace, labels=labels),
-            spec=client.V1ServiceSpec(
-                selector={"app": name},
-                ports=[client.V1ServicePort(port=5005, target_port=5005)],
-                type="LoadBalancer",
-            ),
-        )
-        created_service = await self._create_or_adopt(
-            core_v1.create_namespaced_service,
-            core_v1.read_namespaced_service,
-            workload.service_name,
-            namespace,
-            service,
-            lambda obj: viewer_service_owned(obj, workload),
-        )
-        logger.info("Created cellxgene service %s in %s", workload.service_name, namespace)
+            service = client.V1Service(
+                metadata=client.V1ObjectMeta(name=workload.service_name, namespace=namespace, labels=labels),
+                spec=client.V1ServiceSpec(
+                    selector={"app": name},
+                    ports=[client.V1ServicePort(port=5005, target_port=5005)],
+                    type="LoadBalancer",
+                ),
+            )
+            created_service = await self._create_or_adopt(
+                core_v1.create_namespaced_service,
+                core_v1.read_namespaced_service,
+                workload.service_name,
+                namespace,
+                service,
+                lambda obj: viewer_service_owned(obj, workload),
+            )
+            logger.info("Created cellxgene service %s in %s", workload.service_name, namespace)
+        except Exception as exc:
+            if key_secret_uid is None and deployment_uid is None:
+                raise
+            logger.warning(
+                "cellxgene %s did not finish deploying (error_type=%s); reporting what was created",
+                workload.deployment_name,
+                type(exc).__name__,
+            )
+            raise ViewerLaunchIncomplete(
+                CellxgeneInstance(
+                    publication_id=publication_id,
+                    status=ServiceState.ERROR,
+                    deployment_uid=deployment_uid,
+                    key_secret_uid=key_secret_uid,
+                    cluster_instance=handle.instance,
+                ),
+                f"the viewer was only partly created ({type(exc).__name__})",
+            ) from exc
 
         instance = handle.instance
         return CellxgeneInstance(
