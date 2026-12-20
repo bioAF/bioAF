@@ -67,7 +67,7 @@ async def update_compute_session(
 
 _UNSET = object()
 # The recorded identity a late launch reply may fill (``identity_fill``) but never replace.
-IDENTITY_KEYS = frozenset({"pod_uid", "service_uid", "cluster_instance"})
+IDENTITY_KEYS = frozenset({"pod_uid", "service_uid", "access_secret_uid", "key_secret_uid", "cluster_instance"})
 # Evidence operators need, kept by every later cleanup write unless that write sets it itself: the work a
 # Pod took with it, and where a home whose restore was never confirmed was saved.
 EVIDENCE_KEYS = ("work_lost", "home_recovery_prefix")

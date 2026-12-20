@@ -24,6 +24,7 @@ from app.services.session_bucket import _bucket_filter
 from app.adapters.models import TerminationResult
 from app.adapters.registry import get_notebook_adapter
 from app.services.launch_scope import resolve_launch_scope
+from app.services.notebook_lifecycle import launch_identity
 
 logger = logging.getLogger("bioaf.notebooks")
 
@@ -308,8 +309,12 @@ class NotebookService:
                 # shared, claimed cleanup acts on exactly that Pod, after any save owed meanwhile.
                 identity = None
                 if isinstance(e, LaunchIncomplete):
-                    identity = {"pod_uid": e.info.pod_uid, "cluster_instance": e.info.cluster_instance}
+                    identity = launch_identity(e.info)
                 await _fail_reserved_launch(session, notebook_session, reason, message, identity=identity)
+                if isinstance(e, LaunchIncomplete) and isinstance(e.__cause__, DomainError):
+                    # A refusal after something was created: its identity is recorded, and it is reported as before.
+                    await session.commit()
+                    raise e.__cause__
                 if "not found or not accessible" in str(e):
                     await session.commit()
                     raise
@@ -709,11 +714,7 @@ async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, 
     lifecycle: dict = {"late_launch_until": None}
     # Filled only where nothing is recorded (the statement decides): an instance the reservation could not
     # read is taken from the create, and UIDs an adoption recorded first are never replaced.
-    identity = {
-        "pod_uid": result.pod_uid,
-        "service_uid": result.service_uid,
-        "cluster_instance": result.cluster_instance,
-    }
+    identity = launch_identity(result)
     if status == "failed":
         lifecycle["cleanup"] = {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
         change.update(failure_reason="unknown", failure_message="The session failed to start.")

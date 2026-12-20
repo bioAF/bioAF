@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.adapters.notebooks.kubernetes import notebook_workload
-from tests.support.notebook_identity import recorded
+from tests.support.notebook_identity import INSTANCE, on_instance, recorded
 
 from app.adapters.notebooks.kubernetes import EXIT_MARKER, KubernetesNotebookProvider
 from app.settings_contract import ComputeMode
@@ -29,6 +29,8 @@ def adapter(mode_adapter_factory):
     provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
     provider._api_client = MagicMock()
     provider._client_created_at = time.monotonic()
+    # Every destructive operation needs the session's recorded cluster: the client targets it.
+    on_instance(provider)
     return provider
 
 
@@ -78,7 +80,9 @@ async def test_an_unreadable_s3_listing_keeps_the_pod_instead_of_registering_not
             session_type="jupyter",
             user_id=7,
             ran=True,
-            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
+            workload=recorded(
+                notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)
+            ).model_copy(update={"cluster_instance": INSTANCE}),
         )
     assert result["save_failed"] is True
     assert core.deletes() == []
@@ -116,7 +120,9 @@ async def _run_gcs(adapter, core, listing_output):
             session_type="jupyter",
             user_id=7,
             ran=True,
-            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
+            workload=recorded(
+                notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)
+            ).model_copy(update={"cluster_instance": INSTANCE}),
         )
 
 
@@ -241,7 +247,9 @@ async def test_scripts_with_the_same_name_in_different_folders_keep_their_paths(
             session_type="jupyter",
             user_id=7,
             ran=True,
-            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
+            workload=recorded(
+                notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)
+            ).model_copy(update={"cluster_instance": INSTANCE}),
         )
     [command] = captured
     home = tmp_path / "home"

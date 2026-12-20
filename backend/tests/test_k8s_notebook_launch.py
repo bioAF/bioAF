@@ -271,20 +271,23 @@ class TestTerminateSession:
 
     @pytest.mark.asyncio
     async def test_terminate_deletes_pod(self, adapter, mock_k8s_clients):
-        """Test 8: terminate deletes Pod and Service."""
+        """Test 8: terminate deletes nothing it cannot verify. Without a verified workload (its recorded cluster and
+        UIDs) nothing proves what holds the names, so neither the Pod nor the Service is deleted (the verified
+        release is covered in test_notebook_terminate_safety.py)."""
         mock_core, _ = mock_k8s_clients
         adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
 
         with patch("kubernetes.stream.stream"):
-            await adapter._k8s_terminate_session(
+            result = await adapter._k8s_terminate_session(
                 session_id=42,
                 pod_name="bioaf-notebook-42",
                 namespace="bioaf-notebooks",
                 gcs_home_prefix="gs://bucket/notebooks/7/",
             )
 
-        mock_core.delete_namespaced_pod.assert_called_once()
-        mock_core.delete_namespaced_service.assert_called_once()
+        mock_core.delete_namespaced_pod.assert_not_called()
+        mock_core.delete_namespaced_service.assert_not_called()
+        assert result["release"]["pod"]["state"] == "blocked"
 
     @pytest.mark.asyncio
     async def test_terminate_returns_stopped(self, adapter, mock_k8s_clients):

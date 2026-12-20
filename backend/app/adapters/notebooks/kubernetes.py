@@ -107,6 +107,8 @@ def _session_info_from_dict(d: dict) -> SessionInfo:
         namespace=_text(d.get("namespace")),
         pod_uid=_text(d.get("pod_uid")),
         service_uid=_text(d.get("service_uid")),
+        access_secret_uid=_text(d.get("access_secret_uid")),
+        key_secret_uid=_text(d.get("key_secret_uid")),
         cluster_instance=_text(d.get("cluster_instance")),
         home_prefix=_text(d.get("gcs_home_prefix")),
         provider_details={k: v for k, v in d.items() if k not in _SESSION_INFO_KEYS},
@@ -1349,6 +1351,30 @@ class KubernetesNotebookProvider(NotebookProvider):
                     },
                 },
             )
+        # Each Secret with the identity its create (or adoption) returned: owner attachment is bound to it, and the
+        # launch reports it (complete or partial) so the application records it and deletes it only under it.
+        access_uid = getattr(getattr(access_secret, "metadata", None), "uid", None)
+        access_uid = access_uid if isinstance(access_uid, str) else None
+        key_uid = staged_key.uid if staged_key is not None else None
+
+        def incomplete(exc: Exception, pod_uid: str | None):
+            """What this launch created when a later step failed (the one partial-launch contract): nothing is
+            deleted here; the application records these identities and its shared, claimed cleanup decides."""
+            from app.adapters.models import LaunchIncomplete, SessionInfo
+
+            evidence = SessionInfo(
+                session_id=str(session_id),
+                status="starting",
+                pod_name=pod_name,
+                namespace=namespace,
+                home_prefix=gcs_home_prefix,
+                pod_uid=pod_uid,
+                access_secret_uid=access_uid,
+                key_secret_uid=key_uid,
+                cluster_instance=pinned_instance,
+            )
+            return LaunchIncomplete(evidence, str(exc) or type(exc).__name__)
+
         try:
             created_pod = await self._create_or_adopt(
                 "pod",
@@ -1359,20 +1385,16 @@ class KubernetesNotebookProvider(NotebookProvider):
                 namespace=namespace,
                 body=pod_manifest,
             )
-        except Exception:
+        except Exception as exc:
             # Nothing is deleted here: a Pod whose create reply was lost may exist and need its access Secret.
-            # The application's shared, claimed cleanup releases the session's labelled objects.
-            raise
+            if access_uid is None and key_uid is None:
+                raise
+            raise incomplete(exc, None) from exc
         logger.info("Created pod %s in %s", pod_name, namespace)
         pod_uid = getattr(getattr(created_pod, "metadata", None), "uid", None)
-        # Each Secret with the identity its create (or adoption) returned: owner attachment is bound to it.
-        access_uid = getattr(getattr(access_secret, "metadata", None), "uid", None)
         owned_secrets = [
             (name, uid)
-            for name, uid in (
-                (secret_name, access_uid if isinstance(access_uid, str) else None),
-                (key_secret_name(session_id), staged_key.uid) if staged_key is not None else (None, None),
-            )
+            for name, uid in ((secret_name, access_uid), (key_secret_name(session_id), key_uid))
             if name and uid
         ]
         if isinstance(pod_uid, str):
@@ -1439,20 +1461,8 @@ class KubernetesNotebookProvider(NotebookProvider):
                     type(exc).__name__,
                     pod_name,
                 )
-                from app.adapters.models import LaunchIncomplete, SessionInfo
-
-                evidence = SessionInfo(
-                    session_id=str(session_id),
-                    status="starting",
-                    pod_name=pod_name,
-                    namespace=namespace,
-                    home_prefix=gcs_home_prefix,
-                    pod_uid=pod_uid if isinstance(pod_uid, str) else None,
-                    cluster_instance=pinned_instance,
-                )
-                raise LaunchIncomplete(
-                    evidence, f"the session's Service could not be created ({type(exc).__name__})"
-                ) from exc
+                failure = RuntimeError(f"the session's Service could not be created ({type(exc).__name__})")
+                raise incomplete(failure, pod_uid if isinstance(pod_uid, str) else None) from exc
             logger.info("Created service %s in %s", service_name, namespace)
             created_uid = getattr(getattr(created_service, "metadata", None), "uid", None)
             service_uid = created_uid if isinstance(created_uid, str) else None
@@ -1470,6 +1480,9 @@ class KubernetesNotebookProvider(NotebookProvider):
             # Recorded so every later exec and delete addresses exactly this Pod, not a replacement.
             "pod_uid": pod_uid if isinstance(pod_uid, str) else None,
             "service_uid": service_uid,
+            # The session's Secrets as created: each is deleted only under its recorded UID.
+            "access_secret_uid": access_uid,
+            "key_secret_uid": key_uid,
             # The cluster instance the creates went through (recorded when the reservation could not read it).
             "cluster_instance": pinned_instance,
         }
@@ -1544,6 +1557,8 @@ class KubernetesNotebookProvider(NotebookProvider):
                     "cluster_instance": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("cluster_instance"),
                     "pod_uid": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("pod_uid"),
                     "service_uid": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("service_uid"),
+                    "access_secret_uid": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("access_secret_uid"),
+                    "key_secret_uid": ((ns.provider_metadata or {}).get("lifecycle") or {}).get("key_secret_uid"),
                 }
             ),
             None,
@@ -1585,7 +1600,14 @@ class KubernetesNotebookProvider(NotebookProvider):
             except Exception as exc:
                 return None, getattr(exc, "status", None)
 
-        found: dict = {"cluster_instance": instance, "pod_name": None, "pod_uid": None, "service_uid": None}
+        found: dict = {
+            "cluster_instance": instance,
+            "pod_name": None,
+            "pod_uid": None,
+            "service_uid": None,
+            "access_secret_uid": None,
+            "key_secret_uid": None,
+        }
         pod_name = workload.pod_name or notebook_pod_name(workload.session_id)
         pod, pod_status = await asyncio.to_thread(read, core.read_namespaced_pod, pod_name)
         if pod is None and pod_status != 404:
@@ -1603,6 +1625,20 @@ class KubernetesNotebookProvider(NotebookProvider):
                 if not service_is_owned(svc, loose):
                     return OwnedIdentity(state="foreign", **found)
                 found["service_uid"] = svc.metadata.uid
+        # The session's Secrets, under the one Secret rule (its labels; owned by nothing but the Pod found, if any): a
+        # Secret UID already recorded must match. Each on its own: one that is not the session's, or cannot be read
+        # now, is simply not recorded (never a reason to hold back the Pod's or Service's identity). A Secret proves
+        # no workload on its own (``bound`` needs the Pod or Service), but its identity is recorded with theirs.
+        from app.adapters.notebooks.lifecycle import access_secret_name, key_secret_name, secret_is_owned
+
+        secrets_of = loose.model_copy(update={"pod_uid": found["pod_uid"] or workload.pod_uid})
+        names = [("key_secret_uid", key_secret_name(workload.session_id))]
+        if workload.session_type == "jupyter":
+            names.insert(0, ("access_secret_uid", access_secret_name(workload.session_id)))
+        for column, secret_name in names:
+            secret, _secret_status = await asyncio.to_thread(read, core.read_namespaced_secret, secret_name)
+            if secret is not None and secret_is_owned(secret, secrets_of, getattr(workload, column)):
+                found[column] = secret.metadata.uid
         return OwnedIdentity(state="bound" if (found["pod_uid"] or found["service_uid"]) else "nothing", **found)
 
     async def inspect_exposure(self, workload: NotebookWorkload, *, apply: bool) -> ExposureObservation:
@@ -1611,8 +1647,14 @@ class KubernetesNotebookProvider(NotebookProvider):
         Read-only unless ``apply``: then a verified public Service (the shared ownership rule, its recorded
         UID) is changed to ClusterIP, replaced only if unchanged since it was read. Nothing is deleted.
         """
+        from app.adapters.kubernetes.delete_authority import delete_authority
         from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS, contain_service, pod_mounts_api_token
 
+        # The one authority rule: the recorded cluster, and the Service only under its recorded UID.
+        authorized = delete_authority(workload)
+        if authorized is None:
+            return ExposureObservation(exposed=None, detail="the session's cluster is not recorded; left unchanged")
+        workload = authorized
         try:
             handle = await self._acquire(workload.cluster_instance, refresh=False)
         except NotebookClusterChangedError:
@@ -1780,8 +1822,16 @@ class KubernetesNotebookProvider(NotebookProvider):
         resource is read and right before its delete is issued (under the UID read): a worker that lost its
         claim at any point (paused, displaced, expired) deletes nothing further. What was not deleted is
         reported as not released (retried by the current owner)."""
+        from app.adapters.kubernetes.delete_authority import NO_RECORDED_CLUSTER, delete_authority
         from app.adapters.notebooks.lifecycle import release_steps, workload_release
 
+        # Delete authority is the recorded identity, enforced here whatever the caller passes (the viewer's rule):
+        # the recorded cluster, and each object only under its recorded UID (label-only objects are ``unrecorded``).
+        authorized = delete_authority(workload)
+        if authorized is None:
+            unverified = ResourceRelease(state="blocked", detail=NO_RECORDED_CLUSTER)
+            return WorkloadRelease(pod=unverified, service=unverified, secret=unverified, key_secret=unverified)
+        workload = authorized
         core_client, _instance = await self._client_on(workload.cluster_instance)
         outcomes: dict[str, ResourceRelease] = {}
         held = _not_confirmed_release().pod
@@ -1847,18 +1897,14 @@ class KubernetesNotebookProvider(NotebookProvider):
         from app.adapters.notebooks.lifecycle import pod_ownership, pod_ownership_uid
 
         pod_gone_before_save = False
-        # One client for the whole call: refreshed first, checked against the recorded instance, and that
-        # instance pinned into the workload, so the ownership read, every command and the delete all go
-        # to the same cluster. A refresh later in the call (the release) is refused if it changed.
-        # (The bare legacy path, which names no owner and verifies nothing, is unchanged.)
+        # One client for the whole call: refreshed first and checked against the recorded instance, so the ownership
+        # read, every command and the delete all go to the same cluster. A refresh later in the call (the release) is
+        # refused if it changed. The workload keeps the cluster recorded for it: the current one is never substituted
+        # (a release without a recorded cluster deletes nothing, ``delete_authority``).
         expected_instance = (workload.cluster_instance if workload is not None else None) or cluster_instance
-        pinned_instance = expected_instance
         pinned_core = None
         if workload is not None or user_id is not None or expected_instance:
-            pinned_core, current = await self._client_on(expected_instance)
-            pinned_instance = expected_instance or current
-        if workload is not None and not workload.cluster_instance and pinned_instance:
-            workload = workload.model_copy(update={"cluster_instance": pinned_instance})
+            pinned_core, _current = await self._client_on(expected_instance)
         if session_type == "headless":
             # A background execution never writes the user's interactive home, whatever the caller
             # passes; its results are /outputs and its executed notebook. Addressed by numeric id.
@@ -1881,7 +1927,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 organization_id=organization_id,
                 namespace=namespace,
                 pod_name=pod_name,
-            ).model_copy(update={"cluster_instance": pinned_instance, "pod_uid": pod_uid})
+            ).model_copy(update={"cluster_instance": expected_instance, "pod_uid": pod_uid})
         if workload is not None:
             # Live ownership before the first command runs in the pod, not only before the delete.
             # Owned only under the recorded UIDs (the workload is strict): nothing is adopted here.
@@ -2187,32 +2233,16 @@ class KubernetesNotebookProvider(NotebookProvider):
                 result["pod_gone_before_save"] = True
             return result
 
-        # Delete pod (headless runs and callers that do not name the owner)
-        try:
-            await k8s_call(core_client.delete_namespaced_pod, name=pod_name, namespace=namespace)
-            logger.info("Deleted pod %s", pod_name)
-        except Exception as e:
-            logger.warning("Failed to delete pod %s: %s", pod_name, e)
-
-        # Delete service. Headless runs never create a LoadBalancer Service (no readiness endpoint to
-        # expose), so a delete would 404 with a noisy traceback on every headless teardown; skip it.
-        # (session_type matches the pod's `bioaf.io/type` label; "headless" is the same literal used by
-        # the headless-completion detection above.)
-        if session_type != "headless":
-            service_name = f"bioaf-notebook-svc-{session_id}"
-            try:
-                await k8s_call(core_client.delete_namespaced_service, name=service_name, namespace=namespace)
-                logger.info("Deleted notebook service")
-            except Exception:
-                logger.exception("Failed to delete notebook service")
-
-        return {
-            "session_id": session_id,
-            "status": "stopped",
-            "stopped_at": datetime.now(timezone.utc).isoformat(),
-            "output_files": output_files,
-            "gcs_output_prefix": gcs_output_prefix,
-        }
+        # A caller that names neither a verified workload nor its owner: nothing proves what is under the names, so
+        # nothing is deleted (the one delete-authority rule, ``delete_authority``).
+        logger.warning("Session %s: no verified workload was named; nothing was deleted", session_id)
+        unverified = ResourceRelease(state="blocked", detail="no verified workload")
+        return self._terminated(
+            session_id,
+            output_files,
+            gcs_output_prefix,
+            WorkloadRelease(pod=unverified, service=unverified, secret=unverified, key_secret=unverified),
+        )
 
     @staticmethod
     def _home_save_command(storage, home_prefix, working_bucket, session_id, auth_prefix, session_type) -> str:

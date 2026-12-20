@@ -248,7 +248,11 @@ def k8s(mode_adapter_factory):
 
 async def _terminate_headless(k8s, core, **kwargs):
     from app.adapters.notebooks.kubernetes import EXIT_MARKER, notebook_workload
+    from tests.support.notebook_identity import INSTANCE
     from tests.test_notebook_terminate_safety import _storage
+
+    _on_instance(k8s, INSTANCE)
+    recorded_instance = kwargs.get("cluster_instance", INSTANCE)
 
     k8s._get_k8s_core_client = lambda: core
     execs = []
@@ -270,7 +274,14 @@ async def _terminate_headless(k8s, core, **kwargs):
             session_type="headless",
             user_id=7,
             ran=True,
-            **({"workload": recorded(notebook_workload(55, 7, "headless"), service_uid=None)} | kwargs),
+            **(
+                {
+                    "workload": recorded(notebook_workload(55, 7, "headless"), service_uid=None).model_copy(
+                        update={"cluster_instance": recorded_instance}
+                    )
+                }
+                | kwargs
+            ),
         )
     return result, execs
 
@@ -2331,8 +2342,10 @@ async def test_real_adapter_a_failed_launch_never_leaves_its_key_secret(
     _on_instance(k8s, "instance-a")
 
     async def launch(spec):
+        from app.adapters.models import LaunchIncomplete, SessionInfo
+
         sid = spec["session_id"]
-        core.create_namespaced_secret(
+        staged = core.create_namespaced_secret(
             "bioaf-notebooks",
             {
                 "metadata": {
@@ -2342,7 +2355,14 @@ async def test_real_adapter_a_failed_launch_never_leaves_its_key_secret(
             },
         )
         if ending == "rejected":
-            raise ValidationError("the Pod create was rejected")
+            # As the adapter reports a launch that failed after staging (the typed partial result): the Secret's
+            # identity, with the refusal as its cause.
+            info = SessionInfo(
+                session_id=str(sid), status="error", key_secret_uid=staged.metadata.uid, cluster_instance="instance-a"
+            )
+            raise LaunchIncomplete(info, "the Pod create was rejected") from ValidationError(
+                "the Pod create was rejected"
+            )
         raise _WorkerDied()
 
     k8s.launch_session = launch
@@ -2353,6 +2373,16 @@ async def test_real_adapter_a_failed_launch_never_leaves_its_key_secret(
     sid = cs.id
     assert key_secret_name(sid) in core.secrets
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    if ending == "interrupted":
+        # Nothing reported the Secret: a pass inside the launch window (past the start deadline) identifies it (the
+        # run's labels, owned by nothing else) and records its UID before anything acts; only then does it close.
+        async with factory() as db:
+            row = await db.get(ComputeSession, sid)
+            row.started_at = datetime.now(timezone.utc) - timedelta(minutes=40)
+            await db.commit()
+        await _reconcile_real(db_engine, k8s, core)
+        async with factory() as db:
+            assert nes._lifecycle(await db.get(ComputeSession, sid))["key_secret_uid"]
     async with factory() as db:
         row = await db.get(ComputeSession, sid)
         past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()

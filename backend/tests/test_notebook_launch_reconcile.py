@@ -113,24 +113,29 @@ async def test_a_lost_create_reply_for_the_sessions_own_object_is_adopted(adapte
 @pytest.mark.parametrize("kind", ["pod", "service"])
 @pytest.mark.asyncio
 async def test_a_create_that_really_failed_still_fails_the_launch(adapter, kind):
-    """A failed Pod create propagates as is; a failed Service create after the Pod was accepted reports that
-    Pod (``LaunchIncomplete``, its cause kept) and deletes nothing (review of 4aefd563, finding 1)."""
+    """A failed create after the access Secret was created (the Pod's, or the Service's after the Pod was accepted)
+    reports what exists (``LaunchIncomplete``, its cause kept: the Secret's UID, and the Pod's when it was accepted)
+    and deletes nothing (review of 4aefd563, finding 1; review of 14e54543, finding 2)."""
     from app.adapters.models import LaunchIncomplete
 
     core = LaunchCore(refused={kind})
-    with pytest.raises(LaunchIncomplete if kind == "service" else TimeoutError) as raised:
+    with pytest.raises(LaunchIncomplete) as raised:
         await _launch(adapter, core)
+    assert isinstance(raised.value.__cause__, TimeoutError)
+    assert raised.value.info.access_secret_uid
     if kind == "service":
-        assert isinstance(raised.value.__cause__, TimeoutError)
         assert "bioaf-notebook-42" in core.pods
     assert "bioaf-notebook-svc-42" not in core.services or kind != "service"
 
 
 @pytest.mark.asyncio
 async def test_a_foreign_pod_under_the_name_is_never_adopted(adapter):
+    from app.adapters.models import LaunchIncomplete
+
     core = LaunchCore(refused={"pod"}, pods=[notebook_pod(42, user_id=8)])
-    with pytest.raises(TimeoutError):
+    with pytest.raises(LaunchIncomplete) as raised:
         await _launch(adapter, core)
+    assert raised.value.info.pod_uid is None
     assert core.pods["bioaf-notebook-42"].metadata.labels["bioaf.io/user"] == "8"
 
 
@@ -143,7 +148,10 @@ def _secret_core(labels=None, **kw):
 
 def test_release_deletes_the_sessions_access_secret_under_its_uid():
     core = _secret_core()
-    release = release_workload(core, recorded(notebook_workload(42, 7, "jupyter", organization_id=1)))
+    workload = recorded(notebook_workload(42, 7, "jupyter", organization_id=1)).model_copy(
+        update={"access_secret_uid": f"secret-uid-{SECRET}"}  # the identity its launch recorded
+    )
+    release = release_workload(core, workload)
     assert release.complete
     assert release.secret.state == "absent"
     assert SECRET not in core.secrets
@@ -160,7 +168,10 @@ def test_release_never_deletes_another_sessions_secret_but_still_completes():
 
 def test_an_undeletable_secret_keeps_cleanup_pending():
     core = _secret_core(errors={("delete", "secret", SECRET): 500})
-    release = release_workload(core, recorded(notebook_workload(42, 7, "jupyter", organization_id=1)))
+    workload = recorded(notebook_workload(42, 7, "jupyter", organization_id=1)).model_copy(
+        update={"access_secret_uid": f"secret-uid-{SECRET}"}
+    )
+    release = release_workload(core, workload)
     assert release.secret.state == "failed"
     assert not release.complete
     assert release.as_cleanup(__import__("datetime").datetime(2026, 12, 17))["state"] == "pending"
@@ -190,10 +201,13 @@ async def test_a_failed_launch_never_deletes_another_sessions_secret_by_name(ada
 @pytest.mark.asyncio
 async def test_a_failed_launch_leaves_its_secret_to_the_shared_cleanup(adapter):
     """Review of 4aefd563 (finding 1): the launch no longer deletes what it created; the periodic, claimed
-    cleanup releases the labelled Secret with the session's workload (``release_workload`` above)."""
+    cleanup releases the Secret under the identity the launch reported (``LaunchIncomplete``)."""
+    from app.adapters.models import LaunchIncomplete
+
     core = LaunchCore(refused={"pod"})
-    with pytest.raises(TimeoutError):
+    with pytest.raises(LaunchIncomplete) as raised:
         await _launch(adapter, core)
+    assert raised.value.info.access_secret_uid == core.secrets[SECRET].metadata.uid
     assert SECRET in core.secrets
     assert not [c for c in core.secret_calls if c[0] == "delete"]
 

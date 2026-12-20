@@ -606,6 +606,9 @@ class SessionInfo(BaseModel):
     namespace: str | None = None
     pod_uid: str | None = None
     service_uid: str | None = None
+    # The session's own Secrets as created (the Jupyter access Secret; the key Secret, key mode only).
+    access_secret_uid: str | None = None
+    key_secret_uid: str | None = None
     cluster_instance: str | None = None
     home_prefix: str | None = None
     provider_details: dict = Field(default_factory=dict)
@@ -677,6 +680,8 @@ class OwnedIdentity(BaseModel):
     pod_name: str | None = None
     pod_uid: str | None = None
     service_uid: str | None = None
+    access_secret_uid: str | None = None
+    key_secret_uid: str | None = None
 
 
 class NotebookWorkload(BaseModel):
@@ -704,6 +709,10 @@ class NotebookWorkload(BaseModel):
     pod_uid: str | None = None
     # The Service's UID as created (None for older records): the same rule for the Service.
     service_uid: str | None = None
+    # The session's own Secrets' UIDs as created (None for older records, or none created): each Secret is deleted
+    # only under its recorded UID (``key_secret.secret_owned``), or as owned by nothing but the recorded Pod.
+    access_secret_uid: str | None = None
+    key_secret_uid: str | None = None
     # Only recorded UIDs prove ownership: an object whose UID was never recorded is not adopted by its
     # labels (set when the launch outcome is known and no late-launch window is open).
     strict: bool = True
@@ -751,7 +760,8 @@ class WorkloadRelease(BaseModel):
 
     @property
     def unrecorded(self) -> bool:
-        return "unrecorded" in (self.pod.state, self.service.state)
+        """Something under the session's names carries its labels but no recorded UID (its Secrets included)."""
+        return "unrecorded" in (self.pod.state, self.service.state, self.secret.state, self.key_secret.state)
 
     def as_cleanup(self, at: datetime) -> dict:
         """The raw ``provider_metadata.lifecycle.cleanup`` record for this outcome (an unrecorded object is not

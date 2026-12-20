@@ -57,6 +57,7 @@ def secret_owned(
     owner_kind: str,
     owner_uid: str | None,
     secret_uid: str | None = None,
+    strict: bool = False,
 ) -> bool:
     """The one ownership rule for a workload's own Secrets (access and key Secrets of notebooks, key Secrets of
     viewers), applied by staging, lost-create adoption, owner attachment and deletion alike.
@@ -64,9 +65,10 @@ def secret_owned(
     bioAF's (``bioaf.io/managed``) and carrying the workload's labels (``labels_match``). With the Secret's own UID
     recorded (``secret_uid``, the identity staging returned), that UID decides: it is exactly the object created,
     whatever its owner references say. Without it, it must be owned by nothing but the workload's recorded object:
-    every owner reference is of ``owner_kind`` and names ``owner_uid``. One without owners is decided by its labels
-    (its owner attachment may have failed); one owned by anything else, or by an object whose UID is not recorded,
-    is not this workload's.
+    every owner reference is of ``owner_kind`` and names ``owner_uid``. One owned by anything else, or by an object
+    whose UID is not recorded, is not this workload's. One without owners and without a recorded UID is proved by
+    nothing but its labels: accepted only by discovery (staging, lost-create adoption, owner attachment); with
+    ``strict`` (every delete) it is not proven this workload's (never deleted; its UID was never recorded).
     """
     meta = getattr(secret, "metadata", None)
     labels = (getattr(meta, "labels", None) or {}) if meta else {}
@@ -78,7 +80,7 @@ def secret_owned(
     for owner in owners:
         if getattr(owner, "kind", None) != owner_kind or not owner_uid or getattr(owner, "uid", None) != owner_uid:
             return False
-    return True
+    return bool(owners) or not strict
 
 
 def attach_owner(

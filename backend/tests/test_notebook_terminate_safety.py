@@ -67,7 +67,10 @@ async def _terminate(adapter, core, *, failing=None, exits_nonzero=None, **extra
     ``failing`` picks commands whose connection raises; ``exits_nonzero`` picks commands that run
     over a healthy connection but exit 1 (the real client returns normally either way).
     """
+    from tests.support.notebook_identity import INSTANCE, on_instance
+
     adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
     execs = []
 
     def stream(fn, **kw):
@@ -89,8 +92,8 @@ async def _terminate(adapter, core, *, failing=None, exits_nonzero=None, **extra
             working_bucket="bioaf-working",
             session_type="jupyter",
             user_id=7,
-            # The recorded identity an action is authorized by (UIDs of the fake cluster's own objects).
-            workload=recorded(notebook_workload(42, 7, "jupyter")),
+            # The recorded identity an action is authorized by (its cluster and the UIDs of the fake cluster's objects).
+            workload=recorded(notebook_workload(42, 7, "jupyter")).model_copy(update={"cluster_instance": INSTANCE}),
             **{"ran": True, **extra},
         )
     return result, execs

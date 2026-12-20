@@ -187,11 +187,12 @@ async def test_no_public_listener_is_created(adapter, monkeypatch, session_type)
 async def test_a_failed_pod_creation_leaves_the_secret_to_the_shared_cleanup(adapter, monkeypatch):
     """Review of 4aefd563 (finding 1): the launch deleted the access Secret itself. A Pod whose create reply
     was lost may exist and need it; the periodic cleanup releases it (labelled) with the session's workload."""
-    from kubernetes.client.exceptions import ApiException
+    from app.adapters.models import LaunchIncomplete
 
     core = _LaunchCore(fail_pod=True)
-    with pytest.raises(ApiException):
+    with pytest.raises(LaunchIncomplete) as raised:
         await _launch(adapter, monkeypatch, core, _spec())
+    assert raised.value.info.access_secret_uid == "secret-uid"  # recorded, so the cleanup deletes only it
     assert ("delete_secret", "bioaf-notebook-access-42") not in core.calls
 
 

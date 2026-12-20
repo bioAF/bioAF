@@ -923,8 +923,8 @@ async def test_a_launch_settled_after_a_stop_or_readiness_keeps_its_uids(session
 async def test_an_access_secret_whose_owner_patch_failed_is_still_released(
     session, admin_user, db_engine, monkeypatch, mode_adapter_factory
 ):
-    """Eleventh review: strict UID checks refused the Secret (its UID is never recorded) and cleanup
-    reported complete with it left behind."""
+    """Eleventh review: strict UID checks refused the Secret and cleanup reported complete with it left behind. Its
+    launch records the UID it created (review of 14e54543), so the Secret is released under it."""
     from datetime import timedelta
 
     from kubernetes.client import V1ObjectMeta, V1Secret
@@ -934,6 +934,8 @@ async def test_an_access_secret_whose_owner_patch_failed_is_still_released(
 
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     ns = await _seed(session, admin_user, status="failed")
+    row = await _row(factory, ns.id)
+    await _set_lifecycle(factory, ns.id, {**row.provider_metadata["lifecycle"], "access_secret_uid": "secret-uid"})
     core = FakeCore()
     core.delete_is_immediate = True
     name = f"bioaf-notebook-access-{ns.id}"
@@ -1669,3 +1671,310 @@ async def test_a_stale_worker_never_blocks_a_record_the_upgrade_step_bound_meanw
     assert execs and deletes and min(deletes) > max(execs), log
     async with factory() as db:
         assert [f.state for f in await bind_records_at_upgrade(db, adapter, apply=True)] == []
+
+
+# -- review of 14e54543: one ownership contract for every notebook resource -----------------------------------
+
+
+def _session_secret(ns, name: str, uid: str, *, owner_uid: str | None = None):
+    """A Secret under one of the session's Secret names carrying its labels (as launch creates them)."""
+    from kubernetes.client import V1ObjectMeta, V1OwnerReference, V1Secret
+
+    owners = (
+        [V1OwnerReference(api_version="v1", kind="Pod", name=f"bioaf-notebook-{ns.id}", uid=owner_uid)]
+        if owner_uid
+        else None
+    )
+    return V1Secret(
+        metadata=V1ObjectMeta(
+            name=name,
+            namespace="bioaf-notebooks",
+            uid=uid,
+            owner_references=owners,
+            labels={
+                "bioaf.io/managed": "true",
+                "bioaf.io/session": str(ns.id),
+                "bioaf.io/user": str(ns.user_id),
+                "bioaf.io/type": "jupyter",
+                "bioaf.io/organization": str(ns.organization_id),
+            },
+        )
+    )
+
+
+def _secret_name(kind: str, session_id: int) -> str:
+    return f"bioaf-notebook-access-{session_id}" if kind == "access" else f"bioaf-notebook-key-{session_id}"
+
+
+@pytest.mark.parametrize("kind", ["access", "key"])
+async def test_a_replacement_session_secret_is_never_deleted_under_the_sessions_labels(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, kind
+):
+    """Finding 2: the launch recorded the Secret it created; another Secret now holds the name with the session's
+    labels and no owner. Cleanup deletes Secrets only under their recorded identity: the replacement stays."""
+    from datetime import timedelta
+
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="failed")
+    row = await _row_of(factory, ns.id)
+    lifecycle = {**row.provider_metadata["lifecycle"], f"{kind}_secret_uid": "created-secret"}
+    await _set_lifecycle(factory, ns.id, lifecycle)
+    core = FakeCore()
+    core.delete_is_immediate = True
+    name = _secret_name(kind, ns.id)
+    core.secrets[name] = _session_secret(ns, name, "replacement")
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=1))
+    assert core.secrets[name].metadata.uid == "replacement"
+    assert not [c for c in core.secret_calls if c[0] == "delete"]
+
+
+@pytest.mark.parametrize("kind", ["access", "key"])
+async def test_a_session_secret_whose_owner_attachment_failed_is_released_under_its_recorded_identity(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, kind
+):
+    """Finding 2, the legitimate recovery kept: the owner reference was never attached, and the Secret is released
+    under the UID its launch recorded."""
+    from datetime import timedelta
+
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="failed")
+    row = await _row_of(factory, ns.id)
+    await _set_lifecycle(factory, ns.id, {**row.provider_metadata["lifecycle"], f"{kind}_secret_uid": "created"})
+    core = FakeCore()
+    core.delete_is_immediate = True
+    name = _secret_name(kind, ns.id)
+    core.secrets[name] = _session_secret(ns, name, "created")
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(days=1))
+    assert name not in core.secrets
+    assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]["state"] == "complete"
+
+
+async def _row_of(factory, session_id):
+    from tests.test_notebook_lifecycle_state import _row
+
+    return await _row(factory, session_id)
+
+
+async def _set_lifecycle(factory, session_id, lifecycle):
+    from sqlalchemy import update
+
+    from app.models.notebook_session import NotebookSession
+
+    async with factory() as db:
+        row = await db.get(NotebookSession, session_id)
+        await db.execute(
+            update(NotebookSession)
+            .where(NotebookSession.id == session_id)
+            .values(provider_metadata={**(row.provider_metadata or {}), "lifecycle": lifecycle})
+        )
+        await db.commit()
+
+
+class _SecretLaunchCore:
+    """A launch's cluster: Secrets and the Pod created and answered with their UIDs; one step may fail."""
+
+    def __init__(self, fail: str | None = None):
+        from tests.test_notebook_protected_launch import _LaunchCore
+
+        self.core = _LaunchCore(fail_pod=fail == "pod")
+        if fail == "service":
+
+            def refuse(namespace, body, **_):
+                from kubernetes.client.exceptions import ApiException
+
+                raise ApiException(status=500)
+
+            self.core.create_namespaced_service = refuse
+
+
+async def _launch_with_key(adapter, monkeypatch, core):
+    from app.adapters.kubernetes import key_secret
+    from tests.test_notebook_protected_launch import _spec
+
+    monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
+    monkeypatch.setattr(adapter, "_ensure_gcs_secret", lambda *a: key_secret.StagedSecret(uid="key-uid"))
+
+    async def ready(*a, **k):
+        return None
+
+    async def key_mode(*a, **k):
+        return {}
+
+    monkeypatch.setattr(adapter, "ensure_notebook_namespace", ready)
+    monkeypatch.setattr(key_secret, "staging_config", key_mode)
+    return await adapter._k8s_launch_session(_spec())
+
+
+async def test_a_launch_reports_the_identity_of_every_secret_it_created(adapter, monkeypatch):
+    """Finding 2: the launch's result carries the UIDs the API server returned for its access and key Secrets."""
+    launched = await _launch_with_key(adapter, monkeypatch, _SecretLaunchCore().core)
+    assert (launched["access_secret_uid"], launched["key_secret_uid"]) == ("secret-uid", "key-uid")
+
+
+@pytest.mark.parametrize("fail", ["pod", "service"])
+async def test_a_partial_launch_reports_its_secrets_identities(adapter, monkeypatch, fail):
+    """Finding 2: the Pod (or the Service) cannot be created after the Secrets were. The typed partial result
+    (``LaunchIncomplete``) carries every identity created, the Secrets' included, and nothing is deleted."""
+    from app.adapters.models import LaunchIncomplete
+
+    launch = _SecretLaunchCore(fail)
+    with pytest.raises(LaunchIncomplete) as raised:
+        await _launch_with_key(adapter, monkeypatch, launch.core)
+    info = raised.value.info
+    assert (info.access_secret_uid, info.key_secret_uid) == ("secret-uid", "key-uid")
+    assert info.pod_uid == (None if fail == "pod" else "pod-uid-9")
+    assert not [c for c in launch.core.calls if c[0] == "delete_secret"]
+
+
+@pytest.mark.parametrize("outcome", ["complete", "incomplete"])
+async def test_the_service_records_every_secret_identity_a_launch_reports(session, admin_user, db_engine, outcome):
+    """Finding 2: the application records the Secret identities with the Pod's, from a complete launch reply and
+    from a partial one alike (filled only where nothing is recorded)."""
+    from types import SimpleNamespace
+
+    from app.services.notebook_service import _complete_reserved_launch, _fail_reserved_launch
+    from tests.test_notebook_lifecycle_state import _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="pending", metadata={"lifecycle": {"reserved_at": "x"}}, unbound=True)
+    identity = {
+        "pod_uid": "p-1",
+        "service_uid": None,
+        "access_secret_uid": "a-1",
+        "key_secret_uid": "k-1",
+        "cluster_instance": "instance-test",
+    }
+    async with factory() as db:
+        row = await db.get(type(ns), ns.id)
+        if outcome == "complete":
+            await _complete_reserved_launch(db, row, SimpleNamespace(status="starting", access_url=None, **identity))
+        else:
+            from app.adapters.models import LaunchIncomplete, SessionInfo
+            from app.services.notebook_service import launch_identity
+
+            info = SessionInfo(session_id=str(ns.id), status="starting", **identity)
+            await _fail_reserved_launch(db, row, "unknown", "x", identity=launch_identity(LaunchIncomplete(info).info))
+        await db.commit()
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert (lifecycle["access_secret_uid"], lifecycle["key_secret_uid"]) == ("a-1", "k-1")
+
+
+async def test_a_headless_run_records_its_key_secret_identity(session, admin_user, monkeypatch):
+    """Finding 2: a headless run's key Secret (key mode) is recorded from its launch reply and carried in the run's
+    workload, so its cleanup deletes it only under that identity."""
+    from app.adapters.models import SessionInfo
+
+    launch = SessionInfo(
+        session_id="s",
+        status=ServiceState.RUNNING,
+        pod_name="bioaf-notebook-x",
+        namespace="bioaf-notebooks",
+        pod_uid="pod-1",
+        key_secret_uid="key-1",
+        cluster_instance="instance-a",
+    )
+    cs = await _launch(session, admin_user, monkeypatch, _adapter(launch=launch))
+    await session.refresh(cs)
+    assert cs.provider_metadata["lifecycle"]["key_secret_uid"] == "key-1"
+    assert nes._workload(cs).key_secret_uid == "key-1"
+
+
+async def test_the_notebook_bal_never_deletes_by_labels_alone(adapter):
+    """Finding 5: the provider's release, called directly on a verified cluster with ``strict=False`` and no
+    recorded UIDs, deletes nothing: delete authority is the recorded identity, enforced at the boundary."""
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from tests.support.notebook_identity import INSTANCE, on_instance
+    from tests.support.notebook_k8s_fakes import notebook_service
+
+    core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
+    workload = notebook_workload(42, 7, "jupyter").model_copy(update={"cluster_instance": INSTANCE, "strict": False})
+    release = await adapter.release_session_resources(workload)
+    assert core.deletes() == [] and not release.complete
+
+
+async def test_the_notebook_bal_never_deletes_without_a_recorded_cluster(adapter):
+    """Finding 5: recorded UIDs but no recorded cluster instance: absence or presence on whatever cluster the client
+    reaches proves nothing, so nothing is deleted (as the viewer's release)."""
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from tests.support.notebook_identity import on_instance, recorded
+    from tests.support.notebook_k8s_fakes import notebook_service
+
+    core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
+    release = await adapter.release_session_resources(recorded(notebook_workload(42, 7, "jupyter")))
+    assert core.deletes() == [] and release.blocked and not release.complete
+
+
+async def test_the_notebook_terminate_without_a_verified_workload_deletes_nothing(adapter):
+    """Finding 5: a terminate that names neither a verified workload nor its owner (the unverified path) deletes
+    nothing on a managed cluster."""
+    from tests.support.notebook_identity import on_instance
+    from tests.support.notebook_k8s_fakes import notebook_service
+
+    core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
+    await adapter.terminate_session("42", pod_name="bioaf-notebook-42", ran=False)
+    assert core.deletes() == []
+
+
+async def test_containment_never_changes_a_service_without_its_recorded_identity(adapter):
+    """Finding 5: containment's only change (a public Service made ClusterIP) needs the recorded cluster and the
+    Service's recorded UID; a label-only workload changes nothing."""
+    from unittest.mock import MagicMock
+
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from tests.support.notebook_identity import INSTANCE, on_instance
+    from tests.support.notebook_k8s_fakes import notebook_service
+
+    svc = notebook_service(42)
+    svc.spec.type = "LoadBalancer"
+    core = FakeCore(pods=[notebook_pod(42, 7)], services=[svc])
+    core.replace_namespaced_service = MagicMock()
+    adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
+    workload = notebook_workload(42, 7, "jupyter").model_copy(update={"cluster_instance": INSTANCE, "strict": False})
+    observed = await adapter.inspect_exposure(workload, apply=True)
+    core.replace_namespaced_service.assert_not_called()
+    assert observed.contained is False
+
+
+async def test_a_secret_from_a_launch_whose_reply_was_lost_is_adopted_in_its_window_then_released(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory
+):
+    """Finding 2: the launch's reply was lost after its Pod, Service and access Secret were created. Inside the
+    launch window the shared adoption records the Secret's UID with the Pod's (never the labels alone at delete
+    time), and the release deletes it under that UID."""
+    from tests.support.notebook_k8s_fakes import notebook_service
+    from tests.test_notebook_lifecycle_state import _k8s, _pass, _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session,
+        admin_user,
+        status="failed",
+        metadata={"lifecycle": _window_lifecycle(cleanup={"state": "pending"})},
+        unbound=True,
+    )
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id, uid="late-pod")], services=[notebook_service(ns.id)])
+    core.delete_is_immediate = True
+    name = f"bioaf-notebook-access-{ns.id}"
+    core.secrets[name] = _session_secret(ns, name, "late-secret")
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    await _pass(factory, adapter, monkeypatch, datetime.now(timezone.utc))
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert lifecycle["access_secret_uid"] == "late-secret"
+    assert name not in core.secrets
+    assert ("delete", name, "late-secret") in core.secret_calls

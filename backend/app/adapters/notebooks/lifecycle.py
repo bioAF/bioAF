@@ -97,25 +97,39 @@ def service_document_belongs(doc: dict, w: NotebookWorkload) -> bool:
     return _service_identity_ok(labels, selector, w)
 
 
-def secret_is_owned(secret, w: NotebookWorkload) -> bool:
-    """The per-session Secret rule (access and key Secrets) for a Secret already read (lost-create adoption)."""
-    return _secret_belongs(secret, w)
+def secret_is_owned(secret, w: NotebookWorkload, secret_uid: str | None = None) -> bool:
+    """The per-session Secret rule (access and key Secrets) for a Secret already read (lost-create adoption, owner
+    attachment, identity reads): ``secret_uid`` is the one recorded for that Secret, if any."""
+    return _secret_belongs(secret, w, secret_uid)
 
 
-def _secret_belongs(secret, w: NotebookWorkload) -> bool:
+def _secret_belongs(secret, w: NotebookWorkload, secret_uid: str | None) -> bool:
     """The per-session Secrets' rule (access and key): the one workload-Secret rule (``key_secret.secret_owned``:
-    bioAF's, the session's labels, owned by nothing but the session's recorded Pod). Their UIDs are not recorded
-    (they are created before the Pod)."""
+    bioAF's, the session's labels, and its recorded UID; without one, owned by nothing but the session's recorded
+    Pod). A strict workload never accepts one proved by its labels alone."""
     from app.adapters.kubernetes.key_secret import secret_owned
 
     return secret_owned(
-        secret, labels_match=lambda labels: _session_labels(labels, w), owner_kind="Pod", owner_uid=w.pod_uid
+        secret,
+        labels_match=lambda labels: _session_labels(labels, w),
+        owner_kind="Pod",
+        owner_uid=w.pod_uid,
+        secret_uid=secret_uid,
+        strict=w.strict,
     )
 
 
 def _labels_only(w: NotebookWorkload) -> NotebookWorkload:
     """``w`` without any recorded UID and not strict: the label rule alone (never an authorization)."""
-    return w.model_copy(update={"pod_uid": None, "service_uid": None, "strict": False})
+    return w.model_copy(
+        update={
+            "pod_uid": None,
+            "service_uid": None,
+            "access_secret_uid": None,
+            "key_secret_uid": None,
+            "strict": False,
+        }
+    )
 
 
 class ReleaseStep:
@@ -285,10 +299,19 @@ def _secret_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseSt
         access_secret_name(w.session_id),
         core.read_namespaced_secret,
         core.delete_namespaced_secret,
-        lambda s: _secret_belongs(s, w),
+        lambda s: _secret_belongs(s, w, w.access_secret_uid),
         w,
         request_timeout,
+        unrecorded=_secret_unrecorded(w, w.access_secret_uid),
     )
+
+
+def _secret_unrecorded(w: NotebookWorkload, recorded_uid: str | None):
+    """A session Secret carrying its labels but neither a recorded UID nor its recorded Pod as owner: not proven,
+    not a conflict either (never deleted; adopted inside a launch window, else left for an operator)."""
+    if recorded_uid:
+        return None
+    return lambda s: _secret_belongs(s, _labels_only(w), None)
 
 
 def _key_secret_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseStep:
@@ -298,14 +321,15 @@ def _key_secret_step(core, w: NotebookWorkload, request_timeout: float) -> Relea
         key_secret_name(w.session_id),
         core.read_namespaced_secret,
         core.delete_namespaced_secret,
-        lambda s: _secret_belongs(s, w),
+        lambda s: _secret_belongs(s, w, w.key_secret_uid),
         w,
         request_timeout,
+        unrecorded=_secret_unrecorded(w, w.key_secret_uid),
     )
 
 
 def release_access_secret(core, w: NotebookWorkload, *, request_timeout: float = REQUEST_TIMEOUT_SECONDS):
-    """Delete the session's Jupyter access Secret, verified by its labels and under its UID.
+    """Delete the session's Jupyter access Secret, verified under its recorded identity and its UID.
 
     Normally deleted with its Pod (owner reference); released here too in case that reference was never
     set (a failed patch, a lost create reply, a failed launch), under the same label rule as the Pod.

@@ -202,6 +202,19 @@ class NotebookExecutionService:
             raise
         except Exception as e:
             from app.adapters.failure_classification import classify_gce_vm_failure
+            from app.adapters.models import LaunchIncomplete
+            from app.services.notebook_lifecycle import launch_identity
+
+            created = launch_identity(e.info) if isinstance(e, LaunchIncomplete) else None
+            refusal = e.__cause__ if isinstance(e, LaunchIncomplete) else None
+            if isinstance(refusal, (ConflictError, NotFoundError, ValidationError)):
+                # A refusal after something was created: what exists is recorded (only where nothing is), then the
+                # refusal is reported as before.
+                await _transition(
+                    session, cs, "failed", expect=("pending",), failure_message=str(refusal), identity_fill=created
+                )
+                await session.commit()
+                raise refusal
 
             reason, msg = classify_gce_vm_failure(str(e))
             logger.error("Headless notebook launch failed for session %s: %s", cs.id, e)
@@ -219,6 +232,8 @@ class NotebookExecutionService:
                 expect=("pending",),
                 failure_reason=reason,
                 failure_message=msg,
+                # A partial launch's created objects are recorded (only where nothing is), whatever else is owed.
+                identity_fill=created,
                 lifecycle={
                     "launch": "unknown",
                     "launch_error": {"reason": reason, "message": msg},
@@ -333,8 +348,10 @@ class NotebookExecutionService:
             ):
                 return None
             if late_launch_open(_lifecycle(cs)):
-                # Its launch window is still open: the late-launch watch keeps looking for its Pod.
+                # Its launch window is still open: the late-launch watch keeps looking for its Pod, and what the
+                # launch already created (its key Secret) is identified now, so it is released under its UID.
                 await _cleanup(session, cs, "pending", save_outputs=True)
+                await _adopt_and_hold(session, cs, adapter)
             else:
                 # No Pod, and none can still appear: what the launch did create (its key Secret) is released
                 # through the shared release, which alone records the cleanup complete. Nothing ran: no save.
@@ -384,6 +401,10 @@ class NotebookExecutionService:
                 # through the shared release, which alone records the cleanup complete. Nothing ran: no save.
                 await _cleanup(session, cs, "pending", save_outputs=False)
                 await NotebookExecutionService._terminate(session, cs, ran=False)
+            else:
+                # Inside the window: what the launch already created (its key Secret) is identified and recorded
+                # (the shared adoption), so it is released under its UID once the window closes.
+                await _adopt_and_hold(session, cs, adapter)
             return
         verifiable = pod_state == "owned" and bool(name) and bool(uid or lifecycle.get("pod_uid"))
         if not verifiable or status.status == ServiceState.UNKNOWN:
@@ -691,6 +712,7 @@ async def _transition(
     failure_message: str | None = None,
     lifecycle: dict | None = None,
     owe_save: bool = False,
+    identity_fill: dict | None = None,
 ) -> bool:
     """Every status change of a headless run: one conditional statement (``transition_in``) that applies only
     while the stored run is still in ``expect`` under the same workload reference. Its work commits (claims,
@@ -713,6 +735,7 @@ async def _transition(
         stopped_at=_now() if status in _TERMINAL else None,
         lifecycle=lifecycle,
         owe_save=owe_save,
+        identity_fill=identity_fill,
         **fields,
     )
     await session.refresh(cs)
@@ -779,7 +802,10 @@ async def _record_launch_reply(session: AsyncSession, cs: ComputeSession, result
 
     status = "failed" if result.status == ServiceState.ERROR else "running"
     names = {k: v for k, v in {"pod_name": result.pod_name, "namespace": result.namespace}.items() if v is not None}
-    fill = {k: v for k, v in {"cluster_instance": result.cluster_instance, "pod_uid": result.pod_uid}.items() if v}
+    from app.services.notebook_lifecycle import launch_identity
+
+    # The one launch identity (the instance and every object's UID, its key Secret's included).
+    fill = {k: v for k, v in launch_identity(result).items() if v}
     lifecycle = "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
     params: dict = {
         "id": cs.id,
@@ -877,7 +903,9 @@ def _workload(cs: ComputeSession):
     """The run's identity for the adapter's ownership checks (its labels, organization and recorded Pod UID)."""
     from app.adapters.models import NotebookWorkload
 
-    pod_uid = _lifecycle(cs).get("pod_uid")
+    from app.services.notebook_lifecycle import recorded_uids
+
+    uids = {k: v if isinstance(v, str) else None for k, v in recorded_uids(_lifecycle(cs)).items()}
     return NotebookWorkload(
         session_id=cs.id,
         user_id=cs.user_id,
@@ -886,8 +914,8 @@ def _workload(cs: ComputeSession):
         pod_name=cs.compute_job_ref or "",
         service_name="",
         organization_id=cs.organization_id,
-        pod_uid=pod_uid if isinstance(pod_uid, str) else None,
         cluster_instance=_lifecycle(cs).get("cluster_instance"),
+        **uids,
     )
 
 

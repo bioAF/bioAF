@@ -122,7 +122,7 @@ class TestNotebookConnectionCommand:
 # ---------------------------------------------------------------------------
 
 import base64  # noqa: E402
-from unittest.mock import MagicMock, patch  # noqa: E402
+from unittest.mock import AsyncMock, MagicMock, patch  # noqa: E402
 
 # A throwaway self-signed PEM is enough; `_build_out_of_cluster_client`
 # only writes it to a temp file and hands the path to the client config.
@@ -312,29 +312,42 @@ class TestHeadlessTerminateSkipsService:
         monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: storage)
         return core
 
-    @pytest.mark.asyncio
-    async def test_headless_terminate_does_not_delete_service(self, adapter, monkeypatch):
-        core = self._patch(monkeypatch, adapter)
+    @staticmethod
+    async def _terminate(adapter, monkeypatch, session_id: int, session_type: str):
+        """Terminate a verified workload (its recorded cluster and UIDs): only that is ever released."""
+        from app.adapters.notebooks.kubernetes import notebook_workload
+        from tests.support.notebook_identity import INSTANCE, on_instance, recorded
+        from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
+
+        core = FakeCore(
+            pods=[notebook_pod(session_id, 7, session_type)],
+            services=[] if session_type == "headless" else [notebook_service(session_id)],
+        )
+        core.delete_is_immediate = True
+        monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
+        monkeypatch.setattr(adapter, "_get_api_client_async", AsyncMock())
+        on_instance(adapter)
+        workload = recorded(
+            notebook_workload(session_id, 7, session_type),
+            service_uid=None if session_type == "headless" else "svc-uid-1",
+        ).model_copy(update={"cluster_instance": INSTANCE})
         await adapter._k8s_terminate_session(
-            session_id=26,
-            pod_name="bioaf-notebook-26",
-            namespace="ns",
+            session_id=session_id,
+            pod_name=f"bioaf-notebook-{session_id}",
             gcs_home_prefix="",
             working_bucket="",
-            session_type="headless",
+            session_type=session_type,
+            ran=False,
+            workload=workload,
         )
-        core.delete_namespaced_pod.assert_called_once()
-        core.delete_namespaced_service.assert_not_called()
+        return core
+
+    @pytest.mark.asyncio
+    async def test_headless_terminate_does_not_delete_service(self, adapter, monkeypatch):
+        core = await self._terminate(adapter, monkeypatch, 26, "headless")
+        assert [d[1] for d in core.deletes()] == ["pod"]
 
     @pytest.mark.asyncio
     async def test_interactive_terminate_still_deletes_service(self, adapter, monkeypatch):
-        core = self._patch(monkeypatch, adapter)
-        await adapter._k8s_terminate_session(
-            session_id=27,
-            pod_name="bioaf-notebook-27",
-            namespace="ns",
-            gcs_home_prefix="",
-            working_bucket="",
-            session_type="jupyter",
-        )
-        core.delete_namespaced_service.assert_called_once()
+        core = await self._terminate(adapter, monkeypatch, 27, "jupyter")
+        assert sorted(d[1] for d in core.deletes()) == ["pod", "service"]

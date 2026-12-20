@@ -134,9 +134,9 @@ def viewer_service_document_owned(document: dict, workload: ViewerWorkload) -> b
 
 
 def viewer_secret_owned(secret, workload: ViewerWorkload) -> bool:
-    """The attempt's key Secret under the one workload-Secret rule (``key_secret.secret_owned``): bioAF's, the
-    attempt's labels, and either its recorded UID or (discovery only, no UID recorded) owned by nothing but the
-    attempt's recorded Deployment."""
+    """The attempt's key Secret under the one workload-Secret rule shared with notebooks (``key_secret.secret_owned``):
+    bioAF's, the attempt's labels, and its recorded UID; without one, owned by nothing but the attempt's recorded
+    Deployment (a strict workload never accepts one proved by its labels alone)."""
     from app.adapters.kubernetes.key_secret import secret_owned
 
     return secret_owned(
@@ -145,7 +145,8 @@ def viewer_secret_owned(secret, workload: ViewerWorkload) -> bool:
         owner_kind="Deployment",
         owner_uid=workload.deployment_uid,
         secret_uid=workload.key_secret_uid,
-    ) and _uid_ok(_uid(secret), workload.key_secret_uid, workload)
+        strict=workload.strict,
+    )
 
 
 def viewer_labels(workload: ViewerWorkload) -> dict[str, str]:
@@ -831,10 +832,13 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         the UID recorded for it (``strict``); one carrying the viewer's labels without a recorded UID is
         ``unrecorded`` and never deleted. Label-only verification belongs to discovery (``read_viewer_identity``).
         """
-        workload = workload.model_copy(update={"strict": True})
-        if not workload.cluster_instance:
-            unverified = ResourceRelease(state="blocked", detail="no recorded cluster")
+        from app.adapters.kubernetes.delete_authority import NO_RECORDED_CLUSTER, delete_authority
+
+        authorized = delete_authority(workload)
+        if authorized is None:
+            unverified = ResourceRelease(state="blocked", detail=NO_RECORDED_CLUSTER)
             return ViewerRelease(deployment=unverified, service=unverified, pods=unverified)
+        workload = authorized
         try:
             handle = await self._acquire(workload.cluster_instance, apps=True)
             apps_v1, core_v1 = handle.apps, handle.core

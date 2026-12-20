@@ -97,8 +97,12 @@ async def test_a_pod_creation_error_deletes_nothing(adapter, monkeypatch):
     core.create_namespaced_pod = refuse
     monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
 
-    with pytest.raises(ApiException):
+    from app.adapters.models import LaunchIncomplete
+
+    # The access Secret was created first: the refusal is reported with what exists (its cause kept).
+    with pytest.raises(LaunchIncomplete) as raised:
         await adapter._k8s_launch_session(_spec())
+    assert isinstance(raised.value.__cause__, ApiException)
     assert core.deletes() == []
 
 
