@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -183,7 +183,6 @@ class CellxgeneService:
 
         # Shared hold on the creation gate for the whole create (released when the caller commits): a
         # compute teardown waits for it, and while a teardown has creation closed nothing is created.
-        from sqlalchemy import func
 
         await session.execute(select(func.pg_advisory_xact_lock_shared(_CREATION_LOCK)))
         # The File, share-locked through the create and checked again (File deletion locks it first, then
@@ -281,6 +280,9 @@ class CellxgeneService:
         pub = await CellxgeneService.get_publication(session, org_id, publication_id)
         if not pub:
             return None
+        # The publication-level lock first (``_lock_publications``): a File deletion or teardown deciding on the same
+        # publication's legacy record waits for this Unpublish, never the other way round.
+        await _lock_publications(session, [pub.id])
 
         # One lock order everywhere: the attempt records first, then the publication. Nothing in memory
         # is changed before the records are locked, so no autoflush can take the publication's lock first.
@@ -540,6 +542,19 @@ async def _latest_record(session: AsyncSession, org_id: int, publication_id: int
             .with_for_update()
         )
     ).scalar_one_or_none()
+
+
+# The publication-level lock (``pg_advisory_xact_lock(namespace, publication id)``): every operation that may create
+# a legacy viewer record (Unpublish, File deletion, a compute teardown) takes it first, before it locks or reads any
+# viewer record or publication row to decide, so a legacy record's creation is serialized per publication and every
+# lock after it follows the one order (attempt records, then publications).
+_PUBLICATION_LOCK_NAMESPACE = 0x63786770  # "cxgp"
+
+
+async def _lock_publications(db: AsyncSession, publication_ids) -> None:
+    """Take the publication-level lock for each of ``publication_ids`` (ascending, so callers never cross)."""
+    for publication_id in sorted(set(publication_ids)):
+        await db.execute(select(func.pg_advisory_xact_lock(_PUBLICATION_LOCK_NAMESPACE, publication_id)))
 
 
 async def _legacy_record_for(
@@ -1054,7 +1069,6 @@ async def _creation_closed(session: AsyncSession) -> bool:
 
 async def close_viewer_creation(session_factory) -> None:
     """Wait for every in-flight viewer create to finish, then refuse new ones (compute teardown)."""
-    from sqlalchemy import func
 
     from app.platform.platform_config_service import PlatformConfigService
 
@@ -1202,8 +1216,10 @@ async def _teardown_identity(db: AsyncSession, adapter, found, current_instance:
         if record is None:
             return None, None, "no recorded attempt matches its labels"
     else:
-        # From before attempts were recorded: the one legacy evidence rule (``_legacy_refusal``), then its record
-        # (one is created, committed, when none exists, so the decision below is made under its lock).
+        # From before attempts were recorded: the publication-level lock first (``_lock_publications``), then the one
+        # legacy evidence rule (``_legacy_refusal``), then its record (one is created when none exists, so the
+        # decision below is made under its lock).
+        await _lock_publications(db, [found.publication_id])
         why = await _legacy_refusal(db, found.publication_id, found.organization_id)
         if why:
             return None, None, why
@@ -1279,12 +1295,32 @@ async def retain_viewers_of_deleted_file(session: AsyncSession, file_id: int, or
         .all()
     )
     if pub_ids:
+        # The publication-level lock first (``_lock_publications``), as Unpublish and a teardown take it.
+        await _lock_publications(session, pub_ids)
         await session.execute(
             select(CellxgeneViewerWorkload.id)
             .where(CellxgeneViewerWorkload.publication_id.in_(pub_ids))
             .order_by(CellxgeneViewerWorkload.id)
             .with_for_update()
         )
+        # A publication from before attempts were recorded gets its legacy record now, before any publication row is
+        # locked: attempt records first, then publications, for this caller too.
+        for pub_id, status in (
+            await session.execute(
+                select(CellxgenePublication.id, CellxgenePublication.status).where(CellxgenePublication.id.in_(pub_ids))
+            )
+        ).all():
+            has_record = await session.scalar(
+                select(CellxgeneViewerWorkload.id)
+                .where(
+                    CellxgeneViewerWorkload.publication_id == pub_id,
+                    CellxgeneViewerWorkload.organization_id == org_id,
+                )
+                .limit(1)
+            )
+            if has_record is None and status in ("publishing", "published", "running", "unpublishing", "failed"):
+                # The one concurrency-safe creation: the winning record (another operation may have created it).
+                await _legacy_record_for(session, pub_id, org_id, state="retained")
     pubs = (
         (
             await session.execute(
@@ -1311,10 +1347,6 @@ async def retain_viewers_of_deleted_file(session: AsyncSession, file_id: int, or
             .scalars()
             .all()
         )
-        if not records and pub.status in ("publishing", "published", "running", "unpublishing", "failed"):
-            # The one concurrency-safe creation: the winning record (another operation may have created it).
-            legacy = await _legacy_record_for(session, pub.id, org_id, state="retained")
-            records = [legacy] if legacy is not None else []
         for record in records:
             record.publication_deleted_at = now
             if record.state in ("creating", "observing", "serving"):

@@ -1504,3 +1504,71 @@ async def test_an_inconclusive_teardown_verification_never_lets_a_later_service_
     assert ("service", name) in cluster.objects, "the replacement Service was deleted"
     assert cluster.objects[("service", name)].metadata.uid == "replacement"
     assert all(r.service_uid != "replacement" for r in await _records(world))
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_unpublish_and_file_deletion_at_once_never_deadlock(session, world):
+    """Finding 5: an Unpublish has inserted the legacy viewer record (holding it) and goes on to update the
+    publication; meanwhile the File's deletion reaches its own legacy record creation. Both complete operations,
+    their publication updates and the File deletion's row removal included, finish with one record and no deadlock:
+    every caller takes the same publication-level lock before deciding on or creating a legacy record."""
+    import asyncio
+
+    from app.services.file_service import FileService
+
+    cluster = Cluster()
+    _list_services(cluster)
+    pub_id = await _legacy_publication(session, world)
+    _legacy_objects(cluster, pub_id, org=world["org"])
+    inserted, deleting = asyncio.Event(), asyncio.Event()
+    create = svc._legacy_record_for
+
+    async def interleaved(db, publication_id, organization_id, *, state, observation=None):
+        if state == "retained":  # the File deletion: it is about to create the record
+            deleting.set()
+            return await create(db, publication_id, organization_id, state=state, observation=observation)
+        record = await create(db, publication_id, organization_id, state=state, observation=observation)
+        inserted.set()  # the Unpublish holds its uncommitted record; the File deletion runs now
+        try:
+            await asyncio.wait_for(deleting.wait(), timeout=2)
+        except TimeoutError:
+            pass  # the File deletion waits for this Unpublish before it creates anything
+        return record
+
+    errors: list = []
+
+    async def unpublish():
+        try:
+            async with world["factory"]() as db:
+                await CellxgeneService.unpublish_dataset(db, world["org"], pub_id, world["user"])
+                await db.commit()
+        except Exception as exc:  # a deadlock victim
+            errors.append(("unpublish", type(exc).__name__, str(exc)[:200]))
+
+    from tests.support.object_store import recording_store
+
+    store = recording_store()
+    async with world["factory"]() as db:
+        store.put((await db.get(File, world["file"])).storage_uri, b"h5")
+
+    async def delete_file():
+        await inserted.wait()
+        try:
+            async with world["factory"]() as db:
+                with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+                    await FileService.delete_file_record(db, world["file"], world["org"], world["user"])
+                await db.commit()
+        except Exception as exc:
+            errors.append(("file deletion", type(exc).__name__, str(exc)[:200]))
+
+    with (
+        patch.object(svc, "_legacy_record_for", interleaved),
+        patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)),
+    ):
+        await asyncio.wait_for(asyncio.gather(unpublish(), delete_file()), timeout=60)
+    assert errors == []
+    records = await _records(world)
+    assert len(records) == 1 and records[0].attempt == svc.LEGACY_ATTEMPT
+    assert records[0].publication_deleted_at is not None
+    async with world["factory"]() as db:
+        assert await db.get(CellxgenePublication, pub_id) is None
