@@ -847,11 +847,13 @@ class ViewerWorkload(BaseModel):
     service_name: str
     deployment_uid: str | None = None
     service_uid: str | None = None
+    key_secret_uid: str | None = None
     cluster_instance: str | None = None
     # The dataset object version the viewer stages (pinned), recorded at publish.
     dataset_version: str | None = None
-    # Its identity was verified and recorded (a legacy viewer bound before its release): an object without the
-    # recorded UID is a replacement, never this viewer's.
+    # Delete authority: only an object whose UID is recorded is this viewer's (every release). An object under its
+    # names that carries its labels but no recorded UID is ``unrecorded``, never deleted. Discovery (adoption after a
+    # lost create reply, recovery) reads with ``strict`` False and records UIDs before anything acts on them.
     strict: bool = False
 
 
@@ -895,6 +897,11 @@ class ViewerRelease(BaseModel):
     def failed(self) -> bool:
         return any(r.state == "failed" for r in self._all())
 
+    @property
+    def unrecorded(self) -> bool:
+        """Something under the viewer's names carries its labels but no recorded UID: never deleted."""
+        return any(r.state == "unrecorded" for r in self._all())
+
     def summary(self) -> dict:
         return {k: getattr(self, k).state for k in ("deployment", "service", "pods", "key_secret")}
 
@@ -909,6 +916,25 @@ class ViewerService(BaseModel):
     attempt: str | None = None
     organization_id: int | None = None
     selector: dict = Field(default_factory=dict)
+    # The provider's own Service rule: it selects exactly its publication's viewer (normalized for the service).
+    selects_viewer: bool = False
+
+
+class ViewerObjectRead(BaseModel):
+    """One viewer resource as read for identity discovery: ``owned`` (it carries the viewer's complete identity;
+    ``uid`` is its UID), ``absent``, ``foreign`` (something else under the name) or ``unknown`` (unreadable now)."""
+
+    state: str
+    uid: str | None = None
+
+
+class ViewerIdentityRead(BaseModel):
+    """Each viewer resource read once, on ``cluster_instance`` (the verified cluster the reads came from)."""
+
+    cluster_instance: str | None = None
+    deployment: ViewerObjectRead
+    service: ViewerObjectRead
+    key_secret: ViewerObjectRead
 
 
 class ViewerInventory(BaseModel):
@@ -927,6 +953,7 @@ class CellxgeneInstance(BaseModel):
     # The verified create result: the UIDs the API server returned and the cluster instance they are on.
     deployment_uid: str | None = None
     service_uid: str | None = None
+    key_secret_uid: str | None = None
     cluster_instance: str | None = None
     provider_details: dict = Field(default_factory=dict)
 

@@ -23,6 +23,7 @@ from app.adapters.models import (
     ConnectionDescription,
     ConnectionTarget,
     CellxgeneInstance,
+    ViewerIdentityRead,
     ViewerObservation,
     ViewerRelease,
     ViewerInventory,
@@ -1222,6 +1223,11 @@ class CellxgeneProvider(ABC):
 
     async def observe_viewer(self, workload: ViewerWorkload) -> ViewerObservation:
         """One read of a recorded viewer (step 10). Backends without viewers on a cluster do not support it."""
+        raise NotImplementedError
+
+    async def read_viewer_identity(self, workload: ViewerWorkload) -> ViewerIdentityRead:
+        """Each viewer resource read once for identity discovery (owned with its UID, absent, foreign, unknown) on
+        the recorded cluster. Backends without viewers on a cluster do not support it."""
         raise NotImplementedError
 
     async def release_viewer(self, workload: ViewerWorkload, *, service_only: bool = False) -> ViewerRelease:

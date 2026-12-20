@@ -27,6 +27,8 @@ from app.adapters.kubernetes.service_account import (
     retire_runner_edit_binding,
 )
 from app.adapters.models import (
+    ViewerIdentityRead,
+    ViewerObjectRead,
     CellxgeneInstance,
     ResourceRelease,
     ServiceState,
@@ -140,7 +142,7 @@ def viewer_secret_owned(secret, workload: ViewerWorkload) -> bool:
         labels_match=lambda labels: _labels_owned(labels, workload),
         owner_kind="Deployment",
         owner_uid=workload.deployment_uid,
-    )
+    ) and _uid_ok(_uid(secret), workload.key_secret_uid, workload)
 
 
 def viewer_labels(workload: ViewerWorkload) -> dict[str, str]:
@@ -300,6 +302,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         if not workload.cluster_instance:
             # Every later observation and release is verified against the recorded target; none is recorded.
             raise ViewerClusterChangedError("The viewer's cluster was not recorded; nothing was created.")
+        # The creator discovers its own objects by their labels (a lost create reply is adopted); the UIDs it
+        # reports are recorded before anything acts on them.
+        workload = workload.model_copy(update={"strict": False})
         # One acquisition for the whole deploy: namespace setup, the key Secret, the Deployment and the
         # Service are created through clients for one cluster, verified against the recorded instance, and
         # the instance reported is that cluster's (never read again after the creates).
@@ -336,6 +341,16 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         has_gcs_key = (
             await self._ensure_gcp_secret(namespace, handle.core, current, workload) if current is not None else False
         )
+        key_secret_uid = None
+        if has_gcs_key:
+            # The key Secret's UID, recorded with the others so its release is under its own identity.
+            try:
+                staged = await k8s_call(
+                    handle.core.read_namespaced_secret, name=viewer_key_secret_name(workload), namespace=namespace
+                )
+                key_secret_uid = _uid(staged) if viewer_secret_owned(staged, workload) else None
+            except Exception:
+                key_secret_uid = None  # identified before its release, inside the creation window
 
         name = workload.deployment_name
         labels = viewer_labels(workload)
@@ -509,6 +524,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             access_url=None,
             deployment_uid=_uid(created),
             service_uid=_uid(created_service),
+            key_secret_uid=key_secret_uid,
             cluster_instance=instance,
             provider_details={
                 "pod_name": name,
@@ -733,9 +749,51 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                     attempt=labels.get("bioaf.io/attempt"),
                     organization_id=_int(labels.get("bioaf.io/organization")),
                     selector=dict(getattr(svc.spec, "selector", None) or {}),
+                    selects_viewer=_int(labels.get("bioaf.io/publication")) is not None
+                    and dict(getattr(svc.spec, "selector", None) or {})
+                    == viewer_selector(viewer_workload(int(labels["bioaf.io/publication"]))),
                 )
             )
         return ViewerInventory(cluster_instance=handle.instance, services=found)
+
+    async def read_viewer_identity(self, workload: ViewerWorkload) -> ViewerIdentityRead:
+        """Each viewer resource read once on the recorded cluster (``workload.cluster_instance``), for identity
+        discovery: ``owned`` when it carries the viewer's complete identity under the viewer rules with recorded UIDs
+        still checked (``viewer_deployment_owned``, ``viewer_service_owned``, ``viewer_secret_owned``, the Secret
+        against the Deployment found), ``absent``, ``foreign`` or ``unknown``. Nothing is changed."""
+        unknown = ViewerObjectRead(state="unknown")
+        if not workload.cluster_instance:
+            return ViewerIdentityRead(deployment=unknown, service=unknown, key_secret=unknown)
+        try:
+            handle = await self._acquire(workload.cluster_instance, apps=True)
+        except Exception:
+            return ViewerIdentityRead(deployment=unknown, service=unknown, key_secret=unknown)
+        discovery = workload.model_copy(update={"strict": False})
+
+        async def one(read, name, rule, w) -> tuple[ViewerObjectRead, object]:
+            try:
+                obj = await k8s_call(read, name=name, namespace=w.namespace)
+            except ApiException as exc:
+                return ViewerObjectRead(state="absent" if exc.status == 404 else "unknown"), None
+            except Exception:
+                return ViewerObjectRead(state="unknown"), None
+            if not rule(obj, w):
+                return ViewerObjectRead(state="foreign"), None
+            return ViewerObjectRead(state="owned", uid=_uid(obj)), obj
+
+        deployment, _ = await one(
+            handle.apps.read_namespaced_deployment, discovery.deployment_name, viewer_deployment_owned, discovery
+        )
+        service, _ = await one(
+            handle.core.read_namespaced_service, discovery.service_name, viewer_service_owned, discovery
+        )
+        with_deployment = discovery.model_copy(update={"deployment_uid": deployment.uid or discovery.deployment_uid})
+        key, _ = await one(
+            handle.core.read_namespaced_secret, viewer_key_secret_name(discovery), viewer_secret_owned, with_deployment
+        )
+        return ViewerIdentityRead(
+            cluster_instance=handle.instance, deployment=deployment, service=service, key_secret=key
+        )
 
     async def release_viewer(self, workload: ViewerWorkload, *, service_only: bool = False) -> ViewerRelease:
         """Delete the viewer's owned Deployment (with its Pods), Service and key Secret, each independently, and
@@ -764,7 +822,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             core_v1.delete_namespaced_service,
             workload.service_name,
             workload,
-            owned=lambda obj: viewer_service_owned(obj, workload),
+            rule=viewer_service_owned,
         )
         if service_only:
             return ViewerRelease(deployment=ResourceRelease(state="absent"), service=service)
@@ -774,7 +832,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             workload.deployment_name,
             workload,
             propagation="Foreground",
-            owned=lambda obj: viewer_deployment_owned(obj, workload),
+            rule=viewer_deployment_owned,
         )
         pods = await self._pods_gone(core_v1, workload)
         key = await self._release_one(
@@ -782,14 +840,15 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             core_v1.delete_namespaced_secret,
             viewer_key_secret_name(workload),
             workload,
-            owned=lambda obj: viewer_secret_owned(obj, workload),
+            rule=viewer_secret_owned,
         )
         return ViewerRelease(deployment=deployment, service=service, pods=pods, key_secret=key)
 
     @staticmethod
-    async def _release_one(read, delete, name, workload, *, owned, propagation: str | None = None) -> ResourceRelease:
-        """Delete one object of the viewer: read, verified (``owned``, default the viewer ownership rule), then
-        deleted under the UID and version read, and confirmed."""
+    async def _release_one(read, delete, name, workload, *, rule, propagation: str | None = None) -> ResourceRelease:
+        """Delete one object of the viewer: read, verified under its rule (``rule(obj, workload)``: with a strict
+        workload, only under the UID recorded for it), then deleted under the UID and version read, and confirmed.
+        An object that carries the viewer's identity but no recorded UID is ``unrecorded``: never deleted."""
         try:
             obj = await k8s_call(read, name=name, namespace=workload.namespace)
         except ApiException as exc:
@@ -798,7 +857,14 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             return ResourceRelease(state="failed", detail=f"read: HTTP {exc.status}")
         except Exception as exc:
             return ResourceRelease(state="failed", detail=f"read: {type(exc).__name__}")
-        if not owned(obj):
+        if not rule(obj, workload):
+            if workload.strict and rule(obj, workload.model_copy(update={"strict": False})):
+                logger.warning(
+                    "cellxgene %s carries publication %s's labels but no recorded UID; not deleting it",
+                    name,
+                    workload.publication_id,
+                )
+                return ResourceRelease(state="unrecorded", detail="its UID was never recorded")
             logger.warning(
                 "cellxgene %s does not carry publication %s's identity; not deleting it", name, workload.publication_id
             )

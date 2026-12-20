@@ -47,6 +47,23 @@ class FakeViewers:
     # Publications whose pre-upgrade (legacy) viewer Service exists on the cluster, as the inventory lists it.
     legacy_services: tuple = ()
 
+    async def read_viewer_identity(self, workload):
+        """The provider's identity read: a declared legacy viewer's Deployment and Service are found (owned)."""
+        from app.adapters.models import ViewerIdentityRead, ViewerObjectRead
+
+        absent = ViewerObjectRead(state="absent")
+        if workload.attempt is None and workload.publication_id in self.legacy_services:
+            pid = workload.publication_id
+            return ViewerIdentityRead(
+                cluster_instance=workload.cluster_instance,
+                deployment=ViewerObjectRead(state="owned", uid=f"legacy-dep-{pid}"),
+                service=ViewerObjectRead(state="owned", uid=f"legacy-svc-{pid}"),
+                key_secret=absent,
+            )
+        return ViewerIdentityRead(
+            cluster_instance=workload.cluster_instance, deployment=absent, service=absent, key_secret=absent
+        )
+
     async def list_viewer_services(self, *, expected_instance=None):
         from app.adapters.models import ViewerInventory, ViewerService
 
@@ -57,6 +74,7 @@ class FakeViewers:
                 service_type="LoadBalancer",
                 publication_id=pid,
                 selector={"app": f"cellxgene-{pid}"},
+                selects_viewer=True,
             )
             for pid in self.legacy_services
         ]

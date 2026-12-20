@@ -151,6 +151,7 @@ async def test_a_later_teardown_covers_the_retained_viewers_service(session, adm
             attempt="a1",
             organization_id=admin_user.organization_id,
             selector={"app": f"cellxgene-{pub_id}"},
+            selects_viewer=True,
         )
     ]
     factory = async_sessionmaker(db_engine, expire_on_commit=False)

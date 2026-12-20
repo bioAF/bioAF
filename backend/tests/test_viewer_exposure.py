@@ -540,6 +540,11 @@ async def test_legacy_unpublish_never_deletes_a_deployment_that_is_not_the_legac
     for minutes in (0, 10):
         await _pass(world, cluster, minutes=minutes)
     assert ("deployment", f"cellxgene-{pub_id}") in cluster.objects
+    # Review of 7cb40c8d (finding 3): each resource on its own. The verified public Service is removed; the
+    # foreign Deployment is kept and the record is left for an operator.
+    assert ("service", f"cellxgene-{pub_id}") not in cluster.objects
+    [record] = await _records(world)
+    assert record.state == "retained"
 
 
 @pytest.mark.asyncio
@@ -607,20 +612,20 @@ async def test_an_interrupted_create_in_key_mode_is_still_fully_released(session
 
 @pytest.mark.asyncio
 async def test_a_transient_legacy_verification_failure_is_retried(session, world):
-    """Finding 3: the inventory read times out once. That is uncertainty, not a conflict: the attempt stays under
+    """Finding 3: the identity read times out once. That is uncertainty, not a conflict: the attempt stays under
     cleanup and the next pass verifies and releases the viewer."""
     cluster = Cluster()
     _list_services(cluster)
-    real_list = cluster.core.list_namespaced_service.side_effect
+    real_read = cluster.core.read_namespaced_service.side_effect
     calls: list = []
 
-    def flaky(namespace, label_selector=None):
+    def flaky(name, namespace):
         calls.append(1)
         if len(calls) == 1:
-            raise TimeoutError("the inventory read timed out")
-        return real_list(namespace, label_selector)
+            raise TimeoutError("the identity read timed out")
+        return real_read(name, namespace)
 
-    cluster.core.list_namespaced_service.side_effect = flaky
+    cluster.core.read_namespaced_service.side_effect = flaky
     pub_id = await _legacy_publication(session, world)
     _legacy_objects(cluster, pub_id)
     with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
@@ -691,3 +696,128 @@ async def test_a_teardown_proceeds_once_recovery_proved_every_create_landed(sess
         )
         await svc.reopen_viewer_creation(world["factory"])
     assert not [k for k in cluster.objects if k[0] == "service"]
+
+
+# -- review of 7cb40c8d: one durable ownership decision per resource, used by every delete ----------------
+
+
+@pytest.mark.asyncio
+async def test_a_slower_worker_never_overwrites_a_recorded_identity_or_deletes_a_replacement(session, world):
+    """Finding 1: a worker died during the Service create (the Deployment's UID unrecorded). A slower worker read
+    the record then; meanwhile an Unpublish recorded and released the original Deployment and a replacement took
+    the name. The slower worker's adoption is a conditional write against the snapshot it read: it loses,
+    revalidates against the winning record, and deletes nothing that is not the recorded Deployment."""
+    from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
+    from kubernetes.client import V1Deployment, V1DeploymentStatus, V1ObjectMeta
+
+    cluster = Cluster()
+    landing: list = []
+
+    def dying_create(namespace, body):
+        landing.append((namespace, body))
+        raise _CreatorDied()
+
+    cluster.core.create_namespaced_service.side_effect = dying_create
+    with pytest.raises(_CreatorDied):
+        await _publish(session, world, cluster)
+    await session.rollback()
+    [record] = await _records(world)
+    name = record.deployment_name
+    original = cluster.objects[("deployment", name)].metadata.uid
+    async with world["factory"]() as slow:
+        stale = await slow.get(CellxgeneViewerWorkload, record.id)  # read before the identity was recorded
+        assert stale.deployment_uid is None
+        with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+            await CellxgeneService.unpublish_dataset(session, world["org"], record.publication_id, world["user"])
+            await session.commit()
+        assert ("deployment", name) not in cluster.objects
+        labels = {
+            "bioaf.io/managed": "true",
+            "bioaf.io/publication": str(record.publication_id),
+            "bioaf.io/attempt": record.attempt,
+            "bioaf.io/organization": str(world["org"]),
+        }
+        cluster.objects[("deployment", name)] = V1Deployment(
+            metadata=V1ObjectMeta(name=name, uid="replacement", labels=labels),
+            status=V1DeploymentStatus(ready_replicas=1),
+        )
+        await svc._release_verified(slow, _adapter(cluster), stale)
+        await slow.commit()
+    assert cluster.objects[("deployment", name)].metadata.uid == "replacement"
+    [record] = await _records(world)
+    assert record.deployment_uid == original
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_viewer_that_had_only_a_service_never_adopts_a_later_deployment(session, world):
+    """Finding 2: only the legacy Service existed; it was verified, recorded and released. A Deployment that later
+    appears under the name is never adopted by a repeated Unpublish (a legacy viewer is discovered once, when it
+    is bound) and is not deleted."""
+    from kubernetes.client import V1Deployment, V1DeploymentStatus, V1ObjectMeta
+
+    cluster = Cluster()
+    _list_services(cluster)
+    pub_id = await _legacy_publication(session, world)
+    _legacy_objects(cluster, pub_id, deployment=False)
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    assert not cluster.objects
+    name = f"cellxgene-{pub_id}"
+    cluster.objects[("deployment", name)] = V1Deployment(
+        metadata=V1ObjectMeta(
+            name=name, uid="later", labels={"bioaf.io/managed": "true", "bioaf.io/publication": str(pub_id)}
+        ),
+        status=V1DeploymentStatus(ready_replicas=1),
+    )
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    await _pass(world, cluster, minutes=0)
+    assert cluster.objects[("deployment", name)].metadata.uid == "later"
+    [record] = await _records(world)
+    assert record.deployment_uid is None
+
+
+@pytest.mark.asyncio
+async def test_a_service_is_deleted_only_under_its_persisted_identity_and_never_its_replacement(session, world):
+    """Finding 2: a viewer whose UIDs were never recorded (lost replies) and whose Deployment is gone. A transient
+    Service read deletes nothing; the next pass records the Service's UID, then deletes exactly it; a Service that
+    later takes the name is never deleted."""
+    from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
+
+    cluster = Cluster()
+    pub_id = await _publish(session, world, cluster)
+    name = f"cellxgene-{pub_id}"
+    cluster.objects.pop(("deployment", name))
+    async with world["factory"]() as db:
+        record = (await db.execute(__import__("sqlalchemy").select(CellxgeneViewerWorkload))).scalars().one()
+        record.deployment_uid = record.service_uid = None
+        record.state, record.cleanup_cause = "releasing", "failed_launch"
+        until = (datetime.now(timezone.utc) + timedelta(minutes=60)).isoformat()
+        record.observation = {"late_create_until": until}
+        await db.commit()
+    real_read = cluster.core.read_namespaced_service.side_effect
+    reads: list = []
+
+    def flaky(name, namespace):
+        reads.append(1)
+        if len(reads) == 1:
+            raise TimeoutError("the Service read timed out")
+        return real_read(name, namespace)
+
+    cluster.core.read_namespaced_service.side_effect = flaky
+    import copy
+
+    template = copy.deepcopy(cluster.objects[("service", name)])
+    original = template.metadata.uid
+    await _pass(world, cluster, minutes=0)
+    assert ("service", name) in cluster.objects  # nothing deleted without a persisted identity
+    await _pass(world, cluster, minutes=1)
+    [record] = await _records(world)
+    assert record.service_uid == original and ("service", name) not in cluster.objects
+    replacement = copy.deepcopy(template)
+    replacement.metadata.uid = "replacement"
+    cluster.objects[("service", name)] = replacement
+    await _pass(world, cluster, minutes=2)
+    assert cluster.objects[("service", name)].metadata.uid == "replacement"

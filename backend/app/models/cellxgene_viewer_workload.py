@@ -41,6 +41,7 @@ class CellxgeneViewerWorkload(Base):
     service_name: Mapped[str] = mapped_column(String(255), nullable=False)
     deployment_uid: Mapped[str | None] = mapped_column(String(64), nullable=True)
     service_uid: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    key_secret_uid: Mapped[str | None] = mapped_column(String(64), nullable=True)
     dataset_version: Mapped[str | None] = mapped_column(String(255), nullable=True)
     startup_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     address_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

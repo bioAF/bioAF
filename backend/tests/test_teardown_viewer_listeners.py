@@ -44,6 +44,8 @@ def _svc(pub, *, attempt=None, kind="LoadBalancer", selector=None, uid=None):
         attempt=attempt,
         organization_id=None,
         selector={"app": f"cellxgene-{pub}"} if selector is None else selector,
+        # As the provider reports it: whether the selector chooses exactly this publication's viewer.
+        selects_viewer=selector is None or selector == {"app": f"cellxgene-{pub}"},
     )
 
 
@@ -602,6 +604,7 @@ async def test_a_noncanonical_service_name_is_refused(session, admin_user, facto
         attempt=None,
         organization_id=None,
         selector={"app": "cellxgene-12"},
+        selects_viewer=True,
     )
     cluster = FakeCluster([[odd], []])
     cluster.workload_cluster_instance = AsyncMock(return_value="instance-a")

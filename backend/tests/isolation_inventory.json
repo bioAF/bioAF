@@ -3782,6 +3782,15 @@
    ],
    "route": "dedicated_schema"
   },
+  "test_migration_163_viewer_key_secret_uid.py": {
+   "category": "schema",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "alembic"
+   ],
+   "route": "dedicated_schema"
+  },
   "test_migrations_apply.py": {
    "category": "schema",
    "evidence": [
