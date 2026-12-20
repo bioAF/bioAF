@@ -43,12 +43,7 @@ class _Viewers:
     async def list_viewer_services(self, *, expected_instance=None):
         from app.adapters.models import ViewerInventory
 
-        # One pass's listing, listed again (unchanged) under the publications' locks before the teardown records it.
-        if getattr(self, "_relist", None) is not None:
-            listing, self._relist = self._relist, None
-        else:
-            listing, self.listing = self.listing, []
-            self._relist = listing if any(s.service_type == "LoadBalancer" for s in listing) else None
+        listing, self.listing = self.listing, []
         return ViewerInventory(cluster_instance=await self.workload_cluster_instance(), services=listing)
 
     async def workload_cluster_instance(self):

@@ -1686,3 +1686,210 @@ async def test_an_unpublish_overlapping_a_teardowns_inventory_never_deletes_a_re
     assert unpublishing, "the Unpublish never overlapped the inventory"
     assert ("service", second_name) in cluster.objects, "the replacement Service was deleted"
     assert cluster.objects[("service", second_name)].metadata.uid == "replacement"
+
+
+# -- review of 0f33f14c ---------------------------------------------------------------------------------------
+
+
+async def _two_legacy_viewers(session, world, cluster):
+    first = await _legacy_publication(session, world)
+    second = await _legacy_publication(session, world)
+    _legacy_objects(cluster, first)
+    _legacy_objects(cluster, second)
+    name = f"cellxgene-{second}"
+    cluster.objects[("service", name)].metadata.uid = "second-svc"
+    cluster.objects[("deployment", name)].metadata.uid = "second-dep"
+    return first, second
+
+
+def _services(cluster):
+    import copy
+
+    return SimpleNamespace(items=[copy.deepcopy(o) for (k, _), o in cluster.objects.items() if k == "service"])
+
+
+@pytest.mark.asyncio
+async def test_an_unpublish_during_the_teardowns_first_inventory_read_never_deletes_a_replacement(session, world):
+    """Finding 1: while the teardown's inventory is being read, the second viewer's Service is replaced and an
+    Unpublish of it starts. Discovery is coordinated before the inventory read: the Unpublish waits, then meets the
+    recorded observation; the replacement is never adopted or deleted."""
+    import asyncio
+
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    cluster = Cluster()
+    _first, second = await _two_legacy_viewers(session, world, cluster)
+    name = f"cellxgene-{second}"
+    unpublishing: list = []
+
+    async def unpublish_second():
+        async with world["factory"]() as db:
+            await CellxgeneService.unpublish_dataset(db, world["org"], second, world["user"])
+            await db.commit()
+
+    loop = asyncio.get_running_loop()
+
+    def list_during_unpublish(namespace, label_selector=None):
+        listed = _services(cluster)
+        if not unpublishing:
+            _replace(cluster, "service", name, "replacement")
+            unpublishing.append(asyncio.run_coroutine_threadsafe(unpublish_second(), loop))
+            __import__("time").sleep(1.0)
+        return listed
+
+    cluster.core.list_namespaced_service.side_effect = list_during_unpublish
+    target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        try:
+            await svc.release_viewer_listeners(
+                world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
+            )
+        except svc.ViewerListenerCleanupIncomplete:
+            pass
+        await asyncio.wait_for(asyncio.wrap_future(unpublishing[0]), timeout=30)
+        await svc.reopen_viewer_creation(world["factory"])
+        await _pass(world, cluster, minutes=0)
+    assert ("service", name) in cluster.objects, "the replacement Service was deleted"
+    assert cluster.objects[("service", name)].metadata.uid == "replacement"
+
+
+@pytest.mark.parametrize("then", ["teardown", "unpublish"])
+@pytest.mark.parametrize("second_read", ["timeout", "another cluster"])
+@pytest.mark.asyncio
+async def test_an_inventory_observation_survives_a_later_failed_inventory_read(session, world, second_read, then):
+    """Finding 1: a later inventory read times out or answers for another cluster. What the teardown already observed
+    stays recorded, so after a replacement takes the second viewer's name neither a retried teardown nor an Unpublish
+    adopts or deletes it."""
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    cluster = Cluster()
+    first, second = await _two_legacy_viewers(session, world, cluster)
+    name = f"cellxgene-{second}"
+    calls: list = []
+    real_read = cluster.core.read_namespaced_service.side_effect
+
+    def list_then_fail(namespace, label_selector=None):
+        calls.append(1)
+        if len(calls) == 2:
+            if second_read == "timeout":
+                raise TimeoutError("the inventory read timed out")
+            raise RuntimeError("another cluster")
+        return _services(cluster)
+
+    def first_verification_times_out(svc_name, namespace):
+        if svc_name == f"cellxgene-{first}" and len(calls) == 1:
+            raise TimeoutError("the Service read timed out")
+        return real_read(svc_name, namespace)
+
+    cluster.core.list_namespaced_service.side_effect = list_then_fail
+    cluster.core.read_namespaced_service.side_effect = first_verification_times_out
+    target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
+    adapter = _adapter(cluster)
+    if second_read == "another cluster":
+        real_list = adapter.list_viewer_services
+
+        async def listing(*, expected_instance=None):
+            inventory = await real_list(expected_instance=expected_instance)
+            return inventory.model_copy(update={"cluster_instance": "another"}) if len(calls) == 2 else inventory
+
+        adapter.list_viewer_services = listing
+        cluster.core.list_namespaced_service.side_effect = lambda namespace, label_selector=None: (
+            calls.append(1),
+            _services(cluster),
+        )[1]
+    with patch.object(svc, "get_cellxgene_adapter", return_value=adapter):
+        try:
+            await svc.release_viewer_listeners(
+                world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
+            )
+        except Exception:  # refused (or, before this fix, the raw inventory error)
+            pass
+        await svc.reopen_viewer_creation(world["factory"])
+    if ("service", name) in cluster.objects:
+        _replace(cluster, "service", name, "replacement")
+    else:
+        from kubernetes.client import V1ObjectMeta, V1Service, V1ServiceSpec
+
+        labels = {"bioaf.io/managed": "true", "bioaf.io/publication": str(second)}
+        cluster.objects[("service", name)] = V1Service(
+            metadata=V1ObjectMeta(name=name, uid="replacement", labels=labels),
+            spec=V1ServiceSpec(selector={"app": name}, type="LoadBalancer"),
+        )
+    cluster.core.list_namespaced_service.side_effect = lambda namespace, label_selector=None: _services(cluster)
+    cluster.core.read_namespaced_service.side_effect = real_read
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        if then == "teardown":
+            try:
+                await svc.release_viewer_listeners(
+                    world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
+                )
+            except svc.ViewerListenerCleanupIncomplete:
+                pass
+            await svc.reopen_viewer_creation(world["factory"])
+        else:
+            await CellxgeneService.unpublish_dataset(session, world["org"], second, world["user"])
+            await session.commit()
+        await _pass(world, cluster, minutes=0)
+    assert ("service", name) in cluster.objects, "the replacement Service was deleted"
+    assert cluster.objects[("service", name)].metadata.uid == "replacement"
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_inventory_and_a_file_deletion_at_once_never_deadlock(session, world):
+    """Finding 2: the teardown's inventory first finds only the second viewer, then both; a File deletion covering
+    both publications runs at once. One lock order (the inventory lock before any publication lock) means both finish
+    without a PostgreSQL deadlock."""
+    import asyncio
+
+    from app.adapters.kubernetes.connection import GkeConnection
+    from app.services.file_service import FileService
+    from tests.support.object_store import recording_store
+
+    cluster = Cluster()
+    first, second = await _two_legacy_viewers(session, world, cluster)
+    store = recording_store()
+    async with world["factory"]() as db:
+        store.put((await db.get(File, world["file"])).storage_uri, b"h5")
+    errors: list = []
+    deleting: list = []
+    loop = asyncio.get_running_loop()
+
+    async def delete_file():
+        try:
+            async with world["factory"]() as db:
+                with patch("app.adapters.registry.get_storage_adapter", return_value=store):
+                    await FileService.delete_file_record(db, world["file"], world["org"], world["user"])
+                await db.commit()
+        except Exception as exc:
+            errors.append(("file deletion", type(exc).__name__, str(exc)[:160]))
+
+    calls: list = []
+
+    def listing(namespace, label_selector=None):
+        calls.append(1)
+        everything = _services(cluster)
+        if len(calls) == 1:
+            # The first read finds only the second viewer (the first's Service lands right after).
+            return SimpleNamespace(items=[o for o in everything.items if o.metadata.name == f"cellxgene-{second}"])
+        if len(calls) == 2:
+            # A File deletion covering both publications starts while this read runs.
+            deleting.append(asyncio.run_coroutine_threadsafe(delete_file(), loop))
+            __import__("time").sleep(1.0)
+        return everything
+
+    cluster.core.list_namespaced_service.side_effect = listing
+    target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        try:
+            await svc.release_viewer_listeners(
+                world["factory"], target_instance=target, deadline_seconds=10, poll_seconds=0
+            )
+        except svc.ViewerListenerCleanupIncomplete:
+            pass
+        except Exception as exc:
+            errors.append(("teardown", type(exc).__name__, str(exc)[:160]))
+        assert deleting, "the File deletion never overlapped the inventory"
+        await asyncio.wait_for(asyncio.wrap_future(deleting[0]), timeout=30)
+        await svc.reopen_viewer_creation(world["factory"])
+    assert [e for e in errors if "deadlock" in e[2]] == [], errors
+    assert errors == [], errors
