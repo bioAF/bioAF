@@ -44,19 +44,10 @@ def mock_k8s_clients():
 
 
 def _verified_session(adapter) -> dict:
-    """A cluster holding session 42's Pod and Service and the workload recorded for them (its cluster instance and
-    UIDs): every Pod command needs that authority (``workload_authority.exec_target``)."""
-    from app.adapters.notebooks.kubernetes import notebook_workload
-    from tests.support.notebook_identity import INSTANCE, on_instance, recorded
-    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
+    """The shared verified-workload fixture (``notebook_identity.verified_session``): its termination arguments."""
+    from tests.support.notebook_identity import verified_session
 
-    core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
-    core.delete_is_immediate = True
-    adapter._get_k8s_core_client = lambda: core
-    on_instance(adapter)
-    workload = recorded(notebook_workload(42, 7, "jupyter")).model_copy(update={"cluster_instance": INSTANCE})
-    return {"workload": workload, "user_id": 7, "session_type": "jupyter", "ran": True}
-
+    return verified_session(adapter)[1]
 
 def _session_spec(session_type="jupyter", session_id=42, user_id=7):
     return {

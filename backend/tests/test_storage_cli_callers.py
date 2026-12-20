@@ -142,15 +142,21 @@ async def test_notebook_stop_captures_every_script_once_as_data(sh, tmp_path, st
     outputs.mkdir()
     (outputs / "o$(touch PWNED).csv").write_text("1")
 
+    from tests.support.notebook_identity import verified_session
+
     adapter = _notebook_adapter()
-    adapter._get_k8s_core_client = MagicMock(return_value=MagicMock())
+    _core, verified = verified_session(adapter)
     storage.list_objects = AsyncMock(return_value=[])
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch("kubernetes.stream.stream", return_value="") as stream,
     ):
         await adapter._k8s_terminate_session(
-            session_id=42, pod_name="p", working_bucket="w", gcs_home_prefix=storage.build_uri("w", "notebooks/7/")
+            session_id=42,
+            pod_name="p",
+            working_bucket="w",
+            gcs_home_prefix=storage.build_uri("w", "notebooks/7/"),
+            **verified,
         )
     sidecar = [
         c.kwargs["command"][2]
@@ -175,13 +181,17 @@ async def test_notebook_stop_captures_every_script_once_as_data(sh, tmp_path, st
 
 @pytest.mark.asyncio
 async def test_notebook_stop_has_no_gsutil_copy_bypass():
+    from tests.support.notebook_identity import verified_session
+
     adapter = _notebook_adapter()
-    adapter._get_k8s_core_client = MagicMock(return_value=MagicMock())
+    _core, verified = verified_session(adapter)
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=GcsStorageProvider()),
         patch("kubernetes.stream.stream", return_value="") as stream,
     ):
-        await adapter._k8s_terminate_session(session_id=42, pod_name="p", working_bucket="w")
+        await adapter._k8s_terminate_session(session_id=42, pod_name="p", working_bucket="w", **verified)
+    # The stop's copies really ran (script capture among them), none through a gsutil copy.
+    assert any(c.kwargs.get("container") == "gcs-sync" for c in stream.call_args_list)
     assert "gsutil cp" not in str(stream.call_args_list)
 
 

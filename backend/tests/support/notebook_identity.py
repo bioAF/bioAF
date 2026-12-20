@@ -33,3 +33,29 @@ def on_instance(provider, instance: str | None = INSTANCE) -> None:
 def recorded(workload, *, pod_uid: str | None = POD_UID, service_uid: str | None = SERVICE_UID):
     """``workload`` carrying the recorded UIDs of the fake cluster's default objects (an action's identity)."""
     return workload.model_copy(update={"pod_uid": pod_uid, "service_uid": service_uid})
+
+
+def verified_session(provider, *, session_id: int = 42, user_id: int = 7, session_type: str = "jupyter", core=None):
+    """The shared verified-workload fixture for a Stop or termination through the real notebook adapter: a cluster
+    (``core``, by default a ``FakeCore`` holding the session's Pod and Service) whose client targets ``INSTANCE``,
+    and the termination arguments carrying the workload recorded for them (its cluster instance and UIDs), which
+    every Pod command and delete needs (``workload_authority``). Returns ``(core, kwargs)``."""
+    import time
+    from unittest.mock import MagicMock
+
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
+
+    if core is None:
+        core = FakeCore(
+            pods=[notebook_pod(session_id, user_id, session_type)], services=[notebook_service(session_id)]
+        )
+        core.delete_is_immediate = True
+    provider._api_client = MagicMock()
+    provider._client_created_at = time.monotonic()
+    provider._get_k8s_core_client = lambda: core
+    on_instance(provider)
+    workload = recorded(notebook_workload(session_id, user_id, session_type)).model_copy(
+        update={"cluster_instance": INSTANCE}
+    )
+    return core, {"workload": workload, "user_id": user_id, "session_type": session_type, "ran": True}
