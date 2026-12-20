@@ -87,12 +87,17 @@ until the Deployment, its Pods and the Service are confirmed gone, and the job r
 that read `failed` keeps that status (as before); the completed cleanup shows on its record (`released`).
 After 50 attempts it becomes `retained` for an operator.
 
-Before every release the viewer's identity is established and recorded: any Deployment or Service UID the
-record lacks (a lost create reply, a worker that stopped during the create) is recovered from the objects
-that carry the viewer's complete identity, so a key Secret owned by that Deployment is released with it.
-When both objects are found, every create has landed and the creation window closes. A read that cannot
-finish (an unreadable cluster or inventory) deletes nothing and is retried; ownership that cannot be proved
-deletes nothing and leaves the record `retained`.
+Each viewer resource (Deployment, Service, key Secret) is deleted only under the UID recorded for it on the
+viewer record (`deployment_uid`, `service_uid`, `key_secret_uid`), and each is decided on its own: a verified
+Service is removed even when the Deployment under the name is not the viewer's (that one is kept, and the
+record is left `retained`). UIDs are recorded only where none is recorded yet, in one conditional write, and
+every worker then uses the recorded identity, so a slower worker never replaces it. Objects are identified
+by their labels only while that is still possible: for an attempt, inside its creation window (a lost create
+reply, a worker that stopped during the create); for a viewer from before attempts, once, when it is first
+bound to its cluster. An object that carries the viewer's labels but whose UID was never recorded is
+`unrecorded`: never deleted (inside the window it is identified on a later pass; after it, the record is
+left `retained`). When the Deployment and Service are both recorded, every create has landed and the creation
+window closes. A read that cannot finish deletes nothing and is retried.
 
 Every adoption, observation and delete applies one ownership rule: managed and publication labels, the
 attempt label (an attempt's own; none at all for a viewer from before attempts), an organization label naming
@@ -203,12 +208,14 @@ configuration with no teardown running, set it to `false` to allow publishing ag
 
 ## Upgrade and rollback
 
-Rollout: deploy the release and run migrations (`162` adds the record table). Publications from
+Rollout: deploy the release and run migrations (`162` adds the record table, `163` the key Secret's UID).
+Publications from
 earlier releases keep running; nothing is backfilled. The first Unpublish or teardown of such a
 publication creates its record and verifies the viewer on the current cluster before releasing it (see
 the legacy rule above); one that cannot be verified is left `retained` for an operator.
 
-Rollback below `162` is refused while any viewer record is not `released`, because an earlier release
+Rolling back `163` only drops the key Secret UID column (an earlier build of this release did not record
+it). Rollback below `162` is refused while any viewer record is not `released`, because an earlier release
 would lose the only reference to a live listener. Unpublish (or remove, as above) the viewers and
 mark their records released first. Rolling back the application never recreates a listener and never
 reopens access that was removed.
