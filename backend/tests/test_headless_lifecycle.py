@@ -2447,3 +2447,132 @@ async def test_a_partial_launch_reply_after_reconciliation_failed_the_run_still_
         row = (await db.execute(__import__("sqlalchemy").select(ComputeSession))).scalars().one()
         assert row.status == "failed"
         assert nes._lifecycle(row)["key_secret_uid"] == "staged-key"
+
+
+# -- review of 1a358662 (finding 1): one recovery decision for every late launch result ------------------------
+
+
+def _starting_pod(session_id, user_id, org_id, *, uid="pod-uid-1"):
+    """The run's Pod as the launch labels it, its notebook container not started yet."""
+    from tests.support.notebook_k8s_fakes import notebook_pod
+
+    return notebook_pod(
+        session_id,
+        user_id,
+        "headless",
+        uid=uid,
+        phase="Pending",
+        ready=False,
+        notebook="waiting",
+        labels={
+            "bioaf.io/session": str(session_id),
+            "bioaf.io/user": str(user_id),
+            "bioaf.io/type": "headless",
+            "bioaf.io/organization": str(org_id),
+        },
+    )
+
+
+async def _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engine, *, reply):
+    """A headless launch whose run reconciliation failed and settled (no Pod found: cleanup ``complete``, no save
+    owed, its window closed) while the create was in flight; the launch then answers with ``reply`` (a complete
+    reply, or a partial one raised as ``LaunchIncomplete``), naming the Pod it created."""
+    from sqlalchemy import update
+
+    from app.adapters.models import LaunchIncomplete, SessionInfo
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    _on_instance(k8s, "instance-a")
+
+    async def launch(spec):
+        sid = spec["session_id"]
+        async with factory() as db:
+            row = await db.get(ComputeSession, sid)
+            past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+            lifecycle = {
+                **nes._lifecycle(row),
+                "launch": "unknown",
+                "late_launch_until": past,
+                "cleanup": {"state": "complete", "save_outputs": False, "updated_at": past},
+            }
+            await db.execute(
+                update(ComputeSession)
+                .where(ComputeSession.id == sid)
+                .values(
+                    status="failed",
+                    failure_message="the launch outcome was never recorded",
+                    provider_metadata={**(row.provider_metadata or {}), "lifecycle": lifecycle},
+                )
+            )
+            await db.commit()
+        info = SessionInfo(
+            session_id=str(sid),
+            status=ServiceState.RUNNING,
+            pod_name=f"bioaf-notebook-{sid}",
+            namespace="bioaf-notebooks",
+            pod_uid="pod-uid-1",
+            cluster_instance="instance-a",
+        )
+        if reply == "partial":
+            raise LaunchIncomplete(info, "the launch did not finish") from RuntimeError("the launch did not finish")
+        return info
+
+    k8s.launch_session = launch
+    await _launch(session, admin_user, monkeypatch, k8s)
+    await session.commit()
+    async with factory() as db:
+        return (await db.execute(__import__("sqlalchemy").select(ComputeSession))).scalars().one()
+
+
+@pytest.mark.parametrize("reply", ["complete", "partial"])
+@pytest.mark.asyncio
+async def test_a_late_launch_result_after_cleanup_completed_saves_then_releases_its_pod(
+    session, admin_user, monkeypatch, k8s, db_engine, reply
+):
+    """A complete or partial launch result naming a Pod arrives after reconciliation settled the run with nothing
+    found. That cleanup was not a confirmed save: the one late-result decision reopens it with the save owed, so the
+    Pod is saved before it is deleted, never left running and never deleted unsaved."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engine, reply=reply)
+    core = FakeCore(pods=[_executed_pod(cs.id, admin_user.id, admin_user.organization_id)])
+    core.delete_is_immediate = True
+    log: list[str] = []
+    for _ in range(3):
+        log += await _reconcile_real(db_engine, k8s, core)
+    deletes = [i for i, line in enumerate(log) if line.startswith("delete")]
+    execs = [i for i, line in enumerate(log) if line.startswith("exec")]
+    assert deletes, log  # never left running
+    assert execs and min(deletes) > max(execs), log  # saved before it is deleted
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        lifecycle = nes._lifecycle(await db.get(ComputeSession, cs.id))
+    assert lifecycle["pod_uid"] == "pod-uid-1"
+    assert lifecycle["cleanup"]["state"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_late_launch_result_for_a_starting_pod_waits_for_it_to_start(
+    session, admin_user, monkeypatch, k8s, db_engine
+):
+    """A complete late reply names a Pod whose notebook has not started. Recovery waits (no command, no save attempt
+    spent, never blocked) and saves and releases it once it has run."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engine, reply="complete")
+    core = FakeCore(pods=[_starting_pod(cs.id, admin_user.id, admin_user.organization_id)])
+    core.delete_is_immediate = True
+    log: list[str] = []
+    for _ in range(nes.MAX_SAVE_ATTEMPTS + 2):
+        log += await _reconcile_real(db_engine, k8s, core)
+    assert log == [], log
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        cleanup = nes._lifecycle(await db.get(ComputeSession, cs.id))["cleanup"]
+    assert cleanup["state"] == "pending" and cleanup.get("save_outputs") is True, cleanup
+    core.pods[f"bioaf-notebook-{cs.id}"] = _executed_pod(cs.id, admin_user.id, admin_user.organization_id)
+    for _ in range(2):
+        log += await _reconcile_real(db_engine, k8s, core)
+    deletes = [i for i, line in enumerate(log) if line.startswith("delete")]
+    execs = [i for i, line in enumerate(log) if line.startswith("exec")]
+    assert deletes and execs and min(deletes) > max(execs), log

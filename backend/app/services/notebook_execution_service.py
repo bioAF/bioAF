@@ -416,8 +416,6 @@ class NotebookExecutionService:
             bound = await _adopt_and_hold(session, cs, adapter)
             if bound is None or not bound.pod_uid:
                 return
-        if status.status == ServiceState.STARTING and not past_deadline:
-            return  # its notebook has not started: nothing to save yet, and nothing is deleted
         # Never released unsaved: the claim decides from the current row (a save is owed unless one was already
         # confirmed). A Pod that never started fails its save; those attempts are bounded, then it is left for
         # an operator.
@@ -511,6 +509,11 @@ class NotebookExecutionService:
                 # Pending; an owed save stays owed (the shared cleanup write keeps it).
                 await _cleanup(session, cs, "pending", save_outputs=True if ran else None)
                 return None
+        if managed and await NotebookExecutionService._still_starting(cs, adapter, ran=ran):
+            # Startup waiting (the one rule for every settling path): a save owed to a Pod whose notebook has not
+            # started is not attempted (no attempt is spent) and nothing is deleted, until it starts or the run
+            # deadline passes.
+            return None
         working_bucket = await NotebookExecutionService._working_bucket(session)
         return await settle(
             session,
@@ -536,6 +539,23 @@ class NotebookExecutionService:
             managed=managed,
             max_save_attempts=MAX_SAVE_ATTEMPTS,
         )
+
+    @staticmethod
+    async def _still_starting(cs: ComputeSession, adapter, *, ran: bool) -> bool:
+        """Whether a save is owed (recorded, or ``ran`` with nothing recorded; a confirmed save is final) to the run's
+        recorded Pod while its notebook has not started, inside the run deadline."""
+        cleanup = _lifecycle(cs).get("cleanup") or {}
+        stored = cleanup.get("save_outputs")
+        owed = stored is True or (stored is None and ran)
+        if not owed or not _lifecycle(cs).get("pod_uid"):
+            return False
+        if _now() - (cs.started_at or _now()) >= HEADLESS_RUN_DEADLINE:
+            return False
+        try:
+            status = await _status(adapter, cs)
+        except Exception:
+            return False
+        return status.status == ServiceState.STARTING and status.pod_state == "owned"
 
     @staticmethod
     async def reconcile_pending(session_factory, *, limit: int = 20) -> int:
@@ -736,6 +756,8 @@ async def _transition(
         lifecycle=lifecycle,
         owe_save=owe_save,
         identity_fill=identity_fill,
+        # A headless run's Pod holds its results: a late launch result naming one owes its save (``record_identity``).
+        identity_owes_pod_work=True,
         **fields,
     )
     await session.refresh(cs)
@@ -806,6 +828,19 @@ async def _record_launch_reply(session: AsyncSession, cs: ComputeSession, result
 
     from app.adapters.session_status import identity_fill_sql, verified_identity
 
+    from app.adapters.session_status import record_identity
+
+    # The one late-result decision first, as for a partial result (``record_identity``): on a run that already ended,
+    # a Pod recorded only now reopens its cleanup with the save owed (unless one was confirmed); on a pending run it
+    # only fills the identity, and the reply below moves it on.
+    await session.flush()
+    await record_identity(
+        session,
+        organization_id=cs.organization_id,
+        session_id=cs.id,
+        identity=launch_identity(result),
+        owes_pod_work=True,
+    )
     # The one launch identity (the instance and every object's UID, its key Secret's included), under the one fill rule.
     fill = verified_identity(launch_identity(result))
     params: dict = {

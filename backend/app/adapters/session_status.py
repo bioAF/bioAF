@@ -75,7 +75,9 @@ IDENTITY_FIELDS = ("cluster_instance", "pod_uid", "service_uid", "access_secret_
 IDENTITY_KEYS = frozenset(IDENTITY_FIELDS)
 # Evidence operators need, kept by every later cleanup write unless that write sets it itself: the work a
 # Pod took with it, and where a home whose restore was never confirmed was saved.
-EVIDENCE_KEYS = ("work_lost", "home_recovery_prefix")
+# ``save_confirmed``: a save of the Pod's work was confirmed (``confirm_save``), as distinct from a cleanup that
+# owed no save (nothing ran, or no Pod existed); a Pod first recorded later owes its save unless this is set.
+EVIDENCE_KEYS = ("work_lost", "home_recovery_prefix", "save_confirmed")
 _KEPT_EVIDENCE = (
     "jsonb_strip_nulls(jsonb_build_object("
     + ", ".join(f"'{key}', provider_metadata #> '{{lifecycle,cleanup,{key}}}'" for key in EVIDENCE_KEYS)
@@ -153,8 +155,8 @@ def _transition_statement(
                 raise ValueError("a confirmed save decides save_outputs itself")
             merged = (
                 f"({merged}) || jsonb_build_object('cleanup', {_KEPT_EVIDENCE} || jsonb_build_object('save_outputs', "
-                "COALESCE(provider_metadata #>> '{lifecycle,cleanup,save_again}', '') = 'true') "
-                "|| CAST(:cleanup AS jsonb))"
+                "COALESCE(provider_metadata #>> '{lifecycle,cleanup,save_again}', '') = 'true', "
+                "'save_confirmed', true) || CAST(:cleanup AS jsonb))"
             )
             params["cleanup"] = json.dumps(lifecycle["cleanup"])
         elif "cleanup" in lifecycle:
@@ -237,28 +239,50 @@ def identity_fill_sql(merged: str, fill: dict, params: dict) -> str:
     return merged
 
 
-async def record_identity(db, *, organization_id: int, session_id: int, identity: dict | None) -> bool:
-    """Record what a launch verifiably created (``identity``: the API server's UIDs and the instance its creates went
-    through), only where nothing is recorded, whatever has moved the record meanwhile (status, reference, a claim, an
-    operator's block). A record is one launch's, so its objects are always its own; a cleanup left complete is
-    reopened (``pending``) when this adds an identity, since what was created now needs releasing, and a block stays
-    for its operator. True if anything was added."""
+ENDED_STATUSES = ("stopped", "failed", "completed")
+
+
+async def record_identity(
+    db, *, organization_id: int, session_id: int, identity: dict | None, owes_pod_work: bool = False
+) -> bool:
+    """The one recovery decision for a launch result that arrives after its record moved on (a complete reply or a
+    partial one alike): record what the launch verifiably created (``identity``: the API server's UIDs and the
+    instance its creates went through), only where nothing is recorded, whatever moved the record (status,
+    reference, a claim, an operator's block). A record is one launch's, so its objects are always its own.
+
+    On an ended record (``ENDED_STATUSES``) what was added needs settling: a cleanup left ``complete`` is reopened
+    (``pending``); a Pod recorded only now owes its save when ``owes_pod_work`` (a headless run's results) unless a
+    save was already confirmed (``cleanup.save_confirmed``: a cleanup completed because no Pod existed is not one);
+    an operator's block stays a block (with the save recorded as owed for whoever unblocks it). Startup waiting is
+    the settling path's (a save never runs in a Pod that has not started). True if anything was added."""
     fill = verified_identity(identity)
     if not fill:
         return False
-    params: dict = {"id": session_id, "org": organization_id}
+    params: dict = {"id": session_id, "org": organization_id, "ended": list(ENDED_STATUSES)}
     merged = identity_fill_sql("COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)", fill, params)
     missing = " OR ".join(f"provider_metadata #>> '{{lifecycle,{key}}}' IS NULL" for key in sorted(fill))
-    reopen = (
-        "CASE WHEN provider_metadata #>> '{lifecycle,cleanup,state}' = 'complete' THEN jsonb_build_object('cleanup', "
-        "(provider_metadata #> '{lifecycle,cleanup}') || jsonb_build_object('state', 'pending', 'updated_at', "
-        "CAST(:now AS text))) ELSE '{}'::jsonb END"
+    cleanup = "COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb)"
+    blocked = "provider_metadata #>> '{lifecycle,cleanup,state}' = 'blocked'"
+    new_pod = "provider_metadata #>> '{lifecycle,pod_uid}' IS NULL" if fill.get("pod_uid") else "false"
+    owes = (
+        f"({new_pod}) AND COALESCE(provider_metadata #>> '{{lifecycle,cleanup,save_confirmed}}', '') <> 'true'"
+        if owes_pod_work
+        else "false"
+    )
+    reopened = (
+        f"CASE WHEN status = ANY(:ended) AND (({new_pod}) "
+        "OR provider_metadata #>> '{lifecycle,cleanup,state}' = 'complete') "
+        f"THEN jsonb_build_object('cleanup', {cleanup} "
+        f"|| CASE WHEN {blocked} THEN '{{}}'::jsonb "
+        "ELSE jsonb_build_object('state', 'pending', 'updated_at', CAST(:now AS text)) END "
+        f"|| CASE WHEN {owes} THEN jsonb_build_object('save_outputs', true) ELSE '{{}}'::jsonb END) "
+        "ELSE '{}'::jsonb END"
     )
     params["now"] = datetime.now(timezone.utc).isoformat()
     result = await db.execute(
         text(
             "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-            f"|| jsonb_build_object('lifecycle', ({merged}) || {reopen}) "
+            f"|| jsonb_build_object('lifecycle', ({merged}) || {reopened}) "
             f"WHERE id = :id AND organization_id = :org AND ({missing})"
         ),
         params,
@@ -279,17 +303,20 @@ async def transition_in(db, **kwargs) -> bool:
     kwargs.setdefault("access_url", _UNSET)
     for key in ("status", "failure_reason", "failure_message", "lifecycle", "started_at"):
         kwargs.setdefault(key, None)
+    owes_pod_work = kwargs.pop("identity_owes_pod_work", False)
     statement = _transition_statement(**kwargs)
     if statement is None:
         return False
     result = await db.execute(*statement)
     applied = bool(result.rowcount)
     if not applied and kwargs.get("identity_fill"):
-        # A launch's verified identity never depends on whether its requested transition still applies.
+        # A launch's verified identity never depends on whether its requested transition still applies: the one
+        # late-result decision records and settles it.
         await record_identity(
             db,
             organization_id=kwargs["organization_id"],
             session_id=kwargs["session_id"],
             identity=kwargs["identity_fill"],
+            owes_pod_work=owes_pod_work,
         )
     return applied
