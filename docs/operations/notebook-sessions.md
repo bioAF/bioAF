@@ -147,7 +147,12 @@ in key mode, the key Secret) are recorded the same way: the launch reports the U
 (also when any step after the first object fails, from the staged key Secret on: the Pod manifest, the access
 Secret, the Pod or the Service; `LaunchIncomplete` carries every identity created, the Secrets' included). The
 identities a launch reports are recorded only where nothing is recorded, whatever moved the session meanwhile
-(reconciliation, a Stop, an operator's block): a cleanup already complete is reopened, a block stays. An
+(reconciliation, a Stop, an operator's block). A complete reply and a partial one get the same decision: on a
+session that already ended, a cleanup already complete is reopened, and for a headless run a Pod recorded only
+now owes its save unless a save was confirmed (`cleanup.save_confirmed`; a cleanup that completed because no Pod
+existed is not one). A block stays a block, with the save recorded as owed. A headless save is never attempted in
+a Pod whose notebook has not started: recovery waits (spending no save attempt) until it starts or the run
+deadline passes. An
 adoption inside the launch window records them with the Pod's, and the upgrade step binds them once. Each Secret
 is deleted only under its recorded UID, or as owned by nothing but the recorded Pod; one carrying the session's
 labels with neither is `unrecorded` (never deleted; inside the launch window it is adopted, afterwards it is left

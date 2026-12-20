@@ -127,7 +127,8 @@ another object carrying the viewer's identity under that name (a replacement bet
 read), the observation is rejected: nothing is recorded, the column is marked as a conflict
 (`observation.identity_conflicts`, never discovered again), the teardown refuses, and neither a later teardown
 nor an Unpublish deletes the replacement. The listed Service's UID is committed to the record before the read
-(`observation.observed_uids`), so a read that times out, or finds the Service gone, still leaves it: every later
+(`observation.observed_uids`); the teardown records every listed Service this way before it verifies or
+deletes any of them, so a read that times out, or finds a Service gone, still leaves the whole inventory: every later
 discovery (a retried teardown, Unpublish, the scheduled pass) may record only that UID for the Service, and an
 object with any other UID under the name becomes a conflict, never the viewer's.
 

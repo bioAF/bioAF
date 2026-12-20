@@ -96,7 +96,10 @@
 - Never fail or deadlock when two operations (Unpublish, File deletion, compute teardown) reach a
   pre-release viewer at the same time.
 - Never let a retried compute teardown, or a later Unpublish, remove a viewer Service that took the name
-  after an earlier teardown listed another one but could not confirm it.
+  after an earlier teardown listed another one but could not confirm it, including viewers the earlier
+  teardown never reached.
+- Save and remove a background notebook run's Pod when its launch answers only after the run was already
+  settled, waiting for the notebook to start first, instead of leaving it running or removing it unsaved.
 - Stop a notebook cleanup that started before a late launch reported one of the session's Secrets, so a
   Secret that replaced the session's is never deleted.
 - Record the Secrets a notebook or headless launch created even when a later launch step fails, or when
