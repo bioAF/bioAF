@@ -1998,6 +1998,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             return result
         save_failed = False
         replaced = False
+        unverified = False
 
         async def ensure_ours() -> None:
             """Before each command: the Pod under the name is still the one checked (its UID).
@@ -2006,10 +2007,18 @@ class KubernetesNotebookProvider(NotebookProvider):
             receive the command. Once the Pod is not ours, no further command runs and nothing is
             reported saved.
             """
-            nonlocal replaced
-            if replaced or await asyncio.to_thread(pod_ownership, core_client, workload) != "owned":
-                replaced = True
+            nonlocal replaced, unverified
+            if replaced:
                 raise NotebookPodReplacedError(f"pod {pod_name} is no longer this session's pod")
+            ownership = await asyncio.to_thread(pod_ownership, core_client, workload)
+            if ownership == "owned":
+                return
+            replaced = True  # no further command runs
+            if ownership == "unknown":
+                # Uncertain, not a replacement or a failed save: reported as ``ownership_unverified``.
+                unverified = True
+                raise NotebookPodReplacedError(f"pod {pod_name}'s ownership could not be read")
+            raise NotebookPodReplacedError(f"pod {pod_name} is no longer this session's pod")
 
         # Final git commit + push before sync-out
         git_branch = None
@@ -2225,7 +2234,11 @@ class KubernetesNotebookProvider(NotebookProvider):
             except NotebookPodReplacedError:
                 pass
         if replaced:
-            logger.warning("Pod %s was replaced while its work was being saved; nothing is reported saved", pod_name)
+            logger.warning(
+                "Pod %s was replaced, or could not be confirmed, while its work was being saved; nothing is reported "
+                "saved",
+                pod_name,
+            )
             save_failed = True
         if save_failed and pod_name_for_exec:
             # The session's work was not saved: keep its pod and Service so a retry can save
@@ -2237,6 +2250,10 @@ class KubernetesNotebookProvider(NotebookProvider):
             )
             result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
             result["save_failed"] = True
+            if unverified:
+                # The one ownership check could not be made: the application keeps the save owed and spends no
+                # attempt on it (``record_outcome``).
+                result["ownership_unverified"] = True
             return result
         if before_release is not None and pod_name_for_exec:
             # The caller makes the saved files durable (its output inventory) before the Pod, the
