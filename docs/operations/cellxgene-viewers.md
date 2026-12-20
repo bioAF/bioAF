@@ -50,7 +50,13 @@ reset.
 - A read that cannot finish is not a failure; the deadline still bounds it.
 - Publication transitions are guarded by organization and expected status, so a late readiness
   result never revives an unpublished, failed or deleted publication. A failed transition is never a
-  reason to delete: only Unpublish or a failed launch requests release. A deploy reply that arrives
+  reason to delete: only Unpublish or a failed launch requests release, and a failed-launch cleanup is
+  recorded only when its own guarded transition (`publishing` to `failed`) applies, or the publication
+  already reads `failed`. When it does not apply, the publication's current state decides: a published
+  one is left serving, an unpublishing one is released as an Unpublish, a deleted one is `retained`.
+- Recording a viewer's identity commits (releasing the pass's hold on the record); the pass then
+  re-reads the record under its lock and acts only if it is still in the state it decided from. A File
+  deletion that retained the viewer meanwhile is never overwritten by the delayed observation. A deploy reply that arrives
   after another worker moved the attempt on (published it, or retained it after a File deletion) never
   overrides that state.
 
@@ -76,8 +82,12 @@ In key credential mode (GCP), each attempt mounts its own immutable key Secret
 (`cellxgene-<publication id>-key-<attempt>`), created from the stored key current at its creation, owned by
 its Deployment and released with it. A key rotation reaches only viewers created after it; a running viewer
 keeps the key it started with. The Secret is staged, adopted, attached and deleted only when it carries
-`bioaf.io/managed=true` and the attempt's labels and is owned by nothing but the attempt's recorded
-Deployment. Viewers created before this release still mount the former shared `gcp-sa-key` Secret, which is
+`bioaf.io/managed=true` and the attempt's labels. Its identity (UID) is the one staging created (or adopted
+after a lost create reply), never looked up separately: it is recorded with the attempt (`key_secret_uid`), the
+Deployment's owner reference is attached only to that object (the patch carries its UID and resource version),
+and the release deletes exactly it. A Secret that replaced it never receives the owner reference and is never
+deleted. Without a recorded UID (discovery only), the Secret must be owned by nothing but the attempt's
+recorded Deployment. Viewers created before this release still mount the former shared `gcp-sa-key` Secret, which is
 no longer written.
 
 Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
@@ -88,16 +98,32 @@ that read `failed` keeps that status (as before); the completed cleanup shows on
 After 50 attempts it becomes `retained` for an operator.
 
 Each viewer resource (Deployment, Service, key Secret) is deleted only under the UID recorded for it on the
-viewer record (`deployment_uid`, `service_uid`, `key_secret_uid`), and each is decided on its own: a verified
-Service is removed even when the Deployment under the name is not the viewer's (that one is kept, and the
-record is left `retained`). UIDs are recorded only where none is recorded yet, in one conditional write, and
-every worker then uses the recorded identity, so a slower worker never replaces it. Objects are identified
-by their labels only while that is still possible: for an attempt, inside its creation window (a lost create
-reply, a worker that stopped during the create); for a viewer from before attempts, once, when it is first
-bound to its cluster. An object that carries the viewer's labels but whose UID was never recorded is
-`unrecorded`: never deleted (inside the window it is identified on a later pass; after it, the record is
-left `retained`). When the Deployment and Service are both recorded, every create has landed and the creation
-window closes. A read that cannot finish deletes nothing and is retried.
+viewer record (`deployment_uid`, `service_uid`, `key_secret_uid`). The provider's release enforces this itself,
+whatever its caller passes: an object that carries the viewer's labels but whose UID was never recorded is
+`unrecorded` and never deleted, and the provider's compatibility `teardown` reports `stopped` only once every
+resource is confirmed gone.
+
+Objects are identified by their labels (discovery) only while that is still possible: for an attempt, inside
+its creation window (a lost create reply, a worker that stopped during the create); for a viewer from before
+attempts, once, when it is first bound to its cluster. Unpublish, the scheduled pass and a compute teardown
+share one discovery: the cluster is read, then the decision is made under the record's row lock, against what
+the read was based on. If another worker bound the legacy viewer, closed the creation window or released the
+record meanwhile, the read is stale and nothing new is recorded; otherwise each UID found is recorded only where
+none is recorded yet. Every release then acts on the identity stored, so a slower worker never adopts or
+deletes an object that appeared later.
+
+Each resource is decided on its own, and each keeps its own obligation:
+
+- A resource that could not be read is not recorded (and the creation window stays open), while the others
+  are recorded and released. An unreadable key Secret never holds back the Service and Deployment.
+- A resource that is not the viewer's (another organization's Deployment, a replacement) is a permanent
+  conflict: it is kept, and the Pods under its name are not awaited.
+- While any resource can still be released (a read or delete that failed, a deletion not confirmed yet) the
+  record stays `releasing` and is retried, whatever conflict another resource has. Only once nothing but
+  permanent conflicts remain is it left `retained` for an operator.
+
+When the Deployment and Service are both recorded and every read finished, every create has landed and the
+creation window closes. A read that cannot finish deletes nothing and is retried.
 
 Every adoption, observation and delete applies one ownership rule: managed and publication labels, the
 attempt label (an attempt's own; none at all for a viewer from before attempts), an organization label naming
@@ -170,9 +196,12 @@ verified, and only when that plan deletes the EKS cluster, bioAF:
    or with another UID, or (for a Service from before attempt records) no publication or record
    vouching for it, a recorded attempt for its publication (a Service without an attempt label is then
    unproven), a legacy record holding another UID or cluster instance, or a Service name other than
-   `cellxgene-<publication id>`. A legacy Service needs a readable current cluster instance; one that passes is
-   recorded (attempt `legacy`, its UID and cluster instance, state `retained`) before it is deleted,
-   the delete carries that instance, and a retry checks against that identity;
+   `cellxgene-<publication id>`. A legacy Service needs a readable current cluster instance and goes through
+   the same discovery as Unpublish: a viewer without a legacy record gets one (attempt `legacy`, state
+   `retained`), and its cluster and UIDs are recorded once, before anything is deleted. A legacy record
+   that is already bound (by an earlier Unpublish or teardown) never adopts a Service: one whose UID is not
+   the recorded `service_uid` (including a record that recorded none) is refused, and the delete carries the
+   recorded instance;
 5. deletes each verified Service under its UID and resource version, verifying the complete identity
    (labels, UID, selector) on the exact object deleted (Deployments and publication status are left to
    the cluster's destruction), and records the progress on its record, and

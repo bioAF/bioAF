@@ -78,6 +78,11 @@
 - Unpublish a viewer published before this release once bioAF has confirmed on the current cluster
   that it is that publication's viewer; one whose ownership is unclear is left for an operator, and a
   check that could not finish is retried.
+- Remove a viewer's Deployment, Service and key Secret only under the identity bioAF recorded for each
+  one, so an object that later takes a viewer's name is never removed, and keep removing the viewer's
+  own resources (retrying any that fail) when another object under its name belongs to something else.
+- Keep a viewer serving when its File is deleted while bioAF is checking it, and start a failed
+  viewer's cleanup only when its publication actually failed.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
