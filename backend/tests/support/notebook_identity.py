@@ -47,9 +47,7 @@ def verified_session(provider, *, session_id: int = 42, user_id: int = 7, sessio
     from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
 
     if core is None:
-        core = FakeCore(
-            pods=[notebook_pod(session_id, user_id, session_type)], services=[notebook_service(session_id)]
-        )
+        core = FakeCore(pods=[notebook_pod(session_id, user_id, session_type)], services=[notebook_service(session_id)])
         core.delete_is_immediate = True
     provider._api_client = MagicMock()
     provider._client_created_at = time.monotonic()

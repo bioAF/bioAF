@@ -49,6 +49,7 @@ def _verified_session(adapter) -> dict:
 
     return verified_session(adapter)[1]
 
+
 def _session_spec(session_type="jupyter", session_id=42, user_id=7):
     return {
         "session_type": session_type,
