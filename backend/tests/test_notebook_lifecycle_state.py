@@ -780,3 +780,42 @@ async def test_a_session_another_worker_holds_never_stalls_input_link_recovery(
     async with factory() as db:
         query = _select(NotebookSessionFile.session_id).where(NotebookSessionFile.file_id == f.id)
         assert (await db.execute(query)).scalars().all() == [free]
+
+
+# -- review of 7cb40c8d (finding 5): a fully locked batch never starves the next session ------------------
+
+
+@pytest.mark.parametrize("session_type", ["jupyter", "headless"])
+@pytest.mark.asyncio
+async def test_a_batch_of_locked_sessions_never_starves_the_next_owed_session(
+    session, admin_user, factory, session_type
+):
+    """Other workers hold the 25 least recently attempted owed sessions; the pass selects past them (locked rows
+    are skipped in the ordered selection itself), so the 26th is linked."""
+    import asyncio
+
+    from sqlalchemy import select as _select
+
+    from app.models.notebook_session_file import NotebookSessionFile
+    from app.services import notebook_lifecycle
+
+    f = await _input_file(session, admin_user)
+    rows = []
+    for _ in range(notebook_lifecycle.CLEANUP_BATCH + 1):
+        ns = await _seed(session, admin_user, status="running")
+        ns.session_type = session_type
+        ns.provider_metadata = {
+            **ns.provider_metadata,
+            "lifecycle": {**ns.provider_metadata["lifecycle"], "input_file_ids": [f.id], "input_links": "owed"},
+        }
+        rows.append(ns)
+    await session.commit()
+    held = [r.id for r in rows[:-1]]
+    async with factory() as holder:
+        await holder.execute(_select(NotebookSession.id).where(NotebookSession.id.in_(held)).with_for_update())
+        for _ in range(3):
+            await asyncio.wait_for(notebook_lifecycle.retry_input_links(factory, session_types=(session_type,)), 10)
+        await holder.rollback()
+    async with factory() as db:
+        query = _select(NotebookSessionFile.session_id).where(NotebookSessionFile.file_id == f.id)
+        assert (await db.execute(query)).scalars().all() == [rows[-1].id]

@@ -380,30 +380,34 @@ async def _ids(factory, query) -> list[int]:
 async def _least_recently_attempted(factory, *conditions, field: str, now: datetime, limit: int) -> list[int]:
     """The one retry schedule for work that may keep failing (recorded outputs, owed input links): the oldest
     attempt first (never attempted before all), each stamped with this attempt (``lifecycle.<field>``) before it
-    runs, so items that keep failing rotate to the back and never starve the rest. A row another worker holds
-    is not stamped (it is being worked on) and not returned: only the rows this call claimed are, in order."""
-    ids = await _ids(
-        factory,
-        select(NotebookSession.id)
-        .where(*conditions)
-        .order_by(_lifecycle_field(field).asc().nulls_first(), NotebookSession.id)
-        .limit(limit),
-    )
-    if not ids:
-        return []
+    runs, so items that keep failing rotate to the back and never starve the rest. Rows other workers hold are
+    skipped in the ordered selection itself (``FOR UPDATE SKIP LOCKED`` with the limit), so a batch of held rows
+    never hides the next eligible one; only the rows this call claimed and stamped are returned, in order."""
     async with factory() as db:
-        result = await db.execute(
-            text(
-                "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-                "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
-                "|| jsonb_build_object(CAST(:field AS text), CAST(:now AS text))) WHERE id IN ("
-                "SELECT id FROM compute_sessions WHERE id = ANY(:ids) FOR UPDATE SKIP LOCKED) RETURNING id"
-            ),
-            {"field": field, "now": now.isoformat(), "ids": list(ids)},
+        ids = list(
+            (
+                await db.execute(
+                    select(NotebookSession.id)
+                    .where(*conditions)
+                    .order_by(_lifecycle_field(field).asc().nulls_first(), NotebookSession.id)
+                    .limit(limit)
+                    .with_for_update(skip_locked=True)
+                )
+            )
+            .scalars()
+            .all()
         )
-        claimed = {row[0] for row in result.all()}
+        if ids:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+                    "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+                    "|| jsonb_build_object(CAST(:field AS text), CAST(:now AS text))) WHERE id = ANY(:ids)"
+                ),
+                {"field": field, "now": now.isoformat(), "ids": ids},
+            )
         await db.commit()
-    return [i for i in ids if i in claimed]
+    return ids
 
 
 async def _load(db: AsyncSession, session_id: int) -> NotebookSession | None:
