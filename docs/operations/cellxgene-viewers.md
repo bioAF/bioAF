@@ -128,7 +128,10 @@ read), the observation is rejected: nothing is recorded, the column is marked as
 (`observation.identity_conflicts`, never discovered again), the teardown refuses, and neither a later teardown
 nor an Unpublish deletes the replacement. The listed Service's UID is committed to the record before the read
 (`observation.observed_uids`); the teardown records every listed Service this way before it verifies or
-deletes any of them, so a read that times out, or finds a Service gone, still leaves the whole inventory: every later
+deletes any of them, in one transaction holding the publication lock of every listed viewer (it lists again under
+those locks and records both listings, the first observation per Service standing). Every discovery (Unpublish, the
+scheduled pass, a teardown's verification) takes the same lock first, so none runs between a teardown's listing and
+its record. A read that times out, or finds a Service gone, still leaves the whole inventory: every later
 discovery (a retried teardown, Unpublish, the scheduled pass) may record only that UID for the Service, and an
 object with any other UID under the name becomes a conflict, never the viewer's.
 

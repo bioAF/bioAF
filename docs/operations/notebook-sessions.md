@@ -150,9 +150,15 @@ identities a launch reports are recorded only where nothing is recorded, whateve
 (reconciliation, a Stop, an operator's block). A complete reply and a partial one get the same decision: on a
 session that already ended, a cleanup already complete is reopened, and for a headless run a Pod recorded only
 now owes its save unless a save was confirmed (`cleanup.save_confirmed`; a cleanup that completed because no Pod
-existed is not one). A block stays a block, with the save recorded as owed. A headless save is never attempted in
-a Pod whose notebook has not started: recovery waits (spending no save attempt) until it starts or the run
-deadline passes. An
+existed is not one). A block stays a block, with the save recorded as owed. A result is recorded only on a
+compatible record: its workload reference unset or the one the launch was made under or reports, and every cluster
+instance and UID it reports unrecorded or the same. An incompatible result records nothing actionable and moves no
+status; its evidence is kept as `lifecycle.launch_conflict` for an operator and the launch window closes. Before a
+headless save, a status read decides: the notebook started or its Pod is confirmed gone (the save or the loss is
+recorded), still starting (recovery waits until the run deadline, then its bounded save attempts decide), or
+unverifiable (a failed read, or a Pod not provably the run's: recovery waits, and past the run deadline the run is
+left for an operator with its save owed). A wait never spends a save attempt, and neither does an ownership read
+the provider could not make (`ownership_unverified`). An
 adoption inside the launch window records them with the Pod's, and the upgrade step binds them once. Each Secret
 is deleted only under its recorded UID, or as owned by nothing but the recorded Pod; one carrying the session's
 labels with neither is `unrecorded` (never deleted; inside the launch window it is adopted, afterwards it is left
