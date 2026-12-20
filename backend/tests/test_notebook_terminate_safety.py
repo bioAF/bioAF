@@ -651,9 +651,12 @@ async def test_each_save_command_names_the_container_that_can_run_it(adapter):
     The home directory is saved from the gcs-sync sidecar (it mounts home and has the storage CLI
     and credentials, like the outputs save); the git commit runs in the notebook container.
     """
+    from tests.support.notebook_identity import INSTANCE, on_instance
+
     core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
     core.delete_is_immediate = True
     adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
     calls = []
 
     def stream(fn, **kw):
@@ -674,7 +677,9 @@ async def test_each_save_command_names_the_container_that_can_run_it(adapter):
             session_type="jupyter",
             user_id=7,
             ran=True,
-            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
+            workload=recorded(
+                notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)
+            ).model_copy(update={"cluster_instance": INSTANCE}),
         )
 
     assert all(container for container, _ in calls), calls
@@ -2109,3 +2114,86 @@ async def test_an_unclaimed_verification_outcome_never_overwrites_a_session_anot
         await NotebookService.terminate_and_save_outputs(db, row, adapter=_stub_adapter())
         await db.commit()
     assert (await _lifecycle_of(factory, ns.id))["cleanup"]["detail"] == "saving"
+
+
+# -- review of 06db1679 (finding 4): no Pod command without verified execution authority ----------------------
+
+
+def _unverified_workload(case):
+    from tests.support.notebook_identity import INSTANCE
+
+    base = notebook_workload(42, 7, "jupyter")
+    if case == "no recorded cluster":
+        return recorded(base).model_copy(update={"strict": True})
+    if case == "label-only":
+        return base.model_copy(update={"cluster_instance": INSTANCE, "strict": False})
+    return None
+
+
+@pytest.mark.parametrize("case", ["no recorded cluster", "label-only", "no workload", "owner only"])
+@pytest.mark.asyncio
+async def test_termination_runs_no_pod_command_without_verified_execution_authority(adapter, case):
+    """Through the public BAL method: a termination whose workload has no recorded cluster, is verified by labels
+    only, or is not named at all (nor its owner, or only its owner) runs no command in any Pod and deletes nothing."""
+    from tests.support.notebook_identity import on_instance
+
+    core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
+    execs: list = []
+
+    def stream(fn, **kw):
+        execs.append(" ".join(kw.get("command") or []))
+        return _shell_output(execs[-1], 0)
+
+    kwargs = dict(
+        pod_name=POD,
+        namespace="bioaf-notebooks",
+        gcs_home_prefix="s3://bioaf-working/notebooks/42/",
+        working_bucket="bioaf-working",
+        session_type="jupyter",
+        ran=True,
+    )
+    workload = _unverified_workload(case)
+    if workload is not None:
+        kwargs["workload"] = workload
+    if case == "owner only":
+        kwargs["user_id"] = 7
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        result = await adapter.terminate_session("42", **kwargs)
+    assert execs == []
+    assert core.deletes() == []
+    assert not result.saved
+
+
+@pytest.mark.parametrize("case", ["no recorded cluster", "label-only", "no workload"])
+@pytest.mark.asyncio
+async def test_manual_sync_runs_no_pod_command_without_verified_execution_authority(adapter, case):
+    """Through the public BAL method: a manual sync without a recorded cluster, verified by labels only, or naming
+    no workload runs no command in any Pod (and raises: the caller reports it)."""
+    from tests.support.notebook_identity import on_instance
+
+    core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
+    adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
+    execs: list = []
+
+    def stream(fn, **kw):
+        execs.append(" ".join(kw.get("command") or []))
+        return _shell_output(execs[-1], 0)
+
+    kwargs = dict(pod_name=POD, gcs_prefix="s3://bioaf-working/notebooks/7/")
+    workload = _unverified_workload(case)
+    if workload is not None:
+        kwargs["workload"] = workload
+    with (
+        patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
+        patch("kubernetes.stream.stream", side_effect=stream),
+    ):
+        with pytest.raises(Exception):
+            await adapter.sync_session_storage("42", **kwargs)
+    assert execs == []

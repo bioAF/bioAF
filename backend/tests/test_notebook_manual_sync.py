@@ -32,7 +32,10 @@ def adapter(mode_adapter_factory):
 
 
 async def _sync(adapter, core, *, exit_code=0, raises=None, workload=None):
+    from tests.support.notebook_identity import INSTANCE, on_instance
+
     adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
     calls = []
 
     def stream(fn, **kw):
@@ -50,7 +53,9 @@ async def _sync(adapter, core, *, exit_code=0, raises=None, workload=None):
             pod_name="bioaf-notebook-42",
             namespace="bioaf-notebooks",
             gcs_prefix="s3://bioaf-working/notebooks/7/",
-            workload=workload or recorded(notebook_workload(42, 7, "jupyter")),
+            # The session's recorded identity: its cluster instance and Pod UID (``exec_target``).
+            workload=workload
+            or recorded(notebook_workload(42, 7, "jupyter")).model_copy(update={"cluster_instance": INSTANCE}),
         )
     return calls
 

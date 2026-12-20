@@ -832,9 +832,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         the UID recorded for it (``strict``); one carrying the viewer's labels without a recorded UID is
         ``unrecorded`` and never deleted. Label-only verification belongs to discovery (``read_viewer_identity``).
         """
-        from app.adapters.kubernetes.delete_authority import NO_RECORDED_CLUSTER, delete_authority
+        from app.adapters.kubernetes.workload_authority import NO_RECORDED_CLUSTER, workload_authority
 
-        authorized = delete_authority(workload)
+        authorized = workload_authority(workload)
         if authorized is None:
             unverified = ResourceRelease(state="blocked", detail=NO_RECORDED_CLUSTER)
             return ViewerRelease(deployment=unverified, service=unverified, pods=unverified)

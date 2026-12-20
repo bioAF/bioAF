@@ -278,7 +278,9 @@ async def test_a_pod_replaced_while_saving_is_never_deleted(adapter):
     core = FakeCore(pods=[notebook_pod(42, 7, uid="original-uid")], services=[notebook_service(42)])
     core.delete_is_immediate = True
     adapter._get_k8s_core_client = lambda: core
-    workload = notebook_workload(42, 7, "jupyter").model_copy(update={"pod_uid": "original-uid"})
+    workload = notebook_workload(42, 7, "jupyter").model_copy(
+        update={"pod_uid": "original-uid", "cluster_instance": INSTANCE}
+    )
 
     def stream(fn, **kw):
         # The save is running when the Pod is replaced under the same name and labels.
@@ -311,7 +313,9 @@ async def test_nothing_runs_in_a_pod_that_is_not_the_recorded_one(adapter):
     from app.adapters.notebooks.kubernetes import notebook_workload
 
     core = FakeCore(pods=[notebook_pod(42, 7, uid="replacement-uid")], services=[notebook_service(42)])
-    workload = notebook_workload(42, 7, "jupyter").model_copy(update={"pod_uid": "original-uid"})
+    workload = notebook_workload(42, 7, "jupyter").model_copy(
+        update={"pod_uid": "original-uid", "cluster_instance": INSTANCE}
+    )
     adapter._get_k8s_core_client = lambda: core
     with patch("kubernetes.stream.stream") as stream:
         await adapter._k8s_terminate_session(
@@ -335,7 +339,9 @@ async def test_no_command_runs_in_a_pod_replaced_mid_save_and_the_save_is_not_re
     core = FakeCore(pods=[notebook_pod(42, 7, uid="original-uid")], services=[notebook_service(42)])
     core.delete_is_immediate = True
     adapter._get_k8s_core_client = lambda: core
-    workload = notebook_workload(42, 7, "jupyter").model_copy(update={"pod_uid": recorded_uid})
+    workload = notebook_workload(42, 7, "jupyter").model_copy(
+        update={"pod_uid": recorded_uid, "cluster_instance": INSTANCE}
+    )
     execs: list[str] = []
 
     def stream(fn, **kw):

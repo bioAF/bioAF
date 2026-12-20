@@ -592,24 +592,24 @@ class KubernetesNotebookProvider(NotebookProvider):
         from app.adapters.notebooks.lifecycle import pod_ownership
         from app.adapters.registry import get_storage_adapter
 
-        if workload is not None and not (workload.strict and workload.pod_uid):
-            # The same identity Stop requires: a recorded Pod UID, never a Pod matched by its labels.
-            raise RuntimeError("manual sync skipped: the session's Pod UID is not recorded")
-        if workload is not None:
-            core_client, _instance = await self._client_on(workload.cluster_instance)
-            pod_name, namespace = workload.pod_name, workload.namespace
-        else:
-            core_client = await k8s_call(self._get_k8s_core_client)
-        if workload is not None:
-            ownership = await asyncio.to_thread(pod_ownership, core_client, workload)
-            if ownership != "owned":
-                raise RuntimeError(f"manual sync skipped: the pod is not this session's ({ownership})")
+        from app.adapters.kubernetes.workload_authority import exec_target
+
+        # The one authority rule for a Pod command (``exec_target``): the session's recorded cluster and Pod UID, never
+        # a Pod matched by its labels or reached on whatever cluster the client targets now.
+        target, why_not = exec_target(workload)
+        if target is None:
+            raise RuntimeError(f"manual sync skipped: {why_not}")
+        core_client, _instance = await self._client_on(target.cluster_instance)
+        pod_name, namespace = target.pod_name, target.namespace
+        ownership = await asyncio.to_thread(pod_ownership, core_client, target)
+        if ownership != "owned":
+            raise RuntimeError(f"manual sync skipped: the pod is not this session's ({ownership})")
         storage = get_storage_adapter()
         key = "/secrets/gcp/key.json"
         auth = storage.cli_auth_command(key)
         auth_prefix = f"if [ -f {shell_word(key)} ]; then {auth}; fi; " if auth else ""
         bucket = gcs_prefix.split("://", 1)[-1].split("/", 1)[0]
-        recovery = home_recovery_prefix(storage, bucket, workload.session_id if workload else session_id)
+        recovery = home_recovery_prefix(storage, bucket, target.session_id)
         shell = home_save_shell(storage, local_dir, gcs_prefix, recovery, auth_prefix=auth_prefix)
         logger.info("Syncing session data to storage from pod %s", pod_name)
         output = await k8s_exec(
@@ -1663,11 +1663,11 @@ class KubernetesNotebookProvider(NotebookProvider):
         Read-only unless ``apply``: then a verified public Service (the shared ownership rule, its recorded
         UID) is changed to ClusterIP, replaced only if unchanged since it was read. Nothing is deleted.
         """
-        from app.adapters.kubernetes.delete_authority import delete_authority
+        from app.adapters.kubernetes.workload_authority import workload_authority
         from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS, contain_service, pod_mounts_api_token
 
         # The one authority rule: the recorded cluster, and the Service only under its recorded UID.
-        authorized = delete_authority(workload)
+        authorized = workload_authority(workload)
         if authorized is None:
             return ExposureObservation(exposed=None, detail="the session's cluster is not recorded; left unchanged")
         workload = authorized
@@ -1838,12 +1838,12 @@ class KubernetesNotebookProvider(NotebookProvider):
         resource is read and right before its delete is issued (under the UID read): a worker that lost its
         claim at any point (paused, displaced, expired) deletes nothing further. What was not deleted is
         reported as not released (retried by the current owner)."""
-        from app.adapters.kubernetes.delete_authority import NO_RECORDED_CLUSTER, delete_authority
+        from app.adapters.kubernetes.workload_authority import NO_RECORDED_CLUSTER, workload_authority
         from app.adapters.notebooks.lifecycle import release_steps, workload_release
 
         # Delete authority is the recorded identity, enforced here whatever the caller passes (the viewer's rule):
         # the recorded cluster, and each object only under its recorded UID (label-only objects are ``unrecorded``).
-        authorized = delete_authority(workload)
+        authorized = workload_authority(workload)
         if authorized is None:
             unverified = ResourceRelease(state="blocked", detail=NO_RECORDED_CLUSTER)
             return WorkloadRelease(pod=unverified, service=unverified, secret=unverified, key_secret=unverified)
@@ -1912,27 +1912,24 @@ class KubernetesNotebookProvider(NotebookProvider):
         """
         from app.adapters.notebooks.lifecycle import pod_ownership, pod_ownership_uid
 
+        from app.adapters.kubernetes.workload_authority import (
+            NO_RECORDED_CLUSTER,
+            NO_VERIFIED_WORKLOAD,
+            exec_target,
+            workload_authority,
+        )
+
         pod_gone_before_save = False
-        # One client for the whole call: refreshed first and checked against the recorded instance, so the ownership
-        # read, every command and the delete all go to the same cluster. A refresh later in the call (the release) is
-        # refused if it changed. The workload keeps the cluster recorded for it: the current one is never substituted
-        # (a release without a recorded cluster deletes nothing, ``delete_authority``).
-        expected_instance = (workload.cluster_instance if workload is not None else None) or cluster_instance
-        pinned_core = None
-        if workload is not None or user_id is not None or expected_instance:
-            pinned_core, _current = await self._client_on(expected_instance)
         if session_type == "headless":
             # A background execution never writes the user's interactive home, whatever the caller
             # passes; its results are /outputs and its executed notebook. Addressed by numeric id.
             gcs_home_prefix = ""
             pod_name = pod_name or notebook_pod_name(session_id)
-        core_client = pinned_core if pinned_core is not None else await k8s_call(self._get_k8s_core_client)
-        pod_name_for_exec = pod_name if ran else ""
+        expected_instance = (workload.cluster_instance if workload is not None else None) or cluster_instance
         if workload is not None:
             # A launch that never recorded its names is addressed by the naming rule (never an empty name).
             pod_name, namespace = workload.pod_name or pod_name, workload.namespace
             workload = workload.model_copy(update={"pod_name": pod_name})
-            pod_name_for_exec = pod_name if ran else ""
         elif user_id is not None and session_type in (*INTERACTIVE_SESSION_TYPES, "headless") and pod_name:
             # A caller that names the owner but not a verified workload: same builder, legacy names. The
             # organization the launch labelled the Pod with is part of its identity (headless runs).
@@ -1944,37 +1941,58 @@ class KubernetesNotebookProvider(NotebookProvider):
                 namespace=namespace,
                 pod_name=pod_name,
             ).model_copy(update={"cluster_instance": expected_instance, "pod_uid": pod_uid})
-        if workload is not None:
-            # Live ownership before the first command runs in the pod, not only before the delete.
-            # Owned only under the recorded UIDs (the workload is strict): nothing is adopted here.
-            ownership, _live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)
-            if ownership == "foreign":
-                # release_workload reports the pod blocked and deletes nothing that is not ours.
-                return self._terminated(
-                    session_id, [], "", await self.release_session_resources(workload, confirm_release)
-                )
-            if ownership == "unknown":
-                unread = ResourceRelease(state="failed", detail="pod ownership could not be read")
-                result = self._terminated(session_id, [], "", WorkloadRelease(pod=unread, service=unread))
-                if ran:
-                    # Nothing was saved: the retry must save before it deletes.
-                    result["save_failed"] = True
-                return result
-            if ownership == "absent":
-                pod_name_for_exec = ""
-                # Unsaved work lived only in the Pod: report the loss rather than a save.
-                pod_gone_before_save = bool(ran)
-            elif pod_name_for_exec and not working_bucket:
-                # No known place to save outputs and scripts (and no recovery prefix for an unconfirmed
-                # home): nothing is copied and nothing is deleted; the Pod stays for a retry.
-                logger.warning("Keeping pod %s: no working bucket is configured to save its work", pod_name)
-                kept = WorkloadRelease(
-                    pod=ResourceRelease(state="failed", detail="no working bucket; pod kept for a retry"),
-                    service=ResourceRelease(state="failed", detail="kept until outputs are saved"),
-                )
-                result = self._terminated(session_id, [], "", kept)
+        # The one authority rule (``workload_authority``), before any client is used: no command runs and nothing is
+        # deleted without a workload on its recorded cluster, and from here the workload is strict, so a command runs
+        # only in a Pod read as ``owned`` under its recorded UID (checked before every command).
+        authorized = workload_authority(workload)
+        if authorized is None:
+            why = NO_VERIFIED_WORKLOAD if workload is None else NO_RECORDED_CLUSTER
+            logger.warning("Session %s: %s; no command was run and nothing was deleted", session_id, why)
+            unverified = ResourceRelease(state="blocked", detail=why)
+            result = self._terminated(
+                session_id,
+                [],
+                "",
+                WorkloadRelease(pod=unverified, service=unverified, secret=unverified, key_secret=unverified),
+            )
+            if ran:
+                result["save_failed"] = True  # nothing was saved: an owed save stays owed
+            return result
+        workload = authorized
+        # One client for the whole call: refreshed first and checked against the recorded instance, so the ownership
+        # read, every command and the delete all go to the same cluster. A refresh later in the call (the release) is
+        # refused if it changed. The current cluster is never substituted for the recorded one.
+        core_client, _current = await self._client_on(workload.cluster_instance)
+        # Commands only through the one execution rule (``exec_target``: the recorded cluster and Pod UID).
+        pod_name_for_exec = pod_name if ran and exec_target(workload)[0] is not None else ""
+        # Live ownership before the first command runs in the pod, not only before the delete.
+        # Owned only under the recorded UIDs (the workload is strict): nothing is adopted here.
+        ownership, _live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)
+        if ownership == "foreign":
+            # release_workload reports the pod blocked and deletes nothing that is not ours.
+            return self._terminated(session_id, [], "", await self.release_session_resources(workload, confirm_release))
+        if ownership == "unknown":
+            unread = ResourceRelease(state="failed", detail="pod ownership could not be read")
+            result = self._terminated(session_id, [], "", WorkloadRelease(pod=unread, service=unread))
+            if ran:
+                # Nothing was saved: the retry must save before it deletes.
                 result["save_failed"] = True
-                return result
+            return result
+        if ownership == "absent":
+            pod_name_for_exec = ""
+            # Unsaved work lived only in the Pod: report the loss rather than a save.
+            pod_gone_before_save = bool(ran)
+        elif pod_name_for_exec and not working_bucket:
+            # No known place to save outputs and scripts (and no recovery prefix for an unconfirmed
+            # home): nothing is copied and nothing is deleted; the Pod stays for a retry.
+            logger.warning("Keeping pod %s: no working bucket is configured to save its work", pod_name)
+            kept = WorkloadRelease(
+                pod=ResourceRelease(state="failed", detail="no working bucket; pod kept for a retry"),
+                service=ResourceRelease(state="failed", detail="kept until outputs are saved"),
+            )
+            result = self._terminated(session_id, [], "", kept)
+            result["save_failed"] = True
+            return result
         save_failed = False
         replaced = False
 
@@ -1986,8 +2004,6 @@ class KubernetesNotebookProvider(NotebookProvider):
             reported saved.
             """
             nonlocal replaced
-            if workload is None:
-                return
             if replaced or await asyncio.to_thread(pod_ownership, core_client, workload) != "owned":
                 replaced = True
                 raise NotebookPodReplacedError(f"pod {pod_name} is no longer this session's pod")
@@ -2208,57 +2224,45 @@ class KubernetesNotebookProvider(NotebookProvider):
         if replaced:
             logger.warning("Pod %s was replaced while its work was being saved; nothing is reported saved", pod_name)
             save_failed = True
-        if workload is not None:
-            if save_failed and workload is not None and pod_name_for_exec:
-                # The session's work was not saved: keep its pod and Service so a retry can save
-                # before anything is deleted.
-                logger.warning("Keeping pod %s: the session's work was not saved", pod_name)
+        if save_failed and pod_name_for_exec:
+            # The session's work was not saved: keep its pod and Service so a retry can save
+            # before anything is deleted.
+            logger.warning("Keeping pod %s: the session's work was not saved", pod_name)
+            kept = WorkloadRelease(
+                pod=ResourceRelease(state="failed", detail="outputs not saved; pod kept for a retry"),
+                service=ResourceRelease(state="failed", detail="kept until outputs are saved"),
+            )
+            result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
+            result["save_failed"] = True
+            return result
+        if before_release is not None and pod_name_for_exec:
+            # The caller makes the saved files durable (its output inventory) before the Pod, the
+            # last place they could otherwise be recovered from, is deleted.
+            try:
+                # The confirmed save's evidence: its files, and where an unverified home went.
+                await before_release(output_files, home_recovery_prefix=home_recovery or None)
+            except Exception as exc:
+                logger.warning(
+                    "Keeping pod %s: its saved files could not be recorded (%s)", pod_name, type(exc).__name__
+                )
                 kept = WorkloadRelease(
-                    pod=ResourceRelease(state="failed", detail="outputs not saved; pod kept for a retry"),
-                    service=ResourceRelease(state="failed", detail="kept until outputs are saved"),
+                    pod=ResourceRelease(state="failed", detail="saved files not recorded; pod kept"),
+                    service=ResourceRelease(state="failed", detail="kept until the files are recorded"),
                 )
                 result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
                 result["save_failed"] = True
                 return result
-            if before_release is not None and pod_name_for_exec:
-                # The caller makes the saved files durable (its output inventory) before the Pod, the
-                # last place they could otherwise be recovered from, is deleted.
-                try:
-                    # The confirmed save's evidence: its files, and where an unverified home went.
-                    await before_release(output_files, home_recovery_prefix=home_recovery or None)
-                except Exception as exc:
-                    logger.warning(
-                        "Keeping pod %s: its saved files could not be recorded (%s)", pod_name, type(exc).__name__
-                    )
-                    kept = WorkloadRelease(
-                        pod=ResourceRelease(state="failed", detail="saved files not recorded; pod kept"),
-                        service=ResourceRelease(state="failed", detail="kept until the files are recorded"),
-                    )
-                    result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
-                    result["save_failed"] = True
-                    return result
-            # Each delete is authorized by the caller right before it runs (``release_session_resources``).
-            release = await self.release_session_resources(workload, confirm_release)
-            result = self._terminated(session_id, output_files, gcs_output_prefix, release)
-            # Saved, or nothing left to save: the saves ran and succeeded, the session never
-            # ran, or its pod is already gone. Only now may an owed save be cleared.
-            result["saved"] = True
-            if home_recovery:
-                result["home_recovery_prefix"] = home_recovery
-            if pod_gone_before_save:
-                result["pod_gone_before_save"] = True
-            return result
-
-        # A caller that names neither a verified workload nor its owner: nothing proves what is under the names, so
-        # nothing is deleted (the one delete-authority rule, ``delete_authority``).
-        logger.warning("Session %s: no verified workload was named; nothing was deleted", session_id)
-        unverified = ResourceRelease(state="blocked", detail="no verified workload")
-        return self._terminated(
-            session_id,
-            output_files,
-            gcs_output_prefix,
-            WorkloadRelease(pod=unverified, service=unverified, secret=unverified, key_secret=unverified),
-        )
+        # Each delete is authorized by the caller right before it runs (``release_session_resources``).
+        release = await self.release_session_resources(workload, confirm_release)
+        result = self._terminated(session_id, output_files, gcs_output_prefix, release)
+        # Saved, or nothing left to save: the saves ran and succeeded, the session never
+        # ran, or its pod is already gone. Only now may an owed save be cleared.
+        result["saved"] = True
+        if home_recovery:
+            result["home_recovery_prefix"] = home_recovery
+        if pod_gone_before_save:
+            result["pod_gone_before_save"] = True
+        return result
 
     @staticmethod
     def _home_save_command(storage, home_prefix, working_bucket, session_id, auth_prefix, session_type) -> str:

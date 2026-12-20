@@ -33,9 +33,16 @@ async def test_sync_session_storage_execs_in_pod(mode_adapter_factory):
     """The pod-exec sync runs gsutil rsync inside the named pod via the adapter."""
     from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from tests.support.notebook_identity import INSTANCE, on_instance, recorded
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
+
     adapter = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
-    mock_core = MagicMock()
-    adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
+    adapter._api_client = MagicMock()
+    adapter._client_created_at = __import__("time").monotonic()
+    core = FakeCore(pods=[notebook_pod(42, 7)])
+    adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
     # The real client returns captured output only; the save reports its own exit status (step 10).
     from app.adapters.notebooks.kubernetes import EXIT_MARKER
 
@@ -44,14 +51,16 @@ async def test_sync_session_storage_execs_in_pod(mode_adapter_factory):
     with patch("kubernetes.stream.stream", mock_stream):
         await adapter.sync_session_storage(
             session_id=42,
-            pod_name="bioaf-notebook-99",
+            pod_name="bioaf-notebook-42",
             namespace="bioaf-notebooks",
             gcs_prefix="gs://bioaf-working/notebooks/42/",
+            # The session's recorded identity (its cluster instance and Pod UID): a command needs it.
+            workload=recorded(notebook_workload(42, 7, "jupyter")).model_copy(update={"cluster_instance": INSTANCE}),
         )
 
     mock_stream.assert_called_once()
     call_str = str(mock_stream.call_args)
-    assert "bioaf-notebook-99" in call_str
+    assert "bioaf-notebook-42" in call_str
     assert "bioaf-notebooks" in call_str
     # The sidecar holds the storage CLI; an unnamed exec is refused for a two-container Pod.
     assert mock_stream.call_args.kwargs["container"] == "gcs-sync"

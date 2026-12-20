@@ -43,6 +43,21 @@ def mock_k8s_clients():
     return mock_core, mock_rbac
 
 
+def _verified_session(adapter) -> dict:
+    """A cluster holding session 42's Pod and Service and the workload recorded for them (its cluster instance and
+    UIDs): every Pod command needs that authority (``workload_authority.exec_target``)."""
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from tests.support.notebook_identity import INSTANCE, on_instance, recorded
+    from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
+
+    core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
+    core.delete_is_immediate = True
+    adapter._get_k8s_core_client = lambda: core
+    on_instance(adapter)
+    workload = recorded(notebook_workload(42, 7, "jupyter")).model_copy(update={"cluster_instance": INSTANCE})
+    return {"workload": workload, "user_id": 7, "session_type": "jupyter", "ran": True}
+
+
 def _session_spec(session_type="jupyter", session_id=42, user_id=7):
     return {
         "session_type": session_type,
@@ -189,22 +204,23 @@ class TestLaunchSession:
 class TestTerminateSession:
     @pytest.mark.asyncio
     async def test_terminate_syncs_to_gcs(self, adapter, mock_k8s_clients):
-        """Test 7: terminate syncs to GCS before pod deletion."""
-        mock_core, _ = mock_k8s_clients
-        adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
+        """Test 7: terminate syncs to GCS before pod deletion (a verified workload: its recorded cluster and UIDs)."""
+        verified = _verified_session(adapter)
 
-        with patch("kubernetes.stream.stream") as mock_stream:
+        with patch("kubernetes.stream.stream", return_value="") as mock_stream:
             await adapter._k8s_terminate_session(
                 session_id=42,
                 pod_name="bioaf-notebook-42",
                 namespace="bioaf-notebooks",
+                working_bucket="bucket",
                 gcs_home_prefix="gs://bucket/notebooks/7/",
+                **verified,
             )
 
-        # stream is called twice: git commit + GCS sync
-        assert mock_stream.call_count == 2
-        # Last call should be the GCS sync
-        assert "gsutil" in str(mock_stream.call_args_list[-1])
+        commands = [str(c) for c in mock_stream.call_args_list]
+        # The final git commit first, then the home save to GCS.
+        assert "git add" in commands[0]
+        assert any("gsutil" in c and "/home/jovyan" in c for c in commands)
 
     @pytest.mark.asyncio
     async def test_terminate_syncs_via_s3_on_aws(self, adapter, mock_k8s_clients):
@@ -212,8 +228,7 @@ class TestTerminateSession:
         gcs-sync sidecar, and the output listing is done cloud-neutrally via the
         storage adapter (not an in-pod gsutil ls). Previously outputs silently did
         not persist on AWS (the sidecar's amazon/aws-cli image has no gsutil)."""
-        mock_core, _ = mock_k8s_clients
-        adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
+        verified = _verified_session(adapter)
 
         s3 = MagicMock()
         s3.cli_auth_command.return_value = ""  # ambient (IRSA) on S3
@@ -232,6 +247,7 @@ class TestTerminateSession:
                 namespace="bioaf-notebooks",
                 working_bucket="bioaf-working-5f6286",
                 gcs_home_prefix="s3://bioaf-working-5f6286/notebooks/7/",
+                **verified,
             )
 
         all_calls = str(mock_stream.call_args_list)
@@ -247,8 +263,7 @@ class TestTerminateSession:
         `gsutil cp`/rsync (the legacy GCP behavior, byte-identical to pre-drain);
         the host-side storage-adapter listing is AWS-only. Regression guard: routing
         the GCS listing through the adapter broke output persistence on GCP."""
-        mock_core, _ = mock_k8s_clients
-        adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
+        verified = _verified_session(adapter)
 
         with patch("kubernetes.stream.stream") as mock_stream:
             mock_stream.return_value = ""  # empty gsutil ls output
@@ -258,6 +273,7 @@ class TestTerminateSession:
                 namespace="bioaf-notebooks",
                 working_bucket="bioaf-working",
                 gcs_home_prefix="gs://bioaf-working/notebooks/7/",
+                **verified,
             )
 
         all_calls = str(mock_stream.call_args_list)
