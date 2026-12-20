@@ -737,10 +737,13 @@ async def _discover_identity(
     returned as stored: the caller revalidates its own state and acts only under that winning identity (a record
     with nothing to discover is re-read as committed, without taking its lock).
 
-    ``expect``: identities the caller has already observed (a teardown's inventory: the Service it listed). A read
-    that disagrees is rejected whole and never establishes authority: a different object carrying the identity is
-    recorded as a conflict on that column (never discovered again, left for an operator); an object no longer
-    there, or no longer readable, records nothing (retried).
+    ``expect``: identities the caller has already observed (a teardown's inventory: the Service it listed). The
+    observation is committed first (``observed_uids``, the first one per column standing) and constrains every later
+    discovery of that column, whoever runs it: only the observed UID can ever be recorded for it. A read that
+    disagrees is rejected and never establishes authority: a different object carrying the identity is recorded as a
+    conflict on that column (never discovered again, left for an operator). For the caller that made the
+    observation, an object no longer there, or no longer readable, records nothing (retried); for a later caller the
+    unmet column simply records nothing while the rest of the viewer is decided.
 
     Each resource on its own: one that could not be read is not recorded and stays owed (an attempt's creation
     window is not closed while any read was unknown; a legacy viewer keeps it ``discovery_pending``); the others are
@@ -750,6 +753,8 @@ async def _discover_identity(
     if not _discoverable(record, _now()):
         await db.refresh(record)  # nothing to discover: the stored identity, as committed now, governs
         return ViewerIdentity("verified")
+    if expect:
+        await _remember_observed(db, record, expect)
     legacy_unbound = record.attempt == LEGACY_ATTEMPT and not record.cluster_instance
     if legacy_unbound:
         cluster = cluster or await adapter.workload_cluster_instance()
@@ -783,7 +788,9 @@ async def _discover_identity(
         # Superseded while the cluster was read: nothing new is adopted; the stored identity governs.
         return ViewerIdentity("verified")
     objects = {"deployment_uid": read.deployment, "service_uid": read.service, "key_secret_uid": read.key_secret}
-    for column, uid in (expect or {}).items():
+    for column, uid in _observed(record).items():
+        if column not in eligible:
+            continue
         seen = objects[column]
         if seen.state == "owned" and seen.uid != uid:
             conflicts = sorted({*((record.observation or {}).get("identity_conflicts") or ()), column})
@@ -792,7 +799,7 @@ async def _discover_identity(
             await db.commit()
             await _lock(db, record)
             return ViewerIdentity("uncertain", detail="another object took its name after it was listed")
-        if seen.state != "owned" or seen.uid is None:
+        if column in (expect or {}) and (seen.state != "owned" or seen.uid is None):
             return ViewerIdentity("uncertain", detail="it is no longer what was listed")
     unknown = {c for c, o in objects.items() if o.state == "unknown"}
     found = {c: o.uid for c, o in objects.items() if o.state == "owned" and o.uid and c in eligible}
@@ -823,6 +830,37 @@ async def _discover_identity(
     await db.commit()
     await _lock(db, record)
     return ViewerIdentity("verified")
+
+
+def _observed(record: CellxgeneViewerWorkload) -> dict[str, str]:
+    """The UIDs an inventory observed for ``record``'s still unrecorded, unconflicted columns (``observed_uids``):
+    the only identity discovery may ever record for each."""
+    observation = record.observation or {}
+    conflicts = set(observation.get("identity_conflicts") or ())
+    return {
+        column: uid
+        for column, uid in (observation.get("observed_uids") or {}).items()
+        if column in UID_COLUMNS and uid and getattr(record, column) is None and column not in conflicts
+    }
+
+
+async def _remember_observed(db: AsyncSession, record: CellxgeneViewerWorkload, expect: dict[str, str | None]) -> None:
+    """Commit a caller's observation (``expect``) as a constraint on ``record``'s discovery, under its row lock and
+    before anything is read, so an inconclusive verification still leaves it: per column not yet recorded, the first
+    observation stands (a later, different one is then a conflict, never a replacement)."""
+    await _lock(db, record)
+    observation = dict(record.observation or {})
+    observed = dict(observation.get("observed_uids") or {})
+    added = {
+        column: uid
+        for column, uid in expect.items()
+        if uid and column in UID_COLUMNS and getattr(record, column) is None and not observed.get(column)
+    }
+    if added:
+        record.observation = {**observation, "observed_uids": {**observed, **added}}
+        record.updated_at = _now()
+    await db.commit()
+    await _lock(db, record)
 
 
 async def _verified_identity(db: AsyncSession, adapter, record: CellxgeneViewerWorkload) -> ViewerIdentity:

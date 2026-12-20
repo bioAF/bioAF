@@ -1430,3 +1430,77 @@ async def test_concurrent_legacy_record_creation_converges_on_one_record(session
     await asyncio.wait_for(task, timeout=30)
     records = await _records(world)
     assert len(records) == 1 and records[0].attempt == svc.LEGACY_ATTEMPT
+
+
+# -- review of 06db1679 ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("then", ["teardown", "unpublish"])
+@pytest.mark.parametrize("verification", ["timeout", "gone"])
+@pytest.mark.asyncio
+async def test_an_inconclusive_teardown_verification_never_lets_a_later_service_be_authorized(
+    session, world, verification, then
+):
+    """Finding 3: the teardown's inventory lists the legacy viewer's Service A; its verification then times out, or
+    finds A gone. The teardown refuses, and its observation of A stays a constraint on discovery: once Service B
+    takes the name, neither a retried teardown nor an Unpublish adopts or deletes B."""
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    cluster = Cluster()
+    pub_id = await _legacy_publication(session, world)
+    _legacy_objects(cluster, pub_id)
+    name = f"cellxgene-{pub_id}"
+    real_read = cluster.core.read_namespaced_service.side_effect
+    first: list = []
+
+    def list_services(namespace, label_selector=None):
+        listed = SimpleNamespace(
+            items=[__import__("copy").deepcopy(o) for (k, _), o in cluster.objects.items() if k == "service"]
+        )
+        if not first:
+            first.append(True)
+            if verification == "gone":
+                cluster.objects.pop(("service", name))
+            else:
+
+                def times_out(name, namespace):
+                    cluster.core.read_namespaced_service.side_effect = real_read
+                    raise TimeoutError("the Service read timed out")
+
+                cluster.core.read_namespaced_service.side_effect = times_out
+        return listed
+
+    cluster.core.list_namespaced_service.side_effect = list_services
+    target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        with pytest.raises(svc.ViewerListenerCleanupIncomplete):
+            await svc.release_viewer_listeners(
+                world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
+            )
+        await svc.reopen_viewer_creation(world["factory"])
+    assert all(r.service_uid is None for r in await _records(world))
+    # Service B takes the name.
+    if verification == "gone":
+        from kubernetes.client import V1ObjectMeta, V1Service, V1ServiceSpec
+
+        labels = {"bioaf.io/managed": "true", "bioaf.io/publication": str(pub_id)}
+        cluster.objects[("service", name)] = V1Service(
+            metadata=V1ObjectMeta(name=name, uid="replacement", labels=labels),
+            spec=V1ServiceSpec(selector={"app": name}, type="LoadBalancer"),
+        )
+    else:
+        _replace(cluster, "service", name, "replacement")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        if then == "teardown":
+            with pytest.raises(svc.ViewerListenerCleanupIncomplete):
+                await svc.release_viewer_listeners(
+                    world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
+                )
+            await svc.reopen_viewer_creation(world["factory"])
+        else:
+            await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+            await session.commit()
+    await _pass(world, cluster, minutes=0)
+    assert ("service", name) in cluster.objects, "the replacement Service was deleted"
+    assert cluster.objects[("service", name)].metadata.uid == "replacement"
+    assert all(r.service_uid != "replacement" for r in await _records(world))
