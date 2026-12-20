@@ -377,6 +377,33 @@ async def _ids(factory, query) -> list[int]:
         return list((await db.execute(query)).scalars().all())
 
 
+async def _least_recently_attempted(factory, *conditions, field: str, now: datetime, limit: int) -> list[int]:
+    """The one retry schedule for work that may keep failing (recorded outputs, owed input links): the oldest
+    attempt first (never attempted before all), each stamped with this attempt (``lifecycle.<field>``) before it
+    runs, so items that keep failing rotate to the back and never starve the rest. A row another worker holds
+    is not stamped (it is being worked on)."""
+    ids = await _ids(
+        factory,
+        select(NotebookSession.id)
+        .where(*conditions)
+        .order_by(_lifecycle_field(field).asc().nulls_first(), NotebookSession.id)
+        .limit(limit),
+    )
+    if ids:
+        async with factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+                    "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+                    "|| jsonb_build_object(CAST(:field AS text), CAST(:now AS text))) WHERE id IN ("
+                    "SELECT id FROM compute_sessions WHERE id = ANY(:ids) FOR UPDATE SKIP LOCKED)"
+                ),
+                {"field": field, "now": now.isoformat(), "ids": list(ids)},
+            )
+            await db.commit()
+    return ids
+
+
 async def _load(db: AsyncSession, session_id: int) -> NotebookSession | None:
     return (await db.execute(select(NotebookSession).where(NotebookSession.id == session_id))).scalar_one_or_none()
 
@@ -1161,18 +1188,20 @@ async def link_inputs(db: AsyncSession, ns) -> bool:
     return linked
 
 
-async def retry_input_links(factory, *, session_types: tuple[str, ...], limit: int = CLEANUP_BATCH) -> int:
+async def retry_input_links(
+    factory, *, session_types: tuple[str, ...], limit: int = CLEANUP_BATCH, now: datetime | None = None
+) -> int:
     """The recovery of owed input links (``input_links: owed``), whatever the session's status or cleanup: each
-    through ``link_inputs`` in its own short transaction. Returns how many are linked now."""
-    ids = await _ids(
+    through ``link_inputs`` in its own short transaction, on the one retry schedule
+    (``_least_recently_attempted``), so links that keep failing never starve later sessions. Returns how many
+    are linked now."""
+    ids = await _least_recently_attempted(
         factory,
-        select(NotebookSession.id)
-        .where(
-            NotebookSession.session_type.in_(session_types),
-            _lifecycle_field("input_links") == "owed",
-        )
-        .order_by(NotebookSession.id)
-        .limit(limit),
+        NotebookSession.session_type.in_(session_types),
+        _lifecycle_field("input_links") == "owed",
+        field="input_links_attempted_at",
+        now=now or datetime.now(timezone.utc),
+        limit=limit,
     )
     linked = 0
     for session_id in ids:
@@ -1329,7 +1358,7 @@ async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     counts = {"observed": 0, "cleaned": 0, "errors": 0}
     # Owed input provenance, independently of cleanup (and of whether the backend manages workloads).
-    counts["linked"] = await retry_input_links(factory, session_types=tuple(INTERACTIVE_SESSION_TYPES))
+    counts["linked"] = await retry_input_links(factory, session_types=tuple(INTERACTIVE_SESSION_TYPES), now=now)
     if getattr(get_notebook_adapter(), "manages_workloads", False) is not True:
         return counts
 
@@ -1401,31 +1430,15 @@ async def reconcile_pass(factory, *, now: datetime | None = None) -> dict:
     # worker finishes them from the record. Only a finished session's: one still running (its Stop died
     # after recording the files) keeps working, and its next confirmed save replaces the record.
     # Least recently attempted first, stamped before the attempt, so ones that keep failing rotate.
-    outputs = await _ids(
+    outputs = await _least_recently_attempted(
         factory,
-        select(NotebookSession.id)
-        .where(
-            NotebookSession.status.in_(FINISHED),
-            NotebookSession.session_type.in_(INTERACTIVE_SESSION_TYPES),
-            func.jsonb_typeof(NotebookSession.provider_metadata["lifecycle"]["outputs_pending"]) == "object",
-        )
-        .order_by(_lifecycle_field("outputs_attempted_at").asc().nulls_first(), NotebookSession.id)
-        .limit(CLEANUP_BATCH),
+        NotebookSession.status.in_(FINISHED),
+        NotebookSession.session_type.in_(INTERACTIVE_SESSION_TYPES),
+        func.jsonb_typeof(NotebookSession.provider_metadata["lifecycle"]["outputs_pending"]) == "object",
+        field="outputs_attempted_at",
+        now=now,
+        limit=CLEANUP_BATCH,
     )
-    if outputs:
-        from sqlalchemy import text
-
-        async with factory() as db:
-            await db.execute(
-                text(
-                    "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-                    "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
-                    "|| jsonb_build_object('outputs_attempted_at', CAST(:now AS text))) WHERE id IN ("
-                    "SELECT id FROM compute_sessions WHERE id = ANY(:ids) FOR UPDATE SKIP LOCKED)"
-                ),
-                {"now": now.isoformat(), "ids": list(outputs)},
-            )
-            await db.commit()
     for session_id in outputs:
         try:
             async with factory() as db:

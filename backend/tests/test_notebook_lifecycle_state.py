@@ -700,3 +700,45 @@ async def test_an_interactive_sessions_failed_input_links_are_retried_by_recover
         await _pass(factory, adapter, monkeypatch, None)
     assert await links(ns.id) == [f.id]
     assert (await _row(factory, ns.id)).provider_metadata["lifecycle"]["input_links"] == "linked"
+
+
+# -- review of 3d73e336 (finding 7): owed input links rotate, least recently attempted first ---------------
+
+
+@pytest.mark.parametrize("session_type", ["jupyter", "headless"])
+@pytest.mark.asyncio
+async def test_persistently_failing_input_links_never_starve_a_later_session(
+    session, admin_user, factory, monkeypatch, session_type
+):
+    """A full batch (25) of sessions whose links keep failing, then one more: the 26th is reached on the next
+    pass (least recently attempted first, stamped before the attempt), as recorded outputs already rotate."""
+    from sqlalchemy import select as _select
+
+    from app.models.notebook_session_file import NotebookSessionFile
+    from app.services import notebook_lifecycle
+
+    f = await _input_file(session, admin_user)
+    rows = []
+    for _ in range(notebook_lifecycle.CLEANUP_BATCH + 1):
+        ns = await _seed(session, admin_user, status="running")
+        ns.session_type = session_type
+        ns.provider_metadata = {
+            **ns.provider_metadata,
+            "lifecycle": {**ns.provider_metadata["lifecycle"], "input_file_ids": [f.id], "input_links": "owed"},
+        }
+        rows.append(ns)
+    await session.commit()
+    last = rows[-1].id
+    real = notebook_lifecycle._insert_input_links
+
+    async def insert(db, ns, wanted):
+        if ns.id != last:
+            raise RuntimeError("these keep failing")
+        return await real(db, ns, wanted)
+
+    monkeypatch.setattr(notebook_lifecycle, "_insert_input_links", insert)
+    for _ in range(2):
+        await notebook_lifecycle.retry_input_links(factory, session_types=(session_type,))
+    async with factory() as db:
+        query = _select(NotebookSessionFile.session_id).where(NotebookSessionFile.file_id == f.id)
+        assert (await db.execute(query)).scalars().all() == [last]
