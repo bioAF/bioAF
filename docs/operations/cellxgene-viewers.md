@@ -83,11 +83,19 @@ no longer written.
 Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
 once both deletes are accepted, and `failed` if a delete could not be attempted or was refused (the
 API still answers `{"status": "unpublished"}`, as before). Either way the record stays `releasing`
-until the Deployment, its Pods and the Service are confirmed gone, and the job retries it. After 50
-attempts it becomes `retained` for an operator.
+until the Deployment, its Pods and the Service are confirmed gone, and the job retries it; once they are,
+the publication reads `unpublished`. After 50 attempts it becomes `retained` for an operator.
 
-Every delete is made only after the live object is verified to be this attempt's (managed and
-publication labels, the attempt and organization labels when present, the recorded UID) and carries
+Before every release the viewer's identity is established and recorded: any Deployment or Service UID the
+record lacks (a lost create reply, a worker that stopped during the create) is recovered from the objects
+that carry the viewer's complete identity, so a key Secret owned by that Deployment is released with it.
+When both objects are found, every create has landed and the creation window closes. A read that cannot
+finish (an unreadable cluster or inventory) deletes nothing and is retried; ownership that cannot be proved
+deletes nothing and leaves the record `retained`.
+
+Every adoption, observation and delete applies one ownership rule: managed and publication labels, the
+attempt label (an attempt's own; none at all for a viewer from before attempts), an organization label naming
+the recorded organization when present, and the recorded UID. Deletes carry
 the live UID as a precondition; a Service must also select exactly this viewer's Pods, checked on the exact
 object deleted. A namesake is never deleted (`retained`, operator review).
 
@@ -95,8 +103,9 @@ Viewers from releases before attempt records (legacy) have no recorded cluster. 
 scheduled pass) first verifies such a viewer on the current cluster with the teardown's legacy rule: its
 `cellxgene-<publication id>` Service with the managed and publication labels, a selector for its own
 viewer, and its publication (in the same organization) vouching for it; or, with no Service left, its own
-Deployment under those labels. The cluster and UIDs found are recorded, then the viewer is released
-normally. Ambiguous ownership (another organization label, a recorded attempt beside an unlabelled Service,
+Deployment under those labels (with no attempt label, and an organization label only if it names the
+publication's organization). The cluster and both UIDs found are recorded, then the viewer is released;
+from then on an object under its names without those UIDs (a replacement) is never deleted. Ambiguous ownership (another organization label, a recorded attempt beside an unlabelled Service,
 a recorded UID that differs) or nothing found on the current cluster leaves the record `retained` for an
 operator (see removal below), and the publication reads `failed`.
 
