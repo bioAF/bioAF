@@ -256,7 +256,7 @@ UID_KEYS = IDENTITY_FIELDS[1:]
 
 def launch_identity(info) -> dict:
     """The identity a launch result reports (a complete ``SessionInfo`` or a ``LaunchIncomplete``'s): the cluster
-    instance and the UID of every object it created, recorded only where nothing is (``identity_fill``)."""
+    instance and the UID of every object it created, recorded only where nothing is (``apply_launch_result``)."""
     return {key: getattr(info, key, None) for key in IDENTITY_FIELDS}
 
 

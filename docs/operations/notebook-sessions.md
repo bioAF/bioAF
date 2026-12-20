@@ -158,7 +158,10 @@ headless save, a status read decides: the notebook started or its Pod is confirm
 recorded), still starting (recovery waits until the run deadline, then its bounded save attempts decide), or
 unverifiable (a failed read, or a Pod not provably the run's: recovery waits, and past the run deadline the run is
 left for an operator with its save owed). A wait never spends a save attempt, and neither does an ownership read
-the provider could not make (`ownership_unverified`). An
+the provider could not make (`ownership_unverified`), whether at the first check or right before any command: the
+attempts already counted are kept, and only a real save failure adds one. A launch result's input provenance
+follows the same decision: a compatible result naming the created Pod links the session's inputs (retried until
+linked), a conflicting one never does. An
 adoption inside the launch window records them with the Pod's, and the upgrade step binds them once. Each Secret
 is deleted only under its recorded UID, or as owned by nothing but the recorded Pod; one carrying the session's
 labels with neither is `unrecorded` (never deleted; inside the launch window it is adopted, afterwards it is left

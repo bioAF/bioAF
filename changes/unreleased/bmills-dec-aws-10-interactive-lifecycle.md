@@ -105,7 +105,11 @@
 - Ignore a late launch answer that names another Pod, cluster or workload than the one recorded, keeping it
   for an operator.
 - Never let an Unpublish running during a compute teardown remove a viewer Service that replaced the one the
-  teardown listed.
+  teardown listed, and never deadlock a compute teardown against a File deletion.
+- Keep a background notebook run's count of failed saves when its Pod cannot be checked, and count only real
+  save failures.
+- Record a notebook's input files only from a launch answer that matches the session, including a late
+  partial answer.
 - Stop a notebook cleanup that started before a late launch reported one of the session's Secrets, so a
   Secret that replaced the session's is never deleted.
 - Record the Secrets a notebook or headless launch created even when a later launch step fails, or when

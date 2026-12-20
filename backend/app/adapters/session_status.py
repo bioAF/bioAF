@@ -68,10 +68,10 @@ async def update_compute_session(
 
 _UNSET = object()
 # The one definition of a notebook workload's recorded identity: the cluster instance and the UID of every object
-# its launch creates. Recording (a launch reply's ``identity_fill``, a partial launch, adoption, the upgrade step),
+# its launch creates. Recording (``notebook_lifecycle.apply_launch_result`` for every launch result, adoption, the upgrade step),
 # claims (``notebook_lifecycle.Ownership``), workloads built from a record and every delete use exactly these.
 IDENTITY_FIELDS = ("cluster_instance", "pod_uid", "service_uid", "access_secret_uid", "key_secret_uid")
-# The recorded identity a late launch reply may fill (``identity_fill``) but never replace.
+# The recorded identity a launch result may fill (``record_identity``) but never replace.
 IDENTITY_KEYS = frozenset(IDENTITY_FIELDS)
 # Evidence operators need, kept by every later cleanup write unless that write sets it itself: the work a
 # Pod took with it, and where a home whose restore was never confirmed was saved.
