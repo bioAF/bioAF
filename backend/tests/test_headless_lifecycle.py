@@ -2488,7 +2488,9 @@ def _starting_pod(session_id, user_id, org_id, *, uid="pod-uid-1"):
     )
 
 
-async def _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engine, *, reply):
+async def _launch_answering_late(
+    session, admin_user, monkeypatch, k8s, db_engine, *, reply, status="failed", job_ref=None, raises=None
+):
     """A headless launch whose run reconciliation failed and settled (no Pod found: cleanup ``complete``, no save
     owed, its window closed) while the create was in flight; the launch then answers with ``reply`` (a complete
     reply, or a partial one raised as ``LaunchIncomplete``), naming the Pod it created."""
@@ -2514,9 +2516,10 @@ async def _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engin
                 update(ComputeSession)
                 .where(ComputeSession.id == sid)
                 .values(
-                    status="failed",
+                    status=status,
                     failure_message="the launch outcome was never recorded",
                     provider_metadata={**(row.provider_metadata or {}), "lifecycle": lifecycle},
+                    **({"compute_job_ref": job_ref} if job_ref else {}),
                 )
             )
             await db.commit()
@@ -2533,7 +2536,11 @@ async def _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engin
         return info
 
     k8s.launch_session = launch
-    await _launch(session, admin_user, monkeypatch, k8s)
+    if raises is not None:
+        with pytest.raises(raises):
+            await _launch(session, admin_user, monkeypatch, k8s)
+    else:
+        await _launch(session, admin_user, monkeypatch, k8s)
     await session.commit()
     async with factory() as db:
         return (await db.execute(__import__("sqlalchemy").select(ComputeSession))).scalars().one()
@@ -2638,3 +2645,38 @@ async def test_an_unreadable_status_never_counts_as_a_started_notebook(
     deletes = [i for i, line in enumerate(log) if line.startswith("delete")]
     execs = [i for i, line in enumerate(log) if line.startswith("exec")]
     assert deletes and execs and min(deletes) > max(execs), log
+
+
+# -- review of f421e1f9 (finding 3): a late launch result acts only on a compatible record -------------------------
+
+
+@pytest.mark.parametrize("status", ["stopped", "failed", "completed"])
+@pytest.mark.parametrize("reply", ["complete", "partial"])
+@pytest.mark.asyncio
+async def test_a_late_launch_result_for_another_workload_reference_changes_nothing_actionable(
+    session, admin_user, monkeypatch, k8s, db_engine, reply, status
+):
+    """The run's workload reference changed while its create was in flight (the record now names another Pod). The
+    late result (complete or partial) is incompatible: its identity is not recorded, its cleanup is not reopened and
+    its status is not moved; the conflicting evidence is kept for an operator (``launch_conflict``) and recovery
+    records no lost work and completes nothing."""
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch_answering_late(
+        session, admin_user, monkeypatch, k8s, db_engine, reply=reply, status=status, job_ref="bioaf-notebook-other"
+    )
+    lifecycle = nes._lifecycle(cs)
+    assert cs.status == status and cs.compute_job_ref == "bioaf-notebook-other"
+    assert lifecycle.get("pod_uid") is None and lifecycle.get("cluster_instance") in (None, "instance-a")
+    assert lifecycle["cleanup"]["state"] == "complete" and lifecycle["cleanup"].get("save_outputs") is False
+    conflict = lifecycle.get("launch_conflict") or {}
+    assert conflict.get("pod_uid") == "pod-uid-1" and conflict.get("pod_name") == f"bioaf-notebook-{cs.id}"
+    core = FakeCore(pods=[_executed_pod(cs.id, admin_user.id, admin_user.organization_id)])
+    core.delete_is_immediate = True
+    log = await _reconcile_real(db_engine, k8s, core)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        after = nes._lifecycle(await db.get(ComputeSession, cs.id))
+    assert log == [], log
+    assert not after["cleanup"].get("work_lost"), after["cleanup"]
+    assert f"bioaf-notebook-{cs.id}" in core.pods

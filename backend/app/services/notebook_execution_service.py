@@ -211,7 +211,13 @@ class NotebookExecutionService:
                 # A refusal after something was created: what exists is recorded (only where nothing is), then the
                 # refusal is reported as before.
                 await _transition(
-                    session, cs, "failed", expect=("pending",), failure_message=str(refusal), identity_fill=created
+                    session,
+                    cs,
+                    "failed",
+                    expect=("pending",),
+                    failure_message=str(refusal),
+                    identity_fill=created,
+                    identity_reference=e.info.pod_name,
                 )
                 await session.commit()
                 raise refusal
@@ -234,6 +240,7 @@ class NotebookExecutionService:
                 failure_message=msg,
                 # A partial launch's created objects are recorded (only where nothing is), whatever else is owed.
                 identity_fill=created,
+                identity_reference=e.info.pod_name if isinstance(e, LaunchIncomplete) else None,
                 lifecycle={
                     "launch": "unknown",
                     "launch_error": {"reason": reason, "message": msg},
@@ -745,6 +752,7 @@ async def _transition(
     lifecycle: dict | None = None,
     owe_save: bool = False,
     identity_fill: dict | None = None,
+    identity_reference: str | None = None,
 ) -> bool:
     """Every status change of a headless run: one conditional statement (``transition_in``) that applies only
     while the stored run is still in ``expect`` under the same workload reference. Its work commits (claims,
@@ -770,6 +778,7 @@ async def _transition(
         identity_fill=identity_fill,
         # A headless run's Pod holds its results: a late launch result naming one owes its save (``record_identity``).
         identity_owes_pod_work=True,
+        identity_reference=identity_reference,
         **fields,
     )
     await session.refresh(cs)
@@ -838,23 +847,28 @@ async def _record_launch_reply(session: AsyncSession, cs: ComputeSession, result
     names = {k: v for k, v in {"pod_name": result.pod_name, "namespace": result.namespace}.items() if v is not None}
     from app.services.notebook_lifecycle import launch_identity
 
-    from app.adapters.session_status import identity_fill_sql, verified_identity
+    from app.adapters.session_status import identity_fill_sql
 
     from app.adapters.session_status import record_identity
 
-    # The one late-result decision first, as for a partial result (``record_identity``): on a run that already ended,
-    # a Pod recorded only now reopens its cleanup with the save owed (unless one was confirmed); on a pending run it
-    # only fills the identity, and the reply below moves it on.
+    # The one guarded late-result decision first, as for a partial result (``record_identity``): an incompatible
+    # reply (another workload reference, cluster or UID) moves nothing; on a run that already ended, a Pod recorded
+    # only now reopens its cleanup with the save owed (unless one was confirmed); on a pending run it only records the
+    # identity, and the reply below moves it on.
     await session.flush()
-    await record_identity(
+    decided = await record_identity(
         session,
         organization_id=cs.organization_id,
         session_id=cs.id,
         identity=launch_identity(result),
         owes_pod_work=True,
+        references=(cs.compute_job_ref, result.pod_name),
     )
-    # The one launch identity (the instance and every object's UID, its key Secret's included), under the one fill rule.
-    fill = verified_identity(launch_identity(result))
+    if decided == "conflict":
+        await session.refresh(cs)
+        return
+    # Identity is recorded only by the decision above; the reply fills names and moves a pending run on.
+    fill: dict = {}
     params: dict = {
         "id": cs.id,
         "org": cs.organization_id,

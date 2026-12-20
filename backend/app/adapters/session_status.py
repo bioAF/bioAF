@@ -243,22 +243,43 @@ ENDED_STATUSES = ("stopped", "failed", "completed")
 
 
 async def record_identity(
-    db, *, organization_id: int, session_id: int, identity: dict | None, owes_pod_work: bool = False
-) -> bool:
-    """The one recovery decision for a launch result that arrives after its record moved on (a complete reply or a
-    partial one alike): record what the launch verifiably created (``identity``: the API server's UIDs and the
-    instance its creates went through), only where nothing is recorded, whatever moved the record (status,
-    reference, a claim, an operator's block). A record is one launch's, so its objects are always its own.
+    db,
+    *,
+    organization_id: int,
+    session_id: int,
+    identity: dict | None,
+    owes_pod_work: bool = False,
+    references: tuple[str | None, ...] = (),
+) -> str:
+    """The one guarded decision for a launch's result, complete or partial, whatever moved its record meanwhile:
+    ``recorded``, ``unchanged`` (compatible, nothing new) or ``conflict``.
 
-    On an ended record (``ENDED_STATUSES``) what was added needs settling: a cleanup left ``complete`` is reopened
-    (``pending``); a Pod recorded only now owes its save when ``owes_pod_work`` (a headless run's results) unless a
-    save was already confirmed (``cleanup.save_confirmed``: a cleanup completed because no Pod existed is not one);
-    an operator's block stays a block (with the save recorded as owed for whoever unblocks it). Startup waiting is
-    the settling path's (a save never runs in a Pod that has not started). True if anything was added."""
+    Compatible only when the record still describes this launch: its workload reference is unset or one of
+    ``references`` (the reference the launch was made under and the Pod name it reports), and every value the result
+    reports (``identity``: the cluster instance and each UID) is either unrecorded or the same. A compatible result's
+    values are recorded only where nothing is. On an ended record (``ENDED_STATUSES``) what was added needs settling:
+    a cleanup left ``complete`` is reopened (``pending``); a Pod recorded only now owes its save when
+    ``owes_pod_work`` (a headless run's results) unless a save was already confirmed (``cleanup.save_confirmed``);
+    an operator's block stays a block (with the save recorded as owed). An incompatible result records nothing
+    actionable: its evidence is kept for an operator (``lifecycle.launch_conflict``), never granted authority, and the
+    launch window closes (its outcome is known; nothing more is adopted by labels)."""
+    import json
+
     fill = verified_identity(identity)
     if not fill:
-        return False
-    params: dict = {"id": session_id, "org": organization_id, "ended": list(ENDED_STATUSES)}
+        return "unchanged"
+    refs = [r for r in references if r]
+    params: dict = {"id": session_id, "org": organization_id, "ended": list(ENDED_STATUSES), "refs": refs}
+    compatible = " AND ".join(
+        [
+            "(compute_job_ref IS NULL OR compute_job_ref = ANY(CAST(:refs AS text[])))",
+            *(
+                f"(provider_metadata #>> '{{lifecycle,{key}}}' IS NULL "
+                f"OR provider_metadata #>> '{{lifecycle,{key}}}' = CAST(:fill_{key} AS text))"
+                for key in sorted(fill)
+            ),
+        ]
+    )
     merged = identity_fill_sql("COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)", fill, params)
     missing = " OR ".join(f"provider_metadata #>> '{{lifecycle,{key}}}' IS NULL" for key in sorted(fill))
     cleanup = "COALESCE(provider_metadata #> '{lifecycle,cleanup}', '{}'::jsonb)"
@@ -283,13 +304,35 @@ async def record_identity(
         text(
             "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
             f"|| jsonb_build_object('lifecycle', ({merged}) || {reopened}) "
-            f"WHERE id = :id AND organization_id = :org AND ({missing})"
+            f"WHERE id = :id AND organization_id = :org AND {compatible} AND ({missing})"
         ),
         params,
     )
     if result.rowcount:
-        logger.info("Session %s: a launch's verified identity recorded after its record moved on", session_id)
-    return bool(result.rowcount)
+        logger.info("Session %s: a launch's verified identity recorded", session_id)
+        return "recorded"
+    held = await db.execute(
+        text(f"SELECT {compatible} FROM compute_sessions WHERE id = :id AND organization_id = :org"), params
+    )
+    row = held.first()
+    if row is None or row[0]:
+        return "unchanged"
+    evidence = {**fill, "pod_name": next((r for r in reversed(refs)), None), "at": params["now"]}
+    await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+            "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
+            "|| jsonb_build_object('launch_conflict', CAST(:evidence AS jsonb), 'late_launch_until', NULL)) "
+            "WHERE id = :id AND organization_id = :org"
+        ),
+        {"id": session_id, "org": organization_id, "evidence": json.dumps(evidence)},
+    )
+    logger.warning(
+        "Session %s: a launch result names another workload, cluster or UID than the one recorded; kept for an "
+        "operator, nothing acted on",
+        session_id,
+    )
+    return "conflict"
 
 
 async def transition_in(db, **kwargs) -> bool:
@@ -304,19 +347,23 @@ async def transition_in(db, **kwargs) -> bool:
     for key in ("status", "failure_reason", "failure_message", "lifecycle", "started_at"):
         kwargs.setdefault(key, None)
     owes_pod_work = kwargs.pop("identity_owes_pod_work", False)
+    reference = kwargs.pop("identity_reference", None)
+    identity = kwargs.pop("identity_fill", None)
+    if verified_identity(identity):
+        # A launch's result goes through the one guarded decision first (``record_identity``), whether or not its
+        # requested transition still applies; an incompatible result moves nothing.
+        decided = await record_identity(
+            db,
+            organization_id=kwargs["organization_id"],
+            session_id=kwargs["session_id"],
+            identity=identity,
+            owes_pod_work=owes_pod_work,
+            references=(kwargs.get("expected_job_ref"), reference),
+        )
+        if decided == "conflict":
+            return False
     statement = _transition_statement(**kwargs)
     if statement is None:
         return False
     result = await db.execute(*statement)
-    applied = bool(result.rowcount)
-    if not applied and kwargs.get("identity_fill"):
-        # A launch's verified identity never depends on whether its requested transition still applies: the one
-        # late-result decision records and settles it.
-        await record_identity(
-            db,
-            organization_id=kwargs["organization_id"],
-            session_id=kwargs["session_id"],
-            identity=kwargs["identity_fill"],
-            owes_pod_work=owes_pod_work,
-        )
-    return applied
+    return bool(result.rowcount)

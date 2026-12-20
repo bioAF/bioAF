@@ -1375,11 +1375,14 @@ async def test_the_upgrade_step_keeps_known_uids_of_absent_objects_and_report_ag
 
 
 @pytest.mark.parametrize("status", ["pending", "running", "stopped"])
+@pytest.mark.parametrize("reply_pod", ["adopted-pod", "reply-pod"], ids=["same pod", "another pod"])
 async def test_a_late_launch_reply_fills_missing_identity_without_replacing_recorded_uids(
-    session, admin_user, db_engine, status
+    session, admin_user, db_engine, status, reply_pod
 ):
     """A launch reply that arrives after adoption recorded the launch's objects fills only what is missing:
-    the adopted UIDs stand, whatever status the session reached meanwhile."""
+    the adopted UIDs stand, whatever status the session reached meanwhile. A reply naming another Pod than the
+    adopted one is incompatible (review of f421e1f9): it records nothing, and its evidence is kept for an
+    operator."""
     from types import SimpleNamespace
 
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -1391,15 +1394,19 @@ async def test_a_late_launch_reply_fills_missing_identity_without_replacing_reco
     adopted = {"reserved_at": "x", "cluster_instance": "instance-test", "pod_uid": "adopted-pod"}
     ns = await _seed(session, admin_user, status=status, metadata={"lifecycle": adopted}, unbound=True)
     result = SimpleNamespace(
-        status="starting", access_url=None, pod_uid="reply-pod", service_uid="reply-svc", cluster_instance=None
+        status="starting", access_url=None, pod_uid=reply_pod, service_uid="reply-svc", cluster_instance=None
     )
     async with factory() as db:
         row = await db.get(type(ns), ns.id)
         await _complete_reserved_launch(db, row, result)
         await db.commit()
     lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
-    assert (lifecycle["pod_uid"], lifecycle["service_uid"]) == ("adopted-pod", "reply-svc")
     assert lifecycle["late_launch_until"] is None
+    if reply_pod == "adopted-pod":
+        assert (lifecycle["pod_uid"], lifecycle["service_uid"]) == ("adopted-pod", "reply-svc")
+    else:
+        assert lifecycle["pod_uid"] == "adopted-pod" and "service_uid" not in lifecycle
+        assert lifecycle["launch_conflict"]["pod_uid"] == "reply-pod"
 
 
 # -- amendment step 4: one save and release decision ----------------------------------------------
