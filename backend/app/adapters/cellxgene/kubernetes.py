@@ -86,6 +86,15 @@ def viewer_key_secret_name(workload: ViewerWorkload) -> str:
     return f"{base}-{workload.attempt}" if workload.attempt else base
 
 
+def viewer_service_owned(svc, workload: ViewerWorkload) -> bool:
+    """The viewer's Service, its complete identity: the viewer ownership rule (labels, recorded UID) and a selector
+    choosing exactly this viewer's Pods. Applied to the exact object read for an address, an observation and a
+    delete (whose UID and version preconditions then pin that object)."""
+    spec = getattr(svc, "spec", None)
+    selector = dict(getattr(spec, "selector", None) or {}) if spec is not None else {}
+    return _owned(svc, workload) and selector == {"app": workload.deployment_name}
+
+
 def viewer_secret_owned(secret, workload: ViewerWorkload) -> bool:
     """The attempt's key Secret under the one workload-Secret rule (``key_secret.secret_owned``): bioAF's, the
     attempt's labels, owned by nothing but the attempt's recorded Deployment."""
@@ -570,8 +579,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 core_v1.read_namespaced_service, name=workload.service_name, namespace=workload.namespace
             )
             # The Service must select exactly this viewer's Pods before its address means anything.
-            selector = dict(getattr(svc.spec, "selector", None) or {}) if getattr(svc, "spec", None) else {}
-            if _owned(svc, workload) and selector == {"app": workload.deployment_name}:
+            if viewer_service_owned(svc, workload):
                 service_present = True
                 observation["service_uid"] = _uid(svc)
                 address = await self._service_address(workload, handle.api_client, _uid(svc))
@@ -736,7 +744,11 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             unread = ResourceRelease(state="failed", detail=type(exc).__name__)
             return ViewerRelease(deployment=unread, service=unread, pods=unread)
         service = await self._release_one(
-            core_v1.read_namespaced_service, core_v1.delete_namespaced_service, workload.service_name, workload
+            core_v1.read_namespaced_service,
+            core_v1.delete_namespaced_service,
+            workload.service_name,
+            workload,
+            owned=lambda obj: viewer_service_owned(obj, workload),
         )
         if service_only:
             return ViewerRelease(deployment=ResourceRelease(state="absent"), service=service)

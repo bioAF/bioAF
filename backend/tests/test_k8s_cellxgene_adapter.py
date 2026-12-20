@@ -117,6 +117,7 @@ def _owned(publication_id: int, *, ready: int = 0, uid: str = "uid-1"):
     obj.metadata.uid = uid
     obj.metadata.deletion_timestamp = None
     obj.status.ready_replicas = ready
+    obj.spec.selector = {"app": f"cellxgene-{publication_id}"}  # a Service selects exactly the viewer's Pods
     return obj
 
 

@@ -372,3 +372,22 @@ async def test_the_teardown_inventory_is_listed_only_on_the_expected_cluster(ada
     with pytest.raises(ViewerClusterChangedError):
         await adapter.list_viewer_services(expected_instance="instance-b")
     assert core.list_namespaced_service.call_count == 1
+
+
+# -- review of 3d73e336 (finding 5): the exact Service deleted has the complete identity -------------------
+
+
+@pytest.mark.parametrize("service_only", [True, False], ids=["teardown", "release"])
+@pytest.mark.asyncio
+async def test_a_service_whose_selector_changed_after_the_inventory_is_never_deleted(adapter, service_only):
+    """The teardown inventory verified the Service; before its delete the selector was changed (same UID, newer
+    version). The object about to be deleted is verified again in full, selector included: nothing is deleted."""
+    from kubernetes.client import V1ServiceSpec
+
+    changed = _obj("service", "svc-uid")
+    changed.spec = V1ServiceSpec(selector={"app": "something-else"})
+    changed.metadata.resource_version = "8"
+    apps, core = _clients(adapter, svc=changed)
+    release = await adapter.release_viewer(W, service_only=service_only)
+    assert release.service.state == "blocked" and not release.complete
+    core.delete_namespaced_service.assert_not_called()
