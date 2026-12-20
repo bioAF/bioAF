@@ -760,11 +760,12 @@ class KubernetesNotebookProvider(NotebookProvider):
             candidates.append(cfg.get("notebook_runner_role_arn"))
         return recorded_identity(candidates, workload="notebook session")
 
-    def _ensure_gcs_secret(self, namespace: str, core_client, cfg: Mapping[str, Any], session_spec: dict) -> bool:
+    def _ensure_gcs_secret(self, namespace: str, core_client, cfg: Mapping[str, Any], session_spec: dict):
         """The session's own key Secret for GCS access through ``core_client`` with the key from ``cfg`` (the
         client and configuration of one cluster, ``ClusterHandle``), by the one staging rule
         (``key_secret.stage_workload_key``: key mode only, immutable, this session's own, never replaced, so a
-        later rotation never reaches its containers). True when it may be mounted."""
+        later rotation never reaches its containers): its verified identity (``StagedSecret``) when it may be
+        mounted, else None."""
         from app.adapters.kubernetes import key_secret
 
         discovery = launch_workload(session_spec, namespace).model_copy(update={"strict": False})
@@ -782,7 +783,7 @@ class KubernetesNotebookProvider(NotebookProvider):
             raise
         except Exception as exc:
             logger.warning("Error staging the GCS key secret (error_type=%s)", type(exc).__name__)
-            return False
+            return None
 
     def _patch_sa_annotation(self, core_v1, namespace: str, gcp_sa_email: str) -> None:
         """Ensure the bioaf-notebook-runner KSA carries the pod-identity binding (the upgrade path, where it
@@ -1297,11 +1298,12 @@ class KubernetesNotebookProvider(NotebookProvider):
             raise NotebookClusterChangedError(
                 "The cluster could not be confirmed while the session was being started."
             ) from exc
-        has_gcs_secret = (
+        staged_key = (
             await k8s_call(self._ensure_gcs_secret, namespace, handle.core, current, session_spec)
             if current is not None
-            else False
+            else None
         )
+        has_gcs_secret = staged_key is not None
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
         gcs_home_prefix = pod_manifest.pop("_gcs_home_prefix")
@@ -1327,8 +1329,9 @@ class KubernetesNotebookProvider(NotebookProvider):
         # A lost create reply is read back and adopted by its labels: an explicit discovery (a verified create
         # result, on the instance this launch acquired), the only place a launch matches without a UID.
         discovery = workload.model_copy(update={"strict": False})
+        access_secret = None
         if secret_name:
-            await self._create_or_adopt(
+            access_secret = await self._create_or_adopt(
                 "secret",
                 secret_name,
                 core_client.read_namespaced_secret,
@@ -1362,22 +1365,30 @@ class KubernetesNotebookProvider(NotebookProvider):
             raise
         logger.info("Created pod %s in %s", pod_name, namespace)
         pod_uid = getattr(getattr(created_pod, "metadata", None), "uid", None)
+        # Each Secret with the identity its create (or adoption) returned: owner attachment is bound to it.
+        access_uid = getattr(getattr(access_secret, "metadata", None), "uid", None)
         owned_secrets = [
-            name for name in (secret_name, key_secret_name(session_id) if has_gcs_secret else None) if name
+            (name, uid)
+            for name, uid in (
+                (secret_name, access_uid if isinstance(access_uid, str) else None),
+                (key_secret_name(session_id), staged_key.uid) if staged_key is not None else (None, None),
+            )
+            if name and uid
         ]
         if isinstance(pod_uid, str):
             from app.adapters.kubernetes.key_secret import attach_owner
 
             owned_by_pod = discovery.model_copy(update={"pod_uid": pod_uid})
             owner = {"apiVersion": "v1", "kind": "Pod", "name": pod_name, "uid": pod_uid}
-            for owned_secret in owned_secrets:
-                # Owned by the Pod (Kubernetes deletes it with it), under the one Secret rule; the release also
-                # deletes it under that rule.
+            for owned_secret, staged_uid in owned_secrets:
+                # Owned by the Pod (Kubernetes deletes it with it), under the one Secret rule and only the object
+                # created (its UID); the release also deletes it under that rule.
                 if not await k8s_call(
                     attach_owner,
                     core_client,
                     namespace=namespace,
                     name=owned_secret,
+                    uid=staged_uid,
                     owned=lambda obj: secret_is_owned(obj, owned_by_pod),
                     owner=owner,
                 ):

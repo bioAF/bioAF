@@ -134,7 +134,8 @@ def viewer_service_document_owned(document: dict, workload: ViewerWorkload) -> b
 
 def viewer_secret_owned(secret, workload: ViewerWorkload) -> bool:
     """The attempt's key Secret under the one workload-Secret rule (``key_secret.secret_owned``): bioAF's, the
-    attempt's labels, owned by nothing but the attempt's recorded Deployment."""
+    attempt's labels, and either its recorded UID or (discovery only, no UID recorded) owned by nothing but the
+    attempt's recorded Deployment."""
     from app.adapters.kubernetes.key_secret import secret_owned
 
     return secret_owned(
@@ -142,6 +143,7 @@ def viewer_secret_owned(secret, workload: ViewerWorkload) -> bool:
         labels_match=lambda labels: _labels_owned(labels, workload),
         owner_kind="Deployment",
         owner_uid=workload.deployment_uid,
+        secret_uid=workload.key_secret_uid,
     ) and _uid_ok(_uid(secret), workload.key_secret_uid, workload)
 
 
@@ -264,13 +266,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             raise RuntimeError("Cellxgene image not built yet. Enable the cellxgene component to trigger a build.")
         return uri
 
-    async def _ensure_gcp_secret(
-        self, namespace: str, core_v1, cfg: Mapping[str, Any], workload: ViewerWorkload
-    ) -> bool:
+    async def _ensure_gcp_secret(self, namespace: str, core_v1, cfg: Mapping[str, Any], workload: ViewerWorkload):
         """The attempt's own key Secret for the viewer's download through ``core_v1`` with the key from ``cfg``
         (one cluster's client and configuration), by the one staging rule shared with notebooks
-        (``key_secret.stage_workload_key``: key mode only, immutable, this attempt's own, never replaced). False:
-        the Pod authenticates with workload identity and must not mount a key."""
+        (``key_secret.stage_workload_key``: key mode only, immutable, this attempt's own, never replaced): its
+        verified identity (``StagedSecret``). None: the Pod authenticates with workload identity and must not
+        mount a key."""
         from app.adapters.kubernetes import key_secret
 
         return await k8s_call(
@@ -281,7 +282,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             cfg=cfg,
             uses_key=self._gke.uses_credential("gcp_service_account_key"),
             labels=viewer_labels(workload),
-            owned=lambda obj: viewer_secret_owned(obj, workload),
+            owned=lambda obj: viewer_secret_owned(obj, workload.model_copy(update={"strict": False})),
         )
 
     async def deploy(  # type: ignore[override]
@@ -338,19 +339,13 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             raise ViewerClusterChangedError(
                 "The cluster could not be confirmed while the viewer was being created."
             ) from exc
-        has_gcs_key = (
-            await self._ensure_gcp_secret(namespace, handle.core, current, workload) if current is not None else False
+        # The staged Secret's verified identity comes from staging itself (the create's answer, or the adopted
+        # object), carried through owner attachment and recorded with the attempt: never looked up separately.
+        staged = (
+            await self._ensure_gcp_secret(namespace, handle.core, current, workload) if current is not None else None
         )
-        key_secret_uid = None
-        if has_gcs_key:
-            # The key Secret's UID, recorded with the others so its release is under its own identity.
-            try:
-                staged = await k8s_call(
-                    handle.core.read_namespaced_secret, name=viewer_key_secret_name(workload), namespace=namespace
-                )
-                key_secret_uid = _uid(staged) if viewer_secret_owned(staged, workload) else None
-            except Exception:
-                key_secret_uid = None  # identified before its release, inside the creation window
+        has_gcs_key = staged is not None
+        key_secret_uid = staged.uid if staged is not None else None
 
         name = workload.deployment_name
         labels = viewer_labels(workload)
@@ -483,9 +478,9 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             lambda obj: viewer_deployment_owned(obj, workload),
         )
         logger.info("Created cellxgene deployment %s in %s", name, namespace)
-        if has_gcs_key and _uid(created):
-            # Owned by the Deployment (Kubernetes deletes the key with it), under the one Secret rule; the release
-            # also deletes it under that rule.
+        if staged is not None and _uid(created):
+            # Owned by the Deployment (Kubernetes deletes the key with it), under the one Secret rule and only the
+            # staged object (its UID); otherwise the release deletes it under its recorded UID.
             from app.adapters.kubernetes.key_secret import attach_owner
 
             owned_by = workload.model_copy(update={"deployment_uid": _uid(created)})
@@ -494,6 +489,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
                 core_v1,
                 namespace=namespace,
                 name=viewer_key_secret_name(workload),
+                uid=staged.uid,
                 owned=lambda obj: viewer_secret_owned(obj, owned_by),
                 owner={"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": _uid(created)},
             ):
@@ -804,7 +800,12 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         cluster instance. ``service_only`` releases just the Service (compute teardown: it lets the cloud
         controller remove the load balancer while the cluster still exists). Without a recorded cluster instance
         nothing is read or deleted (``blocked``): absence there would prove nothing.
+
+        Delete authority is the recorded identity, enforced here whatever the caller passes: each object only under
+        the UID recorded for it (``strict``); one carrying the viewer's labels without a recorded UID is
+        ``unrecorded`` and never deleted. Label-only verification belongs to discovery (``read_viewer_identity``).
         """
+        workload = workload.model_copy(update={"strict": True})
         if not workload.cluster_instance:
             unverified = ResourceRelease(state="blocked", detail="no recorded cluster")
             return ViewerRelease(deployment=unverified, service=unverified, pods=unverified)
@@ -834,7 +835,11 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             propagation="Foreground",
             rule=viewer_deployment_owned,
         )
-        pods = await self._pods_gone(core_v1, workload)
+        if deployment.state in ("blocked", "unrecorded"):
+            # The Pods under the name belong to a Deployment that is not (provably) this viewer's: not its to await.
+            pods = ResourceRelease(state=deployment.state, detail="the Pods belong to a Deployment not this viewer's")
+        else:
+            pods = await self._pods_gone(core_v1, workload)
         key = await self._release_one(
             core_v1.read_namespaced_secret,
             core_v1.delete_namespaced_secret,
@@ -914,12 +919,13 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
     async def teardown(self, publication_id: int, *, workload: ViewerWorkload | None = None) -> CellxgeneInstance:
         """Release a publication's viewer (``workload``: the recorded attempt, with its cluster instance).
 
-        Raises when any resource could not be released (as before: a failure must surface), never deleting a
-        namesake; by publication alone (no recorded cluster) nothing is verifiable, so it raises. Prefer
-        ``release_viewer`` with the recorded workload.
+        ``STOPPED`` only once the release is confirmed (every resource gone); anything else raises (a failure, a
+        namesake, an object never recorded, a deletion not yet confirmed), never deleting a namesake; by publication
+        alone (no recorded cluster) nothing is verifiable, so it raises. Prefer ``release_viewer`` with the recorded
+        workload.
         """
         release = await self.release_viewer(workload or viewer_workload(publication_id))
-        if release.failed or release.blocked:
+        if not release.complete:
             raise RuntimeError(f"cellxgene viewer {publication_id} was not released: {release.summary()}")
         return CellxgeneInstance(
             publication_id=publication_id,

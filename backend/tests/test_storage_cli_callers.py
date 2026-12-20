@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.adapters.kubernetes.key_secret import StagedSecret
+
 from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
 from app.adapters.storage.gcs import GcsStorageProvider
@@ -200,7 +202,12 @@ async def test_cellxgene_downloads_the_dataset_literally(sh, tmp_path, has_key):
     with (
         patch.object(provider, "_get_api_client_async", new_callable=AsyncMock),
         patch.object(provider, "_resolve_image", new_callable=AsyncMock, return_value="img"),
-        patch.object(provider, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=has_key),
+        patch.object(
+            provider,
+            "_ensure_gcp_secret",
+            new_callable=AsyncMock,
+            return_value=StagedSecret(uid="key-uid") if has_key else None,
+        ),
         # The staging configuration (verified target, key mode) is covered in test_key_secret_staging.py.
         patch("app.adapters.kubernetes.key_secret.staging_config", AsyncMock(return_value={})),
         patch.object(provider._gke, "get_api_client", MagicMock()),

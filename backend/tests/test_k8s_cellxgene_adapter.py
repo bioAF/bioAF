@@ -7,14 +7,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.adapters.kubernetes.key_secret import StagedSecret
 from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
 
 INSTANCE = "instance-a"
 
 
-def _w(publication_id: int):
+def _w(publication_id: int, **recorded):
     """The recorded attempt (every attempt records the cluster it is created on; the fixture's client targets it)."""
-    return viewer_workload(publication_id, cluster_instance=INSTANCE)
+    return viewer_workload(publication_id, cluster_instance=INSTANCE, **recorded)
+
+
+def _recorded(publication_id: int):
+    """The attempt with the UIDs recorded for its Deployment and Service (``_owned``'s): the only identity a release
+    deletes under."""
+    return _w(publication_id, deployment_uid="uid-1", service_uid="uid-2")
 
 
 @pytest.fixture
@@ -48,7 +55,7 @@ def mock_k8s(adapter):
             new_callable=AsyncMock,
             return_value="us-central1-docker.pkg.dev/p/r/bioaf-cellxgene:latest",
         ),
-        patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock),
+        patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=None),
         patch.object(adapter, "_get_k8s_apps_client", return_value=mock_apps),
         patch.object(adapter, "_get_k8s_core_client", return_value=mock_core),
         patch.object(adapter, "_get_k8s_rbac_client", return_value=mock_rbac),
@@ -153,13 +160,13 @@ class TestCellxgeneTeardown:
     @pytest.mark.asyncio
     async def test_teardown_returns_stopped(self, adapter, mock_k8s):
         _owned_resources(mock_k8s, 1)
-        result = await adapter.teardown(1, workload=_w(1))
+        result = await adapter.teardown(1, workload=_recorded(1))
         assert result.status == "stopped"
 
     @pytest.mark.asyncio
     async def test_teardown_deletes_deployment_and_service(self, adapter, mock_k8s):
         _owned_resources(mock_k8s, 1)
-        await adapter.teardown(1, workload=_w(1))
+        await adapter.teardown(1, workload=_recorded(1))
         dep = mock_k8s["apps"].delete_namespaced_deployment.call_args.kwargs
         svc = mock_k8s["core"].delete_namespaced_service.call_args.kwargs
         assert (dep["name"], dep["namespace"]) == ("cellxgene-1", "bioaf-cellxgene")
@@ -184,7 +191,7 @@ class TestCellxgeneTeardown:
         _owned_resources(mock_k8s, 1)
         mock_k8s["apps"].delete_namespaced_deployment.side_effect = ApiException(status=403)
         with pytest.raises(RuntimeError, match="not released"):
-            await adapter.teardown(1, workload=_w(1))
+            await adapter.teardown(1, workload=_recorded(1))
 
     @pytest.mark.asyncio
     async def test_teardown_deletes_service_even_if_deployment_delete_fails(self, adapter, mock_k8s):
@@ -193,7 +200,7 @@ class TestCellxgeneTeardown:
         _owned_resources(mock_k8s, 1)
         mock_k8s["apps"].delete_namespaced_deployment.side_effect = ApiException(status=500)
         with pytest.raises(RuntimeError):
-            await adapter.teardown(1, workload=_w(1))
+            await adapter.teardown(1, workload=_recorded(1))
         assert mock_k8s["core"].delete_namespaced_service.call_args.kwargs["name"] == "cellxgene-1"
 
     @pytest.mark.asyncio
@@ -240,14 +247,14 @@ class TestCellxgeneGetStatus:
         )
         mock_k8s["apps"].list_namespaced_replica_set.return_value = SimpleNamespace(items=[rs])
         mock_k8s["core"].list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
-        result = await adapter.get_status(1, workload=_w(1))
+        result = await adapter.get_status(1, workload=_recorded(1))
         assert result.status == "running"
 
     @pytest.mark.asyncio
     async def test_status_starting(self, adapter, mock_k8s):
         mock_k8s["apps"].read_namespaced_deployment.return_value = _owned(1, ready=0)
         mock_k8s["core"].list_namespaced_pod.return_value = MagicMock(items=[])
-        result = await adapter.get_status(1, workload=_w(1))
+        result = await adapter.get_status(1, workload=_recorded(1))
         assert result.status == "starting"
 
     @pytest.mark.asyncio
@@ -440,7 +447,12 @@ class TestCellxgeneVmDefaultDeploy:
         with (
             patch.object(adapter, "_get_api_client_async", new_callable=AsyncMock),
             patch.object(adapter, "_resolve_image", new_callable=AsyncMock, return_value="img:latest"),
-            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=has_key),
+            patch.object(
+                adapter,
+                "_ensure_gcp_secret",
+                new_callable=AsyncMock,
+                return_value=StagedSecret(uid="key-uid") if has_key else None,
+            ),
             # The staging configuration (verified target, key mode) is covered in test_key_secret_staging.py.
             patch("app.adapters.kubernetes.key_secret.staging_config", new_callable=AsyncMock, return_value={}),
             patch.object(adapter, "_get_k8s_apps_client", return_value=mock_apps),
@@ -489,7 +501,7 @@ class TestCellxgeneAwsDeploy:
             patch.object(adapter, "_get_api_client_async", new_callable=AsyncMock),
             patch.object(adapter, "_resolve_image", new_callable=AsyncMock, return_value="img:latest"),
             # AWS install: no gcp_service_account_key, so _ensure_gcp_secret is False.
-            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=False),
+            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=None),
             patch.object(adapter, "_get_k8s_apps_client", return_value=mock_apps),
             patch.object(adapter, "_get_k8s_core_client", return_value=MagicMock()),
             patch.object(adapter, "_get_k8s_rbac_client", return_value=MagicMock()),
@@ -554,7 +566,7 @@ class TestCellxgeneNamespaceWorkloadIdentity:
             patch.object(adapter, "_get_api_client_async", new_callable=AsyncMock),
             patch.object(adapter, "_resolve_image", new_callable=AsyncMock, return_value="img:latest"),
             patch.object(adapter, "ensure_cellxgene_namespace", new_callable=AsyncMock) as mock_ns,
-            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=False),
+            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=None),
             patch.object(adapter, "_get_k8s_apps_client", return_value=MagicMock()),
             patch.object(adapter, "_get_k8s_core_client", return_value=MagicMock()),
             patch("asyncio.create_task"),

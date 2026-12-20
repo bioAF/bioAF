@@ -851,10 +851,11 @@ class ViewerWorkload(BaseModel):
     cluster_instance: str | None = None
     # The dataset object version the viewer stages (pinned), recorded at publish.
     dataset_version: str | None = None
-    # Delete authority: only an object whose UID is recorded is this viewer's (every release). An object under its
-    # names that carries its labels but no recorded UID is ``unrecorded``, never deleted. Discovery (adoption after a
-    # lost create reply, recovery) reads with ``strict`` False and records UIDs before anything acts on them.
-    strict: bool = False
+    # Verification by recorded identity: with ``strict`` (the default) an object under the viewer's names is its own
+    # only under the UID recorded for it. Only discovery (adoption after a lost create reply, identity recovery) reads
+    # with ``strict`` False, and records UIDs before anything acts on them. A release ignores it: delete authority is
+    # always the recorded UID (an object carrying the labels but no recorded UID is ``unrecorded``, never deleted).
+    strict: bool = True
 
 
 ViewerPhase = Literal["absent", "starting", "ready", "foreign", "unknown"]
@@ -901,6 +902,12 @@ class ViewerRelease(BaseModel):
     def unrecorded(self) -> bool:
         """Something under the viewer's names carries its labels but no recorded UID: never deleted."""
         return any(r.state == "unrecorded" for r in self._all())
+
+    @property
+    def retryable(self) -> bool:
+        """Something of the viewer can still be released (a read or delete failed, or a deletion is not confirmed
+        yet): its obligation stays open whatever conflict another resource has."""
+        return any(r.state in ("failed", "terminating") for r in self._all())
 
     def summary(self) -> dict:
         return {k: getattr(self, k).state for k in ("deployment", "service", "pods", "key_secret")}

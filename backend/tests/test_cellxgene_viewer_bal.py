@@ -243,7 +243,7 @@ async def test_a_lost_create_reply_is_adopted_only_for_this_attempt(adapter):
     fresh = viewer_workload(9, attempt="a1", organization_id=1, cluster_instance=INSTANCE)
     with (
         patch.object(adapter, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
-        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),
+        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=None)),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
     ):
         instance = await adapter.deploy(9, "gs://b/k", "DS", workload=fresh)
@@ -254,7 +254,7 @@ async def test_a_lost_create_reply_is_adopted_only_for_this_attempt(adapter):
     )
     with (
         patch.object(adapter, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
-        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),
+        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=None)),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         pytest.raises(TimeoutError),
     ):
@@ -288,7 +288,7 @@ async def test_a_refresh_between_apps_and_core_never_splits_a_deploy_across_clus
     workload = viewer_workload(9, attempt="a1", organization_id=1).model_copy(update={"cluster_instance": instance_a})
     with (
         patch.object(adapter, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
-        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),
+        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=None)),
         pytest.raises(ViewerClusterChangedError),
     ):
         await adapter.deploy(9, "gs://b/k", "DS", workload=workload)
@@ -313,7 +313,7 @@ async def test_a_deploy_reports_the_cluster_its_creates_went_to(adapter):
     storage.cli_copy_in.return_value = "gcloud storage cp gs://b/k /data/dataset.h5ad"
     with (
         patch.object(adapter, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
-        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=False)),
+        patch.object(adapter, "_ensure_gcp_secret", AsyncMock(return_value=None)),
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
     ):
         workload = viewer_workload(9, attempt="a1", cluster_instance=GkeConnection.instance_of("https://a", "ca-a"))

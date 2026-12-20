@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from kubernetes.client.rest import ApiException
 
-from app.adapters.kubernetes.key_secret import KeySecretConflict, stage_workload_key
+from app.adapters.kubernetes.key_secret import KeySecretConflict, StagedSecret, stage_workload_key
 
 KEY_V1 = '{"type": "service_account", "private_key": "DUMMY-1"}'
 KEY_V2 = '{"type": "service_account", "private_key": "DUMMY-2"}'
@@ -42,6 +42,7 @@ class _Core:
         self.calls.append(("create", body))
         if self.existing is not None:
             raise ApiException(status=409)
+        return SimpleNamespace(metadata=SimpleNamespace(uid="created-uid"))  # the API server answers the object
 
     def replace_namespaced_secret(self, name, namespace, body):
         self.calls.append(("replace", body))
@@ -62,25 +63,27 @@ def _secret(key, *, labels=None, version=None, resource_version="5"):
             labels={"bioaf.io/managed": "true", **LABELS} if labels is None else labels,
             annotations=annotations,
             resource_version=resource_version,
+            uid="existing-uid",
         ),
     )
 
 
 def test_vm_default_never_stages_or_mounts_a_stored_key():
     core = _Core()
-    assert _stage(core, _cfg(source="vm_default")) is False
+    assert _stage(core, _cfg(source="vm_default")) is None
     assert core.calls == []
 
 
 def test_a_cluster_that_never_uses_the_key_stages_nothing():
     core = _Core()
-    assert _stage(core, _cfg(), uses_key=False) is False
+    assert _stage(core, _cfg(), uses_key=False) is None
     assert core.calls == []
 
 
 def test_key_mode_creates_the_workloads_own_immutable_secret_labelled_and_versioned():
     core = _Core()
-    assert _stage(core, _cfg()) is True
+    # The staged Secret's verified identity is the create's answer (carried to owner attachment and the record).
+    assert _stage(core, _cfg()) == StagedSecret(uid="created-uid")
     [(kind, body)] = core.calls
     assert kind == "create" and body["immutable"] is True
     assert body["metadata"]["labels"] == {**LABELS, "bioaf.io/managed": "true"}
@@ -100,7 +103,7 @@ def test_another_applications_or_workloads_secret_is_never_adopted_or_replaced(l
 
 def test_a_lost_create_reply_adopts_the_workloads_own_secret_and_never_replaces_it():
     core = _Core(_secret(KEY_V1))
-    assert _stage(core, _cfg(KEY_V2, version="2026-12-19T12:00:00+00:00")) is True
+    assert _stage(core, _cfg(KEY_V2, version="2026-12-19T12:00:00+00:00")) == StagedSecret(uid="existing-uid")
     assert [kind for kind, _ in core.calls] == ["create"]  # never replaced, whatever key it holds
 
 
@@ -113,10 +116,10 @@ async def test_both_adapters_stage_through_the_one_rule(mode_adapter_factory):
     notebook = mode_adapter_factory(KubernetesNotebookProvider, None, mode=ComputeMode.KUBERNETES)
     viewer = KubernetesCellxgeneProvider(session_factory=MagicMock())
     spec = {"session_id": 41, "user_id": 7, "organization_id": 1, "session_type": "jupyter"}
-    with patch("app.adapters.kubernetes.key_secret.stage_workload_key", return_value=False) as rule:
-        assert notebook._ensure_gcs_secret("n", _Core(), _cfg(source="vm_default"), spec) is False
+    with patch("app.adapters.kubernetes.key_secret.stage_workload_key", return_value=None) as rule:
+        assert notebook._ensure_gcs_secret("n", _Core(), _cfg(source="vm_default"), spec) is None
         workload = viewer_workload(1, attempt="a1", organization_id=1)
-        assert await viewer._ensure_gcp_secret("n", _Core(), _cfg(source="vm_default"), workload) is False
+        assert await viewer._ensure_gcp_secret("n", _Core(), _cfg(source="vm_default"), workload) is None
     assert rule.call_count == 2
 
 
@@ -473,9 +476,10 @@ async def test_each_viewer_attempt_mounts_its_own_key_and_a_rotation_never_reach
         patch.object(provider, "ensure_cellxgene_namespace", AsyncMock()),
         patch("app.adapters.kubernetes.key_secret.staging_config", side_effect=current),
     ):
+        deployed = {}
         for attempt in ("a1", "a2"):
             w = viewer_workload(1, attempt=attempt, organization_id=1, cluster_instance="instance-a")
-            await provider.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=w)
+            deployed[attempt] = await provider.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=w)
 
     def mounted(attempt):
         [volume] = [v for v in created[attempt].spec.template.spec.volumes if v.name == "gcp-sa"]
@@ -496,8 +500,15 @@ async def test_each_viewer_attempt_mounts_its_own_key_and_a_rotation_never_reach
     core_release.read_namespaced_service = MagicMock(side_effect=ApiException(status=404))
     core_release.list_namespaced_pod = MagicMock(return_value=SimpleNamespace(items=[]))
     with patch.object(provider, "_acquire", AsyncMock(return_value=handle)):
+        # The identity the deploy reported (staging's own), as the attempt's record holds it.
+        assert deployed["a1"].key_secret_uid == f"secret-uid-{first}"
         workload = viewer_workload(
-            1, attempt="a1", organization_id=1, cluster_instance="instance-a", deployment_uid="dep-uid-a1"
+            1,
+            attempt="a1",
+            organization_id=1,
+            cluster_instance="instance-a",
+            deployment_uid="dep-uid-a1",
+            key_secret_uid=deployed["a1"].key_secret_uid,
         )
         release = await provider.release_viewer(workload)
     assert release.key_secret.state == "absent" and release.complete
@@ -586,9 +597,16 @@ def test_an_owner_is_attached_only_to_a_secret_that_is_still_the_workloads():
     core = _KeyCore()
     core.secrets["s"] = _session_secret(41, managed=False)
     owner = {"apiVersion": "v1", "kind": "Pod", "name": "bioaf-notebook-41", "uid": "pod-uid-41"}
-    assert attach_owner(core, namespace="n", name="s", owned=lambda obj: False, owner=owner) is False
+    uid = "secret-uid-s"  # the identity staging returned
+    assert attach_owner(core, namespace="n", name="s", uid=uid, owned=lambda obj: False, owner=owner) is False
     assert ("patch", "s") not in core.writes
     core.secrets["s"] = _session_secret(41)
-    assert attach_owner(core, namespace="n", name="s", owned=lambda obj: True, owner=owner) is True
+    # Review of 28e1ebe2 (finding 4): a Secret that is not the staged object (another UID) is never attached,
+    # even when it carries the workload's labels.
+    assert attach_owner(core, namespace="n", name="s", uid="staged-uid", owned=lambda obj: True, owner=owner) is False
+    assert ("patch", "s") not in core.writes
+    assert attach_owner(core, namespace="n", name="s", uid=uid, owned=lambda obj: True, owner=owner) is True
     assert core.secrets["s"]["metadata"]["ownerReferences"] == [owner]
+    # Patched only over the version read and the staged UID (both preconditions).
     assert core.secrets["s"]["metadata"]["resourceVersion"] == "1"
+    assert core.secrets["s"]["metadata"]["uid"] == uid

@@ -133,7 +133,7 @@ async def test_the_cellxgene_pod_does_not_mount_a_kubernetes_api_token():
     with (
         patch.object(provider, "_get_api_client_async", AsyncMock()),
         patch.object(provider, "_resolve_image", AsyncMock(return_value="img@sha256:" + "a" * 64)),
-        patch.object(provider, "_ensure_gcp_secret", AsyncMock(return_value=False)),
+        patch.object(provider, "_ensure_gcp_secret", AsyncMock(return_value=None)),
         patch.object(provider, "_get_k8s_core_client", return_value=MagicMock()),
         # The staging configuration (verified target, key mode) is covered in test_key_secret_staging.py.
         patch("app.adapters.kubernetes.key_secret.staging_config", AsyncMock(return_value={})),

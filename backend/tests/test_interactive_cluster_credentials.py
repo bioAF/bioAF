@@ -9,6 +9,7 @@ keeps its key mode and Workload Identity unchanged. The configuration is read th
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -135,7 +136,7 @@ async def test_eks_cellxgene_never_reads_or_writes_a_google_key_secret():
             "bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}, _VIEWER
         )
 
-    assert has_key is False
+    assert has_key is None
     read.assert_not_called()
     assert not core.method_calls
 
@@ -147,12 +148,14 @@ async def test_gke_cellxgene_key_mode_still_stages_the_key_secret():
     provider = KubernetesCellxgeneProvider(session_factory=MagicMock())
     core = MagicMock()
     core.read_namespaced_secret.side_effect = ApiException(status=404)
+    # The API server answers a create with the object (its UID: the staged identity).
+    core.create_namespaced_secret.return_value = SimpleNamespace(metadata=SimpleNamespace(uid="created-uid"))
     with patch("app.platform.cloud_provider.backend_for", _backend("gke")):
         has_key = await provider._ensure_gcp_secret(
             "bioaf-cellxgene", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}, _VIEWER
         )
 
-    assert has_key is True
+    assert has_key is not None
     core.create_namespaced_secret.assert_called_once()
     core.replace_namespaced_secret.assert_not_called()
 
@@ -166,16 +169,18 @@ def test_notebook_key_secret_follows_the_cluster_backend_not_a_cached_key(mode_a
     from kubernetes.client.rest import ApiException
 
     core.read_namespaced_secret.side_effect = ApiException(status=404)
+    # The API server answers a create with the object (its UID: the staged identity).
+    core.create_namespaced_secret.return_value = SimpleNamespace(metadata=SimpleNamespace(uid="created-uid"))
     with patch("app.platform.cloud_provider.backend_for", _backend(cluster_backend)):
         has_key = provider._ensure_gcs_secret(
             "bioaf-notebooks", core, {"gcp_service_account_key": SA_KEY, **KEY_MODE}, _SESSION
         )
 
     if cluster_backend == "eks":
-        assert has_key is False
+        assert has_key is None
         assert not core.method_calls
     else:
-        assert has_key is True
+        assert has_key is not None
         core.create_namespaced_secret.assert_called_once()
 
 
