@@ -2094,3 +2094,48 @@ async def test_a_partial_launch_reply_records_its_identities_whatever_moved_the_
         "i-1",
     )
     assert lifecycle["cleanup"]["state"] == "blocked"
+
+
+# -- review of 0f33f14c (finding 4) -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reply", ["complete", "partial"])
+async def test_an_interactive_launch_result_for_another_pod_links_no_inputs(session, admin_user, db_engine, reply):
+    """A complete or partial launch result naming another Pod than the one adopted is a recorded conflict; its
+    inputs are not linked (provenance follows the one launch-result decision)."""
+    from types import SimpleNamespace
+
+    from app.adapters.models import LaunchIncomplete, SessionInfo
+    from app.models.file import File
+    from app.models.notebook_session_file import NotebookSessionFile
+    from app.services.notebook_service import _complete_reserved_launch, _fail_reserved_launch, launch_identity
+    from sqlalchemy import select
+    from tests.test_notebook_lifecycle_state import _row, _seed
+
+    f = File(
+        organization_id=admin_user.organization_id, storage_uri="gs://w/in.h5ad", filename="in.h5ad", file_type="h5ad"
+    )
+    session.add(f)
+    await session.commit()
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    adopted = {
+        "reserved_at": "x",
+        "cluster_instance": "instance-test",
+        "pod_uid": "adopted-pod",
+        "input_file_ids": [f.id],
+    }
+    ns = await _seed(session, admin_user, status="stopped", metadata={"lifecycle": adopted}, unbound=True)
+    async with factory() as db:
+        row = await db.get(type(ns), ns.id)
+        if reply == "complete":
+            result = SimpleNamespace(status="starting", access_url=None, pod_uid="other-pod", cluster_instance=None)
+            await _complete_reserved_launch(db, row, result)
+        else:
+            info = SessionInfo(session_id=str(ns.id), status="starting", pod_uid="other-pod")
+            await _fail_reserved_launch(db, row, "unknown", "x", identity=launch_identity(LaunchIncomplete(info).info))
+        await db.commit()
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert lifecycle["launch_conflict"]["pod_uid"] == "other-pod"
+    async with factory() as db:
+        links = (await db.execute(select(NotebookSessionFile).where(NotebookSessionFile.session_id == ns.id))).all()
+    assert links == [] and lifecycle.get("input_links") is None

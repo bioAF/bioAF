@@ -98,7 +98,6 @@ def _transition_statement(
     lifecycle: dict | None,
     started_at=None,
     stopped_at=None,
-    identity_fill: dict | None = None,
     claim: str | None = None,
     claim_cutoff: str | None = None,
     owes_none: bool = False,
@@ -110,8 +109,8 @@ def _transition_statement(
 ):
     """The one conditional UPDATE every lifecycle transition uses (None when nothing to write).
 
-    ``identity_fill`` records identity keys (``IDENTITY_KEYS``) only where none is stored at that moment: a
-    late launch reply fills missing proof and never replaces a recorded UID or instance.
+    A launch's identity is never written here: ``notebook_lifecycle.apply_launch_result`` (``record_identity``)
+    decides it before the caller's transition.
 
     A write made under a save or release claim names it: ``claim`` (its token, still the one stored) and
     ``claim_cutoff`` (the claim must have been taken at or after it: not expired). ``owes_none`` applies
@@ -177,11 +176,7 @@ def _transition_statement(
                 + ")"
             )
             params["cleanup"] = json.dumps(lifecycle["cleanup"])
-    fill = verified_identity(identity_fill)
-    if fill:
-        merged = merged if lifecycle else "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
-        merged = identity_fill_sql(merged, fill, params)
-    if lifecycle or fill:
+    if lifecycle:
         assignments.append(
             f"provider_metadata = COALESCE(provider_metadata, '{{}}'::jsonb) || jsonb_build_object('lifecycle', {merged})"
         )
@@ -346,22 +341,6 @@ async def transition_in(db, **kwargs) -> bool:
     kwargs.setdefault("access_url", _UNSET)
     for key in ("status", "failure_reason", "failure_message", "lifecycle", "started_at"):
         kwargs.setdefault(key, None)
-    owes_pod_work = kwargs.pop("identity_owes_pod_work", False)
-    reference = kwargs.pop("identity_reference", None)
-    identity = kwargs.pop("identity_fill", None)
-    if verified_identity(identity):
-        # A launch's result goes through the one guarded decision first (``record_identity``), whether or not its
-        # requested transition still applies; an incompatible result moves nothing.
-        decided = await record_identity(
-            db,
-            organization_id=kwargs["organization_id"],
-            session_id=kwargs["session_id"],
-            identity=identity,
-            owes_pod_work=owes_pod_work,
-            references=(kwargs.get("expected_job_ref"), reference),
-        )
-        if decided == "conflict":
-            return False
     statement = _transition_statement(**kwargs)
     if statement is None:
         return False

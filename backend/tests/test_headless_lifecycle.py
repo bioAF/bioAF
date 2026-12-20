@@ -2489,7 +2489,17 @@ def _starting_pod(session_id, user_id, org_id, *, uid="pod-uid-1"):
 
 
 async def _launch_answering_late(
-    session, admin_user, monkeypatch, k8s, db_engine, *, reply, status="failed", job_ref=None, raises=None
+    session,
+    admin_user,
+    monkeypatch,
+    k8s,
+    db_engine,
+    *,
+    reply,
+    status="failed",
+    job_ref=None,
+    raises=None,
+    **launch_kwargs,
 ):
     """A headless launch whose run reconciliation failed and settled (no Pod found: cleanup ``complete``, no save
     owed, its window closed) while the create was in flight; the launch then answers with ``reply`` (a complete
@@ -2538,9 +2548,9 @@ async def _launch_answering_late(
     k8s.launch_session = launch
     if raises is not None:
         with pytest.raises(raises):
-            await _launch(session, admin_user, monkeypatch, k8s)
+            await _launch(session, admin_user, monkeypatch, k8s, **launch_kwargs)
     else:
-        await _launch(session, admin_user, monkeypatch, k8s)
+        await _launch(session, admin_user, monkeypatch, k8s, **launch_kwargs)
     await session.commit()
     async with factory() as db:
         return (await db.execute(__import__("sqlalchemy").select(ComputeSession))).scalars().one()
@@ -2680,3 +2690,80 @@ async def test_a_late_launch_result_for_another_workload_reference_changes_nothi
     assert log == [], log
     assert not after["cleanup"].get("work_lost"), after["cleanup"]
     assert f"bioaf-notebook-{cs.id}" in core.pods
+
+
+# -- review of 0f33f14c (finding 4): input provenance follows the one launch-result decision ------------------------
+
+
+@pytest.mark.parametrize("reply", ["complete", "partial"])
+@pytest.mark.parametrize("compatible", [True, False], ids=["compatible", "another workload"])
+@pytest.mark.asyncio
+async def test_a_late_launch_results_input_links_follow_the_launch_result_decision(
+    session, admin_user, monkeypatch, k8s, db_engine, reply, compatible
+):
+    """A late complete or partial result naming the run's Pod links its inputs exactly when the shared decision
+    accepts it: a compatible one links them (also a partial one), one for another workload never does."""
+    fid = await _input_file(session, admin_user)
+    cs = await _launch_answering_late(
+        session,
+        admin_user,
+        monkeypatch,
+        k8s,
+        db_engine,
+        reply=reply,
+        job_ref=None if compatible else "bioaf-notebook-other",
+        input_file_ids=[fid],
+    )
+    assert await _inputs_of(db_engine, cs.id) == ([fid] if compatible else [])
+    assert nes._lifecycle(cs).get("input_links") == ("linked" if compatible else None)
+
+
+# -- review of 0f33f14c (finding 3): uncertainty never changes the save-attempt count --------------------------------
+
+
+@pytest.mark.parametrize("unreadable", ["first ownership read", "read before the first command"])
+@pytest.mark.asyncio
+async def test_an_unreadable_ownership_read_neither_erases_nor_spends_save_attempts(
+    session, admin_user, monkeypatch, k8s, db_engine, unreadable
+):
+    """After four real save failures, an ownership read that cannot be made (HTTP 503), at the termination's first
+    check or right before its first command, keeps the count at four, never blocks and runs no command."""
+    from kubernetes.client.exceptions import ApiException
+    from sqlalchemy import update
+
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engine, reply="complete")
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        row = await db.get(ComputeSession, cs.id)
+        lifecycle = nes._lifecycle(row)
+        lifecycle["cleanup"] = {**lifecycle["cleanup"], "save_attempts": nes.MAX_SAVE_ATTEMPTS - 1}
+        await db.execute(
+            update(ComputeSession)
+            .where(ComputeSession.id == cs.id)
+            .values(provider_metadata={**(row.provider_metadata or {}), "lifecycle": lifecycle})
+        )
+        await db.commit()
+    core = FakeCore(pods=[_executed_pod(cs.id, admin_user.id, admin_user.organization_id)])
+    core.delete_is_immediate = True
+    real_read = core.read_namespaced_pod
+    reads: list = []
+    # Read 1: the startup decision's status read; read 2: the termination's ownership read; read 3: the check right
+    # before the first command.
+    failing = 2 if unreadable == "first ownership read" else 3
+
+    def read(name, namespace, **kw):
+        reads.append(name)
+        if len(reads) == failing:
+            raise ApiException(status=503)
+        return real_read(name, namespace, **kw)
+
+    core.read_namespaced_pod = read
+    log = await _reconcile_real(db_engine, k8s, core)
+    async with factory() as db:
+        cleanup = nes._lifecycle(await db.get(ComputeSession, cs.id))["cleanup"]
+    assert len(reads) >= failing, reads
+    assert [line for line in log if line.startswith("delete")] == [], log
+    assert cleanup["save_attempts"] == nes.MAX_SAVE_ATTEMPTS - 1, cleanup
+    assert cleanup["state"] == "pending" and cleanup["save_outputs"] is True, cleanup

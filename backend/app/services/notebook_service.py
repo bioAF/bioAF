@@ -677,13 +677,23 @@ async def _settle_reserved_launch(
     """
     from app.adapters.session_status import transition_in
 
+    from app.services.notebook_lifecycle import apply_launch_result
+
     target = {
         "organization_id": ns.organization_id,
         "session_id": ns.id,
         "expected_job_ref": ns.compute_job_ref,
-        # The created objects' identity fills only what is missing: UIDs an adoption recorded first stand.
-        "identity_fill": identity,
     }
+    # The one launch-result decision first (``apply_launch_result``): the created objects' identity fills only what
+    # is missing on a compatible record (UIDs an adoption recorded first stand), and a result naming the created Pod
+    # links the session's inputs; a conflicting result is kept for an operator and moves nothing.
+    if (
+        identity
+        and await apply_launch_result(session, ns, identity, references=(ns.compute_job_ref,), owes_pod_work=False)
+        == "conflict"
+    ):
+        await session.refresh(ns)
+        return
     await session.flush()
     if not await transition_in(session, expected_statuses=("pending",), **change, **target):
         # The launch's identity (instance, UIDs, its window closing) is recorded whatever moved the session
@@ -719,22 +729,15 @@ async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, 
         lifecycle["cleanup"] = {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
         change.update(failure_reason="unknown", failure_message="The session failed to start.")
     change["lifecycle"] = lifecycle
+    # A reply naming the created Pod links the session's inputs, as the launch-result decision allows.
     await _settle_reserved_launch(session, ns, identity=identity, **change)
-    if result.pod_uid:
-        from app.services.notebook_lifecycle import link_inputs
-
-        await link_inputs(session, ns)  # the reply names the created Pod: positive evidence of the workload
 
 
 async def _fail_reserved_launch(
     session: AsyncSession, ns: NotebookSession, reason: str, message: str, *, identity: dict | None = None
 ) -> None:
     # Resources may exist even though the call failed (accepted, then the response was lost); ``identity`` is
-    # what an incomplete launch reported it created.
-    if identity and identity.get("pod_uid"):
-        from app.services.notebook_lifecycle import link_inputs
-
-        await link_inputs(session, ns)  # an incomplete launch's Pod exists: its inputs are its provenance
+    # what an incomplete launch reported it created (its inputs are linked as the launch-result decision allows).
     await _settle_reserved_launch(
         session,
         ns,

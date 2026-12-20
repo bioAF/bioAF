@@ -1221,6 +1221,39 @@ async def link_inputs(db: AsyncSession, ns) -> bool:
     return linked
 
 
+async def apply_launch_result(
+    db: AsyncSession,
+    ns,
+    identity: dict | None,
+    *,
+    references: tuple[str | None, ...],
+    owes_pod_work: bool,
+    links_without_pod: bool = False,
+) -> str:
+    """The one decision for a launch's result, complete or partial, on time or late, for interactive sessions and
+    headless runs: ``recorded``, ``unchanged`` or ``conflict`` (``session_status.record_identity``: compatibility with
+    the record's workload reference, cluster and UIDs; recording; settling an ended record; conflict evidence), and,
+    from that decision, whether the run's inputs become its provenance: only a compatible result that names the
+    created Pod (or, ``links_without_pod``, a backend that manages no workloads) links them, through the retryable
+    ``link_inputs``. A conflicting result links nothing. Runs before the caller's own transition, in its transaction;
+    the caller moves nothing on ``conflict``."""
+    from app.adapters.session_status import record_identity
+
+    await db.flush()
+    decided = await record_identity(
+        db,
+        organization_id=ns.organization_id,
+        session_id=ns.id,
+        identity=identity,
+        owes_pod_work=owes_pod_work,
+        references=references,
+    )
+    if decided != "conflict" and ((identity or {}).get("pod_uid") or links_without_pod):
+        await db.refresh(ns, ["provider_metadata"])
+        await link_inputs(db, ns)
+    return decided
+
+
 async def retry_input_links(
     factory, *, session_types: tuple[str, ...], limit: int = CLEANUP_BATCH, now: datetime | None = None
 ) -> int:
