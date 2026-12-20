@@ -684,16 +684,16 @@ async def _settle_reserved_launch(
         "session_id": ns.id,
         "expected_job_ref": ns.compute_job_ref,
     }
-    # The one launch-result decision first (``apply_launch_result``): the created objects' identity fills only what
-    # is missing on a compatible record (UIDs an adoption recorded first stand), and a result naming the created Pod
-    # links the session's inputs; a conflicting result is kept for an operator and moves nothing.
-    if (
-        identity
-        and await apply_launch_result(session, ns, identity, references=(ns.compute_job_ref,), owes_pod_work=False)
-        == "conflict"
-    ):
-        await session.refresh(ns)
-        return
+    # The one launch-result decision first, for every result (one that reports nothing created included):
+    # ``apply_launch_result`` locks the row until the caller commits, fills only what is missing on a compatible
+    # record (UIDs an adoption recorded first stand), links the inputs for a result naming the created Pod, and
+    # reloads ``ns``; a conflicting result is kept for an operator and moves nothing. The transitions below expect
+    # the reference the launch was made under (``target``), never one read later.
+    decided = await apply_launch_result(
+        session, ns, identity, references=(target["expected_job_ref"],), owes_pod_work=False
+    )
+    if decided == "conflict":
+        return  # ``ns`` is the stored session (the decision reloaded it); nothing moves
     await session.flush()
     if not await transition_in(session, expected_statuses=("pending",), **change, **target):
         # The launch's identity (instance, UIDs, its window closing) is recorded whatever moved the session

@@ -1232,6 +1232,28 @@ async def link_inputs(db: AsyncSession, ns) -> bool:
     return linked
 
 
+async def lock_launch_record(db: AsyncSession, ns) -> None:
+    """The session row's lock for a launch-result decision, taken (waiting, never skipped) before compatibility is
+    evaluated and held until the caller's transaction ends: no other worker changes the record between the decision
+    and its consequences (identity, provenance, the caller's transition)."""
+    await db.execute(
+        text("SELECT id FROM compute_sessions WHERE id = :id AND organization_id = :org FOR UPDATE"),
+        {"id": ns.id, "org": ns.organization_id},
+    )
+
+
+async def _reference_compatible(db: AsyncSession, ns, references: tuple[str | None, ...]) -> bool:
+    refs = [r for r in references if r]
+    row = await db.execute(
+        text(
+            "SELECT 1 FROM compute_sessions WHERE id = :id AND organization_id = :org "
+            "AND (compute_job_ref IS NULL OR compute_job_ref = ANY(CAST(:refs AS text[])))"
+        ),
+        {"id": ns.id, "org": ns.organization_id, "refs": refs},
+    )
+    return row.first() is not None
+
+
 async def apply_launch_result(
     db: AsyncSession,
     ns,
@@ -1242,15 +1264,24 @@ async def apply_launch_result(
     links_without_pod: bool = False,
 ) -> str:
     """The one decision for a launch's result, complete or partial, on time or late, for interactive sessions and
-    headless runs: ``recorded``, ``unchanged`` or ``conflict`` (``session_status.record_identity``: compatibility with
-    the record's workload reference, cluster and UIDs; recording; settling an ended record; conflict evidence), and,
-    from that decision, whether the run's inputs become its provenance: only a compatible result that names the
-    created Pod (or, ``links_without_pod``, a backend that manages no workloads) links them, through the retryable
-    ``link_inputs``. A conflicting result links nothing. Runs before the caller's own transition, in its transaction;
-    the caller moves nothing on ``conflict``."""
+    headless runs: ``recorded``, ``unchanged`` or ``conflict``, and its consequences, in the caller's transaction.
+
+    Atomic: the session row is locked first (``lock_launch_record``) and stays locked until the caller commits, so
+    compatibility (``session_status.record_identity``: the record's workload reference is unset or one of
+    ``references``, the reference the launch was made under and the Pod name it reports, and every reported value is
+    unrecorded or the same), recording, settling an ended record, conflict evidence, provenance and the caller's
+    transition all apply to the record as it was decided on. Provenance follows the decision: only a compatible result
+    that names the created Pod (or, ``links_without_pod``, a backend that manages no workloads, under a compatible
+    reference) links the inputs, through the retryable ``link_inputs``; a conflicting result links nothing.
+
+    One outcome for every caller: ``ns`` is reloaded from the locked row for every result, a conflict included, so
+    what the caller returns, audits and decides from is what is stored. Its transitions expect the reference read
+    here under the lock (unset or one of ``references``). The caller moves nothing on ``conflict``. No remote call is
+    made here."""
     from app.adapters.session_status import record_identity
 
     await db.flush()
+    await lock_launch_record(db, ns)
     decided = await record_identity(
         db,
         organization_id=ns.organization_id,
@@ -1259,9 +1290,12 @@ async def apply_launch_result(
         owes_pod_work=owes_pod_work,
         references=references,
     )
-    if decided != "conflict" and ((identity or {}).get("pod_uid") or links_without_pod):
-        await db.refresh(ns, ["provider_metadata"])
-        await link_inputs(db, ns)
+    if decided != "conflict":
+        names_pod = bool((identity or {}).get("pod_uid"))
+        if names_pod or (links_without_pod and await _reference_compatible(db, ns, references)):
+            await db.refresh(ns, ["provider_metadata"])
+            await link_inputs(db, ns)
+    await db.refresh(ns)
     return decided
 
 

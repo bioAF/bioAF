@@ -187,6 +187,8 @@ class NotebookExecutionService:
             await on_reserved(cs)
         await session.commit()
 
+        # The reference this launch is made under: every transition its result makes expects it (never one read later).
+        launched_ref = cs.compute_job_ref
         try:
             result = await adapter.launch_session(spec)
             # Positive evidence of the workload (the created Pod's UID; a backend that manages none reports its launch
@@ -195,23 +197,33 @@ class NotebookExecutionService:
         except (ConflictError, NotFoundError, ValidationError) as e:
             # The reservation is committed, so the refusal is recorded on it before it propagates; only while
             # the run is still the pending reservation (another worker may have adopted, finished or stopped it).
-            await _transition(session, cs, "failed", expect=("pending",), failure_message=str(e))
+            # Through the one launch-result decision like every result (it reports nothing created).
+            if await _apply_launch_result(session, cs, None) != "conflict":
+                await _transition(
+                    session, cs, "failed", expect=("pending",), failure_message=str(e), expected_ref=launched_ref
+                )
             await session.commit()
             raise
         except Exception as e:
             from app.adapters.failure_classification import classify_gce_vm_failure
             from app.adapters.models import LaunchIncomplete
 
-            # A partial result goes through the one launch-result decision first; a conflicting one moves nothing.
-            decided = (
-                await _apply_launch_result(session, cs, e.info) if isinstance(e, LaunchIncomplete) else "unchanged"
-            )
+            # Every result goes through the one launch-result decision first (a partial one with what it created);
+            # a conflicting one moves nothing, and ``cs`` is the stored run either way.
+            decided = await _apply_launch_result(session, cs, e.info if isinstance(e, LaunchIncomplete) else None)
             refusal = e.__cause__ if isinstance(e, LaunchIncomplete) else None
             if isinstance(refusal, (ConflictError, NotFoundError, ValidationError)):
                 # A refusal after something was created: what exists is recorded (only where nothing is), then the
                 # refusal is reported as before.
                 if decided != "conflict":
-                    await _transition(session, cs, "failed", expect=("pending",), failure_message=str(refusal))
+                    await _transition(
+                        session,
+                        cs,
+                        "failed",
+                        expect=("pending",),
+                        failure_message=str(refusal),
+                        expected_ref=launched_ref,
+                    )
                 await session.commit()
                 raise refusal
 
@@ -230,6 +242,7 @@ class NotebookExecutionService:
                     cs,
                     "failed",
                     expect=("pending",),
+                    expected_ref=launched_ref,
                     failure_reason=reason,
                     failure_message=msg,
                     lifecycle={
@@ -742,9 +755,11 @@ async def _transition(
     failure_message: str | None = None,
     lifecycle: dict | None = None,
     owe_save: bool = False,
+    expected_ref: str | None | object = ...,
 ) -> bool:
     """Every status change of a headless run: one conditional statement (``transition_in``) that applies only
-    while the stored run is still in ``expect`` under the same workload reference. Its work commits (claims,
+    while the stored run is still in ``expect`` under the same workload reference (``expected_ref`` when given: a
+    launch result's own reference, kept across the reload its decision makes). Its work commits (claims,
     adoptions, confirmed saves), which releases the run's row lock, so a decision taken earlier is checked
     against the stored row here: a run another worker completed, failed or stopped stands, and a stale
     worker changes nothing. The row is reloaded after. True if it applied."""
@@ -759,7 +774,7 @@ async def _transition(
         organization_id=cs.organization_id,
         session_id=cs.id,
         expected_statuses=expect,
-        expected_job_ref=cs.compute_job_ref,
+        expected_job_ref=cs.compute_job_ref if expected_ref is ... else expected_ref,
         status=status,
         stopped_at=_now() if status in _TERMINAL else None,
         lifecycle=lifecycle,
@@ -825,7 +840,7 @@ async def _apply_launch_result(
     return await apply_launch_result(
         session,
         cs,
-        launch_identity(info),
+        launch_identity(info) if info is not None else None,
         references=(cs.compute_job_ref, getattr(info, "pod_name", None)),
         owes_pod_work=True,
         links_without_pod=links_without_pod,
@@ -855,8 +870,7 @@ async def _record_launch_reply(
     # compatible reply naming its Pod links the run's inputs. The reply below then fills names and moves a pending
     # run on.
     if await _apply_launch_result(session, cs, result, links_without_pod=links_without_pod) == "conflict":
-        await session.refresh(cs)
-        return
+        return  # ``cs`` is the stored run (the decision reloaded it); nothing moves
     params: dict = {
         "id": cs.id,
         "org": cs.organization_id,
