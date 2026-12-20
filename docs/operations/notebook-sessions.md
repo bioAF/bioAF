@@ -139,8 +139,14 @@ in that state is failed, and nothing acts on a `blocked` run automatically again
 window have their UIDs recorded before anything acts on them, so every retry is pinned to them; a Stop
 that finds nothing while the window is open leaves cleanup pending. A launch's identity (instance, Pod
 and Service UIDs) is recorded even when readiness or a Stop moved the session first. A Service's address
-is accepted only from the Service with the recorded UID. The Jupyter access Secret (its UID is never
-recorded) is released by its labels, unless it names an owner other than the recorded Pod. A Stop, idle
+is accepted only from the Service with the recorded UID. The session's Secrets (the Jupyter access Secret and,
+in key mode, the key Secret) are recorded the same way: the launch reports the UID of each Secret it created
+(also when a later create fails: `LaunchIncomplete` carries every identity created, the Secrets' included), an
+adoption inside the launch window records them with the Pod's, and the upgrade step binds them once. Each Secret
+is deleted only under its recorded UID, or as owned by nothing but the recorded Pod; one carrying the session's
+labels with neither is `unrecorded` (never deleted; inside the launch window it is adopted, afterwards it is left
+for an operator, `blocked`). A Secret that replaced the session's is therefore never deleted, while one whose
+owner reference could not be attached is still released under its recorded UID. A Stop, idle
 stop or timeout that is blocked for want of identity still records the owed save, so the cleanup that
 follows the upgrade step saves before it deletes. Polls and idle stops decide from the locked row,
 so a run another worker already finished is never changed or terminated again, and the idle monitor
@@ -150,7 +156,15 @@ registered and released like any other ending; its status reads `stopped`. A run
 a run whose Pod disappeared before that is failed (`cleanup.work_lost`), so the validation driver's
 fallback applies. A save or release that cannot be confirmed keeps a pending record that the notebook
 lifecycle job settles, including for a run still marked running. The executed notebook and captured
-scripts never count as the run's result.
+scripts never count as the run's result. A headless launch that failed after staging its key Secret reports it;
+one whose worker stopped is identified by a pass while its launch window is open, so the Secret is released under
+its UID once the window closes.
+
+The provider enforces delete authority itself, the same rule as the viewer's (`delete_authority`): a release, or
+containment's change of a public Service, acts only through the session's recorded cluster instance and only on
+objects under their recorded UIDs, whatever its caller passes (`strict` is forced; label-only objects are
+`unrecorded`). A workload without a recorded cluster is never acted on, and a terminate that names no verified
+workload deletes nothing.
 
 Known limitation: the run's shell ends with `|| true`, so a notebook that raises still exits 0. The
 validation driver's required-output check catches a run that produced no result.
@@ -168,7 +182,8 @@ In key credential mode (GCP), each session and headless run mounts its own immut
 released with it (also when its launch failed before a Pod existed). A key rotation reaches only sessions
 launched after it; a running session keeps the key it started with until it stops. The Secret, like the
 Jupyter access Secret, is adopted, attached and deleted only when it carries `bioaf.io/managed=true` and the
-session's labels and is owned by nothing but the session's recorded Pod. Sessions launched before this release
+session's labels and its recorded UID (or is owned by nothing but the session's recorded Pod). Sessions launched
+before this release
 still mount the former shared `bioaf-gcs-sa-key` Secret, which notebooks no longer write.
 
 ## Upgrade and rollback

@@ -78,6 +78,13 @@ Deployment or Service is released under the attempt's labels when it appears, no
 only after the window does a confirmed absence close the attempt. A failed publish therefore stays
 `releasing` for up to an hour.
 
+A create that fails after something was created (the Service after the Deployment, or the Deployment after
+the key Secret) reports what exists: the provider raises `ViewerLaunchIncomplete` (the notebook launch's
+`LaunchIncomplete` contract) carrying exactly the UIDs the API server returned, and the attempt records them
+before anything else acts. Its cleanup then releases the Deployment and key Secret under those identities; a
+replacement under the same labels is never adopted or deleted. Only the creates that did not answer stay
+covered by the creation window.
+
 In key credential mode (GCP), each attempt mounts its own immutable key Secret
 (`cellxgene-<publication id>-key-<attempt>`), created from the stored key current at its creation, owned by
 its Deployment and released with it. A key rotation reaches only viewers created after it; a running viewer
@@ -103,14 +110,23 @@ whatever its caller passes: an object that carries the viewer's labels but whose
 `unrecorded` and never deleted, and the provider's compatibility `teardown` reports `stopped` only once every
 resource is confirmed gone.
 
-Objects are identified by their labels (discovery) only while that is still possible: for an attempt, inside
-its creation window (a lost create reply, a worker that stopped during the create); for a viewer from before
-attempts, once, when it is first bound to its cluster. Unpublish, the scheduled pass and a compute teardown
-share one discovery: the cluster is read, then the decision is made under the record's row lock, against what
-the read was based on. If another worker bound the legacy viewer, closed the creation window or released the
-record meanwhile, the read is stale and nothing new is recorded; otherwise each UID found is recorded only where
-none is recorded yet. Every release then acts on the identity stored, so a slower worker never adopts or
-deletes an object that appeared later.
+Objects are identified by their labels (discovery) only while that is still possible, per resource: for an
+attempt, a resource whose UID is not recorded, inside its creation window (a lost create reply, a worker that
+stopped during the create); for a viewer from before attempts, every resource until it is first bound to its
+cluster, and afterwards only the resources its binding could not read (`observation.discovery_pending`).
+Unpublish, the scheduled pass and a compute teardown share one discovery: the cluster is read, then the decision
+is made under the record's row lock on the clock as it is then (a window that closed while the cluster was read
+admits nothing). If another worker bound the legacy viewer, closed the creation window or released the record
+meanwhile, the read is stale and nothing new is recorded; otherwise each UID found is recorded only where none
+is recorded yet. A read that fails records nothing and never holds back the release of what is already recorded.
+Every release then acts on the identity stored, so a slower worker never adopts or deletes an object that
+appeared later.
+
+A compute teardown passes the Service it listed as the observation discovery must agree with. If the read finds
+another object carrying the viewer's identity under that name (a replacement between the inventory and the
+read), the observation is rejected: nothing is recorded, the column is marked as a conflict
+(`observation.identity_conflicts`, never discovered again), the teardown refuses, and neither a later teardown
+nor an Unpublish deletes the replacement. A Service that is gone or unreadable by then records nothing (retried).
 
 Each resource is decided on its own, and each keeps its own obligation:
 
@@ -118,9 +134,12 @@ Each resource is decided on its own, and each keeps its own obligation:
   are recorded and released. An unreadable key Secret never holds back the Service and Deployment.
 - A resource that is not the viewer's (another organization's Deployment, a replacement) is a permanent
   conflict: it is kept, and the Pods under its name are not awaited.
-- While any resource can still be released (a read or delete that failed, a deletion not confirmed yet) the
-  record stays `releasing` and is retried, whatever conflict another resource has. Only once nothing but
-  permanent conflicts remain is it left `retained` for an operator.
+- A resource is owed while it can still be released (a read or delete that failed, a deletion not confirmed
+  yet) or while it may still be identified (absent, or present without a recorded UID, while discovery is
+  open for it: a late create, a Service discovery could not read). The record stays `releasing` while anything
+  is owed, whatever conflict another resource has, so a late or unrecorded public Service beside a foreign
+  Deployment is still identified and released. Only once nothing is owed and permanent conflicts remain is it
+  left `retained` for an operator.
 
 When the Deployment and Service are both recorded and every read finished, every create has landed and the
 creation window closes. A read that cannot finish deletes nothing and is retried.
@@ -136,8 +155,10 @@ scheduled pass) first verifies such a viewer on the current cluster with the tea
 `cellxgene-<publication id>` Service with the managed and publication labels, a selector for its own
 viewer, and its publication (in the same organization) vouching for it; or, with no Service left, its own
 Deployment under those labels (with no attempt label, and an organization label only if it names the
-publication's organization). The cluster and both UIDs found are recorded, then the viewer is released;
-from then on an object under its names without those UIDs (a replacement) is never deleted. Ambiguous ownership (another organization label, a recorded attempt beside an unlabelled Service,
+publication's organization). The cluster and the UIDs found are recorded, then the viewer is released; a
+resource that could not be read (an unreadable Deployment) stays `discovery_pending` and never holds back the
+Service, which is released on its own; the pending resource is identified and released once it can be read.
+From then on an object under its names without the recorded UIDs (a replacement) is never deleted. Ambiguous ownership (another organization label, a recorded attempt beside an unlabelled Service,
 a recorded UID that differs) or nothing found on the current cluster leaves the record `retained` for an
 operator (see removal below), and the publication reads `failed`.
 
@@ -148,6 +169,10 @@ its copy of the dataset at the same address. Unpublish first if it should stop. 
 is kept, marked `publication_deleted_at`, and a serving or starting one becomes `retained`: bioAF
 never cleans it up automatically and it cannot be republished. An Unpublish already in progress still
 completes.
+
+A publication from before attempt records gets one legacy record, whichever operation reaches it first
+(Unpublish, File deletion or a compute teardown): one idempotent creation that waits for a concurrent one and
+then works on the winning record, so concurrent operations never fail on a duplicate.
 
 ## Inventory and removal (operator)
 
@@ -175,6 +200,10 @@ and the expected `bioaf.io/publication`. Deleting the Service lets the cloud con
 balancer: check afterwards that the Service is gone (`NotFound`) and, on AWS, that no classic ELB or
 security group tagged `kubernetes.io/service-name=bioaf-cellxgene/<name>` remains; on GCP, that no
 forwarding rule for it remains. Then set the record's `state` to `released`.
+
+A record whose `observation.identity_conflicts` names a column saw two different objects carrying the viewer's
+identity under one name (a replacement between a teardown's inventory and its read): bioAF never discovers that
+column again. Decide which object is the viewer's before removing anything.
 
 ## Compute teardown
 

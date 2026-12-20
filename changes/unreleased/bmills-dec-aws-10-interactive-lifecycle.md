@@ -83,6 +83,18 @@
   own resources (retrying any that fail) when another object under its name belongs to something else.
 - Keep a viewer serving when its File is deleted while bioAF is checking it, and start a failed
   viewer's cleanup only when its publication actually failed.
+- Remember what a viewer or notebook launch created even when a later step fails, and remove exactly
+  those objects, never another one that later takes the same name.
+- Remove a notebook session's access and key Secrets only under the identity its launch recorded, so a
+  Secret that later takes the name is never removed; a Secret whose owner could not be attached is still
+  removed.
+- Keep removing a viewer's public Service when its Deployment belongs to something else, including a
+  Service that appears late or could not be checked at first, and remove a pre-release viewer's Service
+  even when its Deployment cannot be read yet.
+- Never let a compute teardown, or a later Unpublish, remove a viewer Service that was replaced while the
+  teardown was checking it.
+- Never fail when two operations (Unpublish, File deletion, compute teardown) reach a pre-release viewer
+  at the same time.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
