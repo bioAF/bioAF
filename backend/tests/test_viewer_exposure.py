@@ -480,3 +480,212 @@ async def test_a_teardown_refuses_while_a_known_create_is_unresolved(session, wo
         with pytest.raises(svc.ViewerListenerCleanupIncomplete, match="still being created"):
             await svc.release_viewer_listeners(world["factory"], target_instance=target, deadline_seconds=0)
         await svc.reopen_viewer_creation(world["factory"])
+
+
+# -- review of 8afe6d0b: one viewer identity for adoption, verification, recovery and release --------------
+
+
+def _store_secrets(cluster):
+    """Key Secrets stored, attached (owner patch) and deleted for real, as the cluster would."""
+    from kubernetes.client import V1ObjectMeta, V1OwnerReference, V1Secret
+
+    cluster.secrets = {}
+
+    def create(namespace, body):
+        name = body["metadata"]["name"]
+        if name in cluster.secrets:
+            raise ApiException(status=409)
+        cluster.secrets[name] = V1Secret(
+            metadata=V1ObjectMeta(name=name, uid=f"secret-{name}", labels=dict(body["metadata"]["labels"])),
+        )
+
+    def read(name, namespace):
+        if name not in cluster.secrets:
+            raise ApiException(status=404)
+        return cluster.secrets[name]
+
+    def patch(name, namespace, body):
+        owners = body["metadata"].get("ownerReferences") or []
+        cluster.secrets[name].metadata.owner_references = [
+            V1OwnerReference(api_version=o["apiVersion"], kind=o["kind"], name=o["name"], uid=o["uid"]) for o in owners
+        ]
+
+    def delete(name, namespace, body=None):
+        cluster.secrets.pop(name, None)
+
+    cluster.core.create_namespaced_secret.side_effect = create
+    cluster.core.read_namespaced_secret.side_effect = read
+    cluster.core.patch_namespaced_secret.side_effect = patch
+    cluster.core.delete_namespaced_secret.side_effect = delete
+
+
+@pytest.mark.parametrize(
+    "foreign",
+    [{"bioaf.io/organization": "999999"}, {"bioaf.io/attempt": "zz"}],
+    ids=["another organization", "an attempt label"],
+)
+@pytest.mark.asyncio
+async def test_legacy_unpublish_never_deletes_a_deployment_that_is_not_the_legacy_viewers(session, world, foreign):
+    """Finding 1: the legacy Service verifies, but the Deployment under the name carries another organization's
+    label or an attempt label (no legacy object has one): it is not deleted."""
+    cluster = Cluster()
+    _list_services(cluster)
+    pub_id = await _legacy_publication(session, world)
+    _legacy_objects(cluster, pub_id)
+    dep = cluster.objects[("deployment", f"cellxgene-{pub_id}")]
+    dep.metadata.labels = {**dep.metadata.labels, **foreign}
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    for minutes in (0, 10):
+        await _pass(world, cluster, minutes=minutes)
+    assert ("deployment", f"cellxgene-{pub_id}") in cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_legacy_unpublish_never_deletes_a_replacement(session, world):
+    """Finding 1: the first Unpublish records both verified UIDs before deleting; a Deployment that later takes
+    the name (another UID) is never deleted by a repeated Unpublish."""
+    from kubernetes.client import V1Deployment, V1DeploymentStatus, V1ObjectMeta
+
+    cluster = Cluster()
+    _list_services(cluster)
+    pub_id = await _legacy_publication(session, world)
+    _legacy_objects(cluster, pub_id)
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    [record] = await _records(world)
+    assert (record.deployment_uid, record.service_uid) == ("legacy-dep", "legacy-svc")
+    name = f"cellxgene-{pub_id}"
+    cluster.objects[("deployment", name)] = V1Deployment(
+        metadata=V1ObjectMeta(
+            name=name, uid="replacement", labels={"bioaf.io/managed": "true", "bioaf.io/publication": str(pub_id)}
+        ),
+        status=V1DeploymentStatus(ready_replicas=1),
+    )
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    await _pass(world, cluster, minutes=0)
+    assert cluster.objects[("deployment", name)].metadata.uid == "replacement"
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_create_in_key_mode_is_still_fully_released(session, world):
+    """Finding 2: the worker dies during the Service create, after the Deployment (and its attached key Secret)
+    were created; the Deployment UID is unrecorded. Unpublish recovers and records the verified Deployment identity
+    first, so the attempt's own key Secret is released with its Deployment, and the Service that lands later is
+    still released inside the creation window."""
+    cluster = Cluster()
+    _store_secrets(cluster)
+    landing: list = []
+    real_create = cluster.core.create_namespaced_service.side_effect
+
+    def dying_create(namespace, body):
+        landing.append((namespace, body))
+        raise _CreatorDied()
+
+    cluster.core.create_namespaced_service.side_effect = dying_create
+    with pytest.raises(_CreatorDied):
+        await _publish(session, world, cluster)
+    await session.rollback()
+    [record] = await _records(world)
+    pub_id = record.publication_id
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    [record] = await _records(world)
+    assert record.state == "releasing"
+    real_create(*landing.pop())  # the Service lands after the worker died
+    for minutes in (10, 90):
+        await _pass(world, cluster, minutes=minutes)
+    [record] = await _records(world)
+    assert not cluster.objects and not cluster.secrets
+    assert record.state == "released"
+
+
+@pytest.mark.asyncio
+async def test_a_transient_legacy_verification_failure_is_retried(session, world):
+    """Finding 3: the inventory read times out once. That is uncertainty, not a conflict: the attempt stays under
+    cleanup and the next pass verifies and releases the viewer."""
+    cluster = Cluster()
+    _list_services(cluster)
+    real_list = cluster.core.list_namespaced_service.side_effect
+    calls: list = []
+
+    def flaky(namespace, label_selector=None):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError("the inventory read timed out")
+        return real_list(namespace, label_selector)
+
+    cluster.core.list_namespaced_service.side_effect = flaky
+    pub_id = await _legacy_publication(session, world)
+    _legacy_objects(cluster, pub_id)
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    [record] = await _records(world)
+    assert record.state == "releasing"
+    for minutes in (0, 10, 20):
+        await _pass(world, cluster, minutes=minutes)
+    assert not cluster.objects
+    assert (await _pub(world, pub_id)).status == "unpublished"
+
+
+@pytest.mark.asyncio
+async def test_a_lost_service_reply_never_adopts_a_service_selecting_other_pods(session, world):
+    """Finding 4: the Service create's reply is lost and the Service under the name carries the attempt's labels
+    but selects unrelated Pods: it is not adopted, the viewer is never published, and it is not deleted."""
+    cluster = Cluster()
+    real_create = cluster.core.create_namespaced_service.side_effect
+
+    def create_elsewhere(namespace, body):
+        body.spec.selector = {"app": "unrelated"}
+        real_create(namespace, body)
+        raise TimeoutError("the create reply was lost")
+
+    cluster.core.create_namespaced_service.side_effect = create_elsewhere
+    pub_id = await _publish(session, world, cluster)
+    for minutes in (0, 10, 90):
+        await _pass(world, cluster, minutes=minutes)
+    pub = await _pub(world, pub_id)
+    assert pub.status != "published" and pub.access_url is None
+    assert ("service", f"cellxgene-{pub_id}") in cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_proceeds_once_recovery_proved_every_create_landed(session, world):
+    """Finding 5: both creates succeeded but the worker lost its final transaction (UIDs unrecorded, window open).
+    Recovery verifies both objects and publishes; that proves creation complete, so the teardown is not refused
+    and removes the load balancer."""
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    cluster = Cluster()
+    _list_services(cluster)
+    adapter = _adapter(cluster)
+    real_deploy = adapter.deploy
+
+    async def deploy_then_die(*a, **kw):
+        await real_deploy(*a, **kw)
+        raise _CreatorDied()
+
+    adapter.deploy = deploy_then_die
+    with patch.object(svc, "get_cellxgene_adapter", return_value=adapter):
+        with pytest.raises(_CreatorDied):
+            pub = await CellxgeneService.publish_dataset(
+                session, world["org"], world["user"], world["file"], None, "DS"
+            )
+    await session.rollback()
+    [record] = await _records(world)
+    pub_id = record.publication_id
+    await _pass(world, cluster, minutes=0)
+    assert (await _pub(world, pub_id)).status == "published"
+    target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await svc.release_viewer_listeners(
+            world["factory"], target_instance=target, deadline_seconds=30, poll_seconds=0
+        )
+        await svc.reopen_viewer_creation(world["factory"])
+    assert not [k for k in cluster.objects if k[0] == "service"]

@@ -86,13 +86,48 @@ def viewer_key_secret_name(workload: ViewerWorkload) -> str:
     return f"{base}-{workload.attempt}" if workload.attempt else base
 
 
+def viewer_selector(workload: ViewerWorkload) -> dict[str, str]:
+    """The selector a viewer's Service must have: exactly this viewer's Pods."""
+    return {"app": workload.deployment_name}
+
+
+def _uid_ok(uid, recorded: str | None, workload: ViewerWorkload) -> bool:
+    """A recorded UID must match; without one, only a non-strict workload accepts the object (``strict``: its
+    identity was verified and recorded, so an object without that UID is a replacement)."""
+    return uid == recorded if recorded else not workload.strict
+
+
+def _service_identity(labels, uid, selector, workload: ViewerWorkload) -> bool:
+    return (
+        _labels_owned(labels, workload)
+        and _uid_ok(uid, workload.service_uid, workload)
+        and dict(selector or {}) == viewer_selector(workload)
+    )
+
+
+def viewer_deployment_owned(dep, workload: ViewerWorkload) -> bool:
+    """The viewer's Deployment: the viewer labels and the recorded UID (adoption, observation, delete)."""
+    meta = getattr(dep, "metadata", None)
+    labels = (getattr(meta, "labels", None) or {}) if meta else {}
+    return _labels_owned(labels, workload) and _uid_ok(_uid(dep), workload.deployment_uid, workload)
+
+
 def viewer_service_owned(svc, workload: ViewerWorkload) -> bool:
-    """The viewer's Service, its complete identity: the viewer ownership rule (labels, recorded UID) and a selector
-    choosing exactly this viewer's Pods. Applied to the exact object read for an address, an observation and a
-    delete (whose UID and version preconditions then pin that object)."""
+    """The viewer's Service, its complete identity: the viewer labels, the recorded UID and a selector choosing
+    exactly this viewer's Pods. The one Service rule, for adoption after a lost create reply, observation, the
+    address read (``viewer_service_document_owned``, the same rule on the raw response) and a delete (whose UID and
+    version preconditions then pin the object verified)."""
+    meta = getattr(svc, "metadata", None)
     spec = getattr(svc, "spec", None)
-    selector = dict(getattr(spec, "selector", None) or {}) if spec is not None else {}
-    return _owned(svc, workload) and selector == {"app": workload.deployment_name}
+    labels = (getattr(meta, "labels", None) or {}) if meta else {}
+    return _service_identity(labels, _uid(svc), getattr(spec, "selector", None) if spec else None, workload)
+
+
+def viewer_service_document_owned(document: dict, workload: ViewerWorkload) -> bool:
+    meta = document.get("metadata") or {}
+    return _service_identity(
+        meta.get("labels") or {}, meta.get("uid"), (document.get("spec") or {}).get("selector"), workload
+    )
 
 
 def viewer_secret_owned(secret, workload: ViewerWorkload) -> bool:
@@ -123,32 +158,17 @@ def _uid(obj) -> str | None:
 
 
 def _labels_owned(labels, workload: ViewerWorkload) -> bool:
-    """The label part of the viewer ownership rule (managed, publication, attempt, organization)."""
+    """The label part of every viewer ownership rule: managed, this publication, this attempt (a legacy workload,
+    from before attempts, accepts no attempt label at all), and this organization (a present label must name the
+    recorded organization)."""
     if not isinstance(labels, dict):
         return False
     if labels.get("bioaf.io/managed") != "true" or labels.get("bioaf.io/publication") != str(workload.publication_id):
         return False
-    if workload.attempt and labels.get("bioaf.io/attempt") != workload.attempt:
+    if labels.get("bioaf.io/attempt") != workload.attempt:
         return False
     org = labels.get("bioaf.io/organization")
-    return org is None or workload.organization_id is None or org == str(workload.organization_id)
-
-
-def _owned(obj, workload: ViewerWorkload) -> bool:
-    """The viewer ownership rule: managed, this publication, this attempt (when recorded), this
-    organization (when labelled), and the recorded UID (when recorded). Kind is decided by the caller."""
-    meta = getattr(obj, "metadata", None)
-    labels = (getattr(meta, "labels", None) or {}) if meta else {}
-    if not _labels_owned(labels, workload):
-        return False
-    uid = _uid(obj)
-    recorded = None
-    kind = type(obj).__name__.lower()
-    if "deployment" in kind:
-        recorded = workload.deployment_uid
-    elif "service" in kind:
-        recorded = workload.service_uid
-    return not (recorded and uid and recorded != uid)
+    return org is None or org == (str(workload.organization_id) if workload.organization_id is not None else None)
 
 
 class KubernetesCellxgeneProvider(CellxgeneProvider):
@@ -445,7 +465,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             name,
             namespace,
             deployment,
-            lambda obj: _owned(obj, workload),
+            lambda obj: viewer_deployment_owned(obj, workload),
         )
         logger.info("Created cellxgene deployment %s in %s", name, namespace)
         if has_gcs_key and _uid(created):
@@ -478,7 +498,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             workload.service_name,
             namespace,
             service,
-            lambda obj: _owned(obj, workload),
+            lambda obj: viewer_service_owned(obj, workload),
         )
         logger.info("Created cellxgene service %s in %s", workload.service_name, namespace)
 
@@ -569,7 +589,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             return ViewerObservation(phase="unknown", detail=f"HTTP {exc.status}")
         except Exception as exc:
             return ViewerObservation(phase="unknown", detail=type(exc).__name__)
-        if not _owned(dep, workload):
+        if not viewer_deployment_owned(dep, workload):
             return ViewerObservation(phase="foreign", detail="deployment identity mismatch")
         observation = {"deployment_uid": _uid(dep)}
         address = None
@@ -641,12 +661,8 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         if resp.status_code != 200:
             return None
         document = resp.json() or {}
-        meta = document.get("metadata") or {}
-        selector = (document.get("spec") or {}).get("selector") or {}
-        if (
-            meta.get("uid") != verified_uid
-            or not _labels_owned(meta.get("labels") or {}, workload)
-            or selector != {"app": workload.deployment_name}
+        if (document.get("metadata") or {}).get("uid") != verified_uid or not viewer_service_document_owned(
+            document, workload
         ):
             return None
         ingress = (document.get("status") or {}).get("loadBalancer", {}).get("ingress") or []
@@ -758,6 +774,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             workload.deployment_name,
             workload,
             propagation="Foreground",
+            owned=lambda obj: viewer_deployment_owned(obj, workload),
         )
         pods = await self._pods_gone(core_v1, workload)
         key = await self._release_one(
@@ -770,9 +787,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         return ViewerRelease(deployment=deployment, service=service, pods=pods, key_secret=key)
 
     @staticmethod
-    async def _release_one(
-        read, delete, name, workload, *, propagation: str | None = None, owned=None
-    ) -> ResourceRelease:
+    async def _release_one(read, delete, name, workload, *, owned, propagation: str | None = None) -> ResourceRelease:
         """Delete one object of the viewer: read, verified (``owned``, default the viewer ownership rule), then
         deleted under the UID and version read, and confirmed."""
         try:
@@ -783,7 +798,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             return ResourceRelease(state="failed", detail=f"read: HTTP {exc.status}")
         except Exception as exc:
             return ResourceRelease(state="failed", detail=f"read: {type(exc).__name__}")
-        if not (owned or (lambda o: _owned(o, workload)))(obj):
+        if not owned(obj):
             logger.warning(
                 "cellxgene %s does not carry publication %s's identity; not deleting it", name, workload.publication_id
             )

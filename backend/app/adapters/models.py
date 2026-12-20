@@ -850,6 +850,9 @@ class ViewerWorkload(BaseModel):
     cluster_instance: str | None = None
     # The dataset object version the viewer stages (pinned), recorded at publish.
     dataset_version: str | None = None
+    # Its identity was verified and recorded (a legacy viewer bound before its release): an object without the
+    # recorded UID is a replacement, never this viewer's.
+    strict: bool = False
 
 
 ViewerPhase = Literal["absent", "starting", "ready", "foreign", "unknown"]
