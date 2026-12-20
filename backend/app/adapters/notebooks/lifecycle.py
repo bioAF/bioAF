@@ -52,6 +52,11 @@ def _pod_belongs(pod, w: NotebookWorkload) -> bool:
         return False  # the same labels on another Pod (a replacement) are not this session's Pod
     if w.strict and not w.pod_uid:
         return False  # no UID was recorded for it: labels alone never prove it is this session's
+    return _session_labels(labels, w)
+
+
+def _session_labels(labels: dict, w: NotebookWorkload) -> bool:
+    """The session's identifying labels (organization, session, user, type)."""
     return (
         _same_organization(labels, w)
         and labels.get("bioaf.io/session") == str(w.session_id)
@@ -98,19 +103,14 @@ def secret_is_owned(secret, w: NotebookWorkload) -> bool:
 
 
 def _secret_belongs(secret, w: NotebookWorkload) -> bool:
-    """The per-session Secrets' rule (access and key): the session's labels, and, when it names an owner, the
-    recorded Pod.
+    """The per-session Secrets' rule (access and key): the one workload-Secret rule (``key_secret.secret_owned``:
+    bioAF's, the session's labels, owned by nothing but the session's recorded Pod). Their UIDs are not recorded
+    (they are created before the Pod)."""
+    from app.adapters.kubernetes.key_secret import secret_owned
 
-    Its UID is not recorded (it is created before the Pod); an owner reference to any other Pod than the
-    one recorded marks a replacement's Secret."""
-    if not _pod_belongs(secret, w.model_copy(update={"pod_uid": None, "strict": False})):
-        return False
-    owners = (getattr(secret.metadata, "owner_references", None) or []) if secret.metadata else []
-    owner_uids = {getattr(o, "uid", None) for o in owners if getattr(o, "kind", None) == "Pod"}
-    if not owner_uids:
-        return True  # never attached to a Pod (its owner patch failed): the session's labels decide
-    # Attached to a Pod: only the session's recorded Pod proves it is this session's Secret.
-    return bool(w.pod_uid) and w.pod_uid in owner_uids
+    return secret_owned(
+        secret, labels_match=lambda labels: _session_labels(labels, w), owner_kind="Pod", owner_uid=w.pod_uid
+    )
 
 
 def _labels_only(w: NotebookWorkload) -> NotebookWorkload:

@@ -36,6 +36,49 @@ def key_mode(cfg: Mapping[str, Any]) -> bool:
     return cfg.get("gcp_credential_source") == "service_account_key" and bool(key) and key != "null"
 
 
+def secret_owned(secret, *, labels_match: Callable[[dict], bool], owner_kind: str, owner_uid: str | None) -> bool:
+    """The one ownership rule for a workload's own Secrets (access and key Secrets of notebooks, key Secrets of
+    viewers), applied by staging, lost-create adoption, owner attachment and deletion alike.
+
+    bioAF's (``bioaf.io/managed``), carrying the workload's labels (``labels_match``), and owned by nothing but
+    the workload's recorded object: every owner reference is of ``owner_kind`` and names ``owner_uid``. One
+    without owners is decided by its labels (its owner attachment may have failed); one owned by anything else,
+    or by an object whose UID is not recorded, is not this workload's.
+    """
+    meta = getattr(secret, "metadata", None)
+    labels = (getattr(meta, "labels", None) or {}) if meta else {}
+    if not isinstance(labels, dict) or labels.get(MANAGED_LABEL) != "true" or not labels_match(labels):
+        return False
+    owners = (getattr(meta, "owner_references", None) or []) if meta else []
+    for owner in owners:
+        if getattr(owner, "kind", None) != owner_kind or not owner_uid or getattr(owner, "uid", None) != owner_uid:
+            return False
+    return True
+
+
+def attach_owner(core, *, namespace: str, name: str, owned: Callable[[Any], bool], owner: Mapping[str, str]) -> bool:
+    """Make ``owner`` (the workload's created object) the Secret's owner, so Kubernetes deletes it with that object.
+
+    The Secret is read and checked against the workload's rule (``owned``, with ``owner``'s UID as the recorded
+    one) first, and patched only over the version read: a Secret replaced since is never attached. True if
+    attached; any failure is left to the release, which deletes the Secret under the same rule."""
+    try:
+        existing = core.read_namespaced_secret(name=name, namespace=namespace)
+    except Exception:
+        return False
+    if not owned(existing):
+        return False
+    version = getattr(getattr(existing, "metadata", None), "resource_version", None)
+    metadata: dict = {"ownerReferences": [dict(owner)]}
+    if isinstance(version, str):
+        metadata["resourceVersion"] = version
+    try:
+        core.patch_namespaced_secret(name=name, namespace=namespace, body={"metadata": metadata})
+    except Exception:
+        return False
+    return True
+
+
 def stage_workload_key(
     core,
     *,

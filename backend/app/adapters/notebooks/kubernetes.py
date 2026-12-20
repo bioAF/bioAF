@@ -1332,7 +1332,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "secret",
                 secret_name,
                 core_client.read_namespaced_secret,
-                lambda obj: pod_is_owned(obj, discovery),
+                lambda obj: secret_is_owned(obj, discovery),
                 core_client.create_namespaced_secret,
                 namespace=namespace,
                 body={
@@ -1365,21 +1365,23 @@ class KubernetesNotebookProvider(NotebookProvider):
         owned_secrets = [
             name for name in (secret_name, key_secret_name(session_id) if has_gcs_secret else None) if name
         ]
-        for owned_secret in owned_secrets if isinstance(pod_uid, str) else []:
-            # Owned by the Pod: Kubernetes deletes the Secret with it (the release also deletes it by its labels).
-            try:
-                await k8s_call(
-                    core_client.patch_namespaced_secret,
-                    name=owned_secret,
+        if isinstance(pod_uid, str):
+            from app.adapters.kubernetes.key_secret import attach_owner
+
+            owned_by_pod = discovery.model_copy(update={"pod_uid": pod_uid})
+            owner = {"apiVersion": "v1", "kind": "Pod", "name": pod_name, "uid": pod_uid}
+            for owned_secret in owned_secrets:
+                # Owned by the Pod (Kubernetes deletes it with it), under the one Secret rule; the release also
+                # deletes it under that rule.
+                if not await k8s_call(
+                    attach_owner,
+                    core_client,
                     namespace=namespace,
-                    body={
-                        "metadata": {
-                            "ownerReferences": [{"apiVersion": "v1", "kind": "Pod", "name": pod_name, "uid": pod_uid}]
-                        }
-                    },
-                )
-            except Exception:
-                logger.warning("A Secret of session %s is not owned by its pod; it stays labelled", session_id)
+                    name=owned_secret,
+                    owned=lambda obj: secret_is_owned(obj, owned_by_pod),
+                    owner=owner,
+                ):
+                    logger.warning("A Secret of session %s is not owned by its pod; it stays labelled", session_id)
 
         service_uid = None
         # A headless run exposes no server: skip the LoadBalancer Service and the readiness poll

@@ -496,7 +496,99 @@ async def test_each_viewer_attempt_mounts_its_own_key_and_a_rotation_never_reach
     core_release.read_namespaced_service = MagicMock(side_effect=ApiException(status=404))
     core_release.list_namespaced_pod = MagicMock(return_value=SimpleNamespace(items=[]))
     with patch.object(provider, "_acquire", AsyncMock(return_value=handle)):
-        workload = viewer_workload(1, attempt="a1", organization_id=1, cluster_instance="instance-a")
+        workload = viewer_workload(
+            1, attempt="a1", organization_id=1, cluster_instance="instance-a", deployment_uid="dep-uid-a1"
+        )
         release = await provider.release_viewer(workload)
     assert release.key_secret.state == "absent" and release.complete
     assert first not in core.secrets and second in core.secrets
+
+
+# -- review of 3d73e336 (finding 4): one Secret ownership rule for staging, adoption, attachment, deletion -----
+
+
+def _session_secret(sid, *, managed=True, owners=()):
+    labels = {
+        "bioaf.io/session": str(sid),
+        "bioaf.io/user": "7",
+        "bioaf.io/type": "jupyter",
+        "bioaf.io/organization": "1",
+    }
+    if managed:
+        labels["bioaf.io/managed"] = "true"
+    return {"metadata": {"labels": labels, "ownerReferences": [dict(o) for o in owners]}, "data": {"key.json": ""}}
+
+
+@pytest.mark.parametrize("kind", ["key_secret", "secret"])
+def test_notebook_cleanup_never_deletes_a_secret_launch_would_refuse(kind):
+    """A Secret under the session's name with its labels but not bioAF's (no managed label): staging refuses it,
+    so cleanup must too."""
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from app.adapters.notebooks.lifecycle import access_secret_name, key_secret_name, release_steps
+
+    core = _KeyCore()
+    name = key_secret_name(41) if kind == "key_secret" else access_secret_name(41)
+    core.secrets[name] = _session_secret(41, managed=False)
+    w = notebook_workload(41, 7, "jupyter", organization_id=1).model_copy(update={"pod_uid": "pod-uid-41"})
+    [step] = [s for s in release_steps(core, w) if s.kind == kind]
+    assert step.run().state == "blocked"
+    assert name in core.secrets
+
+
+@pytest.mark.parametrize("owner", [{"kind": "Deployment", "uid": "dep-other"}, {"kind": "Pod", "uid": "pod-uid-41"}])
+def test_notebook_cleanup_never_deletes_a_secret_owned_by_anything_but_its_recorded_pod(owner):
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from app.adapters.notebooks.lifecycle import key_secret_name, release_steps
+
+    core = _KeyCore()
+    core.secrets[key_secret_name(41)] = _session_secret(41, owners=[owner])
+    w = notebook_workload(41, 7, "jupyter", organization_id=1).model_copy(update={"pod_uid": "pod-uid-other"})
+    [step] = [s for s in release_steps(core, w) if s.kind == "key_secret"]
+    assert step.run().state == "blocked"
+    assert key_secret_name(41) in core.secrets
+
+
+@pytest.mark.parametrize(
+    "owners,managed",
+    [([{"kind": "Deployment", "uid": "dep-other"}], True), ([], False), ([{"kind": "Pod", "uid": "p"}], True)],
+    ids=["another deployment", "unmanaged", "another kind"],
+)
+@pytest.mark.asyncio
+async def test_viewer_cleanup_never_deletes_a_key_secret_that_is_not_the_attempts(owners, managed):
+    """The attempt's key Secret is released only when bioAF's, with the attempt's labels, and owned (if at all)
+    by the attempt's recorded Deployment."""
+    from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_key_secret_name, viewer_workload
+    from app.adapters.kubernetes.connection import ClusterHandle, frozen_config
+
+    core = _KeyCore()
+    core.read_namespaced_service = MagicMock(side_effect=ApiException(status=404))
+    core.list_namespaced_pod = MagicMock(return_value=SimpleNamespace(items=[]))
+    apps = MagicMock()
+    apps.read_namespaced_deployment.side_effect = ApiException(status=404)
+    w = viewer_workload(1, attempt="a1", organization_id=1, cluster_instance="instance-a", deployment_uid="dep-a1")
+    labels = {"bioaf.io/publication": "1", "bioaf.io/attempt": "a1", "bioaf.io/organization": "1"}
+    if managed:
+        labels["bioaf.io/managed"] = "true"
+    name = viewer_key_secret_name(w)
+    core.secrets[name] = {"metadata": {"labels": labels, "ownerReferences": owners}, "data": {"key.json": ""}}
+    provider = KubernetesCellxgeneProvider(session_factory=MagicMock())
+    handle = ClusterHandle(instance="instance-a", core=core, apps=apps, config=frozen_config({}))
+    with patch.object(provider, "_acquire", AsyncMock(return_value=handle)):
+        release = await provider.release_viewer(w)
+    assert release.key_secret.state == "blocked" and name in core.secrets
+
+
+def test_an_owner_is_attached_only_to_a_secret_that_is_still_the_workloads():
+    """Between the create and the owner attachment the Secret under the name was replaced by one that is not
+    bioAF's: the attachment refuses it (and patches over the version it verified otherwise)."""
+    from app.adapters.kubernetes.key_secret import attach_owner
+
+    core = _KeyCore()
+    core.secrets["s"] = _session_secret(41, managed=False)
+    owner = {"apiVersion": "v1", "kind": "Pod", "name": "bioaf-notebook-41", "uid": "pod-uid-41"}
+    assert attach_owner(core, namespace="n", name="s", owned=lambda obj: False, owner=owner) is False
+    assert ("patch", "s") not in core.writes
+    core.secrets["s"] = _session_secret(41)
+    assert attach_owner(core, namespace="n", name="s", owned=lambda obj: True, owner=owner) is True
+    assert core.secrets["s"]["metadata"]["ownerReferences"] == [owner]
+    assert core.secrets["s"]["metadata"]["resourceVersion"] == "1"

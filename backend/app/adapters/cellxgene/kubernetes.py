@@ -86,6 +86,19 @@ def viewer_key_secret_name(workload: ViewerWorkload) -> str:
     return f"{base}-{workload.attempt}" if workload.attempt else base
 
 
+def viewer_secret_owned(secret, workload: ViewerWorkload) -> bool:
+    """The attempt's key Secret under the one workload-Secret rule (``key_secret.secret_owned``): bioAF's, the
+    attempt's labels, owned by nothing but the attempt's recorded Deployment."""
+    from app.adapters.kubernetes.key_secret import secret_owned
+
+    return secret_owned(
+        secret,
+        labels_match=lambda labels: _labels_owned(labels, workload),
+        owner_kind="Deployment",
+        owner_uid=workload.deployment_uid,
+    )
+
+
 def viewer_labels(workload: ViewerWorkload) -> dict[str, str]:
     labels = {"bioaf.io/managed": "true", "bioaf.io/publication": str(workload.publication_id)}
     if workload.attempt:
@@ -237,7 +250,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             cfg=cfg,
             uses_key=self._gke.uses_credential("gcp_service_account_key"),
             labels=viewer_labels(workload),
-            owned=lambda obj: _owned(obj, workload),
+            owned=lambda obj: viewer_secret_owned(obj, workload),
         )
 
     async def deploy(  # type: ignore[override]
@@ -427,21 +440,19 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         )
         logger.info("Created cellxgene deployment %s in %s", name, namespace)
         if has_gcs_key and _uid(created):
-            # Owned by the Deployment: Kubernetes deletes the key with it (the release also deletes it).
-            try:
-                await k8s_call(
-                    core_v1.patch_namespaced_secret,
-                    name=viewer_key_secret_name(workload),
-                    namespace=namespace,
-                    body={
-                        "metadata": {
-                            "ownerReferences": [
-                                {"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": _uid(created)}
-                            ]
-                        }
-                    },
-                )
-            except Exception:
+            # Owned by the Deployment (Kubernetes deletes the key with it), under the one Secret rule; the release
+            # also deletes it under that rule.
+            from app.adapters.kubernetes.key_secret import attach_owner
+
+            owned_by = workload.model_copy(update={"deployment_uid": _uid(created)})
+            if not await k8s_call(
+                attach_owner,
+                core_v1,
+                namespace=namespace,
+                name=viewer_key_secret_name(workload),
+                owned=lambda obj: viewer_secret_owned(obj, owned_by),
+                owner={"apiVersion": "apps/v1", "kind": "Deployment", "name": name, "uid": _uid(created)},
+            ):
                 logger.warning("The key Secret of cellxgene %s is not owned by its Deployment; it stays labelled", name)
 
         service = client.V1Service(
@@ -738,12 +749,20 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
         )
         pods = await self._pods_gone(core_v1, workload)
         key = await self._release_one(
-            core_v1.read_namespaced_secret, core_v1.delete_namespaced_secret, viewer_key_secret_name(workload), workload
+            core_v1.read_namespaced_secret,
+            core_v1.delete_namespaced_secret,
+            viewer_key_secret_name(workload),
+            workload,
+            owned=lambda obj: viewer_secret_owned(obj, workload),
         )
         return ViewerRelease(deployment=deployment, service=service, pods=pods, key_secret=key)
 
     @staticmethod
-    async def _release_one(read, delete, name, workload, *, propagation: str | None = None) -> ResourceRelease:
+    async def _release_one(
+        read, delete, name, workload, *, propagation: str | None = None, owned=None
+    ) -> ResourceRelease:
+        """Delete one object of the viewer: read, verified (``owned``, default the viewer ownership rule), then
+        deleted under the UID and version read, and confirmed."""
         try:
             obj = await k8s_call(read, name=name, namespace=workload.namespace)
         except ApiException as exc:
@@ -752,7 +771,7 @@ class KubernetesCellxgeneProvider(CellxgeneProvider):
             return ResourceRelease(state="failed", detail=f"read: HTTP {exc.status}")
         except Exception as exc:
             return ResourceRelease(state="failed", detail=f"read: {type(exc).__name__}")
-        if not _owned(obj, workload):
+        if not (owned or (lambda o: _owned(o, workload)))(obj):
             logger.warning(
                 "cellxgene %s does not carry publication %s's identity; not deleting it", name, workload.publication_id
             )

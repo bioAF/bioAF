@@ -941,7 +941,13 @@ async def test_an_access_secret_whose_owner_patch_failed_is_still_released(
             name=name,
             namespace="bioaf-notebooks",
             uid="secret-uid",
-            labels={"bioaf.io/session": str(ns.id), "bioaf.io/user": str(ns.user_id), "bioaf.io/type": "jupyter"},
+            # As every access Secret is created (bioAF's ownership labels, managed label included).
+            labels={
+                "bioaf.io/managed": "true",
+                "bioaf.io/session": str(ns.id),
+                "bioaf.io/user": str(ns.user_id),
+                "bioaf.io/type": "jupyter",
+            },
         )
     )
     adapter = _k8s(mode_adapter_factory, monkeypatch, core)
