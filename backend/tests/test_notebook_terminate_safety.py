@@ -140,7 +140,7 @@ async def test_an_owned_pod_is_saved_then_released(adapter):
 
     assert any("aws s3 sync /home/jovyan" in c for c in execs)
     assert any("/outputs" in c for c in execs)
-    assert not result.get("save_failed")
+    assert result["save_outcome"] == "confirmed"
     assert not core.pods and not core.services
 
 
@@ -156,7 +156,7 @@ async def test_a_failed_save_keeps_the_pod_and_service_for_a_retry(adapter, whic
 
     result, _ = await _terminate(adapter, core, failing=which)
 
-    assert result["save_failed"] is True
+    assert result["save_outcome"] == "save_unknown"  # the command's connection failed: its result is unknown
     assert core.deletes() == []
     assert POD in core.pods and SVC in core.services
     assert result["release"]["pod"]["state"] == "failed"
@@ -176,7 +176,7 @@ async def test_a_save_command_that_exits_nonzero_keeps_the_pod(adapter, which):
 
     result, _ = await _terminate(adapter, core, exits_nonzero=which)
 
-    assert result["save_failed"] is True
+    assert result["save_outcome"] == "save_failed"
     assert core.deletes() == []
 
 
@@ -185,10 +185,14 @@ async def test_a_save_whose_exit_status_is_missing_is_not_assumed_to_have_worked
     core = FakeCore(pods=[notebook_pod(42, 7)], services=[notebook_service(42)])
     core.delete_is_immediate = True
     adapter._get_k8s_core_client = lambda: core
+    from tests.support.notebook_identity import INSTANCE, on_instance
+
+    on_instance(adapter)
+    streams = MagicMock(return_value="")
 
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=_storage()),
-        patch("kubernetes.stream.stream", return_value=""),
+        patch("kubernetes.stream.stream", streams),
     ):
         result = await adapter._k8s_terminate_session(
             session_id=42,
@@ -199,10 +203,13 @@ async def test_a_save_whose_exit_status_is_missing_is_not_assumed_to_have_worked
             session_type="jupyter",
             user_id=7,
             ran=True,
-            workload=recorded(notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)),
+            workload=recorded(
+                notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)
+            ).model_copy(update={"cluster_instance": INSTANCE}),
         )
 
-    assert result["save_failed"] is True
+    assert streams.called  # the save commands ran
+    assert result["save_outcome"] == "save_unknown"  # no exit status reported
     assert core.deletes() == []
 
 
@@ -213,7 +220,7 @@ async def test_an_unreadable_running_pod_keeps_its_obligation_to_save(adapter):
     result, execs = await _terminate(adapter, core)
 
     assert execs == [] and core.deletes() == []
-    assert result["save_failed"] is True
+    assert result["save_outcome"] == "ownership_unverified"
 
 
 @pytest.mark.asyncio
@@ -281,7 +288,7 @@ async def test_a_failed_git_commit_alone_does_not_block_release(adapter):
 
     result, _ = await _terminate(adapter, core, failing=lambda c: "git add" in c)
 
-    assert not result.get("save_failed")
+    assert result["save_outcome"] == "confirmed"
     assert not core.pods
 
 

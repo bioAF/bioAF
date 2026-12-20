@@ -162,17 +162,18 @@ async def test_terminate_refuses_a_workload_bound_to_another_instance(mode_adapt
         patch.object(provider, "_get_k8s_core_client", return_value=core),
         patch("kubernetes.stream.stream") as stream,
     ):
-        with pytest.raises(NotebookClusterChangedError):
-            await provider._k8s_terminate_session(
-                session_id=42,
-                pod_name="bioaf-notebook-42",
-                namespace="bioaf-notebooks",
-                gcs_home_prefix="",
-                session_type="jupyter",
-                user_id=7,
-                ran=True,
-                workload=workload,
-            )
+        result = await provider._k8s_terminate_session(
+            session_id=42,
+            pod_name="bioaf-notebook-42",
+            namespace="bioaf-notebooks",
+            gcs_home_prefix="",
+            session_type="jupyter",
+            user_id=7,
+            ran=True,
+            workload=workload,
+        )
+        # Reported (never raised) as no verified client, so the application spends no save attempt on it.
+        assert result["save_outcome"] == "client_unavailable"
         with pytest.raises(NotebookClusterChangedError):
             await provider.release_session_resources(workload)
     stream.assert_not_called()

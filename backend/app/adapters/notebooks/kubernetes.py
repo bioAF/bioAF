@@ -151,21 +151,16 @@ def _session_termination_from_dict(d: dict) -> TerminationResult:
             for o in d.get("output_files", [])
         ],
         output_prefix=d.get("gcs_output_prefix", ""),
-        saved=bool(d.get("saved")),
-        save_failed=bool(d.get("save_failed")),
+        save_outcome=d.get("save_outcome"),
         release=WorkloadRelease.model_validate(d["release"]) if d.get("release") else None,
-        pod_gone_before_save=bool(d.get("pod_gone_before_save")),
         home_recovery_prefix=_text(d.get("home_recovery_prefix")),
-        ownership_unverified=bool(d.get("ownership_unverified")),
         # Diagnostics and compatibility only; decisions read the typed fields above.
         provider_details={
             "session_id": d.get("session_id"),
             "stopped_at": d.get("stopped_at"),
             **({"release": d["release"]} if d.get("release") else {}),
-            **({"save_failed": True} if d.get("save_failed") else {}),
-            **({"saved": True} if d.get("saved") else {}),
+            **({"save_outcome": d["save_outcome"]} if d.get("save_outcome") else {}),
             **({"home_recovery_prefix": d["home_recovery_prefix"]} if d.get("home_recovery_prefix") else {}),
-            **({"pod_gone_before_save": True} if d.get("pod_gone_before_save") else {}),
         },
     )
 
@@ -178,6 +173,12 @@ DEFAULT_NOTEBOOK_NAMESPACE = "bioaf-notebooks"
 
 def _not_confirmed_release() -> WorkloadRelease:
     held = ResourceRelease(state="failed", detail="the caller's decision no longer holds; nothing released")
+    return WorkloadRelease(pod=held, service=held)
+
+
+def _release_not_made() -> WorkloadRelease:
+    """A release that could not be made now (its client or a read failed): nothing is reported released."""
+    held = ResourceRelease(state="failed", detail="the release could not be made now; retried")
     return WorkloadRelease(pod=held, service=held)
 
 
@@ -224,14 +225,21 @@ def with_exit_status(command: list[str]) -> list[str]:
     return ["/bin/sh", "-c", f'( {script} ); echo "{EXIT_MARKER}$?"']
 
 
+class CommandFailed(RuntimeError):
+    """A command ran and reported a non-zero exit status (its outcome is known: it failed)."""
+
+
 def require_clean_exit(output, what: str) -> None:
-    """Raise unless ``output`` ends with this command's own zero exit status."""
+    """Raise unless ``output`` ends with this command's own zero exit status: ``CommandFailed`` for a reported
+    non-zero status, a plain ``RuntimeError`` when no status was reported (the outcome is unknown)."""
     status = None
     for line in str(output or "").splitlines():
         if line.startswith(EXIT_MARKER):
             status = line[len(EXIT_MARKER) :].strip()
+    if status is None:
+        raise RuntimeError(f"{what} reported no exit status")
     if status != "0":
-        raise RuntimeError(f"{what} did not succeed (exit status {status if status is not None else 'unknown'})")
+        raise CommandFailed(f"{what} did not succeed (exit status {status})")
 
 
 # Restore evidence (step 10): an emptyDir only the staging containers mount, never the IDE, so the
@@ -1956,30 +1964,52 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "",
                 WorkloadRelease(pod=unverified, service=unverified, secret=unverified, key_secret=unverified),
             )
-            if ran:
-                result["save_failed"] = True  # nothing was saved: an owed save stays owed
+            # No verified client can exist without a recorded cluster: nothing ran (an owed save stays owed).
+            result["save_outcome"] = "client_unavailable" if ran else "not_owed"
             return result
         workload = authorized
         # One client for the whole call: refreshed first and checked against the recorded instance, so the ownership
         # read, every command and the delete all go to the same cluster. A refresh later in the call (the release) is
         # refused if it changed. The current cluster is never substituted for the recorded one.
-        core_client, _current = await self._client_on(workload.cluster_instance)
+        try:
+            core_client, _current = await self._client_on(workload.cluster_instance)
+        except Exception as exc:
+            # A refresh that failed or timed out, or a client on another cluster: reported, never raised, so the
+            # application decides what it means (no command ran: no save attempt is spent).
+            logger.warning(
+                "Session %s: no verified client for its recorded cluster (error_type=%s); no command was run and "
+                "nothing was deleted",
+                session_id,
+                type(exc).__name__,
+            )
+            unavailable = ResourceRelease(state="failed", detail="no verified client for the recorded cluster")
+            result = self._terminated(session_id, [], "", WorkloadRelease(pod=unavailable, service=unavailable))
+            result["save_outcome"] = "client_unavailable" if ran else "not_owed"
+            return result
         # Commands only through the one execution rule (``exec_target``: the recorded cluster and Pod UID).
-        pod_name_for_exec = pod_name if ran and exec_target(workload)[0] is not None else ""
+        commandable = exec_target(workload)[0] is not None
+        pod_name_for_exec = pod_name if ran and commandable else ""
         # Live ownership before the first command runs in the pod, not only before the delete.
         # Owned only under the recorded UIDs (the workload is strict): nothing is adopted here.
         ownership, _live_uid = await asyncio.to_thread(pod_ownership_uid, core_client, workload)
         if ownership == "foreign":
             # release_workload reports the pod blocked and deletes nothing that is not ours.
-            return self._terminated(session_id, [], "", await self.release_session_resources(workload, confirm_release))
-        if ownership == "unknown":
+            try:
+                release = await self.release_session_resources(workload, confirm_release)
+            except Exception as exc:
+                logger.warning(
+                    "Session %s: its release was not made now (error_type=%s)", session_id, type(exc).__name__
+                )
+                release = _release_not_made()
+            result = self._terminated(session_id, [], "", release)
+            result["save_outcome"] = "pod_replaced" if ran else "not_owed"
+            return result
+        if ownership == "unknown" or (ran and ownership == "owned" and not commandable):
+            # Uncertain, not a failed save: nothing ran and nothing was deleted (a Pod with no recorded UID is never
+            # commanded: its ownership is not established). The retry must save before it deletes.
             unread = ResourceRelease(state="failed", detail="pod ownership could not be read")
             result = self._terminated(session_id, [], "", WorkloadRelease(pod=unread, service=unread))
-            # Uncertain, not a failed save: nothing ran, nothing was deleted, and no save attempt is spent on it.
-            result["ownership_unverified"] = True
-            if ran:
-                # Nothing was saved: the retry must save before it deletes.
-                result["save_failed"] = True
+            result["save_outcome"] = "ownership_unverified" if ran else "not_owed"
             return result
         if ownership == "absent":
             pod_name_for_exec = ""
@@ -1994,11 +2024,19 @@ class KubernetesNotebookProvider(NotebookProvider):
                 service=ResourceRelease(state="failed", detail="kept until outputs are saved"),
             )
             result = self._terminated(session_id, [], "", kept)
-            result["save_failed"] = True
+            # Nowhere to save: a failed save (bounded by the attempts, then left for an operator).
+            result["save_outcome"] = "save_failed"
             return result
-        save_failed = False
+        # What each save step found: "save_failed" (it ran and failed) or "save_unknown" (its result could not be
+        # read). A step stopped by the ownership check before it (``ensure_ours``) adds nothing here.
+        failures: set[str] = set()
         replaced = False
         unverified = False
+
+        def failed_step(exc: Exception) -> None:
+            if isinstance(exc, NotebookPodReplacedError):
+                return
+            failures.add("save_failed" if isinstance(exc, CommandFailed) else "save_unknown")
 
         async def ensure_ours() -> None:
             """Before each command: the Pod under the name is still the one checked (its UID).
@@ -2116,7 +2154,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 logger.info("GCS sync-out complete for pod %s", pod_name)
             except Exception as e:
                 logger.warning("GCS sync-out failed for pod %s: %s", pod_name, e)
-                save_failed = True
+                failed_step(e)
 
         # Sync /outputs/ and capture scripts to the working bucket via the gcs-sync
         # sidecar (ADR-040). The sidecar runs the storage backend's staging_image
@@ -2169,7 +2207,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 logger.info("Outputs sync complete for pod %s", pod_name)
             except Exception as e:
                 logger.warning("Outputs sync failed for pod %s: %s", pod_name, e)
-                save_failed = True
+                failed_step(e)
 
             # 2. Capture notebook/script files (flat) into the scripts prefix. `find -exec` hands
             #    the names to the copy as arguments (no `read`, so newlines and backslashes
@@ -2207,7 +2245,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                 logger.info("Script capture complete for pod %s", pod_name)
             except Exception as e:
                 logger.warning("Script capture failed for pod %s: %s", pod_name, e)
-                save_failed = True
+                failed_step(e)
 
             # 3. List all output files for registration: one discovery result on every backend (GCS
             #    keeps its in-Pod `gsutil ls`, other backends list through the adapter). A listing
@@ -2219,13 +2257,14 @@ class KubernetesNotebookProvider(NotebookProvider):
                     storage_adapter, core_client, pod_name, namespace, list_prefix, _auth_prefix
                 )
             except NotebookPodReplacedError as exc:
-                discovery = SessionFileDiscovery(complete=False, detail=str(exc))
-            if discovery.complete:
+                discovery = None
+                logger.warning("Output file listing not made for pod %s: %s", pod_name, exc)
+            if discovery is not None and discovery.complete:
                 output_files = discovery.files
                 logger.info("Found %d output files for compute session", len(output_files))
-            else:
+            elif discovery is not None:
                 logger.warning("Output file listing failed for pod %s: %s", pod_name, discovery.detail)
-                save_failed = True
+                failures.add("save_failed")
 
         if workload is not None and pod_name_for_exec and not replaced:
             # The last command may have run while the Pod was replaced: confirm it outlived the save.
@@ -2239,8 +2278,10 @@ class KubernetesNotebookProvider(NotebookProvider):
                 "saved",
                 pod_name,
             )
-            save_failed = True
-        if save_failed and pod_name_for_exec:
+        save_outcome = next((o for o in ("save_failed", "save_unknown") if o in failures), None)
+        if save_outcome is None and replaced:
+            save_outcome = "ownership_unverified" if unverified else "pod_replaced"
+        if save_outcome is not None and pod_name_for_exec:
             # The session's work was not saved: keep its pod and Service so a retry can save
             # before anything is deleted.
             logger.warning("Keeping pod %s: the session's work was not saved", pod_name)
@@ -2249,11 +2290,9 @@ class KubernetesNotebookProvider(NotebookProvider):
                 service=ResourceRelease(state="failed", detail="kept until outputs are saved"),
             )
             result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
-            result["save_failed"] = True
-            if unverified:
-                # The one ownership check could not be made: the application keeps the save owed and spends no
-                # attempt on it (``record_outcome``).
-                result["ownership_unverified"] = True
+            # A real failure counts first; then an unknown result; then an ownership check that could not be made,
+            # or a replacement (the application decides what each costs: ``record_outcome``).
+            result["save_outcome"] = save_outcome
             return result
         if before_release is not None and pod_name_for_exec:
             # The caller makes the saved files durable (its output inventory) before the Pod, the
@@ -2270,18 +2309,22 @@ class KubernetesNotebookProvider(NotebookProvider):
                     service=ResourceRelease(state="failed", detail="kept until the files are recorded"),
                 )
                 result = self._terminated(session_id, output_files, gcs_output_prefix, kept)
-                result["save_failed"] = True
+                # The files were copied but their record failed: the save is not confirmed.
+                result["save_outcome"] = "save_unknown"
                 return result
-        # Each delete is authorized by the caller right before it runs (``release_session_resources``).
-        release = await self.release_session_resources(workload, confirm_release)
+        # Each delete is authorized by the caller right before it runs (``release_session_resources``). A release that
+        # cannot be made now (its client, a read) is reported as not released; a confirmed save stays confirmed.
+        try:
+            release = await self.release_session_resources(workload, confirm_release)
+        except Exception as exc:
+            logger.warning("Session %s: its release was not made now (error_type=%s)", session_id, type(exc).__name__)
+            release = _release_not_made()
         result = self._terminated(session_id, output_files, gcs_output_prefix, release)
         # Saved, or nothing left to save: the saves ran and succeeded, the session never
         # ran, or its pod is already gone. Only now may an owed save be cleared.
-        result["saved"] = True
+        result["save_outcome"] = "pod_gone" if pod_gone_before_save else ("confirmed" if ran else "not_owed")
         if home_recovery:
             result["home_recovery_prefix"] = home_recovery
-        if pod_gone_before_save:
-            result["pod_gone_before_save"] = True
         return result
 
     @staticmethod
@@ -2702,8 +2745,9 @@ class KubernetesNotebookProvider(NotebookProvider):
             "stopped_at": datetime.now(timezone.utc).isoformat(),
             "output_files": [],
             "gcs_output_prefix": "",
-            # Simulated sessions keep no work to save: none was owed (``TerminationResult.saved``).
-            "saved": True,
+            # Simulated sessions keep no work to save: none was owed. Reported as confirmed, so the application
+            # records the (empty) save through the same path as any backend that manages no workloads.
+            "save_outcome": "confirmed",
         }
 
     def _local_get_session_status(self, session_id: str) -> dict:

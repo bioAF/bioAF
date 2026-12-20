@@ -1030,8 +1030,7 @@ async def settle(
             result = await adapter.terminate_session(target_id, **kwargs)
         except Exception as exc:
             logger.warning("Notebook session %s was not released now (error_type=%s)", ns.id, type(exc).__name__)
-        reported_saved = getattr(result, "saved", False) and not getattr(result, "pod_gone_before_save", False)
-        if not confirmed and not managed and result is not None and reported_saved:
+        if not confirmed and not managed and save_outcome_of(result) == "confirmed":
             # A backend that manages no workloads reports its save itself (no claim, no callback): recorded
             # through the same confirmed-save record, so registration reads it like any other.
             await record_saved(
@@ -1066,6 +1065,16 @@ async def settle(
 
 SAVE_ATTEMPTS_EXHAUSTED = "its work could not be saved after {attempts} attempts; review the Pod"
 WORK_LOST = "the pod was gone before its work was saved"
+# The save outcomes in which no save ran (``TerminationResult.save_outcome``): no verified client, ownership that
+# could not be verified, a Pod that is not the session's. They keep the attempts already counted and add none.
+SAVE_NOT_RUN = frozenset({"client_unavailable", "ownership_unverified", "pod_replaced"})
+
+
+def save_outcome_of(result) -> str:
+    """The save outcome a backend reported (``TerminationResult.save_outcome``), read once for every decision: a call
+    that failed (``result`` None) or a result that reports none is ``save_unknown`` (a save may have run)."""
+    outcome = getattr(result, "save_outcome", None) if result is not None else None
+    return outcome if isinstance(outcome, str) else "save_unknown"
 
 
 async def record_outcome(
@@ -1081,8 +1090,13 @@ async def record_outcome(
     """The one interpretation of a save-and-release call (``result`` None: the call failed), recorded only while
     this worker's ``ownership`` still holds. True if recorded.
 
-    - A save that ran and was not confirmed (failed, kept, claim lost, the call failed) is still owed: retried,
-      bounded by ``max_save_attempts`` (then left for an operator).
+    The backend reports what happened (``save_outcome_of``); every consequence is decided here:
+
+    - An owed save that was not confirmed is still owed and retried. Only a save that ran (``save_failed``,
+      ``save_unknown``: a step failed, its result was lost, its files were not recorded, the claim was lost, the call
+      failed) spends an attempt, bounded by ``max_save_attempts`` (then left for an operator). When none ran
+      (``SAVE_NOT_RUN``: no verified client, ownership not verified, a replaced Pod) the attempts already counted are
+      kept and none is added.
     - A Pod gone before an owed save: the release is recorded with the loss (``work_lost``) and no save owed.
     - Otherwise (a confirmed save, or a release that owed none): the release outcome (``release_outcome``),
       no save owed, recorded only while none is owed again; nothing released yet stays pending.
@@ -1090,19 +1104,16 @@ async def record_outcome(
     stored = _stored_cleanup(ns)
     guard = {"ownership": ownership}
     claim = ownership.token
-    gone_unsaved = result is not None and bool(getattr(result, "pod_gone_before_save", False))
+    outcome = save_outcome_of(result)
+    gone_unsaved = outcome == "pod_gone"
     release = getattr(result, "release", None) if result is not None else None
     lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
     if ran and not save_confirmed and not gone_unsaved:
-        if result is not None and getattr(result, "ownership_unverified", False) is True:
-            # Uncertain (an ownership check could not be made, before or between commands): still owed and retried;
-            # the attempts already counted are kept and none is added (only a real save failure counts).
-            uncertain: dict = {"state": "pending", "save_outputs": True}
-            if stored.get("save_attempts") is not None:
-                uncertain["save_attempts"] = stored["save_attempts"]
-            return await record_cleanup(db, ns, uncertain, **guard)
-        attempts = int(stored.get("save_attempts") or 0) + 1
-        record: dict = {"state": "pending", "save_outputs": True, "save_attempts": attempts}
+        spent = outcome not in SAVE_NOT_RUN
+        attempts = int(stored.get("save_attempts") or 0) + (1 if spent else 0)
+        record: dict = {"state": "pending", "save_outputs": True}
+        if attempts or stored.get("save_attempts") is not None:
+            record["save_attempts"] = attempts
         if release is not None:
             # What the release found stays visible (a conflict blocks; nothing is complete while a save is owed).
             outcome = release_outcome(release, lifecycle)
@@ -1111,7 +1122,7 @@ async def record_outcome(
             )
             if outcome.get("state") == "blocked":
                 record["state"] = "blocked"
-        if record["state"] != "blocked" and max_save_attempts is not None and attempts >= max_save_attempts:
+        if spent and record["state"] != "blocked" and max_save_attempts is not None and attempts >= max_save_attempts:
             record.update(state="blocked", detail=SAVE_ATTEMPTS_EXHAUSTED.format(attempts=attempts))
         return await record_cleanup(db, ns, record, **guard)
     if release is None:

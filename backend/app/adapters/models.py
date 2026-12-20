@@ -28,7 +28,7 @@ from datetime import datetime
 from typing import Literal
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.exceptions import ValidationError
 
@@ -797,6 +797,27 @@ class VmStatus(BaseModel):
     provider_details: dict = Field(default_factory=dict)
 
 
+# What a notebook termination found about the owed save (``TerminationResult.save_outcome``). The BAL reports it;
+# the one application owner (``notebook_lifecycle.record_outcome``) decides the consequences, retry accounting
+# included. ``client_unavailable``: no verified client for the recorded cluster (a refresh that failed, a client on
+# another cluster, no recorded cluster), so nothing ran; ``ownership_unverified``: the Pod's ownership could not be
+# read, so nothing (more) ran; ``pod_replaced``: the Pod under the name is not the session's; ``save_failed``: a save
+# step ran and failed (or the save had nowhere to go); ``save_unknown``: a save step ran and its result could not be
+# read, or its files could not be recorded; ``confirmed``: every save step succeeded and was recorded (a release
+# that failed after it is reported in ``release``); ``pod_gone``: the Pod was absent before an owed save;
+# ``not_owed``: no save was owed.
+SaveOutcome = Literal[
+    "client_unavailable",
+    "ownership_unverified",
+    "pod_replaced",
+    "save_failed",
+    "save_unknown",
+    "confirmed",
+    "pod_gone",
+    "not_owed",
+]
+
+
 class TerminationResult(BaseModel):
     """Returned from terminate_vm / terminate_session: the stopped resource and
     any outputs synced to storage on the way down."""
@@ -805,23 +826,44 @@ class TerminationResult(BaseModel):
     output_files: list[StoredObject] = Field(default_factory=list)
     output_prefix: str = ""
     provider_details: dict = Field(default_factory=dict)
-    # Notebook termination evidence (application decisions read these, never provider_details):
-    # ``saved``: every owed save step succeeded (or none was owed, or the Pod was already gone);
-    # ``save_failed``: a save step failed and the Pod was kept; ``release``: what was released;
-    # ``pod_gone_before_save``: the Pod was absent before an owed save; ``home_recovery_prefix``: the home
-    # was saved beside the user's home (its restore was never confirmed).
+    # Notebook termination evidence (application decisions read these, never provider_details): ``save_outcome``
+    # (above; None when a backend reported none: read as ``save_unknown``); ``release``: what was released;
+    # ``home_recovery_prefix``: the home was saved beside the user's home (its restore was never confirmed).
+    save_outcome: SaveOutcome | None = None
+    release: WorkloadRelease | None = None
+    home_recovery_prefix: str | None = None
+    # Views of ``save_outcome``, never decided from: ``saved`` (confirmed, none owed or the Pod already gone; the
+    # interactive service reports its own settled value here), ``save_failed`` (a save ran and was not confirmed),
+    # ``pod_gone_before_save`` and ``ownership_unverified``. A result built from them alone (an older backend, a
+    # test double) is read into ``save_outcome`` once, here.
     saved: bool = False
     save_failed: bool = False
-    release: WorkloadRelease | None = None
     pod_gone_before_save: bool = False
-    home_recovery_prefix: str | None = None
-    # ``ownership_unverified``: the Pod's ownership could not be read, so nothing ran and nothing was deleted; an
-    # uncertain observation, never a failed save (no save attempt is spent on it).
     ownership_unverified: bool = False
     # None when the resource was saved (if a save was owed) and its deletion confirmed. Otherwise
     # the bounded reason the resource was kept: "save_failed" (running, files not saved),
     # "delete_unconfirmed" (files saved, deletion not confirmed) or "state_unknown".
     stop_failure: str | None = None
+
+    @model_validator(mode="after")
+    def _one_save_outcome(self) -> "TerminationResult":
+        outcome = self.save_outcome
+        if outcome is None:
+            if self.pod_gone_before_save:
+                outcome = "pod_gone"
+            elif self.ownership_unverified:
+                outcome = "ownership_unverified"
+            elif self.save_failed:
+                outcome = "save_failed"
+            elif self.saved:
+                outcome = "confirmed"
+        if outcome is not None:
+            object.__setattr__(self, "save_outcome", outcome)
+            object.__setattr__(self, "pod_gone_before_save", outcome == "pod_gone")
+            object.__setattr__(self, "ownership_unverified", outcome == "ownership_unverified")
+            object.__setattr__(self, "save_failed", outcome in ("save_failed", "save_unknown"))
+            object.__setattr__(self, "saved", self.saved or outcome in ("confirmed", "not_owed", "pod_gone"))
+        return self
 
 
 class NodeReportResult(BaseModel):

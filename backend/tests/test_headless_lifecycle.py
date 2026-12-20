@@ -11,10 +11,12 @@ Unknown, pending and running states are bounded. The shell's exit masking is unc
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import stat
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -306,7 +308,7 @@ async def test_headless_termination_never_writes_the_interactive_home(k8s):
     result, execs = await _terminate_headless(k8s, core)
     assert not any("notebooks/7/" in c for c in execs)
     assert any("sessions/55/outputs/" in c for c in execs)
-    assert result.provider_details.get("saved") is True
+    assert result.save_outcome == "confirmed"
     assert "bioaf-notebook-55" not in core.pods  # the Pod, and its sleeping sidecar, are released
 
 
@@ -351,13 +353,13 @@ def test_the_shell_still_masks_a_failed_cell(k8s, tmp_path):
 
 @pytest.mark.asyncio
 async def test_headless_termination_never_acts_through_another_cluster_instance(k8s):
-    from app.adapters.notebooks.kubernetes import NotebookClusterChangedError
     from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod
 
     core = FakeCore(pods=[notebook_pod(55, 7, "headless")])
-    with pytest.raises(NotebookClusterChangedError):
-        await _terminate_headless(k8s, core, cluster_instance="recorded-instance")
-    assert "bioaf-notebook-55" in core.pods
+    result, *_ = await _terminate_headless(k8s, core, cluster_instance="recorded-instance")
+    # Reported (never raised) as no verified client: nothing ran and nothing was deleted.
+    assert result.save_outcome == "client_unavailable"
+    assert "bioaf-notebook-55" in core.pods and core.deletes() == []
 
 
 @pytest.mark.asyncio
@@ -2767,3 +2769,115 @@ async def test_an_unreadable_ownership_read_neither_erases_nor_spends_save_attem
     assert [line for line in log if line.startswith("delete")] == [], log
     assert cleanup["save_attempts"] == nes.MAX_SAVE_ATTEMPTS - 1, cleanup
     assert cleanup["state"] == "pending" and cleanup["save_outputs"] is True, cleanup
+
+
+# -- review of 0c0c3ca3 (finding 1): only a save that ran spends an attempt ------------------------------------------
+
+
+async def _owed_run(session, admin_user, monkeypatch, k8s, db_engine, prior: int):
+    """A finished headless run whose save is owed, with ``prior`` real save failures already counted, and its Pod."""
+    from sqlalchemy import update
+
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engine, reply="complete")
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    if prior:
+        async with factory() as db:
+            row = await db.get(ComputeSession, cs.id)
+            lifecycle = nes._lifecycle(row)
+            lifecycle["cleanup"] = {**lifecycle["cleanup"], "save_attempts": prior}
+            await db.execute(
+                update(ComputeSession)
+                .where(ComputeSession.id == cs.id)
+                .values(provider_metadata={**(row.provider_metadata or {}), "lifecycle": lifecycle})
+            )
+            await db.commit()
+    core = FakeCore(pods=[_executed_pod(cs.id, admin_user.id, admin_user.organization_id)])
+    core.delete_is_immediate = True
+    return cs, core, factory
+
+
+def _outage_during_termination(k8s):
+    """The client refresh fails (a token timeout) only inside a termination, while ``outage["on"]``."""
+    outage = {"on": True, "terminating": False}
+    real_terminate = k8s.terminate_session
+
+    async def terminate(session_id, **kw):
+        outage["terminating"] = True
+        try:
+            return await real_terminate(session_id, **kw)
+        finally:
+            outage["terminating"] = False
+
+    async def refresh():
+        if outage["on"] and outage["terminating"]:
+            raise asyncio.TimeoutError("token refresh timed out")
+
+    k8s.terminate_session = terminate
+    k8s._get_api_client_async = refresh
+    return outage
+
+
+@pytest.mark.parametrize("backend", ["gke", "eks"])
+@pytest.mark.parametrize("prior", [0, nes.MAX_SAVE_ATTEMPTS - 1])
+@pytest.mark.asyncio
+async def test_client_failures_during_termination_spend_no_attempts_and_the_save_follows_once_connected(
+    session, admin_user, monkeypatch, k8s, db_engine, backend, prior
+):
+    """Five client refresh timeouts during termination run no command, spend no save attempt (from zero or from four
+    real failures) and never block; once connectivity returns the save runs and the run's Pod is released."""
+    from tests.test_viewer_exposure import _backend
+
+    cs, core, factory = await _owed_run(session, admin_user, monkeypatch, k8s, db_engine, prior)
+    outage = _outage_during_termination(k8s)
+    with patch("app.platform.cloud_provider.backend_for", _backend(backend)):
+        for _ in range(nes.MAX_SAVE_ATTEMPTS):
+            log = await _reconcile_real(db_engine, k8s, core)
+            async with factory() as db:
+                cleanup = nes._lifecycle(await db.get(ComputeSession, cs.id))["cleanup"]
+            assert log == [], log
+            assert int(cleanup.get("save_attempts") or 0) == prior, cleanup
+            assert cleanup["state"] == "pending" and cleanup["save_outputs"] is True, cleanup
+        outage["on"] = False
+        log = await _reconcile_real(db_engine, k8s, core)
+    async with factory() as db:
+        cleanup = nes._lifecycle(await db.get(ComputeSession, cs.id))["cleanup"]
+    execs = [i for i, line in enumerate(log) if line.startswith("exec")]
+    deletes = [i for i, line in enumerate(log) if line.startswith("delete")]
+    assert execs and deletes and min(deletes) > max(execs), log
+    assert cleanup["save_outputs"] is False and cleanup.get("save_confirmed") is True, cleanup
+
+
+@pytest.mark.parametrize("backend", ["gke", "eks"])
+@pytest.mark.asyncio
+async def test_five_genuine_save_failures_still_block_recovery(
+    session, admin_user, monkeypatch, k8s, db_engine, backend
+):
+    """A save that runs and exits non-zero spends an attempt each time; the fifth blocks for an operator and nothing
+    is deleted."""
+    from app.adapters.notebooks.kubernetes import EXIT_MARKER
+    from tests.test_viewer_exposure import _backend
+
+    cs, core, factory = await _owed_run(session, admin_user, monkeypatch, k8s, db_engine, 0)
+    real = _real
+
+    def failing_real(k8s_, core_):
+        log, _stream = real(k8s_, core_)
+
+        def stream(fn, **kw):
+            command = " ".join(kw.get("command") or [])
+            log.append("exec " + command)
+            return f"denied\n{EXIT_MARKER}1\n" if "/outputs" in command else f"ok\n{EXIT_MARKER}0\n"
+
+        return log, stream
+
+    monkeypatch.setattr(sys.modules[__name__], "_real", failing_real)
+    with patch("app.platform.cloud_provider.backend_for", _backend(backend)):
+        for attempt in range(1, nes.MAX_SAVE_ATTEMPTS + 1):
+            log = await _reconcile_real(db_engine, k8s, core)
+            async with factory() as db:
+                cleanup = nes._lifecycle(await db.get(ComputeSession, cs.id))["cleanup"]
+            assert [line for line in log if line.startswith("delete")] == [], log
+            assert cleanup["save_attempts"] == attempt, cleanup
+    assert cleanup["state"] == "blocked" and cleanup["save_outputs"] is True, cleanup

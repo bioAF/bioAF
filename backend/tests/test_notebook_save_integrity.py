@@ -51,7 +51,7 @@ async def test_a_failed_script_capture_keeps_the_pod(adapter, mode):
     kwargs = {"failing": _is_script_capture} if mode == "raises" else {"exits_nonzero": _is_script_capture}
     result, execs = await _terminate(adapter, core, **kwargs)
     assert any(_is_script_capture(c) for c in execs)
-    assert result["save_failed"] is True
+    assert result["save_outcome"] == ("save_unknown" if mode == "raises" else "save_failed")
     assert core.deletes() == []
     assert POD in core.pods and SVC in core.services
 
@@ -84,7 +84,7 @@ async def test_an_unreadable_s3_listing_keeps_the_pod_instead_of_registering_not
                 notebook_workload(42, 7, "jupyter", namespace="bioaf-notebooks", pod_name=POD)
             ).model_copy(update={"cluster_instance": INSTANCE}),
         )
-    assert result["save_failed"] is True
+    assert result["save_outcome"] == "save_failed"
     assert core.deletes() == []
 
 
@@ -131,7 +131,7 @@ async def test_a_denied_gcs_listing_keeps_the_pod(adapter):
     core = _owned()
     denied = "AccessDeniedException: 403 runner does not have storage.objects.list access\n" + f"{EXIT_MARKER}1\n"
     result = await _run_gcs(adapter, core, denied)
-    assert result["save_failed"] is True
+    assert result["save_outcome"] == "save_failed"
     assert core.deletes() == []
 
 
@@ -140,7 +140,7 @@ async def test_an_empty_gcs_session_prefix_is_a_complete_empty_listing(adapter):
     core = _owned()
     empty = "CommandException: One or more URLs matched no objects.\n" + f"{EXIT_MARKER}1\n"
     result = await _run_gcs(adapter, core, empty)
-    assert not result.get("save_failed")
+    assert result["save_outcome"] == "confirmed"
     assert result["output_files"] == []
     assert not core.pods and not core.services
 
@@ -154,7 +154,7 @@ async def test_a_gcs_listing_is_parsed_when_it_succeeds(adapter):
         f"{EXIT_MARKER}0\n"
     )
     result = await _run_gcs(adapter, core, listing)
-    assert not result.get("save_failed")
+    assert result["save_outcome"] == "confirmed"
     assert [f["gcs_uri"] for f in result["output_files"]] == ["gs://bioaf-working/sessions/42/outputs/plot.png"]
 
 
@@ -165,7 +165,7 @@ async def test_a_pod_gone_before_its_owed_save_is_reported_not_counted_as_saved(
     core.delete_is_immediate = True
     result, execs = await _terminate(adapter, core)
     assert execs == []
-    assert result["pod_gone_before_save"] is True
+    assert result["save_outcome"] == "pod_gone"
 
 
 @pytest.mark.asyncio
@@ -305,7 +305,7 @@ async def test_a_pod_replaced_while_saving_is_never_deleted(adapter):
         )
     assert core.pods[POD].metadata.uid == "replacement-uid"  # never deleted
     assert not result.get("saved")  # third review: and never reported saved
-    assert result["save_failed"] is True
+    assert result["save_outcome"] == "pod_replaced"
 
 
 @pytest.mark.asyncio
@@ -374,5 +374,5 @@ async def test_no_command_runs_in_a_pod_replaced_mid_save_and_the_save_is_not_re
         return
     assert len(execs) == 1  # the command already running when the Pod was replaced
     assert not result.get("saved")
-    assert result["save_failed"] is True
+    assert result["save_outcome"] == "pod_replaced"
     assert core.pods[POD].metadata.uid == "replacement-uid"

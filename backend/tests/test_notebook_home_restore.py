@@ -201,7 +201,7 @@ async def test_stop_reports_where_an_unconfirmed_home_was_saved(mode_adapter_fac
             ran=True,
             workload=recorded(notebook_workload(42, 7, "jupyter")).model_copy(update={"cluster_instance": INSTANCE}),
         )
-    assert result.provider_details.get("saved") is True
+    assert result.save_outcome == "confirmed"
     assert result.provider_details["home_recovery_prefix"] == "s3://bioaf-working/sessions/42/home-unverified/"
 
 
