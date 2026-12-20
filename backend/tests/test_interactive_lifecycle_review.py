@@ -148,6 +148,7 @@ async def test_repeat_legacy_unpublish(session, world):
     )
     session.add(pub)
     await session.commit()
+    world["fake"].legacy_services = (pub.id,)  # its viewer Service is on the current cluster
     for _ in range(2):
         await CellxgeneService.unpublish_dataset(session, world["org"], pub.id, world["user"])
         await session.commit()

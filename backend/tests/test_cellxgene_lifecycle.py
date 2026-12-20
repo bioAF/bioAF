@@ -44,6 +44,24 @@ class FakeViewers:
     async def workload_cluster_instance(self):
         return "instance-a"
 
+    # Publications whose pre-upgrade (legacy) viewer Service exists on the cluster, as the inventory lists it.
+    legacy_services: tuple = ()
+
+    async def list_viewer_services(self, *, expected_instance=None):
+        from app.adapters.models import ViewerInventory, ViewerService
+
+        services = [
+            ViewerService(
+                name=f"cellxgene-{pid}",
+                uid=f"legacy-svc-{pid}",
+                service_type="LoadBalancer",
+                publication_id=pid,
+                selector={"app": f"cellxgene-{pid}"},
+            )
+            for pid in self.legacy_services
+        ]
+        return ViewerInventory(cluster_instance=expected_instance, services=services)
+
     async def deploy(self, publication_id, storage_uri, dataset_name, *, workload=None):
         self.deployed.append(workload)
         if self.on_deploy:
@@ -312,6 +330,7 @@ async def test_a_legacy_publication_is_released_by_its_verified_legacy_identity(
     )
     session.add(pub)
     await session.commit()
+    world["fake"].legacy_services = (pub.id,)  # its viewer Service is on the current cluster
     await CellxgeneService.unpublish_dataset(session, world["org"], pub.id, world["user"])
     await session.commit()
     [released] = world["fake"].released

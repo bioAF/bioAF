@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 
 from app.adapters.registry import get_cellxgene_adapter
 from app.exceptions import NotFoundError, ValidationError
-from app.adapters.models import ViewerRelease, ViewerWorkload
+from app.adapters.models import ResourceRelease, ViewerRelease, ViewerWorkload
 from app.models.cellxgene_publication import CellxgenePublication
 from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
 from app.models.file import File
@@ -148,6 +148,9 @@ class CellxgeneService:
             startup_deadline=now + READINESS_BUDGET,
             address_deadline=now + READINESS_BUDGET + ADDRESS_BUDGET,
             state="creating",
+            # Committed before the cluster is touched: a worker that dies during the create leaves its
+            # uncertainty on record, so no cleanup or teardown closes the attempt before a late object could land.
+            observation={"late_create_until": (now + LATE_CREATE_WINDOW).isoformat()},
         )
         session.add(record)
         if record.cluster_instance is None:
@@ -224,6 +227,8 @@ class CellxgeneService:
             logger.error("Failed to deploy cellxgene pod for publication %d: %s", pub.id, e)
 
         if deployed is not None:
+            # Every create returned: nothing of this attempt can still land.
+            record.observation = {k: v for k, v in (record.observation or {}).items() if k != "late_create_until"}
             record.deployment_uid = record.deployment_uid or deployed.deployment_uid
             record.service_uid = record.service_uid or deployed.service_uid
             # The instance the create went to, when the publish-time lookup could not tell (a transient
@@ -301,7 +306,10 @@ class CellxgeneService:
         outcomes: dict[int, ViewerRelease] = {}
         for record in records:
             try:
-                outcomes[record.id] = await adapter.release_viewer(viewer_workload_for(record))
+                workload = await _release_workload(session, adapter, record)
+                outcomes[record.id] = (
+                    await adapter.release_viewer(workload) if workload is not None else _unverified_release()
+                )
             except Exception as e:
                 logger.error("Failed to teardown cellxgene pod for publication %d: %s", publication_id, e)
                 failed = True
@@ -572,8 +580,59 @@ def _record_release(record: CellxgeneViewerWorkload, release: ViewerRelease, now
         record.state = "retained"
 
 
+async def _release_workload(db: AsyncSession, adapter, record: CellxgeneViewerWorkload) -> ViewerWorkload | None:
+    """The identity a release acts under (Unpublish and the scheduled pass alike).
+
+    A recorded attempt: its recorded identity (the adapter refuses without a recorded cluster). A record from
+    before clusters were recorded (``legacy``, no cluster): verified on the current cluster by the teardown's
+    legacy rule (``_teardown_identity``: its Service, vouched for by its publication, in its organization) or, with
+    no Service left, by its own Deployment under the legacy labels; the cluster and UIDs found are recorded
+    (committed) before anything is deleted. None when nothing verifies: left for an operator, never released on
+    whatever cluster the client reaches."""
+    if record.attempt != LEGACY_ATTEMPT or record.cluster_instance:
+        return viewer_workload_for(record)
+    current = await adapter.workload_cluster_instance()
+    if not current:
+        return None
+    try:
+        inventory = await adapter.list_viewer_services(expected_instance=current)
+    except Exception as exc:
+        logger.warning("cellxgene publication %s: legacy viewer not verifiable (%s)", record.publication_id, exc)
+        return None
+    if inventory.cluster_instance != current:
+        return None
+    found = next((s for s in inventory.services if s.name == record.service_name), None)
+    if found is not None:
+        _, workload, why = await _teardown_identity(db, found, current)
+        if workload is None:
+            logger.warning("cellxgene publication %s: legacy viewer not verified (%s)", record.publication_id, why)
+            return None
+        await db.refresh(record)
+        return viewer_workload_for(record)
+    pub = await db.get(CellxgenePublication, record.publication_id)
+    if pub is None or pub.organization_id != record.organization_id:
+        return None  # no publication vouches for a Deployment alone
+    observation = await adapter.observe_viewer(
+        viewer_workload_for(record).model_copy(update={"cluster_instance": current})
+    )
+    if not observation.deployment_uid:
+        logger.warning("cellxgene publication %s: no legacy viewer found on this cluster", record.publication_id)
+        return None
+    record.cluster_instance = current
+    record.deployment_uid = observation.deployment_uid
+    record.updated_at = _now()
+    await db.commit()
+    return viewer_workload_for(record)
+
+
+def _unverified_release() -> ViewerRelease:
+    unverified = ResourceRelease(state="blocked", detail="its viewer could not be verified on this cluster")
+    return ViewerRelease(deployment=unverified, service=unverified, pods=unverified)
+
+
 async def _settle_release(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, now: datetime) -> None:
-    release = await adapter.release_viewer(viewer_workload_for(record))
+    workload = await _release_workload(db, adapter, record)
+    release = await adapter.release_viewer(workload) if workload is not None else _unverified_release()
     _record_release(record, release, now)
     if record.state == "released" and record.cleanup_cause == "unpublish":
         await _transition(
@@ -588,7 +647,10 @@ async def _settle_release(db: AsyncSession, adapter, record: CellxgeneViewerWork
 
 async def _observe(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, now: datetime) -> None:
     observation = await adapter.observe_viewer(viewer_workload_for(record))
+    window = (record.observation or {}).get("late_create_until")
     record.observation = observation.model_dump(exclude_none=True)
+    if window:
+        record.observation["late_create_until"] = window  # an unresolved create stays on record
     if observation.deployment_uid and not record.deployment_uid:
         record.deployment_uid = observation.deployment_uid  # a lost create reply, reconciled
     if observation.service_uid and not record.service_uid:
@@ -760,6 +822,29 @@ async def release_viewer_listeners(
         raise ViewerListenerCleanupIncomplete(
             "The cluster to be destroyed cannot be confirmed, so its viewer load balancers were not touched and "
             "nothing was destroyed. See docs/operations/cellxgene-viewers.md."
+        )
+    async with factory() as db:
+        unresolved = [
+            r.publication_id
+            for r in (
+                await db.execute(
+                    select(CellxgeneViewerWorkload).where(
+                        CellxgeneViewerWorkload.state != "released",
+                        CellxgeneViewerWorkload.cluster_instance.is_distinct_from(None),
+                        CellxgeneViewerWorkload.cluster_instance == current_instance,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+            if _late_create_open(r, _now())
+        ]
+    if unresolved:
+        # A create whose outcome is unknown may still produce a load balancer after the final inventory.
+        raise ViewerListenerCleanupIncomplete(
+            "A viewer of the cluster to be destroyed is still being created (its outcome is unknown), so its "
+            f"load balancer may still appear; nothing was destroyed (publications {sorted(set(unresolved))}). "
+            "Retry the teardown later; see docs/operations/cellxgene-viewers.md."
         )
     deadline = time.monotonic() + deadline_seconds
     released: set[str] = set()
