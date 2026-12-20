@@ -1094,6 +1094,9 @@ async def record_outcome(
     release = getattr(result, "release", None) if result is not None else None
     lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
     if ran and not save_confirmed and not gone_unsaved:
+        if result is not None and getattr(result, "ownership_unverified", False) is True:
+            # Uncertain (the Pod could not be read): still owed, retried, and no save attempt is spent on it.
+            return await record_cleanup(db, ns, {"state": "pending", "save_outputs": True}, **guard)
         attempts = int(stored.get("save_attempts") or 0) + 1
         record: dict = {"state": "pending", "save_outputs": True, "save_attempts": attempts}
         if release is not None:

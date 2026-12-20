@@ -156,6 +156,7 @@ def _session_termination_from_dict(d: dict) -> TerminationResult:
         release=WorkloadRelease.model_validate(d["release"]) if d.get("release") else None,
         pod_gone_before_save=bool(d.get("pod_gone_before_save")),
         home_recovery_prefix=_text(d.get("home_recovery_prefix")),
+        ownership_unverified=bool(d.get("ownership_unverified")),
         # Diagnostics and compatibility only; decisions read the typed fields above.
         provider_details={
             "session_id": d.get("session_id"),
@@ -1974,6 +1975,8 @@ class KubernetesNotebookProvider(NotebookProvider):
         if ownership == "unknown":
             unread = ResourceRelease(state="failed", detail="pod ownership could not be read")
             result = self._terminated(session_id, [], "", WorkloadRelease(pod=unread, service=unread))
+            # Uncertain, not a failed save: nothing ran, nothing was deleted, and no save attempt is spent on it.
+            result["ownership_unverified"] = True
             if ran:
                 # Nothing was saved: the retry must save before it deletes.
                 result["save_failed"] = True

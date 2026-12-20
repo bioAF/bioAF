@@ -69,6 +69,17 @@ def _managed(adapter, cs, *, uid="pod-uid-1", instance="instance-a"):
 
     adapter.manages_workloads = True
     adapter.workload_cluster_instance = AsyncMock(return_value=instance)
+    # A managed backend's status read proves the Pod is the run's (as the real adapter's ``pod_state``): without it
+    # the startup decision reads the observation as unverifiable.
+    status = getattr(adapter.get_session_status, "return_value", None)
+    if isinstance(status, SessionStatus):
+        if status.pod_state is None:
+            adapter.get_session_status.return_value = status.model_copy(update={"pod_state": "owned"})
+    else:
+        # A bare mock: its run's own Pod, running.
+        adapter.get_session_status = AsyncMock(
+            return_value=SessionStatus(session_id=str(cs.id), status=ServiceState.RUNNING, pod_state="owned")
+        )
     adapter.read_owned_identity = AsyncMock(
         return_value=OwnedIdentity(
             state="bound", cluster_instance=instance, pod_name=f"bioaf-notebook-{cs.id}", pod_uid=uid
@@ -1904,7 +1915,9 @@ async def test_a_stale_poller_never_overwrites_another_workers_completed_result(
     cs = await _bound_run(session, admin_user, monkeypatch, status="pending")  # a recorded launch, not yet seen
     sid = cs.id
     adapter = _managed(MagicMock(), cs, instance="instance-a")
-    adapter.get_session_status = AsyncMock(return_value=SessionStatus(session_id="s", status=ServiceState.STOPPED))
+    adapter.get_session_status = AsyncMock(
+        return_value=SessionStatus(session_id="s", status=ServiceState.STOPPED, pod_state="owned")
+    )
     adapter.terminate_session = AsyncMock(return_value=TerminationResult(save_failed=True))
     real_acquire = notebook_lifecycle.acquire
 
@@ -2000,7 +2013,9 @@ async def test_an_overlapping_poller_never_completes_a_run_while_its_save_is_owe
     sid = cs.id
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     adapter = _managed(MagicMock(), cs, instance="instance-a")
-    adapter.get_session_status = AsyncMock(return_value=SessionStatus(session_id="s", status=ServiceState.STOPPED))
+    adapter.get_session_status = AsyncMock(
+        return_value=SessionStatus(session_id="s", status=ServiceState.STOPPED, pod_state="owned")
+    )
     calls: list = []
     seen_by_b: list = []
 
@@ -2570,6 +2585,53 @@ async def test_a_late_launch_result_for_a_starting_pod_waits_for_it_to_start(
     async with factory() as db:
         cleanup = nes._lifecycle(await db.get(ComputeSession, cs.id))["cleanup"]
     assert cleanup["state"] == "pending" and cleanup.get("save_outputs") is True, cleanup
+    core.pods[f"bioaf-notebook-{cs.id}"] = _executed_pod(cs.id, admin_user.id, admin_user.organization_id)
+    for _ in range(2):
+        log += await _reconcile_real(db_engine, k8s, core)
+    deletes = [i for i, line in enumerate(log) if line.startswith("delete")]
+    execs = [i for i, line in enumerate(log) if line.startswith("exec")]
+    assert deletes and execs and min(deletes) > max(execs), log
+
+
+# -- review of f421e1f9 (finding 1): an unverifiable startup observation defers, never proceeds -----------------
+
+
+@pytest.mark.parametrize("failures", ["once", "every pass"])
+@pytest.mark.asyncio
+async def test_an_unreadable_status_never_counts_as_a_started_notebook(
+    session, admin_user, monkeypatch, k8s, db_engine, failures
+):
+    """The run's Pod is still starting (its sidecar running) and a save is owed. A status read that fails (HTTP 503)
+    proves neither startup nor absence: recovery defers without a command, a delete, a confirmed save or a spent
+    save attempt (once, or on every pass), and saves then releases the Pod once it is read as having run."""
+    from kubernetes.client.exceptions import ApiException
+
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    cs = await _launch_answering_late(session, admin_user, monkeypatch, k8s, db_engine, reply="complete")
+    core = FakeCore(pods=[_starting_pod(cs.id, admin_user.id, admin_user.organization_id)])
+    core.delete_is_immediate = True
+    real_read = core.read_namespaced_pod
+    failed: list = []
+
+    def flaky_read(name, namespace, **kw):
+        if failures == "every pass" or not failed:
+            failed.append(name)
+            raise ApiException(status=503)
+        return real_read(name, namespace, **kw)
+
+    core.read_namespaced_pod = flaky_read
+    log: list[str] = []
+    for _ in range(nes.MAX_SAVE_ATTEMPTS + 1 if failures == "every pass" else 1):
+        log += await _reconcile_real(db_engine, k8s, core)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        cleanup = nes._lifecycle(await db.get(ComputeSession, cs.id))["cleanup"]
+    assert log == [], log
+    assert f"bioaf-notebook-{cs.id}" in core.pods
+    assert cleanup["state"] == "pending" and cleanup.get("save_outputs") is True, cleanup
+    assert not cleanup.get("save_confirmed") and not cleanup.get("save_attempts"), cleanup
+    core.read_namespaced_pod = real_read
     core.pods[f"bioaf-notebook-{cs.id}"] = _executed_pod(cs.id, admin_user.id, admin_user.organization_id)
     for _ in range(2):
         log += await _reconcile_real(db_engine, k8s, core)

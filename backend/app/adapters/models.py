@@ -815,6 +815,9 @@ class TerminationResult(BaseModel):
     release: WorkloadRelease | None = None
     pod_gone_before_save: bool = False
     home_recovery_prefix: str | None = None
+    # ``ownership_unverified``: the Pod's ownership could not be read, so nothing ran and nothing was deleted; an
+    # uncertain observation, never a failed save (no save attempt is spent on it).
+    ownership_unverified: bool = False
     # None when the resource was saved (if a save was owed) and its deletion confirmed. Otherwise
     # the bounded reason the resource was kept: "save_failed" (running, files not saved),
     # "delete_unconfirmed" (files saved, deletion not confirmed) or "state_unknown".

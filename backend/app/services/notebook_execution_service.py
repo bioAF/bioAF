@@ -407,7 +407,7 @@ class NotebookExecutionService:
                 await _adopt_and_hold(session, cs, adapter)
             return
         verifiable = pod_state == "owned" and bool(name) and bool(uid or lifecycle.get("pod_uid"))
-        if not verifiable or status.status == ServiceState.UNKNOWN:
+        if not verifiable or startup_state(status) == "unverifiable":
             if past_deadline:
                 await _block(session, cs, "a late Pod could not be verified as this run's; review it")
             return
@@ -509,10 +509,10 @@ class NotebookExecutionService:
                 # Pending; an owed save stays owed (the shared cleanup write keeps it).
                 await _cleanup(session, cs, "pending", save_outputs=True if ran else None)
                 return None
-        if managed and await NotebookExecutionService._still_starting(cs, adapter, ran=ran):
-            # Startup waiting (the one rule for every settling path): a save owed to a Pod whose notebook has not
-            # started is not attempted (no attempt is spent) and nothing is deleted, until it starts or the run
-            # deadline passes.
+        if managed and await NotebookExecutionService._defer_for_startup(session, cs, adapter, ran=ran):
+            # The one startup decision for every settling path: a save owed to a Pod whose notebook has not
+            # started, or whose state cannot be verified now, is not attempted (no attempt is spent) and nothing is
+            # deleted.
             return None
         working_bucket = await NotebookExecutionService._working_bucket(session)
         return await settle(
@@ -541,21 +541,33 @@ class NotebookExecutionService:
         )
 
     @staticmethod
-    async def _still_starting(cs: ComputeSession, adapter, *, ran: bool) -> bool:
-        """Whether a save is owed (recorded, or ``ran`` with nothing recorded; a confirmed save is final) to the run's
-        recorded Pod while its notebook has not started, inside the run deadline."""
+    async def _defer_for_startup(session: AsyncSession, cs: ComputeSession, adapter, *, ran: bool) -> bool:
+        """The one startup decision before a headless save (``startup_state``), for every settling path: True defers
+        (nothing runs, nothing is deleted, no save attempt is spent).
+
+        Only when a save is owed (recorded, or ``ran`` with nothing recorded; a confirmed save is final) to the run's
+        recorded Pod. Confirmed startup or confirmed absence proceeds. A Pod still starting defers until the run
+        deadline (then its bounded save attempts decide). An unverifiable observation (a failed read, a Pod not
+        provably the run's) defers; past the run deadline it is left for an operator, its save still owed."""
         cleanup = _lifecycle(cs).get("cleanup") or {}
         stored = cleanup.get("save_outputs")
         owed = stored is True or (stored is None and ran)
         if not owed or not _lifecycle(cs).get("pod_uid"):
             return False
-        if _now() - (cs.started_at or _now()) >= HEADLESS_RUN_DEADLINE:
-            return False
         try:
-            status = await _status(adapter, cs)
+            state = startup_state(await _status(adapter, cs))
         except Exception:
+            state = "unverifiable"
+        if state in ("started", "absent"):
             return False
-        return status.status == ServiceState.STARTING and status.pod_state == "owned"
+        past_deadline = _now() - (cs.started_at or _now()) >= HEADLESS_RUN_DEADLINE
+        if state == "waiting":
+            return not past_deadline
+        if past_deadline:
+            await _block(
+                session, cs, "its Pod could not be verified before the run deadline; review it", owes_save=True
+            )
+        return True
 
     @staticmethod
     async def reconcile_pending(session_factory, *, limit: int = 20) -> int:
@@ -909,6 +921,22 @@ async def _link_inputs(session: AsyncSession, cs: ComputeSession) -> None:
     from app.services.notebook_lifecycle import link_inputs
 
     await link_inputs(session, cs)
+
+
+def startup_state(status) -> str:
+    """What a status read proves about a headless run's notebook: ``started`` (its own Pod, the notebook running or
+    finished), ``absent`` (its Pod confirmed gone), ``waiting`` (its own Pod, the notebook not started) or
+    ``unverifiable`` (a failed or unknown read, or a Pod not provably the run's): never read as started."""
+    pod_state = getattr(status, "pod_state", None)
+    if pod_state == "absent":
+        return "absent"
+    if pod_state != "owned":
+        return "unverifiable"
+    if status.status == ServiceState.STARTING:
+        return "waiting"
+    if status.status in (ServiceState.RUNNING, ServiceState.STOPPED, ServiceState.ERROR):
+        return "started"
+    return "unverifiable"
 
 
 async def _status(adapter, cs: ComputeSession):
