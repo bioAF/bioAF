@@ -163,6 +163,14 @@ the Google key is never read or staged on EKS. On GKE the annotation is patched 
 installations no longer grant the runner the `edit` role (its Pods never mount the token); on upgrade
 bioAF removes exactly the binding it created. A namespace that predates the runner account gets it.
 
+In key credential mode (GCP), each session and headless run mounts its own immutable key Secret
+(`bioaf-notebook-key-<session id>`), created from the stored key current at its launch, owned by its Pod and
+released with it (also when its launch failed before a Pod existed). A key rotation reaches only sessions
+launched after it; a running session keeps the key it started with until it stops. The Secret, like the
+Jupyter access Secret, is adopted, attached and deleted only when it carries `bioaf.io/managed=true` and the
+session's labels and is owned by nothing but the session's recorded Pod. Sessions launched before this release
+still mount the former shared `bioaf-gcs-sa-key` Secret, which notebooks no longer write.
+
 ## Upgrade and rollback
 
 No database migration is needed for Notebook Sessions, but one upgrade step is.

@@ -60,8 +60,25 @@ so an Unpublish never reports `unpublished` while a Deployment or load balancer 
 The create also share-locks the publication's File and checks it again (File deletion locks the File
 first): a File deleted after the first check is never served (the attempt is `released`,
 `observation.refused: file deleted while publishing`, the publication `failed`), even when another File
-keeps the stored object readable. When the publish-time cluster lookup fails, the instance the create
-reports is recorded instead, so a later teardown can verify the viewer.
+keeps the stored object readable. Publishing needs the cluster the viewer is created on: when the
+publish-time cluster lookup fails, nothing is created (the attempt is `released`,
+`observation.refused: cluster unverified`, the publication `failed`). Every later observation and release
+is verified against that recorded cluster; an attempt without one is never reported absent or released.
+
+Before the create starts, the attempt records `observation.late_create_until` (one hour ahead), committed
+with the record. It is cleared once every create has returned. While it is open (a create whose reply was
+lost, or a worker that died during the create), absence is not final: the attempt stays `releasing`, a late
+Deployment or Service is released under the attempt's labels when it appears, nothing is created again, and
+only after the window does a confirmed absence close the attempt. A failed publish therefore stays
+`releasing` for up to an hour.
+
+In key credential mode (GCP), each attempt mounts its own immutable key Secret
+(`cellxgene-<publication id>-key-<attempt>`), created from the stored key current at its creation, owned by
+its Deployment and released with it. A key rotation reaches only viewers created after it; a running viewer
+keeps the key it started with. The Secret is staged, adopted, attached and deleted only when it carries
+`bioaf.io/managed=true` and the attempt's labels and is owned by nothing but the attempt's recorded
+Deployment. Viewers created before this release still mount the former shared `gcp-sa-key` Secret, which is
+no longer written.
 
 Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
 once both deletes are accepted, and `failed` if a delete could not be attempted or was refused (the
@@ -71,9 +88,17 @@ attempts it becomes `retained` for an operator.
 
 Every delete is made only after the live object is verified to be this attempt's (managed and
 publication labels, the attempt and organization labels when present, the recorded UID) and carries
-the live UID as a precondition. A namesake is never deleted (`retained`, operator review). Viewers
-from releases before attempt records are recognized by their managed and publication labels under
-their recorded names.
+the live UID as a precondition; a Service must also select exactly this viewer's Pods, checked on the exact
+object deleted. A namesake is never deleted (`retained`, operator review).
+
+Viewers from releases before attempt records (legacy) have no recorded cluster. Unpublish (and the
+scheduled pass) first verifies such a viewer on the current cluster with the teardown's legacy rule: its
+`cellxgene-<publication id>` Service with the managed and publication labels, a selector for its own
+viewer, and its publication (in the same organization) vouching for it; or, with no Service left, its own
+Deployment under those labels. The cluster and UIDs found are recorded, then the viewer is released
+normally. Ambiguous ownership (another organization label, a recorded attempt beside an unlabelled Service,
+a recorded UID that differs) or nothing found on the current cluster leaves the record `retained` for an
+operator (see removal below), and the publication reads `failed`.
 
 ## Deleting a File that has a viewer
 
@@ -119,7 +144,10 @@ verified, and only when that plan deletes the EKS cluster, bioAF:
 
 1. checks the plan destroys this installation's recorded cluster (`gke_cluster_name`);
 2. closes viewer creation: it waits for any publish that is creating a viewer, then new publishes
-   fail (`cellxgene_viewer_creation_closed`), until the destroy ends however it ends;
+   fail (`cellxgene_viewer_creation_closed`), until the destroy ends however it ends; it then refuses
+   (nothing destroyed) while any attempt on the cluster to be destroyed has an open
+   `late_create_until` (a create whose outcome is unknown may still produce a load balancer): retry once
+   the window has passed;
 3. lists every `bioaf.io/managed` `LoadBalancer` Service in `bioaf-cellxgene`;
 4. refuses (nothing destroyed) if any cannot be verified: no publication label, a selector other than
    its own viewer, a recorded attempt whose record lacks its cluster instance or Service UID (a create
@@ -130,8 +158,9 @@ verified, and only when that plan deletes the EKS cluster, bioAF:
    `cellxgene-<publication id>`. A legacy Service needs a readable current cluster instance; one that passes is
    recorded (attempt `legacy`, its UID and cluster instance, state `retained`) before it is deleted,
    the delete carries that instance, and a retry checks against that identity;
-5. deletes each verified Service under its UID and resource version (Deployments and publication
-   status are left to the cluster's destruction) and records the progress on its record, and
+5. deletes each verified Service under its UID and resource version, verifying the complete identity
+   (labels, UID, selector) on the exact object deleted (Deployments and publication status are left to
+   the cluster's destruction), and records the progress on its record, and
 6. re-reads the listing until it is empty, for up to 10 minutes.
 
 If a Service cannot be verified or is still present at the deadline, the teardown fails before
@@ -165,8 +194,9 @@ configuration with no teardown running, set it to `false` to allow publishing ag
 ## Upgrade and rollback
 
 Rollout: deploy the release and run migrations (`162` adds the record table). Publications from
-earlier releases keep running and are handled by their legacy identity; nothing is backfilled. The
-first Unpublish or teardown of such a publication creates its record.
+earlier releases keep running; nothing is backfilled. The first Unpublish or teardown of such a
+publication creates its record and verifies the viewer on the current cluster before releasing it (see
+the legacy rule above); one that cannot be verified is left `retained` for an operator.
 
 Rollback below `162` is refused while any viewer record is not `released`, because an earlier release
 would lose the only reference to a live listener. Unpublish (or remove, as above) the viewers and
