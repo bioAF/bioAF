@@ -67,7 +67,14 @@ class FakeCluster:
         from app.adapters.models import ViewerInventory
 
         self.expected.append(expected_instance)
-        services = self.listings.pop(0) if self.listings else []
+        if getattr(self, "_relist", False):
+            # The teardown lists a non-empty inventory again under the publications' locks before recording it: the
+            # same pass, the cluster unchanged in between.
+            self._relist = False
+            services = self.current
+        else:
+            services = self.listings.pop(0) if self.listings else []
+            self._relist = any(s.service_type == "LoadBalancer" for s in services)
         self.current = services
         return ViewerInventory(cluster_instance=self.listed_on or self.instance, services=services)
 

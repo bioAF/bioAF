@@ -377,22 +377,21 @@ class CellxgeneService:
         now = now or _now()
         counts = {"observed": 0, "released": 0, "errors": 0}
         async with session_factory() as db:
-            ids = (
-                (
-                    await db.execute(
-                        select(CellxgeneViewerWorkload.id)
-                        .where(CellxgeneViewerWorkload.state.in_(ACTIVE_STATES))
-                        .order_by(CellxgeneViewerWorkload.updated_at, CellxgeneViewerWorkload.id)
-                        .limit(limit)
-                    )
+            rows = (
+                await db.execute(
+                    select(CellxgeneViewerWorkload.id, CellxgeneViewerWorkload.publication_id)
+                    .where(CellxgeneViewerWorkload.state.in_(ACTIVE_STATES))
+                    .order_by(CellxgeneViewerWorkload.updated_at, CellxgeneViewerWorkload.id)
+                    .limit(limit)
                 )
-                .scalars()
-                .all()
-            )
+            ).all()
         adapter = get_cellxgene_adapter()
-        for record_id in ids:
+        for record_id, publication_id in rows:
             try:
                 async with session_factory() as db:
+                    # The one lock order: the publication-level lock first (a teardown recording its inventory, an
+                    # Unpublish or a File deletion holds it), then the record.
+                    await _lock_publications(db, [publication_id])
                     record = await db.get(CellxgeneViewerWorkload, record_id, with_for_update={"skip_locked": True})
                     if record is None or record.state not in ACTIVE_STATES:
                         continue
@@ -768,6 +767,9 @@ async def _discover_identity(
     if not _discoverable(record, _now()):
         await db.refresh(record)  # nothing to discover: the stored identity, as committed now, governs
         return ViewerIdentity("verified")
+    # The publication-level lock before anything is read or decided (re-entrant for a caller that already holds it):
+    # a teardown recording its inventory holds it, so no discovery runs between its listing and its record.
+    await _lock_publications(db, [record.publication_id])
     if expect:
         await _remember_observed(db, record, expect)
     legacy_unbound = record.attempt == LEGACY_ATTEMPT and not record.cluster_instance
@@ -859,7 +861,9 @@ def _observed(record: CellxgeneViewerWorkload) -> dict[str, str]:
     }
 
 
-async def _remember_observed(db: AsyncSession, record: CellxgeneViewerWorkload, expect: dict[str, str | None]) -> None:
+async def _remember_observed(
+    db: AsyncSession, record: CellxgeneViewerWorkload, expect: dict[str, str | None], *, commit: bool = True
+) -> None:
     """Commit a caller's observation (``expect``) as a constraint on ``record``'s discovery, under its row lock and
     before anything is read, so an inconclusive verification still leaves it: per column not yet recorded, the first
     observation stands (a later, different one is then a conflict, never a replacement)."""
@@ -874,6 +878,9 @@ async def _remember_observed(db: AsyncSession, record: CellxgeneViewerWorkload, 
     if added:
         record.observation = {**observation, "observed_uids": {**observed, **added}}
         record.updated_at = _now()
+    if not commit:
+        await db.flush()  # committed with the caller's whole inventory
+        return
     await db.commit()
     await _lock(db, record)
 
@@ -1167,15 +1174,14 @@ async def release_viewer_listeners(
         services = [s for s in inventory.services if s.service_type == "LoadBalancer"]
         if not services:
             return len(released)
-        # The whole applicable inventory is recorded first (each listed Service's UID as its record's observation,
-        # ``_remember_observed``), before any of it is verified or deleted: a verification that stops this pass early
-        # never leaves a later entry unobserved, so no later discovery can authorize a replacement of it.
-        for found in services:
-            async with factory() as db:
-                record, _why = await _teardown_record(db, found, current_instance)
-                if record is not None and found.uid:
-                    await _remember_observed(db, record, {"service_uid": found.uid})
-                await db.commit()
+        # The whole applicable inventory is recorded first, in one transaction under the publication-level lock of
+        # every listed viewer (``_lock_publications``, which every discovery takes first): listed again under those
+        # locks, and each Service's UID committed as its record's observation (``_remember_observed``) before any of
+        # it is verified or deleted. No Unpublish or scheduled pass can discover between the listing and the record,
+        # and a verification that stops this pass early never leaves a later entry unobserved.
+        services = await _record_inventory(factory, adapter, services, current_instance)
+        if not services:
+            return len(released)
         for found in services:
             async with factory() as db:
                 record, workload, why = await _teardown_identity(db, adapter, found, current_instance)
@@ -1206,6 +1212,29 @@ async def release_viewer_listeners(
                 f"destroyed: {names}. Retry the teardown; see docs/operations/cellxgene-viewers.md."
             )
         await asyncio.sleep(poll_seconds)
+
+
+async def _record_inventory(factory, adapter, listed, current_instance: str):
+    """The teardown's inventory, listed again under the publication-level locks of every viewer ``listed`` names and
+    recorded as observations in the same transaction (the LoadBalancer Services returned, to verify next)."""
+    async with factory() as db:
+        await _lock_publications(db, [found.publication_id for found in listed if found.publication_id is not None])
+        inventory = await adapter.list_viewer_services(expected_instance=current_instance)
+        if inventory.cluster_instance != current_instance:
+            raise ViewerListenerCleanupIncomplete(
+                "The viewer Service inventory describes another cluster than the one to be destroyed, so nothing "
+                "was destroyed. See docs/operations/cellxgene-viewers.md."
+            )
+        services = [s for s in inventory.services if s.service_type == "LoadBalancer"]
+        await _lock_publications(db, [found.publication_id for found in services if found.publication_id is not None])
+        # Both listings are observations: the first one recorded per column stands, so a Service that vanished or was
+        # replaced between them is still the only identity later discovery may record.
+        for found in [*listed, *services]:
+            record, _why = await _teardown_record(db, found, current_instance)
+            if record is not None and found.uid:
+                await _remember_observed(db, record, {"service_uid": found.uid}, commit=False)
+        await db.commit()
+    return services
 
 
 async def _teardown_identity(db: AsyncSession, adapter, found, current_instance: str | None):

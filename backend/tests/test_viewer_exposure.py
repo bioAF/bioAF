@@ -1473,10 +1473,14 @@ async def test_an_inconclusive_teardown_verification_never_lets_a_later_service_
     cluster.core.list_namespaced_service.side_effect = list_services
     target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
     with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
-        with pytest.raises(svc.ViewerListenerCleanupIncomplete):
+        try:
             await svc.release_viewer_listeners(
                 world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
             )
+            # A Service already gone when the inventory is listed again under the locks leaves nothing to wait for.
+            assert verification == "gone"
+        except svc.ViewerListenerCleanupIncomplete:
+            pass
         await svc.reopen_viewer_creation(world["factory"])
     assert all(r.service_uid is None for r in await _records(world))
     # Service B takes the name.
@@ -1625,5 +1629,60 @@ async def test_a_teardown_records_its_whole_inventory_before_verifying_any_of_it
             await CellxgeneService.unpublish_dataset(session, world["org"], second, world["user"])
             await session.commit()
     await _pass(world, cluster, minutes=0)
+    assert ("service", second_name) in cluster.objects, "the replacement Service was deleted"
+    assert cluster.objects[("service", second_name)].metadata.uid == "replacement"
+
+
+# -- review of f421e1f9 ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_unpublish_overlapping_a_teardowns_inventory_never_deletes_a_replacement(session, world):
+    """Finding 2: while the teardown records its inventory (two legacy viewers), the second viewer's Service is
+    replaced and an Unpublish of it runs at once. The inventory is listed and recorded under the publications' locks,
+    which every discovery takes first: the Unpublish waits, then meets the recorded observation and never adopts or
+    deletes the replacement."""
+    import asyncio
+
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    cluster = Cluster()
+    first = await _legacy_publication(session, world)
+    second = await _legacy_publication(session, world)
+    _legacy_objects(cluster, first)
+    _legacy_objects(cluster, second)
+    second_name = f"cellxgene-{second}"
+    cluster.objects[("service", second_name)].metadata.uid = "second-svc"
+    cluster.objects[("deployment", second_name)].metadata.uid = "second-dep"
+    _list_services(cluster)
+    remember = svc._remember_observed
+    unpublishing: list = []
+
+    async def unpublish_second():
+        async with world["factory"]() as db:
+            await CellxgeneService.unpublish_dataset(db, world["org"], second, world["user"])
+            await db.commit()
+
+    async def overlapped(db, record, expect, **kwargs):
+        await remember(db, record, expect, **kwargs)
+        if record.publication_id == first and not unpublishing:
+            # Mid-inventory: the second Service is replaced and an Unpublish of it starts now.
+            _replace(cluster, "service", second_name, "replacement")
+            unpublishing.append(asyncio.ensure_future(unpublish_second()))
+            await asyncio.sleep(1.0)
+
+    target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
+    with (
+        patch.object(svc, "_remember_observed", overlapped),
+        patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)),
+    ):
+        with pytest.raises(svc.ViewerListenerCleanupIncomplete):
+            await svc.release_viewer_listeners(
+                world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
+            )
+        await asyncio.wait_for(asyncio.gather(*unpublishing), timeout=30)
+        await svc.reopen_viewer_creation(world["factory"])
+        await _pass(world, cluster, minutes=0)
+    assert unpublishing, "the Unpublish never overlapped the inventory"
     assert ("service", second_name) in cluster.objects, "the replacement Service was deleted"
     assert cluster.objects[("service", second_name)].metadata.uid == "replacement"
