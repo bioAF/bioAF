@@ -2021,3 +2021,69 @@ async def test_a_secret_identity_recorded_during_a_cleanup_claim_ends_that_claim
     lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
     assert lifecycle["cleanup"]["state"] != "complete"
     assert lifecycle[f"{kind}_secret_uid"] == "original"
+
+
+@pytest.mark.parametrize("fail", ["manifest", "access secret"])
+async def test_a_launch_failing_after_its_key_was_staged_reports_the_key_secret(adapter, monkeypatch, fail):
+    """Finding 2: the key Secret was staged (its UID returned), then the Pod manifest could not be built or the
+    access Secret could not be created. The launch reports the staged key's identity (``LaunchIncomplete``)."""
+    from app.adapters.models import LaunchIncomplete
+
+    launch = _SecretLaunchCore()
+    if fail == "manifest":
+
+        def broken(*a, **k):
+            raise ValueError("manifest")
+
+        monkeypatch.setattr(adapter, "_build_pod_manifest", broken)
+    else:
+
+        def refuse(namespace, body, **_):
+            from kubernetes.client.exceptions import ApiException
+
+            raise ApiException(status=500)
+
+        def absent(name, namespace, **_):
+            from kubernetes.client.exceptions import ApiException
+
+            raise ApiException(status=404)
+
+        launch.core.create_namespaced_secret = refuse
+        launch.core.read_namespaced_secret = absent
+    with pytest.raises(LaunchIncomplete) as raised:
+        await _launch_with_key(adapter, monkeypatch, launch.core)
+    info = raised.value.info
+    assert (info.key_secret_uid, info.access_secret_uid, info.pod_uid) == ("key-uid", None, None)
+    assert info.cluster_instance
+
+
+async def test_a_partial_launch_reply_records_its_identities_whatever_moved_the_session(session, admin_user, db_engine):
+    """Finding 2: the partial reply arrives after the session was failed and left for an operator (``blocked``), a
+    state none of the launch's requested transitions apply to. Its verified identities are recorded anyway (only
+    where nothing is), so a later release acts only on what this launch created."""
+    from app.adapters.models import LaunchIncomplete, SessionInfo
+    from app.services.notebook_service import _fail_reserved_launch, launch_identity
+    from tests.test_notebook_lifecycle_state import _row, _seed
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(
+        session,
+        admin_user,
+        status="failed",
+        metadata={"lifecycle": {"reserved_at": "x", "cleanup": {"state": "blocked", "detail": "operator"}}},
+        unbound=True,
+    )
+    info = SessionInfo(
+        session_id=str(ns.id), status="starting", key_secret_uid="k-1", access_secret_uid="a-1", cluster_instance="i-1"
+    )
+    async with factory() as db:
+        row = await db.get(type(ns), ns.id)
+        await _fail_reserved_launch(db, row, "unknown", "x", identity=launch_identity(LaunchIncomplete(info).info))
+        await db.commit()
+    lifecycle = (await _row(factory, ns.id)).provider_metadata["lifecycle"]
+    assert (lifecycle["key_secret_uid"], lifecycle["access_secret_uid"], lifecycle["cluster_instance"]) == (
+        "k-1",
+        "a-1",
+        "i-1",
+    )
+    assert lifecycle["cleanup"]["state"] == "blocked"

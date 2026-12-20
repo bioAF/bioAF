@@ -2398,3 +2398,52 @@ async def test_real_adapter_a_failed_launch_never_leaves_its_key_secret(
         lifecycle = nes._lifecycle(await db.get(ComputeSession, sid))
     assert key_secret_name(sid) not in core.secrets
     assert lifecycle["cleanup"]["state"] == "complete"
+
+
+# -- review of 06db1679 (finding 2): a partial reply's identity is recorded whatever moved the run -------------
+
+
+@pytest.mark.parametrize("cause", ["failure", "refusal"])
+@pytest.mark.asyncio
+async def test_a_partial_launch_reply_after_reconciliation_failed_the_run_still_records_its_key_secret(
+    session, admin_user, monkeypatch, k8s, db_engine, cause
+):
+    """The launch staged the run's key Secret; while its create was in flight, reconciliation failed the
+    reservation. The partial reply (``LaunchIncomplete``) arrives after: its verified key Secret identity is
+    recorded although the requested transition (out of ``pending``) no longer applies, so recovery deletes only
+    that Secret and never adopts a replacement."""
+    from sqlalchemy import update
+
+    from app.adapters.models import LaunchIncomplete, SessionInfo
+    from app.exceptions import ValidationError
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    _on_instance(k8s, "instance-a")
+
+    async def launch(spec):
+        sid = spec["session_id"]
+        async with factory() as db:  # meanwhile: reconciliation fails the reservation
+            await db.execute(
+                update(ComputeSession)
+                .where(ComputeSession.id == sid)
+                .values(status="failed", failure_message="the launch outcome was never recorded")
+            )
+            await db.commit()
+        info = SessionInfo(
+            session_id=str(sid), status="error", key_secret_uid="staged-key", cluster_instance="instance-a"
+        )
+        if cause == "refusal":
+            raise LaunchIncomplete(info, "rejected") from ValidationError("rejected")
+        raise LaunchIncomplete(info, "the Pod create failed") from RuntimeError("the Pod create failed")
+
+    k8s.launch_session = launch
+    if cause == "refusal":
+        with pytest.raises(ValidationError):
+            await _launch(session, admin_user, monkeypatch, k8s)
+    else:
+        await _launch(session, admin_user, monkeypatch, k8s)
+    await session.commit()
+    async with factory() as db:
+        row = (await db.execute(__import__("sqlalchemy").select(ComputeSession))).scalars().one()
+        assert row.status == "failed"
+        assert nes._lifecycle(row)["key_secret_uid"] == "staged-key"

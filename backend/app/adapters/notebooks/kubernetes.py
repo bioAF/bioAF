@@ -50,6 +50,7 @@ from app.adapters.models import (
     ConnectionDescription,
     ConnectionTarget,
     ExposureObservation,
+    LaunchIncomplete,
     NotebookWorkload,
     OwnedIdentity,
     ResourceRelease,
@@ -62,6 +63,10 @@ from app.adapters.models import (
 )
 
 logger = logging.getLogger("bioaf.adapters.notebooks.k8s")
+
+
+class _LaunchStepFailed(Exception):
+    """A launch step that failed after something was created: its description, the API error as its cause."""
 
 
 @dataclass(frozen=True)
@@ -1306,9 +1311,44 @@ class KubernetesNotebookProvider(NotebookProvider):
             else None
         )
         has_gcs_secret = staged_key is not None
+        # Everything this launch creates, with the identity its create (or adoption) returned, from the first
+        # object (the staged key Secret) on: any later failure reports exactly these (``LaunchIncomplete``).
+        created: dict[str, str | None] = {
+            "key_secret_uid": staged_key.uid if staged_key is not None else None,
+            "access_secret_uid": None,
+            "pod_uid": None,
+            "home_prefix": None,
+        }
+        try:
+            return await self._k8s_create_session_objects(session_spec, handle, namespace, has_gcs_secret, created)
+        except LaunchIncomplete:
+            raise
+        except Exception as exc:
+            if not any(created[key] for key in ("key_secret_uid", "access_secret_uid", "pod_uid")):
+                raise
+            # Nothing is deleted here (a Pod whose create reply was lost may exist and need its Secrets): the
+            # application records these identities and its shared, claimed cleanup decides.
+            evidence = SessionInfo(
+                session_id=str(session_id),
+                status="starting",
+                pod_name=notebook_pod_name(session_id),
+                namespace=namespace,
+                cluster_instance=handle.instance,
+                **created,
+            )
+            # A failed step's own description, with the API error (or timeout) as the cause.
+            cause = exc.__cause__ if isinstance(exc, _LaunchStepFailed) and exc.__cause__ is not None else exc
+            raise LaunchIncomplete(evidence, str(exc) or type(exc).__name__) from cause
+
+    async def _k8s_create_session_objects(
+        self, session_spec: dict, handle, namespace: str, has_gcs_secret: bool, created: dict
+    ) -> dict:
+        """The launch's objects after its key Secret, each identity added to ``created`` as it is returned."""
+        session_id = session_spec.get("session_id", 0)
 
         pod_manifest = self._build_pod_manifest(session_spec, has_gcs_secret=has_gcs_secret)
         gcs_home_prefix = pod_manifest.pop("_gcs_home_prefix")
+        created["home_prefix"] = gcs_home_prefix
 
         # Re-derive pod_name from session_id rather than reading it off the
         # manifest dict. Reading off the dict would propagate CodeQL taint from
@@ -1355,43 +1395,20 @@ class KubernetesNotebookProvider(NotebookProvider):
         # launch reports it (complete or partial) so the application records it and deletes it only under it.
         access_uid = getattr(getattr(access_secret, "metadata", None), "uid", None)
         access_uid = access_uid if isinstance(access_uid, str) else None
-        key_uid = staged_key.uid if staged_key is not None else None
-
-        def incomplete(exc: Exception, pod_uid: str | None):
-            """What this launch created when a later step failed (the one partial-launch contract): nothing is
-            deleted here; the application records these identities and its shared, claimed cleanup decides."""
-            from app.adapters.models import LaunchIncomplete, SessionInfo
-
-            evidence = SessionInfo(
-                session_id=str(session_id),
-                status="starting",
-                pod_name=pod_name,
-                namespace=namespace,
-                home_prefix=gcs_home_prefix,
-                pod_uid=pod_uid,
-                access_secret_uid=access_uid,
-                key_secret_uid=key_uid,
-                cluster_instance=pinned_instance,
-            )
-            return LaunchIncomplete(evidence, str(exc) or type(exc).__name__)
-
-        try:
-            created_pod = await self._create_or_adopt(
-                "pod",
-                pod_name,
-                core_client.read_namespaced_pod,
-                lambda obj: pod_is_owned(obj, discovery),
-                core_client.create_namespaced_pod,
-                namespace=namespace,
-                body=pod_manifest,
-            )
-        except Exception as exc:
-            # Nothing is deleted here: a Pod whose create reply was lost may exist and need its access Secret.
-            if access_uid is None and key_uid is None:
-                raise
-            raise incomplete(exc, None) from exc
+        created["access_secret_uid"] = access_uid
+        key_uid = created["key_secret_uid"]
+        created_pod = await self._create_or_adopt(
+            "pod",
+            pod_name,
+            core_client.read_namespaced_pod,
+            lambda obj: pod_is_owned(obj, discovery),
+            core_client.create_namespaced_pod,
+            namespace=namespace,
+            body=pod_manifest,
+        )
         logger.info("Created pod %s in %s", pod_name, namespace)
         pod_uid = getattr(getattr(created_pod, "metadata", None), "uid", None)
+        created["pod_uid"] = pod_uid if isinstance(pod_uid, str) else None
         owned_secrets = [
             (name, uid)
             for name, uid in ((secret_name, access_uid), (key_secret_name(session_id), key_uid))
@@ -1453,7 +1470,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     body=service_manifest,
                 )
             except Exception as exc:
-                # The Pod was accepted: report it (its UID) and delete nothing. The cleanup decision is the
+                # The Pod was accepted: reported (its UID) with nothing deleted. The cleanup decision is the
                 # application's (it may be running, or stopped with a save owed meanwhile).
                 logger.warning(
                     "Creating service %s failed (error_type=%s); reporting pod %s to the application",
@@ -1461,8 +1478,7 @@ class KubernetesNotebookProvider(NotebookProvider):
                     type(exc).__name__,
                     pod_name,
                 )
-                failure = RuntimeError(f"the session's Service could not be created ({type(exc).__name__})")
-                raise incomplete(failure, pod_uid if isinstance(pod_uid, str) else None) from exc
+                raise _LaunchStepFailed(f"the session's Service could not be created ({type(exc).__name__})") from exc
             logger.info("Created service %s in %s", service_name, namespace)
             created_uid = getattr(getattr(created_service, "metadata", None), "uid", None)
             service_uid = created_uid if isinstance(created_uid, str) else None

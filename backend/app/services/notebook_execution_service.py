@@ -804,9 +804,10 @@ async def _record_launch_reply(session: AsyncSession, cs: ComputeSession, result
     names = {k: v for k, v in {"pod_name": result.pod_name, "namespace": result.namespace}.items() if v is not None}
     from app.services.notebook_lifecycle import launch_identity
 
-    # The one launch identity (the instance and every object's UID, its key Secret's included).
-    fill = {k: v for k, v in launch_identity(result).items() if v}
-    lifecycle = "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
+    from app.adapters.session_status import identity_fill_sql, verified_identity
+
+    # The one launch identity (the instance and every object's UID, its key Secret's included), under the one fill rule.
+    fill = verified_identity(launch_identity(result))
     params: dict = {
         "id": cs.id,
         "org": cs.organization_id,
@@ -816,12 +817,7 @@ async def _record_launch_reply(session: AsyncSession, cs: ComputeSession, result
         "status": status,
         "names": json.dumps(names),
     }
-    for key in sorted(fill):
-        lifecycle = (
-            f"({lifecycle}) || (CASE WHEN provider_metadata #>> '{{lifecycle,{key}}}' IS NULL "
-            f"THEN jsonb_build_object('{key}', CAST(:fill_{key} AS text)) ELSE '{{}}'::jsonb END)"
-        )
-        params[f"fill_{key}"] = fill[key]
+    lifecycle = identity_fill_sql("COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)", fill, params)
     await session.flush()
     applied = await session.execute(
         text(

@@ -12,6 +12,7 @@ for.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 
 from sqlalchemy import text
 
@@ -174,18 +175,10 @@ def _transition_statement(
                 + ")"
             )
             params["cleanup"] = json.dumps(lifecycle["cleanup"])
-    fill = {k: v for k, v in (identity_fill or {}).items() if v}
+    fill = verified_identity(identity_fill)
     if fill:
-        unknown = set(fill) - IDENTITY_KEYS
-        if unknown:
-            raise ValueError(f"not identity keys: {sorted(unknown)}")
         merged = merged if lifecycle else "COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)"
-        for key in sorted(fill):
-            merged = (
-                f"({merged}) || (CASE WHEN provider_metadata #>> '{{lifecycle,{key}}}' IS NULL "
-                f"THEN jsonb_build_object('{key}', CAST(:fill_{key} AS text)) ELSE '{{}}'::jsonb END)"
-            )
-            params[f"fill_{key}"] = str(fill[key])
+        merged = identity_fill_sql(merged, fill, params)
     if lifecycle or fill:
         assignments.append(
             f"provider_metadata = COALESCE(provider_metadata, '{{}}'::jsonb) || jsonb_build_object('lifecycle', {merged})"
@@ -223,6 +216,58 @@ def _transition_statement(
     return text(sql), params
 
 
+def verified_identity(identity: dict | None) -> dict:
+    """The identity values a launch reported (``IDENTITY_FIELDS`` only, empty values dropped)."""
+    fill = {k: v for k, v in (identity or {}).items() if v}
+    unknown = set(fill) - IDENTITY_KEYS
+    if unknown:
+        raise ValueError(f"not identity keys: {sorted(unknown)}")
+    return fill
+
+
+def identity_fill_sql(merged: str, fill: dict, params: dict) -> str:
+    """``merged`` (a lifecycle jsonb expression) with each ``fill`` value added only where none is stored: the one
+    fill rule (a recorded UID or instance is never replaced)."""
+    for key in sorted(fill):
+        merged = (
+            f"({merged}) || (CASE WHEN provider_metadata #>> '{{lifecycle,{key}}}' IS NULL "
+            f"THEN jsonb_build_object('{key}', CAST(:fill_{key} AS text)) ELSE '{{}}'::jsonb END)"
+        )
+        params[f"fill_{key}"] = str(fill[key])
+    return merged
+
+
+async def record_identity(db, *, organization_id: int, session_id: int, identity: dict | None) -> bool:
+    """Record what a launch verifiably created (``identity``: the API server's UIDs and the instance its creates went
+    through), only where nothing is recorded, whatever has moved the record meanwhile (status, reference, a claim, an
+    operator's block). A record is one launch's, so its objects are always its own; a cleanup left complete is
+    reopened (``pending``) when this adds an identity, since what was created now needs releasing, and a block stays
+    for its operator. True if anything was added."""
+    fill = verified_identity(identity)
+    if not fill:
+        return False
+    params: dict = {"id": session_id, "org": organization_id}
+    merged = identity_fill_sql("COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb)", fill, params)
+    missing = " OR ".join(f"provider_metadata #>> '{{lifecycle,{key}}}' IS NULL" for key in sorted(fill))
+    reopen = (
+        "CASE WHEN provider_metadata #>> '{lifecycle,cleanup,state}' = 'complete' THEN jsonb_build_object('cleanup', "
+        "(provider_metadata #> '{lifecycle,cleanup}') || jsonb_build_object('state', 'pending', 'updated_at', "
+        "CAST(:now AS text))) ELSE '{}'::jsonb END"
+    )
+    params["now"] = datetime.now(timezone.utc).isoformat()
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
+            f"|| jsonb_build_object('lifecycle', ({merged}) || {reopen}) "
+            f"WHERE id = :id AND organization_id = :org AND ({missing})"
+        ),
+        params,
+    )
+    if result.rowcount:
+        logger.info("Session %s: a launch's verified identity recorded after its record moved on", session_id)
+    return bool(result.rowcount)
+
+
 async def transition_in(db, **kwargs) -> bool:
     """One conditional lifecycle update in the caller's transaction (no commit). True if it applied.
 
@@ -238,4 +283,13 @@ async def transition_in(db, **kwargs) -> bool:
     if statement is None:
         return False
     result = await db.execute(*statement)
-    return bool(result.rowcount)
+    applied = bool(result.rowcount)
+    if not applied and kwargs.get("identity_fill"):
+        # A launch's verified identity never depends on whether its requested transition still applies.
+        await record_identity(
+            db,
+            organization_id=kwargs["organization_id"],
+            session_id=kwargs["session_id"],
+            identity=kwargs["identity_fill"],
+        )
+    return applied
