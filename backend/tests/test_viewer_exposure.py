@@ -1572,3 +1572,58 @@ async def test_a_legacy_unpublish_and_file_deletion_at_once_never_deadlock(sessi
     assert records[0].publication_deleted_at is not None
     async with world["factory"]() as db:
         assert await db.get(CellxgenePublication, pub_id) is None
+
+
+# -- review of 1a358662 ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("then", ["teardown", "unpublish"])
+@pytest.mark.asyncio
+async def test_a_teardown_records_its_whole_inventory_before_verifying_any_of_it(session, world, then):
+    """Finding 2: two legacy viewers are listed; verification of the first times out, so the teardown stops before
+    reaching the second. The second's listed Service was still recorded as observed before anything was verified:
+    once a replacement takes its name (labels preserved), neither a retried teardown nor an Unpublish adopts or
+    deletes it."""
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    cluster = Cluster()
+    first = await _legacy_publication(session, world)
+    second = await _legacy_publication(session, world)
+    _legacy_objects(cluster, first)
+    _legacy_objects(cluster, second)
+    second_name = f"cellxgene-{second}"
+    cluster.objects[("service", second_name)].metadata.uid = "second-svc"
+    cluster.objects[("deployment", second_name)].metadata.uid = "second-dep"
+    _list_services(cluster)
+    real_read = cluster.core.read_namespaced_service.side_effect
+
+    timed_out: list = []
+
+    def first_read_times_out(name, namespace):
+        if name == f"cellxgene-{first}" and not timed_out:
+            timed_out.append(name)  # only the first teardown's verification times out; its retry reaches both
+            raise TimeoutError("the Service read timed out")
+        return real_read(name, namespace)
+
+    cluster.core.read_namespaced_service.side_effect = first_read_times_out
+    target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        with pytest.raises(svc.ViewerListenerCleanupIncomplete):
+            await svc.release_viewer_listeners(
+                world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
+            )
+        await svc.reopen_viewer_creation(world["factory"])
+    _replace(cluster, "service", second_name, "replacement")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        if then == "teardown":
+            with pytest.raises(svc.ViewerListenerCleanupIncomplete):
+                await svc.release_viewer_listeners(
+                    world["factory"], target_instance=target, deadline_seconds=0, poll_seconds=0
+                )
+            await svc.reopen_viewer_creation(world["factory"])
+        else:
+            await CellxgeneService.unpublish_dataset(session, world["org"], second, world["user"])
+            await session.commit()
+    await _pass(world, cluster, minutes=0)
+    assert ("service", second_name) in cluster.objects, "the replacement Service was deleted"
+    assert cluster.objects[("service", second_name)].metadata.uid == "replacement"

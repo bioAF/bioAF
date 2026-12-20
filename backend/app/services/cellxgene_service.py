@@ -1167,6 +1167,15 @@ async def release_viewer_listeners(
         services = [s for s in inventory.services if s.service_type == "LoadBalancer"]
         if not services:
             return len(released)
+        # The whole applicable inventory is recorded first (each listed Service's UID as its record's observation,
+        # ``_remember_observed``), before any of it is verified or deleted: a verification that stops this pass early
+        # never leaves a later entry unobserved, so no later discovery can authorize a replacement of it.
+        for found in services:
+            async with factory() as db:
+                record, _why = await _teardown_record(db, found, current_instance)
+                if record is not None and found.uid:
+                    await _remember_observed(db, record, {"service_uid": found.uid})
+                await db.commit()
         for found in services:
             async with factory() as db:
                 record, workload, why = await _teardown_identity(db, adapter, found, current_instance)
@@ -1205,38 +1214,9 @@ async def _teardown_identity(db: AsyncSession, adapter, found, current_instance:
     one decision every release uses (``_discover_identity``: eligibility and recording, atomic under the record's
     lock), and ``found`` must be exactly the Service recorded on the cluster to be destroyed: a record already bound
     (a legacy viewer is discovered once) never adopts a Service that appeared later."""
-    if found.publication_id is None or not found.selects_viewer:
-        return None, None, "no publication label, or a selector other than its own viewer"
-    if found.name != f"cellxgene-{found.publication_id}":
-        return None, None, "its name is not its viewer's canonical Service name"
-    if current_instance is None:
-        return None, None, "the current cluster instance cannot be confirmed"
-    if found.attempt is not None:
-        record = await _record_for(db, found)
-        if record is None:
-            return None, None, "no recorded attempt matches its labels"
-    else:
-        # From before attempts were recorded: the publication-level lock first (``_lock_publications``), then the one
-        # legacy evidence rule (``_legacy_refusal``), then its record (one is created when none exists, so the
-        # decision below is made under its lock).
-        await _lock_publications(db, [found.publication_id])
-        why = await _legacy_refusal(db, found.publication_id, found.organization_id)
-        if why:
-            return None, None, why
-        organization = await _legacy_vouching_organization(db, found.publication_id)
-        record = (
-            await _legacy_record_for(
-                db,
-                found.publication_id,
-                organization,
-                state="retained",
-                observation={"recorded_by": "compute teardown"},
-            )
-            if organization is not None
-            else None
-        )
-        if record is None:
-            return None, None, "no publication or record in its organization vouches for it"
+    record, why = await _teardown_record(db, found, current_instance)
+    if record is None:
+        return None, None, why
     # The Service this teardown listed is the observation discovery must agree with: a read of anything else is
     # rejected and never recorded.
     identity = await _discover_identity(
@@ -1255,6 +1235,45 @@ async def _teardown_identity(db: AsyncSession, adapter, found, current_instance:
         return record, None, "its UID is not the recorded one (a replacement)"
     # The recorded identity, unchanged: the adapter rechecks the cluster instance and the UID.
     return record, viewer_workload_for(record), None
+
+
+async def _teardown_record(db: AsyncSession, found, current_instance: str | None):
+    """(record, why not): the record a listed Service belongs to (a recorded attempt's, or a legacy viewer's, created
+    once under the publication-level lock when it has none and its publication vouches for it). The first phase of a
+    teardown (recording the whole inventory) and its verification share it."""
+    if found.publication_id is None or not found.selects_viewer:
+        return None, "no publication label, or a selector other than its own viewer"
+    if found.name != f"cellxgene-{found.publication_id}":
+        return None, "its name is not its viewer's canonical Service name"
+    if current_instance is None:
+        return None, "the current cluster instance cannot be confirmed"
+    if found.attempt is not None:
+        record = await _record_for(db, found)
+        if record is None:
+            return None, "no recorded attempt matches its labels"
+    else:
+        # From before attempts were recorded: the publication-level lock first (``_lock_publications``), then the one
+        # legacy evidence rule (``_legacy_refusal``), then its record (one is created when none exists, so the
+        # decision below is made under its lock).
+        await _lock_publications(db, [found.publication_id])
+        why = await _legacy_refusal(db, found.publication_id, found.organization_id)
+        if why:
+            return None, why
+        organization = await _legacy_vouching_organization(db, found.publication_id)
+        record = (
+            await _legacy_record_for(
+                db,
+                found.publication_id,
+                organization,
+                state="retained",
+                observation={"recorded_by": "compute teardown"},
+            )
+            if organization is not None
+            else None
+        )
+        if record is None:
+            return None, "no publication or record in its organization vouches for it"
+    return record, None
 
 
 async def _record_for(db: AsyncSession, found) -> CellxgeneViewerWorkload | None:
