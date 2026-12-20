@@ -83,8 +83,9 @@ no longer written.
 Unpublish records the cleanup first, then deletes both resources. The publication reads `unpublished`
 once both deletes are accepted, and `failed` if a delete could not be attempted or was refused (the
 API still answers `{"status": "unpublished"}`, as before). Either way the record stays `releasing`
-until the Deployment, its Pods and the Service are confirmed gone, and the job retries it; once they are,
-the publication reads `unpublished`. After 50 attempts it becomes `retained` for an operator.
+until the Deployment, its Pods and the Service are confirmed gone, and the job retries it. A publication
+that read `failed` keeps that status (as before); the completed cleanup shows on its record (`released`).
+After 50 attempts it becomes `retained` for an operator.
 
 Before every release the viewer's identity is established and recorded: any Deployment or Service UID the
 record lacks (a lost create reply, a worker that stopped during the create) is recovered from the objects

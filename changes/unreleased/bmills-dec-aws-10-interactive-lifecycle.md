@@ -78,8 +78,6 @@
 - Unpublish a viewer published before this release once bioAF has confirmed on the current cluster
   that it is that publication's viewer; one whose ownership is unclear is left for an operator, and a
   check that could not finish is retried.
-- Show a viewer as unpublished once its removal is confirmed, also when Unpublish could not finish at
-  once.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.

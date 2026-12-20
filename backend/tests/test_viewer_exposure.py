@@ -631,7 +631,11 @@ async def test_a_transient_legacy_verification_failure_is_retried(session, world
     for minutes in (0, 10, 20):
         await _pass(world, cluster, minutes=minutes)
     assert not cluster.objects
-    assert (await _pub(world, pub_id)).status == "unpublished"
+    # The public status stays as the baseline leaves it after an Unpublish that could not finish (``failed``,
+    # review of 7cb40c8d finding 4); the completed cleanup is recorded on the viewer record only.
+    assert (await _pub(world, pub_id)).status == "failed"
+    [record] = await _records(world)
+    assert record.state == "released"
 
 
 @pytest.mark.asyncio

@@ -673,13 +673,13 @@ async def _settle_release(db: AsyncSession, adapter, record: CellxgeneViewerWork
     release = await _release_verified(db, adapter, record)
     _record_release(record, release, now)
     if record.state == "released" and record.cleanup_cause == "unpublish":
-        # An Unpublish whose release could not finish at once read ``failed``; once it is confirmed gone it is
-        # unpublished.
+        # Only an Unpublish still in progress becomes ``unpublished``; one that already read ``failed`` keeps that
+        # public status (as before), and its completed cleanup is recorded on the viewer record only.
         await _transition(
             db,
             record.publication_id,
             record.organization_id,
-            ("unpublishing", "failed"),
+            ("unpublishing",),
             status="unpublished",
             unpublished_at=now,
         )
