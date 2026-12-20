@@ -336,7 +336,10 @@ class NotebookExecutionService:
                 # Its launch window is still open: the late-launch watch keeps looking for its Pod.
                 await _cleanup(session, cs, "pending", save_outputs=True)
             else:
-                await _cleanup(session, cs, "complete", save_outputs=False)
+                # No Pod, and none can still appear: what the launch did create (its key Secret) is released
+                # through the shared release, which alone records the cleanup complete. Nothing ran: no save.
+                await _cleanup(session, cs, "pending", save_outputs=False)
+                await NotebookExecutionService._terminate(session, cs, ran=False)
             return None
         # Only a verified read of the run's own Pod (``owned``, with its name and UID) supplies identity.
         if pod_state != "owned" or status.status == ServiceState.UNKNOWN or not adopted or not adopted_uid:
@@ -377,7 +380,10 @@ class NotebookExecutionService:
                 await NotebookExecutionService._terminate(session, cs, ran=True)
                 await _finish_outputs(session, cs)
             elif until is None or _now() >= until:
-                await _cleanup(session, cs, "complete", save_outputs=False)
+                # No Pod appeared within the window: the launch's other resources (its key Secret) are released
+                # through the shared release, which alone records the cleanup complete. Nothing ran: no save.
+                await _cleanup(session, cs, "pending", save_outputs=False)
+                await NotebookExecutionService._terminate(session, cs, ran=False)
             return
         verifiable = pod_state == "owned" and bool(name) and bool(uid or lifecycle.get("pod_uid"))
         if not verifiable or status.status == ServiceState.UNKNOWN:

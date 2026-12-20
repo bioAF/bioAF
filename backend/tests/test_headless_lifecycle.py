@@ -164,7 +164,9 @@ async def test_a_launch_outcome_never_recorded_fails_after_the_startup_deadline(
     cs = await _poll(session, cs, adapter)
     assert cs.status == "failed"
     assert "did not start" in cs.failure_message
-    adapter.terminate_session.assert_not_awaited()  # nothing exists to release (sixth review)
+    # No Pod, so nothing is saved; what the launch may have created (its key Secret) is released through the
+    # shared release (review of 3d73e336, finding 3; supersedes the sixth review's "nothing to release").
+    assert [c.kwargs["ran"] for c in adapter.terminate_session.await_args_list] == [False]
 
 
 @pytest.mark.asyncio
@@ -728,7 +730,8 @@ async def test_a_lost_launch_outcome_with_no_pod_fails_without_a_save(session, a
     )
     cs = await _poll(session, cs, gone)
     assert cs.status == "failed"
-    gone.terminate_session.assert_not_awaited()  # confirmed absent: nothing to save or delete
+    # Confirmed absent: nothing to save; the launch's other resources go through the shared release.
+    assert [c.kwargs["ran"] for c in gone.terminate_session.await_args_list] == [False]
 
 
 @pytest.mark.parametrize("stale", ["idle monitor", "deadline"])
@@ -2301,3 +2304,67 @@ async def test_a_headless_runs_failed_input_links_are_retried_by_recovery(sessio
             await NotebookExecutionService.reconcile_pending(factory)
     assert await _inputs_of(db_engine, cs.id) == [fid]
     assert nes._lifecycle(await _stored(db_engine, cs.id))["input_links"] == "linked"
+
+
+# -- review of 3d73e336 (finding 3): a failed launch's resources go through the shared release -------------
+
+
+class _WorkerDied(BaseException):
+    """The launching worker dies: its launch outcome is never recorded."""
+
+
+@pytest.mark.parametrize("ending", ["rejected", "interrupted"])
+@pytest.mark.asyncio
+async def test_real_adapter_a_failed_launch_never_leaves_its_key_secret(
+    session, admin_user, monkeypatch, k8s, db_engine, ending
+):
+    """The launch staged the run's key Secret, then its Pod create was rejected (or the worker died). Recovery
+    finds no Pod and must not just record the cleanup complete: it releases the run's resources through the
+    shared release, so the key Secret is deleted before cleanup completes."""
+    from app.adapters.notebooks.kubernetes import ownership_labels
+    from app.adapters.notebooks.lifecycle import key_secret_name
+    from app.exceptions import ValidationError
+    from tests.support.notebook_k8s_fakes import FakeCore
+
+    core = FakeCore()
+    core.delete_is_immediate = True
+    _on_instance(k8s, "instance-a")
+
+    async def launch(spec):
+        sid = spec["session_id"]
+        core.create_namespaced_secret(
+            "bioaf-notebooks",
+            {
+                "metadata": {
+                    "name": key_secret_name(sid),
+                    "labels": ownership_labels({**spec, "session_type": "headless"}),
+                }
+            },
+        )
+        if ending == "rejected":
+            raise ValidationError("the Pod create was rejected")
+        raise _WorkerDied()
+
+    k8s.launch_session = launch
+    with pytest.raises(ValidationError if ending == "rejected" else _WorkerDied):
+        await _launch(session, admin_user, monkeypatch, k8s)
+    await session.commit() if ending == "rejected" else await session.rollback()
+    cs = (await session.execute(__import__("sqlalchemy").select(ComputeSession))).scalars().one()
+    sid = cs.id
+    assert key_secret_name(sid) in core.secrets
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    async with factory() as db:
+        row = await db.get(ComputeSession, sid)
+        past = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        row.started_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        row.provider_metadata = {
+            **row.provider_metadata,
+            "lifecycle": {**nes._lifecycle(row), "late_launch_until": past},
+        }
+        await db.commit()
+    for _ in range(3):
+        await _reconcile_real(db_engine, k8s, core)
+    async with factory() as db:
+        lifecycle = nes._lifecycle(await db.get(ComputeSession, sid))
+    assert key_secret_name(sid) not in core.secrets
+    assert lifecycle["cleanup"]["state"] == "complete"
