@@ -25,7 +25,8 @@
   restarts meanwhile. A second Stop of a stopping session adds nothing. An idle stop leaves alone a
   session that failed or was left for an operator meanwhile, and announces nothing then.
 - Accept a repeated input file once when starting a session, and retry recording a session's input
-  files on later cleanup passes when the first attempt fails.
+  files on later cleanup passes when the first attempt fails, without letting sessions that keep
+  failing hold up the rest.
 - Leave a session that another cleanup completed or left for an operator as it is when a slower
   cleanup arrives afterwards. Stop retries a session that was already left for an operator when Stop
   was pressed, never one that is left for an operator afterwards.
@@ -51,6 +52,7 @@
   interrupted by a crash once the interrupted worker's claim expires.
 - Never add a failed run's files to the File list, even when it fails while its results are being
   saved; its saved files stay recorded on the run.
+- Remove a run's copy of the Google key when its launch fails before its Pod exists.
 
 ### cellxgene
 
@@ -71,9 +73,10 @@
   name belongs to something else.
 - Publish a viewer only when bioAF can confirm which cluster it is created on, and never count a
   viewer as removed from a cluster other than that one. A viewer whose creation result was lost stays
-  under cleanup for an hour, so an object the cluster creates late is still removed. A viewer
-  published before bioAF recorded viewer clusters has no recorded cluster: Unpublish leaves it for an
-  operator instead of removing it.
+  under cleanup for an hour, also when the server stopped during its creation, so an object the
+  cluster creates late is still removed; on AWS, a compute teardown waits until then.
+- Unpublish a viewer published before this release once bioAF has confirmed on the current cluster
+  that it is that publication's viewer; one whose ownership is unclear is left for an operator.
 - Download the exact published dataset version into each viewer. **AWS installations: run the
   installer's IAM reconciliation before upgrading**, which adds `s3:GetObjectVersion` to the viewer's
   read-only policy.
