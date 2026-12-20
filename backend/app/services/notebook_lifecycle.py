@@ -441,6 +441,8 @@ class Ownership:
     identity: tuple[str | None, str | None, str | None] | None = None
     token: str | None = None
     work_remains: bool = False
+    # A write made without a claim: never while another worker holds an unexpired claim.
+    no_active_claim: bool = False
 
     @classmethod
     def of(
@@ -454,8 +456,21 @@ class Ownership:
     @classmethod
     def unclaimed(cls, ns, *, statuses: tuple[str, ...] | None) -> "Ownership":
         """The rule for a cleanup write made without a claim (a verification outcome, an adoption not verifiable
-        now, a launch or adoption outcome): the same reference and status, not blocked, work still remaining."""
-        return cls.of(ns, statuses=statuses, work_remains=True)
+        now, a launch or adoption outcome): the same reference and status, not blocked, work still remaining,
+        the identity it observed (cluster instance, Pod and Service UIDs as read from ``ns``: an identity the
+        upgrade step or an adoption recorded meanwhile makes the observation stale) and no worker holding an
+        unexpired claim (its own outcome is the one recorded)."""
+        lifecycle = (ns.provider_metadata or {}).get("lifecycle") or {}
+        identity = (lifecycle.get("cluster_instance"), lifecycle.get("pod_uid"), lifecycle.get("service_uid"))
+        return cls(
+            ns.id,
+            ns.organization_id,
+            ns.compute_job_ref,
+            statuses,
+            identity,
+            work_remains=True,
+            no_active_claim=True,
+        )
 
     def claimed(self, token: str) -> "Ownership":
         from dataclasses import replace
@@ -494,6 +509,12 @@ class Ownership:
             conditions.append("provider_metadata #>> '{lifecycle,save_claim,token}' = :own_token")
             conditions.append("provider_metadata #>> '{lifecycle,save_claim,at}' >= :own_cutoff")
             params.update(own_token=self.token, own_cutoff=claim_cutoff(now, margin=margin))
+        if self.no_active_claim:
+            conditions.append(
+                "(provider_metadata #>> '{lifecycle,save_claim,at}' IS NULL "
+                "OR provider_metadata #>> '{lifecycle,save_claim,at}' < :own_claim_cutoff)"
+            )
+            params["own_claim_cutoff"] = claim_cutoff(now, margin=False)
         if owes_none:
             conditions.append("provider_metadata #>> '{lifecycle,cleanup,save_outputs}' IS DISTINCT FROM 'true'")
         return "(" + " AND ".join(conditions) + ")"

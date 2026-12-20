@@ -2075,3 +2075,34 @@ async def test_an_explicit_stop_retries_the_block_it_found_and_recovery_never_do
         await db.commit()
     assert calls == [False]
     assert (await _lifecycle_of(factory, ns.id))["cleanup"]["state"] == "complete"
+
+
+# -- review of 3d73e336 (finding 6): an unclaimed write respects an active claim ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_unclaimed_verification_outcome_never_overwrites_a_session_another_worker_holds(
+    session, admin_user, factory, working_bucket, monkeypatch
+):
+    """Another worker holds an unexpired claim (it is saving); a verification that cannot confirm the cluster now
+    writes nothing over it: the holder's outcome is the one recorded."""
+    from app.models.notebook_session import NotebookSession
+    from app.services import notebook_lifecycle
+    from app.services.notebook_service import NotebookService
+    from tests.test_notebook_lifecycle_state import _seed
+
+    ns = await _seed(session, admin_user, status="stopped")
+    await _set_row(
+        factory, ns.id, lifecycle={"cleanup": {"state": "pending", "save_outputs": True, "detail": "saving"}}
+    )
+    await _set_claim(factory, ns.id, token="holder", at=_ago(1), obligation=True, kind="save")
+
+    async def deferred(adapter, row, **kw):
+        return notebook_lifecycle.Verdict("deferred", cleanup={"state": "pending", "detail": "cluster unconfirmed"})
+
+    monkeypatch.setattr(notebook_lifecycle, "verify_workload", deferred)
+    async with factory() as db:
+        row = await db.get(NotebookSession, ns.id)
+        await NotebookService.terminate_and_save_outputs(db, row, adapter=_stub_adapter())
+        await db.commit()
+    assert (await _lifecycle_of(factory, ns.id))["cleanup"]["detail"] == "saving"

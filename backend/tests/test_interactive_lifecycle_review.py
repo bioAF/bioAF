@@ -1610,3 +1610,55 @@ async def test_the_upgrade_step_selects_a_finished_record_whose_save_is_still_ow
         report = await bind_records_at_upgrade(db, adapter, apply=False)
     assert [f.session_id for f in report] == [owed.id]
     assert "cluster_instance" not in (await _row(factory, settled.id)).provider_metadata["lifecycle"]
+
+
+# -- review of 3d73e336 (finding 6): an unclaimed write checks the identity it observed --------------------
+
+
+async def test_a_stale_worker_never_blocks_a_record_the_upgrade_step_bound_meanwhile(
+    session, admin_user, db_engine, monkeypatch, mode_adapter_factory, working_bucket
+):
+    """A worker read the stopped, unbound record (no identity: it would block it for the upgrade step); the
+    step binds it; the worker's delayed verdict is refused (the identity it observed changed). Recovery then
+    saves the owed work before releasing, and a later upgrade run changes nothing."""
+    from datetime import timedelta
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.services import notebook_service as svc_module
+    from app.services.notebook_lifecycle import bind_records_at_upgrade
+    from app.services.notebook_service import NotebookService
+    from tests.support.notebook_k8s_fakes import notebook_pod, notebook_service
+    from tests.test_notebook_lifecycle_state import T0, _k8s, _pass, _row, _seed
+    from tests.test_notebook_terminate_safety import _storage
+
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    ns = await _seed(session, admin_user, status="running", unbound=True)
+    ns.gcs_home_prefix = f"s3://bioaf-working/notebooks/{ns.id}/"
+    await session.commit()
+    core = FakeCore(pods=[notebook_pod(ns.id, ns.user_id)], services=[notebook_service(ns.id)])
+    core.delete_is_immediate = True
+    adapter = _k8s(mode_adapter_factory, monkeypatch, core)
+    adapter._get_api_client_async = AsyncMock()
+    monkeypatch.setattr(svc_module, "get_notebook_adapter", lambda: adapter)
+    monkeypatch.setattr("app.adapters.registry.get_storage_adapter", lambda: _storage())
+    log = _exec_log(monkeypatch, core)
+    from app.services.notebook_lifecycle import request_stop
+
+    async with factory() as db:
+        row = await db.get(type(ns), ns.id)
+        assert await request_stop(db, row) == "stopped"
+    async with factory() as stale_db:
+        stale = await stale_db.get(type(ns), ns.id)  # read before the step: no identity
+        async with factory() as db:
+            await bind_records_at_upgrade(db, adapter, apply=True)
+        await NotebookService.terminate_and_save_outputs(stale_db, stale, adapter=adapter)
+        await stale_db.commit()
+    cleanup = (await _row(factory, ns.id)).provider_metadata["lifecycle"]["cleanup"]
+    assert cleanup["state"] != "blocked" and cleanup["save_outputs"] is True
+    await _pass(factory, adapter, monkeypatch, T0 + timedelta(minutes=5))
+    deletes = [i for i, line in enumerate(log) if line.startswith("delete")]
+    execs = [i for i, line in enumerate(log) if line.startswith("exec")]
+    assert execs and deletes and min(deletes) > max(execs), log
+    async with factory() as db:
+        assert [f.state for f in await bind_records_at_upgrade(db, adapter, apply=True)] == []
