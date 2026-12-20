@@ -157,11 +157,27 @@ status; its evidence is kept as `lifecycle.launch_conflict` for an operator and 
 headless save, a status read decides: the notebook started or its Pod is confirmed gone (the save or the loss is
 recorded), still starting (recovery waits until the run deadline, then its bounded save attempts decide), or
 unverifiable (a failed read, or a Pod not provably the run's: recovery waits, and past the run deadline the run is
-left for an operator with its save owed). A wait never spends a save attempt, and neither does an ownership read
-the provider could not make (`ownership_unverified`), whether at the first check or right before any command: the
-attempts already counted are kept, and only a real save failure adds one. A launch result's input provenance
-follows the same decision: a compatible result naming the created Pod links the session's inputs (retried until
-linked), a conflicting one never does. An
+left for an operator with its save owed). The provider reports what each termination found about the owed save
+(`save_outcome`) and never raises for it; one application rule decides the consequences:
+
+| Outcome | Meaning | Save attempts |
+| --- | --- | --- |
+| `client_unavailable` | No verified client for the recorded cluster (a refresh that failed or timed out, a client on another cluster, no recorded cluster); nothing ran | Kept |
+| `ownership_unverified` | The Pod's ownership could not be read, at the first check or before a command | Kept |
+| `pod_replaced` | The Pod under the name is not the session's (its release is blocked) | Kept |
+| `save_failed` | A save step ran and failed, or there is no working bucket | One added |
+| `save_unknown` | A save step ran and its result could not be read, its files could not be recorded, or the call failed | One added |
+| `confirmed` | Every save step succeeded and was recorded; a release that failed afterwards is retried with no save owed | Not owed |
+| `pod_gone` | The Pod was gone before its owed save (`work_lost`) | Not owed |
+
+A wait never spends a save attempt either. A headless run is left for an operator after five attempts; a cluster
+outage therefore never blocks recovery, and the save runs once connectivity returns. A launch result is decided
+atomically: the session row is locked before its compatibility is read and stays locked until the result's
+identity, input provenance and status change are committed, so another worker's change waits for it. Its input
+provenance follows that decision: a compatible result naming the created Pod links the session's inputs (retried
+until linked), a conflicting one never does. Every caller then works from the stored session (a conflicting
+result included), so what it returns, audits and decides from (the validation driver's Level-2 fallback) is what
+is stored. An
 adoption inside the launch window records them with the Pod's, and the upgrade step binds them once. Each Secret
 is deleted only under its recorded UID, or as owned by nothing but the recorded Pod; one carrying the session's
 labels with neither is `unrecorded` (never deleted; inside the launch window it is adopted, afterwards it is left

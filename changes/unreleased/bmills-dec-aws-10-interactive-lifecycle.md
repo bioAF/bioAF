@@ -110,6 +110,12 @@
   save failures.
 - Record a notebook's input files only from a launch answer that matches the session, including a late
   partial answer.
+- Never use up a notebook's save attempts while bioAF cannot reach or confirm the session's cluster; the save
+  runs once the cluster is reachable again, and only saves that actually ran and failed count.
+- Never record a notebook's input files for a launch answer when another worker changed the session while that
+  answer was being applied.
+- Report and audit a background notebook run's real state when its launch answer is ignored, so a validation
+  study falls back to Level 2 at once when the run had already failed.
 - Stop a notebook cleanup that started before a late launch reported one of the session's Secrets, so a
   Secret that replaced the session's is never deleted.
 - Record the Secrets a notebook or headless launch created even when a later launch step fails, or when
