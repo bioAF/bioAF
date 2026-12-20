@@ -566,12 +566,20 @@ def _late_create_open(record: CellxgeneViewerWorkload, now: datetime) -> bool:
 
 
 def _record_release(record: CellxgeneViewerWorkload, release: ViewerRelease, now: datetime | None = None) -> None:
-    """The one interpretation of a viewer release: released only when everything is gone and no create whose
-    outcome was unknown can still land (``late_create_until``); a namesake or an unverifiable cluster is
-    retained for an operator; a release that keeps failing is retained after ``MAX_RELEASE_ATTEMPTS``."""
+    """The one interpretation of a viewer release, each resource's obligation on its own: released only when
+    everything is gone and no create whose outcome was unknown can still land (``late_create_until``); while any
+    resource can still be released (a failed read or delete, a deletion not yet confirmed) the cleanup stays open
+    and is retried, whatever permanent conflict another resource has; once only permanent conflicts remain (a
+    namesake, a replacement, an object never identified as its own, a replaced cluster) the record is retained for
+    an operator; a release that keeps failing is retained after ``MAX_RELEASE_ATTEMPTS``."""
     now = now or _now()
     record.observation = {**(record.observation or {}), "release": release.summary()}
-    if (release.complete or (release.unrecorded and not release.blocked)) and _late_create_open(record, now):
+    if (
+        _late_create_open(record, now)
+        and not release.retryable
+        and not release.blocked
+        and (release.complete or release.unrecorded)
+    ):
         # Absent so far, or something of it not yet identified: a late create may still land, and is identified and
         # released then (bounded by the window).
         return
@@ -579,12 +587,12 @@ def _record_release(record: CellxgeneViewerWorkload, release: ViewerRelease, now
     if release.complete:
         record.state = "released"
         record.released_at = _now()
-    elif release.blocked or release.unrecorded:
-        # A namesake, a replacement, an object under its names never identified as its own, or a replaced
-        # cluster: never deleted automatically; an operator reviews it.
-        # A namesake or a replaced cluster: never deleted automatically; an operator reviews it.
-        record.state = "retained"
-    elif record.attempts >= MAX_RELEASE_ATTEMPTS:
+    elif release.retryable:
+        # Something of it is still owed: retried (a conflict on another resource never abandons it).
+        if record.attempts >= MAX_RELEASE_ATTEMPTS:
+            record.state = "retained"
+    else:
+        # Only permanent conflicts remain, everything else confirmed gone: never deleted automatically.
         record.state = "retained"
 
 
@@ -605,34 +613,9 @@ class ViewerIdentity:
 _IDENTITY_COLUMNS = ("cluster_instance", "deployment_uid", "service_uid", "key_secret_uid")
 
 
-async def _record_identity(db: AsyncSession, record: CellxgeneViewerWorkload, **found: str | None) -> None:
-    """The one durable ownership decision per resource: each found value is recorded only where none is recorded
-    at that moment (one conditional statement, ``COALESCE``: concurrent workers never overwrite one another), then
-    the record is read again and the winning identity is the one every later delete uses. Committed before
-    anything acts on it."""
-    from sqlalchemy import func, update
-
-    values = {k: v for k, v in found.items() if v}
-    unknown = set(values) - set(_IDENTITY_COLUMNS)
-    if unknown:
-        raise ValueError(f"not identity columns: {sorted(unknown)}")
-    if values:
-        await db.execute(
-            update(CellxgeneViewerWorkload)
-            .where(CellxgeneViewerWorkload.id == record.id)
-            .values(
-                {
-                    **{
-                        getattr(CellxgeneViewerWorkload, k): func.coalesce(getattr(CellxgeneViewerWorkload, k), v)
-                        for k, v in values.items()
-                    },
-                    CellxgeneViewerWorkload.updated_at: _now(),
-                }
-            )
-            .execution_options(synchronize_session=False)
-        )
-        await db.commit()
-    await db.refresh(record)
+async def _lock(db: AsyncSession, record: CellxgeneViewerWorkload) -> None:
+    """Re-read ``record`` under its row lock (held until the caller's transaction ends): what is stored now."""
+    await db.refresh(record, with_for_update=True)
 
 
 async def _legacy_refusal(db: AsyncSession, publication_id: int, organization_id: int | None) -> str | None:
@@ -676,17 +659,43 @@ def _discovery_open(record: CellxgeneViewerWorkload, now: datetime) -> bool:
     return legacy_unbound or _late_create_open(record, now)
 
 
-async def _discover_identity(db: AsyncSession, adapter, record: CellxgeneViewerWorkload) -> ViewerIdentity:
-    """Identify and record what of the viewer exists now, for an eligible record (``_discovery_open``), through the
-    provider's identity read (each resource under its own rule) and ``_record_identity``. A legacy viewer is bound
-    to the current cluster only on positive evidence (one of its objects, and ``_legacy_refusal`` finding nothing).
-    When the Deployment and the Service are both recorded every create has landed: the creation window closes."""
+def _still_eligible(record: CellxgeneViewerWorkload, *, legacy_unbound: bool, cluster: str, now: datetime) -> bool:
+    """Under the record's lock: is discovery still open exactly as it was when the cluster was read? A legacy
+    viewer must still be unbound; an attempt must still be inside its creation window on the same cluster. Anything
+    else (another worker bound it, closed its window, released it) means the read describes a superseded state."""
+    if record.state == "released":
+        return False
+    if legacy_unbound:
+        return record.attempt == LEGACY_ATTEMPT and not record.cluster_instance
+    return record.cluster_instance == cluster and _late_create_open(record, now)
+
+
+async def _discover_identity(
+    db: AsyncSession, adapter, record: CellxgeneViewerWorkload, *, cluster: str | None = None
+) -> ViewerIdentity:
+    """The one identity decision, for Unpublish, the scheduled pass and a compute teardown alike: for an eligible
+    record (``_discovery_open``), read each resource once through the provider (``read_viewer_identity``, each under
+    its own rule), then decide under the record's row lock, atomically: discovery must still be open exactly as it
+    was when the cluster was read (``_still_eligible``: a stale worker records nothing), and each found UID is
+    recorded only where none is (never overwritten). Committed, then the record is locked again and returned as
+    stored: the caller revalidates its own state and acts only under that winning identity (a record with nothing
+    to discover is re-read as committed, without taking its lock, so a release never holds it across cluster calls
+    it did not need it for).
+
+    Each resource on its own: one that could not be read is simply not recorded (its obligation stays open, and the
+    creation window is not closed while any read was unknown); the others are recorded. A legacy viewer is bound
+    (cluster and UIDs together, once) only on a complete read of its Deployment and Service, positive evidence (one
+    of them) and ``_legacy_refusal`` finding nothing. ``cluster``: the cluster a legacy viewer is sought on (a
+    teardown's target), else the adapter's current one."""
     now = _now()
-    missing = not (record.deployment_uid and record.service_uid and record.key_secret_uid)
-    if not missing or not _discovery_open(record, now):
+    if not _discovery_open(record, now):
+        await db.refresh(record)  # nothing to discover: the stored identity, as committed now, governs
         return ViewerIdentity("verified")
     legacy_unbound = record.attempt == LEGACY_ATTEMPT and not record.cluster_instance
-    cluster = record.cluster_instance or (await adapter.workload_cluster_instance() if legacy_unbound else None)
+    if legacy_unbound:
+        cluster = cluster or await adapter.workload_cluster_instance()
+    else:
+        cluster = record.cluster_instance
     if not cluster:
         return ViewerIdentity("uncertain", detail="the cluster cannot be confirmed")
     candidate = viewer_workload_for(record).model_copy(update={"cluster_instance": cluster, "strict": False})
@@ -696,27 +705,41 @@ async def _discover_identity(db: AsyncSession, adapter, record: CellxgeneViewerW
         return ViewerIdentity("uncertain", detail=f"its objects could not be read ({type(exc).__name__})")
     if read.cluster_instance != cluster:
         return ViewerIdentity("uncertain", detail="the read describes another cluster")
+
+    await _lock(db, record)
+    if not _still_eligible(record, legacy_unbound=legacy_unbound, cluster=cluster, now=now):
+        # Superseded while the cluster was read: nothing new is adopted; the stored identity governs.
+        return ViewerIdentity("verified")
     objects = {"deployment_uid": read.deployment, "service_uid": read.service, "key_secret_uid": read.key_secret}
-    if any(o.state == "unknown" for o in objects.values()):
-        return ViewerIdentity("uncertain", detail="some of its objects could not be read")
+    unknown = {k for k, o in objects.items() if o.state == "unknown"}
     found = {k: o.uid for k, o in objects.items() if o.state == "owned" and o.uid}
     if legacy_unbound:
+        if unknown & {"deployment_uid", "service_uid"}:
+            await db.commit()
+            return ViewerIdentity("uncertain", detail="its Deployment or Service could not be read")
         why = await _legacy_refusal(db, record.publication_id, record.organization_id)
         if why:
+            await db.commit()
             return ViewerIdentity("refused", detail=why)
         if not (found.get("deployment_uid") or found.get("service_uid")):
+            await db.commit()
             return ViewerIdentity("refused", detail="nothing of it was found on the current cluster")
         found["cluster_instance"] = cluster
-    await _record_identity(db, record, **found)
-    if record.deployment_uid and record.service_uid:
+    for column, value in found.items():
+        if getattr(record, column) is None:
+            setattr(record, column, value)
+    if record.deployment_uid and record.service_uid and not unknown:
         _close_creation_window(record)
-        await db.commit()
+    record.updated_at = now
+    await db.commit()
+    await _lock(db, record)
     return ViewerIdentity("verified")
 
 
 async def _verified_identity(db: AsyncSession, adapter, record: CellxgeneViewerWorkload) -> ViewerIdentity:
     """The identity a release acts under (Unpublish and the scheduled pass alike): discovery for an eligible
-    record, then the recorded identity, re-read, strict (each resource only under its recorded UID)."""
+    record, then the recorded identity, as stored under the record's lock, strict (each resource only under its
+    recorded UID)."""
     discovered = await _discover_identity(db, adapter, record)
     if discovered.kind != "verified":
         return discovered
@@ -731,11 +754,17 @@ def _close_creation_window(record: CellxgeneViewerWorkload) -> None:
         record.observation = {k: v for k, v in record.observation.items() if k != "late_create_until"}
 
 
-async def _release_verified(db: AsyncSession, adapter, record: CellxgeneViewerWorkload) -> ViewerRelease:
+async def _release_verified(
+    db: AsyncSession, adapter, record: CellxgeneViewerWorkload, *, expect: tuple[str, ...] | None = None
+) -> ViewerRelease | None:
     """Release ``record``'s viewer under its verified identity, each resource on its own (a foreign object is kept
     while the viewer's own are released); an uncertain identity reads as not released yet (retried), a refused one
-    as blocked (left for an operator). Nothing is deleted without its recorded UID."""
+    as blocked (left for an operator). Nothing is deleted without its recorded UID. ``expect``: the states the
+    caller decided from; when the record, revalidated after discovery, is no longer in one, nothing is released
+    (None)."""
     identity = await _verified_identity(db, adapter, record)
+    if expect is not None and record.state not in expect:
+        return None
     if identity.kind == "verified" and identity.workload is not None:
         return await adapter.release_viewer(identity.workload)
     logger.warning(
@@ -747,7 +776,9 @@ async def _release_verified(db: AsyncSession, adapter, record: CellxgeneViewerWo
 
 
 async def _settle_release(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, now: datetime) -> None:
-    release = await _release_verified(db, adapter, record)
+    release = await _release_verified(db, adapter, record, expect=("releasing",))
+    if release is None:
+        return  # settled or retained by another worker while its identity was recorded
     _record_release(record, release, now)
     if record.state == "released" and record.cleanup_cause == "unpublish":
         # Only an Unpublish still in progress becomes ``unpublished``; one that already read ``failed`` keeps that
@@ -762,10 +793,31 @@ async def _settle_release(db: AsyncSession, adapter, record: CellxgeneViewerWork
         )
 
 
+async def _fail_launch(db: AsyncSession, record: CellxgeneViewerWorkload, cause: str) -> None:
+    """A failed launch's cleanup, established only through its guarded transition (``publishing`` -> ``failed``).
+    When that does not apply, the publication's current state decides, never the stale observation: one already
+    failed is cleaned up for this cause; an Unpublish is an explicit cleanup request; a publication deleted with its
+    File is retained for operators; anything else (published by another worker) is left as it is."""
+    if await _transition(db, record.publication_id, record.organization_id, ("publishing",), status="failed"):
+        record.state, record.cleanup_cause = "releasing", cause
+        return
+    pub = await db.get(CellxgenePublication, record.publication_id, populate_existing=True)
+    if pub is None or pub.organization_id != record.organization_id:
+        record.state = "retained"
+    elif pub.status == "failed":
+        record.state, record.cleanup_cause = "releasing", cause
+    elif pub.status in ("unpublishing", "unpublished"):
+        record.state, record.cleanup_cause = "releasing", "unpublish"
+
+
 async def _observe(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, now: datetime) -> None:
     # A lost create reply or a worker that died: what exists is identified and recorded first (the one discovery),
-    # then observed under the recorded identity.
+    # then observed under the recorded identity. Recording commits, so the record is revalidated (locked again)
+    # first: one another worker retained, released or moved on meanwhile (a File deletion) is left as it is.
+    observed_state = record.state
     await _discover_identity(db, adapter, record)
+    if record.state != observed_state or record.state not in ("creating", "observing"):
+        return
     observation = await adapter.observe_viewer(viewer_workload_for(record))
     window = (record.observation or {}).get("late_create_until")
     record.observation = observation.model_dump(exclude_none=True)
@@ -786,17 +838,13 @@ async def _observe(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, n
             # No evidence of the File's object right now: not published yet; the deadline still bounds it.
             if record.startup_deadline is None or now < record.startup_deadline + ADDRESS_BUDGET:
                 return
-            await _transition(db, record.publication_id, record.organization_id, ("publishing",), status="failed")
-            record.state = "releasing"
-            record.cleanup_cause = "failed_launch"
+            await _fail_launch(db, record, "failed_launch")
             return
         if current != record.dataset_version:
             # The viewer staged whatever the object held when it started; if the File's object was
             # replaced since publish, those may not be the selected bytes. Fail and release.
             logger.error("cellxgene publication %s: its dataset changed while publishing", record.publication_id)
-            await _transition(db, record.publication_id, record.organization_id, ("publishing",), status="failed")
-            record.state = "releasing"
-            record.cleanup_cause = "dataset_replaced"
+            await _fail_launch(db, record, "dataset_replaced")
             return
         record.accessible = observation.address is not None
         url = f"http://{observation.address}:5005" if observation.address else None
@@ -837,9 +885,7 @@ async def _observe(db: AsyncSession, adapter, record: CellxgeneViewerWorkload, n
             record.publication_id,
             observation.failure,
         )
-        await _transition(db, record.publication_id, record.organization_id, ("publishing",), status="failed")
-        record.state = "releasing"
-        record.cleanup_cause = "failed_launch"
+        await _fail_launch(db, record, "failed_launch")
 
 
 async def _current_dataset_version(db: AsyncSession, record: CellxgeneViewerWorkload) -> str | None:
@@ -982,14 +1028,14 @@ async def release_viewer_listeners(
             return len(released)
         for found in services:
             async with factory() as db:
-                record, workload, why = await _teardown_identity(db, found, current_instance)
+                record, workload, why = await _teardown_identity(db, adapter, found, current_instance)
                 if workload is None:
                     raise ViewerListenerCleanupIncomplete(
                         f"The load balancer Service {found.name} in the viewer namespace could not be verified as "
                         f"bioAF's ({why}), so the cluster was not destroyed. See docs/operations/cellxgene-viewers.md."
                     )
                 outcome = await adapter.release_viewer(workload, service_only=True)
-                if outcome.service.state == "blocked":
+                if outcome.service.state in ("blocked", "unrecorded"):
                     raise ViewerListenerCleanupIncomplete(
                         f"The load balancer Service {found.name} does not carry its viewer's identity, so the "
                         "cluster was not destroyed. See docs/operations/cellxgene-viewers.md."
@@ -1012,69 +1058,63 @@ async def release_viewer_listeners(
         await asyncio.sleep(poll_seconds)
 
 
-async def _teardown_identity(db: AsyncSession, found, current_instance: str | None):
-    """(record, workload, why not): the verified identity a teardown may release ``found`` under, recorded through
-    ``_record_identity`` (the one durable ownership decision) before anything is deleted. ``found`` is the provider's
-    normalized inventory entry (``selects_viewer``: the provider's own Service rule)."""
+async def _teardown_identity(db: AsyncSession, adapter, found, current_instance: str | None):
+    """(record, workload, why not): the verified identity a teardown may release ``found`` under. ``found`` is the
+    provider's normalized inventory entry (``selects_viewer``: the provider's own Service rule). The identity is the
+    one decision every release uses (``_discover_identity``: eligibility and recording, atomic under the record's
+    lock), and ``found`` must be exactly the Service recorded on the cluster to be destroyed: a record already bound
+    (a legacy viewer is discovered once) never adopts a Service that appeared later."""
     if found.publication_id is None or not found.selects_viewer:
         return None, None, "no publication label, or a selector other than its own viewer"
     if found.name != f"cellxgene-{found.publication_id}":
         return None, None, "its name is not its viewer's canonical Service name"
-    record = await _record_for(db, found)
+    if current_instance is None:
+        return None, None, "the current cluster instance cannot be confirmed"
     if found.attempt is not None:
+        record = await _record_for(db, found)
         if record is None:
             return None, None, "no recorded attempt matches its labels"
-        # Complete evidence only: the recorded cluster instance and Service UID, both present and both
-        # matching. A record missing either (its create reply was lost) is left to an operator.
-        if not record.cluster_instance:
-            return record, None, "its record has no cluster instance"
-        if not record.service_uid:
-            return record, None, "its record has no Service UID"
-        if current_instance is None:
-            return record, None, "the current cluster instance cannot be confirmed"
-        if record.cluster_instance != current_instance:
-            return record, None, "its record is on another cluster instance"
-        if found.uid != record.service_uid:
-            return record, None, "its UID is not the recorded one (a replacement)"
-        # The recorded identity, unchanged: the adapter rechecks the cluster instance and the UID.
-        return record, viewer_workload_for(record), None
-    # From before attempts were recorded: the one legacy evidence rule (``_legacy_refusal``).
-    why = await _legacy_refusal(db, found.publication_id, found.organization_id)
-    if why:
-        return None, None, why
-    legacy = (
-        await db.execute(
-            select(CellxgeneViewerWorkload).where(
-                CellxgeneViewerWorkload.publication_id == found.publication_id,
-                CellxgeneViewerWorkload.attempt == LEGACY_ATTEMPT,
+    else:
+        # From before attempts were recorded: the one legacy evidence rule (``_legacy_refusal``), then its record
+        # (one is created, committed, when none exists, so the decision below is made under its lock).
+        why = await _legacy_refusal(db, found.publication_id, found.organization_id)
+        if why:
+            return None, None, why
+        record = (
+            await db.execute(
+                select(CellxgeneViewerWorkload).where(
+                    CellxgeneViewerWorkload.publication_id == found.publication_id,
+                    CellxgeneViewerWorkload.attempt == LEGACY_ATTEMPT,
+                )
             )
-        )
-    ).scalar_one_or_none()
-    if legacy is not None and legacy.service_uid and legacy.service_uid != found.uid:
-        return legacy, None, "its UID is not the one its legacy record holds (a replacement)"
-    if current_instance is None:
-        return legacy, None, "the current cluster instance cannot be confirmed"
-    if legacy is not None and legacy.cluster_instance and legacy.cluster_instance != current_instance:
-        return legacy, None, "its legacy record is on another cluster instance"
-    if legacy is None:
-        org = await _legacy_vouching_organization(db, found.publication_id)
-        legacy = CellxgeneViewerWorkload(
-            organization_id=org,
-            publication_id=found.publication_id,
-            attempt=LEGACY_ATTEMPT,
-            namespace="bioaf-cellxgene",
-            deployment_name=f"cellxgene-{found.publication_id}",
-            service_name=found.name,
-            state="retained",
-            observation={"recorded_by": "compute teardown"},
-        )
-        db.add(legacy)
-        await db.flush()
-    # Recorded (committed) before anything is deleted; the winning identity is the one used.
-    await _record_identity(db, legacy, service_uid=found.uid, cluster_instance=current_instance)
-    if legacy.service_uid != found.uid or legacy.cluster_instance != current_instance:
-        return legacy, None, "another worker recorded a different identity for it"
-    return legacy, viewer_workload_for(legacy), None
+        ).scalar_one_or_none()
+        if record is None:
+            record = CellxgeneViewerWorkload(
+                organization_id=await _legacy_vouching_organization(db, found.publication_id),
+                publication_id=found.publication_id,
+                attempt=LEGACY_ATTEMPT,
+                namespace="bioaf-cellxgene",
+                deployment_name=f"cellxgene-{found.publication_id}",
+                service_name=found.name,
+                state="retained",
+                observation={"recorded_by": "compute teardown"},
+            )
+            db.add(record)
+            await db.commit()
+    identity = await _discover_identity(db, adapter, record, cluster=current_instance)
+    if identity.kind != "verified":
+        return record, None, identity.detail
+    # Complete evidence only: the recorded cluster instance and Service UID, both present and both matching.
+    if not record.cluster_instance:
+        return record, None, "its record has no cluster instance"
+    if record.cluster_instance != current_instance:
+        return record, None, "its record is on another cluster instance"
+    if not record.service_uid:
+        return record, None, "its record has no Service UID (it was never identified as this viewer's)"
+    if found.uid != record.service_uid:
+        return record, None, "its UID is not the recorded one (a replacement)"
+    # The recorded identity, unchanged: the adapter rechecks the cluster instance and the UID.
+    return record, viewer_workload_for(record), None
 
 
 async def _record_for(db: AsyncSession, found) -> CellxgeneViewerWorkload | None:

@@ -68,7 +68,20 @@ class FakeCluster:
 
         self.expected.append(expected_instance)
         services = self.listings.pop(0) if self.listings else []
+        self.current = services
         return ViewerInventory(cluster_instance=self.listed_on or self.instance, services=services)
+
+    async def read_viewer_identity(self, workload):
+        """Identity discovery on the requested cluster: the listed Service under the viewer's name is its own (as
+        the provider's Service rule would find it); no Deployment or key Secret is left there."""
+        from app.adapters.models import ViewerIdentityRead, ViewerObjectRead
+
+        found = next((s for s in getattr(self, "current", []) if s.name == workload.service_name), None)
+        service = ViewerObjectRead(state="owned", uid=found.uid) if found else ViewerObjectRead(state="absent")
+        absent = ViewerObjectRead(state="absent")
+        return ViewerIdentityRead(
+            cluster_instance=workload.cluster_instance, deployment=absent, service=service, key_secret=absent
+        )
 
     async def release_viewer(self, workload, *, service_only=False):
         assert service_only is True  # the Deployment is left to the cluster's destruction
@@ -468,6 +481,17 @@ class _AwsModel:
                 self.sgs.discard(svc["sg"])
                 self.deleting.discard(name)
         return [_svc(s["pub"], uid=f"svc-{s['pub']}") for s in self.services.values()]
+
+    async def read_viewer_identity(self, workload):
+        """Identity discovery: the listed Service under the viewer's name is its own."""
+        from app.adapters.models import ViewerIdentityRead, ViewerObjectRead
+
+        found = self.services.get(workload.service_name)
+        absent = ViewerObjectRead(state="absent")
+        service = ViewerObjectRead(state="owned", uid=f"svc-{found['pub']}") if found else absent
+        return ViewerIdentityRead(
+            cluster_instance=workload.cluster_instance, deployment=absent, service=service, key_secret=absent
+        )
 
     async def release_viewer(self, workload, *, service_only=False):
         self.deleting.add(workload.service_name)

@@ -53,11 +53,9 @@ class Cluster:
         self.apps.delete_namespaced_deployment.side_effect = self._delete("deployment")
         self.core.delete_namespaced_service.side_effect = self._delete("service")
         self.core.list_namespaced_pod.side_effect = self._pods
-        # No key Secret yet (a Secret read otherwise answers another application's object).
-        from kubernetes.client.rest import ApiException
-
-        self.core.read_namespaced_secret.side_effect = ApiException(status=404)
         self.apps.list_namespaced_replica_set.side_effect = self._sets
+        # Key Secrets stored, answered (a create returns the object with its UID), attached and deleted for real.
+        _secrets_returned(self)
 
     def _sets(self, namespace, label_selector):
         name = label_selector.removeprefix("app=")
@@ -821,3 +819,346 @@ async def test_a_service_is_deleted_only_under_its_persisted_identity_and_never_
     cluster.objects[("service", name)] = replacement
     await _pass(world, cluster, minutes=2)
     assert cluster.objects[("service", name)].metadata.uid == "replacement"
+
+
+# -- review of 28e1ebe2: one atomic identity decision, revalidated lifecycle, per-resource obligations -------
+
+
+async def _legacy_record_unbound(session, world, cluster):
+    """A legacy publication whose first Unpublish could not read the cluster: its record exists, unbound."""
+    pub_id = await _legacy_publication(session, world)
+    adapter = _adapter(cluster)
+    adapter.read_viewer_identity = AsyncMock(side_effect=TimeoutError("the identity read timed out"))
+    with patch.object(svc, "get_cellxgene_adapter", return_value=adapter):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    [record] = await _records(world)
+    assert record.state == "releasing" and record.cluster_instance is None
+    return pub_id, record
+
+
+def _legacy_labels(pub_id):
+    return {"bioaf.io/managed": "true", "bioaf.io/publication": str(pub_id)}
+
+
+@pytest.mark.asyncio
+async def test_a_stale_worker_never_adopts_an_object_after_another_worker_bound_and_released_the_legacy_viewer(
+    session, world
+):
+    """Finding 1: only the legacy Service existed. A slower worker read the unbound record; another worker then
+    bound it (Service only) and released it, and a Deployment later took the name. The slower worker's adoption is
+    decided under the record's lock against what it read: the record is bound, so nothing is adopted or deleted."""
+    from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
+    from kubernetes.client import V1Deployment, V1DeploymentStatus, V1ObjectMeta
+
+    cluster = Cluster()
+    _list_services(cluster)
+    pub_id, record = await _legacy_record_unbound(session, world, cluster)
+    _legacy_objects(cluster, pub_id, deployment=False)
+    async with world["factory"]() as slow:
+        stale = await slow.get(CellxgeneViewerWorkload, record.id)
+        await slow.commit()
+        await _pass(world, cluster, minutes=0)
+        [bound] = await _records(world)
+        assert bound.state == "released" and bound.cluster_instance and bound.deployment_uid is None
+        name = f"cellxgene-{pub_id}"
+        cluster.objects[("deployment", name)] = V1Deployment(
+            metadata=V1ObjectMeta(name=name, uid="later", labels=_legacy_labels(pub_id)),
+            status=V1DeploymentStatus(ready_replicas=1),
+        )
+        await svc._release_verified(slow, _adapter(cluster), stale)
+        await slow.commit()
+    assert cluster.objects[("deployment", name)].metadata.uid == "later"
+    [record] = await _records(world)
+    assert record.deployment_uid is None
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_never_adopts_a_service_for_an_already_bound_legacy_record(session, world):
+    """Finding 1: the legacy viewer had only a Deployment; Unpublish bound and released it (no Service UID). A
+    Service that later appears with the legacy labels is not the record's: the teardown refuses it (nothing is
+    destroyed) and never deletes it."""
+    from app.adapters.kubernetes.connection import GkeConnection
+    from kubernetes.client import V1ObjectMeta, V1Service, V1ServiceSpec
+
+    cluster = Cluster()
+    _list_services(cluster)
+    pub_id = await _legacy_publication(session, world)
+    _legacy_objects(cluster, pub_id, service=False)
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    [record] = await _records(world)
+    assert record.state == "released" and record.service_uid is None
+    name = f"cellxgene-{pub_id}"
+    cluster.objects[("service", name)] = V1Service(
+        metadata=V1ObjectMeta(name=name, uid="replacement", labels=_legacy_labels(pub_id)),
+        spec=V1ServiceSpec(selector={"app": name}, type="LoadBalancer"),
+    )
+    target = GkeConnection.instance_of("https://viewer-cluster", "Y2E=")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        with pytest.raises(svc.ViewerListenerCleanupIncomplete):
+            await svc.release_viewer_listeners(
+                world["factory"], target_instance=target, deadline_seconds=30, poll_seconds=0
+            )
+        await svc.reopen_viewer_creation(world["factory"])
+    assert cluster.objects[("service", name)].metadata.uid == "replacement"
+    [record] = await _records(world)
+    assert record.service_uid is None
+
+
+async def _creator_died_after_deploy(session, world, cluster):
+    """Both creates landed, then the worker died before recording them (UIDs unrecorded, creation window open)."""
+    adapter = _adapter(cluster)
+    real_deploy = adapter.deploy
+
+    async def deploy_then_die(*a, **kw):
+        await real_deploy(*a, **kw)
+        raise _CreatorDied()
+
+    adapter.deploy = deploy_then_die
+    with patch.object(svc, "get_cellxgene_adapter", return_value=adapter):
+        with pytest.raises(_CreatorDied):
+            await CellxgeneService.publish_dataset(session, world["org"], world["user"], world["file"], None, "DS")
+    await session.rollback()
+    [record] = await _records(world)
+    assert record.state == "creating" and record.deployment_uid is None
+    return record
+
+
+@pytest.mark.asyncio
+async def test_a_file_deleted_while_identity_is_recorded_keeps_its_healthy_viewer(session, world):
+    """Finding 2: recording the identity commits, which releases the reconciliation's lock. A File deletion then
+    retains the healthy viewer; the delayed observation must not turn that into a failed-launch cleanup, and the
+    next pass must not delete it."""
+    import asyncio
+
+    from sqlalchemy import delete, update
+
+    cluster = Cluster()
+    record = await _creator_died_after_deploy(session, world, cluster)
+    pub_id = record.publication_id
+
+    async def delete_the_file():
+        async with world["factory"]() as db:
+            await svc.retain_viewers_of_deleted_file(db, world["file"], world["org"])
+            await db.execute(delete(CellxgenePublication).where(CellxgenePublication.file_id == world["file"]))
+            await db.execute(update(File).where(File.id == world["file"]).values(deleted_at=datetime.now(timezone.utc)))
+            await db.commit()
+
+    adapter = _adapter(cluster)
+    real_observe = adapter.observe_viewer
+    deletion: list = []
+
+    async def observe_while_the_file_is_deleted(workload):
+        task = asyncio.ensure_future(delete_the_file())
+        deletion.append(task)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=1)
+        except asyncio.TimeoutError:
+            pass  # it waits for the reconciliation's lock: applied after this pass commits
+        return await real_observe(workload)
+
+    adapter.observe_viewer = observe_while_the_file_is_deleted
+    with patch.object(svc, "get_cellxgene_adapter", return_value=adapter):
+        await CellxgeneService.reconcile_viewers(
+            world["factory"], now=datetime.now(timezone.utc) + timedelta(minutes=10)
+        )
+    await deletion[0]
+    [record] = await _records(world)
+    assert record.state == "retained" and record.publication_deleted_at is not None
+    await _pass(world, cluster, minutes=20)
+    assert ("deployment", f"cellxgene-{pub_id}") in cluster.objects
+    assert ("service", f"cellxgene-{pub_id}") in cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_a_failed_launch_cleanup_is_set_only_when_its_guarded_transition_applies(session, world):
+    """Finding 2: the deadline passed without readiness, but the publication is no longer publishing (another
+    worker published it): the guarded transition does not apply, so no failed-launch cleanup is recorded and the
+    viewer is not deleted."""
+    from sqlalchemy import update
+
+    cluster = Cluster()
+    pub_id = await _publish(session, world, cluster)
+    cluster.core.list_namespaced_pod.side_effect = lambda namespace, label_selector: SimpleNamespace(items=[])
+    async with world["factory"]() as db:
+        await db.execute(
+            update(CellxgenePublication)
+            .where(CellxgenePublication.id == pub_id)
+            .values(status="published", access_url="http://203.0.113.7:5005")
+        )
+        await db.commit()
+    await _pass(world, cluster, minutes=10)
+    [record] = await _records(world)
+    assert record.state != "releasing" and record.cleanup_cause is None
+    await _pass(world, cluster, minutes=20)
+    assert ("deployment", f"cellxgene-{pub_id}") in cluster.objects
+    assert ("service", f"cellxgene-{pub_id}") in cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_key_secret_never_holds_back_a_verified_service_and_deployment(session, world):
+    """Finding 3: the attempt's identity was never recorded and its key Secret cannot be read. The Service and the
+    Deployment are verified and released on their own; the Secret's obligation stays open (retried)."""
+    cluster = Cluster()
+    record = await _creator_died_after_deploy(session, world, cluster)
+    cluster.core.read_namespaced_secret.side_effect = TimeoutError("the Secret read timed out")
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], record.publication_id, world["user"])
+        await session.commit()
+    await _pass(world, cluster, minutes=0)
+    assert not [k for k in cluster.objects if k[0] in ("service", "deployment")]
+    [record] = await _records(world)
+    assert record.state == "releasing" and record.deployment_uid and record.service_uid
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_deployment_never_abandons_retries_for_a_verified_service(session, world):
+    """Finding 3: the legacy Deployment is another organization's (a permanent conflict) and the verified Service's
+    delete fails once. The Service's obligation is kept and retried; only then is the record left for an
+    operator, with the foreign Deployment untouched."""
+    cluster = Cluster()
+    _list_services(cluster)
+    pub_id = await _legacy_publication(session, world)
+    _legacy_objects(cluster, pub_id)
+    name = f"cellxgene-{pub_id}"
+    dep = cluster.objects[("deployment", name)]
+    dep.metadata.labels = {**dep.metadata.labels, "bioaf.io/organization": "999999"}
+    real_delete = cluster.core.delete_namespaced_service.side_effect
+    deletes: list = []
+
+    def flaky_delete(name, namespace, body=None):
+        deletes.append(1)
+        if len(deletes) == 1:
+            raise TimeoutError("the delete timed out")
+        return real_delete(name, namespace, body)
+
+    cluster.core.delete_namespaced_service.side_effect = flaky_delete
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    [record] = await _records(world)
+    assert record.state == "releasing"
+    for minutes in (0, 10):
+        await _pass(world, cluster, minutes=minutes)
+    assert ("service", name) not in cluster.objects
+    assert cluster.objects[("deployment", name)].metadata.uid == "legacy-dep"
+    [record] = await _records(world)
+    assert record.state == "retained"
+
+
+def _secrets_returned(cluster):
+    """As the API server answers: a create returns the stored Secret (with its UID)."""
+    _store_secrets(cluster)
+    store = cluster.core.create_namespaced_secret.side_effect
+
+    def create(namespace, body):
+        store(namespace, body)
+        return cluster.secrets[body["metadata"]["name"]]
+
+    cluster.core.create_namespaced_secret.side_effect = create
+
+
+@pytest.mark.asyncio
+async def test_a_key_secret_whose_owner_could_not_be_attached_is_still_released_under_its_staged_identity(
+    session, world
+):
+    """Finding 4: a read right after staging times out and the owner attachment fails. The staged Secret's identity
+    comes from staging itself (the create's answer), is recorded with the attempt, and Unpublish releases it: no
+    credential-bearing Secret is left."""
+    if world["backend"] != "gke":
+        pytest.skip("only GKE key mode stages a key Secret")
+    cluster = Cluster()
+    _secrets_returned(cluster)
+    real_read = cluster.core.read_namespaced_secret.side_effect
+    reads: list = []
+
+    def flaky_read(name, namespace):
+        reads.append(1)
+        if len(reads) == 1:
+            raise TimeoutError("the Secret read timed out")
+        return real_read(name, namespace)
+
+    cluster.core.read_namespaced_secret.side_effect = flaky_read
+    cluster.core.patch_namespaced_secret.side_effect = TimeoutError("the owner patch timed out")
+    pub_id = await _publish(session, world, cluster)
+    assert cluster.secrets
+    [record] = await _records(world)
+    assert record.key_secret_uid == next(iter(cluster.secrets.values())).metadata.uid
+    with patch.object(svc, "get_cellxgene_adapter", return_value=_adapter(cluster)):
+        await CellxgeneService.unpublish_dataset(session, world["org"], pub_id, world["user"])
+        await session.commit()
+    await _pass(world, cluster, minutes=0)
+    assert not cluster.secrets
+
+
+@pytest.mark.asyncio
+async def test_a_key_secret_replaced_before_owner_attachment_never_receives_the_deployments_owner(session, world):
+    """Finding 4: the staged Secret is replaced (another UID, the same labels) before the Deployment's owner is
+    attached. The attachment is bound to the staged identity: the replacement never gets the owner reference."""
+    from kubernetes.client import V1ObjectMeta, V1Secret
+
+    if world["backend"] != "gke":
+        pytest.skip("only GKE key mode stages a key Secret")
+    cluster = Cluster()
+    _secrets_returned(cluster)
+    real_create = cluster.apps.create_namespaced_deployment.side_effect
+
+    def replace_then_create(namespace, body):
+        [(name, staged)] = cluster.secrets.items()
+        cluster.secrets[name] = V1Secret(
+            metadata=V1ObjectMeta(name=name, uid="replacement", labels=dict(staged.metadata.labels))
+        )
+        return real_create(namespace, body)
+
+    cluster.apps.create_namespaced_deployment.side_effect = replace_then_create
+    await _publish(session, world, cluster)
+    [replacement] = cluster.secrets.values()
+    assert replacement.metadata.uid == "replacement"
+    assert not replacement.metadata.owner_references
+
+
+@pytest.mark.parametrize("strict", [None, False], ids=["default", "explicitly label-only"])
+@pytest.mark.asyncio
+async def test_the_bal_release_never_deletes_by_labels_alone(session, world, strict):
+    """Finding 5: the provider's release, called directly with a verified cluster but no recorded UIDs, deletes
+    nothing (delete authority is the recorded identity, at the destructive boundary itself)."""
+    from app.adapters.cellxgene.kubernetes import viewer_workload
+
+    cluster = Cluster()
+    pub_id = await _publish(session, world, cluster)
+    [record] = await _records(world)
+    extra = {} if strict is None else {"strict": strict}
+    workload = viewer_workload(
+        pub_id,
+        attempt=record.attempt,
+        organization_id=world["org"],
+        cluster_instance=record.cluster_instance,
+        **extra,
+    )
+    before = set(cluster.objects)
+    release = await _adapter(cluster).release_viewer(workload)
+    assert set(cluster.objects) == before
+    assert not release.complete and release.unrecorded
+
+
+@pytest.mark.asyncio
+async def test_the_compatibility_teardown_reports_stopped_only_after_a_confirmed_release(session, world):
+    """Finding 5: the compatibility teardown, with a strict workload whose UIDs are not recorded, releases nothing;
+    it must not report STOPPED while both resources remain."""
+    from app.adapters.cellxgene.kubernetes import viewer_workload
+
+    cluster = Cluster()
+    pub_id = await _publish(session, world, cluster)
+    [record] = await _records(world)
+    workload = viewer_workload(
+        pub_id,
+        attempt=record.attempt,
+        organization_id=world["org"],
+        cluster_instance=record.cluster_instance,
+        strict=True,
+    )
+    with pytest.raises(RuntimeError):
+        await _adapter(cluster).teardown(pub_id, workload=workload)
+    assert ("deployment", f"cellxgene-{pub_id}") in cluster.objects
