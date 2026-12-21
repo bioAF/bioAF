@@ -110,8 +110,11 @@
   save failures.
 - Record a notebook's input files only from a launch answer that matches the session, including a late
   partial answer.
-- Never use up a notebook's save attempts while bioAF cannot reach or confirm the session's cluster; the save
-  runs once the cluster is reachable again, and only saves that actually ran and failed count.
+- Never use up a notebook's save attempts while bioAF cannot reach or confirm the session's cluster; within the
+  run deadline the save runs once the cluster is reachable again, and only saves that actually ran and failed
+  count.
+- Keep a background notebook run's count of failed saves when it is stopped for being idle, failed, deferred or
+  left for an operator, so it is never retried more than five times.
 - Never record a notebook's input files for a launch answer when another worker changed the session while that
   answer was being applied.
 - Report and audit a background notebook run's real state when its launch answer is ignored, so a validation

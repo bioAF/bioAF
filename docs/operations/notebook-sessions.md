@@ -170,8 +170,12 @@ left for an operator with its save owed). The provider reports what each termina
 | `confirmed` | Every save step succeeded and was recorded; a release that failed afterwards is retried with no save owed | Not owed |
 | `pod_gone` | The Pod was gone before its owed save (`work_lost`) | Not owed |
 
-A wait never spends a save attempt either. A headless run is left for an operator after five attempts; a cluster
-outage therefore never blocks recovery, and the save runs once connectivity returns. A launch result is decided
+A wait never spends a save attempt either, and the count belongs to the owed save: whichever operation writes the
+cleanup next (an idle stop, a failure, a deferral, a block), the count is kept until the save is confirmed or no
+longer owed. A headless run is left for an operator after five real save failures. An outage spends none of them:
+within the run deadline the save is retried and runs once connectivity returns. Past the run deadline a run whose
+state still cannot be verified is left for an operator (`blocked`, its save owed and its count kept), and stays
+blocked after connectivity returns until an operator acts. A launch result is decided
 atomically: the session row is locked before its compatibility is read and stays locked until the result's
 identity, input provenance and status change are committed, so another worker's change waits for it. Its input
 provenance follows that decision: a compatible result naming the created Pod links the session's inputs (retried
