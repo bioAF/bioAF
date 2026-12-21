@@ -3272,6 +3272,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_launch_result_atomicity.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_launch_scope.py": {
    "category": "real_commit",
    "evidence": [
@@ -5908,6 +5918,16 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_save_outcomes.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_schema_lock_budget.py": {
    "category": "schema",
