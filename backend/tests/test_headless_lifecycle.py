@@ -2302,7 +2302,7 @@ async def test_an_interrupted_save_of_a_run_that_then_failed_leaves_no_outstandi
 def _failing_once(monkeypatch):
     from app.services import notebook_lifecycle
 
-    real = getattr(notebook_lifecycle, "_insert_input_links", None)
+    real = notebook_lifecycle._insert_input_links
     calls: list = []
 
     async def insert(db, ns, wanted):

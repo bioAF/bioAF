@@ -240,6 +240,7 @@ async def test_a_verified_target_stages_from_its_current_settings_and_eks_never_
     from app.adapters.kubernetes.key_secret import staging_config
 
     current = await staging_config(_Connection("a", _cfg(KEY_V2)), _handle("a", _cfg(KEY_V1)), uses_key=True)
+    assert current is not None
     assert current["gcp_service_account_key"] == KEY_V2
     assert await staging_config(_Connection("a", _cfg(KEY_V2)), _handle("a", _cfg(KEY_V1)), uses_key=False) is None
 

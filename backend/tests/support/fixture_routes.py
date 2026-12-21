@@ -53,7 +53,9 @@ def _trial(filename: str) -> str | None:
 # the cluster configuration files, 2026-12-13; the cluster observation files, 2026-12-13; the pipeline
 # diagnostics files, 2026-12-14, parallel, shuffled, serial and two concurrent invocations; the step 10
 # notebook and cellxgene lifecycle files, 2026-12-17, likewise; the key-staging and idle-save files, which
-# took a second connection in the step 10 review rounds, 2026-12-19, parallel and serial).
+# took a second connection in the step 10 review rounds, 2026-12-19, parallel and serial; the step 10 save-outcome,
+# save-attempt history and launch-result atomicity files, 2026-12-20, parallel, shuffled, serial and two concurrent
+# invocations).
 # test_terraform_lock_providers.py is classified
 # single_connection but its recovery path opens its own sessions, so it takes committed reset.
 MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
@@ -237,6 +239,7 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_launch_outcome.py",
         "test_launch_ownership.py",
         "test_launch_partial_submission.py",
+        "test_launch_result_atomicity.py",
         "test_launch_scope.py",
         "test_legacy_null_timestamps_api.py",
         "test_legacy_nullable_readers.py",
@@ -366,6 +369,8 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_samples.py",
         "test_samplesheet_declared_launch.py",
         "test_samplesheet_mapping_api.py",
+        "test_save_attempt_history.py",
+        "test_save_outcomes.py",
         "test_scientific_image_pinning.py",
         "test_sdr_api.py",
         "test_search.py",

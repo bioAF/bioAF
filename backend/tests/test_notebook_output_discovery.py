@@ -231,4 +231,4 @@ async def test_outputs_with_the_same_basename_in_different_folders_register_once
             {"sid": cs.id},
         )
     ).fetchall()
-    assert [r[0] for r in rows] == sorted(o["gcs_uri"] for o in outputs)
+    assert [r[0] for r in rows] == sorted(str(o["gcs_uri"]) for o in outputs)

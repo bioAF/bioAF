@@ -1793,10 +1793,12 @@ async def test_an_inventory_observation_survives_a_later_failed_inventory_read(s
             return inventory.model_copy(update={"cluster_instance": "another"}) if len(calls) == 2 else inventory
 
         adapter.list_viewer_services = listing
-        cluster.core.list_namespaced_service.side_effect = lambda namespace, label_selector=None: (
-            calls.append(1),
-            _services(cluster),
-        )[1]
+
+        def list_services(namespace, label_selector=None):
+            calls.append(1)
+            return _services(cluster)
+
+        cluster.core.list_namespaced_service.side_effect = list_services
     with patch.object(svc, "get_cellxgene_adapter", return_value=adapter):
         try:
             await svc.release_viewer_listeners(

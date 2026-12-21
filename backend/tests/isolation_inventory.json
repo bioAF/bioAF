@@ -5919,6 +5919,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_save_attempt_history.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_save_outcomes.py": {
    "category": "real_commit",
    "evidence": [

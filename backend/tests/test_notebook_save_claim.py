@@ -304,6 +304,7 @@ async def test_a_manual_sync_that_lost_its_claim_records_no_success(session, adm
             await super().sync_session_storage(**kwargs)
             async with factory() as db:
                 row = await db.get(NotebookSession, ns.id)
+                assert row is not None and row.provider_metadata is not None
                 lifecycle = dict(row.provider_metadata["lifecycle"])
                 stale = (datetime.now(timezone.utc) - timedelta(minutes=46)).isoformat()
                 claim = dict(lifecycle["save_claim"])
@@ -336,6 +337,7 @@ async def test_a_manual_sync_read_before_a_change_runs_nothing(session, admin_us
         stale = await db.get(NotebookSession, ns.id)  # read while running
         async with factory() as other:
             row = await other.get(NotebookSession, ns.id)
+            assert row is not None and row.provider_metadata is not None
             if change == "stopped":
                 row.status = "stopped"
             else:

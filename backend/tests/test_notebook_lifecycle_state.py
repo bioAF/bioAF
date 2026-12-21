@@ -560,7 +560,7 @@ async def test_an_adopted_launch_links_its_intended_inputs_once(session, admin_u
     f = await _input_file(session, admin_user)
     adapter = _SeesSpec(factory, launch_error=RuntimeError("reply lost"))
     ns = await _launch_with_inputs(session, admin_user, adapter, monkeypatch, [f.id])
-    adapter.read_owned_identity = AsyncMock(
+    adapter.read_owned_identity = AsyncMock(  # type: ignore[method-assign,misc]
         return_value=OwnedIdentity(
             state="bound", cluster_instance=INSTANCE, pod_name=POD.format(ns.id), pod_uid="adopted-uid"
         )
