@@ -214,13 +214,15 @@ class SessionOutputService:
         file_ids = (
             (
                 await db.execute(
-                    select(File.id).where(
+                    select(File.id)
+                    .where(
                         File.organization_id == organization_id,
                         File.source_notebook_session_id == session_id,
                         File.deleted_at.is_(None),
                         File.storage_deleted.is_(False),
                         File.storage_uri.startswith(working_prefix),
                     )
+                    .order_by(File.id)
                 )
             )
             .scalars()

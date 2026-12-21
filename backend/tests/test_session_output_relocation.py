@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 
 from app.models.file import File
 from app.models.notebook_session import NotebookSession
@@ -160,6 +160,34 @@ async def test_a_failed_copy_leaves_that_output_readable_where_it_was(session, w
     assert by_name["one.csv"].pending_storage_cleanup is None
     assert by_name["two.csv"].storage_uri.startswith(f"gs://{RESULTS}/")
     assert files[0]["gcs_uri"] in store.objects
+
+
+async def test_outputs_move_in_file_order_whatever_order_postgres_reads_them(session, world):
+    # An updated row is rewritten later in the table; a sequential scan (the planner's choice on a
+    # larger table) then returns the first File last unless the read is ordered.
+    store = world["store"]
+    files = [_out(world, "outputs/one.csv", b"1"), _out(world, "outputs/two.csv", b"2")]
+    await _register(session, world, files)
+    await session.commit()
+    first = (await _files(session, world))[0]
+    await session.execute(update(File).where(File.id == first.id).values(filename=first.filename))
+    await session.commit()
+    await session.execute(text("SET LOCAL enable_indexscan = off"))
+    await session.execute(text("SET LOCAL enable_bitmapscan = off"))
+    store.fail("copy_create_only", times=1, exc=RuntimeError("results store unavailable"))
+
+    with pytest.raises(RuntimeError, match="1 of session"):
+        await SessionOutputService.move_outputs_to_results_bucket(
+            session,
+            session_id=world["ns"].id,
+            organization_id=world["org"],
+            working_bucket=WORK,
+            results_bucket=RESULTS,
+        )
+    await session.commit()
+    by_name = {f.filename: f for f in await _files(session, world)}
+    assert by_name["one.csv"].storage_uri == files[0]["gcs_uri"]
+    assert by_name["two.csv"].storage_uri.startswith(f"gs://{RESULTS}/")
 
 
 async def test_another_organizations_file_is_never_moved(session, world):
