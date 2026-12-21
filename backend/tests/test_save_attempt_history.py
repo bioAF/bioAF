@@ -143,3 +143,51 @@ async def test_a_confirmed_save_drops_the_attempts(session, admin_user, monkeypa
     await session.commit()
     cleanup = await _cleanup_of(factory, cs.id)
     assert "save_attempts" not in cleanup and cleanup["save_outputs"] is False, cleanup
+
+
+# -- live finding at deploy (15b615f1): a headless run has no Service ----------------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["gke", "eks"])
+async def test_a_headless_release_never_reads_a_service(backend):
+    """A headless workload names no Service. The real API server answers a read of an empty name with the namespace's
+    Service list (no labels), which failed the ownership check and left every finished run ``blocked``; its release
+    reads no Service and reports it absent."""
+    from unittest.mock import MagicMock
+
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from app.adapters.notebooks.lifecycle import release_steps
+    from tests.support.notebook_identity import INSTANCE, recorded
+
+    # The run's identity as the headless service builds it (``notebook_execution_service._workload``): no Service.
+    workload = recorded(notebook_workload(49, 2, "headless", organization_id=1), service_uid=None).model_copy(
+        update={"cluster_instance": INSTANCE, "service_name": ""}
+    )
+    assert not workload.service_name
+    core = MagicMock()
+    core.read_namespaced_service.return_value = MagicMock(metadata=MagicMock(labels=None, uid=None))
+    service = next(s for s in release_steps(core, workload) if s.kind == "service")
+    final, _uid = service.inspect()
+    assert final is not None and final.state == "absent", final
+    core.read_namespaced_service.assert_not_called()
+
+
+def test_containment_never_reads_a_service_for_a_workload_that_names_none():
+    from unittest.mock import MagicMock
+
+    from app.adapters.models import NotebookWorkload
+    from app.adapters.notebooks.lifecycle import contain_service
+
+    core = MagicMock()
+    w = NotebookWorkload(
+        session_id=49,
+        user_id=2,
+        session_type="headless",
+        namespace="bioaf-notebooks",
+        pod_name="bioaf-notebook-49",
+        service_name="",
+        cluster_instance="i",
+        pod_uid="p",
+    )
+    assert contain_service(core, w, True, 5.0) == (False, False, "no Service")
+    core.read_namespaced_service.assert_not_called()

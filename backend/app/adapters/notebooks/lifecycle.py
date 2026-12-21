@@ -269,6 +269,10 @@ def _pod_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseStep:
 
 
 def _service_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseStep:
+    if not w.service_name:
+        # A workload that names no Service (a headless run) has none to release: nothing is read, since a read of an
+        # empty name answers with the namespace's Service list, never this session's Service.
+        return _NothingToRelease("service")
     return ReleaseStep(
         "service",
         w.service_name,
@@ -282,7 +286,7 @@ def _service_step(core, w: NotebookWorkload, request_timeout: float) -> ReleaseS
 
 
 class _NothingToRelease(ReleaseStep):
-    """A resource this session type never has (RStudio has no access Secret)."""
+    """A resource this session type never has (RStudio has no access Secret; a headless run has no Service)."""
 
     def __init__(self, kind: str):
         self.kind = kind
@@ -456,6 +460,8 @@ def pod_mounts_api_token(core, workload, timeout) -> bool:
 
 
 def contain_service(core, workload, apply: bool, timeout: float) -> tuple[bool | None, bool, str]:
+    if not workload.service_name:
+        return False, False, "no Service"  # a workload that names none (a read of an empty name lists every Service)
     try:
         svc = core.read_namespaced_service(
             name=workload.service_name, namespace=workload.namespace, _request_timeout=timeout
