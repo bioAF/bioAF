@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.notebook_session import NotebookSession
-from app.services.notebook_service import terminate_verified
+from app.services.notebook_service import NotebookService
 from app.services.event_bus import event_bus
 from app.services.post_commit_events import defer_event
 from app.services.event_types import SESSION_IDLE
@@ -42,6 +42,8 @@ class SessionMonitorService:
 
             now = datetime.now(timezone.utc)
 
+            to_stop: list[NotebookSession] = []
+            to_warn: list[NotebookSession] = []
             for ns in running_sessions:
                 # Use last_activity_at if available, fall back to started_at
                 last_active = ns.last_activity_at or ns.started_at
@@ -52,9 +54,16 @@ class SessionMonitorService:
                 warning_threshold_hours = idle_timeout_hours - (warning_minutes / 60)
 
                 if idle_hours >= idle_timeout_hours:
-                    await SessionMonitorService._terminate_idle_session(session, ns)
+                    to_stop.append(ns)
                 elif idle_hours >= warning_threshold_hours:
-                    await SessionMonitorService._send_idle_warning(session, ns, idle_timeout_hours)
+                    to_warn.append(ns)
+
+            # Warnings first: they write nothing, and an idle stop commits its save claim, so a
+            # database failure during a stop never suppresses another session's warning.
+            for ns in to_warn:
+                await SessionMonitorService._send_idle_warning(session, ns, idle_timeout_hours)
+            for ns in to_stop:
+                await SessionMonitorService._terminate_idle_session(session, ns)
 
             await session.flush()
             await session.commit()
@@ -75,11 +84,28 @@ class SessionMonitorService:
 
         logger.info("Terminating idle session %d (pod %s)", ns.id, ns.compute_job_ref)
 
-        await terminate_verified(session, ns, get_notebook_adapter(), ran=True, session_id_arg=ns.id)
+        if ns.session_type == "headless":
+            # A background execution is saved and released under its own identity (organization,
+            # cluster instance, Pod UID) through its owner, never the interactive stop.
+            from app.services.notebook_execution_service import NotebookExecutionService
 
-        now = datetime.now(timezone.utc)
-        ns.status = "stopped"
-        ns.stopped_at = now
+            if not await NotebookExecutionService.stop_idle(session, ns):
+                # Another worker holds the run, or it already finished: nothing was stopped, nothing is announced.
+                return
+        else:
+            # The same save, registration and release as Stop (never a bare terminate).
+            from app.services.notebook_lifecycle import request_stop
+
+            # The idle stop's intent (decided from the current row) is committed before any remote work; a
+            # workload that changed meanwhile gets none, and nothing is announced.
+            # Only while its selection still holds (still running, not failed or blocked meanwhile): anything
+            # else (an explicit Stop that got there first included) is not this scheduler's, and nothing is
+            # settled or announced.
+            if await request_stop(session, ns, idle_from=("running",)) != "stopped":
+                return
+            await NotebookService.terminate_and_save_outputs(
+                session, ns, adapter=get_notebook_adapter(), session_id_arg=str(ns.id)
+            )
 
         try:
             defer_event(

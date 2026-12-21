@@ -738,12 +738,29 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_cellxgene_lifecycle.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "http requests use their own sessions",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_cellxgene_pod_security.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
   },
   "test_cellxgene_recipe.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_cellxgene_viewer_bal.py": {
    "category": "no_database",
    "evidence": [],
    "route": "none"
@@ -1900,6 +1917,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_file_deletion_viewers.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_file_download.py": {
    "category": "real_commit",
    "evidence": [
@@ -2396,6 +2423,26 @@
    "evidence": [],
    "route": "none"
   },
+  "test_h5ad_inspection.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_headless_lifecycle.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_historical_foreign_links.py": {
    "category": "real_commit",
    "evidence": [
@@ -2838,6 +2885,39 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_interactive_cluster_credentials.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_interactive_lifecycle_review.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "http requests use their own sessions",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_interactive_runner_identity.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_interactive_runner_rbac.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_internal_openapi_export.py": {
    "category": "no_database",
    "evidence": [],
@@ -3018,6 +3098,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_key_secret_staging.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_keyring_file.py": {
    "category": "no_database",
    "evidence": [],
@@ -3179,6 +3269,16 @@
     "async_sessionmaker",
     "uses db_engine directly",
     "seed: pipeline launch outcomes"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_launch_result_atomicity.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
   },
@@ -3683,6 +3783,24 @@
    ],
    "route": "dedicated_schema"
   },
+  "test_migration_162_viewer_workloads.py": {
+   "category": "schema",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "alembic"
+   ],
+   "route": "dedicated_schema"
+  },
+  "test_migration_163_viewer_key_secret_uid.py": {
+   "category": "schema",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "alembic"
+   ],
+   "route": "dedicated_schema"
+  },
   "test_migrations_apply.py": {
    "category": "schema",
    "evidence": [
@@ -3850,6 +3968,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_notebook_cluster_instance.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_notebook_execution.py": {
    "category": "single_connection",
    "evidence": [
@@ -3923,6 +4051,20 @@
    "evidence": [],
    "route": "none"
   },
+  "test_notebook_home_restore.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_notebook_idle_save.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_notebook_image_service.py": {
    "category": "single_connection",
    "evidence": [
@@ -3937,6 +4079,21 @@
    "route": "none"
   },
   "test_notebook_launch_readiness.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_notebook_launch_reconcile.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_notebook_launch_routes.py": {
    "category": "real_commit",
    "evidence": [
     "fixture:client",
@@ -3975,6 +4132,16 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_notebook_manual_sync.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_notebook_output_discovery.py": {
    "category": "real_commit",
    "evidence": [
@@ -3992,6 +4159,17 @@
     "fixture:db_engine",
     "fixture:session",
     "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_notebook_output_recovery.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "uses db_engine directly"
    ],
    "route": "committed_reset_candidate"
   },
@@ -4047,6 +4225,25 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_notebook_save_claim.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_notebook_save_integrity.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
   },
   "test_notebook_session_access.py": {
    "category": "real_commit",
@@ -5722,6 +5919,26 @@
    "evidence": [],
    "route": "none"
   },
+  "test_save_attempt_history.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
+  "test_save_outcomes.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_schema_lock_budget.py": {
    "category": "schema",
    "evidence": [
@@ -5885,6 +6102,14 @@
    "route": "committed_reset_candidate"
   },
   "test_session_monitor.py": {
+   "category": "single_connection",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session"
+   ],
+   "route": "rollback_candidate"
+  },
+  "test_session_output_relocation.py": {
    "category": "single_connection",
    "evidence": [
     "fixture:db_engine",
@@ -6373,6 +6598,17 @@
    "category": "no_database",
    "evidence": [],
    "route": "none"
+  },
+  "test_teardown_viewer_listeners.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "create_task",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_template_notebooks.py": {
    "category": "real_commit",
@@ -6911,6 +7147,16 @@
     "fixture:session"
    ],
    "route": "rollback_candidate"
+  },
+  "test_viewer_exposure.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:db_engine",
+    "fixture:session",
+    "async_sessionmaker",
+    "uses db_engine directly"
+   ],
+   "route": "committed_reset_candidate"
   },
   "test_vm_instance_seam.py": {
    "category": "no_database",

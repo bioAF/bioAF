@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.adapters.kubernetes.key_secret import StagedSecret
+
 from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
 from app.adapters.storage.gcs import GcsStorageProvider
@@ -140,15 +142,21 @@ async def test_notebook_stop_captures_every_script_once_as_data(sh, tmp_path, st
     outputs.mkdir()
     (outputs / "o$(touch PWNED).csv").write_text("1")
 
+    from tests.support.notebook_identity import verified_session
+
     adapter = _notebook_adapter()
-    adapter._get_k8s_core_client = MagicMock(return_value=MagicMock())
+    _core, verified = verified_session(adapter)
     storage.list_objects = AsyncMock(return_value=[])
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=storage),
         patch("kubernetes.stream.stream", return_value="") as stream,
     ):
         await adapter._k8s_terminate_session(
-            session_id=42, pod_name="p", working_bucket="w", gcs_home_prefix=storage.build_uri("w", "notebooks/7/")
+            session_id=42,
+            pod_name="p",
+            working_bucket="w",
+            gcs_home_prefix=storage.build_uri("w", "notebooks/7/"),
+            **verified,
         )
     sidecar = [
         c.kwargs["command"][2]
@@ -164,18 +172,26 @@ async def test_notebook_stop_captures_every_script_once_as_data(sh, tmp_path, st
     assert sync[-2:] == [str(outputs), storage.build_uri("w", "sessions/42/outputs/")]
     scripts = storage.build_uri("w", "sessions/42/scripts/")
     escape = gcs_escape if isinstance(storage, GcsStorageProvider) else (lambda p: p)
-    assert sorted(c[-2:] for c in copies) == sorted([escape(str(home / "nb" / n)), scripts] for n in SCRIPT_NAMES)
+    # Each script keeps its path below the home (step 10 review): the name still travels only as data.
+    assert sorted(c[-2:] for c in copies) == sorted(
+        [escape(str(home / "nb" / n)), f"{scripts}nb/{n}"] for n in SCRIPT_NAMES
+    )
+    assert not (tmp_path / "PWNED").exists()
 
 
 @pytest.mark.asyncio
 async def test_notebook_stop_has_no_gsutil_copy_bypass():
+    from tests.support.notebook_identity import verified_session
+
     adapter = _notebook_adapter()
-    adapter._get_k8s_core_client = MagicMock(return_value=MagicMock())
+    _core, verified = verified_session(adapter)
     with (
         patch("app.adapters.registry.get_storage_adapter", return_value=GcsStorageProvider()),
         patch("kubernetes.stream.stream", return_value="") as stream,
     ):
-        await adapter._k8s_terminate_session(session_id=42, pod_name="p", working_bucket="w")
+        await adapter._k8s_terminate_session(session_id=42, pod_name="p", working_bucket="w", **verified)
+    # The stop's copies really ran (script capture among them), none through a gsutil copy.
+    assert any(c.kwargs.get("container") == "gcs-sync" for c in stream.call_args_list)
     assert "gsutil cp" not in str(stream.call_args_list)
 
 
@@ -185,23 +201,32 @@ async def test_notebook_stop_has_no_gsutil_copy_bypass():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_key", [False, True])
 async def test_cellxgene_downloads_the_dataset_literally(sh, tmp_path, has_key):
-    from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+    from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
 
     provider = KubernetesCellxgeneProvider()
     provider._cluster_config = {}
     provider._namespace_ready = True
+    provider._gke.client_instance = lambda: "instance-a"  # the recorded attempt's cluster
     apps = MagicMock()
     uri = "gs://results/pub/d$(touch PWNED) 'x'[1].h5ad"
     with (
         patch.object(provider, "_get_api_client_async", new_callable=AsyncMock),
         patch.object(provider, "_resolve_image", new_callable=AsyncMock, return_value="img"),
-        patch.object(provider, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=has_key),
+        patch.object(
+            provider,
+            "_ensure_gcp_secret",
+            new_callable=AsyncMock,
+            return_value=StagedSecret(uid="key-uid") if has_key else None,
+        ),
+        # The staging configuration (verified target, key mode) is covered in test_key_secret_staging.py.
+        patch("app.adapters.kubernetes.key_secret.staging_config", AsyncMock(return_value={})),
+        patch.object(provider._gke, "get_api_client", MagicMock()),
         patch.object(provider, "_get_k8s_apps_client", return_value=apps),
         patch.object(provider, "_get_k8s_core_client", return_value=MagicMock()),
         patch("app.adapters.registry.get_storage_adapter", return_value=GcsStorageProvider()),
         patch("asyncio.create_task"),
     ):
-        await provider.deploy(1, uri, "d")
+        await provider.deploy(1, uri, "d", workload=viewer_workload(1, cluster_instance="instance-a"))
     deployment = apps.create_namespaced_deployment.call_args.kwargs["body"]
     command = deployment.spec.template.spec.init_containers[0].command[2]
     (tmp_path / "data").mkdir()

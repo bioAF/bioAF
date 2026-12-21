@@ -53,3 +53,15 @@ class ClusterAuthProvider(ABC):
     @abstractmethod
     def bearer_token(self, cluster_config: dict) -> str:
         """Mint a bearer token for the Kubernetes API server."""
+
+    def signing_inputs(self, cluster_config: dict) -> tuple[str, ...]:
+        """Every configuration input ``bearer_token`` reads besides the endpoint and CA. A cached client whose
+        token was minted from other inputs is rebuilt. Secrets appear only as a digest, never as such."""
+        return ()
+
+
+def digest(value) -> str:
+    """A short digest of a configuration value (secrets stay out of every cache key and log)."""
+    import hashlib
+
+    return hashlib.sha256(str(value or "").encode()).hexdigest()[:16]

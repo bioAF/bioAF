@@ -37,7 +37,7 @@ from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
 from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
-from app.platform.shell_args import ShellExpr, absolute_path, shell_join
+from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_word
 from app.adapters.models import (
     DIGEST_CHUNK_BYTES,
     CurrentObject,
@@ -245,6 +245,14 @@ def _extra_args(content_type: str | None, metadata: dict[str, str] | None) -> di
     return extra or None
 
 
+def _sync_exclusion(paths: tuple[str, ...]) -> list[str]:
+    """``aws s3 sync --exclude``: exactly these relative paths (no wildcards are added)."""
+    out: list[str] = []
+    for path in paths:
+        out += ["--exclude", path]
+    return out
+
+
 class S3StorageProvider(StorageProvider):
     """S3 storage backend with local mode for development."""
 
@@ -369,6 +377,22 @@ class S3StorageProvider(StorageProvider):
     def cli_copy_in(self, uri: str, local_path: str) -> str:
         return shell_join(["aws", "s3", "cp", self._remote(uri), absolute_path(local_path)])
 
+    def cli_copy_in_version(self, uri: str, local_path: str, version: str) -> str:
+        # Exactly the recorded version: its VersionId, or (unversioned bucket) only while its ETag matches.
+        bucket, key = self._parse_uri(self._remote(uri))
+        if version.startswith("versionid:") and version != "versionid:null":
+            pin = ["--version-id", version.removeprefix("versionid:")]
+        elif version.startswith("etag:"):
+            pin = ["--if-match", version.removeprefix("etag:")]
+        else:
+            raise ValidationError("An S3 object version must be a version ID or an ETag")
+        return (
+            shell_join(
+                ["aws", "s3api", "get-object", "--bucket", bucket, "--key", key, *pin, absolute_path(local_path)]
+            )
+            + " >/dev/null"
+        )
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["aws", "s3", "cp", "--recursive", absolute_path(local_path), self._remote(uri)])
 
@@ -390,11 +414,34 @@ class S3StorageProvider(StorageProvider):
         sync = shell_join(["aws", "s3", "sync", self._remote(remote_prefix), absolute_path(local_dir)])
         return ["/bin/sh", "-c", f"{sync} || true"]
 
-    def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
+    def home_restore_shell(
+        self, remote_prefix: str, local_dir: str, state_file: str, *, exclude: tuple[str, ...] = ()
+    ) -> str:
+        # aws s3 sync exits 0 for an empty prefix (nothing to copy), so its success covers both;
+        # an empty first home and a restored one are equally complete.
+        sync = shell_join(
+            ["aws", "s3", "sync", *_sync_exclusion(exclude), self._remote(remote_prefix), absolute_path(local_dir)]
+        )
+        state = shell_word(state_file)
+        return f'if {sync}; then S=complete; else S=failed; fi; mkdir -p "$(dirname {state})" && echo "$S" > {state}'
+
+    def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
         return [
             "/bin/sh",
             "-c",
-            shell_join(["aws", "s3", "sync", absolute_path(local_dir), self._remote(remote_prefix)]),
+            shell_join(
+                # Never follows a link out of the directory being saved (a link to a credential or to a
+                # file outside the home or /outputs would otherwise be copied as if it were its content).
+                [
+                    "aws",
+                    "s3",
+                    "sync",
+                    "--no-follow-symlinks",
+                    *_sync_exclusion(exclude),
+                    absolute_path(local_dir),
+                    self._remote(remote_prefix),
+                ]
+            ),
         ]
 
     def staging_image(self) -> str:

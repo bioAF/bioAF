@@ -8,6 +8,8 @@ leaves the pod terminating until the test removes it.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from kubernetes.client import (
     V1Container,
     V1ContainerState,
@@ -50,6 +52,9 @@ def container_status(name: str, state: str, *, reason: str | None = None, restar
     )
 
 
+POD_CREATED = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
 def notebook_pod(
     session_id: int = 42,
     user_id: int = 7,
@@ -64,6 +69,7 @@ def notebook_pod(
     init_reason: str | None = None,
     deleting: bool = False,
     labels: dict | None = None,
+    created=None,
 ) -> V1Pod:
     statuses = [container_status("notebook", notebook, reason=notebook_reason)] if notebook else None
     init_statuses = [container_status("gcs-sync-init", init, reason=init_reason)] if init else None
@@ -72,6 +78,8 @@ def notebook_pod(
             name=f"bioaf-notebook-{session_id}",
             namespace=NAMESPACE,
             uid=uid,
+            # As the API server stamps it; well before any test session's launch unless a test says otherwise.
+            creation_timestamp=created or POD_CREATED,
             labels=labels
             if labels is not None
             else {
@@ -92,12 +100,15 @@ def notebook_pod(
     )
 
 
-def notebook_service(session_id: int = 42, *, uid: str = "svc-uid-1", selector: dict | None = None, labels=None):
+def notebook_service(
+    session_id: int = 42, *, uid: str = "svc-uid-1", selector: dict | None = None, labels=None, created=None
+):
     return V1Service(
         metadata=V1ObjectMeta(
             name=f"bioaf-notebook-svc-{session_id}",
             namespace=NAMESPACE,
             uid=uid,
+            creation_timestamp=created or POD_CREATED,
             labels=labels if labels is not None else {"bioaf.io/session": str(session_id)},
         ),
         spec=V1ServiceSpec(selector=selector if selector is not None else {"bioaf.io/session": str(session_id)}),
@@ -115,6 +126,8 @@ class FakeCore:
         self.errors = dict(errors or {})
         self.calls: list[tuple] = []
         self.secret_calls: list[tuple] = []
+        # Access Secrets created through this fake (read back as real model objects), by name.
+        self.secrets: dict = {}
         # Accepted deletes leave the object terminating unless this is True.
         self.delete_is_immediate = False
 
@@ -159,13 +172,42 @@ class FakeCore:
 
     # Per-session access Secrets (plan 03.5A), recorded apart from the pod/Service calls.
     def create_namespaced_secret(self, namespace, body, **_):
-        self.secret_calls.append(("create", body["metadata"]["name"]))
+        from kubernetes.client import V1Secret
+
+        name = body["metadata"]["name"]
+        self.secret_calls.append(("create", name))
+        self._maybe_fail("create", "secret", name)
+        secret = V1Secret(
+            metadata=V1ObjectMeta(
+                name=name, namespace=namespace, uid=f"secret-uid-{name}", labels=body["metadata"].get("labels")
+            )
+        )
+        self.secrets[name] = secret
+        return secret
+
+    def read_namespaced_secret(self, name, namespace, **_):
+        # Recorded apart from the pod/Service calls, so pod/Service assertions are unaffected.
+        self.secret_calls.append(("read", name))
+        self._maybe_fail("read", "secret", name)
+        secret = self.secrets.get(name)
+        if secret is None or namespace != NAMESPACE:
+            raise _api_error(404)
+        return secret
 
     def patch_namespaced_secret(self, name, namespace, body, **_):
         self.secret_calls.append(("patch", name))
+        self._maybe_fail("patch", "secret", name)
 
-    def delete_namespaced_secret(self, name, namespace, **_):
-        self.secret_calls.append(("delete", name))
+    def delete_namespaced_secret(self, name, namespace, **kwargs):
+        uid = getattr(getattr(kwargs.get("body"), "preconditions", None), "uid", None)
+        self.secret_calls.append(("delete", name, uid) if uid else ("delete", name))
+        self._maybe_fail("delete", "secret", name)
+        secret = self.secrets.get(name)
+        if secret is None:
+            raise _api_error(404)
+        if uid is not None and secret.metadata.uid != uid:
+            raise _api_error(409)
+        del self.secrets[name]
 
     def connect_get_namespaced_pod_exec(self, *args, **kwargs):
         """The exec entry point; tests patch ``kubernetes.stream.stream`` to observe exec calls."""

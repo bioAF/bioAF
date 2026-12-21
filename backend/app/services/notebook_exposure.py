@@ -9,7 +9,6 @@ cannot be removed in place, so the report marks them for save (Stop) and relaunc
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -38,59 +37,7 @@ class ExposureFinding:
     detail: str
 
 
-def _pod_mounts_api_token(core, workload, timeout) -> bool:
-    try:
-        pod = core.read_namespaced_pod(name=workload.pod_name, namespace=workload.namespace, _request_timeout=timeout)
-    except Exception:
-        return True  # unknown: assume the old default (mounted)
-    return getattr(pod.spec, "automount_service_account_token", None) is not False
-
-
-def _contain_one(core, workload, apply: bool, timeout: float) -> tuple[bool | None, bool, str]:
-    from app.adapters.notebooks.lifecycle import _service_belongs
-
-    try:
-        svc = core.read_namespaced_service(
-            name=workload.service_name, namespace=workload.namespace, _request_timeout=timeout
-        )
-    except Exception as exc:
-        status = getattr(exc, "status", None)
-        if status == 404:
-            return False, False, "no Service"
-        return None, False, f"Service could not be read ({status or type(exc).__name__})"
-    if not _service_belongs(svc, workload):
-        return None, False, "Service not verified as this session's own; left unchanged"
-    if (svc.spec.type or "ClusterIP") != "LoadBalancer":
-        return False, False, "no public listener"
-    if not apply:
-        return True, False, "public LoadBalancer without notebook authentication"
-    svc.spec.type = "ClusterIP"
-    for port in svc.spec.ports or []:
-        port.node_port = None
-    svc.spec.external_traffic_policy = None
-    for attr in (
-        "load_balancer_ip",
-        "load_balancer_source_ranges",
-        "load_balancer_class",
-        "allocate_load_balancer_node_ports",
-        "health_check_node_port",
-    ):
-        if hasattr(svc.spec, attr):
-            setattr(svc.spec, attr, None)
-    svc.status = None
-    try:
-        # resource_version from the read: refused (409) if the Service changed meanwhile.
-        core.replace_namespaced_service(
-            name=workload.service_name, namespace=workload.namespace, body=svc, _request_timeout=timeout
-        )
-    except Exception as exc:
-        return True, False, f"Service could not be changed ({getattr(exc, 'status', None) or type(exc).__name__})"
-    return True, True, "public listener removed; the session keeps running"
-
-
 async def contain_exposed_sessions(session: AsyncSession, adapter, *, apply: bool) -> list[ExposureFinding]:
-    from app.adapters.notebooks.lifecycle import REQUEST_TIMEOUT_SECONDS
-
     rows = (
         (
             await session.execute(
@@ -105,17 +52,27 @@ async def contain_exposed_sessions(session: AsyncSession, adapter, *, apply: boo
         .scalars()
         .all()
     )
-    core = adapter._get_k8s_core_client()
+    from app.services.notebook_lifecycle import bind_identity
+
     findings: list[ExposureFinding] = []
     for ns in rows:
         workload, why = adapter.resolve_workload(ns)
         if workload is None:
             findings.append(ExposureFinding(ns.id, ns.user_id, "", None, False, True, f"workload not resolved ({why})"))
             continue
-        exposed, contained, detail = await asyncio.to_thread(
-            _contain_one, core, workload, apply, REQUEST_TIMEOUT_SECONDS
+        # The shared identity decision, always strict here: only a Service under its recorded UID, on its
+        # recorded cluster, is ever read as the session's own or changed.
+        state, bound, why = await bind_identity(adapter, (ns.provider_metadata or {}).get("lifecycle") or {}, workload)
+        if state != "ok" or bound is None:
+            findings.append(ExposureFinding(ns.id, ns.user_id, workload.service_name, None, False, True, why))
+            continue
+        observed = await adapter.inspect_exposure(bound.model_copy(update={"strict": True}), apply=apply)
+        exposed, contained, relaunch, detail = (
+            observed.exposed,
+            observed.contained,
+            observed.relaunch_needed,
+            observed.detail,
         )
-        relaunch = await asyncio.to_thread(_pod_mounts_api_token, core, workload, REQUEST_TIMEOUT_SECONDS)
         if contained:
             ns.access_url = None
             ns.proxy_url = None

@@ -91,11 +91,13 @@ def notebook_pod(
     deleting=False,
     name=None,
     namespace="bioaf-notebooks",
+    uid="nb-uid-7",
 ):
     return V1Pod(
         metadata=V1ObjectMeta(
             name=name or f"bioaf-notebook-{session}",
             namespace=namespace,
+            uid=uid,
             labels={
                 "bioaf.io/session": session,
                 "bioaf.io/user": user,

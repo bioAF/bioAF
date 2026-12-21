@@ -127,6 +127,8 @@ class DatasetService:
             cx_result = await session.execute(
                 select(func.count(CellxgenePublication.id)).where(
                     CellxgenePublication.experiment_id == exp.id,
+                    # Older rows could name another organization's experiment (publish did not check it).
+                    CellxgenePublication.organization_id == exp.organization_id,
                     CellxgenePublication.status == "published",
                 )
             )
@@ -198,7 +200,10 @@ class DatasetService:
 
         # cellxgene publications
         cx_result = await session.execute(
-            select(CellxgenePublication).where(CellxgenePublication.experiment_id == experiment_id)
+            select(CellxgenePublication).where(
+                CellxgenePublication.experiment_id == experiment_id,
+                CellxgenePublication.organization_id == exp.organization_id,
+            )
         )
         publications = list(cx_result.scalars().all())
 

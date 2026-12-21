@@ -28,7 +28,7 @@ from datetime import datetime
 from typing import Literal
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.exceptions import ValidationError
 
@@ -590,14 +590,46 @@ class BucketAdminMetrics(BaseModel):
 
 
 class SessionInfo(BaseModel):
-    """Returned from launch_session: how to reach a freshly-launched session."""
+    """Returned from launch_session: how to reach a freshly-launched session, and what was created.
+
+    The workload fields are the launch's verified create result: the names, the UIDs the API server
+    returned, and the cluster instance the creates went through. Application identity decisions read
+    these, never ``provider_details``.
+    """
 
     session_id: str
     status: ServiceState
     access_url: str | None = None
     session_type: str | None = None
     created_at: str | None = None
+    pod_name: str | None = None
+    namespace: str | None = None
+    pod_uid: str | None = None
+    service_uid: str | None = None
+    # The session's own Secrets as created (the Jupyter access Secret; the key Secret, key mode only).
+    access_secret_uid: str | None = None
+    key_secret_uid: str | None = None
+    cluster_instance: str | None = None
+    home_prefix: str | None = None
     provider_details: dict = Field(default_factory=dict)
+
+
+# What a status read established about the session's own Pod: ``owned`` (the verified Pod answered),
+# ``absent`` (a 404 from the recorded cluster), ``foreign`` (something else holds the name),
+# ``cluster_changed`` / ``cluster_unknown`` (the client is not, or cannot be shown to be, on the recorded
+# cluster), ``unbound`` (no recorded identity to read it by). Only ``owned`` and ``absent`` prove anything.
+PodState = Literal["owned", "absent", "foreign", "cluster_changed", "cluster_unknown", "unbound"]
+
+
+class LaunchIncomplete(Exception):
+    """A launch that created some of its objects and then failed (an accepted create whose reply and read-back
+    were lost). ``info`` names what exists (the Pod's name and UID, the Secrets' UIDs, the cluster instance, the
+    home). The adapter deletes nothing: the application records the identity and its shared, claimed cleanup
+    decides. The one partial-launch contract: ``ViewerLaunchIncomplete`` is the same result for a viewer."""
+
+    def __init__(self, info: "SessionInfo", message: str = "the launch did not finish"):
+        super().__init__(message)
+        self.info = info
 
 
 class SessionStatus(BaseModel):
@@ -608,7 +640,48 @@ class SessionStatus(BaseModel):
     access_url: str | None = None
     session_type: str | None = None
     user_id: str | None = None
+    pod_state: PodState | None = None
+    pod_name: str | None = None
+    pod_uid: str | None = None
+    # A reserved workload not created yet (the launch request may still be creating it).
+    workload_missing: bool = False
+    # Why it failed (a failed status) or what it is waiting on (a starting one), safe to show.
+    failure_reason: str | None = None
+    failure_message: str | None = None
+    waiting_reason: str | None = None
+    waiting_message: str | None = None
     provider_details: dict = Field(default_factory=dict)
+
+
+class ExposureObservation(BaseModel):
+    """A verified read of a notebook session's Service for containment (``inspect_exposure``).
+
+    ``exposed``: True a public listener, False none, None unreadable or not provably the session's own.
+    ``contained``: the operator's apply changed the session's own Service to ClusterIP. ``relaunch_needed``:
+    its Pod may hold the namespace's Kubernetes credential (save and relaunch)."""
+
+    exposed: bool | None
+    contained: bool = False
+    relaunch_needed: bool = True
+    detail: str = ""
+
+
+class OwnedIdentity(BaseModel):
+    """What a verified read of a record's names found on its cluster (``read_owned_identity``).
+
+    ``bound``: objects that carry the session's identity, with their UIDs (a UID already recorded must
+    match). ``nothing``: none of them exists on the read cluster. ``foreign``: something under the names
+    is not the session's. ``unreadable``: the cluster could not be read, or is not the recorded one.
+    """
+
+    state: Literal["bound", "nothing", "foreign", "unreadable"]
+    cluster_instance: str | None = None
+    # The name the Pod was read under (with ``pod_uid``), for a record whose launch never recorded it.
+    pod_name: str | None = None
+    pod_uid: str | None = None
+    service_uid: str | None = None
+    access_secret_uid: str | None = None
+    key_secret_uid: str | None = None
 
 
 class NotebookWorkload(BaseModel):
@@ -628,17 +701,34 @@ class NotebookWorkload(BaseModel):
     service_name: str
     # Checked against the live objects' organization label when they carry one (newer launches).
     organization_id: int | None = None
+    # The cluster instance the session was reserved on (``GkeConnection.instance_of``); None for
+    # records that predate it. An adapter never acts on it through a client for another instance.
+    cluster_instance: str | None = None
+    # The Pod's UID as created (None for older records): a Pod under the name with any other UID is a
+    # replacement, never exec'd into or deleted.
+    pod_uid: str | None = None
+    # The Service's UID as created (None for older records): the same rule for the Service.
+    service_uid: str | None = None
+    # The session's own Secrets' UIDs as created (None for older records, or none created): each Secret is deleted
+    # only under its recorded UID (``key_secret.secret_owned``), or as owned by nothing but the recorded Pod.
+    access_secret_uid: str | None = None
+    key_secret_uid: str | None = None
+    # Only recorded UIDs prove ownership: an object whose UID was never recorded is not adopted by its
+    # labels (set when the launch outcome is known and no late-launch window is open).
+    strict: bool = True
 
 
-ReleaseState = Literal["absent", "terminating", "failed", "blocked"]
+ReleaseState = Literal["absent", "terminating", "failed", "blocked", "unrecorded"]
 
 
 class ResourceRelease(BaseModel):
     """One resource's release outcome.
 
     ``absent``: confirmed gone. ``terminating``: deletion accepted, not yet gone. ``failed``: not
-    released this time (read or delete error); retry. ``blocked``: the live object belongs to
-    something else, so it is never deleted automatically.
+    released this time (read or delete error); retry. ``blocked``: a confirmed conflict (another owner's
+    labels, or a UID other than the one recorded), never deleted automatically. ``unrecorded``: an object
+    carrying the session's labels whose UID was never recorded: not proven the session's, not a conflict
+    either (a launch's late object, adopted inside its window); never deleted while unrecorded.
     """
 
     state: ReleaseState
@@ -648,19 +738,41 @@ class ResourceRelease(BaseModel):
 class WorkloadRelease(BaseModel):
     pod: ResourceRelease
     service: ResourceRelease
+    # The Jupyter access Secret (RStudio has none). A Secret under the name that is not this
+    # session's is reported (``blocked``) but never deleted and does not hold the session's cleanup;
+    # one that could not be released yet keeps it pending.
+    secret: ResourceRelease = ResourceRelease(state="absent")
+    # The session's own key Secret (key mode only), under the same rule as the access Secret.
+    key_secret: ResourceRelease = ResourceRelease(state="absent")
 
     @property
     def complete(self) -> bool:
-        return self.pod.state == "absent" and self.service.state == "absent"
+        return (
+            self.pod.state == "absent"
+            and self.service.state == "absent"
+            and self.secret.state in ("absent", "blocked")
+            and self.key_secret.state in ("absent", "blocked")
+        )
 
     @property
     def blocked(self) -> bool:
         return "blocked" in (self.pod.state, self.service.state)
 
+    @property
+    def unrecorded(self) -> bool:
+        """Something under the session's names carries its labels but no recorded UID (its Secrets included)."""
+        return "unrecorded" in (self.pod.state, self.service.state, self.secret.state, self.key_secret.state)
+
     def as_cleanup(self, at: datetime) -> dict:
-        """The ``provider_metadata.lifecycle.cleanup`` record for this outcome."""
+        """The raw ``provider_metadata.lifecycle.cleanup`` record for this outcome (an unrecorded object is not
+        a conflict: pending). Services interpret it through ``notebook_lifecycle.release_outcome``."""
         state = "complete" if self.complete else "blocked" if self.blocked else "pending"
-        return {"state": state, "pod": self.pod.state, "service": self.service.state, "updated_at": at.isoformat()}
+        record = {"state": state, "pod": self.pod.state, "service": self.service.state, "updated_at": at.isoformat()}
+        if self.secret.state != "absent":
+            record["secret"] = self.secret.state
+        if self.key_secret.state != "absent":
+            record["key_secret"] = self.key_secret.state
+        return record
 
 
 # --- Work-node VMs -----------------------------------------------------------
@@ -685,6 +797,27 @@ class VmStatus(BaseModel):
     provider_details: dict = Field(default_factory=dict)
 
 
+# What a notebook termination found about the owed save (``TerminationResult.save_outcome``). The BAL reports it;
+# the one application owner (``notebook_lifecycle.record_outcome``) decides the consequences, retry accounting
+# included. ``client_unavailable``: no verified client for the recorded cluster (a refresh that failed, a client on
+# another cluster, no recorded cluster), so nothing ran; ``ownership_unverified``: the Pod's ownership could not be
+# read, so nothing (more) ran; ``pod_replaced``: the Pod under the name is not the session's; ``save_failed``: a save
+# step ran and failed (or the save had nowhere to go); ``save_unknown``: a save step ran and its result could not be
+# read, or its files could not be recorded; ``confirmed``: every save step succeeded and was recorded (a release
+# that failed after it is reported in ``release``); ``pod_gone``: the Pod was absent before an owed save;
+# ``not_owed``: no save was owed.
+SaveOutcome = Literal[
+    "client_unavailable",
+    "ownership_unverified",
+    "pod_replaced",
+    "save_failed",
+    "save_unknown",
+    "confirmed",
+    "pod_gone",
+    "not_owed",
+]
+
+
 class TerminationResult(BaseModel):
     """Returned from terminate_vm / terminate_session: the stopped resource and
     any outputs synced to storage on the way down."""
@@ -693,10 +826,44 @@ class TerminationResult(BaseModel):
     output_files: list[StoredObject] = Field(default_factory=list)
     output_prefix: str = ""
     provider_details: dict = Field(default_factory=dict)
+    # Notebook termination evidence (application decisions read these, never provider_details): ``save_outcome``
+    # (above; None when a backend reported none: read as ``save_unknown``); ``release``: what was released;
+    # ``home_recovery_prefix``: the home was saved beside the user's home (its restore was never confirmed).
+    save_outcome: SaveOutcome | None = None
+    release: WorkloadRelease | None = None
+    home_recovery_prefix: str | None = None
+    # Views of ``save_outcome``, never decided from: ``saved`` (confirmed, none owed or the Pod already gone; the
+    # interactive service reports its own settled value here), ``save_failed`` (a save ran and was not confirmed),
+    # ``pod_gone_before_save`` and ``ownership_unverified``. A result built from them alone (an older backend, a
+    # test double) is read into ``save_outcome`` once, here.
+    saved: bool = False
+    save_failed: bool = False
+    pod_gone_before_save: bool = False
+    ownership_unverified: bool = False
     # None when the resource was saved (if a save was owed) and its deletion confirmed. Otherwise
     # the bounded reason the resource was kept: "save_failed" (running, files not saved),
     # "delete_unconfirmed" (files saved, deletion not confirmed) or "state_unknown".
     stop_failure: str | None = None
+
+    @model_validator(mode="after")
+    def _one_save_outcome(self) -> "TerminationResult":
+        outcome = self.save_outcome
+        if outcome is None:
+            if self.pod_gone_before_save:
+                outcome = "pod_gone"
+            elif self.ownership_unverified:
+                outcome = "ownership_unverified"
+            elif self.save_failed:
+                outcome = "save_failed"
+            elif self.saved:
+                outcome = "confirmed"
+        if outcome is not None:
+            object.__setattr__(self, "save_outcome", outcome)
+            object.__setattr__(self, "pod_gone_before_save", outcome == "pod_gone")
+            object.__setattr__(self, "ownership_unverified", outcome == "ownership_unverified")
+            object.__setattr__(self, "save_failed", outcome in ("save_failed", "save_unknown"))
+            object.__setattr__(self, "saved", self.saved or outcome in ("confirmed", "not_owed", "pod_gone"))
+        return self
 
 
 class NodeReportResult(BaseModel):
@@ -718,11 +885,151 @@ class NodeReportResult(BaseModel):
 # --- Cellxgene ---------------------------------------------------------------
 
 
+class ViewerWorkload(BaseModel):
+    """What one cellxgene publication attempt created (or would create) on its cluster.
+
+    ``attempt`` is None for a publication from before attempts were recorded: its resources are then
+    recognized by the managed and publication labels under the recorded names (verified legacy
+    ownership), never by a name alone. UIDs, when recorded, must match before anything is deleted.
+    """
+
+    model_config = {"frozen": True}
+
+    publication_id: int
+    organization_id: int | None = None
+    attempt: str | None = None
+    namespace: str
+    deployment_name: str
+    service_name: str
+    deployment_uid: str | None = None
+    service_uid: str | None = None
+    key_secret_uid: str | None = None
+    cluster_instance: str | None = None
+    # The dataset object version the viewer stages (pinned), recorded at publish.
+    dataset_version: str | None = None
+    # Verification by recorded identity: with ``strict`` (the default) an object under the viewer's names is its own
+    # only under the UID recorded for it. Only discovery (adoption after a lost create reply, identity recovery) reads
+    # with ``strict`` False, and records UIDs before anything acts on them. A release ignores it: delete authority is
+    # always the recorded UID (an object carrying the labels but no recorded UID is ``unrecorded``, never deleted).
+    strict: bool = True
+
+
+ViewerPhase = Literal["absent", "starting", "ready", "foreign", "unknown"]
+ViewerFailure = Literal["scheduling", "image_pull", "init_download", "application"]
+
+
+class ViewerObservation(BaseModel):
+    """One read of a viewer's resources. ``unknown`` means the read could not finish (never absent)."""
+
+    phase: ViewerPhase
+    failure: ViewerFailure | None = None
+    detail: str | None = None
+    address: str | None = None
+    deployment_uid: str | None = None
+    service_uid: str | None = None
+    service_present: bool = False
+
+
+class ViewerRelease(BaseModel):
+    """A viewer release outcome: each resource on its own, complete only when all are confirmed gone."""
+
+    deployment: ResourceRelease
+    service: ResourceRelease
+    pods: ResourceRelease = ResourceRelease(state="absent")
+    # The attempt's own key Secret (key mode only).
+    key_secret: ResourceRelease = ResourceRelease(state="absent")
+
+    def _all(self) -> tuple[ResourceRelease, ...]:
+        return (self.deployment, self.service, self.pods, self.key_secret)
+
+    @property
+    def complete(self) -> bool:
+        return all(r.state == "absent" for r in self._all())
+
+    @property
+    def blocked(self) -> bool:
+        return any(r.state == "blocked" for r in self._all())
+
+    @property
+    def failed(self) -> bool:
+        return any(r.state == "failed" for r in self._all())
+
+    @property
+    def unrecorded(self) -> bool:
+        """Something under the viewer's names carries its labels but no recorded UID: never deleted."""
+        return any(r.state == "unrecorded" for r in self._all())
+
+    @property
+    def retryable(self) -> bool:
+        """Something of the viewer can still be released (a read or delete failed, or a deletion is not confirmed
+        yet): its obligation stays open whatever conflict another resource has."""
+        return any(r.state in ("failed", "terminating") for r in self._all())
+
+    def summary(self) -> dict:
+        return {k: getattr(self, k).state for k in ("deployment", "service", "pods", "key_secret")}
+
+
+class ViewerService(BaseModel):
+    """A managed Service found in the viewer namespace (a teardown inventory entry)."""
+
+    name: str
+    uid: str | None = None
+    service_type: str | None = None
+    publication_id: int | None = None
+    attempt: str | None = None
+    organization_id: int | None = None
+    selector: dict = Field(default_factory=dict)
+    # The provider's own Service rule: it selects exactly its publication's viewer (normalized for the service).
+    selects_viewer: bool = False
+
+
+class ViewerObjectRead(BaseModel):
+    """One viewer resource as read for identity discovery: ``owned`` (it carries the viewer's complete identity;
+    ``uid`` is its UID), ``absent``, ``foreign`` (something else under the name) or ``unknown`` (unreadable now)."""
+
+    state: str
+    uid: str | None = None
+
+
+class ViewerIdentityRead(BaseModel):
+    """Each viewer resource read once, on ``cluster_instance`` (the verified cluster the reads came from)."""
+
+    cluster_instance: str | None = None
+    deployment: ViewerObjectRead
+    service: ViewerObjectRead
+    key_secret: ViewerObjectRead
+
+
+class ViewerInventory(BaseModel):
+    """A teardown inventory: the managed viewer Services found, and the cluster instance they were listed on.
+
+    An empty list describes only ``cluster_instance``: it proves nothing about any other cluster."""
+
+    cluster_instance: str | None = None
+    services: list[ViewerService] = Field(default_factory=list)
+
+
 class CellxgeneInstance(BaseModel):
     publication_id: int
     status: ServiceState
     access_url: str | None = None
+    # The verified create result: the UIDs the API server returned and the cluster instance they are on.
+    deployment_uid: str | None = None
+    service_uid: str | None = None
+    key_secret_uid: str | None = None
+    cluster_instance: str | None = None
     provider_details: dict = Field(default_factory=dict)
+
+
+class ViewerLaunchIncomplete(Exception):
+    """A viewer deploy that created some of its objects and then failed (``LaunchIncomplete``'s contract for a
+    viewer): ``info`` carries exactly the UIDs the API server returned for what was created (the key Secret, the
+    Deployment) and the cluster instance the creates went to. The adapter deletes nothing; the application records
+    these identities, and its cleanup releases each object only under them."""
+
+    def __init__(self, info: "CellxgeneInstance", message: str = "the viewer deploy did not finish"):
+        super().__init__(message)
+        self.info = info
 
 
 class RegionalQuotas(dict):
@@ -778,6 +1085,12 @@ class ConnectionTarget(BaseModel):
     namespace: str | None = None
     user_id: int | None = None
     session_type: str | None = None
+    # A notebook's recorded identity (the shared access decision): the live check reads only this cluster
+    # instance and accepts only the Pod with this UID, under the shared Pod ownership rule (its Organization
+    # label, when present, must be the session's).
+    cluster_instance: str | None = None
+    pod_uid: str | None = None
+    organization_id: int | None = None
 
 
 class ConnectionDescription(BaseModel):

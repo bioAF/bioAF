@@ -25,7 +25,9 @@ from app.adapters.models import (
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 from app.models.notebook_session import NotebookSession
 from app.settings_contract import ComputeMode
+from tests.support.notebook_identity import bound, on_instance
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
+from tests.support.notebook_contract import NotebookContract
 
 NOW = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
 CLUSTER = "lab-proj/us-east1/bioaf-lab"
@@ -37,7 +39,15 @@ def factory(db_engine):
 
 
 async def _seed(
-    session, admin_user, *, status="starting", session_type="jupyter", minutes_ago=1, lifecycle=None, url=None
+    session,
+    admin_user,
+    *,
+    status="starting",
+    session_type="jupyter",
+    minutes_ago=1,
+    lifecycle=None,
+    url=None,
+    unbound=False,
 ):
     ns = NotebookSession(
         user_id=admin_user.id,
@@ -60,6 +70,9 @@ async def _seed(
             "cluster": CLUSTER,
             **lifecycle,
         }
+    if not unbound:
+        # The recorded identity (bound at launch, or by the upgrade identity step for older records).
+        meta["lifecycle"] = bound(meta.get("lifecycle"))
     ns.provider_metadata = meta
     await session.commit()
     return ns
@@ -78,7 +91,7 @@ def _release(pod="absent", service="absent"):
     return WorkloadRelease(pod=ResourceRelease(state=pod), service=ResourceRelease(state=service))
 
 
-class FakeAdapter:
+class FakeAdapter(NotebookContract):
     """Notebook adapter double for the pass: scripted status reads and releases, recorded calls."""
 
     def __init__(self, *, status=None, releases=None, cluster=CLUSTER, release_error_for=()):
@@ -120,8 +133,17 @@ class FakeAdapter:
         return self.releases.pop(0) if self.releases else _release()
 
     async def terminate_session(self, session_id, **kw):
+        """As the real adapter orders it: a save's files recorded through the caller, the delete authorized by
+        the caller, then the release (``release_session_resources``, scripted)."""
         self.terminated.append(kw)
-        return TerminationResult(provider_details={"release": _release().model_dump()})
+        if kw.get("ran") and kw.get("before_release") is not None:
+            await kw["before_release"]([])
+        confirm = kw.get("confirm_release")
+        if confirm is not None and not await confirm():
+            return TerminationResult(release=_release("failed", "failed").model_dump())
+        workload = kw.get("workload")
+        release = await self.release_session_resources(workload) if workload is not None else _release()
+        return TerminationResult(saved=True, release=release.model_dump())
 
 
 async def _pass(factory, adapter, monkeypatch, now=NOW):
@@ -250,7 +272,7 @@ async def test_a_session_that_failed_while_running_saves_its_outputs_before_rele
 
     [call] = adapter.terminated
     assert call["ran"] is True and call["user_id"] == ns.user_id
-    assert adapter.released == []  # terminate released them, after saving
+    assert adapter.released == [ns.id]  # released inside the one terminate call, after its save was recorded
     row = await _row(factory, ns.id)
     assert row.status == "failed"
     assert _cleanup(row)["state"] == "complete"
@@ -282,6 +304,7 @@ def _k8s(mode_adapter_factory, monkeypatch, core):
     provider._api_client = MagicMock()
     provider._client_created_at = time.monotonic()
     monkeypatch.setattr(provider, "_get_k8s_core_client", lambda: core)
+    on_instance(provider)
 
     async def cluster():
         return CLUSTER
@@ -372,7 +395,7 @@ async def test_a_launch_no_longer_starts_its_own_readiness_task(mode_adapter_fac
         return None
 
     monkeypatch.setattr(provider, "ensure_notebook_namespace", noop)
-    monkeypatch.setattr(provider, "_ensure_gcs_secret", lambda ns: False)
+    monkeypatch.setattr(provider, "_ensure_gcs_secret", lambda *a: False)
     spawned = []
 
     def record(coro, role=None, **k):

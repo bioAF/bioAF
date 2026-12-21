@@ -181,13 +181,33 @@ async def _session_monitor(session) -> None:
 
 
 def _notebook_lifecycle() -> Iteration:
-    """Observe notebook launches and finish their cleanup (app/services/notebook_lifecycle.py)."""
+    """Observe notebook launches and finish their cleanup (notebook_lifecycle), headless runs included."""
     factory = _factory()
 
     async def iteration() -> None:
+        from app.services.notebook_execution_service import NotebookExecutionService
         from app.services.notebook_lifecycle import reconcile_pass
 
         await reconcile_pass(factory)
+        # Finished headless runs whose save or release is still owed (the driver stops polling them).
+        await NotebookExecutionService.reconcile_pending(factory)
+
+    return iteration
+
+
+def _cellxgene_lifecycle() -> Iteration:
+    """Observe starting cellxgene viewers and settle their cleanups (CellxgeneService.reconcile_viewers)."""
+    factory = _factory()
+
+    async def iteration() -> None:
+        from app.adapters.registry import get_cellxgene_adapter
+        from app.services.cellxgene_service import CellxgeneService
+
+        try:
+            get_cellxgene_adapter()
+        except RuntimeError:
+            return  # no cellxgene backend on this installation
+        await CellxgeneService.reconcile_viewers(factory)
 
     return iteration
 
@@ -581,6 +601,7 @@ PERIODIC_JOBS: list[PeriodicJob] = [
         30,
         "Environment build poll error: %s",
     ),
+    _job("cellxgene-lifecycle", _cellxgene_lifecycle, 30, 30, "Cellxgene lifecycle error: %s"),
     _job(
         "work-node-heartbeat",
         _work_node_heartbeat,

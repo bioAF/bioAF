@@ -141,6 +141,16 @@ class TerraformCloud(ABC):
         """After a successful destroy. Default: nothing."""
         return None
 
+    async def after_destroy(self, session, module_name: str, *, succeeded: bool) -> None:
+        """After a destroy ends, however it ended (completed, failed, interrupted). Default: nothing."""
+        return None
+
+    async def before_destroy_apply(self, session, module_name: str, config: dict, plan: dict) -> None:
+        """After a destroy plan is captured and its state verified, before Terraform is started: release
+        what this cloud's controllers must remove while the cluster still exists. Raise to refuse (nothing
+        is destroyed). Default: nothing (the GCP destroy sequence is unchanged)."""
+        return None
+
     # --- cluster settings (the seven editable k8s_* pool settings) ---
 
     @abstractmethod
@@ -416,12 +426,77 @@ class AwsTerraformCloud(TerraformCloud):
             finally:
                 await aws_cluster_settings.finish_apply(session, config, run_id=run_id, succeeded=succeeded)
 
+    async def before_destroy_apply(self, session, module_name, config, plan):
+        # EKS: a viewer's LoadBalancer Service owns a classic ELB and security group that only the
+        # in-cluster controller removes. Destroying EKS first leaves both behind and blocks VPC deletion
+        # (dec-sec step 04 finding). Only when this checked plan really destroys the cluster.
+        if module_name == "compute" and _plan_deletes(plan, "aws_eks_cluster"):
+            from app.services.cellxgene_service import ViewerListenerCleanupIncomplete, release_viewer_listeners
+
+            # The checked plan must destroy this installation's recorded cluster, the one the viewer
+            # adapter is connected to; any other cluster in the plan is not this cleanup's to clear.
+            recorded = (config or {}).get("gke_cluster_name") or ""
+            names = _deleted_names(plan, "aws_eks_cluster")
+            if not recorded or recorded == "null" or names != {recorded}:
+                raise ViewerListenerCleanupIncomplete(
+                    "The destroy plan's EKS cluster is not this installation's recorded cluster, so its viewer load "
+                    "balancers were not touched and nothing was destroyed."
+                )
+            # The cluster instance the checked plan destroys (its endpoint and CA): every inventory and release
+            # is bound to it, so a listing or delete through any other cluster authorizes nothing.
+            target = _deleted_cluster_instance(plan, "aws_eks_cluster")
+            if target is None:
+                raise ViewerListenerCleanupIncomplete(
+                    "The destroy plan does not identify its EKS cluster's endpoint and CA, so its viewer load "
+                    "balancers were not touched and nothing was destroyed."
+                )
+            await release_viewer_listeners(target_instance=target)
+
+    async def after_destroy(self, session, module_name, *, succeeded):
+        if module_name == "compute":
+            from app.services.cellxgene_service import reopen_viewer_creation
+
+            await reopen_viewer_creation()
+
     async def finish_destroy(self, session, module_name):
         if module_name == "compute":
             from app.services import aws_cluster_settings, eks_endpoint
 
             await eks_endpoint.finish_destroy(session)
             await aws_cluster_settings.finish_destroy(session)
+
+
+def _plan_deletes(plan: dict, resource_type: str) -> bool:
+    """Whether a ``terraform show -json`` plan deletes any resource of ``resource_type``."""
+    return any(
+        change.get("type") == resource_type and "delete" in ((change.get("change") or {}).get("actions") or [])
+        for change in (plan or {}).get("resource_changes") or []
+    )
+
+
+def _deleted_cluster_instance(plan: dict, resource_type: str) -> str | None:
+    """The cluster instance (endpoint and CA fingerprint) of the one ``resource_type`` the plan deletes."""
+    from app.adapters.kubernetes.connection import GkeConnection
+
+    instances = set()
+    for change in (plan or {}).get("resource_changes") or []:
+        detail = change.get("change") or {}
+        if change.get("type") == resource_type and "delete" in (detail.get("actions") or []):
+            before = detail.get("before") or {}
+            authority = before.get("certificate_authority") or [{}]
+            ca = (authority[0] or {}).get("data") if isinstance(authority, list) and authority else None
+            instances.add(GkeConnection.instance_of(before.get("endpoint") or "", ca or ""))
+    return instances.pop() if len(instances) == 1 else None
+
+
+def _deleted_names(plan: dict, resource_type: str) -> set[str]:
+    """The ``name`` of each ``resource_type`` the plan deletes (from its prior state)."""
+    names = set()
+    for change in (plan or {}).get("resource_changes") or []:
+        detail = change.get("change") or {}
+        if change.get("type") == resource_type and "delete" in (detail.get("actions") or []):
+            names.add(((detail.get("before") or {}).get("name")) or "")
+    return names
 
 
 _RESTORE = (

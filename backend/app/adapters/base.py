@@ -16,11 +16,18 @@ from app.adapters.models import (
     CurrentObject,
     ContainerObservation,
     ContainerPresence,
+    ExposureObservation,
     NotebookWorkload,
+    OwnedIdentity,
     WorkloadRelease,
     ConnectionDescription,
     ConnectionTarget,
     CellxgeneInstance,
+    ViewerIdentityRead,
+    ViewerObservation,
+    ViewerRelease,
+    ViewerInventory,
+    ViewerWorkload,
     ClusterDetail,
     ClusterMetrics,
     ClusterProbe,
@@ -394,6 +401,11 @@ class StorageProvider(ABC):
         """Shell command to copy a single object ``uri`` to ``local_path`` in a container."""
         raise NotImplementedError
 
+    def cli_copy_in_version(self, uri: str, local_path: str, version: str) -> str:
+        """Shell command to copy exactly ``version`` of object ``uri`` (an ``ObjectIdentity.version``)
+        to ``local_path``; it fails, never falls back, when that version cannot be read."""
+        raise NotImplementedError
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         """Shell command to recursively copy ``local_path`` to a bucket ``uri`` in a container."""
         raise NotImplementedError
@@ -425,8 +437,30 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
-    def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
+    def home_restore_shell(
+        self, remote_prefix: str, local_dir: str, state_file: str, *, exclude: tuple[str, ...] = ()
+    ) -> str:
+        """Shell that restores ``remote_prefix`` -> ``local_dir`` and records the outcome in ``state_file``.
+
+        Always exits 0 (a restore never fails the Pod, as before). ``state_file`` ends up holding
+        ``complete`` (restored), ``empty`` (the prefix holds nothing: a valid first home) or ``failed``
+        (denied, partial or unknown). Only a positive answer from the storage CLI counts as empty.
+        """
+        raise NotImplementedError
+
+    def in_pod_listing_shell(self, prefix: str) -> str | None:
+        """A shell that lists ``prefix`` from inside a staging container, or None to list through this
+        adapter instead (``list_objects``). One discovery contract for every backend."""
+        return None
+
+    def in_pod_listing_result(self, output: str, *, exited_cleanly: bool) -> tuple[bool, list[dict]]:
+        """(complete, files) from that shell's output; an empty prefix is complete, a denial is not."""
+        raise NotImplementedError
+
+    def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
         """Shell command (argv) to recursively sync ``local_dir`` -> ``remote_prefix``.
+
+        ``exclude``: exact relative paths that are never copied (credentials injected at launch).
 
         The directory-mirror counterpart to ``cli_copy_out``. Run at session
         shutdown to persist a home/outputs dir. GCS -> ``gsutil -m rsync -r``;
@@ -951,8 +985,40 @@ class NotebookProvider(ABC):
         """An identifier for the cluster workloads are created in, recorded with each launch."""
         return None
 
-    async def release_session_resources(self, workload: NotebookWorkload) -> WorkloadRelease:
-        """Delete ``workload``'s resources after verifying they still belong to it."""
+    async def workload_cluster_instance(self) -> str | None:
+        """The cluster instance (endpoint and CA fingerprint) this backend's client targets now.
+
+        Recorded with each reservation; every later action is refused through a client for another
+        instance. None when this backend manages no cluster workloads, or the instance cannot be read.
+        """
+        return None
+
+    async def inspect_exposure(self, workload: NotebookWorkload, *, apply: bool) -> ExposureObservation:
+        """Containment's read (and, on ``apply``, change) of ``workload``'s own Service, on its recorded cluster.
+
+        The default manages no Services and reads nothing."""
+        return ExposureObservation(exposed=None, detail="not managed by this backend")
+
+    async def proxy_client(self, workload: NotebookWorkload):
+        """The client the notebook gateway proxies one request through, for the verified ``workload`` (its
+        recorded instance, and its running Pod under the shared ownership rule, checked through that client).
+        The default manages no Pods and confirms none."""
+        from app.exceptions import ConnectionUnavailableError
+
+        raise ConnectionUnavailableError("This session's destination cannot be confirmed.", reason="unconfirmed")
+
+    async def read_owned_identity(self, workload: NotebookWorkload) -> OwnedIdentity:
+        """A verified read of the objects under ``workload``'s names on its recorded cluster.
+
+        Discovery only: it never authorizes an action. The application records what it returns through
+        its one identity decision (an open launch window, or the operator's upgrade step) and acts only on
+        recorded identity. The default manages no workloads and reads nothing.
+        """
+        return OwnedIdentity(state="unreadable")
+
+    async def release_session_resources(self, workload: NotebookWorkload, confirm_release=None) -> WorkloadRelease:
+        """Delete ``workload``'s resources after verifying they still belong to it; ``confirm_release`` (when
+        given) is the caller's authority, confirmed again right before each delete."""
         raise NotImplementedError
 
     @abstractmethod
@@ -1132,7 +1198,9 @@ class CellxgeneProvider(ABC):
         return None
 
     @abstractmethod
-    async def deploy(self, publication_id: int, storage_uri: str, dataset_name: str) -> CellxgeneInstance:
+    async def deploy(
+        self, publication_id: int, storage_uri: str, dataset_name: str, *, workload: ViewerWorkload | None = None
+    ) -> CellxgeneInstance:
         """Deploy a cellxgene instance for an h5ad dataset at ``storage_uri``.
 
         ``storage_uri`` is the dataset's neutral storage URI (``gs://`` on GCP,
@@ -1141,9 +1209,32 @@ class CellxgeneProvider(ABC):
         """
 
     @abstractmethod
-    async def teardown(self, publication_id: int) -> CellxgeneInstance:
-        """Tear down a cellxgene instance. Returns a CellxgeneInstance (stopped)."""
+    async def teardown(self, publication_id: int, *, workload: ViewerWorkload | None = None) -> CellxgeneInstance:
+        """Tear down a cellxgene instance (``workload``: the recorded attempt). Returns a CellxgeneInstance
+        (stopped)."""
 
     @abstractmethod
-    async def get_status(self, publication_id: int) -> CellxgeneInstance:
-        """Get the status of a cellxgene instance."""
+    async def get_status(self, publication_id: int, *, workload: ViewerWorkload | None = None) -> CellxgeneInstance:
+        """Get the status of a cellxgene instance (``workload``: the recorded attempt)."""
+
+    async def workload_cluster_instance(self) -> str | None:
+        """The cluster instance this backend's client targets now, or None (no cluster)."""
+        return None
+
+    async def observe_viewer(self, workload: ViewerWorkload) -> ViewerObservation:
+        """One read of a recorded viewer (step 10). Backends without viewers on a cluster do not support it."""
+        raise NotImplementedError
+
+    async def read_viewer_identity(self, workload: ViewerWorkload) -> ViewerIdentityRead:
+        """Each viewer resource read once for identity discovery (owned with its UID, absent, foreign, unknown) on
+        the recorded cluster. Backends without viewers on a cluster do not support it."""
+        raise NotImplementedError
+
+    async def release_viewer(self, workload: ViewerWorkload, *, service_only: bool = False) -> ViewerRelease:
+        """Release a recorded viewer, verified (step 10)."""
+        raise NotImplementedError
+
+    async def list_viewer_services(self, *, expected_instance: str | None = None) -> ViewerInventory:
+        """Managed Services in the viewer namespace (compute teardown inventory), listed on
+        ``expected_instance`` (refused on any other cluster) and naming the instance it describes."""
+        return ViewerInventory()

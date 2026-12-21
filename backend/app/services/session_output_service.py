@@ -15,17 +15,43 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("bioaf.session_outputs")
 
-# System/hidden files to skip during output registration
-_EXCLUDED_FILENAMES = {
-    ".bash_history",
-    ".Rhistory",
-    ".bash_logout",
-    ".bashrc",
-    ".profile",
-    ".gitconfig",
-    ".DS_Store",
-}
-_EXCLUDED_PREFIXES = (".git/", "__pycache__/", ".ipynb_checkpoints/", ".cache/", ".local/")
+# The manual registration route's own exclusion: a session's inputs, staged under data/.
+MANUAL_ROUTE_EXCLUDED_PREFIXES = ("data/",)
+
+
+def output_eligible(filename: str, *, extra_prefixes: tuple[str, ...] = ()) -> bool:
+    """The one rule for which saved files are a session's outputs (Stop, recovery and the manual route).
+
+    System files and directories (the backend listing's own filter) and hidden files without an extension are
+    never outputs; ``extra_prefixes`` adds a caller's own exclusions (the manual route's inputs)."""
+    from app.adapters.session_files import listing_skips
+
+    if listing_skips(filename):
+        return False
+    if filename.startswith("."):
+        base = filename.lstrip(".")
+        if not base or "." not in base:
+            return False
+    return not any(filename.startswith(prefix) for prefix in extra_prefixes)
+
+
+# Below ``sessions/{id}/``: the saved copy of a home whose restore was never confirmed. It is kept for
+# reconciliation (docs/operations/notebook-sessions.md), never registered as a session output.
+_UNREGISTERED_SESSION_PATHS = ("home-unverified/",)
+
+
+def session_relative_path(uri: str, session_id: int) -> str | None:
+    """The object's path below ``sessions/{session_id}/`` in whichever store holds it, or None."""
+    marker = f"/sessions/{int(session_id)}/"
+    rest = uri.split("://", 1)[-1]
+    _bucket, _, key = rest.partition("/")
+    key = "/" + key
+    if not key.startswith(marker):
+        return None
+    relative = key[len(marker) :]
+    if not relative or relative.startswith("/") or "/../" in f"/{relative}" or relative.endswith("/.."):
+        return None
+    return relative
 
 
 def _file_type_from_extension(filename: str) -> str:
@@ -65,12 +91,21 @@ class SessionOutputService:
 
         from app.models.file import File
 
-        # A save can be retried (a stop whose pod could not be released yet runs the save again):
-        # an output this session already registered is not registered a second time.
-        existing = set(
+        # One registration of a session at a time (Stop, recovery, the registration route): a second
+        # waits for the first to commit, then finds what it registered. The lock is the session's own row,
+        # the lock every other lifecycle path takes first, so no path holds it in another order.
+        from sqlalchemy import text
+
+        await session.execute(
+            text("SELECT id FROM compute_sessions WHERE id = :sid FOR UPDATE"), {"sid": int(session_id)}
+        )
+        # A save can be retried (a stop whose pod could not be released yet runs the save again): an
+        # output this session already registered is recognized by its exact path below the session's
+        # prefix, in either store (it may have moved to results), never by its basename alone.
+        existing_rows = (
             (
                 await session.execute(
-                    select(File.filename).where(
+                    select(File).where(
                         File.source_notebook_session_id == session_id,
                         File.organization_id == organization_id,
                         File.source_type == source_type,
@@ -80,19 +115,39 @@ class SessionOutputService:
             .scalars()
             .all()
         )
+        by_path = {session_relative_path(row.storage_uri or "", session_id): row for row in existing_rows}
+        by_path.pop(None, None)
+        existing = set(by_path)
         registered = 0
         for f in gcs_files:
             filename = f["filename"]
-            if filename in existing:
+            relative = session_relative_path(str(f.get("gcs_uri") or ""), session_id)
+            if relative is not None and relative.startswith(_UNREGISTERED_SESSION_PATHS):
                 continue
-            # Skip excluded files
-            if filename in _EXCLUDED_FILENAMES or filename.startswith("."):
-                if filename in _EXCLUDED_FILENAMES:
+            key = relative if relative is not None else f.get("gcs_uri")
+            if key in existing:
+                row = by_path.get(key)
+                if row is not None and row.storage_uri != f.get("gcs_uri"):
+                    # Already registered and moved (duplicates are skipped, as before). Recovery never
+                    # registers a save while another is owed, so this is a repeated registration request.
+                    logger.info("Session %d output %s is already registered; skipped", session_id, key)
                     continue
-                base = filename.lstrip(".")
-                if not base or "." not in base:
-                    continue
-            if any(filename.startswith(p.rstrip("/")) for p in _EXCLUDED_PREFIXES):
+                if (
+                    row is not None
+                    and row.storage_uri == f.get("gcs_uri")
+                    and f.get("size_bytes") is not None
+                    and row.size_bytes != f.get("size_bytes")
+                ):
+                    # A later confirmed save replaced these bytes at the same path: the File describes
+                    # what is stored now, and is verified again, rather than keeping the earlier attempt's.
+                    row.size_bytes = f.get("size_bytes")
+                    await session.flush()
+                    await FileVerificationService.begin(
+                        session, row, Expectation.none(source_type), expected_size=f.get("size_bytes") or None
+                    )
+                continue
+            existing.add(key)
+            if not output_eligible(filename):
                 continue
 
             file_record = await FileService.create_file_record(
@@ -135,61 +190,79 @@ class SessionOutputService:
         session_id: int,
         working_bucket: str,
         results_bucket: str,
+        *,
+        organization_id: int,
     ) -> str:
-        """Copy session outputs from working to results bucket, then delete from working.
+        """Move each of the session's registered outputs to the same session path in the results store.
 
-        Updates File.storage_uri for all output files to point to the results bucket.
-        Returns the new GCS output prefix in the results bucket.
+        Per File, through the File relocation owners (``FileOrganizationService.publish_copy`` and
+        ``storage_cleanup.record_relocation``): a create-only copy, and the new reference recorded with
+        the old object's cleanup in the caller's transaction. The source is removed only after the
+        caller commits (``storage_cleanup`` pass). Scoped by organization, session and the working
+        store's ``sessions/{id}/`` prefix. A File that cannot be moved now stays readable where it is
+        (logged; the next save retries). Returns the session's results prefix, as before.
         """
-        from sqlalchemy import text as sa_text
+        from sqlalchemy import select
 
         from app.adapters.registry import get_storage_adapter
+        from app.models.file import File
+        from app.services import storage_cleanup
+        from app.services.file_organization import FileOrganizationService
 
         adapter = get_storage_adapter()
-
-        src_prefix = f"sessions/{session_id}/"
-        dst_prefix = f"sessions/{session_id}/"
-        src_uri_prefix = adapter.build_uri(working_bucket, src_prefix)
-
-        copied = 0
-        src_uris: list[str] = []
-        objs = await adapter.list_objects(src_uri_prefix)
-        for obj in objs:
-            src_uri = obj.storage_uri
-            key = adapter.parse_uri(src_uri)[1]
-            dst_name = dst_prefix + key[len(src_prefix) :]
-            dst_uri = adapter.build_uri(results_bucket, dst_name)
-            await adapter.copy(src_uri, dst_uri)
-            src_uris.append(src_uri)
-            copied += 1
-
-        # Update File.storage_uri (+ the gcs_uri mirror) to point to results bucket
-        if copied:
-            old_uri_prefix = adapter.build_uri(working_bucket, src_prefix)
-            new_uri_prefix = adapter.build_uri(results_bucket, dst_prefix)
-            await db.execute(
-                sa_text(
-                    "UPDATE files SET storage_uri = REPLACE(storage_uri, :old, :new), gcs_uri = REPLACE(storage_uri, :old, :new) "
-                    "WHERE source_notebook_session_id = :sid AND storage_uri LIKE :pattern"
-                ),
-                {
-                    "old": old_uri_prefix,
-                    "new": new_uri_prefix,
-                    "sid": session_id,
-                    "pattern": f"{old_uri_prefix}%",
-                },
+        working_prefix = adapter.build_uri(working_bucket, f"sessions/{session_id}/")
+        file_ids = (
+            (
+                await db.execute(
+                    select(File.id)
+                    .where(
+                        File.organization_id == organization_id,
+                        File.source_notebook_session_id == session_id,
+                        File.deleted_at.is_(None),
+                        File.storage_deleted.is_(False),
+                        File.storage_uri.startswith(working_prefix),
+                    )
+                    .order_by(File.id)
+                )
             )
-
-        # Delete from working bucket
-        for src_uri in src_uris:
-            await adapter.delete(src_uri)
+            .scalars()
+            .all()
+        )
+        moved = kept = 0
+        for file_id in file_ids:
+            try:
+                async with db.begin_nested():
+                    file = await storage_cleanup.lock_file_for_storage_change(db, file_id, organization_id)
+                    if file is None or not (file.storage_uri or "").startswith(working_prefix):
+                        continue
+                    relative = session_relative_path(file.storage_uri, session_id)
+                    if relative is None:
+                        continue
+                    destination_uri = adapter.build_uri(results_bucket, f"sessions/{session_id}/{relative}")
+                    previous, destination, proven = await FileOrganizationService.publish_copy(
+                        db, file, org_id=organization_id, source_uri=file.storage_uri, destination_uri=destination_uri
+                    )
+                    await storage_cleanup.record_relocation(
+                        db, file, destination=destination, previous=previous, proven_copy=proven
+                    )
+                    moved += 1
+            except Exception as exc:
+                kept += 1
+                logger.warning(
+                    "Session %d output file %s stays in the working store for now (error_type=%s)",
+                    session_id,
+                    file_id,
+                    type(exc).__name__,
+                )
 
         logger.info(
-            "Moved %d output files for session %d from %s to %s",
-            copied,
+            "Moved %d output files for session %d to the results store (%d kept in working)",
+            moved,
             session_id,
-            working_bucket,
-            results_bucket,
+            kept,
         )
-
-        return adapter.build_uri(results_bucket, dst_prefix)
+        if kept:
+            # The session's prefix moves to results only once every File has: until then the caller keeps
+            # the working prefix and its pending record, and a retry moves the rest (moved Files stay moved).
+            raise RuntimeError(f"{kept} of session {session_id}'s outputs could not be moved to the results store yet")
+        return adapter.build_uri(results_bucket, f"sessions/{session_id}/")

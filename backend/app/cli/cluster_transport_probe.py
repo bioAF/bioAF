@@ -60,12 +60,13 @@ _HOST = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})|\[[0-9A-Fa-f:]{2,45
 
 
 class _Provider:
-    """What ``KubernetesPodProxyTransport`` asks of the notebook adapter: its API client."""
+    """What ``KubernetesPodProxyTransport`` asks of the notebook adapter: the client for the verified
+    destination. The probe's destination is the operator's designated Pod, through the designated client."""
 
     def __init__(self, api_client):
         self._api_client = api_client
 
-    async def _get_api_client_async(self):
+    async def proxy_client(self, workload):
         return self._api_client
 
 
@@ -134,8 +135,19 @@ async def _upstream(api_client, namespace: str, pod: str, session_type: str):
     from app.notebook_gateway.transport import KubernetesPodProxyTransport
     from app.services.notebook_access_grant import AccessGrant
 
-    grant = AccessGrant(user_id=0, organization_id=0, session_id=0, pod_uid="", pod_name=pod, namespace=namespace)
-    return await KubernetesPodProxyTransport(lambda: _Provider(api_client)).upstream(grant, session_type)
+    from app.notebook_gateway.access import SessionAccess
+
+    from app.adapters.notebooks.kubernetes import notebook_workload
+
+    grant = AccessGrant(user_id=0, organization_id=0, session_id=0, pod_uid="probe", pod_name=pod, namespace=namespace)
+    # The designated target stands in for a verified destination (the probe checks transport, not identity).
+    workload = notebook_workload(0, 0, session_type, namespace=namespace, pod_name=pod).model_copy(
+        update={"cluster_instance": "probe", "pod_uid": "probe"}
+    )
+    access = SessionAccess(
+        session_type=session_type, ide_secret=None, cluster_instance="probe", pod_uid="probe", workload=workload
+    )
+    return await KubernetesPodProxyTransport(lambda: _Provider(api_client)).upstream(grant, session_type, access=access)
 
 
 async def _gateway_http(api_client, namespace: str, pod: str, session_type: str) -> None:

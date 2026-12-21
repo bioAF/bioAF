@@ -1,8 +1,8 @@
-"""A notebook launch that fails releases what it created.
+"""A notebook launch that fails reports what it created and deletes nothing itself.
 
-Pod creation precedes Service creation, so a Service failure leaves an accepted pod: it is released
-before the error propagates. A pod-creation error deletes nothing: no resource is known to exist.
-(Launches that fail later are released by the periodic pass; see test_notebook_reconcile.py.)
+Pod creation precedes Service creation, so a Service failure leaves an accepted pod: the launch reports it
+(``LaunchIncomplete``) and the application records it and releases it through the shared, claimed cleanup.
+A pod-creation error deletes nothing. (See test_notebook_reconcile.py for the periodic pass.)
 """
 
 import time
@@ -38,7 +38,7 @@ def adapter(mode_adapter_factory, monkeypatch):
     provider._api_client = MagicMock()
     provider._client_created_at = time.monotonic()
     monkeypatch.setattr(provider, "ensure_notebook_namespace", AsyncMock())
-    monkeypatch.setattr(provider, "_ensure_gcs_secret", lambda ns: False)
+    monkeypatch.setattr(provider, "_ensure_gcs_secret", lambda *a: False)
     return provider
 
 
@@ -57,6 +57,7 @@ class LaunchCore(FakeCore):
         self.pods[POD] = notebook_pod(
             42, int(labels["bioaf.io/user"]), labels["bioaf.io/type"], phase="Pending", labels=labels
         )
+        return self.pods[POD]  # as the API server answers a create: the object, with its UID
 
     def create_namespaced_service(self, namespace, body, **_):
         self.calls.append(("create", "service", body["metadata"]["name"]))
@@ -66,15 +67,24 @@ class LaunchCore(FakeCore):
 
 
 @pytest.mark.asyncio
-async def test_a_service_failure_after_the_pod_was_created_releases_the_pod(adapter, monkeypatch):
+async def test_a_service_failure_after_the_pod_was_created_returns_the_evidence_and_deletes_nothing(
+    adapter, monkeypatch
+):
+    """Review of 4aefd563 (finding 1): the adapter released the accepted Pod itself. The cleanup decision
+    belongs to the application (the shared, claimed lifecycle operation): the launch reports what exists."""
+    from app.adapters.models import LaunchIncomplete
+
     core = LaunchCore(service_error=ApiException(status=500, reason="boom"))
     monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
 
-    with pytest.raises(ApiException):
+    with pytest.raises(LaunchIncomplete) as raised:
         await adapter._k8s_launch_session(_spec())
 
-    assert ("delete", "pod", POD, "bioaf-notebooks", "pod-uid-1") in core.calls
-    assert POD not in core.pods
+    assert core.deletes() == []
+    assert POD in core.pods
+    evidence = raised.value.info
+    assert (evidence.pod_name, evidence.pod_uid) == (POD, "pod-uid-1")
+    assert isinstance(raised.value.__cause__, ApiException)
 
 
 @pytest.mark.asyncio
@@ -87,8 +97,12 @@ async def test_a_pod_creation_error_deletes_nothing(adapter, monkeypatch):
     core.create_namespaced_pod = refuse
     monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
 
-    with pytest.raises(ApiException):
+    from app.adapters.models import LaunchIncomplete
+
+    # The access Secret was created first: the refusal is reported with what exists (its cause kept).
+    with pytest.raises(LaunchIncomplete) as raised:
         await adapter._k8s_launch_session(_spec())
+    assert isinstance(raised.value.__cause__, ApiException)
     assert core.deletes() == []
 
 

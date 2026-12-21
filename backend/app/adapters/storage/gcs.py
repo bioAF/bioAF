@@ -21,6 +21,7 @@ from app.adapters.storage.digest import ForwardStream, forward_source
 from app.adapters.storage.digest import is_seekable as _seekable
 from app.adapters.storage.digest import ordered_md5, read_exact
 from app.adapters.storage.local_fs import LocalObjectFilesystem
+from app.adapters.session_files import listing_skips
 from app.adapters.storage.uri import split_storage_uri
 from app.platform.run_output_layout import directory_prefix
 from app.platform.shell_args import ShellExpr, absolute_path, shell_join, shell_word
@@ -125,7 +126,10 @@ def gcs_cli_source(operand: str) -> str:
 # encoded), the token reaches curl on stdin, the download lands in a temporary file beside the
 # destination, and only a matching crc32c (`gcloud storage hash`) moves it into place. Any failure
 # removes the temporary file and leaves the destination as it was.
-_VERIFIED_FETCH = r"""u=$1; d=$2
+_VERIFIED_FETCH = r"""u=$1; d=$2; g=${3:-}
+case $g in ''|[0-9]*) ;; *) echo "bioAF: not a generation: $g" >&2; exit 1 ;; esac
+case $g in *[!0-9]*) echo "bioAF: not a generation: $g" >&2; exit 1 ;; esac
+q=${g:+&generation=$g}
 case $u in gs://?*/?*) ;; *) echo "bioAF: not an object URI: $u" >&2; exit 1 ;; esac
 r=${u#gs://}; b=${r%%/*}; k=${r#*/}
 enc() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g'; }
@@ -133,15 +137,65 @@ ep=$(gcloud config get-value api_endpoint_overrides/storage 2>/dev/null)
 url="${ep:-https://storage.googleapis.com/}"; url="${url%/}/storage/v1/b/$(enc "$b")/o/$(enc "$k")"
 tok=$(gcloud auth print-access-token) || { echo "bioAF: no storage credentials for $u" >&2; exit 1; }
 api() { printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -fsS -K - "$@"; }
-want=$(api "$url?fields=crc32c" | sed -n 's/.*"crc32c" *: *"\([^"]*\)".*/\1/p')
+want=$(api "$url?fields=crc32c$q" | sed -n 's/.*"crc32c" *: *"\([^"]*\)".*/\1/p')
 [ -n "$want" ] || { echo "bioAF: could not read $u" >&2; exit 1; }
 tmp=$(mktemp "${d%/*}/.bioaf-partial.XXXXXX") || exit 1
 trap 'rm -f "$tmp"' EXIT
-api -o "$tmp" "$url?alt=media" || { echo "bioAF: could not download $u" >&2; exit 1; }
+api -o "$tmp" "$url?alt=media$q" || { echo "bioAF: could not download $u" >&2; exit 1; }
 got=$(gcloud storage hash "$(printf '%s' "$tmp" | sed 's/[[*?]/[&]/g')" --skip-md5 --format='value(crc32c_hash)') || exit 1
 [ "$got" = "$want" ] || { echo "bioAF: checksum mismatch for $u" >&2; exit 1; }
 mv -f "$tmp" "$d" || exit 1
 trap - EXIT"""
+
+
+# -- in-Pod session listing (``gsutil ls`` in the staging sidecar; GCP's established behavior) -------
+
+
+def parse_gsutil_ls_output(raw_output: str) -> list[dict]:
+    """Parse ``gsutil ls -l -r`` output into a list of {gcs_uri, size_bytes, filename}.
+
+    Each line looks like:
+       1234567  2026-04-04T12:00:00Z  gs://bucket/path/to/file.txt
+    The final summary line starts with TOTAL: and is skipped.
+    """
+    files: list[dict] = []
+    for line in raw_output.strip().splitlines():
+        line = line.strip()
+        if not line or line.startswith("TOTAL:"):
+            continue
+        match = re.match(r"^\s*(\d+)\s+\S+\s+(gs://.+)$", line)
+        if match:
+            size_bytes = int(match.group(1))
+            gcs_uri = match.group(2)
+            filename = gcs_uri.rsplit("/", 1)[-1] if "/" in gcs_uri else gcs_uri
+            if not filename or listing_skips(filename):
+                continue
+            files.append({"gcs_uri": gcs_uri, "size_bytes": size_bytes, "filename": filename})
+    return files
+
+
+def gsutil_listing_is_empty(raw_output: str) -> bool:
+    """Whether a failed ``gsutil ls`` failed only because the prefix holds no objects.
+
+    gsutil exits 1 both for an empty prefix and for a denied or failed listing; only the first is a
+    complete (empty) answer. A denial or any other error message is never read as empty.
+    """
+    text = raw_output or ""
+    if "matched no objects" not in text:
+        return False
+    lowered = text.lower()
+    return not any(
+        word in lowered for word in ("accessdenied", "403", "401", "exception: 4", "unauthorized", "forbidden")
+    )
+
+
+def _rsync_exclusion(paths: tuple[str, ...]) -> list[str]:
+    """``gsutil rsync -x``: one anchored regular expression matching exactly these relative paths."""
+    if not paths:
+        return []
+    import re as _re
+
+    return ["-x", "^(" + "|".join(_re.escape(p) for p in paths) + ")$"]
 
 
 def gcs_fetch_command(uri: str, dest: str, copy: str) -> str:
@@ -383,6 +437,13 @@ class GcsStorageProvider(StorageProvider):
         dest = absolute_path(local_path)
         return gcs_fetch_command(remote, dest, shell_join(["gcloud", "storage", "cp", self._source(remote), dest]))
 
+    def cli_copy_in_version(self, uri: str, local_path: str, version: str) -> str:
+        # Exactly the recorded generation, through the checksummed JSON API fetch (any object name).
+        generation = version.removeprefix("generation:")
+        if not version.startswith("generation:") or not generation.isdigit():
+            raise ValidationError("A Cloud Storage object version must be a generation")
+        return shell_join(["sh", "-c", _VERIFIED_FETCH, "sh", self._remote(uri), absolute_path(local_path), generation])
+
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["gcloud", "storage", "cp", "-r", self._source(absolute_path(local_path)), self._remote(uri)])
 
@@ -414,8 +475,56 @@ class GcsStorageProvider(StorageProvider):
         rsync = shell_join(["gsutil", "-m", "rsync", "-r", self._remote(remote_prefix), absolute_path(local_dir)])
         return ["/bin/sh", "-c", f"{rsync} || true"]
 
-    def sync_out_command(self, local_dir: str, remote_prefix: str) -> list[str]:
-        rsync = shell_join(["gsutil", "-m", "rsync", "-r", absolute_path(local_dir), self._remote(remote_prefix)])
+    def home_restore_shell(
+        self, remote_prefix: str, local_dir: str, state_file: str, *, exclude: tuple[str, ...] = ()
+    ) -> str:
+        # gsutil rsync exits 1 for a missing prefix as well as a failure, so a failed rsync is
+        # empty only when a listing says, without a denial, that the prefix matched no objects.
+        rsync = shell_join(
+            [
+                "gsutil",
+                "-m",
+                "rsync",
+                "-r",
+                *_rsync_exclusion(exclude),
+                self._remote(remote_prefix),
+                absolute_path(local_dir),
+            ]
+        )
+        listing = shell_join(["gsutil", "ls", self._remote(remote_prefix)])
+        state = shell_word(state_file)
+        return (
+            f"if {rsync}; then S=complete; "
+            f"else L=$({listing} 2>&1); "
+            'case "$L" in *AccessDenied*|*403*|*401*|*Forbidden*|*Unauthorized*) S=failed;; '
+            '*"matched no objects"*) S=empty;; *) S=failed;; esac; fi; '
+            f'mkdir -p "$(dirname {state})" && echo "$S" > {state}'
+        )
+
+    def in_pod_listing_shell(self, prefix: str) -> str | None:
+        # GCP lists a session's saved files from inside the Pod, with the Pod's own credentials
+        # (moving the listing to the host broke output persistence on GCP once; see its regression test).
+        return f"gsutil ls -l -r {shell_word(self._remote(prefix))}**"
+
+    def in_pod_listing_result(self, output: str, *, exited_cleanly: bool) -> tuple[bool, list[dict]]:
+        if exited_cleanly:
+            return True, parse_gsutil_ls_output(output)
+        return (True, []) if gsutil_listing_is_empty(output) else (False, [])
+
+    def sync_out_command(self, local_dir: str, remote_prefix: str, *, exclude: tuple[str, ...] = ()) -> list[str]:
+        # -e: symlinks are skipped, never followed out of the directory being saved (as on S3).
+        rsync = shell_join(
+            [
+                "gsutil",
+                "-m",
+                "rsync",
+                "-r",
+                "-e",
+                *_rsync_exclusion(exclude),
+                absolute_path(local_dir),
+                self._remote(remote_prefix),
+            ]
+        )
         return ["/bin/sh", "-c", rsync]
 
     def staging_image(self) -> str:

@@ -411,9 +411,10 @@ class TestCloudCopyCommandsContinued:
                 sh.run(argv[2])
         assert sh.calls() == [
             ["-m", "rsync", "-r", "gs://w/home/1 2/", "/home/jo vyan"],
-            ["-m", "rsync", "-r", "/home/jo vyan", "gs://w/home/1 2/"],
+            # Saves never follow a symlink out of the directory (dec-aws step 10 review).
+            ["-m", "rsync", "-r", "-e", "/home/jo vyan", "gs://w/home/1 2/"],
             ["s3", "sync", "s3://w/home/1 2/", "/home/jo vyan"],
-            ["s3", "sync", "/home/jo vyan", "s3://w/home/1 2/"],
+            ["s3", "sync", "--no-follow-symlinks", "/home/jo vyan", "s3://w/home/1 2/"],
         ]
 
     def test_auth_key_path_is_one_argument(self, sh):

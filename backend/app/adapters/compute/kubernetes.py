@@ -63,7 +63,11 @@ from app.adapters.kubernetes.cluster_location import (
     resolve_gke_cluster_location,
 )
 from app.adapters.kubernetes.connection import GkeConnection, k8s_call
-from app.adapters.kubernetes.service_account import ensure_service_account_annotations
+from app.adapters.kubernetes.service_account import (
+    ServiceAccountBindingError,
+    confirm_service_account_annotations,
+    ensure_service_account_annotations,
+)
 from app.adapters.models import (
     ConnectionDescription,
     ConnectionTarget,
@@ -597,6 +601,18 @@ class KubernetesComputeProvider(ComputeProvider):
         except ConnectionTargetInvalidError:
             return KUBECTL_SETUP_GUIDE
 
+    async def _acquire(self, *, core: bool = False, batch: bool = False, rbac: bool = False, apps: bool = False):
+        """This operation's clients from the shared connection (``GkeConnection.acquire``), all built from one
+        cached client, so an operation never mixes clients for two clusters across a refresh."""
+        return await self._gke.acquire(
+            None,
+            refresh=False,
+            core=self._get_k8s_core_client if core else None,
+            batch=self._get_k8s_batch_client if batch else None,
+            rbac=self._get_k8s_rbac_client if rbac else None,
+            apps=self._get_k8s_apps_client if apps else None,
+        )
+
     def _connection_clients(self):
         return self._get_k8s_core_client(), self._get_k8s_batch_client()
 
@@ -838,9 +854,8 @@ class KubernetesComputeProvider(ComputeProvider):
             image=image,
         )
 
-        core_v1 = await k8s_call(self._get_k8s_core_client)
-        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
-        apps_v1 = await k8s_call(self._get_k8s_apps_client)
+        handle = await self._acquire(core=True, rbac=True, apps=True)
+        core_v1, rbac_v1, apps_v1 = handle.core, handle.rbac, handle.apps
         ns = "kube-system"
 
         def _apply(create, kind: str, replace=None) -> None:
@@ -982,8 +997,8 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         from kubernetes.client.rest import ApiException
 
-        core_v1 = await k8s_call(self._get_k8s_core_client)
-        rbac_v1 = await k8s_call(self._get_k8s_rbac_client)
+        handle = await self._acquire(core=True, rbac=True)
+        core_v1, rbac_v1 = handle.core, handle.rbac
 
         # Check if namespace already exists
         try:
@@ -1091,23 +1106,25 @@ class KubernetesComputeProvider(ComputeProvider):
         """
         core_v1 = self._get_k8s_core_client()
         desired = self._pod_identity.pod_identity_annotations(identity)
-        ensure_service_account_annotations(
-            core_v1, namespace=namespace, service_account=PIPELINE_RUNNER_SERVICE_ACCOUNT, desired=desired
-        )
         try:
-            account = core_v1.read_namespaced_service_account(name=PIPELINE_RUNNER_SERVICE_ACCOUNT, namespace=namespace)
-        except Exception as exc:
-            raise PipelineRunnerIdentityError(
-                f"Could not read the {PIPELINE_RUNNER_SERVICE_ACCOUNT} service account in {namespace} to confirm "
-                "its cloud identity, so the Job was not submitted."
-            ) from exc
-        current = (account.metadata.annotations if account.metadata else None) or {}
-        if any(current.get(key) != value for key, value in desired.items()):
+            confirm_service_account_annotations(
+                core_v1,
+                namespace=namespace,
+                service_account=PIPELINE_RUNNER_SERVICE_ACCOUNT,
+                desired=desired,
+                workload="pipeline",
+            )
+        except ServiceAccountBindingError as exc:
+            if exc.reason == "unreadable":
+                raise PipelineRunnerIdentityError(
+                    f"Could not read the {PIPELINE_RUNNER_SERVICE_ACCOUNT} service account in {namespace} to confirm "
+                    "its cloud identity, so the Job was not submitted."
+                ) from exc
             raise PipelineRunnerIdentityError(
                 f"The {PIPELINE_RUNNER_SERVICE_ACCOUNT} service account in {namespace} is not bound to the configured "
                 "pipeline runner role and could not be corrected, so the Job was not submitted. Check that the "
                 "backend may patch service accounts in that namespace."
-            )
+            ) from exc
 
     # -- K8s API implementations (production) --
 
@@ -1518,8 +1535,8 @@ class KubernetesComputeProvider(ComputeProvider):
         head_running: bool | None = None
         try:
             await self._ensure_cluster_config_fresh()
-            core_client = await k8s_call(self._get_k8s_core_client)
-            batch_client = await k8s_call(self._get_k8s_batch_client)
+            handle = await self._acquire(core=True, batch=True)
+            core_client, batch_client = handle.core, handle.batch
             job_running, uid = await self._launch_job(batch_client, namespace, run_id, job_id, job_uid)
             # The Job's state is known from here on, whatever the pod lists do.
             head_running = await self._head_running(core_client, namespace, job_id, uid)
@@ -1645,12 +1662,13 @@ class KubernetesComputeProvider(ComputeProvider):
             return None
         try:
             await self._ensure_cluster_config_fresh()
-            batch_client = await k8s_call(self._get_k8s_batch_client)
+            handle = await self._acquire(core=True, batch=True)
+            batch_client = handle.batch
             namespace = namespace or DEFAULT_PIPELINE_NAMESPACE
             running, uid = await self._launch_job(batch_client, namespace, run_id, job_id, job_uid)
             if not running and uid:
                 # The Job is gone or ended, but a pod of it (an orphaned head) may still be running.
-                core_client = await k8s_call(self._get_k8s_core_client)
+                core_client = handle.core
                 running = await self._head_running(core_client, namespace, job_id, uid)
             return running
         except Exception as exc:

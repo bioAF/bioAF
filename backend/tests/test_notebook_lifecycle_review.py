@@ -191,7 +191,7 @@ async def test_an_idle_stop_retry_saves_outputs_before_deleting(session, admin_u
     await _pass(factory, healthy, monkeypatch, now=T0 + timedelta(minutes=5))
 
     assert healthy.terminated and healthy.terminated[0]["ran"] is True
-    assert healthy.released == []
+    assert healthy.released == [ns.id]  # released inside the one terminate call, after its save was recorded
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 
 from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
+from tests.support.notebook_identity import verified_session
 
 
 class TestDataSyncInitContainer:
@@ -79,22 +80,24 @@ class TestTerminateGitFlow:
     async def test_terminate_attempts_git_commit(self):
         """Terminate should attempt final git commit before GCS sync."""
         provider = KubernetesNotebookProvider()
-
-        mock_core_client = MagicMock()
+        _core, verified = verified_session(provider)
         mock_stream_result = "GIT_BRANCH=session/42-test\nGIT_HASH=abc123\n"
 
-        with patch.object(provider, "_get_k8s_core_client", return_value=mock_core_client):
-            with patch("kubernetes.stream.stream", return_value=mock_stream_result) as mock_stream:
-                result = await provider._k8s_terminate_session(
-                    session_id=42,
-                    pod_name="bioaf-notebook-42",
-                    namespace="bioaf-notebooks",
-                    gcs_home_prefix="gs://bucket/home/1/",
-                )
+        with patch("kubernetes.stream.stream", return_value=mock_stream_result) as mock_stream:
+            result = await provider._k8s_terminate_session(
+                session_id=42,
+                pod_name="bioaf-notebook-42",
+                namespace="bioaf-notebooks",
+                working_bucket="bucket",
+                gcs_home_prefix="gs://bucket/home/1/",
+                **verified,
+            )
 
         assert result["status"] == "stopped"
-        # stream should have been called at least twice: git commit + gcs sync
-        assert mock_stream.call_count >= 2
+        commands = [" ".join(c.kwargs.get("command") or []) for c in mock_stream.call_args_list]
+        # The final git commit runs first, in the notebook container, before the home save.
+        assert "git add" in commands[0] and mock_stream.call_args_list[0].kwargs["container"] == "notebook"
+        assert any("/home/jovyan" in c for c in commands[1:])
 
     @pytest.mark.asyncio
     async def test_terminate_stores_git_info(self):
@@ -103,7 +106,8 @@ class TestTerminateGitFlow:
         from unittest.mock import AsyncMock
 
         mock_db = AsyncMock()
-        mock_db.execute = AsyncMock()
+        # The cluster configuration read (no stored settings) and the git info update both go through it.
+        mock_db.execute = AsyncMock(return_value=MagicMock(fetchall=lambda: []))
         mock_db.commit = AsyncMock()
 
         @asynccontextmanager
@@ -111,18 +115,18 @@ class TestTerminateGitFlow:
             yield mock_db
 
         provider = KubernetesNotebookProvider(session_factory=mock_factory)
-
-        mock_core_client = MagicMock()
+        _core, verified = verified_session(provider)
         mock_stream_result = "GIT_BRANCH=session/42-test\nGIT_HASH=abc123\n"
 
-        with patch.object(provider, "_get_k8s_core_client", return_value=mock_core_client):
-            with patch("kubernetes.stream.stream", return_value=mock_stream_result):
-                await provider._k8s_terminate_session(
-                    session_id=42,
-                    pod_name="bioaf-notebook-42",
-                    namespace="bioaf-notebooks",
-                    gcs_home_prefix="gs://bucket/home/1/",
-                )
+        with patch("kubernetes.stream.stream", return_value=mock_stream_result):
+            await provider._k8s_terminate_session(
+                session_id=42,
+                pod_name="bioaf-notebook-42",
+                namespace="bioaf-notebooks",
+                working_bucket="bucket",
+                gcs_home_prefix="gs://bucket/home/1/",
+                **verified,
+            )
 
         # Should have updated git info in DB
         calls = mock_db.execute.call_args_list
@@ -138,16 +142,19 @@ class TestTerminateGitFlow:
     async def test_terminate_handles_no_git_gracefully(self):
         """Terminate should not fail if git is not set up in the pod."""
         provider = KubernetesNotebookProvider()
-
-        mock_core_client = MagicMock()
+        _core, verified = verified_session(provider)
         # Empty result means no git repo
-        with patch.object(provider, "_get_k8s_core_client", return_value=mock_core_client):
-            with patch("kubernetes.stream.stream", return_value=""):
-                result = await provider._k8s_terminate_session(
-                    session_id=42,
-                    pod_name="bioaf-notebook-42",
-                    namespace="bioaf-notebooks",
-                    gcs_home_prefix="gs://bucket/home/1/",
-                )
+        with patch("kubernetes.stream.stream", return_value="") as mock_stream:
+            result = await provider._k8s_terminate_session(
+                session_id=42,
+                pod_name="bioaf-notebook-42",
+                namespace="bioaf-notebooks",
+                working_bucket="bucket",
+                gcs_home_prefix="gs://bucket/home/1/",
+                **verified,
+            )
 
         assert result["status"] == "stopped"
+        # The git step really ran (and found no repository): the stop went on to its saves.
+        commands = [" ".join(c.kwargs.get("command") or []) for c in mock_stream.call_args_list]
+        assert "git add" in commands[0] and len(commands) > 1

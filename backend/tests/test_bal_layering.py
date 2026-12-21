@@ -796,3 +796,46 @@ def test_aws_cli_allowlist_has_no_stale_entries():
 def test_aws_cli_allowlist_count_is_pinned():
     """Frozen at 0: AWS CLI calls must go through an adapter, never the service layer."""
     assert len(AWS_CLI_ALLOWLIST) == 0
+
+
+# -- Provider implementations stay behind the BAL contract (ADR-065) --------------------------------------
+#
+# Services decide through the provider interface and the normalized models; they never import a concrete
+# provider implementation (``app/adapters/<kind>/<provider>.py``). Review of 7cb40c8d finding 6.
+
+_PROVIDER_MODULES = frozenset({"kubernetes", "gcs", "s3", "ec2", "gce", "local"})
+
+
+def _provider_implementation_imports(source: str) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        names = []
+        if isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module]
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        for name in names:
+            parts = name.split(".")
+            if len(parts) == 4 and parts[:2] == ["app", "adapters"] and parts[3] in _PROVIDER_MODULES:
+                found.add(name)
+    return found
+
+
+def test_provider_implementation_detector_matches_concrete_modules_only():
+    assert _provider_implementation_imports("from app.adapters.cellxgene.kubernetes import x") == {
+        "app.adapters.cellxgene.kubernetes"
+    }
+    assert _provider_implementation_imports("def f():\n    import app.adapters.storage.gcs\n") == {
+        "app.adapters.storage.gcs"
+    }
+    assert _provider_implementation_imports("from app.adapters.models import ViewerWorkload") == set()
+    assert _provider_implementation_imports("from app.adapters.kubernetes.connection import k8s_call") == set()
+
+
+def test_no_service_imports_a_provider_implementation():
+    leaks = {}
+    for path in sorted((_BACKEND_APP / "services").rglob("*.py")):
+        found = _provider_implementation_imports(path.read_text())
+        if found:
+            leaks[str(path.relative_to(_BACKEND_APP))] = sorted(found)
+    assert leaks == {}

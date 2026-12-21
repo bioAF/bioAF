@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
+from app.adapters.kubernetes.key_secret import StagedSecret
 
 SERVICE = 65532
 
@@ -22,6 +23,7 @@ SERVICE = 65532
 def adapter():
     provider = KubernetesCellxgeneProvider()
     provider._cluster_config = {"gke_cluster_endpoint": "https://10.0.0.1", "gke_cluster_ca_cert": ""}
+    provider._gke.client_instance = lambda: "instance-a"  # the recorded attempt's cluster
     return provider
 
 
@@ -30,7 +32,14 @@ async def _pod_spec(adapter, *, has_key: bool, uri: str = "gs://bucket/data.h5ad
     patches = [
         patch.object(adapter, "_get_api_client_async", new_callable=AsyncMock),
         patch.object(adapter, "_resolve_image", new_callable=AsyncMock, return_value="img@sha256:" + "a" * 64),
-        patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=has_key),
+        patch.object(
+            adapter,
+            "_ensure_gcp_secret",
+            new_callable=AsyncMock,
+            return_value=StagedSecret(uid="key-uid") if has_key else None,
+        ),
+        # The staging configuration (verified target, key mode) is covered in test_key_secret_staging.py.
+        patch("app.adapters.kubernetes.key_secret.staging_config", new_callable=AsyncMock, return_value={}),
         patch.object(adapter, "_get_k8s_apps_client", return_value=mock_apps),
         patch.object(adapter, "_get_k8s_core_client", return_value=MagicMock()),
         patch.object(adapter, "_get_k8s_rbac_client", return_value=MagicMock()),
@@ -42,7 +51,7 @@ async def _pod_spec(adapter, *, has_key: bool, uri: str = "gs://bucket/data.h5ad
         p.start()
     try:
         adapter._namespace_ready = True
-        await adapter.deploy(1, uri, "Dataset")
+        await adapter.deploy(1, uri, "Dataset", workload=viewer_workload(1, cluster_instance="instance-a"))
     finally:
         for p in reversed(patches):
             p.stop()
@@ -96,7 +105,7 @@ async def test_the_gcs_key_is_readable_through_the_pod_group_only(adapter):
 async def test_aws_irsa_downloads_run_the_same_way(adapter):
     from app.adapters.storage.s3 import S3StorageProvider
 
-    with patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=False):
+    with patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=None):
         spec = await _pod_spec(adapter, has_key=False, uri="s3://bucket/data.h5ad", storage=S3StorageProvider())
     _hardened(spec.init_containers[0])
     assert "aws s3 cp" in spec.init_containers[0].command[2]

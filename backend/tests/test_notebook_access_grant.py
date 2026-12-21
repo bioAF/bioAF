@@ -255,3 +255,58 @@ def test_the_content_token_validator_refuses_an_access_credential():
 
     with pytest.raises(ValidationError):
         validate_content_token(grants.access_credential(_grant()))
+
+
+# -- plan amendment step 3: the shared access decision ------------------------------------------
+
+
+@pytest.fixture
+def managed_pod():
+    """A cluster-backed adapter: tickets are issued only through the recorded instance and Pod UID."""
+    from unittest.mock import AsyncMock
+
+    from app.adapters.notebooks.kubernetes import notebook_workload
+
+    adapter = MagicMock(name="managed notebook adapter")
+    adapter.manages_workloads = True
+    adapter.resolve_workload = MagicMock(
+        side_effect=lambda ns: (notebook_workload(ns.id, ns.user_id, "jupyter", pod_name="bioaf-notebook-41"), None)
+    )
+    adapter.live_pod_uid = AsyncMock(return_value="pod-uid-1")
+    with patch("app.services.notebook_access_grant.get_notebook_adapter", return_value=adapter):
+        yield adapter
+
+
+@pytest.mark.parametrize(
+    "lifecycle",
+    [None, {"cluster_instance": "instance-test"}],
+    ids=["nothing recorded", "upgrade found nothing, then a Pod appeared"],
+)
+@pytest.mark.asyncio
+async def test_no_ticket_without_the_recorded_identity(
+    client, session, comp_bio_token, running, managed_pod, lifecycle
+):
+    """Thirteenth review (finding 5): tickets were issued for unbound records and for a Pod that appeared
+    after the upgrade step confirmed none existed."""
+    if lifecycle is not None:
+        running.provider_metadata = {**running.provider_metadata, "lifecycle": lifecycle}
+        await session.commit()
+    response = await _open(client, comp_bio_token, running.id)
+    assert response.status_code != 200
+    managed_pod.live_pod_uid.assert_not_awaited()
+    assert (await session.execute(select(NotebookAccessTicket))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_a_ticket_is_bound_to_the_recorded_instance_and_pod(
+    client, session, comp_bio_token, running, managed_pod
+):
+    running.provider_metadata = {
+        **running.provider_metadata,
+        "lifecycle": {"cluster_instance": "instance-test", "pod_uid": "pod-uid-1"},
+    }
+    await session.commit()
+    response = await _open(client, comp_bio_token, running.id)
+    assert response.status_code == 200, response.text
+    checked = managed_pod.live_pod_uid.await_args.args[0]
+    assert (checked.cluster_instance, checked.pod_uid, checked.strict) == ("instance-test", "pod-uid-1", True)

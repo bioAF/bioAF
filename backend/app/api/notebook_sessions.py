@@ -349,6 +349,102 @@ async def open_session_access(
     )
 
 
+async def _manual_sync(session: AsyncSession, notebook_session) -> None:
+    """Save the home through the notebook adapter after the shared checks; record what happened.
+
+    A sync that ran records its outcome under its own claim and the Pod UID it acted on, before the claim is
+    released (``notebook_lifecycle.record_under_claim``): a sync whose claim expired or was taken over records
+    nothing. Outcomes of a sync that never ran (not attempted) are recorded as before."""
+    from datetime import datetime, timezone
+
+    from app.adapters.session_status import transition_in
+    from app.services.notebook_lifecycle import (
+        acquire,
+        adopt_in_window,
+        record_under_claim,
+        release_save_claim,
+        verify_workload,
+    )
+
+    adapter = get_notebook_adapter()
+    outcome: dict = {"at": datetime.now(timezone.utc).isoformat()}
+    claim = None
+    workload = None
+    try:
+        verdict = await verify_workload(adapter, notebook_session)
+        if verdict.kind in ("blocked", "deferred"):
+            outcome.update(state="not_attempted", detail=(verdict.cleanup or {}).get("detail") or verdict.kind)
+        else:
+            workload = verdict.workload
+            if verdict.kind == "ok" and workload is not None:
+                # The identity Stop and recovery act on: inside a launch window the launch's own Pod is adopted
+                # (its UID recorded and committed) first; no command runs without a recorded Pod UID.
+                workload = await adopt_in_window(session, adapter, notebook_session, workload)
+                if workload is not None and not workload.pod_uid:
+                    workload = None
+            # The one acquisition (as Stop and cleanup take it), against the current row: still running or idle,
+            # not blocked, on the identity verified. A manual sync never records an owed save of its own.
+            acquired = None
+            if verdict.kind == "ok" and workload is None:
+                outcome.update(state="not_attempted", detail="the session's workload could not be confirmed yet")
+            elif (
+                acquired := await acquire(
+                    session,
+                    notebook_session,
+                    workload=workload if verdict.kind == "ok" else None,
+                    statuses=("running", "idle"),
+                    sync=True,
+                )
+            ) is None:
+                outcome.update(state="not_attempted", detail="another save is in progress or the session changed")
+            else:
+                claim = acquired.token
+                try:
+                    await adapter.sync_session_storage(
+                        session_id=notebook_session.id,
+                        pod_name=notebook_session.compute_job_ref,
+                        namespace=notebook_session.provider_namespace or "bioaf-notebooks",
+                        gcs_prefix=notebook_session.gcs_home_prefix,
+                        workload=workload,
+                    )
+                    outcome["state"] = "saved"
+                except Exception as exc:
+                    logger.warning(
+                        "Manual sync of notebook session %s failed: %s", notebook_session.id, type(exc).__name__
+                    )
+                    outcome.update(state="failed", detail=type(exc).__name__)
+                try:
+                    # Recorded only while the ownership it was acquired under still holds (the shared rule).
+                    if not await record_under_claim(
+                        session, notebook_session, {"manual_sync": outcome}, ownership=acquired.ownership
+                    ):
+                        logger.warning(
+                            "Manual sync of notebook session %s lost its claim; its outcome is not recorded",
+                            notebook_session.id,
+                        )
+                finally:
+                    await release_save_claim(session, notebook_session, claim)
+                    await session.commit()
+                return
+    except Exception as exc:
+        logger.warning("Manual sync of notebook session %s failed: %s", notebook_session.id, type(exc).__name__)
+        outcome.update(state="failed", detail=type(exc).__name__)
+        if claim is not None:
+            return  # a sync that ran records only under its claim
+    try:
+        await transition_in(
+            session,
+            organization_id=notebook_session.organization_id,
+            session_id=notebook_session.id,
+            expected_statuses=None,
+            expected_job_ref=notebook_session.compute_job_ref,
+            lifecycle={"manual_sync": outcome},
+        )
+        await session.commit()
+    except Exception:
+        logger.exception("Could not record the manual sync outcome for notebook session %s", notebook_session.id)
+
+
 @router.post("/sessions/{session_id}/sync")
 async def sync_session(
     session_id: int,
@@ -360,18 +456,10 @@ async def sync_session(
     if notebook_session.status != "running":
         raise HTTPException(400, "Session is not running")
 
-    # Attempt session storage sync (best-effort), via the notebook adapter.
+    # Best effort, with the same acknowledgement as before; the outcome is recorded on the session for
+    # operators and never stands in for a confirmed save (Stop saves again before releasing anything).
     if notebook_session.compute_job_ref and notebook_session.gcs_home_prefix:
-        try:
-            adapter = get_notebook_adapter()
-            await adapter.sync_session_storage(
-                session_id=notebook_session.id,
-                pod_name=notebook_session.compute_job_ref,
-                namespace=notebook_session.provider_namespace or "bioaf-notebooks",
-                gcs_prefix=notebook_session.gcs_home_prefix,
-            )
-        except Exception:
-            pass  # Best effort in local/test mode
+        await _manual_sync(session, notebook_session)
 
     return {"status": "ok", "message": "Sync triggered"}
 
@@ -462,36 +550,8 @@ async def get_session_provenance(
     }
 
 
-# System files and directories to exclude from output registration
-_EXCLUDED_FILENAMES = {
-    ".bash_history",
-    ".Rhistory",
-    ".bash_logout",
-    ".bashrc",
-    ".profile",
-    ".gitconfig",
-    ".ssh",
-    ".local",
-    ".cache",
-    ".ipython",
-}
-_EXCLUDED_PREFIXES = ("data/", ".git/", "__pycache__/", ".ipynb_checkpoints/")
-
-
 class OutputRegistrationRequest(BaseModel):
     outputs: list[dict]
-
-
-def _file_type_from_extension(filename: str) -> str:
-    """Derive file_type from filename extension."""
-    parts = filename.rsplit(".", 1)
-    if len(parts) < 2:
-        return "unknown"
-    ext = parts[1].lower()
-    # Handle double extensions
-    if filename.lower().endswith(".fastq.gz"):
-        return "fastq"
-    return ext
 
 
 @router.post("/sessions/{session_id}/register-outputs")
@@ -510,7 +570,11 @@ async def register_outputs(
     from app.adapters.models import StorageStore
     from app.adapters.registry import get_storage_adapter
     from app.exceptions import ValidationError as DomainValidationError
-    from app.services.session_output_service import SessionOutputService
+    from app.services.session_output_service import (
+        MANUAL_ROUTE_EXCLUDED_PREFIXES,
+        SessionOutputService,
+        output_eligible,
+    )
 
     notebook_session = await NotebookService.get_session(session, session_id)
     if not notebook_session or notebook_session.organization_id != int(current_user["org_id"]):
@@ -528,14 +592,8 @@ async def register_outputs(
     refused = 0
     for output in body.outputs:
         filename = output.get("filename", "")
-        # Exclude system files, and /data/ inputs (this endpoint's own exclusions).
-        if filename in _EXCLUDED_FILENAMES or filename.startswith("."):
-            if filename in _EXCLUDED_FILENAMES:
-                continue
-            base = filename.lstrip(".")
-            if not base or "." not in base:
-                continue
-        if any(filename.startswith(prefix) for prefix in _EXCLUDED_PREFIXES):
+        # The shared output rule, with this endpoint's own exclusion of /data/ inputs.
+        if not output_eligible(filename, extra_prefixes=MANUAL_ROUTE_EXCLUDED_PREFIXES):
             continue
         uri = str(output.get("gcs_uri") or "")
         inside = any(uri.startswith(prefix) for prefix in namespaces) and "/../" not in uri and not uri.endswith("/..")

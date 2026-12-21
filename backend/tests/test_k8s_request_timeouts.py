@@ -8,7 +8,7 @@ such call blocked the backend's event loop for about 12 minutes.
 import socket
 import threading
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -353,7 +353,18 @@ async def test_syncing_session_storage_to_a_silent_cluster_neither_blocks_nor_wa
     monkeypatch.setattr(connection, "K8S_EXEC_CONNECT_TIMEOUT_SECONDS", 0.25)
     provider = mode_adapter_factory(KubernetesNotebookProvider, mode=ComputeMode.KUBERNETES)
     api_client = _client(hanging.url)
-    provider._get_k8s_core_client = lambda: k8s.CoreV1Api(api_client=api_client)
+    core = k8s.CoreV1Api(api_client=api_client)
+    provider._get_k8s_core_client = lambda: core
+    # The session's recorded identity and an owned Pod (a command needs both); only the exec meets the silent peer.
+    from app.adapters.notebooks import lifecycle
+    from app.adapters.notebooks.kubernetes import notebook_workload
+    from tests.support.notebook_identity import INSTANCE, recorded
+
+    provider._client_on = AsyncMock(return_value=(core, INSTANCE))
+    monkeypatch.setattr(lifecycle, "pod_ownership", lambda *a, **k: "owned")
+    workload = recorded(notebook_workload(7, 7, "jupyter", pod_name="nb-7")).model_copy(
+        update={"cluster_instance": INSTANCE}
+    )
     storage = MagicMock()
     storage.sync_out_command.return_value = ["true"]
 
@@ -371,7 +382,7 @@ async def test_syncing_session_storage_to_a_silent_cluster_neither_blocks_nor_wa
     await asyncio.sleep(0.06)
     started = time.monotonic()
     with patch("app.adapters.registry.get_storage_adapter", return_value=storage), pytest.raises(Exception):
-        await provider.sync_session_storage("7", pod_name="nb-7", gcs_prefix="gs://b/p")
+        await provider.sync_session_storage("7", pod_name="nb-7", gcs_prefix="gs://b/p", workload=workload)
     elapsed = time.monotonic() - started
     await beat
     assert hanging.accepted, "the exec reached the cluster"

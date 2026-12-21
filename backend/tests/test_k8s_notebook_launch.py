@@ -43,6 +43,13 @@ def mock_k8s_clients():
     return mock_core, mock_rbac
 
 
+def _verified_session(adapter) -> dict:
+    """The shared verified-workload fixture (``notebook_identity.verified_session``): its termination arguments."""
+    from tests.support.notebook_identity import verified_session
+
+    return verified_session(adapter)[1]
+
+
 def _session_spec(session_type="jupyter", session_id=42, user_id=7):
     return {
         "session_type": session_type,
@@ -189,22 +196,23 @@ class TestLaunchSession:
 class TestTerminateSession:
     @pytest.mark.asyncio
     async def test_terminate_syncs_to_gcs(self, adapter, mock_k8s_clients):
-        """Test 7: terminate syncs to GCS before pod deletion."""
-        mock_core, _ = mock_k8s_clients
-        adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
+        """Test 7: terminate syncs to GCS before pod deletion (a verified workload: its recorded cluster and UIDs)."""
+        verified = _verified_session(adapter)
 
-        with patch("kubernetes.stream.stream") as mock_stream:
+        with patch("kubernetes.stream.stream", return_value="") as mock_stream:
             await adapter._k8s_terminate_session(
                 session_id=42,
                 pod_name="bioaf-notebook-42",
                 namespace="bioaf-notebooks",
+                working_bucket="bucket",
                 gcs_home_prefix="gs://bucket/notebooks/7/",
+                **verified,
             )
 
-        # stream is called twice: git commit + GCS sync
-        assert mock_stream.call_count == 2
-        # Last call should be the GCS sync
-        assert "gsutil" in str(mock_stream.call_args_list[-1])
+        commands = [str(c) for c in mock_stream.call_args_list]
+        # The final git commit first, then the home save to GCS.
+        assert "git add" in commands[0]
+        assert any("gsutil" in c and "/home/jovyan" in c for c in commands)
 
     @pytest.mark.asyncio
     async def test_terminate_syncs_via_s3_on_aws(self, adapter, mock_k8s_clients):
@@ -212,13 +220,12 @@ class TestTerminateSession:
         gcs-sync sidecar, and the output listing is done cloud-neutrally via the
         storage adapter (not an in-pod gsutil ls). Previously outputs silently did
         not persist on AWS (the sidecar's amazon/aws-cli image has no gsutil)."""
-        mock_core, _ = mock_k8s_clients
-        adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
+        verified = _verified_session(adapter)
 
         s3 = MagicMock()
         s3.cli_auth_command.return_value = ""  # ambient (IRSA) on S3
         s3.build_uri.side_effect = lambda b, k: f"s3://{b}/{k}"
-        s3.sync_out_command.side_effect = lambda d, prefix: ["/bin/sh", "-c", f"aws s3 sync {d} {prefix}"]
+        s3.sync_out_command.side_effect = lambda d, prefix, **_: ["/bin/sh", "-c", f"aws s3 sync {d} {prefix}"]
         s3.cli_copy_out_file.side_effect = lambda local, uri: f"aws s3 cp {local} {uri}"
         s3.list_objects = AsyncMock(return_value=[])
 
@@ -232,6 +239,7 @@ class TestTerminateSession:
                 namespace="bioaf-notebooks",
                 working_bucket="bioaf-working-5f6286",
                 gcs_home_prefix="s3://bioaf-working-5f6286/notebooks/7/",
+                **verified,
             )
 
         all_calls = str(mock_stream.call_args_list)
@@ -247,8 +255,7 @@ class TestTerminateSession:
         `gsutil cp`/rsync (the legacy GCP behavior, byte-identical to pre-drain);
         the host-side storage-adapter listing is AWS-only. Regression guard: routing
         the GCS listing through the adapter broke output persistence on GCP."""
-        mock_core, _ = mock_k8s_clients
-        adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
+        verified = _verified_session(adapter)
 
         with patch("kubernetes.stream.stream") as mock_stream:
             mock_stream.return_value = ""  # empty gsutil ls output
@@ -258,6 +265,7 @@ class TestTerminateSession:
                 namespace="bioaf-notebooks",
                 working_bucket="bioaf-working",
                 gcs_home_prefix="gs://bioaf-working/notebooks/7/",
+                **verified,
             )
 
         all_calls = str(mock_stream.call_args_list)
@@ -271,20 +279,23 @@ class TestTerminateSession:
 
     @pytest.mark.asyncio
     async def test_terminate_deletes_pod(self, adapter, mock_k8s_clients):
-        """Test 8: terminate deletes Pod and Service."""
+        """Test 8: terminate deletes nothing it cannot verify. Without a verified workload (its recorded cluster and
+        UIDs) nothing proves what holds the names, so neither the Pod nor the Service is deleted (the verified
+        release is covered in test_notebook_terminate_safety.py)."""
         mock_core, _ = mock_k8s_clients
         adapter._get_k8s_core_client = MagicMock(return_value=mock_core)
 
         with patch("kubernetes.stream.stream"):
-            await adapter._k8s_terminate_session(
+            result = await adapter._k8s_terminate_session(
                 session_id=42,
                 pod_name="bioaf-notebook-42",
                 namespace="bioaf-notebooks",
                 gcs_home_prefix="gs://bucket/notebooks/7/",
             )
 
-        mock_core.delete_namespaced_pod.assert_called_once()
-        mock_core.delete_namespaced_service.assert_called_once()
+        mock_core.delete_namespaced_pod.assert_not_called()
+        mock_core.delete_namespaced_service.assert_not_called()
+        assert result["release"]["pod"]["state"] == "blocked"
 
     @pytest.mark.asyncio
     async def test_terminate_returns_stopped(self, adapter, mock_k8s_clients):

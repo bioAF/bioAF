@@ -115,8 +115,17 @@ class _LaunchCore(FakeCore):
 
     def create_namespaced_secret(self, namespace, body, **_):
         self.calls.append(("create_secret", body))
-        self.secrets[body["metadata"]["name"]] = body
-        return SimpleNamespace(metadata=SimpleNamespace(uid="secret-uid"))
+        # Stored as the API server returns it (metadata with labels and UID), so a later read can verify it.
+        stored = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name=body["metadata"]["name"],
+                labels=body["metadata"].get("labels"),
+                uid="secret-uid",
+                deletion_timestamp=None,
+            )
+        )
+        self.secrets[body["metadata"]["name"]] = stored
+        return stored
 
     def patch_namespaced_secret(self, name, namespace, body, **_):
         self.calls.append(("patch_secret", body))
@@ -141,7 +150,7 @@ class _LaunchCore(FakeCore):
 
 async def _launch(adapter, monkeypatch, core, spec):
     monkeypatch.setattr(adapter, "_get_k8s_core_client", lambda: core)
-    monkeypatch.setattr(adapter, "_ensure_gcs_secret", lambda ns: False)
+    monkeypatch.setattr(adapter, "_ensure_gcs_secret", lambda *a: False)
 
     async def ready_namespace(*a, **k):
         return None
@@ -156,7 +165,7 @@ async def test_launch_creates_the_secret_first_and_binds_it_to_the_pod(adapter, 
     await _launch(adapter, monkeypatch, core, _spec())
     kinds = [c[0] for c in core.calls]
     assert kinds.index("create_secret") < kinds.index("create_pod") < kinds.index("patch_secret")
-    secret = core.secrets["bioaf-notebook-access-42"]
+    secret = next(body for kind, body in core.calls if kind == "create_secret")
     assert secret["stringData"]["token"] == "s3cret-token"
     assert secret["stringData"][JUPYTER_CONFIG_KEY] == JUPYTER_GATEWAY_CONFIG
     assert secret["metadata"]["labels"]["bioaf.io/session"] == "42"
@@ -175,11 +184,16 @@ async def test_no_public_listener_is_created(adapter, monkeypatch, session_type)
 
 
 @pytest.mark.asyncio
-async def test_a_failed_pod_creation_removes_the_secret(adapter, monkeypatch):
+async def test_a_failed_pod_creation_leaves_the_secret_to_the_shared_cleanup(adapter, monkeypatch):
+    """Review of 4aefd563 (finding 1): the launch deleted the access Secret itself. A Pod whose create reply
+    was lost may exist and need it; the periodic cleanup releases it (labelled) with the session's workload."""
+    from app.adapters.models import LaunchIncomplete
+
     core = _LaunchCore(fail_pod=True)
-    with pytest.raises(Exception):
+    with pytest.raises(LaunchIncomplete) as raised:
         await _launch(adapter, monkeypatch, core, _spec())
-    assert ("delete_secret", "bioaf-notebook-access-42") in core.calls
+    assert raised.value.info.access_secret_uid == "secret-uid"  # recorded, so the cleanup deletes only it
+    assert ("delete_secret", "bioaf-notebook-access-42") not in core.calls
 
 
 # -- Readiness ----------------------------------------------------------------------------------

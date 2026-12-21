@@ -24,6 +24,7 @@ from app.models.file_verification import FileVerification
 from app.models.geo_file_association_acknowledgment import GeoFileAssociationAcknowledgment
 from app.models.document import Document
 from app.models.cellxgene_publication import CellxgenePublication
+from app.models.cellxgene_viewer_workload import CellxgeneViewerWorkload
 from app.models.qc_dashboard import QCDashboard
 from app.models.plot_archive_entry import PlotArchiveEntry
 from app.models.storage_stats import StorageStatsCache
@@ -173,6 +174,7 @@ __all__ = [
     "GeoFileAssociationAcknowledgment",
     "Document",
     "CellxgenePublication",
+    "CellxgeneViewerWorkload",
     "QCDashboard",
     "PlotArchiveEntry",
     "StorageStatsCache",

@@ -24,6 +24,7 @@ from app.services.session_bucket import _bucket_filter
 from app.adapters.models import TerminationResult
 from app.adapters.registry import get_notebook_adapter
 from app.services.launch_scope import resolve_launch_scope
+from app.services.notebook_lifecycle import launch_identity
 
 logger = logging.getLogger("bioaf.notebooks")
 
@@ -100,6 +101,9 @@ class NotebookService:
         input_file_ids: list[int] | None = None,
         environment_version_id: int | None = None,
     ) -> NotebookSession:
+        from app.services.notebook_lifecycle import unique_inputs
+
+        input_file_ids = unique_inputs(input_file_ids) or None  # a repeated ID is one input
         # Check quota
         runtime.require_admission("notebook launch")
         allowed, message = await QuotaService.check_quota(session, user_id, estimated_hours=1.0, isolate_denial=True)
@@ -155,21 +159,22 @@ class NotebookService:
             }
             if notebook_session.notebook_access_secret:
                 spec["ide_secret"] = notebook_session.notebook_access_secret
+            reserved_instance = ((notebook_session.provider_metadata or {}).get("lifecycle") or {}).get(
+                "cluster_instance"
+            )
+            if reserved_instance:
+                spec["cluster_instance"] = reserved_instance
             if image:
                 spec["image"] = image
 
             # Pass working bucket name so the adapter uses the correct GCS path
-            config_map = await PlatformConfigService.get_many(
-                session, ["working_bucket_name", "notebook_runner_sa_email"]
-            )
+            # The runner identity is not carried here: the adapter reads it with the cluster configuration
+            # it loads for the launch.
+            config_map = await PlatformConfigService.get_many(session, ["working_bucket_name"])
 
             bucket_name = (config_map.get("working_bucket_name") or "").strip()
             if bucket_name and bucket_name != "null":
                 spec["working_bucket"] = bucket_name
-
-            sa_email = (config_map.get("notebook_runner_sa_email") or "").strip()
-            if sa_email and sa_email != "null":
-                spec["notebook_runner_sa_email"] = sa_email
 
             # RStudio requires session credentials for PAM auth
             if session_type == "rstudio":
@@ -220,35 +225,54 @@ class NotebookService:
 
                 spec["input_files"] = input_files_spec
 
+            if reserved:
+                # Recorded and committed before anything is created: the home destination (the Pod is given
+                # exactly this) and the validated input links. A launch whose reply is lost and that is
+                # adopted later still saves its home there and keeps its provenance.
+                from app.adapters.registry import get_storage_adapter
+                from app.adapters.session_files import notebook_home_prefix
+
+                home = notebook_home_prefix(get_storage_adapter(), spec.get("working_bucket"), user_id)
+                spec["home_prefix"] = home
+                notebook_session.gcs_home_prefix = home
+                if input_file_ids:
+                    # Intended inputs, with the reservation: linked once the launch or an adoption confirms
+                    # the workload (``notebook_lifecycle.link_inputs``), never for a launch that created nothing.
+                    lifecycle = dict((notebook_session.provider_metadata or {}).get("lifecycle") or {})
+                    lifecycle["input_file_ids"] = [int(fid) for fid in input_file_ids]
+                    notebook_session.provider_metadata = {
+                        **(notebook_session.provider_metadata or {}),
+                        "lifecycle": lifecycle,
+                    }
+                await session.commit()
+
             result = await notebook_adapter.launch_session(spec)
 
             notebook_session.slurm_job_id = str(result.session_id or "")
+            # Legacy column, stored as the backend reported it (local simulation's URL); no decision reads it.
             notebook_session.proxy_url = result.provider_details.get("url")
-            notebook_session.k8s_pod_name = result.provider_details.get("pod_name")
-            notebook_session.k8s_namespace = result.provider_details.get("namespace")
+            notebook_session.k8s_pod_name = result.pod_name
+            notebook_session.k8s_namespace = result.namespace
             # Backend-neutral handle + provider detail (BAL Phase 4); dual-written.
             if reserved:
-                notebook_session.gcs_home_prefix = result.provider_details.get("gcs_home_prefix")
+                # The recorded destination stands (a reply never replaces or clears it); inputs are linked.
+                notebook_session.gcs_home_prefix = notebook_session.gcs_home_prefix or result.home_prefix
                 await _complete_reserved_launch(session, notebook_session, result)
-                _add_input_files(session, notebook_session, input_file_ids)
                 return await _finish_launch_record(
                     session, notebook_session, user_id, session_type, resource_profile, experiment_id, project_id
                 )
 
-            notebook_session.compute_job_ref = result.provider_details.get("pod_name")
+            notebook_session.compute_job_ref = result.pod_name
             notebook_session.provider_metadata = {
                 **(notebook_session.provider_metadata or {}),
                 **{
                     k: v
-                    for k, v in {
-                        "pod_name": result.provider_details.get("pod_name"),
-                        "namespace": result.provider_details.get("namespace"),
-                    }.items()
+                    for k, v in {"pod_name": result.pod_name, "namespace": result.namespace}.items()
                     if v is not None
                 },
             }
             notebook_session.access_url = result.access_url
-            notebook_session.gcs_home_prefix = result.provider_details.get("gcs_home_prefix")
+            notebook_session.gcs_home_prefix = result.home_prefix
             adapter_status = result.status
             if adapter_status == "error":
                 notebook_session.status = "failed"
@@ -277,9 +301,20 @@ class NotebookService:
             from app.adapters.failure_classification import classify_gce_vm_failure
 
             if reserved:
+                from app.adapters.models import LaunchIncomplete
+
                 reason, message = classify_gce_vm_failure(str(e))
                 logger.error("Failed to launch notebook session %d: %s", notebook_session.id, e)
-                await _fail_reserved_launch(session, notebook_session, reason, message)
+                # An incomplete launch reports what it created: recorded (filled only where nothing is), so the
+                # shared, claimed cleanup acts on exactly that Pod, after any save owed meanwhile.
+                identity = None
+                if isinstance(e, LaunchIncomplete):
+                    identity = launch_identity(e.info)
+                await _fail_reserved_launch(session, notebook_session, reason, message, identity=identity)
+                if isinstance(e, LaunchIncomplete) and isinstance(e.__cause__, DomainError):
+                    # A refusal after something was created: its identity is recorded, and it is reported as before.
+                    await session.commit()
+                    raise e.__cause__
                 if "not found or not accessible" in str(e):
                     await session.commit()
                     raise
@@ -304,14 +339,15 @@ class NotebookService:
         if not notebook_session:
             raise NotFoundError("Session not found")
 
-        old_status = notebook_session.status
-        await NotebookService.terminate_and_save_outputs(
-            session, notebook_session, ran=old_status in ("running", "idle")
-        )
+        from app.services.notebook_lifecycle import request_stop
 
-        notebook_session.status = "stopped"
-        notebook_session.stopped_at = datetime.now(timezone.utc)
-        await session.flush()
+        old_status = notebook_session.status
+        # The Stop's intent is decided from the current row and committed before any remote work; then the
+        # obligation it recorded is settled. A workload that changed meanwhile gets no remote work at all.
+        # A session left blocked before the Stop is retried: its intent reopens that block (never one recorded
+        # later, and never by recovery).
+        if await request_stop(session, notebook_session) != "conflict":
+            await NotebookService.terminate_and_save_outputs(session, notebook_session)
 
         await log_action(
             session,
@@ -326,13 +362,19 @@ class NotebookService:
 
     @staticmethod
     async def terminate_and_save_outputs(
-        session: AsyncSession, notebook_session: NotebookSession, *, ran: bool, adapter=None
+        session: AsyncSession,
+        notebook_session: NotebookSession,
+        *,
+        adapter=None,
+        session_id_arg: str | None = None,
     ) -> TerminationResult:
-        """Save the session's work (when it ran), register its outputs, and release its resources.
+        """Settle a stopped or failed session's recorded obligation: save first when one is owed, register its
+        outputs, release its resources.
 
-        Shared by stop and by the periodic pass for a session that failed while running, so
-        output saving is never bypassed by cleanup. Records cleanup progress; the caller sets the
-        session's status.
+        The one interactive path after Stop and both idle stops (whose intent ``request_stop`` recorded) and for
+        every periodic cleanup: ``settle_session`` (the shared identity checks, then
+        ``notebook_lifecycle.settle``). Whether a save runs is the record's, decided at acquisition; outputs
+        are registered from the recorded inventory by its one owner.
         """
         # Look up working bucket for output sync
         working_bucket = ""
@@ -342,22 +384,81 @@ class NotebookService:
             if val and val != "null":
                 working_bucket = val
 
-        # Terminate via the notebook adapter, after the shared identity and cluster checks
-        terminate_result = await terminate_verified(
+        settled = await settle_session(
             session,
             notebook_session,
             adapter or get_notebook_adapter(),
-            ran=ran,
             working_bucket=working_bucket,
-            ran_flag=True,
+            session_id_arg=session_id_arg,
         )
+        if settled.output_prefix:
+            notebook_session.gcs_output_prefix = settled.output_prefix
+        # The recorded inventory, through its one owner (never files this worker holds).
+        if settled.save_confirmed:
+            await NotebookService.finish_outputs(session, notebook_session)
+        if settled.result is None:
+            return TerminationResult()
+        # ``saved`` as this attempt settled it: confirmed under its claim, with no later save owed.
+        return settled.result.model_copy(update={"saved": settled.save_confirmed and not settled.save_owed})
 
-        # Register output files (ADR-040)
-        output_files = terminate_result.output_files
-        if output_files:
-            try:
-                from app.services.session_output_service import SessionOutputService
+    @staticmethod
+    async def finish_outputs(session: AsyncSession, notebook_session: NotebookSession, *_legacy, **_legacy_kw) -> bool:
+        """Register the session's recorded output inventory (ADR-040) and move it to the results store: the one
+        registration owner (Stop, recovery, headless endings and their recovery).
 
+        Only what is recorded is processed (``lifecycle.outputs_pending``, written with every confirmed save by
+        ``notebook_lifecycle.record_confirmed_save``), never files a caller holds: a displaced worker finishes
+        the winner's inventory, not its own. Eligibility is decided here, from the current run status read
+        under the row lock (``registers_outputs``), never by a caller: a headless run that failed keeps its save
+        on record (``outputs_unregistered``) and registers nothing. The lock is held until the caller commits,
+        so a competing worker cannot fail the run between this decision and the caller's own transition.
+        Nothing is registered while a later save is owed (that save replaces the inventory). Registration is by
+        exact path, so a retry never duplicates; a partial move keeps the inventory for a retry. The inventory
+        is cleared only if it is still the one processed (its ``id``). Returns True once nothing is left to do.
+        """
+        from sqlalchemy import text
+
+        from app.services.session_output_service import SessionOutputService
+
+        await session.flush()
+        await session.execute(
+            select(NotebookSession.id)
+            .where(
+                NotebookSession.id == notebook_session.id,
+                NotebookSession.organization_id == notebook_session.organization_id,
+            )
+            .with_for_update()
+        )
+        await session.refresh(notebook_session, ["provider_metadata", "status"])
+        lifecycle = dict((notebook_session.provider_metadata or {}).get("lifecycle") or {})
+        pending = lifecycle.get("outputs_pending")
+        if not isinstance(pending, dict):
+            return True
+        if (lifecycle.get("cleanup") or {}).get("save_outputs") is True:
+            return False  # a later save is owed: it replaces this inventory, which is then registered
+        if not registers_outputs(notebook_session):
+            # Saved, never registered: the inventory stays on record (where the save is), no longer outstanding.
+            await session.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(jsonb_set(provider_metadata, "
+                    "'{lifecycle,outputs_unregistered}', provider_metadata #> '{lifecycle,outputs_pending}'), "
+                    "'{lifecycle,outputs_pending}', 'null'::jsonb) WHERE id = :id AND organization_id = :org "
+                    "AND provider_metadata #>> '{lifecycle,outputs_pending,id}' IS NOT DISTINCT FROM "
+                    "CAST(:inventory AS text)"
+                ),
+                {"id": notebook_session.id, "org": notebook_session.organization_id, "inventory": pending.get("id")},
+            )
+            await session.refresh(notebook_session, ["provider_metadata"])
+            logger.info(
+                "Session %d is %s: its saved files are kept on record and not registered",
+                notebook_session.id,
+                notebook_session.status,
+            )
+            return True
+        output_files = list(pending.get("files") or [])
+        working_bucket = pending.get("working_bucket") or ""
+        try:
+            async with session.begin_nested():
                 await SessionOutputService.register_outputs(
                     session,
                     session_id=notebook_session.id,
@@ -365,37 +466,50 @@ class NotebookService:
                     project_id=notebook_session.project_id,
                     experiment_id=notebook_session.experiment_id,
                     user_id=notebook_session.user_id,
-                    gcs_files=[
-                        {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
-                        for o in output_files
-                    ],
+                    gcs_files=output_files,
                 )
-            except Exception as e:
-                logger.warning("Output registration failed for session %d: %s", notebook_session.id, e)
+        except Exception as e:
+            logger.warning("Output registration failed for session %d (retried): %s", notebook_session.id, e)
+            return False
 
-        gcs_output_prefix = terminate_result.output_prefix
-        if gcs_output_prefix:
-            notebook_session.gcs_output_prefix = gcs_output_prefix
-
-        # Move outputs from working to results bucket (ADR-040: two-phase)
-        if working_bucket and output_files:
-            try:
-                results_bucket_value = await PlatformConfigService.get(session, "results_bucket_name")
-                results_bucket = (results_bucket_value or "").strip() if results_bucket_value is not None else ""
-                if results_bucket and results_bucket != "null":
-                    from app.services.session_output_service import SessionOutputService
-
+        if working_bucket:
+            results_bucket_value = await PlatformConfigService.get(session, "results_bucket_name")
+            results_bucket = (results_bucket_value or "").strip() if results_bucket_value is not None else ""
+            if results_bucket and results_bucket != "null":
+                try:
                     final_prefix = await SessionOutputService.move_outputs_to_results_bucket(
                         session,
                         session_id=notebook_session.id,
                         working_bucket=working_bucket,
                         results_bucket=results_bucket,
+                        organization_id=notebook_session.organization_id,
                     )
-                    notebook_session.gcs_output_prefix = final_prefix
-            except Exception as e:
-                logger.warning("Failed to move outputs to results bucket for session %d: %s", notebook_session.id, e)
-
-        return terminate_result
+                except Exception as e:
+                    logger.warning(
+                        "Not every output of session %d moved to the results store yet (retried): %s",
+                        notebook_session.id,
+                        e,
+                    )
+                    return False
+                notebook_session.gcs_output_prefix = final_prefix
+        await session.flush()
+        # Cleared only while it is still the inventory processed here (a newer save's inventory stands).
+        await session.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                "'{lifecycle,outputs_pending}', 'null'::jsonb) WHERE id = :id AND organization_id = :org "
+                "AND provider_metadata #>> '{lifecycle,outputs_pending,id}' IS NOT DISTINCT FROM CAST(:inventory AS text) "
+                "AND provider_metadata #>> '{lifecycle,outputs_pending,at}' IS NOT DISTINCT FROM CAST(:at AS text)"
+            ),
+            {
+                "id": notebook_session.id,
+                "org": notebook_session.organization_id,
+                "inventory": pending.get("id"),
+                "at": pending.get("at"),
+            },
+        )
+        await session.refresh(notebook_session, ["provider_metadata"])
+        return True
 
     @staticmethod
     async def list_sessions(
@@ -485,24 +599,30 @@ class NotebookService:
                     idle_duration = (now - ns.idle_since).total_seconds() / 3600
                     if idle_duration >= idle_timeout_hours:
                         logger.info("Auto-stopping idle session %d (idle %.1fh)", ns.id, idle_duration)
-                        defer_event(
-                            session,
-                            SESSION_IDLE,
-                            {
-                                "event_type": SESSION_IDLE,
-                                "org_id": ns.organization_id,
-                                "user_id": ns.user_id,
-                                "target_user_id": ns.user_id,
-                                "entity_type": "notebook_session",
-                                "entity_id": ns.id,
-                                "title": f"Idle session auto-stopped after {idle_duration:.1f}h",
-                                "message": f"Your {ns.session_type} session was stopped due to inactivity",
-                                "summary": f"Notebook session {ns.id} auto-stopped (idle {idle_duration:.1f}h)",
-                            },
-                        )
-                        ns.status = "stopped"
-                        ns.stopped_at = now
-                        await terminate_verified(session, ns, get_notebook_adapter(), ran=True)
+                        from app.services.notebook_lifecycle import request_stop
+
+                        # The same intent (from the current row), save, registration and release as Stop;
+                        # announced only when this check stopped it.
+                        # Only while its selection still holds (still idle, not failed or blocked meanwhile).
+                        outcome = await request_stop(session, ns, idle_from=("idle",))
+                        if outcome == "stopped":
+                            defer_event(
+                                session,
+                                SESSION_IDLE,
+                                {
+                                    "event_type": SESSION_IDLE,
+                                    "org_id": ns.organization_id,
+                                    "user_id": ns.user_id,
+                                    "target_user_id": ns.user_id,
+                                    "entity_type": "notebook_session",
+                                    "entity_id": ns.id,
+                                    "title": f"Idle session auto-stopped after {idle_duration:.1f}h",
+                                    "message": f"Your {ns.session_type} session was stopped due to inactivity",
+                                    "summary": f"Notebook session {ns.id} auto-stopped (idle {idle_duration:.1f}h)",
+                                },
+                            )
+                        if outcome == "stopped":
+                            await NotebookService.terminate_and_save_outputs(session, ns)
 
             await session.flush()
             await session.commit()
@@ -546,7 +666,9 @@ async def _finish_launch_record(
     return ns
 
 
-async def _settle_reserved_launch(session: AsyncSession, ns: NotebookSession, **change) -> None:
+async def _settle_reserved_launch(
+    session: AsyncSession, ns: NotebookSession, *, identity: dict | None = None, **change
+) -> None:
     """Apply a reserved launch's outcome only while it is still pending under its workload.
 
     If a stop (or anything else) finished the session meanwhile, its state stands; whatever the
@@ -555,36 +677,71 @@ async def _settle_reserved_launch(session: AsyncSession, ns: NotebookSession, **
     """
     from app.adapters.session_status import transition_in
 
-    target = {"organization_id": ns.organization_id, "session_id": ns.id, "expected_job_ref": ns.compute_job_ref}
+    from app.services.notebook_lifecycle import apply_launch_result
+
+    target = {
+        "organization_id": ns.organization_id,
+        "session_id": ns.id,
+        "expected_job_ref": ns.compute_job_ref,
+    }
+    # The one launch-result decision first, for every result (one that reports nothing created included):
+    # ``apply_launch_result`` locks the row until the caller commits, fills only what is missing on a compatible
+    # record (UIDs an adoption recorded first stand), links the inputs for a result naming the created Pod, and
+    # reloads ``ns``; a conflicting result is kept for an operator and moves nothing. The transitions below expect
+    # the reference the launch was made under (``target``), never one read later.
+    decided = await apply_launch_result(
+        session, ns, identity, references=(target["expected_job_ref"],), owes_pod_work=False
+    )
+    if decided == "conflict":
+        return  # ``ns`` is the stored session (the decision reloaded it); nothing moves
     await session.flush()
     if not await transition_in(session, expected_statuses=("pending",), **change, **target):
-        logger.warning("Notebook session %s finished while launching; queueing its resources for cleanup", ns.id)
-        await transition_in(
-            session,
-            expected_statuses=("stopped", "failed"),
-            lifecycle={"cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}},
-            **target,
-        )
+        # The launch's identity (instance, UIDs, its window closing) is recorded whatever moved the session
+        # meanwhile: readiness that got there first keeps its status, a Stop's cleanup then releases exactly
+        # what was created.
+        launched = change.get("lifecycle") or {}
+        closed = {"late_launch_until": launched["late_launch_until"]} if "late_launch_until" in launched else {}
+        if await transition_in(session, expected_statuses=("starting", "running"), lifecycle=closed, **target):
+            logger.info("Notebook session %s was observed before its launch reply; its identity is recorded", ns.id)
+        else:
+            logger.warning("Notebook session %s finished while launching; queueing its resources for cleanup", ns.id)
+            from app.services.notebook_lifecycle import Ownership
+
+            late = {**closed, "cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}}
+            # Reopens a settled cleanup (what was created now needs releasing), never a block left for an operator.
+            params: dict = {}
+            guard = Ownership.of(ns).sql(params)
+            await transition_in(
+                session, expected_statuses=("stopped", "failed"), lifecycle=late, ownership=(guard, params), **target
+            )
     await session.refresh(ns)
 
 
 async def _complete_reserved_launch(session: AsyncSession, ns: NotebookSession, result) -> None:
     status = {"error": "failed", "running": "running"}.get(result.status, "starting")
     change: dict = {"status": status, "access_url": result.access_url}
+    # The outcome is recorded: the late-launch window closes, and the created objects' UIDs are the identity.
+    lifecycle: dict = {"late_launch_until": None}
+    # Filled only where nothing is recorded (the statement decides): an instance the reservation could not
+    # read is taken from the create, and UIDs an adoption recorded first are never replaced.
+    identity = launch_identity(result)
     if status == "failed":
-        change.update(
-            failure_reason="unknown",
-            failure_message="The session failed to start.",
-            lifecycle={"cleanup": {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}},
-        )
-    await _settle_reserved_launch(session, ns, **change)
+        lifecycle["cleanup"] = {"state": "pending", "updated_at": datetime.now(timezone.utc).isoformat()}
+        change.update(failure_reason="unknown", failure_message="The session failed to start.")
+    change["lifecycle"] = lifecycle
+    # A reply naming the created Pod links the session's inputs, as the launch-result decision allows.
+    await _settle_reserved_launch(session, ns, identity=identity, **change)
 
 
-async def _fail_reserved_launch(session: AsyncSession, ns: NotebookSession, reason: str, message: str) -> None:
-    # Resources may exist even though the call failed (accepted, then the response was lost).
+async def _fail_reserved_launch(
+    session: AsyncSession, ns: NotebookSession, reason: str, message: str, *, identity: dict | None = None
+) -> None:
+    # Resources may exist even though the call failed (accepted, then the response was lost); ``identity`` is
+    # what an incomplete launch reported it created (its inputs are linked as the launch-result decision allows).
     await _settle_reserved_launch(
         session,
         ns,
+        identity=identity,
         status="failed",
         failure_reason=reason,
         failure_message=message,
@@ -592,101 +749,110 @@ async def _fail_reserved_launch(session: AsyncSession, ns: NotebookSession, reas
     )
 
 
-async def mark_cleanup_pending(session: AsyncSession, ns: NotebookSession, *, save_outputs: bool = False) -> None:
-    from app.services.notebook_lifecycle import record_cleanup
-
-    await record_cleanup(session, ns, {"state": "pending", **({"save_outputs": True} if save_outputs else {})})
-
-
 async def terminate_verified(
     session: AsyncSession,
     ns: NotebookSession,
     adapter,
     *,
-    ran: bool,
     working_bucket: str | None = None,
-    ran_flag: bool = False,
     session_id_arg: str | None = None,
 ) -> TerminationResult:
-    """The one way any stop terminates a session: verify, then exec/save/delete, then record.
+    """``settle_session``, reporting the backend's result (an empty one when nothing was acted on)."""
+    settled = await settle_session(
+        session, ns, adapter, working_bucket=working_bucket or "", session_id_arg=session_id_arg
+    )
+    return settled.result or TerminationResult()
 
-    Checks the shared recorded identity and the recorded cluster first (``verify_workload``); a
-    conflict or a changed cluster blocks it, an unconfirmable cluster defers it, and in either
-    case nothing is exec'd into or deleted. Cleanup progress is recorded through the one cleanup
-    write (``record_cleanup``), which keeps an owed save until a save is confirmed.
+
+# Interactive sessions are settled once stopped (their intent recorded) or failed.
+SETTLED_STATUSES = ("stopped", "failed")
+
+# The run statuses whose saved files are registered (ADR-040). Interactive: every settled session's work is the
+# user's. Headless: a run that succeeded (still ``running`` only on its own success path, which completes it in
+# the same transaction) or was stopped; a failed run's files are kept on record but never registered.
+_REGISTERING_STATUSES = {"headless": ("running", "completed", "stopped")}
+
+
+def registers_outputs(ns) -> bool:
+    """Whether ``ns``'s saved files are registered, from its status as read (``finish_outputs`` reads it under
+    the row lock)."""
+    return ns.status in _REGISTERING_STATUSES.get(ns.session_type, SETTLED_STATUSES)
+
+
+async def settle_session(
+    session: AsyncSession,
+    ns: NotebookSession,
+    adapter,
+    *,
+    working_bucket: str = "",
+    session_id_arg: str | None = None,
+):
+    """The interactive entry to the one save-and-release orchestration (``notebook_lifecycle.settle``).
+
+    The shared identity and cluster checks come first (``verify_workload``): a conflict or a changed cluster
+    blocks, an unconfirmable cluster defers, and nothing is exec'd into or deleted (an owed save stays owed:
+    the shared cleanup write keeps it). Those outcomes are written under the one rule (``Ownership.unclaimed``:
+    the same reference and a settled status, not blocked, work remaining), so a delayed verification never
+    reopens a completed cleanup or replaces a block. Inside an open launch window the launch's objects are
+    adopted first.
+    Then ``settle`` acquires, against the current row (a stopped or failed status, not blocked, the verified
+    identity), and saves, records, authorizes each delete and interprets the outcome.
     """
-    from app.services.notebook_lifecycle import record_cleanup, verify_workload
+    from app.services.notebook_lifecycle import (
+        Ownership,
+        Settlement,
+        adopt_in_window,
+        record_cleanup,
+        settle,
+        verify_workload,
+    )
 
-    # A persisted obligation to save wins over any caller's inference from the session's status:
-    # once a save is owed, every retry (Stop, idle stop, the periodic pass) saves before deleting.
-    if (_lifecycle(ns).get("cleanup") or {}).get("save_outputs"):
-        ran = True
+    unclaimed = Ownership.unclaimed(ns, statuses=SETTLED_STATUSES)
     verdict = await verify_workload(adapter, ns)
     if verdict.kind == "unmanaged" and not (ns.slurm_job_id or ns.compute_job_ref):
-        return TerminationResult()  # as before: nothing recorded to terminate
+        return Settlement()  # as before: nothing recorded to terminate
     if verdict.kind in ("blocked", "deferred"):
         cleanup = dict(verdict.cleanup or {})
-        if verdict.kind == "deferred" and ran:
-            cleanup["save_outputs"] = True
-        await record_cleanup(session, ns, cleanup)
+        await record_cleanup(session, ns, cleanup, ownership=unclaimed)
         logger.warning("Session %s was not terminated now: %s", ns.id, cleanup.get("detail") or "deferred")
-        return TerminationResult()
-
-    kwargs: dict = {
-        "pod_name": verdict.workload.pod_name if verdict.workload else (ns.compute_job_ref or ""),
-        "namespace": verdict.workload.namespace if verdict.workload else (ns.provider_namespace or "bioaf-notebooks"),
+        return Settlement()
+    if verdict.kind == "ok" and verdict.workload is not None:
+        adopted = await adopt_in_window(session, adapter, ns, verdict.workload)
+        if adopted is None:
+            # Not verifiable now: nothing is done; a retry decides again (an owed save stays owed).
+            await record_cleanup(session, ns, {"state": "pending"}, ownership=unclaimed)
+            return Settlement()
+        verdict.workload = adopted
+    workload = verdict.workload
+    terminate_kwargs: dict = {
+        "pod_name": workload.pod_name if workload else (ns.compute_job_ref or ""),
+        "namespace": workload.namespace if workload else (ns.provider_namespace or "bioaf-notebooks"),
         "gcs_home_prefix": ns.gcs_home_prefix or "",
+        "working_bucket": working_bucket,
+        "session_type": ns.session_type,
+        "user_id": ns.user_id,
     }
-    if working_bucket is not None:
-        kwargs["working_bucket"] = working_bucket
-    kwargs["session_type"] = ns.session_type
-    kwargs["user_id"] = ns.user_id
-    if ran_flag or verdict.workload is not None:
-        kwargs["ran"] = ran
-    if verdict.workload is not None:
-        kwargs["workload"] = verdict.workload  # the verified identity, used as is by the adapter
-    try:
-        if verdict.workload is not None:
-            target_id = str(verdict.workload.session_id)
-        else:
-            target_id = ns.slurm_job_id or "" if session_id_arg is None else session_id_arg
-        result = await adapter.terminate_session(target_id, **kwargs)
-    except Exception as e:
-        logger.warning("Failed to terminate session %s: %s", ns.id, e)
-        if _lifecycle(ns) or verdict.kind == "ok":
-            # Saving may not have happened; a retry saves again before deleting.
-            await mark_cleanup_pending(session, ns, save_outputs=ran)
-        return TerminationResult()
-    await record_release(session, ns, result)
-    if result.provider_details.get("save_failed"):
-        # The work was not saved and the pod was kept: the retry saves before it deletes.
-        await mark_cleanup_pending(session, ns, save_outputs=True)
-    return result
-
-
-async def record_release(session: AsyncSession, ns: NotebookSession, result: TerminationResult) -> None:
-    """Record what a terminate call released, when the adapter reports it.
-
-    A confirmed save (the adapter's ``saved``) is the only thing that clears an owed save.
-    """
-    from app.adapters.models import WorkloadRelease
-    from app.services.notebook_lifecycle import record_cleanup
-
-    release = result.provider_details.get("release")
-    if not release:
-        return
-    cleanup = WorkloadRelease.model_validate(release).as_cleanup(datetime.now(timezone.utc))
-    if result.provider_details.get("saved"):
-        cleanup["save_outputs"] = False
-    await record_cleanup(session, ns, cleanup)
+    if workload is not None:
+        target_id = str(workload.session_id)
+    else:
+        target_id = ns.slurm_job_id or "" if session_id_arg is None else session_id_arg
+    return await settle(
+        session,
+        ns,
+        adapter,
+        workload,
+        target_id=target_id,
+        terminate_kwargs=terminate_kwargs,
+        statuses=SETTLED_STATUSES,
+        default_owed=False,
+        working_bucket=working_bucket,
+        managed=verdict.kind == "ok",
+    )
 
 
 async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession) -> bool:
     """Record and commit the workload this launch will create; False when the backend names none."""
-    reserve = getattr(adapter, "reserve_workload", None)
-    workload = (
-        reserve(ns.id, ns.user_id, ns.session_type, organization_id=ns.organization_id) if callable(reserve) else None
-    )
+    workload = adapter.reserve_workload(ns.id, ns.user_id, ns.session_type, organization_id=ns.organization_id)
     if workload is None:
         return False
     cluster = await adapter.workload_cluster()
@@ -697,6 +863,21 @@ async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession)
             "bioAF could not confirm which cluster this session would run on, so it was not started. "
             "Ask an administrator to check the compute stack."
         )
+    # The instance behind the name (endpoint and CA): a same-name replacement keeps ``cluster``.
+    instance = await adapter.workload_cluster_instance()
+    # ``instance_lookup``: this reservation tried to record its cluster instance (absence without one is
+    # then never conclusive; see notebook_lifecycle.bind_identity).
+    from app.services.notebook_lifecycle import LATE_LAUNCH_WINDOW
+
+    reserved_at = datetime.now(timezone.utc)
+    lifecycle = {
+        "reserved_at": reserved_at.isoformat(),
+        "cluster": cluster,
+        "instance_lookup": True,
+        "late_launch_until": (reserved_at + LATE_LAUNCH_WINDOW).isoformat(),
+    }
+    if instance:
+        lifecycle["cluster_instance"] = instance
     ns.compute_job_ref = workload.pod_name
     ns.k8s_pod_name = workload.pod_name
     ns.k8s_namespace = workload.namespace
@@ -705,7 +886,7 @@ async def _reserve_workload(session: AsyncSession, adapter, ns: NotebookSession)
         "pod_name": workload.pod_name,
         "namespace": workload.namespace,
         "service_name": workload.service_name,
-        "lifecycle": {"reserved_at": datetime.now(timezone.utc).isoformat(), "cluster": cluster},
+        "lifecycle": lifecycle,
     }
     await session.commit()
     return True

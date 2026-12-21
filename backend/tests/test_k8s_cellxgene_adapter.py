@@ -7,7 +7,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider
+from app.adapters.kubernetes.key_secret import StagedSecret
+from app.adapters.cellxgene.kubernetes import KubernetesCellxgeneProvider, viewer_workload
+
+INSTANCE = "instance-a"
+
+
+def _w(publication_id: int, **recorded):
+    """The recorded attempt (every attempt records the cluster it is created on; the fixture's client targets it)."""
+    return viewer_workload(publication_id, cluster_instance=INSTANCE, **recorded)
+
+
+def _recorded(publication_id: int):
+    """The attempt with the UIDs recorded for its Deployment and Service (``_owned``'s): the only identity a release
+    deletes under."""
+    return _w(publication_id, deployment_uid="uid-1", service_uid="uid-2")
 
 
 @pytest.fixture
@@ -19,14 +33,18 @@ def adapter():
         "gke_cluster_ca_cert": "",
         "gcp_service_account_key": "",
     }
+    provider._gke.client_instance = lambda: INSTANCE
     return provider
 
 
 @pytest.fixture
 def mock_k8s(adapter):
     """Patch all K8s client accessors with mocks."""
+    from kubernetes.client.rest import ApiException
+
     mock_apps = MagicMock()
     mock_core = MagicMock()
+    mock_core.read_namespaced_secret.side_effect = ApiException(status=404)  # no key Secret (key mode is off)
     mock_rbac = MagicMock()
 
     with (
@@ -37,11 +55,11 @@ def mock_k8s(adapter):
             new_callable=AsyncMock,
             return_value="us-central1-docker.pkg.dev/p/r/bioaf-cellxgene:latest",
         ),
-        patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock),
+        patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=None),
         patch.object(adapter, "_get_k8s_apps_client", return_value=mock_apps),
         patch.object(adapter, "_get_k8s_core_client", return_value=mock_core),
         patch.object(adapter, "_get_k8s_rbac_client", return_value=mock_rbac),
-        patch("asyncio.create_task"),
+        patch("app.runtime.spawn"),
     ):
         # Namespace already exists so ensure_cellxgene_namespace is a no-op
         adapter._namespace_ready = True
@@ -51,40 +69,40 @@ def mock_k8s(adapter):
 class TestCellxgeneDeploy:
     @pytest.mark.asyncio
     async def test_deploy_returns_publication_id(self, adapter, mock_k8s):
-        result = await adapter.deploy(42, "gs://bucket/data.h5ad", "My Dataset")
+        result = await adapter.deploy(42, "gs://bucket/data.h5ad", "My Dataset", workload=_w(42))
         assert result.publication_id == 42
 
     @pytest.mark.asyncio
     async def test_deploy_returns_starting_status(self, adapter, mock_k8s):
-        result = await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+        result = await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=_w(1))
         assert result.status == "starting"
 
     @pytest.mark.asyncio
     async def test_deploy_sets_pod_name(self, adapter, mock_k8s):
-        result = await adapter.deploy(5, "gs://bucket/data.h5ad", "Dataset")
+        result = await adapter.deploy(5, "gs://bucket/data.h5ad", "Dataset", workload=_w(5))
         assert result.provider_details["pod_name"] == "cellxgene-5"
 
     @pytest.mark.asyncio
     async def test_deploy_creates_deployment_and_service(self, adapter, mock_k8s):
-        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=_w(1))
         mock_k8s["apps"].create_namespaced_deployment.assert_called_once()
         mock_k8s["core"].create_namespaced_service.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_deploy_uses_correct_namespace(self, adapter, mock_k8s):
-        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=_w(1))
         call_kwargs = mock_k8s["apps"].create_namespaced_deployment.call_args[1]
         assert call_kwargs["namespace"] == "bioaf-cellxgene"
 
     @pytest.mark.asyncio
     async def test_deploy_creates_loadbalancer_service(self, adapter, mock_k8s):
-        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=_w(1))
         svc_body = mock_k8s["core"].create_namespaced_service.call_args[1]["body"]
         assert svc_body.spec.type == "LoadBalancer"
 
     @pytest.mark.asyncio
     async def test_deploy_uses_init_container_for_gcs_download(self, adapter, mock_k8s):
-        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=_w(1))
         dep_body = mock_k8s["apps"].create_namespaced_deployment.call_args[1]["body"]
         init_containers = dep_body.spec.template.spec.init_containers
         assert len(init_containers) == 1
@@ -93,193 +111,161 @@ class TestCellxgeneDeploy:
 
     @pytest.mark.asyncio
     async def test_deploy_cellxgene_serves_local_path(self, adapter, mock_k8s):
-        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+        await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=_w(1))
         dep_body = mock_k8s["apps"].create_namespaced_deployment.call_args[1]["body"]
         main_container = dep_body.spec.template.spec.containers[0]
         assert "/data/dataset.h5ad" in main_container.args
 
 
+def _owned(publication_id: int, *, ready: int = 0, uid: str = "uid-1"):
+    """A live object carrying the viewer's labels (as the adapter creates it)."""
+    obj = MagicMock()
+    obj.metadata.labels = {"bioaf.io/managed": "true", "bioaf.io/publication": str(publication_id)}
+    obj.metadata.uid = uid
+    obj.metadata.deletion_timestamp = None
+    obj.status.ready_replicas = ready
+    obj.spec.selector = {"app": f"cellxgene-{publication_id}"}  # a Service selects exactly the viewer's Pods
+    return obj
+
+
+def _gone_after_delete(read_mock, obj):
+    """read returns ``obj`` until the delete, then 404 (the API server confirmed it)."""
+    from kubernetes.client.rest import ApiException
+
+    state = {"deleted": False}
+
+    def read(**_):
+        if state["deleted"]:
+            raise ApiException(status=404)
+        return obj
+
+    read_mock.side_effect = read
+    return state
+
+
+def _owned_resources(mock_k8s, publication_id: int):
+    """Owned Deployment and Service, deleted for real on delete; no Pods left afterwards."""
+    dep_state = _gone_after_delete(mock_k8s["apps"].read_namespaced_deployment, _owned(publication_id))
+    svc_state = _gone_after_delete(mock_k8s["core"].read_namespaced_service, _owned(publication_id, uid="uid-2"))
+    mock_k8s["apps"].delete_namespaced_deployment.side_effect = lambda **_: dep_state.update(deleted=True)
+    mock_k8s["core"].delete_namespaced_service.side_effect = lambda **_: svc_state.update(deleted=True)
+    mock_k8s["core"].list_namespaced_pod.return_value = MagicMock(items=[])
+
+
 class TestCellxgeneTeardown:
+    """Teardown releases the verified legacy viewer; the underlying promises are unchanged (step 10):
+    both deletes are attempted, a 404 is absence, a real failure surfaces, and the Service is still
+    released when the Deployment delete fails. Deletes now carry the live UID as a precondition."""
+
     @pytest.mark.asyncio
     async def test_teardown_returns_stopped(self, adapter, mock_k8s):
-        result = await adapter.teardown(1)
+        _owned_resources(mock_k8s, 1)
+        result = await adapter.teardown(1, workload=_recorded(1))
         assert result.status == "stopped"
 
     @pytest.mark.asyncio
     async def test_teardown_deletes_deployment_and_service(self, adapter, mock_k8s):
-        await adapter.teardown(1)
-        mock_k8s["apps"].delete_namespaced_deployment.assert_called_once_with(
-            name="cellxgene-1", namespace="bioaf-cellxgene"
-        )
-        mock_k8s["core"].delete_namespaced_service.assert_called_once_with(
-            name="cellxgene-1", namespace="bioaf-cellxgene"
-        )
+        _owned_resources(mock_k8s, 1)
+        await adapter.teardown(1, workload=_recorded(1))
+        dep = mock_k8s["apps"].delete_namespaced_deployment.call_args.kwargs
+        svc = mock_k8s["core"].delete_namespaced_service.call_args.kwargs
+        assert (dep["name"], dep["namespace"]) == ("cellxgene-1", "bioaf-cellxgene")
+        assert (svc["name"], svc["namespace"]) == ("cellxgene-1", "bioaf-cellxgene")
+        assert dep["body"].preconditions.uid == "uid-1" and svc["body"].preconditions.uid == "uid-2"
 
     @pytest.mark.asyncio
     async def test_teardown_tolerates_missing_resources(self, adapter, mock_k8s):
         from kubernetes.client.rest import ApiException
 
-        mock_k8s["apps"].delete_namespaced_deployment.side_effect = ApiException(status=404)
-        mock_k8s["core"].delete_namespaced_service.side_effect = ApiException(status=404)
-        result = await adapter.teardown(999)
+        mock_k8s["apps"].read_namespaced_deployment.side_effect = ApiException(status=404)
+        mock_k8s["core"].read_namespaced_service.side_effect = ApiException(status=404)
+        mock_k8s["core"].list_namespaced_pod.return_value = MagicMock(items=[])
+        result = await adapter.teardown(999, workload=_w(999))
         assert result.status == "stopped"
 
     @pytest.mark.asyncio
     async def test_teardown_raises_on_real_delete_failure(self, adapter, mock_k8s):
-        """A real (non-404) delete failure must surface, not be swallowed.
-
-        teardown previously logged every delete error and still returned STOPPED,
-        so unpublish_dataset would mark a publication "unpublished" even though the
-        deployment was never deleted - a silent leak. A genuine failure (RBAC,
-        transient API error) must propagate so the caller records "failed".
-        """
+        """A real (non-404) delete failure must surface, not be swallowed (a silent leak otherwise)."""
         from kubernetes.client.rest import ApiException
 
+        _owned_resources(mock_k8s, 1)
         mock_k8s["apps"].delete_namespaced_deployment.side_effect = ApiException(status=403)
-        with pytest.raises(ApiException):
-            await adapter.teardown(1)
+        with pytest.raises(RuntimeError, match="not released"):
+            await adapter.teardown(1, workload=_recorded(1))
 
     @pytest.mark.asyncio
     async def test_teardown_deletes_service_even_if_deployment_delete_fails(self, adapter, mock_k8s):
-        """Both deletes are attempted; a failure on one does not skip the other.
-
-        The Deployment is the costly leak (it pins the node), but a best-effort
-        teardown should still try to remove the LoadBalancer Service before
-        surfacing the error.
-        """
         from kubernetes.client.rest import ApiException
 
+        _owned_resources(mock_k8s, 1)
         mock_k8s["apps"].delete_namespaced_deployment.side_effect = ApiException(status=500)
-        with pytest.raises(ApiException):
+        with pytest.raises(RuntimeError):
+            await adapter.teardown(1, workload=_recorded(1))
+        assert mock_k8s["core"].delete_namespaced_service.call_args.kwargs["name"] == "cellxgene-1"
+
+    @pytest.mark.asyncio
+    async def test_teardown_never_deletes_a_namesake(self, adapter, mock_k8s):
+        stranger = _owned(1)
+        stranger.metadata.labels = {"app": "someone-else"}
+        mock_k8s["apps"].read_namespaced_deployment.return_value = stranger
+        mock_k8s["core"].read_namespaced_service.return_value = stranger
+        mock_k8s["core"].list_namespaced_pod.return_value = MagicMock(items=[])
+        with pytest.raises(RuntimeError):
+            await adapter.teardown(1, workload=_w(1))
+        mock_k8s["apps"].delete_namespaced_deployment.assert_not_called()
+        mock_k8s["core"].delete_namespaced_service.assert_not_called()
+
+
+class TestCellxgeneUnrecordedCluster:
+    """Without a recorded cluster instance nothing is verifiable: nothing is created, released or reported."""
+
+    @pytest.mark.asyncio
+    async def test_by_publication_alone_nothing_is_created_released_or_observed(self, adapter, mock_k8s):
+        from app.adapters.cellxgene.kubernetes import ViewerClusterChangedError
+
+        with pytest.raises(ViewerClusterChangedError):
+            await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+        with pytest.raises(RuntimeError, match="not released"):
             await adapter.teardown(1)
-        mock_k8s["core"].delete_namespaced_service.assert_called_once_with(
-            name="cellxgene-1", namespace="bioaf-cellxgene"
-        )
+        assert (await adapter.get_status(1)).status == "unknown"
+        mock_k8s["apps"].create_namespaced_deployment.assert_not_called()
+        mock_k8s["apps"].delete_namespaced_deployment.assert_not_called()
+        mock_k8s["core"].delete_namespaced_service.assert_not_called()
 
 
 class TestCellxgeneGetStatus:
     @pytest.mark.asyncio
     async def test_status_running(self, adapter, mock_k8s):
-        mock_dep = MagicMock()
-        mock_dep.status.ready_replicas = 1
-        mock_k8s["apps"].read_namespaced_deployment_status.return_value = mock_dep
+        from types import SimpleNamespace
 
-        result = await adapter.get_status(1)
+        mock_k8s["apps"].read_namespaced_deployment.return_value = _owned(1, ready=1)
+        # Readiness through the ownership chain: a Ready Pod of a ReplicaSet this Deployment owns.
+        rs = SimpleNamespace(metadata=SimpleNamespace(uid="rs-1", owner_references=[SimpleNamespace(uid="uid-1")]))
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(owner_references=[SimpleNamespace(uid="rs-1")], deletion_timestamp=None),
+            status=SimpleNamespace(conditions=[SimpleNamespace(type="Ready", status="True")]),
+        )
+        mock_k8s["apps"].list_namespaced_replica_set.return_value = SimpleNamespace(items=[rs])
+        mock_k8s["core"].list_namespaced_pod.return_value = SimpleNamespace(items=[pod])
+        result = await adapter.get_status(1, workload=_recorded(1))
         assert result.status == "running"
 
     @pytest.mark.asyncio
     async def test_status_starting(self, adapter, mock_k8s):
-        mock_dep = MagicMock()
-        mock_dep.status.ready_replicas = 0
-        mock_k8s["apps"].read_namespaced_deployment_status.return_value = mock_dep
-
-        result = await adapter.get_status(1)
+        mock_k8s["apps"].read_namespaced_deployment.return_value = _owned(1, ready=0)
+        mock_k8s["core"].list_namespaced_pod.return_value = MagicMock(items=[])
+        result = await adapter.get_status(1, workload=_recorded(1))
         assert result.status == "starting"
 
     @pytest.mark.asyncio
     async def test_status_unknown_on_error(self, adapter, mock_k8s):
-        mock_k8s["apps"].read_namespaced_deployment_status.side_effect = Exception("gone")
-        result = await adapter.get_status(999)
+        mock_k8s["apps"].read_namespaced_deployment.side_effect = Exception("gone")
+        result = await adapter.get_status(999, workload=_w(999))
         assert result.status == "unknown"
 
 
-class TestCellxgenePollTeardownOnFailure:
-    """A publish that never becomes ready must be torn down, not abandoned.
-
-    The leak: ``_poll_deployment_ready`` set the publication "failed" on the
-    5-minute readiness timeout but left the Deployment + pod running. A pod stuck
-    in ContainerCreating still counts as scheduled and pins the interactive
-    e2-standard-8 node, so the pool never scales to zero (~$6.57/day, forever).
-    The fix is to tear down the orphaned Deployment/Service whenever the poll
-    gives up, on the timeout path and on the unexpected-exception path alike.
-    """
-
-    @pytest.mark.asyncio
-    async def test_readiness_timeout_tears_down_deployment(self, adapter, mock_k8s):
-        never_ready = MagicMock()
-        never_ready.status.ready_replicas = 0
-        mock_k8s["apps"].read_namespaced_deployment_status.return_value = never_ready
-
-        with (
-            patch("app.adapters.cellxgene.kubernetes.asyncio.sleep", new_callable=AsyncMock),
-            patch.object(adapter, "_update_publication_in_db", new_callable=AsyncMock) as upd,
-        ):
-            await adapter._poll_deployment_ready(1, "cellxgene-1", "bioaf-cellxgene")
-
-        mock_k8s["apps"].delete_namespaced_deployment.assert_called_once_with(
-            name="cellxgene-1", namespace="bioaf-cellxgene"
-        )
-        mock_k8s["core"].delete_namespaced_service.assert_called_once_with(
-            name="cellxgene-1", namespace="bioaf-cellxgene"
-        )
-        upd.assert_awaited_with(1, "failed", None)
-
-    @pytest.mark.asyncio
-    async def test_unexpected_exception_tears_down_deployment(self, adapter, mock_k8s):
-        # The deployment becomes ready, then the LB-resolution stage raises
-        # unexpectedly. The outer except must mark failed AND tear down, so a
-        # deployment we have given up on does not leak.
-        ready = MagicMock()
-        ready.status.ready_replicas = 1
-        mock_k8s["apps"].read_namespaced_deployment_status.return_value = ready
-
-        with (
-            patch("app.adapters.cellxgene.kubernetes.asyncio.sleep", new_callable=AsyncMock),
-            patch.object(adapter, "_get_api_client", side_effect=RuntimeError("boom")),
-            patch.object(adapter, "_update_publication_in_db", new_callable=AsyncMock) as upd,
-        ):
-            await adapter._poll_deployment_ready(2, "cellxgene-2", "bioaf-cellxgene")
-
-        mock_k8s["apps"].delete_namespaced_deployment.assert_called_once_with(
-            name="cellxgene-2", namespace="bioaf-cellxgene"
-        )
-        upd.assert_awaited_with(2, "failed", None)
-
-    @pytest.mark.asyncio
-    async def test_teardown_failure_still_records_failed(self, adapter, mock_k8s):
-        """If teardown itself fails on the readiness-failure path, the publication
-        must still be marked "failed" (best-effort cleanup, loud log)."""
-        from kubernetes.client.rest import ApiException
-
-        never_ready = MagicMock()
-        never_ready.status.ready_replicas = 0
-        mock_k8s["apps"].read_namespaced_deployment_status.return_value = never_ready
-        mock_k8s["apps"].delete_namespaced_deployment.side_effect = ApiException(status=500)
-
-        with (
-            patch("app.adapters.cellxgene.kubernetes.asyncio.sleep", new_callable=AsyncMock),
-            patch.object(adapter, "_update_publication_in_db", new_callable=AsyncMock) as upd,
-        ):
-            await adapter._poll_deployment_ready(3, "cellxgene-3", "bioaf-cellxgene")
-
-        upd.assert_awaited_with(3, "failed", None)
-
-    @pytest.mark.asyncio
-    async def test_ready_deployment_is_not_torn_down(self, adapter, mock_k8s):
-        """A healthy publish must NOT be torn down by the poller."""
-        ready = MagicMock()
-        ready.status.ready_replicas = 1
-        mock_k8s["apps"].read_namespaced_deployment_status.return_value = ready
-
-        fake_api_client = MagicMock()
-        fake_api_client.configuration.host = "https://10.0.0.1"
-        fake_api_client.configuration.ssl_ca_cert = None
-
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.json.return_value = {"status": {"loadBalancer": {"ingress": [{"ip": "1.2.3.4"}]}}}
-
-        with (
-            patch("app.adapters.cellxgene.kubernetes.asyncio.sleep", new_callable=AsyncMock),
-            patch.object(adapter, "_get_api_client", return_value=fake_api_client),
-            patch("app.adapters.cellxgene.kubernetes.api_client_auth_header", return_value="Bearer tok"),
-            patch("httpx.get", return_value=resp),
-            patch.object(adapter, "_update_publication_in_db", new_callable=AsyncMock) as upd,
-        ):
-            await adapter._poll_deployment_ready(4, "cellxgene-4", "bioaf-cellxgene")
-
-        mock_k8s["apps"].delete_namespaced_deployment.assert_not_called()
-        upd.assert_awaited_with(4, "published", "http://1.2.3.4:5005")
+# The readiness-timeout, unexpected-failure, teardown-failure and healthy-survival cases of the former
+# process-local poller moved with the lifecycle to the service: tests/test_cellxgene_lifecycle.py.
 
 
 class TestCellxgeneNamespaceSetup:
@@ -292,7 +278,8 @@ class TestCellxgeneNamespaceSetup:
         return provider
 
     @pytest.mark.asyncio
-    async def test_creates_namespace_sa_and_rolebinding(self, fresh_adapter):
+    async def test_creates_namespace_and_sa_without_an_edit_binding(self, fresh_adapter):
+        # The viewer never calls the Kubernetes API, so its runner account gets no edit grant (step 10).
         mock_core_v1 = MagicMock()
         mock_rbac_v1 = MagicMock()
 
@@ -306,7 +293,7 @@ class TestCellxgeneNamespaceSetup:
 
         mock_core_v1.create_namespace.assert_called_once()
         mock_core_v1.create_namespaced_service_account.assert_called_once()
-        mock_rbac_v1.create_namespaced_role_binding.assert_called_once()
+        mock_rbac_v1.create_namespaced_role_binding.assert_not_called()
 
         ns_body = mock_core_v1.create_namespace.call_args[1]["body"]
         assert ns_body.metadata.name == "bioaf-cellxgene"
@@ -460,14 +447,21 @@ class TestCellxgeneVmDefaultDeploy:
         with (
             patch.object(adapter, "_get_api_client_async", new_callable=AsyncMock),
             patch.object(adapter, "_resolve_image", new_callable=AsyncMock, return_value="img:latest"),
-            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=has_key),
+            patch.object(
+                adapter,
+                "_ensure_gcp_secret",
+                new_callable=AsyncMock,
+                return_value=StagedSecret(uid="key-uid") if has_key else None,
+            ),
+            # The staging configuration (verified target, key mode) is covered in test_key_secret_staging.py.
+            patch("app.adapters.kubernetes.key_secret.staging_config", new_callable=AsyncMock, return_value={}),
             patch.object(adapter, "_get_k8s_apps_client", return_value=mock_apps),
             patch.object(adapter, "_get_k8s_core_client", return_value=mock_core),
             patch.object(adapter, "_get_k8s_rbac_client", return_value=MagicMock()),
             patch("asyncio.create_task"),
         ):
             adapter._namespace_ready = True
-            await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+            await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=_w(1))
         dep_body = mock_apps.create_namespaced_deployment.call_args[1]["body"]
         return dep_body.spec.template.spec
 
@@ -507,7 +501,7 @@ class TestCellxgeneAwsDeploy:
             patch.object(adapter, "_get_api_client_async", new_callable=AsyncMock),
             patch.object(adapter, "_resolve_image", new_callable=AsyncMock, return_value="img:latest"),
             # AWS install: no gcp_service_account_key, so _ensure_gcp_secret is False.
-            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=False),
+            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=None),
             patch.object(adapter, "_get_k8s_apps_client", return_value=mock_apps),
             patch.object(adapter, "_get_k8s_core_client", return_value=MagicMock()),
             patch.object(adapter, "_get_k8s_rbac_client", return_value=MagicMock()),
@@ -515,7 +509,7 @@ class TestCellxgeneAwsDeploy:
             patch("asyncio.create_task"),
         ):
             adapter._namespace_ready = True
-            await adapter.deploy(1, "s3://bucket/data.h5ad", "Dataset")
+            await adapter.deploy(1, "s3://bucket/data.h5ad", "Dataset", workload=_w(1))
         dep_body = mock_apps.create_namespaced_deployment.call_args[1]["body"]
         return dep_body.spec.template.spec
 
@@ -572,11 +566,11 @@ class TestCellxgeneNamespaceWorkloadIdentity:
             patch.object(adapter, "_get_api_client_async", new_callable=AsyncMock),
             patch.object(adapter, "_resolve_image", new_callable=AsyncMock, return_value="img:latest"),
             patch.object(adapter, "ensure_cellxgene_namespace", new_callable=AsyncMock) as mock_ns,
-            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=False),
+            patch.object(adapter, "_ensure_gcp_secret", new_callable=AsyncMock, return_value=None),
             patch.object(adapter, "_get_k8s_apps_client", return_value=MagicMock()),
             patch.object(adapter, "_get_k8s_core_client", return_value=MagicMock()),
             patch("asyncio.create_task"),
         ):
-            await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset")
+            await adapter.deploy(1, "gs://bucket/data.h5ad", "Dataset", workload=_w(1))
         mock_ns.assert_awaited_once()
         assert mock_ns.call_args.kwargs.get("gcp_sa_email") == "bioaf-cellxgene-runner@proj.iam.gserviceaccount.com"

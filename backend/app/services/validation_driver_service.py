@@ -291,6 +291,16 @@ def _verification_failure_reason(outcome: str, file_ids: list[int]) -> str:
     )
 
 
+_NOT_RESULTS = (".ipynb", ".py", ".r", ".rmd")
+
+
+def _is_notebook_or_script(f) -> bool:
+    """The executed notebook, or a captured script (``sessions/<id>/scripts/``), not a result file."""
+    name = (f.filename or "").lower()
+    uri = f.storage_uri or ""
+    return name.endswith(_NOT_RESULTS) or "/scripts/" in uri
+
+
 class ValidationDriverService:
     # ---- Comprehension half (synchronous, request-driven) ----
 
@@ -708,6 +718,26 @@ class ValidationDriverService:
 
         sid = evidence.get("level3_run_session_id")
         if sid is None:
+            # One launch per study: the study row is locked (another worker holding it is launching, and
+            # this pass leaves it), then read again, so a run another worker already linked is polled
+            # instead of launched a second time. Held until the reservation commits with the link.
+            held = await session.scalar(
+                select(ValidationStudy.id).where(ValidationStudy.id == study.id).with_for_update(skip_locked=True)
+            )
+            if held is None:
+                return False
+            await session.refresh(study)
+            evidence = dict(study.evidence_json or {})
+            if study.state != "reproducing" or evidence.get("level3_run_session_id") is not None:
+                return False  # moved on meanwhile (an error, a cancel), or already launched
+
+            async def link(reserved):
+                # Committed with the reservation, before the Pod is created: a restart finds this
+                # session and polls it instead of launching a second one.
+                evidence["level3_run_session_id"] = reserved.id
+                study.evidence_json = dict(evidence)
+                await session.flush()
+
             cs = await NotebookExecutionService.execute_template(
                 session,
                 org_id=study.organization_id,
@@ -716,6 +746,7 @@ class ValidationDriverService:
                 parameters=level3.get("parameters") or {},
                 input_file_ids=level3.get("input_file_ids") or None,
                 experiment_id=study.experiment_id,
+                on_reserved=link,
             )
             evidence["level3_run_session_id"] = cs.id
             if cs.status == "failed":
@@ -733,9 +764,14 @@ class ValidationDriverService:
             )
         cs = await NotebookExecutionService.poll_execution(session, cs)
         if cs.status == "failed":
-            return await ValidationDriverService._degrade_to_level2(
-                session, study, evidence, "the differential reproduction notebook failed while running"
+            # A run that never started (its launch was lost or never recorded) is a launch failure, as on
+            # the launch itself; only a run that started failed while running.
+            reason = (
+                "the differential reproduction notebook failed to launch"
+                if NotebookExecutionService.failed_to_launch(cs)
+                else "the differential reproduction notebook failed while running"
             )
+            return await ValidationDriverService._degrade_to_level2(session, study, evidence, reason)
         if cs.status != "completed":
             return False  # still running
 
@@ -989,6 +1025,9 @@ class ValidationDriverService:
             .scalars()
             .all()
         )
+        # Only a scientific result qualifies: the executed notebook and captured scripts record what ran,
+        # never what it found, so they are never read as the reproduction's output.
+        rows = [f for f in rows if not _is_notebook_or_script(f)]
         if not rows:
             return None
 

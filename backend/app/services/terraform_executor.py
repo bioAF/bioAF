@@ -93,6 +93,10 @@ def live_child_pids(operation_id: int | None, run_ids: list[int]) -> list[int]:
     return pids
 
 
+class _PreDestroyIncomplete(RuntimeError):
+    """A cloud's pre-destroy cleanup could not finish; Terraform was not started."""
+
+
 class TerraformExecutor:
     """Execute Terraform operations against real cloud infrastructure (GCP or AWS).
 
@@ -780,6 +784,8 @@ class TerraformExecutor:
         process = None
         cleanup = None
         claim_id: int | None = None
+        pre_destroy_incomplete = False
+        cloud_for_end = None
 
         async def classify(entry: dict, line: str) -> TerraformProgressEvent | None:
             entry_type = entry.get("type", "")
@@ -824,7 +830,15 @@ class TerraformExecutor:
             receipt = await TerraformExecutor._protect_state(session, cloud, config, module_name)
             await TerraformExecutor._run_init(work_dir, env, config, cloud, module_name=module_name)
             await TerraformExecutor._take_lock(claim_id)
-            await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True, lock_held=True)
+            plan = await TerraformExecutor._run_plan_capture(work_dir, env, destroy=True, lock_held=True)
+            await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
+            cloud_for_end = cloud
+            # Cloud dependencies the cluster's controllers must remove first (EKS viewer load balancers),
+            # under the held lock and operation; then the state is checked again before the saved plan.
+            try:
+                await cloud.before_destroy_apply(session, module_name, config, plan)
+            except Exception as exc:
+                raise _PreDestroyIncomplete(str(exc)) from exc
             await TerraformExecutor._state_used(session, cloud, config, module_name, receipt)
 
             # From here Terraform can act: committed on the operation first, or Terraform is not started.
@@ -888,11 +902,17 @@ class TerraformExecutor:
             run.error_message = str(exc)
             run.completed_at = datetime.now(timezone.utc)
             failure_message = str(exc)
+            pre_destroy_incomplete = isinstance(exc, _PreDestroyIncomplete)
         finally:
             with anyio.CancelScope(shield=True):
                 exit_confirmed = await TerraformExecutor._settle_run(run, process, progress, interrupted)
                 if cleanup is not None:
                     await cleanup()
+                if cloud_for_end is not None:
+                    try:
+                        await cloud_for_end.after_destroy(session, module_name, succeeded=run.status == "completed")
+                    except Exception:
+                        logger.exception("The end-of-destroy step failed for run %s", run.id)
                 await TerraformExecutor._release_and_flush(
                     session, run, claim_id, exit_confirmed, guarded=interrupted or failure_message is not None
                 )
@@ -906,6 +926,8 @@ class TerraformExecutor:
                 message=failure_message,
                 resources_completed=progress.resources_completed,
                 resources_total=progress.resources_total,
+                # Terraform never started: nothing was destroyed, so nothing is orphaned.
+                extra={"terraform_started": False} if pre_destroy_incomplete else {},
             )
 
         await log_action(

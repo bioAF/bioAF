@@ -43,6 +43,9 @@ NB = ConnectionTarget(
     namespace=None,
     user_id=3,
     session_type="jupyter",
+    # The recorded identity terminal instructions are opened by (the shared access decision).
+    cluster_instance="instance-test",
+    pod_uid="nb-uid-7",
 )
 
 
@@ -356,7 +359,7 @@ async def test_adapters_without_a_live_resolver_report_the_capability_unsupporte
 
 def _live(adapter, fake, monkeypatch):
     adapter._cluster_config = GKE
-    monkeypatch.setattr(adapter, "_connection_clients", lambda: (fake, fake))
+    monkeypatch.setattr(adapter, "_connection_clients", lambda *_expected: (fake, fake))
     monkeypatch.setattr(exec_access, "backend_for_cluster_auth", lambda: "gke")
     return adapter
 
@@ -436,12 +439,26 @@ async def test_the_check_reads_the_same_cluster_the_command_names_after_a_config
 
     monkeypatch.setattr(exec_access, "resolve_connection", capture)
     monkeypatch.setattr(exec_access, "backend_for_cluster_auth", lambda: "gke")
-    target = PIPE if adapter_cls is KubernetesComputeProvider else NB
+    from app.adapters.kubernetes.connection import GkeConnection
+    from app.exceptions import ConnectionUnavailableError
+
+    # A notebook is recorded on cluster A (the shared access decision); a pipeline target carries no instance.
+    target = (
+        PIPE
+        if adapter_cls is KubernetesComputeProvider
+        else NB.model_copy(update={"cluster_instance": GkeConnection.instance_of("10.0.0.1", "Y2EtYQ==")})
+    )
 
     stored.update(cluster_a)
     await adapter.describe_connection(target)
     stored.clear()
     stored.update(cluster_b)
+    if adapter_cls is KubernetesNotebookProvider:
+        # After the redeploy the session's cluster is gone: its terminal is refused, never read on cluster B.
+        with pytest.raises(ConnectionUnavailableError):
+            await adapter.describe_connection(target)
+        assert seen == [("10.0.0.1", "10.0.0.1")]
+        return
     await adapter.describe_connection(target)
 
     assert seen == [("10.0.0.1", "10.0.0.1"), ("10.0.0.2", "10.0.0.2")]
@@ -643,3 +660,85 @@ async def test_a_budget_spent_before_the_cloud_call_is_a_timeout_not_a_call():
         )
     assert exc.value.reason == "deadline_exceeded"
     assert calls == []
+
+
+# -- plan amendment step 3: terminal instructions through the shared access decision -------------
+
+
+@pytest.mark.asyncio
+async def test_terminal_instructions_refuse_a_notebook_without_its_recorded_identity(monkeypatch):
+    """Thirteenth review (finding 7): instructions were returned for a replacement Pod."""
+    from app.exceptions import ConnectionUnavailableError
+
+    adapter = _live(KubernetesNotebookProvider(mode=ComputeMode.KUBERNETES), FakeK8s(pod=notebook_pod()), monkeypatch)
+    with pytest.raises(ConnectionUnavailableError):
+        await adapter.describe_connection(NB.model_copy(update={"pod_uid": None}))
+
+
+@pytest.mark.asyncio
+async def test_terminal_instructions_refuse_a_replacement_pod_with_the_same_labels(monkeypatch):
+    adapter = _live(
+        KubernetesNotebookProvider(mode=ComputeMode.KUBERNETES),
+        FakeK8s(pod=notebook_pod(uid="replacement")),
+        monkeypatch,
+    )
+    with pytest.raises(ConnectionTargetInvalidError) as exc:
+        await adapter.describe_connection(NB)
+    assert exc.value.reason == "identity_mismatch"
+
+
+# -- review of bb8ce971 (finding 6): the terminal uses the shared Pod ownership rule ------------------
+
+
+EKS_CFG = {"gke_cluster_name": "bioaf-lab-xyz789", "aws_region": "eu-west-2", "aws_account_id": "123456789012"}
+
+
+def _labelled(pod, **labels):
+    pod.metadata.labels = {**pod.metadata.labels, **labels}
+    return pod
+
+
+@pytest.mark.parametrize("backend,cfg", [("gke", GKE), ("eks", EKS_CFG)], ids=["gke", "eks"])
+@pytest.mark.asyncio
+async def test_a_pod_labelled_for_another_organization_gets_no_terminal_instructions(backend, cfg):
+    target = NB.model_copy(update={"organization_id": 3})
+    pod = _labelled(notebook_pod(), **{"bioaf.io/organization": "9"})
+    with pytest.raises(ConnectionTargetInvalidError) as exc:
+        await _resolve(target, FakeK8s(pod=pod), cfg=cfg, backend=backend)
+    assert exc.value.reason == "identity_mismatch"
+
+
+@pytest.mark.parametrize("backend,cfg", [("gke", GKE), ("eks", EKS_CFG)], ids=["gke", "eks"])
+@pytest.mark.asyncio
+async def test_the_sessions_own_organization_label_is_accepted(backend, cfg):
+    target = NB.model_copy(update={"organization_id": 3})
+    pod = _labelled(notebook_pod(), **{"bioaf.io/organization": "3"})
+    d = await _resolve(target, FakeK8s(pod=pod), cfg=cfg, backend=backend)
+    assert d.pod_name == "bioaf-notebook-7"
+
+
+@pytest.mark.asyncio
+async def test_a_notebook_target_without_a_recorded_pod_uid_gets_no_terminal_instructions():
+    with pytest.raises(ConnectionTargetInvalidError) as exc:
+        await _resolve(NB.model_copy(update={"pod_uid": None}), FakeK8s(pod=notebook_pod()))
+    assert exc.value.reason == "identity_mismatch"
+
+
+def test_the_notebook_target_carries_the_sessions_organization():
+    from types import SimpleNamespace
+
+    from app.services.connection_access import notebook_target
+
+    nb = SimpleNamespace(
+        id=7,
+        user_id=3,
+        organization_id=4,
+        session_type="jupyter",
+        status="running",
+        compute_job_ref="bioaf-notebook-7",
+        k8s_pod_name="bioaf-notebook-7",
+        k8s_namespace="bioaf-notebooks",
+        provider_namespace="bioaf-notebooks",
+        provider_metadata={"lifecycle": {"cluster_instance": "i", "pod_uid": "u"}},
+    )
+    assert notebook_target(nb).organization_id == 4

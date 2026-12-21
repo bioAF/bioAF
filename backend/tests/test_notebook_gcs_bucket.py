@@ -330,7 +330,8 @@ async def test_k8s_pod_manifest_mounts_gcs_secret():
 
     # Secret volume should be present
     volumes = manifest["spec"]["volumes"]
-    secret_vols = [v for v in volumes if v.get("secret", {}).get("secretName") == "bioaf-gcs-sa-key"]
+    # The session's own key Secret (never the shared one a rotation replaces).
+    secret_vols = [v for v in volumes if v.get("secret", {}).get("secretName") == "bioaf-notebook-key-996"]
     assert len(secret_vols) == 1
 
     # Init containers should have the mount, env var, and auth activation in command
@@ -372,5 +373,5 @@ async def test_k8s_pod_manifest_no_gcs_secret_without_flag():
     )
 
     volumes = manifest["spec"]["volumes"]
-    gcs_key_vols = [v for v in volumes if v.get("secret", {}).get("secretName") == "bioaf-gcs-sa-key"]
+    gcs_key_vols = [v for v in volumes if v.get("name") == "gcp-sa-key"]
     assert len(gcs_key_vols) == 0

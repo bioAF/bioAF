@@ -50,7 +50,8 @@ def _adapter(*, launch=None, status=None, terminate=None):
         or SessionInfo(
             session_id="s1",
             status=ServiceState.RUNNING,
-            provider_details={"pod_name": "pod-1", "namespace": "bioaf-notebooks"},
+            pod_name="pod-1",
+            namespace="bioaf-notebooks",
         )
     )
     a.get_session_status = AsyncMock(return_value=status or SessionStatus(session_id="s1", status=ServiceState.RUNNING))
@@ -175,9 +176,7 @@ async def test_poll_execution_running_stays_running(session, admin_user, monkeyp
 async def test_poll_execution_error_marks_failed(session, admin_user, monkeypatch):
     _patch_common(monkeypatch)
     tmpl = await _template(session, admin_user.organization_id)
-    adapter = _adapter(
-        status=SessionStatus(session_id="s1", status=ServiceState.ERROR, provider_details={"message": "boom"})
-    )
+    adapter = _adapter(status=SessionStatus(session_id="s1", status=ServiceState.ERROR, failure_message="boom"))
     with patch("app.services.notebook_execution_service.get_notebook_adapter", return_value=adapter):
         cs = await NotebookExecutionService.execute_template(
             session, org_id=admin_user.organization_id, user_id=admin_user.id, template_id=tmpl.id, parameters={}
@@ -196,6 +195,8 @@ async def test_poll_execution_success_registers_outputs_and_completes(session, a
             StoredObject(filename="deg_results.csv", storage_uri="gs://bucket/x/deg_results.csv", size_bytes=10)
         ],
         output_prefix="gs://bucket/x",
+        # Completion needs positive evidence the results were saved (step 10 review).
+        saved=True,
     )
     adapter = _adapter(status=SessionStatus(session_id="s1", status=ServiceState.STOPPED), terminate=term)
     with patch("app.services.notebook_execution_service.get_notebook_adapter", return_value=adapter):

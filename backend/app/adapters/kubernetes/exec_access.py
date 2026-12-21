@@ -359,14 +359,26 @@ def _resolve_pipeline_head(core, batch, target: ConnectionTarget, namespace: str
 
 
 def _resolve_notebook_pod(core, target: ConnectionTarget, namespace: str, deadline: _Deadline) -> str:
+    from app.adapters.models import NotebookWorkload
+    from app.adapters.notebooks.lifecycle import pod_is_owned
+
+    if not target.pod_uid:
+        raise _mismatch()  # no recorded Pod UID: labels alone never open a terminal
     pod = core.read_namespaced_pod(name=target.provider_ref, namespace=namespace, _request_timeout=deadline.remaining())
-    labels = pod.metadata.labels or {}
-    expected = {
-        "bioaf.io/session": str(target.record_id),
-        "bioaf.io/user": str(target.user_id),
-        "bioaf.io/type": target.session_type,
-    }
-    if any(labels.get(k) != v for k, v in expected.items()):
+    # The shared Pod ownership rule (the one Stop, recovery and the gateway apply): the recorded UID, the
+    # session, owner and type labels, and the Organization label when present.
+    workload = NotebookWorkload(
+        session_id=target.record_id,
+        user_id=target.user_id or 0,
+        session_type=target.session_type or "",
+        namespace=namespace,
+        pod_name=target.provider_ref or "",
+        service_name="",
+        organization_id=target.organization_id,
+        cluster_instance=target.cluster_instance,
+        pod_uid=target.pod_uid,
+    )
+    if target.user_id is None or not target.session_type or not pod_is_owned(pod, workload):
         raise _mismatch()
     if pod.metadata.deletion_timestamp:
         raise _unavailable("This session is shutting down.", "workload_ending")

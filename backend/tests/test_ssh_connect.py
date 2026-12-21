@@ -25,6 +25,7 @@ from app.models.pipeline_run import PipelineRun
 from app.services.auth_service import AuthService
 from app.services.launch_outcome import record_submission_accepted
 from app.settings_contract import ComputeMode
+from tests.support.notebook_identity import bound
 from tests.support.exec_access_fakes import GKE, FakeK8s, head_pod, notebook_pod, pipeline_job, task_pod
 
 
@@ -40,7 +41,7 @@ def live_cluster(monkeypatch):
     notebooks = KubernetesNotebookProvider(mode=ComputeMode.KUBERNETES)
     for adapter in (compute, notebooks):
         adapter._cluster_config = dict(GKE)
-        monkeypatch.setattr(adapter, "_connection_clients", lambda: (fake, fake))
+        monkeypatch.setattr(adapter, "_connection_clients", lambda *_expected: (fake, fake))
     monkeypatch.setattr(exec_access, "backend_for_cluster_auth", lambda: "gke")
     monkeypatch.setattr(ssh_connect, "get_compute_adapter", lambda: compute)
     monkeypatch.setattr(ssh_connect, "get_notebook_adapter", lambda: notebooks)
@@ -68,7 +69,8 @@ def launch_notebook(nb: NotebookSession, live, namespace: str = "bioaf-notebooks
     nb.k8s_pod_name = pod
     nb.k8s_namespace = namespace
     nb.compute_job_ref = pod
-    nb.provider_metadata = {"pod_name": pod, "namespace": namespace}
+    # The recorded identity (instance and the Pod's UID) that the shared access rule requires.
+    nb.provider_metadata = {"pod_name": pod, "namespace": namespace, "lifecycle": bound(pod_uid="nb-uid-7")}
     live.fake.pod = notebook_pod(session=str(nb.id), user=str(nb.user_id), kind=nb.session_type, namespace=namespace)
     return pod
 
@@ -443,10 +445,26 @@ async def test_notebook_instructions_use_a_single_prefix_and_the_notebook_contai
 
 
 @pytest.mark.asyncio
-async def test_legacy_notebook_without_recorded_pod_uses_the_launch_rule(
+async def test_legacy_notebook_without_recorded_identity_is_refused(
+    client, admin_token, session, admin_user, live_cluster
+):
+    # Unbound records are bound once by the upgrade identity step; until then nothing is opened.
+    nb = await _notebook(session, admin_user, live_cluster, launch=False)
+    live_cluster.fake.pod = notebook_pod(session=str(nb.id), user=str(admin_user.id))
+
+    resp = await client.post(f"/api/sessions/{nb.id}/connect", headers=_auth(admin_token))
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["details"]["reason"] == "unconfirmed"
+
+
+@pytest.mark.asyncio
+async def test_bound_notebook_without_recorded_pod_name_uses_the_launch_rule(
     client, admin_token, session, admin_user, live_cluster
 ):
     nb = await _notebook(session, admin_user, live_cluster, launch=False)
+    nb.provider_metadata = {"lifecycle": bound(pod_uid="nb-uid-7")}
+    await session.commit()
     live_cluster.fake.pod = notebook_pod(session=str(nb.id), user=str(admin_user.id))
 
     resp = await client.post(f"/api/sessions/{nb.id}/connect", headers=_auth(admin_token))

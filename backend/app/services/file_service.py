@@ -742,6 +742,10 @@ class FileService:
         await session.execute(sample_files.delete().where(sample_files.c.file_id == file_id))
         await session.execute(delete(FileParseResult).where(FileParseResult.file_id == file_id))
         await session.execute(delete(IngestEvent).where(IngestEvent.file_id == file_id))
+        # Its viewers keep running (File deletion is not an Unpublish); their records outlive these rows.
+        from app.services.cellxgene_service import retain_viewers_of_deleted_file
+
+        await retain_viewers_of_deleted_file(session, file_id, file.organization_id)
         await session.execute(delete(CellxgenePublication).where(CellxgenePublication.file_id == file_id))
         await session.execute(delete(Document).where(Document.file_id == file_id))
 

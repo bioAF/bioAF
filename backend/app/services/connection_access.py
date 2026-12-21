@@ -79,7 +79,12 @@ def notebook_target(nb: NotebookSession) -> ConnectionTarget:
             f"This session is in the '{nb.status}' state; terminal instructions need it to be running or idle.",
             reason="not_running",
         )
+    from app.services.notebook_lifecycle import access_identity
+
     pod, namespace = recorded_notebook_identity(nb)
+    # The shared access decision: the recorded cluster instance and Pod UID (None when not recorded; the
+    # adapter then refuses on a managed backend, never matching by labels alone).
+    identity = access_identity((nb.provider_metadata or {}).get("lifecycle"))
     return ConnectionTarget(
         kind="notebook_session",
         record_id=nb.id,
@@ -87,4 +92,7 @@ def notebook_target(nb: NotebookSession) -> ConnectionTarget:
         namespace=namespace,
         user_id=nb.user_id,
         session_type=nb.session_type,
+        cluster_instance=identity[0] if identity else None,
+        pod_uid=identity[1] if identity else None,
+        organization_id=nb.organization_id,
     )
