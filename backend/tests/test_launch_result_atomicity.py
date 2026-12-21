@@ -20,7 +20,10 @@ from app.models.notebook_session import ComputeSession
 from app.services import notebook_execution_service as nes
 from app.services import notebook_lifecycle
 from app.adapters import session_status
-from tests.test_headless_lifecycle import _input_file, _inputs_of, _launch, k8s  # noqa: F401 (fixture)
+from tests import test_headless_lifecycle
+from tests.test_headless_lifecycle import _input_file, _inputs_of, _launch
+
+k8s = test_headless_lifecycle.k8s  # the shared adapter fixture
 
 pytestmark = pytest.mark.asyncio
 
@@ -58,7 +61,7 @@ def _adopted_during_create(factory, *, status="pending", job_ref=None):
     return during
 
 
-def _headless_launch(k8s, factory, reply, *, during):  # noqa: F811
+def _headless_launch(k8s, factory, reply, *, during):
     async def launch(spec):
         sid = spec["session_id"]
         await during(sid)
@@ -77,7 +80,7 @@ def _headless_launch(k8s, factory, reply, *, during):  # noqa: F811
     k8s.launch_session = launch
 
 
-def _on_instance_a(k8s):  # noqa: F811
+def _on_instance_a(k8s):
     async def refresh():
         return None
 
@@ -142,7 +145,7 @@ async def test_a_competing_workload_change_never_gets_a_headless_runs_inputs_lin
     k8s,
     db_engine,
     reply,
-    boundary,  # noqa: F811
+    boundary,
 ):
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     fid = await _input_file(session, admin_user)
@@ -237,7 +240,7 @@ async def test_a_conflicting_headless_result_returns_and_audits_the_stored_run(
     k8s,
     db_engine,
     reply,
-    stored_status,  # noqa: F811
+    stored_status,
 ):
     """A launch result naming another workload than the one recorded meanwhile moves and links nothing; the caller
     gets the stored run, and the audit record says what is stored."""
@@ -292,7 +295,7 @@ async def test_the_validation_driver_falls_back_at_once_on_a_conflicting_result_
     monkeypatch,
     k8s,
     db_engine,
-    reply,  # noqa: F811
+    reply,
 ):
     """The driver decides from the stored run: a run another worker failed while its launch was in flight degrades
     the study to Level 2 at once, as a launch failure."""

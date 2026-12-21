@@ -15,8 +15,13 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.adapters.models import ResourceRelease, StoredObject, TerminationResult, WorkloadRelease
 from tests.support.notebook_k8s_fakes import FakeCore, notebook_pod, notebook_service
-from tests.test_notebook_terminate_safety import POD, _shell_output, adapter, working_bucket  # noqa: F401 (fixtures)
+from tests import test_notebook_terminate_safety
+from tests.test_notebook_terminate_safety import POD, _shell_output
 from tests.test_viewer_exposure import _backend
+
+# The shared fixtures: the real notebook adapter and a configured working bucket.
+adapter = test_notebook_terminate_safety.adapter
+working_bucket = test_notebook_terminate_safety.working_bucket
 
 pytestmark = pytest.mark.asyncio
 
@@ -36,7 +41,7 @@ def _storage(backend: str):
     return s
 
 
-async def _terminate(adapter, backend, core, *, stream=None, refresh=None, instance=None, **extra):  # noqa: F811
+async def _terminate(adapter, backend, core, *, stream=None, refresh=None, instance=None, **extra):
     """Session 42 (owner 7) terminated through the real adapter on ``backend``; returns (result, execs)."""
     from app.adapters.notebooks.kubernetes import notebook_workload
     from tests.support.notebook_identity import INSTANCE, on_instance, recorded
@@ -112,7 +117,7 @@ async def _saved_files_not_recorded(files, home_recovery_prefix=None):
         ("nothing owed", "not_owed", False),
     ],
 )
-async def test_the_bal_reports_each_save_outcome(adapter, backend, scenario, outcome, commands_run):  # noqa: F811
+async def test_the_bal_reports_each_save_outcome(adapter, backend, scenario, outcome, commands_run):
     kwargs: dict = {}
     core = _cluster()
     if scenario == "client refresh times out":
@@ -209,7 +214,7 @@ async def test_one_owner_decides_each_outcomes_consequences(
     db_engine,
     working_bucket,
     outcome,
-    prior,  # noqa: F811
+    prior,
 ):
     from tests.support.notebook_stop import stop_and_settle
     from tests.test_notebook_lifecycle_state import _row
