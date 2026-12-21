@@ -1146,27 +1146,6 @@ async def record_outcome(
     return await record_cleanup(db, ns, cleanup, owes_none=owes_none, **guard)
 
 
-async def _merge_lifecycle_where(db: AsyncSession, ns, patch: dict, condition: str, params: dict | None = None) -> bool:
-    """Merge ``patch`` into ``lifecycle`` in one conditional statement on the current row; True if it applied.
-
-    Decisions that depend on what is stored are made by the statement itself, never from a copy read
-    earlier (another worker may have changed the row meanwhile)."""
-    import json
-
-    from sqlalchemy import text
-
-    await db.flush()
-    result = await db.execute(
-        text(
-            "UPDATE compute_sessions SET provider_metadata = COALESCE(provider_metadata, '{}'::jsonb) "
-            "|| jsonb_build_object('lifecycle', COALESCE(provider_metadata -> 'lifecycle', '{}'::jsonb) "
-            "|| CAST(:patch AS jsonb)) WHERE id = :id AND organization_id = :org AND (" + condition + ")"
-        ),
-        {"patch": json.dumps(patch), "id": ns.id, "org": ns.organization_id, **(params or {})},
-    )
-    return bool(result.rowcount)
-
-
 def unique_inputs(input_file_ids) -> list[int]:
     """The intended input File IDs, each once, in the order given (a repeated ID is one input)."""
     return list(dict.fromkeys(int(fid) for fid in (input_file_ids or [])))

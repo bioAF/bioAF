@@ -161,11 +161,16 @@ def _transition_statement(
         elif "cleanup" in lifecycle:
             # An owed save survives every cleanup outcome unless the new record explicitly
             # confirms it (save_outputs: false). The rule lives here, in the one update every
-            # writer uses, so concurrent writers cannot drop it.
-            merged = (
-                f"({merged}) || jsonb_build_object('cleanup', {_KEPT_EVIDENCE} || "
+            # writer uses, so concurrent writers cannot drop it. The same rule keeps the owed save's
+            # history: its count of real save failures (``save_attempts``) is kept while that save is
+            # still owed, whichever operation writes next; a writer that decides the count
+            # (``record_outcome``) sets it; once no save is owed the count goes with the obligation.
+            cleanup = (
+                f"{_KEPT_EVIDENCE} || "
                 "(CASE WHEN provider_metadata #>> '{lifecycle,cleanup,save_outputs}' = 'true' "
-                "THEN jsonb_build_object('save_outputs', true) ELSE '{}'::jsonb END) "
+                "THEN jsonb_build_object('save_outputs', true) "
+                "|| jsonb_strip_nulls(jsonb_build_object('save_attempts', "
+                "provider_metadata #> '{lifecycle,cleanup,save_attempts}')) ELSE '{}'::jsonb END) "
                 "|| CAST(:cleanup AS jsonb)"
                 + (
                     " || jsonb_build_object('save_outputs', "
@@ -173,7 +178,10 @@ def _transition_statement(
                     if owe_save
                     else ""
                 )
-                + ")"
+            )
+            merged = (
+                f"({merged}) || jsonb_build_object('cleanup', CASE WHEN ({cleanup}) ->> 'save_outputs' = 'true' "
+                f"THEN ({cleanup}) ELSE ({cleanup}) - 'save_attempts' END)"
             )
             params["cleanup"] = json.dumps(lifecycle["cleanup"])
     if lifecycle:
