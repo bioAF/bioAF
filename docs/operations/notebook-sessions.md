@@ -238,7 +238,7 @@ Sessions and headless runs started before this release recorded no cluster insta
 Service UIDs, so nothing recorded can prove which cluster's objects are theirs. bioAF does not act on
 them (Stop, idle stop, cleanup, status) until this step records it. Run it once after upgrading:
 
-```
+```bash
 docker compose exec backend python -m app.cli.bind_notebook_identity
 docker compose exec backend python -m app.cli.bind_notebook_identity --confirm-cluster-not-replaced
 ```
