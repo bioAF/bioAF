@@ -633,3 +633,17 @@ async def test_an_incompatible_image_sends_nothing():
     )
     assert (placed.kind, placed.reason) == ("refused", "invalid_configuration")
     adapter.send_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ec2_never_launches_from_a_torn_down_compute_deployments_leftover_keys():
+    """Compute teardown keeps the networking keys (only cluster identity is cleared): a launch refuses them."""
+    from app.exceptions import ValidationError
+
+    provider = _ec2_provider([("subnet-a", "us-west-1a")])
+    provider._aws_config["compute_deployed"] = "false"
+    with (
+        patch.object(provider, "load_config", AsyncMock(return_value=provider._aws_config)),
+        pytest.raises(ValidationError),
+    ):
+        await provider.launch_target(_spec())

@@ -98,3 +98,4 @@
 - Before sending a Work Node launch, refuse an image whose architecture or boot mode the machine cannot run,
   and on GCP skip zones that do not offer the machine type or its GPU; a GCE VM with the right GPU count
   but another GPU model is a mismatch.
+- Refuse a new EC2 Work Node launch after a confirmed compute teardown, whose networking settings are kept.

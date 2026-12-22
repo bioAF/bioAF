@@ -197,6 +197,8 @@ class Ec2VmInstance(VmInstance):
                     "aws_work_node_subnets",
                     "aws_work_node_security_group_id",
                     "aws_work_node_instance_profile",
+                    # "false" after a confirmed compute teardown, which keeps the networking keys above.
+                    "compute_deployed",
                 ],
             )
 
@@ -259,7 +261,8 @@ class Ec2VmInstance(VmInstance):
             return LaunchTarget("ec2", "local", "local", (Placement(zone="us-west-1a", subnet_id="local"),))
         cfg = await self.load_config(force=True)
         subnet_id = self._clean(cfg.get("aws_work_node_subnet_id"))
-        if not subnet_id or not self._clean(cfg.get("aws_work_node_security_group_id")):
+        torn_down = self._clean(cfg.get("compute_deployed")) == "false"
+        if torn_down or not subnet_id or not self._clean(cfg.get("aws_work_node_security_group_id")):
             raise ValidationError("Work-node networking is not deployed. Deploy compute infrastructure first.")
         region = self._clean(cfg.get("aws_region"))
         account = self._clean(cfg.get("aws_account_id"))
