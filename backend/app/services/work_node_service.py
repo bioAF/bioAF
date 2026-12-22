@@ -49,6 +49,9 @@ STOP_CLAIMABLE = ("pending", "starting", "running", "idle", "failed", "stop_fail
 MAX_BACKGROUND_STOP_ATTEMPTS = 3
 # Released nodes' output File work (registration, relocation) is retried this many times by the job.
 MAX_FILE_WORK_ATTEMPTS = 10
+# How long after a release late shutdown captures are still reconciled (the node's shutdown capture runs
+# for at most 5 minutes after the VM begins to stop).
+LATE_CAPTURE_WINDOW = timedelta(minutes=15)
 # The longest one File work pass may run (inline after a Stop, or in a heartbeat pass).
 FILE_WORK_BUDGET = timedelta(minutes=10)
 
@@ -209,6 +212,23 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
     if retained:
         logger.warning("Work node %d: %d recovery object(s) retained for the operator", node.id, len(retained))
     return retained
+
+
+def _legacy_capture_trusted(node) -> bool:
+    """Whether a node's untagged late objects may still register as its shutdown capture: only a node launched
+    before captures were tagged, and only when no interrupted copy ever wrote to the usual prefix (whose
+    leftovers would be indistinguishable). A node that tags its captures never needs this."""
+    from app.platform.work_node_journal import JOURNAL_KEY
+
+    metadata = node.provider_metadata or {}
+    target = (metadata.get(JOURNAL_KEY) or {}).get("target") or {}
+    if target.get("capture") == "tagged":
+        return False
+    usual = f"/sessions/{int(node.id)}/outputs/"
+    for op in (metadata.get("stop") or {}).get("operations") or []:
+        if op.get("kind") == "dir" and usual in str(op.get("prefix") or "") and op.get("state") != "ok":
+            return False
+    return True
 
 
 def _recorded_storage(node) -> dict:
@@ -627,6 +647,8 @@ class WorkNodeService:
                             "generation": (config_map.get("storage_stack_uid") or "").strip(),
                             "working_bucket": bucket_name,
                         },
+                        # This node's shutdown capture tags what it writes (a node launched before has none).
+                        "capture": "tagged",
                     },
                 ).to_dict(),
             }
@@ -922,6 +944,8 @@ class WorkNodeService:
                 "attempts": 0,
                 "files": [f.to_dict() for f in outcome.files],
                 "evidence_gap": outcome.evidence_gap,
+                # Late shutdown captures are reconciled until LATE_CAPTURE_WINDOW after this.
+                "released_at": datetime.now(timezone.utc).isoformat(),
             },
         )
         node.status = "stopped"
@@ -1072,6 +1096,7 @@ class WorkNodeService:
         session prefix (the shutdown capture) are reconciled from a fresh listing, separately from the
         committed inventory. A File error never leads to another VM operation. True when done.
         """
+        from app.platform.work_node_journal import parse_time
         from app.services.session_output_service import SessionOutputService
         from app.services.work_node_records import merge_metadata
 
@@ -1083,7 +1108,7 @@ class WorkNodeService:
             )
         ).scalar_one_or_none()
         work = dict((node.provider_metadata or {}).get("file_work") or {}) if node else {}
-        if node is None or work.get("state") not in ("pending", "cleanup"):
+        if node is None or work.get("state") not in ("pending", "cleanup", "late"):
             return True
         try:
             working_bucket = await _bound_working_bucket(session, node)
@@ -1117,7 +1142,9 @@ class WorkNodeService:
             # A copy verified under a recovery prefix is published at the session's own path first (never
             # registered where it was staged): create-only from its pinned version, in the results store. An
             # earlier pass's publication is re-proven every pass, so cleanup never trusts a path alone.
-            staged = [f for f in committed.values() if _staged(f["uri"], node.id)]
+            # In the late window the saved inventory is registered and moved already: only new captures remain.
+            late_only = work.get("state") == "late"
+            staged = [] if late_only else [f for f in committed.values() if _staged(f["uri"], node.id)]
             published: dict[str, dict] = {}
             if staged:
                 results_bucket = (await _config_value("results_bucket_name")) or ""
@@ -1137,7 +1164,7 @@ class WorkNodeService:
             # publication only; a saved path only while it holds the saved version).
             saved, refused_saves = await SessionOutputService.saved_entries(
                 storage,
-                [f for f in committed.values() if f["path"] not in unsafe],
+                [] if late_only else [f for f in committed.values() if f["path"] not in unsafe],
                 published,
                 recovered=lambda f: _staged(f["uri"], node.id),
             )
@@ -1149,6 +1176,7 @@ class WorkNodeService:
                 [o for o in listed if o.storage_uri not in committed],
                 session_id=node.id,
                 excluded=saved_paths,
+                untagged_allowed=_legacy_capture_trusted(node),
             )
             if entries:
                 await SessionOutputService.register_outputs(
@@ -1176,7 +1204,7 @@ class WorkNodeService:
                         results_bucket=results_bucket,
                         organization_id=node.organization_id,
                     )
-            work = {**work, "published": published}
+            work = {**work, "published": published or dict(work.get("published") or {})}
             if listing_failed is not None or unsafe:
                 # Keep what was registered, moved and published; the rest stays owed (verified copies kept).
                 await merge_metadata(session, node_id=node.id, org_id=node.organization_id, key="file_work", value=work)
@@ -1186,16 +1214,24 @@ class WorkNodeService:
                     if listing_failed
                     else f"{len(unsafe)} output(s) have no safe destination"
                 )
-            work = {**work, "state": "cleanup"}
-            await merge_metadata(session, node_id=node.id, org_id=node.organization_id, key="file_work", value=work)
-            await session.commit()
-            retained = await _clean_recovery_prefixes(session, storage, node, work, working_bucket)
+            if work.get("state") != "late":
+                work = {**work, "state": "cleanup"}
+                await merge_metadata(session, node_id=node.id, org_id=node.organization_id, key="file_work", value=work)
+                await session.commit()
+                work = {
+                    **work,
+                    "retained": await _clean_recovery_prefixes(session, storage, node, work, working_bucket),
+                }
+            # A shutdown capture can arrive after the VM is confirmed gone: late objects are reconciled again
+            # on each pass until LATE_CAPTURE_WINDOW after the release, then the work is done.
+            released = parse_time(work.get("released_at"))
+            late = released is not None and datetime.now(timezone.utc) < released + LATE_CAPTURE_WINDOW
             await merge_metadata(
                 session,
                 node_id=node.id,
                 org_id=node.organization_id,
                 key="file_work",
-                value={**work, "state": "done", "retained": retained},
+                value={**work, "state": "late" if late else "done"},
             )
             await session.commit()
             return True
@@ -1360,7 +1396,9 @@ class WorkNodeService:
                     select(ComputeSession.id, ComputeSession.organization_id).where(
                         ComputeSession.session_type == "ssh",
                         ComputeSession.status == "stopped",
-                        ComputeSession.provider_metadata["file_work"]["state"].astext.in_(("pending", "cleanup")),
+                        ComputeSession.provider_metadata["file_work"]["state"].astext.in_(
+                            ("pending", "cleanup", "late")
+                        ),
                     )
                 )
             ).all()

@@ -82,12 +82,16 @@ class SessionOutputService:
         return shutdown_capture_metadata(session_id)
 
     @staticmethod
-    async def late_captures(adapter, listed: list, *, session_id: int, excluded: set[str]) -> list[dict]:
+    async def late_captures(
+        adapter, listed: list, *, session_id: int, excluded: set[str], untagged_allowed: bool = False
+    ) -> list[dict]:
         """The objects a fresh listing may register as late writes: only the node's own shutdown capture.
 
         A late object is registered only when it carries this session's capture tags (written by the node's
         shutdown capture). Anything else under the session prefix (a retired transfer's leftovers, a copy an
-        earlier attempt could no longer vouch for) is left where it is, never registered. ``excluded`` holds
+        earlier attempt could no longer vouch for) is left where it is, never registered; ``untagged_allowed``
+        (a node launched before captures were tagged, with no interrupted copy at its usual prefix) keeps the
+        earlier rule for that node. ``excluded`` holds
         session-relative paths (the saved inventory) a late object never stands in for."""
         from app.adapters.models import StorageObjectNotFound
 
@@ -102,7 +106,7 @@ class SessionOutputService:
             except StorageObjectNotFound:
                 continue
             metadata = observed.metadata or {}
-            if any(metadata.get(k) != v for k, v in tags.items()):
+            if not untagged_allowed and any(metadata.get(k) != v for k, v in tags.items()):
                 logger.info("Session %d: a late object is not the node's shutdown capture; not registered", session_id)
                 continue
             entries.append(

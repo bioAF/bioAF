@@ -364,7 +364,8 @@ async def test_a_proven_save_is_committed_before_deletion_and_registered_from_it
     save = (row.provider_metadata or {})["stop"]["save"]
     assert sorted(f["path"] for f in save["files"]) == ["a/counts.csv", "b/counts.csv", "empty.txt"]
     assert save["count"] == 3 and save["bytes"] == 8 + 5
-    assert (row.provider_metadata or {})["file_work"]["state"] == "done"
+    # Registered and moved; late shutdown captures are still reconciled for LATE_CAPTURE_WINDOW (round 3).
+    assert (row.provider_metadata or {})["file_work"]["state"] == "late"
     from app.database import async_session_factory
 
     async with async_session_factory() as db:
@@ -810,7 +811,8 @@ async def test_a_save_recovered_on_fresh_prefixes_is_published_never_registered_
             status = await _stop(comp_bio_user, node.id)
         row = await _fresh(node.id)
         assert status == "stopped", row.provider_metadata.get("stop")
-        assert (row.provider_metadata or {})["file_work"]["state"] == "done"
+        # Registered and moved; late shutdown captures are still reconciled for LATE_CAPTURE_WINDOW (round 3).
+        assert (row.provider_metadata or {})["file_work"]["state"] == "late"
         from app.database import async_session_factory
 
         async with async_session_factory() as db:

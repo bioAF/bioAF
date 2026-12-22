@@ -349,7 +349,7 @@ async def test_one_work_node_from_build_to_registered_outputs(
         assert node.sync_private_key is None and node.stopped_at is not None
         save = (node.provider_metadata or {})["stop"]["save"]
         assert sorted(f["path"] for f in save["files"]) == sorted(outputs)
-        assert (node.provider_metadata or {})["file_work"]["state"] == "done"
+        assert (node.provider_metadata or {})["file_work"]["state"] == "late"  # late captures still reconciled
         with patch.object(store, "_local_fs", lambda: fs):
             registered = {f.storage_uri.split("/outputs/", 1)[-1]: f for f in files}
             assert sorted(registered) == sorted(outputs)

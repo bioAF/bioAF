@@ -322,7 +322,10 @@ async def test_an_untagged_object_left_by_a_retired_transfer_is_never_registered
         await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/obsolete.txt"), b"stale")
         capture = store.build_uri(WORKING, f"sessions/{node.id}/scripts/analysis.py")
         await store.write_bytes_create_only(capture, b"print(1)", metadata=SessionOutputService.capture_tags(node.id))
-        node.provider_metadata = {"file_work": {"state": "pending", "files": []}}
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": []},
+            "launch_journal": {"version": 2, "target": {"capture": "tagged"}},  # a node that tags its captures
+        }
         await session.commit()
 
         assert await _settle(comp_bio_user, node.id)
@@ -432,3 +435,54 @@ async def test_file_work_that_outlasts_its_budget_stays_owed_and_counts_one_atte
         assert not done
         work = await _work(node.id)
         assert (work["state"], work["attempts"], work["last_error"]) == ("pending", 1, "TimeoutError")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_a_node_from_before_tagged_captures_keeps_its_untagged_capture_unless_a_copy_was_interrupted(
+    session, comp_bio_user, tmp_path, interrupted
+):
+    """Review round 3: existing GCP behavior for pre-upgrade nodes, except where leftovers could be mixed in."""
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        script = store.build_uri(WORKING, f"sessions/{node.id}/scripts/analysis.py")
+        await _put(store, script, b"print(1)")
+        operations = (
+            [{"kind": "dir", "prefix": store.build_uri(WORKING, f"sessions/{node.id}/outputs/"), "state": "retired"}]
+            if interrupted
+            else []
+        )
+        node.provider_metadata = {"file_work": {"state": "pending", "files": []}, "stop": {"operations": operations}}
+        await session.commit()
+
+        assert await _settle(comp_bio_user, node.id)
+        assert (script in await _registered(node.id)) is (not interrupted)
+
+
+@pytest.mark.asyncio
+async def test_a_tagged_capture_arriving_after_the_first_pass_is_registered_within_the_late_window(
+    session, comp_bio_user, tmp_path
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import work_node_service
+    from app.services.session_output_service import SessionOutputService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": [], "released_at": datetime.now(timezone.utc).isoformat()},
+            "launch_journal": {"version": 2, "target": {"capture": "tagged"}},
+        }
+        await session.commit()
+        assert await _settle(comp_bio_user, node.id)
+        assert (await _work(node.id))["state"] == "late"
+        late = store.build_uri(WORKING, f"sessions/{node.id}/scripts/late.py")
+        await store.write_bytes_create_only(late, b"print(2)", metadata=SessionOutputService.capture_tags(node.id))
+        assert await _settle(comp_bio_user, node.id)
+        assert late in await _registered(node.id)
+        with patch.object(work_node_service, "LATE_CAPTURE_WINDOW", timedelta(seconds=0)):
+            assert await _settle(comp_bio_user, node.id)
+        assert (await _work(node.id))["state"] == "done"

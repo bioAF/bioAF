@@ -123,3 +123,6 @@
   copies left under the session's prefixes.
 - Bound every Stop wait (provider reads, the deletion request, storage reads) by the attempt's remaining time,
   prove the Stop claim again after waiting for a relay slot, and bound each File work pass to 10 minutes.
+- Keep registering untagged shutdown captures of Work Nodes launched before this release (unless an
+  interrupted copy wrote to their usual prefix), and register captures that arrive up to 15 minutes after
+  the release.

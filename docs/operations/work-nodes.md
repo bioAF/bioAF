@@ -99,8 +99,12 @@ recovery copy; one replaced by other bytes keeps the recovery copy and leaves th
 Late objects under `sessions/<id>/` (outside the saved inventory) are registered only when they carry the
 node's shutdown-capture tags (`bioaf-capture=shutdown`, `bioaf-capture-session=<id>`), which the node's
 shutdown capture writes. Anything else there (for example what an interrupted, retired copy left behind) is
-not registered and stays where it is. Nodes launched before this release write untagged captures, so their
-late objects are not registered either; register them by hand if they are wanted.
+not registered and stays where it is. Nodes launched before this release write untagged captures; their late
+objects still register as before, unless an interrupted copy ever wrote to the node's usual prefix (its
+leftovers would be indistinguishable), in which case they stay for the operator.
+
+After the inventory is registered and moved, `file_work.state` is `late` for 15 minutes from the release:
+each pass registers shutdown captures that arrived since. Then it is `done`.
 
 When the launch's storage generation is no longer the installation's (the storage was replaced), File work
 goes straight to `exhausted` with `last_error` `storage_generation_changed`: nothing is published,
