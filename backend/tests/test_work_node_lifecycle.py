@@ -819,3 +819,32 @@ async def test_a_save_recovered_on_fresh_prefixes_is_published_never_registered_
         assert await local.store.read_bytes(uris[0]) == b"alpha"
         # Nothing of this save remains under its recovery prefixes.
         assert not await local.store.list_objects(f"gs://bioaf-working/work-node-saves/{node.id}/")
+
+
+@pytest.mark.asyncio
+async def test_a_vm_booted_from_another_image_is_never_made_available(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    ec2 = FakeEc2()
+    async with _cloud(session, "aws", ec2):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        bound = await _fresh(node_id)
+        ec2.instances[bound.gce_instance_name]["ImageId"] = "ami-0substituted"
+        ec2.boot(bound.gce_instance_name, "34.0.0.9")
+        for task in await _readiness_tasks():
+            await asyncio.wait_for(task, 5)
+    row = await _fresh(node_id)
+    assert (row.status, row.access_url) == ("failed", None)
+    assert "does not match" in row.failure_message
+
+
+def test_the_ec2_client_bounds_its_calls_and_retries():
+    from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
+
+    provider = build_mode_adapter(Ec2WorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._aws_config = {"aws_region": "us-west-1"}
+    with patch("boto3.client") as client:
+        provider._client("ec2")
+    config = client.call_args.kwargs["config"]
+    assert (config.connect_timeout, config.read_timeout) == (10, 60)
+    assert config.retries == {"mode": "standard", "total_max_attempts": 3}

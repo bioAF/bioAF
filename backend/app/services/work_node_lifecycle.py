@@ -217,6 +217,7 @@ async def observe_readiness(
     deadline: datetime,
     ssh_username: str,
     allocation: dict | None,
+    expected_image: str | None = None,
 ) -> str:
     """Poll the bound instance until it is ready, fails or the deadline passes; record the result once.
 
@@ -227,13 +228,24 @@ async def observe_readiness(
     _OBSERVING.add(node_id)
     try:
         return await _observe(
-            adapter, session_factory, node_id, org_id, attempt_id, binding, deadline, ssh_username, allocation
+            adapter,
+            session_factory,
+            node_id,
+            org_id,
+            attempt_id,
+            binding,
+            deadline,
+            ssh_username,
+            allocation,
+            expected_image,
         )
     finally:
         _OBSERVING.discard(node_id)
 
 
-async def _observe(adapter, session_factory, node_id, org_id, attempt_id, binding, deadline, ssh_username, allocation):
+async def _observe(
+    adapter, session_factory, node_id, org_id, attempt_id, binding, deadline, ssh_username, allocation, expected_image
+):
     last_state: str | None = None
     while True:
         observation = await adapter.observe_instance(binding)
@@ -243,7 +255,9 @@ async def _observe(adapter, session_factory, node_id, org_id, attempt_id, bindin
             logger.warning("Work node %s: the instance under its binding is not this launch's", node_id)
             return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH)
         if observation.state == "running" and observation.external_address:
-            if mismatch(observation.native_type, allocation, observation.gpu_count):
+            if mismatch(observation.native_type, allocation, observation.gpu_count) or (
+                expected_image and observation.image_id and observation.image_id != expected_image
+            ):
                 logger.warning("Work node %s: the VM's machine differs from the requested one", node_id)
                 return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH)
             user = f"{ssh_username}@" if ssh_username else ""
@@ -298,6 +312,7 @@ def start_readiness(
     deadline: datetime,
     ssh_username: str,
     allocation: dict | None,
+    expected_image: str | None = None,
 ):
     """Run ``observe_readiness`` as owned background work (the request returns at once)."""
     from app import runtime
@@ -313,6 +328,7 @@ def start_readiness(
             deadline=deadline,
             ssh_username=ssh_username,
             allocation=allocation,
+            expected_image=expected_image,
         ),
         role="work-node-readiness",
     )

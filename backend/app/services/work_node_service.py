@@ -82,7 +82,7 @@ def _launch_may_still_run(session_id: int, runner: dict | None) -> bool:
 
 
 async def _apply_placement(
-    adapter, session_factory, placed, *, node_id, org_id, attempt_id, target, machine, ssh_username
+    adapter, session_factory, placed, *, node_id, org_id, attempt_id, target, machine, ssh_username, image_id=None
 ) -> None:
     """Record what the placement loop decided, through the guarded lifecycle writes only."""
     from app.services import work_node_lifecycle as lifecycle
@@ -151,6 +151,7 @@ async def _apply_placement(
             deadline=deadline,
             ssh_username=ssh_username,
             allocation=allocation,
+            expected_image=image_id,
         )
         return
     failure = lifecycle.failure_for(placed, machine_type=machine.name, region=target.region)
@@ -616,6 +617,7 @@ class WorkNodeService:
                 target=target,
                 machine=machine,
                 ssh_username=cred.username,
+                image_id=image.image_id if target.provider == "ec2" else None,
             )
         except _NotLaunched:
             pass

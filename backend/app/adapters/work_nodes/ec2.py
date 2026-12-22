@@ -209,8 +209,13 @@ class Ec2VmInstance(VmInstance):
         """Construct a boto3 client (ambient instance-profile credentials)."""
         import boto3
 
+        from botocore.config import Config
+
         cfg = self._aws_config or {}
-        return boto3.client(service, region_name=(cfg.get("aws_region") or None))
+        # Bounded: no call (or the claim or lock a caller holds) waits on an unresponsive endpoint, and the
+        # SDK's own retries are few, so an unanswered request is reported rather than hidden.
+        bounded = Config(connect_timeout=10, read_timeout=60, retries={"mode": "standard", "total_max_attempts": 3})
+        return boto3.client(service, region_name=(cfg.get("aws_region") or None), config=bounded)
 
     async def provision(self, vm_spec: dict) -> VmInfo:
         if self.is_local:
