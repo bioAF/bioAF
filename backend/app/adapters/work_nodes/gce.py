@@ -813,7 +813,9 @@ class GceVmInstance(VmInstance):
             return "unverifiable"
         if any(_architecture(image) != _architecture(m) for m in machine_types):
             return "architecture"
-        features = {str(getattr(f, "type_", getattr(f, "type", "")) or "").upper() for f in (image.guest_os_features or [])}
+        features = {
+            str(getattr(f, "type_", getattr(f, "type", "")) or "").upper() for f in (image.guest_os_features or [])
+        }
         family = native.split("-", 1)[0].lower()
         missing = _GCE_BOOT_FEATURES.get(family, set()) - features
         return "boot_features" if missing else None

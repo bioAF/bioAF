@@ -98,6 +98,26 @@ _INVENTORY = r"""
 import os, stat, sys
 root = sys.argv[1]
 out = sys.stdout.buffer
+
+def boot():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip() or "-"
+    except OSError:
+        return "-"
+def open_beneath(root, rel, flags=os.O_RDONLY):
+    # Every component is opened relative to the last, never following a link: a directory swapped for a
+    # link after the inventory cannot lead outside the tree.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = rel.split("/")
+        for part in parts[:-1]:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
 try:
     st = os.lstat(root)
 except FileNotFoundError:
@@ -105,18 +125,27 @@ except FileNotFoundError:
 if stat.S_ISLNK(st.st_mode): sys.exit(3)
 if not stat.S_ISDIR(st.st_mode): sys.exit(1)
 out.write(b"present\0")
-def walk(rel):
-    path = os.path.join(root, rel) if rel else root
-    with os.scandir(path) as entries:
+BOOT = boot()
+def walk(dirfd, rel):
+    with os.scandir(dirfd) as entries:
         for e in sorted(entries, key=lambda x: x.name):
             r = os.path.join(rel, e.name) if rel else e.name
             s = e.stat(follow_symlinks=False)
-            if stat.S_ISDIR(s.st_mode): walk(r)
+            if stat.S_ISDIR(s.st_mode):
+                sub = os.open(e.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dirfd)
+                try:
+                    walk(sub, r)
+                finally:
+                    os.close(sub)
             elif stat.S_ISREG(s.st_mode):
-                out.write(("%d\t%d:%d\t%d\t%d\t" % (s.st_size, s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns)).encode())
+                out.write(("%d\t%s\t%d:%d\t%d\t%d\t" % (s.st_size, BOOT, s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns)).encode())
                 out.write(os.fsencode(r) + b"\0")
 try:
-    walk("")
+    top = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        walk(top, "")
+    finally:
+        os.close(top)
 except OSError:
     sys.exit(1)
 """
@@ -125,10 +154,30 @@ _DIGEST = r"""
 import hashlib, os, stat, sys
 root = sys.argv[1]
 out = sys.stdout.buffer
+
+def boot():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip() or "-"
+    except OSError:
+        return "-"
+def open_beneath(root, rel, flags=os.O_RDONLY):
+    # Every component is opened relative to the last, never following a link: a directory swapped for a
+    # link after the inventory cannot lead outside the tree.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = rel.split("/")
+        for part in parts[:-1]:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
 for raw in sys.stdin.buffer.read().split(b"\0"):
     if not raw: continue
     rel = os.fsdecode(raw)
-    fd = os.open(os.path.join(root, rel), os.O_RDONLY | os.O_NOFOLLOW)
+    fd = open_beneath(root, rel)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode): sys.exit(1)
         h = hashlib.md5()
@@ -145,10 +194,30 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
 _RANGE_DIGEST = r"""
 import hashlib, os, stat, sys
 root, rel, ident, offset, length = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-fd = os.open(os.path.join(root, rel), os.O_RDONLY | os.O_NOFOLLOW)
+def boot():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip() or "-"
+    except OSError:
+        return "-"
+def open_beneath(root, rel, flags=os.O_RDONLY):
+    # Every component is opened relative to the last, never following a link: a directory swapped for a
+    # link after the inventory cannot lead outside the tree.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = rel.split("/")
+        for part in parts[:-1]:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
+fd = open_beneath(root, rel)
+BOOT = boot()
 def current():
     s = os.fstat(fd)
-    return "%d:%d:%d:%d" % (s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns), s
+    return "%s:%d:%d:%d:%d" % (BOOT, s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns), s
 now, st = current()
 if not stat.S_ISREG(st.st_mode) or now != ident: sys.exit(4)
 os.lseek(fd, offset, os.SEEK_SET)
@@ -193,7 +262,7 @@ def digest_command(root: str = OUTPUTS, python: str = NODE_PYTHON) -> str:
 class SourceFile:
     path: str
     size: int
-    ident: str  # device:inode:ctime:mtime, so an edit that restores the size or mtime is still seen
+    ident: str  # boot:device:inode:ctime:mtime, so an edit (or a reboot) that restores size or mtime is seen
 
 
 def parse_inventory(out: bytes) -> tuple[bool, list[SourceFile]]:
@@ -209,11 +278,12 @@ def parse_inventory(out: bytes) -> tuple[bool, list[SourceFile]]:
         return False, []
     files = []
     for record in records[1:]:
-        parts = record.decode("utf-8", "surrogateescape").split("\t", 4)
-        if len(parts) != 5 or not parts[0].isdigit() or not parts[4]:
+        parts = record.decode("utf-8", "surrogateescape").split("\t", 5)
+        if len(parts) != 6 or not parts[0].isdigit() or not parts[5]:
             raise ValueError("malformed inventory record")
-        size, devino, ctime, mtime, path = parts
-        files.append(SourceFile(path=path, size=int(size), ident=f"{devino}:{ctime}:{mtime}"))
+        size, boot, devino, ctime, mtime, path = parts
+        # The boot is part of the identity: after a reboot a file's inode and times prove nothing.
+        files.append(SourceFile(path=path, size=int(size), ident=f"{boot}:{devino}:{ctime}:{mtime}"))
     return True, files
 
 
@@ -1348,10 +1418,30 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
 _READ_RANGE = r"""
 import os, stat, sys
 root, rel, ident, offset, length = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-fd = os.open(os.path.join(root, rel), os.O_RDONLY | os.O_NOFOLLOW)
+def boot():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip() or "-"
+    except OSError:
+        return "-"
+def open_beneath(root, rel, flags=os.O_RDONLY):
+    # Every component is opened relative to the last, never following a link: a directory swapped for a
+    # link after the inventory cannot lead outside the tree.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parts = rel.split("/")
+        for part in parts[:-1]:
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
+fd = open_beneath(root, rel)
+BOOT = boot()
 def current():
     s = os.fstat(fd)
-    return "%d:%d:%d:%d" % (s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns), s
+    return "%s:%d:%d:%d:%d" % (BOOT, s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns), s
 now, st = current()
 if not stat.S_ISREG(st.st_mode) or now != ident: sys.exit(4)
 os.lseek(fd, offset, os.SEEK_SET)

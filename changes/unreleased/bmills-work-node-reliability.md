@@ -133,3 +133,5 @@
 - List and launch Work Node machines through one availability decision (catalog, then the deployment's own
   offerings, read at most every 5 minutes per target); refuse a launch whose image compatibility cannot be
   read, and on GCP check every candidate zone and the boot features newer machine families need.
+- Include the node's boot in each saved file's identity, and open every path component beneath `/outputs`
+  without following links, so a reboot or a directory swapped for a link is never taken for the saved file.

@@ -272,7 +272,6 @@ def work_node_provider() -> str:
     return "aws" if backend_for("work_node") == "ec2" else "gcp"
 
 
-
 # -- Availability on the deployment (one decision for listing and launch) ------------------------------------
 
 # Offerings read per (target, machine) are reused for this long: scoped to the exact target, never across.

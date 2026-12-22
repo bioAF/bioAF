@@ -868,3 +868,30 @@ async def test_a_save_is_refused_before_anything_is_reserved_while_storage_write
         result = await _recover(recovering, _Adapter(recovering), ops)
     assert not result.ok and result.detail == "storage writes are paused"
     assert not ops.log
+
+
+def test_a_directory_swapped_for_a_link_after_the_inventory_is_never_read_through(tmp_path):
+    """Review round 3: every component is opened beneath the outputs root without following a link."""
+    import subprocess
+
+    root, outside = tmp_path / "outputs", tmp_path / "outside"
+    (root / "sub").mkdir(parents=True)
+    outside.mkdir()
+    (root / "sub" / "a.txt").write_bytes(b"inside")
+    (outside / "a.txt").write_bytes(b"secret")
+    (root / "sub" / "a.txt").unlink()
+    (root / "sub").rmdir()
+    (root / "sub").symlink_to(outside)
+    proc = subprocess.run(
+        ["/bin/sh", "-c", work_node_stop.digest_command(str(root), sys.executable)],
+        input=b"sub/a.txt\0",
+        capture_output=True,
+    )
+    assert proc.returncode != 0 and not proc.stdout  # nothing read through the link
+
+
+def test_a_reboot_changes_every_files_identity():
+    out = b"present\0" + b"5\tboot-a\t1:2\t3\t4\ta.txt\0"
+    _, (first,) = work_node_stop.parse_inventory(out)
+    _, (second,) = work_node_stop.parse_inventory(out.replace(b"boot-a", b"boot-b"))
+    assert first.ident != second.ident
