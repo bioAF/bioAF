@@ -458,6 +458,12 @@ async def advance_launches(adapter, session_factory) -> None:
             logger.exception("Advancing the launch of work node %s raised; next pass retries", node.id)
 
 
+def expected_image_of(journal) -> str | None:
+    """The image the launch pinned (its journal target), which every readiness path verifies."""
+    image = (journal.target or {}).get("image") if journal is not None else None
+    return str(image.get("id")) if isinstance(image, dict) and image.get("id") else None
+
+
 async def _resume_readiness(adapter, session_factory, node, journal) -> None:
     from app.platform.work_node_inventory import binding_of
 
@@ -487,16 +493,87 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
         deadline=deadline,
         ssh_username=username,
         allocation=(node.provider_metadata or {}).get("allocation"),
+        expected_image=expected_image_of(journal),
     )
 
 
-async def _advance_unbound(adapter, session_factory, node, journal) -> None:
+INTERRUPTED_MESSAGE = "This work node's launch was interrupted before the cloud was asked for a VM. Launch it again."
+
+
+def sender_may_still_run(node, journal) -> bool:
+    """Whether the launch's sender may still be talking to the provider. A journal with no recorded runner
+    (an interrupted reservation) is past it once its readiness window from the reservation has passed."""
     from app.services.work_node_service import _LAUNCHING
 
-    if not journal.outstanding:
+    if node.id in _LAUNCHING:
+        return True
+    if journal.runner is None:
+        reserved = parse_time(journal.reserved_at) or node.created_at
+        return reserved is None or _now() < readiness_deadline_from(reserved)
+    return runner_may_still_run(journal.runner, active_here=False)
+
+
+def _placed_without_vm(journal) -> Placed:
+    """What a launch with nothing outstanding settled to, from its journal alone."""
+    if not journal.requests:
+        return Placed("refused", reason=None, message=INTERRUPTED_MESSAGE)
+    if all(r.reason == REFUSAL_CAPACITY for r in journal.requests):
+        return Placed("exhausted", sent=len(journal.requests))
+    return Placed("refused", reason=journal.requests[-1].reason, sent=len(journal.requests))
+
+
+async def _settle_without_vm(session_factory, node, journal) -> None:
+    """A starting launch whose sender is gone with nothing outstanding (never sent, or every request
+    refused): nothing can exist, so it fails with what its journal proves and stops counting as active."""
+    if node.status != "starting":
         return
-    if runner_may_still_run(journal.runner, active_here=node.id in _LAUNCHING):
+    reason, message = failure_for(
+        _placed_without_vm(journal),
+        machine_type=node.machine_type or "",
+        region=str((journal.target or {}).get("location") or "the region"),
+    ) or (FAILURE_REASON_UNKNOWN, NOTHING_CREATED_MESSAGE)
+    if await _fail(session_factory, node.id, node.organization_id, node.launch_attempt_id, reason, message) == "failed":
+        logger.warning("Work node %s: interrupted launch settled with nothing outstanding (%s)", node.id, reason)
+
+
+async def settle_unbound(adapter, session_factory, node) -> str:
+    """The one settlement of a launch whose provider result was never recorded (Stop, credentials).
+
+    ``"none"``: nothing could exist (nothing outstanding, or the provider settled every recorded request to
+    no VM). ``"bound"``: the provider correlated a VM through this launch's own recorded requests and it is
+    now the row's binding. ``"unknown"``: anything else (the sender may still run, the journal is unreadable,
+    the provider cannot settle it, or what it settled conflicts with the row); nothing is assumed. A listing
+    is never evidence here: only the recorded requests are."""
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    try:
+        journal = read_journal(node.provider_metadata)
+    except JournalError:
+        logger.warning("Work node %s has an unreadable launch journal; its launch stays unresolved", node.id)
+        return "unknown"
+    if journal is None or sender_may_still_run(node, journal):
+        return "unknown"
+    if not journal.outstanding:
+        return "none"
+    try:
+        outcome = await adapter.settle_launch(list(journal.requests), session_id=node.id)
+    except Exception:
+        logger.exception("Settling the launch of work node %s raised", node.id)
+        return "unknown"
+    if outcome.state == "none":
+        return "none"
+    if outcome.state == "created" and outcome.instance is not None:
+        if await bind_found(session_factory, node, outcome.instance, journal=journal):
+            return "bound"
+    return "unknown"
+
+
+async def _advance_unbound(adapter, session_factory, node, journal) -> None:
+    if sender_may_still_run(node, journal):
         return  # the sender may still be talking to the provider
+    if not journal.outstanding:
+        await _settle_without_vm(session_factory, node, journal)
+        return
     now = _now()
     start = _request_start(journal, node.created_at)
     if node.status == "starting" and start is not None and now >= readiness_deadline_from(start):
@@ -554,23 +631,34 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
         await _end_discovery(session_factory, node, "exhausted")
         logger.warning("Work node %s: discovery ended without proof; outstanding work kept for the operator", node.id)
         return
+
     # Persist the round (count and next check) before reading, so a restart never repeats or resets it.
+    # Decided against the locked journal: a round another worker claimed (or ended) since it was read
+    # here is never claimed again, so each round reads the provider at most once.
+    def claim(j):
+        current = j.discovery
+        if current.ended or current.rounds != discovery.rounds or current.next_check != discovery.next_check:
+            return None
+        if current.rounds >= DISCOVERY_MAX_ROUNDS or now >= cutoff:
+            return None
+        return replace(
+            j,
+            discovery=Discovery(
+                cutoff=cutoff.isoformat(),
+                rounds=current.rounds + 1,
+                next_check=(now + DISCOVERY_INTERVAL).isoformat(),
+                ended=None,
+            ),
+        )
+
     claimed = await records.update_journal(
         session_factory,
         node_id=node.id,
         org_id=node.organization_id,
         attempt_id=node.launch_attempt_id,
-        change=lambda j: replace(
-            j,
-            discovery=Discovery(
-                cutoff=cutoff.isoformat(),
-                rounds=j.discovery.rounds + 1,
-                next_check=(now + DISCOVERY_INTERVAL).isoformat(),
-                ended=j.discovery.ended,
-            ),
-        ),
+        change=claim,
     )
-    if claimed is None or claimed.discovery.ended:
+    if claimed is None:
         return
     outcome = await adapter.settle_launch(list(journal.requests), session_id=node.id)
     if outcome.state == "created" and outcome.instance is not None:
@@ -607,6 +695,7 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
                 deadline=deadline,
                 ssh_username=await _ssh_username(session_factory, node.user_id),
                 allocation=(node.provider_metadata or {}).get("allocation"),
+                expected_image=expected_image_of(journal),
             )
         return
     if outcome.state == "none":

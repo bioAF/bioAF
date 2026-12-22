@@ -937,3 +937,170 @@ async def test_a_vm_first_seen_ready_after_its_deadline_is_not_made_available(se
     )
     assert outcome != "running"
     assert (await _fresh(node.id)).status == "failed"
+
+
+# -- Review round 2: one settlement, one binding, every readiness path verifies the image -----------
+
+
+@pytest.mark.asyncio
+async def test_a_stop_never_binds_a_listed_vm_without_its_launch_settled(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from botocore.exceptions import ReadTimeoutError
+
+    from app.platform.work_node_inventory import LaunchOutcome
+
+    ec2 = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
+    async with _cloud(session, "aws", ec2) as adapter:
+        with patch("app.services.work_node_service._launch_may_still_run", return_value=False):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            (iid,) = ec2.instances
+            ec2.boot(iid, "34.0.0.7")  # listed and tagged for this session and attempt
+            settle = AsyncMock(return_value=LaunchOutcome("unknown"))
+            with patch.object(adapter, "settle_launch", settle):
+                status = await _stop(comp_bio_user, node_id)
+    assert status == "stop_failed"
+    assert settle.await_count == 1
+    assert not [c for c in ec2.calls if c[0] == "terminate_instances"]
+    assert (await _fresh(node_id)).gce_instance_name is None
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_readiness_still_refuses_a_vm_booted_from_another_image(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    ec2 = FakeEc2()
+    async with _cloud(session, "aws", ec2):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        for task in await _readiness_tasks():
+            task.cancel()  # the process observing it died
+        (iid,) = ec2.instances
+        ec2.instances[iid]["ImageId"] = "ami-0substituted"
+        ec2.boot(iid, "34.0.0.8")
+        with patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False):
+            await _tick()
+        for task in await _readiness_tasks():
+            await asyncio.wait_for(task, 5)
+    row = await _fresh(node_id)
+    assert (row.status, row.access_url) == ("failed", None)
+
+
+async def _starting_row(session, user, journal: dict, *, attempt: str = "attempt-1") -> int:
+    node = ComputeSession(
+        user_id=user.id,
+        organization_id=user.organization_id,
+        session_type="ssh",
+        resource_profile="custom",
+        machine_type="n2-standard-4",
+        cpu_cores=4,
+        memory_gb=16,
+        status="starting",
+        launch_attempt_id=attempt,
+        provider_metadata={"launch_journal": journal},
+    )
+    session.add(node)
+    await session.commit()
+    return node.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requests",
+    [[], [{"key": "r1", "state": "refused", "zone": "us-west-1a", "reason": "capacity"}]],
+    ids=["reserved_never_sent", "finally_refused"],
+)
+async def test_an_interrupted_launch_with_nothing_outstanding_is_settled_not_left_starting(
+    session, comp_bio_user, requests
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    reserved = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {"version": 2, "requests": requests, "runner": {"process": "gone"}, "reserved_at": reserved},
+    )
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock()
+    with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+        await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    assert row.status == "failed"
+    assert adapter.settle_launch.await_count == 0  # nothing was sent that could have made a VM
+
+
+@pytest.mark.asyncio
+async def test_two_workers_never_claim_the_same_discovery_round(session, comp_bio_user):
+    from datetime import datetime, timezone
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+    from app.platform.work_node_journal import read_journal
+    from app.services import work_node_lifecycle
+
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "requests": [
+                {
+                    "key": "r1",
+                    "state": "requested",
+                    "zone": "us-west-1a",
+                    "sent_at": datetime.now(timezone.utc).isoformat(),
+                }
+            ],
+            "runner": {"process": "gone"},
+            "reserved_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    node = await _fresh(node_id)
+    journal = read_journal(node.provider_metadata)
+    gate = asyncio.Event()
+
+    async def slow_settle(*a, **kw):
+        await gate.wait()
+        return LaunchOutcome("unknown")
+
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(side_effect=slow_settle)
+    now = datetime.now(timezone.utc)
+    rounds = [
+        asyncio.create_task(work_node_lifecycle._discovery_round(adapter, async_session_factory, node, journal, now))
+        for _ in range(2)
+    ]
+    await asyncio.sleep(0.5)
+    gate.set()
+    await asyncio.gather(*rounds)
+    assert adapter.settle_launch.await_count == 1
+    stored = read_journal((await _fresh(node_id)).provider_metadata)
+    assert stored.discovery.rounds == 1
+
+
+@pytest.mark.asyncio
+async def test_a_binding_never_replaces_a_recorded_immutable_id(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.services import work_node_records as records
+
+    node_id = await _starting_row(session, comp_bio_user, {"version": 2})
+    await session.execute(
+        text("UPDATE compute_sessions SET provider_instance_id = 'i-1' WHERE id = :id"), {"id": node_id}
+    )
+    await session.commit()
+    bound = await records.bind_instance(
+        async_session_factory,
+        node_id=node_id,
+        org_id=comp_bio_user.organization_id,
+        attempt_id="attempt-1",
+        instance_name="i-2",
+        zone="us-west-1a",
+        location="us-west-1",
+        provider_instance_id="i-2",
+    )
+    row = await _fresh(node_id)
+    assert not bound
+    assert (row.provider_instance_id, row.gce_instance_name) == ("i-1", None)

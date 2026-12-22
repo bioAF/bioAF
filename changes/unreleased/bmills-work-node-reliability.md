@@ -64,3 +64,8 @@
 - Register late Work Node objects only when the node's shutdown capture tagged them, so an interrupted copy's
   leftovers are never registered as outputs.
 - Leave a released Work Node's outputs untouched when its storage was replaced since launch.
+- Stop a Work Node whose launch result was never recorded only from what the provider settled its recorded
+  requests to, never from a listing.
+- Fail a starting Work Node whose launch was interrupted with nothing outstanding, so it stops counting
+  against the user's limit; verify the pinned image on resumed and discovered launches too.
+- Claim each discovery round under the row lock, and never replace a recorded VM identity.

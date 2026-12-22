@@ -92,7 +92,7 @@ async def _apply_placement(
 
     if placed.kind == "created" and placed.instance is not None:
         instance = placed.instance
-        await records.bind_instance(
+        if not await records.bind_instance(
             session_factory,
             node_id=node_id,
             org_id=org_id,
@@ -101,7 +101,11 @@ async def _apply_placement(
             zone=instance.zone,
             location=target.location,
             provider_instance_id=instance.provider_instance_id,
-        )
+        ):
+            # Another binding is recorded (or the row moved on): this created VM is not the node's. Nothing
+            # else is recorded for it here; discovery and Stop work from the recorded binding.
+            logger.warning("Work node %s: its created VM conflicts with the recorded binding; not bound", node_id)
+            return
         if placed.local:
             # Synchronous (simulated) adapters have nothing to poll: their result is immediate.
             await records.transition(
@@ -812,46 +816,19 @@ class WorkNodeService:
 
     @staticmethod
     async def _bind_unrecorded_launch(session: AsyncSession, node: ComputeSession) -> str | None:
-        """Find the VM of a launch whose provider result was never recorded and bind it to the row.
+        """Settle a launch whose provider result was never recorded, through the lifecycle's one settlement.
 
-        Returns None when the node is bound, or when the launch attempt's settled outcome is that no
-        VM was made; otherwise a stop failure reason, and the node keeps its credentials: the provider
-        cannot answer, the launch has no settled outcome yet, or what the provider reports does not
-        match this launch attempt.
+        Returns None when the node is now bound, or when the settled outcome is that no VM was made;
+        otherwise a stop failure reason, and the node keeps its credentials.
         """
-        from app.services.work_node_readiness import InventoryUnavailable
-
-        try:
-            instances = await get_work_node_adapter().inventory_instances()
-        except InventoryUnavailable as exc:
-            logger.warning("Could not inventory instances to stop work node %d: %s", node.id, exc)
-            return STOP_STATE_UNKNOWN
-        except Exception:
-            logger.exception("Inventory for work node %d raised", node.id)
-            return STOP_STATE_UNKNOWN
-        mine = [i for i in instances if i.session_id == str(node.id)]
-        journal = None
-        if not mine:
-            # Not listed is not proof (lists lag creates; a launch may be in flight): ask what the
-            # recorded requests settled to.
-            outcome = await WorkNodeService.launch_outcome(node)
-            if outcome.state == "none":
-                return None
-            if outcome.state != "created" or outcome.instance is None:
-                logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
-                return STOP_STATE_UNKNOWN
-            mine = [outcome.instance]
-            from app.platform.work_node_journal import read_journal
-
-            journal = read_journal(node.provider_metadata)  # correlated through its own recorded requests
         from app.database import async_session_factory
-        from app.services.work_node_lifecycle import bind_found
+        from app.services.work_node_lifecycle import settle_unbound
 
-        if len(mine) != 1 or not await bind_found(async_session_factory, node, mine[0], journal=journal):
-            logger.warning("Work node %d: provider instances do not match its unbound launch attempt", node.id)
-            await session.refresh(node)  # whatever binding was recorded meanwhile is the one that stands
+        settled = await settle_unbound(get_work_node_adapter(), async_session_factory, node)
+        await session.refresh(node)  # whatever binding was recorded (here or meanwhile) is the one that stands
+        if settled == "unknown":
+            logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
             return STOP_STATE_UNKNOWN
-        await session.refresh(node)
         return None
 
     @staticmethod
@@ -1019,7 +996,7 @@ class WorkNodeService:
         session prefix (the shutdown capture) are reconciled from a fresh listing, separately from the
         committed inventory. A File error never leads to another VM operation. True when done.
         """
-        from app.services.session_output_service import SessionOutputService, session_relative_path
+        from app.services.session_output_service import SessionOutputService
         from app.services.work_node_records import merge_metadata
 
         node = (

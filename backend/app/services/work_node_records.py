@@ -143,7 +143,10 @@ async def open_request(session_factory, *, node_id: int, org_id: int, attempt_id
 async def update_journal(
     session_factory, *, node_id: int, org_id: int, attempt_id: str, change
 ) -> LaunchJournal | None:
-    """Apply ``change(journal) -> journal`` to the current row's journal under the row lock."""
+    """Apply ``change(journal) -> journal`` to the current row's journal under the row lock.
+
+    ``change`` decides against the locked journal: returning None writes nothing (the claim it guards was
+    already taken, or no longer applies) and this returns None."""
     async with session_factory() as db:
         row = await _locked_journal(db, node_id=node_id, org_id=org_id, attempt_id=attempt_id)
         if row is None:
@@ -151,6 +154,9 @@ async def update_journal(
             return None
         journal = read_journal(row.provider_metadata) or LaunchJournal(version=2)
         updated = change(journal)
+        if updated is None:
+            await db.rollback()
+            return None
         await _store_journal(db, node_id=node_id, org_id=org_id, journal=updated)
         await db.commit()
         return updated
@@ -167,7 +173,8 @@ async def bind_instance(
     location: str | None,
     provider_instance_id: str | None,
 ) -> bool:
-    """Fill the row's missing VM binding from a correlated create. Never overwrites a recorded binding.
+    """Fill the row's missing VM binding from a correlated create. Never overwrites a recorded binding:
+    any identity already recorded (instance name, or an immutable ID recorded without one) must agree.
 
     Independent of status: a late reply adds matching evidence (so a Stop can find the VM) without
     winning ownership or changing the node's state.
@@ -178,7 +185,8 @@ async def bind_instance(
                 "UPDATE compute_sessions SET gce_instance_name = :name, gce_zone = :zone, "
                 "gce_project_id = COALESCE(:location, gce_project_id), "
                 "provider_instance_id = COALESCE(:iid, provider_instance_id) "
-                f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL"
+                f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL "
+                "AND (provider_instance_id IS NULL OR provider_instance_id = CAST(:iid AS text))"
             ),
             {
                 "name": instance_name,

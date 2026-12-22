@@ -413,10 +413,10 @@ async def _unbound(session, node):
 async def test_stop_of_an_unbound_launch_keeps_the_node_when_the_provider_cannot_answer(
     client, session, comp_bio_token, durable_node, adapter
 ):
-    from app.services.work_node_readiness import InventoryUnavailable
-
     await _unbound(session, durable_node)
-    adapter.inventory_instances = AsyncMock(side_effect=InventoryUnavailable("timeout"))
+    durable_node.provider_metadata = _journal(REQUESTED)
+    await session.commit()
+    adapter.settle_launch = AsyncMock(side_effect=TimeoutError("timeout"))
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
     row = await _row(session, durable_node.id)
@@ -430,20 +430,24 @@ async def test_stop_of_an_unbound_launch_keeps_the_node_when_the_provider_cannot
 async def test_stop_of_an_unbound_launch_binds_the_found_instance_and_saves_it(
     client, session, comp_bio_token, durable_node, adapter
 ):
+    # Review round 2: bound only from the settlement of this launch's recorded requests, never a listing.
+    from app.platform.work_node_inventory import LaunchOutcome
     from app.services.work_node_readiness import ManagedInstance
 
     await _unbound(session, durable_node)
-    adapter.inventory_instances = AsyncMock(
-        return_value=[
-            ManagedInstance(name="bioaf-worknode-other", session_id="999", zone="us-central1-a"),
-            ManagedInstance(
+    durable_node.provider_metadata = _journal(REQUESTED)
+    await session.commit()
+    adapter.settle_launch = AsyncMock(
+        return_value=LaunchOutcome(
+            "created",
+            instance=ManagedInstance(
                 name="bioaf-worknode-1",
                 session_id=str(durable_node.id),
                 zone="us-central1-c",
                 provider_instance_id="777",
                 launch_attempt_id="attempt-1",
             ),
-        ]
+        )
     )
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.json()["status"] == "stopped"
@@ -463,15 +467,19 @@ async def test_stop_of_an_unbound_launch_binds_the_found_instance_and_saves_it(
 async def test_stop_of_an_unbound_launch_keeps_the_node_when_the_found_instance_is_another_attempt(
     client, session, comp_bio_token, durable_node, adapter
 ):
+    from app.platform.work_node_inventory import LaunchOutcome
     from app.services.work_node_readiness import ManagedInstance
 
     await _unbound(session, durable_node)
-    adapter.inventory_instances = AsyncMock(
-        return_value=[
-            ManagedInstance(
+    durable_node.provider_metadata = _journal(REQUESTED)
+    await session.commit()
+    adapter.settle_launch = AsyncMock(
+        return_value=LaunchOutcome(
+            "created",
+            instance=ManagedInstance(
                 name="bioaf-worknode-1", session_id=str(durable_node.id), zone="us-central1-c", launch_attempt_id="x"
-            )
-        ]
+            ),
+        )
     )
     await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     row = await _row(session, durable_node.id)
@@ -648,28 +656,32 @@ async def test_stop_of_an_unbound_launch_never_overwrites_a_binding_recorded_mea
     client, session, comp_bio_token, durable_node, adapter
 ):
     from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
     from app.services.work_node_readiness import ManagedInstance
 
     await _unbound(session, durable_node)
+    durable_node.provider_metadata = _journal(REQUESTED)
+    await session.commit()
 
-    async def inventory_while_the_launch_records_its_vm():
+    async def settle_while_the_launch_records_its_vm(*_a, **_kw):
         async with async_session_factory() as db:
             await db.execute(
                 text("UPDATE compute_sessions SET gce_instance_name = 'recorded', gce_zone = 'z-1' WHERE id = :id"),
                 {"id": durable_node.id},
             )
             await db.commit()
-        return [
-            ManagedInstance(
+        return LaunchOutcome(
+            "created",
+            instance=ManagedInstance(
                 name="bioaf-worknode-1",
                 session_id=str(durable_node.id),
                 zone="us-central1-c",
                 provider_instance_id="777",
                 launch_attempt_id="attempt-1",
-            )
-        ]
+            ),
+        )
 
-    adapter.inventory_instances = AsyncMock(side_effect=inventory_while_the_launch_records_its_vm)
+    adapter.settle_launch = AsyncMock(side_effect=settle_while_the_launch_records_its_vm)
     await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     row = await _row(session, durable_node.id)
     assert (row.gce_instance_name, row.gce_zone) == ("recorded", "z-1")
