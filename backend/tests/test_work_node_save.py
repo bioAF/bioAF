@@ -1,0 +1,181 @@
+"""Saving a Work Node's outputs is proved file by file, never assumed (step 11, stage 6.2-6.3).
+
+The node side runs for real: the commands ``save_and_verify`` sends run in a local shell against a
+temporary ``/outputs`` (the bioaf-sync SSH hop is the only part replaced), and the stored copies live in
+the real local-mode object store. A save counts only when every regular file is stored with the same
+size and MD5 for that exact object version.
+"""
+
+import asyncio
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from app.adapters.storage.gcs import GcsStorageProvider
+from app.adapters.storage.local_fs import LocalObjectFilesystem
+from app.services import work_node_stop
+from app.settings_contract import ComputeMode
+
+PREFIX = "gs://bioaf-working/sessions/7/outputs/"
+
+
+@pytest.fixture
+def node(tmp_path):
+    root = tmp_path / "outputs"
+    root.mkdir()
+    store = GcsStorageProvider(mode=ComputeMode.LOCAL)
+    fs = LocalObjectFilesystem(str(tmp_path / "objects"), store._parse_uri, store.build_uri)
+    calls: list[str] = []
+
+    async def run_node_command(address, *, command, stdin=None, timeout=300, **keys):
+        calls.append(command)
+        assert keys == {"sync_private_key": "sync-private", "host_public_key": "ssh-ed25519 AAAAhost"}
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
+        )
+        out, _ = await proc.communicate(stdin or b"")
+        return proc.returncode, out
+
+    with (
+        patch.object(store, "_local_fs", lambda: fs),
+        patch.object(work_node_stop, "run_node_command", side_effect=run_node_command),
+    ):
+        yield type("Node", (), {"root": root, "store": store, "fs": fs, "calls": calls})
+
+
+def _sync_command(node, *, skip: str | None = None, corrupt: str | None = None) -> str:
+    """The test's provider sync: copy changed regular files (never links) into the store under PREFIX,
+    leaving unchanged copies alone as gsutil rsync and aws s3 sync do."""
+    from app.platform.shell_args import shell_join
+
+    dest = node.fs.path(PREFIX + "x").rsplit("/", 1)[0]
+    program = (
+        "import os, shutil, stat, sys\n"
+        "root, dest, skip, corrupt = sys.argv[1:5]\n"
+        "for d, dirs, files in os.walk(root):\n"
+        "    for name in files:\n"
+        "        src = os.path.join(d, name); rel = os.path.relpath(src, root)\n"
+        "        if not stat.S_ISREG(os.lstat(src).st_mode) or rel == skip: continue\n"
+        "        out = os.path.join(dest, rel); os.makedirs(os.path.dirname(out), exist_ok=True)\n"
+        "        if os.path.exists(out) and open(out, 'rb').read() == open(src, 'rb').read(): continue\n"
+        "        shutil.copyfile(src, out)\n"
+        "        if rel == corrupt:\n"
+        "            data = bytearray(open(out, 'rb').read()); data[0] ^= 1; open(out, 'wb').write(bytes(data))\n"
+    )
+    return shell_join([sys.executable, "-c", program, str(node.root), dest, skip or "", corrupt or ""])
+
+
+async def _save(node, **sync):
+    return await work_node_stop.save_and_verify(
+        sync_command=_sync_command(node, **sync),
+        address="10.0.0.5",
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+        storage=node.store,
+        prefix_uri=PREFIX,
+        root=str(node.root),
+        python=sys.executable,
+    )
+
+
+def _write(root: Path, rel: str, data: bytes) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+@pytest.mark.asyncio
+async def test_every_regular_file_is_matched_to_its_stored_copy(node):
+    _write(node.root, "a/results.csv", b"x,y\n1,2\n")
+    _write(node.root, "b/results.csv", b"different bytes")  # identical basename, other folder
+    _write(node.root, "empty.txt", b"")
+    _write(node.root, "deep/er/plot.png", os.urandom(300_000))
+    result = await _save(node)
+    assert result.ok, result.detail
+    assert sorted(f.path for f in result.files) == ["a/results.csv", "b/results.csv", "deep/er/plot.png", "empty.txt"]
+    for saved in result.files:
+        assert saved.uri == PREFIX + saved.path and saved.version and saved.md5 and saved.method
+    assert result.total_bytes == 8 + 15 + 0 + 300_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["skip", "corrupt"])
+async def test_a_skipped_or_same_size_corrupted_copy_is_not_a_save(node, damage):
+    _write(node.root, "a.txt", b"hello world")
+    _write(node.root, "b.txt", b"second file")
+    result = await _save(node, **{damage: "b.txt"})
+    assert (result.ok, result.reason) == (False, "save_failed")
+
+
+@pytest.mark.asyncio
+async def test_a_missing_or_empty_outputs_is_a_checked_empty_save(node):
+    assert (await _save(node)).ok and not (await _save(node)).files
+    node.root.rmdir()
+    missing = await _save(node)
+    assert missing.ok and missing.present is False and not missing.files
+
+
+@pytest.mark.asyncio
+async def test_links_are_never_followed_and_a_linked_outputs_is_refused(node, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"outside the tree")
+    _write(node.root, "kept.txt", b"mine")
+    (node.root / "escape.txt").symlink_to(secret)
+    result = await _save(node)
+    assert result.ok and [f.path for f in result.files] == ["kept.txt"]
+
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    (other / "x.txt").write_bytes(b"x")
+    node.root.rename(tmp_path / "moved")
+    node.root.symlink_to(other)
+    refused = await _save(node)
+    assert (refused.ok, refused.reason) == (False, "save_failed")
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_directory_or_a_failed_listing_keeps_the_save_owed(node):
+    _write(node.root, "a.txt", b"a")
+    with patch.object(node.store, "list_objects", side_effect=RuntimeError("AccessDenied on page 2")):
+        assert (await _save(node)).reason == "save_failed"
+    locked = node.root / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        if os.geteuid() != 0:
+            assert (await _save(node)).reason == "save_failed"
+    finally:
+        locked.chmod(0o755)
+
+
+@pytest.mark.asyncio
+async def test_a_later_attempt_reuses_unchanged_checks_and_rehashes_changed_files(node):
+    _write(node.root, "same.bin", os.urandom(4096))
+    _write(node.root, "edited.bin", b"A" * 1000)
+    first = await _save(node)
+    assert first.ok
+    previous = work_node_stop.verified_checks(first)
+    # A same-size edit (mtime and ctime change; size does not).
+    _write(node.root, "edited.bin", b"B" * 1000)
+    node.calls.clear()
+    with patch.object(node.store, "stream_md5", wraps=node.store.stream_md5) as streamed:
+        second = await work_node_stop.save_and_verify(
+            sync_command=_sync_command(node),
+            address="10.0.0.5",
+            sync_private_key="sync-private",
+            host_public_key="ssh-ed25519 AAAAhost",
+            storage=node.store,
+            prefix_uri=PREFIX,
+            previous=previous,
+            root=str(node.root),
+            python=sys.executable,
+        )
+    assert second.ok
+    hashed = {f.path: f for f in second.files}
+    assert hashed["edited.bin"].md5 != previous["edited.bin"]["md5"]
+    assert hashed["same.bin"].md5 == previous["same.bin"]["md5"]
+    rehashed = [c.args[0].uri for c in streamed.call_args_list]
+    assert rehashed == [PREFIX + "edited.bin"] or all("same.bin" not in u for u in rehashed)

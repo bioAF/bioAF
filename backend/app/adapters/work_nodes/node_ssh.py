@@ -51,6 +51,8 @@ def sync_outputs_command(sync_outputs: str, *, outputs: str = "/outputs") -> str
     checked, successful no-op. Home directories are not searched (owner decision, 2026-11-25).
     """
     return (
+        # /outputs itself a link would save another tree (step 11): refused, the node kept.
+        f"[ -L {outputs} ] && exit 1; "
         f"if [ -e {outputs} ] || [ -L {outputs} ]; then "
         f"[ -d {outputs} ] || exit 1; "
         f"listing=$(ls -A {outputs}) || exit 1; "
@@ -192,6 +194,45 @@ async def run_sync_command(
     ) as conn:
         result = await asyncio.wait_for(conn.run(command), timeout=timeout)
     return result.exit_status if result.exit_status is not None else 255
+
+
+# The most output a node inventory command may return (paths and digests of /outputs).
+NODE_OUTPUT_MAX_BYTES = 64 * 1024 * 1024
+
+
+async def run_node_command(
+    address: str,
+    *,
+    sync_private_key: str | None,
+    host_public_key: str | None,
+    command: str,
+    stdin: bytes | None = None,
+    port: int = 22,
+    timeout: float = 300,
+    max_output: int = NODE_OUTPUT_MAX_BYTES,
+) -> tuple[int, bytes]:
+    """Run ``command`` as ``bioaf-sync`` on the verified node and return (exit status, stdout bytes).
+
+    The same trust as ``run_sync_command``. Output beyond ``max_output`` bytes raises NodeSyncError
+    (an inventory too large to hold is never truncated into a smaller one).
+    """
+    async with _verified_connection(
+        address,
+        sync_private_key=sync_private_key,
+        host_public_key=host_public_key,
+        port=port,
+        connect_timeout=min(timeout, 30),
+    ) as conn:
+        try:
+            result = await asyncio.wait_for(conn.run(command, input=stdin, encoding=None), timeout=timeout)
+        except (OSError, asyncio.TimeoutError, asyncssh.Error) as exc:
+            raise NodeSyncError(type(exc).__name__) from exc
+    out = result.stdout or b""
+    if isinstance(out, str):
+        out = out.encode()
+    if len(out) > max_output:
+        raise NodeSyncError("node output exceeded its bound")
+    return (result.exit_status if result.exit_status is not None else 255), out
 
 
 # -- Liveness and policy report (plan 03.5D) -------------------------------------------------------

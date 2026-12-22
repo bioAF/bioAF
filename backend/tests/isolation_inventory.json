@@ -7377,6 +7377,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_work_node_save.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_ssh_trust.py": {
    "category": "no_database",
    "evidence": [],
