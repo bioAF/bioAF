@@ -124,8 +124,17 @@ key yet, bioAF creates one for you at launch.
 
 ### When a stop cannot finish
 
-Stopping a work node first saves `/outputs/` and your notebooks and scripts, then deletes the VM. If saving
-does not succeed, bioAF keeps the VM and its disk and shows **Stop failed** with one of:
+Stopping a work node first saves `/outputs/`, then deletes the VM. The save is checked file by file: every
+regular file under `/outputs/` must be stored with the same size and contents before the VM is deleted.
+Links are not followed (a linked file, or `/outputs/` itself being a link, is not saved), and nothing else is
+searched: keep results in `/outputs/`. Notebooks and scripts under your home are also copied when the VM shuts
+down, on a best-effort basis that Stop does not wait for or promise.
+
+A stop waits for one attempt of up to about 50 minutes. Very large outputs can take more than one attempt:
+each attempt keeps the files and parts it has already checked, and the next continues from there. Avoid
+writing to `/outputs/` while a stop is running; a file that keeps changing is checked again.
+
+If saving does not succeed, bioAF keeps the VM and its disk and shows **Stop failed** with one of:
 
 - **Your files could not be saved. The work node has been kept, so you can keep working and try again.**
   The node stays connectable and still counts toward your limit and costs.
