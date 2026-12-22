@@ -208,8 +208,14 @@ async def test_a_launch_whose_private_route_fails_is_refused_before_anything_is_
     from app.models.notebook_session import ComputeSession
     from app.services.backend_sync_route import ROUTE_FAILED
 
+    from app.platform.vm_image_policy import VmImageFacts
+
     adapter = MagicMock()
     adapter.launch_vm = AsyncMock()
+    # The image is pinned (a read only) before the route is checked; nothing is recorded or sent either way.
+    adapter.inspect_image = AsyncMock(
+        return_value=[VmImageFacts(image_id="image-1", name="image", owned=True, private=True, available=True)]
+    )
     with (
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
         patch(
