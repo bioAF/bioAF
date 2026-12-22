@@ -94,3 +94,7 @@
 - Run background Work Node Stops as bounded owned background work (at most 4 at a time), so a long save no
   longer delays report rounds, launches or other Stops; cap every SSH wait by the attempt's remaining time
   and never start a copy that cannot finish within it.
+- Show each Work Node machine's memory in the unit its provider states (GiB on AWS, GB on GCP as before).
+- Before sending a Work Node launch, refuse an image whose architecture or boot mode the machine cannot run,
+  and on GCP skip zones that do not offer the machine type or its GPU; a GCE VM with the right GPU count
+  but another GPU model is a mismatch.

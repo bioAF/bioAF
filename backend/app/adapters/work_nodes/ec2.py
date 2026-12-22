@@ -327,6 +327,32 @@ class Ec2VmInstance(VmInstance):
             return None
         return {o.get("Location") for o in resp.get("InstanceTypeOfferings", []) if o.get("InstanceType") == native}
 
+    async def incompatible_image(self, vm_spec: dict, target) -> str | None:
+        """The pinned AMI's architecture and boot mode against the instance type's supported ones."""
+        native = vm_spec.get("native_machine_type") or vm_spec.get("ec2_instance_type")
+        image_id = vm_spec.get("image_id")
+        if self.is_local or not native or not image_id:
+            return None
+        try:
+            ec2 = self._client("ec2")
+            images = await asyncio.to_thread(lambda: ec2.describe_images(ImageIds=[image_id]).get("Images", []))
+            types = await asyncio.to_thread(
+                lambda: ec2.describe_instance_types(InstanceTypes=[native]).get("InstanceTypes", [])
+            )
+        except Exception as exc:
+            logger.warning("Could not read %s or %s for compatibility: %s", image_id, native, type(exc).__name__)
+            return None
+        if not images or not types:
+            return None
+        image, shape = images[0], types[0]
+        architectures = (shape.get("ProcessorInfo") or {}).get("SupportedArchitectures") or []
+        if image.get("Architecture") and architectures and image["Architecture"] not in architectures:
+            return "architecture"
+        modes = shape.get("SupportedBootModes") or []
+        if image.get("BootMode") and modes and image["BootMode"] not in modes:
+            return "boot_mode"
+        return None
+
     async def inspect_image(self, reference: dict) -> list | None:
         """The AMIs a launch reference names, as neutral facts (see ``vm_image_policy``).
 

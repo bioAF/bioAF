@@ -437,6 +437,7 @@ def adapter_double(name: str = "work node adapter"):
         return_value=LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
     )
     adapter.offered_zones = AsyncMock(return_value=None)
+    adapter.incompatible_image = AsyncMock(return_value=None)
     adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="pending"))
     adapter.readiness_failure = AsyncMock(return_value=("unknown", "did not start"))
 

@@ -125,6 +125,7 @@ async def list_machine_types(
                 # The machine this provider launches for the choice (EC2 sizes are its own, in GiB).
                 cpu=resolved.native_cpu,
                 memory_gb=resolved.native_memory,
+                memory_unit=resolved.memory_unit,
                 gpu=mt.get("gpu"),
                 description=mt["description"],
                 available=resolved.available,

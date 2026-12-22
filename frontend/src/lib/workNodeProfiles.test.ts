@@ -1,4 +1,4 @@
-import { resolveWorkNodeProfiles, WORK_NODE_PROFILE_ORDER } from "./workNodeProfiles";
+import { memoryLabel, resolveWorkNodeProfiles, WORK_NODE_PROFILE_ORDER } from "./workNodeProfiles";
 import type { MachineType } from "./types";
 
 const fullCatalog: MachineType[] = [
@@ -90,5 +90,14 @@ describe("unavailable machine types (the API's provider resolution)", () => {
   it("treats a machine type without an availability field (an older API) as available", () => {
     const profiles = resolveWorkNodeProfiles(fullCatalog);
     expect(profiles.find((p) => p.id === "gpu")?.machineType?.name).toBe("n1-standard-8-nvidia-tesla-t4");
+  });
+});
+
+describe("memoryLabel", () => {
+  it("shows the provider's unit, and GB when none is given", () => {
+    expect(memoryLabel(32, "GiB")).toBe("32 GiB");
+    expect(memoryLabel(16, "GB")).toBe("16 GB");
+    expect(memoryLabel(16)).toBe("16 GB");
+    expect(memoryLabel(16, null)).toBe("16 GB");
   });
 });

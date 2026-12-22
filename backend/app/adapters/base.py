@@ -1221,6 +1221,11 @@ class WorkNodeProvider(ABC):
         or the lookup failed (the provider's own refusal of a request is then authoritative)."""
         return None
 
+    async def incompatible_image(self, vm_spec: dict, target) -> str | None:
+        """Why the pinned image cannot boot on the requested machine ("architecture", "boot_mode"), or None
+        when it can or the provider cannot say (its own refusal of a request is then authoritative)."""
+        return None
+
     async def settle_launch(self, requests: list[dict], *, session_id: int, attempt_id: str | None = None):
         """The settled outcome of a launch attempt from its recorded provider requests (LaunchOutcome).
 

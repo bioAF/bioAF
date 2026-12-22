@@ -53,3 +53,22 @@ test("an unavailable machine type is shown disabled with why, and an available o
   expect(t4).toBeEnabled();
   expect(t4).not.toHaveTextContent(/not available/i);
 });
+
+test("each machine's memory is shown in the unit its provider states", async () => {
+  mockGet.mockImplementation((url: string) => {
+    if (url.includes("/machine-types"))
+      return Promise.resolve([
+        { ...MACHINES[1], memory_gb: 32, memory_unit: "GiB" },
+        { ...MACHINES[0], memory_unit: "GB" },
+      ]);
+    if (url.includes("/api/projects")) return Promise.resolve({ projects: [], total: 0 });
+    if (url.includes("/api/v1/environments")) return Promise.resolve({ environments: [] });
+    if (url.includes("/api/experiments")) return Promise.resolve({ experiments: [], total: 0 });
+    return Promise.resolve({});
+  });
+  render(<WorkNodeLaunchDialog prefill={null} repos={[]} onClose={jest.fn()} onLaunch={jest.fn()} />);
+  fireEvent.click(await screen.findByRole("button", { name: /Advanced: choose a specific machine type/ }));
+
+  expect(await screen.findByRole("button", { name: /n1-standard-8-nvidia-tesla-t4/ })).toHaveTextContent("32 GiB");
+  expect(screen.getByRole("button", { name: /e2-standard-4/ })).toHaveTextContent("16 GB");
+});

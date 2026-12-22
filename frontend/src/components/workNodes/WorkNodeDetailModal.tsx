@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/Button";
 import { formatSessionStatusLabel, formatLinkedTo } from "@/lib/sessionStatus";
 import { formatRecordedTime } from "@/lib/recordedTime";
 import { statusBadgeClass } from "@/lib/statusStyles";
+import { memoryLabel } from "@/lib/workNodeProfiles";
 import type { GitHubRepo, WorkNode } from "@/lib/types";
 import {
   canRequestStop,
@@ -84,7 +85,7 @@ export function WorkNodeDetailModal({
       </div>
       <div className="flex justify-between">
         <span className="text-gray-500">Resources</span>
-        <span>{node.cpu_cores} CPU / {node.memory_gb} GB RAM</span>
+        <span>{node.cpu_cores} CPU / {memoryLabel(node.memory_gb, node.allocation?.memory_unit)} RAM</span>
       </div>
       {node.requested_disk_gb !== null && node.requested_disk_gb !== undefined && (
         <div className="flex justify-between">

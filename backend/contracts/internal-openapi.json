@@ -12357,6 +12357,11 @@
             "title": "Memory Gb",
             "type": "integer"
           },
+          "memory_unit": {
+            "default": "GB",
+            "title": "Memory Unit",
+            "type": "string"
+          },
           "name": {
             "title": "Name",
             "type": "string"

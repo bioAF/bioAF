@@ -19,7 +19,7 @@ import {
   projectOptionsFromError,
   type ProjectOptions,
 } from "@/lib/projectOptions";
-import { isMachineAvailable, resolveWorkNodeProfiles } from "@/lib/workNodeProfiles";
+import { isMachineAvailable, memoryLabel, resolveWorkNodeProfiles } from "@/lib/workNodeProfiles";
 import type { WorkNodeRecreatePrefill } from "@/lib/sessionRecreate";
 import { useLaunchSelection } from "@/components/launch/useLaunchSelection";
 import { ExperimentPicker } from "@/components/experiments/ExperimentPicker";
@@ -300,7 +300,7 @@ export function WorkNodeLaunchDialog({
                         {profile.machineType && (
                           <span className="text-xs text-gray-500">
                             {profile.machineType.cpu} CPU /{" "}
-                            {profile.machineType.memory_gb} GB
+                            {memoryLabel(profile.machineType.memory_gb, profile.machineType.memory_unit)}
                             {profile.machineType.gpu
                               ? ` / ${profile.machineType.gpu}`
                               : ""}
@@ -358,7 +358,7 @@ export function WorkNodeLaunchDialog({
                               <div className="flex justify-between items-center">
                                 <span className="font-mono">{mt.name}</span>
                                 <span className="text-gray-500">
-                                  {mt.cpu} CPU / {mt.memory_gb} GB
+                                  {mt.cpu} CPU / {memoryLabel(mt.memory_gb, mt.memory_unit)}
                                   {mt.gpu ? ` / ${mt.gpu}` : ""}
                                 </span>
                               </div>
@@ -592,7 +592,7 @@ export function WorkNodeLaunchDialog({
                   <div className="flex justify-between">
                     <span className="text-gray-500">Resources</span>
                     <span>
-                      {mt.cpu} CPU / {mt.memory_gb} GB
+                      {mt.cpu} CPU / {memoryLabel(mt.memory_gb, mt.memory_unit)}
                       {mt.gpu ? ` / ${mt.gpu}` : ""}
                     </span>
                   </div>

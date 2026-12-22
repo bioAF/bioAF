@@ -100,6 +100,11 @@ function largestInCategory(machineTypes: MachineType[], category: string): Machi
 }
 
 /** Whether a machine type can be launched on this installation's cloud (older APIs say nothing: yes). */
+/** A memory size in the unit its provider states it in ("GB" when the API gives none, as before). */
+export function memoryLabel(memory: number, unit?: string | null): string {
+  return `${memory} ${unit || "GB"}`;
+}
+
 export function isMachineAvailable(machineType: MachineType): boolean {
   return machineType.available !== false;
 }

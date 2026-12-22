@@ -323,6 +323,8 @@ export interface WorkNode {
   cpu_cores: number;
   memory_gb: number;
   requested_disk_gb: number | null;
+  /** The native machine recorded at launch (memory_unit: the unit memory_gb is in); null for older nodes. */
+  allocation?: { memory_unit?: string } | null;
   status: string;
   /** Set while status is "stop_failed": save_failed | delete_unconfirmed | state_unknown. */
   stop_failure?: string | null;
@@ -376,6 +378,8 @@ export interface MachineType {
   category: string;
   cpu: number;
   memory_gb: number;
+  /** The unit memory_gb is in, as the provider states it ("GB" on GCE, "GiB" on EC2); absent from older APIs. */
+  memory_unit?: string;
   gpu: string | null;
   description: string;
   /** Whether this installation's cloud can launch it; absent from older APIs (treated as available). */

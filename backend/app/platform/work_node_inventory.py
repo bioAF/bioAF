@@ -124,6 +124,8 @@ class InstanceObservation:
     native_type: str | None = None
     image_id: str | None = None
     gpu_count: int | None = None
+    # GCE: the attached accelerator type (``nvidia-tesla-t4``); EC2's GPU ships with the instance type.
+    gpu_model: str | None = None
     failure_reason: str | None = None
     failure_message: str | None = None
 

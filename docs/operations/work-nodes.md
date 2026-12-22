@@ -29,7 +29,7 @@ Read individual fields; never dump the row or the metadata document.
 | `failed`, capacity ("No … capacity is available in any … zone") | every journal request `refused` with reason `capacity` | The user launches again later or picks another machine. Nothing to clean up. |
 | `failed`, quota, permission or configuration message | one request `refused` with that reason, no later request | Raise the quota, fix the installation's permissions or deployment. Nothing was created. |
 | `failed`, "launch could not be confirmed … may still incur charges" | a request still `requested` after the readiness window; `discovery` running or ended | Discovery reads the provider once a minute for an hour. If it ends without proof, look the request up yourself (below). |
-| `failed`, "does not match what was requested" | a bound instance whose type, GPU count or identity differs | Check the instance; it may be running and charged. |
+| `failed`, "does not match what was requested" | a bound instance whose type, GPU count, GPU model (GCE) or identity differs | Check the instance; it may be running and charged. |
 
 A failed launch frees the user's admission slot at once, but its keys stay until creation is ruled out
 or the VM is released, so the user's SSH key cannot be replaced meanwhile.

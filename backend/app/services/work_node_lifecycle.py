@@ -95,6 +95,9 @@ async def place(
 ) -> Placed:
     """Send one candidate request at a time, in order, and decide from each reply (the one loop)."""
     candidates = list(target.placements)
+    if await adapter.incompatible_image(vm_spec, target):
+        # The pinned image cannot boot on this machine: nothing is sent anywhere.
+        return Placed("refused", reason="invalid_configuration")
     offered = await adapter.offered_zones(vm_spec, target)
     if offered is not None:
         candidates = [p for p in candidates if p.zone is None or p.zone in offered]
@@ -205,14 +208,23 @@ def readiness_deadline_from(start: datetime) -> datetime:
     return start + READINESS_BUDGET
 
 
-def mismatch(observed_type: str | None, allocation: dict | None, observed_gpus: int | None = None) -> bool:
-    """True when what the provider reports differs from the machine the launch requested."""
+def mismatch(
+    observed_type: str | None,
+    allocation: dict | None,
+    observed_gpus: int | None = None,
+    observed_gpu_model: str | None = None,
+) -> bool:
+    """True when what the provider reports differs from the machine the launch requested: its native type,
+    and (GCE, where accelerators attach separately) the GPU count and model."""
     if not allocation:
         return False
     if observed_type and allocation.get("native_type") and observed_type != allocation["native_type"]:
         return True
     if observed_gpus is not None and observed_gpus != int(allocation.get("gpu_count") or 0):
         # GCE reports attached accelerators; EC2's ship with the type (compared above), so it reports none.
+        return True
+    expected_model = allocation.get("accelerator_type")
+    if observed_gpus and expected_model and observed_gpu_model != expected_model:
         return True
     return False
 
@@ -274,7 +286,7 @@ async def _observe(
             and observation.external_address
             and _facts_reported(observation, allocation, expected_image)
         ):
-            if mismatch(observation.native_type, allocation, observation.gpu_count) or (
+            if mismatch(observation.native_type, allocation, observation.gpu_count, observation.gpu_model) or (
                 expected_image and observation.image_id != expected_image
             ):
                 logger.warning("Work node %s: the VM's machine differs from the requested one", node_id)

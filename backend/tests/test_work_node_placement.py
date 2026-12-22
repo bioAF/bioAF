@@ -515,3 +515,118 @@ async def test_an_uncertain_answer_keeps_its_operation_reference_for_settlement(
     await session.refresh(node)
     (request,) = read_journal(node.provider_metadata).requests
     assert (request.state, request.operation) == ("requested", "operation-us-central1-b-x")
+
+
+# -- Review round 2: machine parity (offerings, image compatibility, GPU model) ----------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image,shape,why",
+    [
+        ({"Architecture": "arm64"}, {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}}, "architecture"),
+        (
+            {"Architecture": "x86_64", "BootMode": "uefi"},
+            {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}, "SupportedBootModes": ["legacy-bios"]},
+            "boot_mode",
+        ),
+        ({"Architecture": "x86_64"}, {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}}, None),
+    ],
+)
+async def test_ec2_refuses_an_image_that_cannot_boot_on_the_instance_type(image, shape, why):
+    from unittest.mock import MagicMock
+
+    provider = _ec2_provider()
+    ec2 = MagicMock()
+    ec2.describe_images.return_value = {"Images": [image]}
+    ec2.describe_instance_types.return_value = {"InstanceTypes": [shape]}
+    with patch.object(provider, "_client", return_value=ec2):
+        got = await provider.incompatible_image({"native_machine_type": "m5.xlarge", "image_id": "ami-1"}, None)
+    assert got == why
+
+
+@pytest.mark.asyncio
+async def test_gce_offers_only_zones_with_the_machine_and_its_accelerator():
+    from unittest.mock import MagicMock
+
+    from google.api_core.exceptions import NotFound
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+
+    provider = _gce_provider()
+    machines, accelerators = MagicMock(), MagicMock()
+    machines.get.side_effect = lambda project, zone, machine_type: (
+        (_ for _ in ()).throw(NotFound("x")) if zone == "us-central1-c" else MagicMock()
+    )
+    accelerators.get.side_effect = lambda project, zone, accelerator_type: (
+        (_ for _ in ()).throw(NotFound("x")) if zone == "us-central1-f" else MagicMock()
+    )
+    target = LaunchTarget(
+        "gce",
+        "proj",
+        "us-central1",
+        tuple(Placement(zone=z) for z in ("us-central1-b", "us-central1-c", "us-central1-f")),
+    )
+    with (
+        patch("google.cloud.compute_v1.MachineTypesClient", return_value=machines),
+        patch("google.cloud.compute_v1.AcceleratorTypesClient", return_value=accelerators),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        offered = await provider.offered_zones(
+            {"native_machine_type": "n1-standard-8", "accelerator_type": "nvidia-tesla-t4"}, target
+        )
+    assert offered == {"us-central1-b"}
+
+
+@pytest.mark.asyncio
+async def test_gce_refuses_an_image_of_another_architecture():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+
+    provider = _gce_provider()
+    images, machines = MagicMock(), MagicMock()
+    images.get.return_value = SimpleNamespace(architecture="ARM64")
+    machines.get.return_value = SimpleNamespace(architecture="")
+    target = LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
+    with (
+        patch("google.cloud.compute_v1.ImagesClient", return_value=images),
+        patch("google.cloud.compute_v1.MachineTypesClient", return_value=machines),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        why = await provider.incompatible_image(
+            {"native_machine_type": "n2-standard-4", "image_uri": "projects/proj/global/images/img"}, target
+        )
+    assert why == "architecture"
+
+
+def test_a_vm_with_the_right_gpu_count_but_another_model_is_a_mismatch():
+    from app.services.work_node_lifecycle import mismatch
+
+    allocation = {"native_type": "n1-standard-8", "gpu_count": 1, "accelerator_type": "nvidia-tesla-t4"}
+    assert mismatch("n1-standard-8", allocation, 1, "nvidia-tesla-v100")
+    assert not mismatch("n1-standard-8", allocation, 1, "nvidia-tesla-t4")
+
+
+@pytest.mark.asyncio
+async def test_an_incompatible_image_sends_nothing():
+    from unittest.mock import MagicMock
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+    from app.services import work_node_lifecycle
+
+    adapter = MagicMock()
+    adapter.incompatible_image = AsyncMock(return_value="architecture")
+    adapter.send_request = AsyncMock()
+    placed = await work_node_lifecycle.place(
+        adapter,
+        None,
+        node_id=1,
+        org_id=1,
+        attempt_id="a",
+        vm_spec={},
+        target=LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),)),
+    )
+    assert (placed.kind, placed.reason) == ("refused", "invalid_configuration")
+    adapter.send_request.assert_not_awaited()

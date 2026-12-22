@@ -13760,6 +13760,11 @@ export interface components {
             gpu?: string | null;
             /** Memory Gb */
             memory_gb: number;
+            /**
+             * Memory Unit
+             * @default GB
+             */
+            memory_unit: string;
             /** Name */
             name: string;
             /** Native Type */

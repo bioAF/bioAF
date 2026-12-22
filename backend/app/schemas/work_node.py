@@ -76,6 +76,8 @@ class MachineTypeResponse(BaseModel):
     category: str
     cpu: int
     memory_gb: int
+    # The unit ``memory_gb`` is in, as its provider states it ("GB" for GCE's documented sizes, "GiB" on EC2).
+    memory_unit: str = "GB"
     gpu: str | None = None
     description: str
     # Whether this installation's provider can launch this choice, and why not. A choice whose native

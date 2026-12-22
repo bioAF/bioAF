@@ -589,6 +589,10 @@ class GceVmInstance(VmInstance):
             internal_address=_internal_ip(instance),
             native_type=str(instance.machine_type or "").rsplit("/", 1)[-1] or None,
             gpu_count=sum(int(getattr(a, "accelerator_count", 0) or 0) for a in accelerators),
+            gpu_model=next(
+                (str(a.accelerator_type).rstrip("/").rsplit("/", 1)[-1] for a in accelerators if a.accelerator_type),
+                None,
+            ),
         )
 
     def output_sync_command(self, prefix_uri: str) -> str:
@@ -748,6 +752,66 @@ class GceVmInstance(VmInstance):
         except Exception:
             logger.exception("Failed to list GCE VMs")
             return []
+
+    async def offered_zones(self, vm_spec: dict, target) -> set[str] | None:
+        """The candidate zones that offer the machine type and, for a GPU choice, its accelerator type (one
+        bounded read per zone). None when a read fails: the insert's own refusal is then authoritative."""
+        if self.is_local:
+            return None
+        native = vm_spec.get("native_machine_type") or vm_spec.get("gce_machine_type")
+        accelerator = vm_spec.get("accelerator_type")
+        zones = [p.zone for p in target.placements if p.zone]
+        if not native or not zones:
+            return None
+
+        def read() -> set[str]:
+            from google.api_core.exceptions import NotFound
+            from google.cloud import compute_v1
+
+            credentials = self._get_gcp_credentials()
+            machines = compute_v1.MachineTypesClient(credentials=credentials)
+            accelerators = compute_v1.AcceleratorTypesClient(credentials=credentials) if accelerator else None
+            offered: set[str] = set()
+            for zone in zones:
+                try:
+                    machines.get(project=target.location, zone=zone, machine_type=native)
+                    if accelerators is not None:
+                        accelerators.get(project=target.location, zone=zone, accelerator_type=accelerator)
+                except NotFound:
+                    continue
+                offered.add(zone)
+            return offered
+
+        try:
+            return await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.warning("Could not read %s offerings: %s", native, type(exc).__name__)
+            return None
+
+    async def incompatible_image(self, vm_spec: dict, target) -> str | None:
+        """The pinned image's architecture against the machine type's (read in the first candidate zone)."""
+        native = vm_spec.get("native_machine_type") or vm_spec.get("gce_machine_type")
+        parts = str(vm_spec.get("image_uri") or "").split("/")
+        zones = [p.zone for p in target.placements if p.zone]
+        if self.is_local or not native or not zones or len(parts) < 5 or parts[2:4] != ["global", "images"]:
+            return None
+
+        def read() -> tuple[str, str]:
+            from google.cloud import compute_v1
+
+            credentials = self._get_gcp_credentials()
+            image = compute_v1.ImagesClient(credentials=credentials).get(project=parts[1], image=parts[4])
+            machine = compute_v1.MachineTypesClient(credentials=credentials).get(
+                project=target.location, zone=zones[0], machine_type=native
+            )
+            return _architecture(image), _architecture(machine)
+
+        try:
+            image_arch, machine_arch = await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.warning("Could not read the image or %s for compatibility: %s", native, type(exc).__name__)
+            return None
+        return "architecture" if image_arch != machine_arch else None
 
     async def settle_launch(self, requests: list[dict], *, session_id: int, attempt_id: str | None = None):
         """Settle a launch attempt from its recorded zone requests (see LaunchOutcome).
@@ -943,6 +1007,13 @@ def _finished_with_error(operation) -> bool:
         )
     except Exception:
         return False
+
+
+def _architecture(resource) -> str:
+    """A GCE image's or machine type's architecture; an unspecified one is x86-64 (GCE's default)."""
+    raw = str(getattr(getattr(resource, "architecture", None), "name", getattr(resource, "architecture", "")) or "")
+    raw = raw.upper()
+    return "X86_64" if raw in ("", "ARCHITECTURE_UNSPECIFIED", "UNDEFINED_ARCHITECTURE") else raw
 
 
 class _ForeignVm(Exception):
