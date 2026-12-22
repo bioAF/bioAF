@@ -17,7 +17,9 @@ from app.adapters.work_nodes.gce import GCEWorkNodeProvider
 from app.services import work_node_stop
 from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
-from tests.support.work_node_clouds import FakeEc2, FakeGce, patch_gce
+from google.api_core.exceptions import Forbidden
+
+from tests.support.work_node_clouds import FakeEc2, FakeGce, client_error, patch_gce
 
 
 class Claim:
@@ -159,8 +161,10 @@ async def test_a_proven_save_is_committed_then_the_original_vm_is_deleted_and_co
     assert call.kwargs["sync_private_key"] == "sync-private"
     assert call.kwargs["operations"].usual_prefix == "gs://bioaf-working/sessions/7/outputs/"
     # The save before deletion is requested, its acceptance, then the recorded proof this VM is gone.
-    stored, accepted, gone = claim.stored
+    # The save, the deletion recorded as sent before the request, its acceptance, then the proof it is gone.
+    stored, sent, accepted, gone = claim.stored
     assert gone["gone"]["vm"] == instance["id"]
+    assert sent["delete"] == "sent" and sent["delete_sent_at"]
     assert stored["save"]["files"][0]["path"] == "r.csv" and stored["delete"] == "requested"
     assert accepted["delete"] == "accepted"
     assert len(_deletes(cloud, fake)) == 1
@@ -225,9 +229,9 @@ async def test_an_unreadable_vm_is_an_unknown_state(cloud):
 async def test_a_delete_that_is_never_confirmed_is_reported_and_the_next_attempt_saves_again(cloud):
     provider, fake, instance, patches = CLOUDS[cloud]()
     if cloud == "aws":
-        fake.terminate_error = RuntimeError("denied")
+        fake.terminate_error = client_error("UnauthorizedOperation", 403, "TerminateInstances")  # a refusal
     else:
-        fake.delete_error = RuntimeError("denied")
+        fake.delete_error = Forbidden("denied")  # a refusal
     result, saver, claim = await _release(provider, patches, _node(cloud, instance))
     assert result.stop_failure == "delete_unconfirmed"
     # The VM is still running and may have been used since: a retry saves again before deleting.
@@ -356,12 +360,12 @@ async def test_an_ec2_instance_that_vanishes_right_after_its_termination_is_acce
 async def test_a_refused_termination_is_never_polled_into_a_release(cloud):
     provider, fake, instance, patches = CLOUDS[cloud]()
     if cloud == "aws":
-        fake.terminate_error = RuntimeError("denied")
+        fake.terminate_error = client_error("UnauthorizedOperation", 403, "TerminateInstances")  # a refusal
     else:
-        fake.delete_error = RuntimeError("denied")
+        fake.delete_error = Forbidden("denied")  # a refusal
     result, _, claim = await _release(provider, patches, _node(cloud, instance))
     assert result.stop_failure == "delete_unconfirmed"
-    assert claim.stored[-1]["delete"] == "requested"
+    assert claim.stored[-1]["delete"] == "refused"  # answered: nothing deleted
 
 
 # -- Review round 2: one complete target check before contact and deletion; EC2 termination evidence ---
@@ -569,3 +573,21 @@ def test_a_recorded_account_needs_the_reservation_owners_evidence():
     labels = {"bioaf-managed": "true", "bioaf-session": "7", "bioaf-user": "3"}
     assert target_mismatch(binding, instance_id="i-1", labels=labels, provider="ec2", account=None) == "deployment"
     assert target_mismatch(binding, instance_id="i-1", labels=labels, provider="ec2", account="111122223333") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_lost_deletion_reply_is_reconciled_never_saved_and_deleted_again(cloud):
+    """Review round 5: an unanswered deletion may have happened; the next attempt reconciles it first."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    if cloud == "aws":
+        fake.terminate_error = RuntimeError("connection reset")  # no answer
+    else:
+        fake.delete_error = RuntimeError("connection reset")
+    result, saver, claim = await _release(provider, patches, _node(cloud, instance))
+    assert result.stop_failure == "delete_unconfirmed" and claim.stored[-1]["delete"] == "sent"
+    deletes = len(_deletes(cloud, fake))
+    node = _node(cloud, instance, metadata={"stop": claim.stored[-1]})
+    again, saver2, _ = await _release(provider, patches, node)
+    saver2.assert_not_awaited()
+    assert len(_deletes(cloud, fake)) == deletes

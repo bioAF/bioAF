@@ -5,7 +5,7 @@ that needs it, and installed only into that user's own authorized_keys.
 """
 
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
 import pytest
@@ -14,7 +14,7 @@ from tests.support.work_node_clouds import adapter_double
 
 from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.models.audit_log import AuditLog
 from app.models.notebook_session import ComputeSession
@@ -401,3 +401,30 @@ async def test_replacement_accepts_the_release_proof_a_stop_recorded_without_ask
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
     adapter.observe_instance.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_key_replacement_works_after_a_simulated_stop(client, session, comp_bio_token, comp_bio_user, keyed_user):
+    """Review round 5: a simulated Stop records the release proof key replacement relies on."""
+    from app.database import async_session_factory
+    from app.services.work_node_stop import StopClaim, release
+
+    node = _node(comp_bio_user, "stopping", gce_instance_name="local-vm", provider_instance_id="local-vm")
+    node.stop_claimed_at = datetime.now(timezone.utc)
+    session.add(node)
+    await session.commit()
+    local = MagicMock()
+    local.is_local = True
+    claim = StopClaim(async_session_factory, node.id, node.organization_id, held=node.stop_claimed_at)
+    result = await release(
+        node, adapter=local, storage=MagicMock(build_uri=lambda b, k: f"gs://{b}/{k}"), working_bucket="w", claim=claim
+    )
+    assert result.stop_failure is None
+    await session.execute(text("UPDATE compute_sessions SET status = 'stopped' WHERE id = :id"), {"id": node.id})
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.observe_instance = AsyncMock(side_effect=AssertionError("asked the provider"))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 200

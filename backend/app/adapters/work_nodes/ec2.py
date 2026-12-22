@@ -631,8 +631,9 @@ class Ec2VmInstance(VmInstance):
         """The node-side copy of /outputs to ``prefix_uri`` (links are not followed)."""
         return shell_join(["aws", "s3", "sync", "--no-follow-symlinks", "/outputs", prefix_uri])
 
-    async def delete_instance(self, binding: dict) -> bool:
-        """Request termination of the bound instance by its immutable ID; True when the request was accepted."""
+    async def delete_instance(self, binding: dict) -> bool | None:
+        """Request termination of the bound instance by its immutable ID: True accepted, False refused (an
+        answer that terminated nothing), None unanswered (it may have been)."""
         if binding.get("conflict"):
             return False  # never acted on a binding its row and journal disagree on
         instance_id = binding.get("provider_instance_id") or binding["instance_name"]
@@ -642,8 +643,13 @@ class Ec2VmInstance(VmInstance):
             await asyncio.to_thread(lambda: ec2.terminate_instances(InstanceIds=[instance_id]))
             return True
         except Exception as exc:
+            from botocore.exceptions import ClientError
+
             logger.warning("Termination of work node %s not accepted: %s", instance_id, type(exc).__name__)
-            return False
+            status = (getattr(exc, "response", None) or {}).get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if isinstance(exc, ClientError) and isinstance(status, int) and 400 <= status < 500:
+                return False
+            return None
 
     async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:
         """Why a bound instance did not become ready: (failure_reason, message) for the user."""

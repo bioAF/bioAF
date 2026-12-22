@@ -1204,7 +1204,7 @@ class WorkNodeProvider(ABC):
 
         return InstanceObservation(state="unknown")
 
-    async def delete_instance(self, binding: dict) -> bool:
+    async def delete_instance(self, binding: dict) -> bool | None:
         """Request deletion of the bound instance by its recorded identity; True when accepted.
 
         Acceptance is not confirmation: the Stop owner confirms the instance is gone.

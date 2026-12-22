@@ -718,6 +718,9 @@ class StopClaim:
             raise ClaimLost()
 
 
+# Time kept at the end of every attempt for recording its outcome under the claim.
+FINAL_RECORD_RESERVE = timedelta(minutes=2)
+
 # How long an accepted deletion is waited for before it is settled as lapsed (the provider accepted it, but
 # the VM is still there): only then may a later attempt save and delete again.
 DELETE_SETTLE_WINDOW = timedelta(minutes=30)
@@ -727,9 +730,10 @@ def _termination_accepted_at(state: dict, vm: str | None) -> datetime | None:
     """When this VM's termination was accepted, from the Stop record (None if it was not, or not this VM)."""
     from app.platform.work_node_journal import parse_time
 
-    if state.get("delete") != "accepted" or not vm or (state.get("save") or {}).get("vm") != vm:
+    if state.get("delete") not in ("accepted", "sent") or not vm or (state.get("save") or {}).get("vm") != vm:
         return None
-    return parse_time(state.get("delete_accepted_at"))
+    # A deletion sent without a recorded answer may have been accepted: it is reconciled the same way.
+    return parse_time(state.get("delete_accepted_at") or state.get("delete_sent_at"))
 
 
 async def _confirm_gone(adapter, binding: dict):
@@ -758,7 +762,9 @@ def _gone_record(vm: str | None, observation) -> dict:
 async def release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
     """Save then delete the node's bound VM and confirm it is gone (see module docstring), every remote
     wait bounded by the attempt's remaining time."""
-    token = _PHASE_DEADLINE.set(claim.started_at + ATTEMPT_BUDGET)
+    # The release ends FINAL_RECORD_RESERVE before the attempt does, so its outcome is always recorded under
+    # a live claim (an attempt never runs out of time between its effects and their record).
+    token = _PHASE_DEADLINE.set(claim.started_at + ATTEMPT_BUDGET - FINAL_RECORD_RESERVE)
     try:
         return await _release(node, adapter=adapter, storage=storage, working_bucket=working_bucket, claim=claim)
     except TimeoutError:
@@ -775,7 +781,12 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     prefix = storage.build_uri(working_bucket, f"sessions/{node.id}/outputs/") if working_bucket else ""
     binding = binding_of(node)
     if adapter.is_local:
-        return StopResult(None, prefix=prefix)  # simulated nodes have no VM and nothing to save
+        # A simulated node has no VM and nothing to save; it still records the same release proof every
+        # release does, so key replacement and every other reader of that proof behave as for a real one.
+        vm = node.provider_instance_id or node.gce_instance_name
+        if vm:
+            await claim.store_part("gone", {"vm": vm, "at": _now().isoformat(), "state": "simulated"})
+        return StopResult(None, prefix=prefix)
     from app.services.work_node_contact import contact
 
     from app.platform.work_node_inventory import proves_released, released_record
@@ -907,12 +918,20 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
     if not await claim.renew():
         raise ClaimLost()
+    # Recorded before the request is sent: a reply that is lost leaves a deletion that may have happened, and
+    # it is reconciled (never repeated, nothing saved again) before any later effect.
+    state = {**state, "delete": "sent", "delete_sent_at": _now().isoformat()}
+    await claim.store(state)
     try:
         accepted = await asyncio.wait_for(adapter.delete_instance(binding), timeout=_bounded(120))
     except TimeoutError:
-        accepted = False  # unanswered: the next attempt reads the VM before anything else
-    if not accepted:
+        accepted = None  # unanswered: it may have been accepted
+    if accepted is False:
+        # Answered with a refusal: nothing was deleted, so the next attempt may save and delete again.
+        await claim.store({**state, "delete": "refused"})
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
+    if accepted is None:
+        return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)  # "sent": reconciled before any new effect
     state = {**state, "delete": "accepted", "delete_accepted_at": _now().isoformat()}
     await claim.store(state)  # accepted: until proven gone (or lapsed), nothing else is done to this VM
     gone = await _confirm_gone(adapter, binding)

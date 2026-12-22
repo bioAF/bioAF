@@ -949,8 +949,9 @@ class WorkNodeService:
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
 
         # Every outcome is recorded only while this worker still holds the claim.
+        node_id = claim.node_id  # never read from the row after a rollback expired it
         if not await WorkNodeService._still_claimed(session, node, claim):
-            logger.warning("Stop of work node %d lost its claim; its outcome is not recorded", node.id)
+            logger.warning("Stop of work node %d lost its claim; its outcome is not recorded", node_id)
             return False
 
         await work_node_stop.finish_attempt(session, node, attempt)

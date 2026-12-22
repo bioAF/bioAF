@@ -608,8 +608,9 @@ class GceVmInstance(VmInstance):
         """The node-side copy of /outputs to ``prefix_uri`` (``-e``: links are not followed)."""
         return shell_join(["gsutil", "-m", "rsync", "-r", "-e", "/outputs", prefix_uri])
 
-    async def delete_instance(self, binding: dict) -> bool:
-        """Request deletion of the bound VM, only while the VM under its name is still the recorded one."""
+    async def delete_instance(self, binding: dict) -> bool | None:
+        """Request deletion of the bound VM, only while the VM under its name is still the recorded one.
+        True accepted, False refused (nothing deleted), None unanswered (it may have been)."""
         if binding.get("conflict"):
             return False  # never acted on a binding its row and journal disagree on
         from google.cloud import compute_v1
@@ -617,11 +618,14 @@ class GceVmInstance(VmInstance):
         project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")
         zone, name = binding.get("zone") or "", binding["instance_name"]
 
+        sent: list[bool] = []
+
         def delete():
             client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
             current = client.get(project=project, zone=zone, instance=name)
             if not binding.get("provider_instance_id") or str(current.id) != str(binding["provider_instance_id"]):
                 raise RuntimeError("the VM under the name is not the recorded one")
+            sent.append(True)
             operation = client.delete(project=project, zone=zone, instance=name)
             operation.result(timeout=120)
 
@@ -629,8 +633,14 @@ class GceVmInstance(VmInstance):
             await asyncio.to_thread(delete)
             return True
         except Exception as exc:
+            from google.api_core.exceptions import ClientError as GoogleClientError
+
             logger.warning("Deletion of work node %s not confirmed by its operation: %s", name, type(exc).__name__)
-            return False
+            # Refused before anything was sent, or answered with a client error: not deleted. Anything else
+            # after the request went out (a timeout, a lost answer, a server error) may have deleted it.
+            if not sent or isinstance(exc, GoogleClientError):
+                return False
+            return None
 
     async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:
         """Why a bound VM did not become ready, from its zone's operations (failure_reason, message)."""
