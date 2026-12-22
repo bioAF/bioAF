@@ -258,6 +258,34 @@ _CLAIM_HELD = (
 )
 
 
+# The claim is still live: not older than the takeover window and inside its attempt's time.
+_CLAIM_LIVE = (
+    "(CAST(:fresh_after AS timestamptz) IS NULL OR stop_claimed_at > CAST(:fresh_after AS timestamptz)) "
+    "AND (CAST(:deadline AS timestamptz) IS NULL OR CAST(:now AS timestamptz) < CAST(:deadline AS timestamptz))"
+)
+
+
+async def hold_stop_claim(
+    db, *, node_id: int, org_id: int, held, now, fresh_after, deadline, attempt_id=None, vm=None
+) -> bool:
+    """Lock the row in the caller's transaction while ``held`` is still this attempt's live claim (the same
+    guard every Stop write uses), so the outcome is recorded only by the claim's current holder."""
+    result = await db.execute(
+        text(f"SELECT id FROM compute_sessions WHERE {_GUARD} AND {_CLAIM_HELD} AND {_CLAIM_LIVE} FOR UPDATE"),
+        {
+            "now": now,
+            "held": held,
+            "id": node_id,
+            "org": org_id,
+            "fresh_after": fresh_after,
+            "deadline": deadline,
+            "attempt": attempt_id,
+            "vm": vm,
+        },
+    )
+    return result.first() is not None
+
+
 async def renew_stop_claim(
     session_factory,
     *,
@@ -277,10 +305,7 @@ async def renew_stop_claim(
     async with session_factory() as db:
         result = await db.execute(
             text(
-                "UPDATE compute_sessions SET stop_claimed_at = :now "
-                f"WHERE {_GUARD} AND {_CLAIM_HELD} "
-                "AND (CAST(:fresh_after AS timestamptz) IS NULL OR stop_claimed_at > CAST(:fresh_after AS timestamptz)) "
-                "AND (CAST(:deadline AS timestamptz) IS NULL OR CAST(:now AS timestamptz) < CAST(:deadline AS timestamptz))"
+                f"UPDATE compute_sessions SET stop_claimed_at = :now WHERE {_GUARD} AND {_CLAIM_HELD} AND {_CLAIM_LIVE}"
             ),
             {
                 "now": now,
@@ -306,17 +331,30 @@ async def write_stop_state(
     state: dict,
     attempt_id: str | None = None,
     vm: str | None = None,
+    now=None,
+    fresh_after=None,
+    deadline=None,
 ) -> bool:
-    """Store the Stop's durable state (``provider_metadata["stop"]``) while ``held`` is still the claim, for
-    the same attempt and bound VM."""
+    """Store the Stop's durable state (``provider_metadata["stop"]``) while ``held`` is still the live claim
+    (fresh and inside its attempt's time, the same guard as renewal), for the same attempt and bound VM."""
     async with session_factory() as db:
         result = await db.execute(
             text(
                 "UPDATE compute_sessions SET provider_metadata = "
                 "COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object('stop', CAST(:doc AS jsonb)) "
-                f"WHERE {_GUARD} AND {_CLAIM_HELD}"
+                f"WHERE {_GUARD} AND {_CLAIM_HELD} AND {_CLAIM_LIVE}"
             ),
-            {"doc": json.dumps(state), "held": held, "id": node_id, "org": org_id, "attempt": attempt_id, "vm": vm},
+            {
+                "doc": json.dumps(state),
+                "held": held,
+                "id": node_id,
+                "org": org_id,
+                "attempt": attempt_id,
+                "vm": vm,
+                "now": now,
+                "fresh_after": fresh_after,
+                "deadline": deadline,
+            },
         )
         await db.commit()
         return bool(result.rowcount)

@@ -548,38 +548,36 @@ class StopClaim:
     attempt_id: str | None = None
     vm: str | None = None
 
-    async def renew(self) -> bool:
-        from app.services import work_node_records as records
+    def guard(self) -> dict:
+        """The full claim guard every Stop write and the final record use: this claim, still fresh, inside its
+        attempt's time, for its attempt and bound VM."""
         from app.services.work_node_service import STOP_CLAIM_TTL
 
         now = _now()
-        new = await records.renew_stop_claim(
-            self.session_factory,
-            node_id=self.node_id,
-            org_id=self.org_id,
-            held=self.held,
-            now=now,
-            fresh_after=now - STOP_CLAIM_TTL,
-            deadline=self.started_at + ATTEMPT_BUDGET,
-            attempt_id=self.attempt_id,
-            vm=self.vm,
-        )
+        return {
+            "held": self.held,
+            "now": now,
+            "fresh_after": now - STOP_CLAIM_TTL,
+            "deadline": self.started_at + ATTEMPT_BUDGET,
+            "attempt_id": self.attempt_id,
+            "vm": self.vm,
+        }
+
+    async def renew(self) -> bool:
+        from app.services import work_node_records as records
+
+        guard = self.guard()
+        new = await records.renew_stop_claim(self.session_factory, node_id=self.node_id, org_id=self.org_id, **guard)
         if new is None:
             return False
-        self.held = new  # type: ignore[assignment]
+        self.held = guard["now"]
         return True
 
     async def store(self, state: dict) -> None:
         from app.services import work_node_records as records
 
         if not await records.write_stop_state(
-            self.session_factory,
-            node_id=self.node_id,
-            org_id=self.org_id,
-            held=self.held,
-            state=state,
-            attempt_id=self.attempt_id,
-            vm=self.vm,
+            self.session_factory, node_id=self.node_id, org_id=self.org_id, state=state, **self.guard()
         ):
             raise ClaimLost()
 

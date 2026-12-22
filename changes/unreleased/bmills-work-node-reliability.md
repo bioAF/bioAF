@@ -73,3 +73,6 @@
   owner labels, deployment and pinned image all match what its launch recorded, on both clouds.
 - Confirm an EC2 Work Node gone only from its `terminated` state, not from a "not found" right after
   termination.
+- Apply the full Stop claim check (fresh, inside its attempt's time, same attempt and VM) to every Stop
+  write and to the final record; count an interrupted attempt that ran out of time as a failed attempt; and
+  answer 409 when a Stop is taken over mid-attempt.

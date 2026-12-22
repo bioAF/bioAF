@@ -8,6 +8,7 @@ bound.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select
@@ -127,3 +128,91 @@ async def test_nothing_is_written_under_a_claim_for_another_attempt_or_another_v
     ours = _stop_claim(node, held, attempt_id="theirs", vm="i-1")
     await ours.store({"attempt": {"id": "theirs"}, "x": 1})
     assert (await _fresh(node.id)).provider_metadata["stop"]["x"] == 1
+
+
+# -- Review round 2: the full claim guard on every write; takeover settles an expired attempt ----------
+
+
+@pytest.mark.asyncio
+async def test_an_expired_claim_can_neither_write_nor_record_its_outcome(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+    from app.services.work_node_stop import ClaimLost
+
+    held = datetime.now(timezone.utc) - timedelta(minutes=20)
+    node = await _row(session, comp_bio_user, status="stopping", claimed=held)
+    claim = _stop_claim(node, held, started_at=held)
+    assert not await claim.renew()
+    with pytest.raises(ClaimLost):
+        await claim.store({"x": 1})
+    async with async_session_factory() as db:
+        row = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
+        assert not await WorkNodeService._still_claimed(db, row, claim)
+    assert "x" not in ((await _fresh(node.id)).provider_metadata.get("stop") or {})
+
+
+@pytest.mark.asyncio
+async def test_a_claim_past_its_attempts_time_can_neither_write_nor_record_its_outcome(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+    from app.services.work_node_stop import ATTEMPT_BUDGET, ClaimLost
+
+    held = datetime.now(timezone.utc)
+    node = await _row(session, comp_bio_user, status="stopping", claimed=held)
+    claim = _stop_claim(node, held, started_at=held - ATTEMPT_BUDGET - timedelta(seconds=1))
+    with pytest.raises(ClaimLost):
+        await claim.store({"x": 1})
+    async with async_session_factory() as db:
+        row = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
+        assert not await WorkNodeService._still_claimed(db, row, claim)
+
+
+@pytest.mark.asyncio
+async def test_a_takeover_of_an_attempt_past_its_time_records_that_attempts_failure_first(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.models.audit_log import AuditLog
+    from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    started = datetime.now(timezone.utc) - ATTEMPT_BUDGET - timedelta(minutes=2)
+    node = await _row(
+        session,
+        comp_bio_user,
+        status="stopping",
+        claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
+        metadata={"stop": {"attempt": {"id": "old", "started_at": started.isoformat()}}},
+    )
+    with patch("app.services.work_node_service.get_work_node_adapter") as adapter:
+        adapter.return_value.is_local = True  # nothing to save or delete: only the bookkeeping is under test
+        async with async_session_factory() as db:
+            await WorkNodeService.stop_work_node(db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
+    row = await _fresh(node.id)
+    assert row.stop_attempts == 1
+    async with async_session_factory() as db:
+        actions = (
+            await db.execute(
+                select(AuditLog.action, AuditLog.details_json).where(
+                    AuditLog.entity_type == "work_node", AuditLog.entity_id == node.id
+                )
+            )
+        ).all()
+    assert any(a == "stop_failed" and (d or {}).get("reason") == "attempt_expired" for a, d in actions)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_displaced_mid_attempt_answers_409_with_the_committed_row(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.exceptions import ConflictError
+    from app.services import work_node_stop
+    from app.services.work_node_service import WorkNodeService
+
+    node = await _row(session, comp_bio_user, status="running")
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter"),
+        patch.object(work_node_stop, "release", AsyncMock(side_effect=work_node_stop.ClaimLost())),
+    ):
+        async with async_session_factory() as db:
+            with pytest.raises(ConflictError):
+                await WorkNodeService.stop_work_node(
+                    db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id
+                )

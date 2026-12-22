@@ -754,6 +754,10 @@ class WorkNodeService:
         if not await WorkNodeService._claim_stop(session, compute_session):
             raise ConflictError("This work node is already stopping. Try again shortly.")
         await WorkNodeService._finish_stop(session, compute_session, actor_user_id=user_id, old_status=old_status)
+        await session.refresh(compute_session)  # the committed outcome, whoever recorded it
+        if compute_session.status == "stopping":
+            # Displaced: another worker owns this Stop now and its outcome is not recorded yet.
+            raise ConflictError("This work node is already stopping. Try again shortly.")
         return compute_session
 
     @staticmethod
@@ -853,6 +857,8 @@ class WorkNodeService:
             held=node.stop_claimed_at,  # type: ignore[arg-type]
         )
         claim.takeover = old_status == "stopping"
+        if claim.takeover:
+            await WorkNodeService._settle_expired_attempt(session, node, actor_user_id=actor_user_id)
         attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
         outcome = work_node_stop.StopResult(None)
         if not node.gce_instance_name and node.launch_attempt_id:
@@ -882,7 +888,7 @@ class WorkNodeService:
                 outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
 
         # Every outcome is recorded only while this worker still holds the claim.
-        if not await WorkNodeService._still_claimed(session, node, claim.held):
+        if not await WorkNodeService._still_claimed(session, node, claim):
             logger.warning("Stop of work node %d lost its claim; its outcome is not recorded", node.id)
             return False
 
@@ -966,17 +972,40 @@ class WorkNodeService:
         return True
 
     @staticmethod
-    async def _still_claimed(session: AsyncSession, node: ComputeSession, held) -> bool:
-        """Lock the row and confirm this worker's Stop claim is the current one."""
-        current = (
-            await session.execute(
-                select(ComputeSession.status, ComputeSession.stop_claimed_at)
-                .where(ComputeSession.id == node.id, ComputeSession.organization_id == node.organization_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).one_or_none()
-        if current is None or current.status != "stopping" or current.stop_claimed_at != held:
+    async def _settle_expired_attempt(session: AsyncSession, node: ComputeSession, *, actor_user_id: int) -> None:
+        """Before a takeover starts fresh: an interrupted attempt that ran out of its time is a failed attempt.
+
+        Counted and recorded (``stop_failed``, reason ``attempt_expired``) under the new claim, so the
+        background retries' bound holds across interruptions and the history shows it. Commits."""
+        from app.platform.work_node_journal import parse_time
+        from app.services.work_node_stop import ATTEMPT_BUDGET
+
+        attempt = ((node.provider_metadata or {}).get("stop") or {}).get("attempt") or {}
+        started = parse_time(attempt.get("started_at"))
+        if attempt.get("finished") or started is None or datetime.now(timezone.utc) < started + ATTEMPT_BUDGET:
+            return
+        node.stop_attempts = (node.stop_attempts or 0) + 1
+        await session.flush()
+        await log_action(
+            session,
+            user_id=actor_user_id,
+            entity_type="work_node",
+            entity_id=node.id,
+            action="stop_failed",
+            details={"reason": "attempt_expired", "attempt": node.stop_attempts, "attempt_id": attempt.get("id")},
+            previous_value={"status": "stopping"},
+        )
+        await session.commit()
+        await session.refresh(node)
+        logger.warning("Work node %d: an interrupted Stop attempt ran out of time; counted as failed", node.id)
+
+    @staticmethod
+    async def _still_claimed(session: AsyncSession, node: ComputeSession, claim) -> bool:
+        """Lock the row and confirm this worker's Stop claim is still the live one (the full claim guard:
+        this claim, fresh, inside its attempt's time, for its attempt and bound VM)."""
+        from app.services.work_node_records import hold_stop_claim
+
+        if not await hold_stop_claim(session, node_id=node.id, org_id=node.organization_id, **claim.guard()):
             await session.rollback()
             return False
         await session.refresh(node)
