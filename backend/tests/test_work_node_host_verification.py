@@ -540,3 +540,21 @@ def test_gce_verification_refuses_a_binding_that_disagrees_with_the_deployment(c
         binding={**GCE_BINDING, **change},
     )
     assert not result.verified
+
+
+@pytest.mark.parametrize("missing", ["location", "zone"])
+def test_both_verifiers_refuse_a_binding_without_its_recorded_deployment(missing):
+    """Review round 4: a recorded binding missing its location or zone is incomplete, on both clouds."""
+    ec2, trail = _ec2()
+    assert not verify_ec2(
+        ec2, trail, instance_id="i-0abc", installation=INSTALLATION, binding={**BINDING, missing: None}
+    ).verified
+    instances, ops = _gce()
+    assert not verify_gce(
+        instances,
+        ops,
+        project="proj",
+        zone="us-central1-b",
+        name="bioaf-worknode-7",
+        binding={**GCE_BINDING, missing: None},
+    ).verified

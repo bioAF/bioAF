@@ -144,17 +144,15 @@ def verify_ec2(
     if binding is not None:
         # The recorded binding must be complete and agree with itself: its immutable ID (an EC2 instance's
         # name is that ID) and its launch attempt are all required, and all must name this instance.
-        if (
-            not binding.get("provider_instance_id")
-            or not binding.get("launch_attempt_id")
-            or not binding.get("instance_name")
+        if not all(
+            binding.get(k) for k in ("provider_instance_id", "launch_attempt_id", "instance_name", "location", "zone")
         ):
             return _refuse("identity: the recorded binding is incomplete")
         if binding["provider_instance_id"] != instance_id or binding["instance_name"] != instance_id:
             return _refuse("identity: the recorded instance ID differs")
         # The recorded deployment must be the installation asked about: its account (the binding's location).
         account = str(installation or "").split("-", 1)[0]  # "<12-digit account>-<region>"
-        if binding.get("location") and account and str(binding["location"]) != account:
+        if not account or str(binding["location"]) != account:
             return _refuse("identity: the recorded deployment is another account's")
         expected = {
             "bioaf-session": str(binding["session_id"]),
@@ -193,7 +191,7 @@ def verify_ec2(
     if instance.get("InstanceId") != instance_id:
         return _refuse("identity: another instance answered")
     placed = (instance.get("Placement") or {}).get("AvailabilityZone")
-    if binding is not None and binding.get("zone") and placed != binding["zone"]:
+    if binding is not None and placed != binding["zone"]:
         return _refuse("identity: the instance is not in its recorded zone")
     if binding is None:
         primary = next(
@@ -272,16 +270,13 @@ def verify_gce(
         if (
             not expected_id
             or not recorded_key
-            or not binding.get("launch_attempt_id")
-            or not binding.get("instance_name")
+            or not all(binding.get(k) for k in ("launch_attempt_id", "instance_name", "location", "zone"))
         ):
-            return _refuse("identity: the binding has no immutable ID, name, launch or host key")
+            return _refuse("identity: the binding has no immutable ID, name, launch, deployment or host key")
         if binding["instance_name"] != name:
             return _refuse("identity: the recorded VM name differs")
         # The deployment asked about must be the recorded one: its project and zone.
-        if (binding.get("location") and binding["location"] != project) or (
-            binding.get("zone") and binding["zone"] != zone
-        ):
+        if binding["location"] != project or binding["zone"] != zone:
             return _refuse("identity: the recorded project or zone differs")
     else:
         if session_id is None or user_id is None:
