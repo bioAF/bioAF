@@ -37,6 +37,36 @@ async def merge_metadata(db: AsyncSession, *, node_id: int, org_id: int, key: st
     return bool(result.rowcount)
 
 
+async def claim_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_id: str, now, stale_before) -> bool:
+    """Claim the row's owed File work for one pass (``file_work.pass``): only while it is owed and no other
+    pass holds a claim newer than ``stale_before``. In the caller's transaction (the caller commits)."""
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, '{file_work,pass}', "
+            "jsonb_build_object('id', CAST(:pass AS text), 'at', CAST(:now AS text)), true) "
+            f"WHERE {_GUARD} AND provider_metadata #>> '{{file_work,state}}' IN ('pending', 'cleanup', 'late') "
+            "AND (provider_metadata #> '{file_work,pass}' IS NULL "
+            "OR provider_metadata #> '{file_work,pass}' = 'null'::jsonb "
+            "OR CAST(provider_metadata #>> '{file_work,pass,at}' AS timestamptz) < CAST(:stale AS timestamptz))"
+        ),
+        {"pass": pass_id, "now": now.isoformat(), "stale": stale_before, "id": node_id, "org": org_id},
+    )
+    return bool(result.rowcount)
+
+
+async def write_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_id: str, value: dict) -> bool:
+    """Store the File work document only while ``pass_id`` still holds it (the caller commits)."""
+    result = await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = "
+            "jsonb_set(provider_metadata, '{file_work}', CAST(:value AS jsonb), true) "
+            f"WHERE {_GUARD} AND provider_metadata #>> '{{file_work,pass,id}}' = :pass"
+        ),
+        {"value": json.dumps(value), "pass": pass_id, "id": node_id, "org": org_id},
+    )
+    return bool(result.rowcount)
+
+
 async def write_journal(session_factory, *, node_id: int, org_id: int, attempt_id: str, journal: LaunchJournal) -> bool:
     """Store ``journal`` as the row's launch journal if the row still belongs to ``attempt_id``."""
     async with session_factory() as db:

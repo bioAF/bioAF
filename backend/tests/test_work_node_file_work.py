@@ -486,3 +486,21 @@ async def test_a_tagged_capture_arriving_after_the_first_pass_is_registered_with
         with patch.object(work_node_service, "LATE_CAPTURE_WINDOW", timedelta(seconds=0)):
             assert await _settle(comp_bio_user, node.id)
         assert (await _work(node.id))["state"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_two_file_work_passes_never_run_at_once_and_a_displaced_pass_records_nothing(
+    session, comp_bio_user, tmp_path
+):
+    """Review round 3: File work writes are guarded by the pass that claimed it."""
+    from datetime import datetime, timezone
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path):
+        node = await _released(session, comp_bio_user, [])
+        held = {"id": "other-pass", "at": datetime.now(timezone.utc).isoformat()}
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [], "pass": held}}
+        await session.commit()
+        assert not await _settle(comp_bio_user, node.id)  # another pass holds it: nothing is done
+        work = await _work(node.id)
+        assert (work["state"], work.get("attempts"), work["pass"]) == ("pending", None, held)

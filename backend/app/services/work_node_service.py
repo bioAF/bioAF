@@ -276,6 +276,10 @@ async def _config_value(key: str) -> str | None:
     return value if value and value != "null" else None
 
 
+class _FileWorkPassLost(Exception):
+    """Another File work pass holds the work now: this pass records nothing more."""
+
+
 class _OutputsChanged(Exception):
     """An output changed after its version was verified: registration is rolled back, the work stays owed."""
 
@@ -1089,7 +1093,8 @@ class WorkNodeService:
                 node_id=node_id,
                 org_id=organization_id,
                 key="file_work",
-                value={**work, "state": state, "attempts": attempts, "last_error": "TimeoutError"},
+                # The cut-off pass was this call's own: its claim is released with the outcome.
+                value={**work, "state": state, "attempts": attempts, "last_error": "TimeoutError", "pass": None},
             )
             await session.commit()
             return False
@@ -1105,7 +1110,6 @@ class WorkNodeService:
         """
         from app.platform.work_node_journal import parse_time
         from app.services.session_output_service import SessionOutputService
-        from app.services.work_node_records import merge_metadata
 
         node = (
             await session.execute(
@@ -1117,19 +1121,40 @@ class WorkNodeService:
         work = dict((node.provider_metadata or {}).get("file_work") or {}) if node else {}
         if node is None or work.get("state") not in ("pending", "cleanup", "late"):
             return True
+        import uuid
+
+        from app.services.work_node_records import claim_file_work, write_file_work
+
+        # One pass at a time (a Stop's own pass and a heartbeat pass may meet): every write of this pass is
+        # guarded by its claim, so a displaced pass changes nothing.
+        pass_id = uuid.uuid4().hex
+        now = datetime.now(timezone.utc)
+        if not await claim_file_work(
+            session,
+            node_id=node.id,
+            org_id=node.organization_id,
+            pass_id=pass_id,
+            now=now,
+            stale_before=now - FILE_WORK_BUDGET,
+        ):
+            await session.rollback()
+            return False
+        await session.commit()
+        work = {**work, "pass": {"id": pass_id, "at": now.isoformat()}}
+
+        async def store(value: dict) -> None:
+            if not await write_file_work(
+                session, node_id=node.id, org_id=node.organization_id, pass_id=pass_id, value=value
+            ):
+                raise _FileWorkPassLost()
+
         try:
             working_bucket = await _bound_working_bucket(session, node)
         except StorageGenerationChanged:
             # The storage this node saved to was replaced: nothing is published, registered, moved or removed
             # from a store the installation no longer owns. The record stays for the operator.
             logger.warning("Work node %d: its storage generation changed; outputs not registered", node.id)
-            await merge_metadata(
-                session,
-                node_id=node.id,
-                org_id=node.organization_id,
-                key="file_work",
-                value={**work, "state": "exhausted", "last_error": "storage_generation_changed"},
-            )
+            await store({**work, "state": "exhausted", "last_error": "storage_generation_changed", "pass": None})
             await session.commit()
             return False
         try:
@@ -1214,7 +1239,7 @@ class WorkNodeService:
             work = {**work, "published": published or dict(work.get("published") or {})}
             if listing_failed is not None or unsafe:
                 # Keep what was registered, moved and published; the rest stays owed (verified copies kept).
-                await merge_metadata(session, node_id=node.id, org_id=node.organization_id, key="file_work", value=work)
+                await store(work)
                 await session.commit()
                 raise RuntimeError(
                     f"listing {listing_failed}"
@@ -1223,7 +1248,7 @@ class WorkNodeService:
                 )
             if work.get("state") != "late":
                 work = {**work, "state": "cleanup"}
-                await merge_metadata(session, node_id=node.id, org_id=node.organization_id, key="file_work", value=work)
+                await store(work)
                 await session.commit()
                 work = {
                     **work,
@@ -1233,15 +1258,13 @@ class WorkNodeService:
             # on each pass until LATE_CAPTURE_WINDOW after the release, then the work is done.
             released = parse_time(work.get("released_at"))
             late = released is not None and datetime.now(timezone.utc) < released + LATE_CAPTURE_WINDOW
-            await merge_metadata(
-                session,
-                node_id=node.id,
-                org_id=node.organization_id,
-                key="file_work",
-                value={**work, "state": "late" if late else "done"},
-            )
+            await store({**work, "state": "late" if late else "done", "pass": None})
             await session.commit()
             return True
+        except _FileWorkPassLost:
+            await session.rollback()
+            logger.warning("Output File work for work node %d was taken over by another pass", node_id)
+            return False
         except Exception as exc:
             await session.rollback()
             attempts = int(work.get("attempts") or 0) + 1
@@ -1253,13 +1276,12 @@ class WorkNodeService:
                 state,
                 type(exc).__name__,
             )
-            await merge_metadata(
-                session,
-                node_id=node_id,
-                org_id=organization_id,
-                key="file_work",
-                value={**work, "state": state, "attempts": attempts, "last_error": type(exc).__name__},
-            )
+            failed = {**work, "state": state, "attempts": attempts, "last_error": type(exc).__name__, "pass": None}
+            if not await write_file_work(
+                session, node_id=node_id, org_id=organization_id, pass_id=pass_id, value=failed
+            ):
+                await session.rollback()  # another pass owns it now: its own outcome stands
+                return False
             await session.commit()
             return False
 

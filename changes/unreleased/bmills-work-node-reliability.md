@@ -135,3 +135,4 @@
   read, and on GCP check every candidate zone and the boot features newer machine families need.
 - Include the node's boot in each saved file's identity, and open every path component beneath `/outputs`
   without following links, so a reboot or a directory swapped for a link is never taken for the saved file.
+- Run one File work pass at a time per Work Node: every write is guarded by the pass's own claim.
