@@ -404,6 +404,13 @@ class WorkNodeService:
         except ImageUnverifiable as exc:
             pinned_image, image_refusal = None, exc
 
+        # The private route backend sync will use (plan 03B), read (it may ask the cloud) before any lock is
+        # held. A failed private route refuses the launch before anything is recorded or provisioned; it
+        # never switches to public sync.
+        from app.services.backend_sync_route import ensure_backend_sync_route
+
+        route = await ensure_backend_sync_route(session)
+
         # The credential row stays locked until 'starting' is committed below, so a concurrent key
         # replacement either finishes first (this launch uses the new key) or sees this launch.
         cred = await SessionCredentialService.lock_for_user(session, user_id)
@@ -495,12 +502,6 @@ class WorkNodeService:
                         "relative_path": rel_path,
                     }
                 )
-
-        # The private route backend sync will use (plan 03B). A failed private route refuses the
-        # launch before anything is recorded or provisioned; it never switches to public sync.
-        from app.services.backend_sync_route import ensure_backend_sync_route
-
-        route = await ensure_backend_sync_route(session)
 
         # Create session record
         compute_session = ComputeSession(
