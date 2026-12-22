@@ -4,9 +4,13 @@ Build and rebuild a conda Work Node version, launch the rebuilt version through 
 input, observe readiness, check the SSH identity and input staging the VM was given, receive a report,
 produce nested outputs and Stop, then follow the same session through confirmed release, File
 registration and relocation, and read the bytes back through the registered Files. Real service, database
-and adapter code throughout; only external systems are replaced (the build services, the cloud APIs, the
-node's shell behind bioaf-sync, and object storage by the local-mode store). Nothing is reseeded between
-steps.
+and adapter code throughout. Nothing is reseeded between steps.
+
+Only external systems are replaced: the build services and cloud APIs (doubles), the node's sshd (an
+in-process SSH server holding the node's own host key and authorizing only the backend's sync key, so the
+product's pinned, key-authenticated connection runs for real), the node's provider CLI (shims over the
+local-mode object store) and object storage (each cloud's own storage adapter in local mode). Input staging
+is checked by running the delivered startup script's staging block and reading the staged bytes.
 """
 
 import asyncio
@@ -22,6 +26,7 @@ from sqlalchemy import select, text
 
 import app.platform.cloud_provider as cp
 from app.adapters.storage.gcs import GcsStorageProvider
+from app.adapters.storage.s3 import S3StorageProvider
 from app.adapters.storage.local_fs import LocalObjectFilesystem
 from app.models.environment import Environment
 from app.models.environment_version import EnvironmentVersion
@@ -99,24 +104,27 @@ async def _build(session, builds: BuildCloud, user, env, version, image_id: str)
     assert version.status == "ready" and version.vm_image["image_id"] == image_id
 
 
-def _node_shell(root, fs):
-    """bioaf-sync on the node: each command runs in a local shell whose /outputs is ``root``."""
-
-    from tests.support.work_node_clouds import local_node_command
-
-    return local_node_command()
+NODE_ADDRESS = "34.0.0.9"
 
 
-def _sync(fs, root):
-    from tests.test_work_node_save import _sync_command
+def _at_the_node_host(host, real):
+    """The product's SSH call, aimed at the node host: only ever the node's recorded public address."""
 
-    node = type("N", (), {"root": root, "fs": fs})
+    async def call(address, **kwargs):
+        assert address == NODE_ADDRESS
+        return await real("127.0.0.1", port=host.port, **kwargs)
 
-    def command(prefix):
-        dest = fs.path(prefix + "x").rsplit("/", 1)[0]
-        return _sync_command(node).replace(fs.path("gs://bioaf-working/sessions/7/outputs/x").rsplit("/", 1)[0], dest)
+    return call
 
-    return command
+
+def _run_staging(script: str, data_dir, env: dict) -> None:
+    """Run the startup script's input staging block (section 4) with /data at ``data_dir``."""
+    import subprocess
+
+    block = script.split("# 4. Copy input files", 1)[1].split("# 5. ", 1)[0]
+    block = "\n".join(block.splitlines()[1:]).replace("/data", str(data_dir))
+    done = subprocess.run(["bash", "-ec", block], env={**__import__("os").environ, **env}, capture_output=True)
+    assert done.returncode == 0, done.stderr
 
 
 @pytest.mark.asyncio
@@ -162,16 +170,20 @@ async def test_one_work_node_from_build_to_registered_outputs(
         rebuilt_name = rebuilt.vm_image["image_name"]
 
         # -- A registered input in the working store --------------------------------------------------
-        store = GcsStorageProvider(mode=ComputeMode.LOCAL)
+        scheme = "s3" if cloud == "aws" else "gs"
+        store = (S3StorageProvider if cloud == "aws" else GcsStorageProvider)(mode=ComputeMode.LOCAL)
         fs = LocalObjectFilesystem(str(tmp_path / "objects"), store._parse_uri, store.build_uri)
         root = tmp_path / "outputs"
         root.mkdir()
-        input_uri = "gs://bioaf-raw/runs/sample one.fastq.gz"
+        input_uri = f"{scheme}://bioaf-raw/runs/sample one.fastq.gz"
+        input_bytes = b"@r1\nACGTN\n+\nIIIII\n"
+        with patch.object(store, "_local_fs", lambda: fs):
+            await store.write_bytes(input_uri, input_bytes)
         input_file = File(
             organization_id=comp_bio_user.organization_id,
             filename="sample one.fastq.gz",
             storage_uri=input_uri,
-            size_bytes=5,
+            size_bytes=len(input_bytes),
             file_type="fastq",
             uploader_user_id=comp_bio_user.id,
             source_type="upload",
@@ -215,6 +227,14 @@ async def test_one_work_node_from_build_to_registered_outputs(
                 *patch_gce(fake, adapter),
                 patch("google.cloud.compute_v1.ImagesClient", return_value=images),
             ]
+        from app.adapters.work_nodes import node_ssh
+        from app.adapters.work_nodes.node_ssh import generate_node_identity
+        from tests.support.work_node_host import NodeHost, cli_shims
+
+        identity = generate_node_identity()
+        node_env = cli_shims(tmp_path / "cli", objects=str(tmp_path / "objects"), outputs=str(root))
+        host = NodeHost()
+        await host.start(identity, node_env)
         from app.platform import cloud_provider
 
         real_backend = cloud_provider.backend_for
@@ -232,12 +252,21 @@ async def test_one_work_node_from_build_to_registered_outputs(
                 patch.object(work_node_lifecycle, "READINESS_INTERVAL", 0.01),
                 patch.object(store, "_local_fs", lambda: fs),
                 patch("app.adapters.registry.get_storage_adapter", return_value=store),
-                patch.object(work_node_stop, "run_node_command", side_effect=_node_shell(root, fs)),
+                # This launch's node identity is known to the node host (its sshd holds the host key).
+                patch("app.services.work_node_service.generate_node_identity", return_value=identity),
+                patch.object(
+                    work_node_stop,
+                    "run_node_command",
+                    side_effect=_at_the_node_host(host, node_ssh.run_node_command),
+                ),
+                patch(
+                    "app.services.work_node_contact.read_node_report",
+                    side_effect=_at_the_node_host(host, node_ssh.read_node_report),
+                ),
                 patch.object(work_node_stop, "OUTPUTS", str(root)),
                 patch.object(work_node_stop, "NODE_PYTHON", sys.executable),
                 patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
                 patch.object(work_node_copy, "RECORD_DIR", str(tmp_path / "ops")),
-                patch.object(adapter, "output_sync_command", side_effect=_sync(fs, root)),
             ]:
                 stack.enter_context(p)
 
@@ -266,7 +295,7 @@ async def test_one_work_node_from_build_to_registered_outputs(
                 from app.platform.ssh_fingerprint import key_fingerprint
 
                 assert tags["bioaf-host-key-sha256"] == key_fingerprint(node.host_public_key)
-                fake.boot(node.gce_instance_name, "34.0.0.9")
+                fake.boot(node.gce_instance_name, NODE_ADDRESS)
             else:
                 (insert,) = fake.inserts()
                 resource = insert["instance"]
@@ -274,9 +303,13 @@ async def test_one_work_node_from_build_to_registered_outputs(
                 items = {i.key: i.value for i in resource.metadata.items}
                 script = items["startup-script"]
                 assert items["bioaf-host-public-key"] == node.host_public_key
-                fake.boot(node.gce_zone, node.gce_instance_name, "34.0.0.9")
-            assert node.host_public_key.split()[1] in script  # installed as the server's own key
-            assert "/data/" in script and "sample one.fastq.gz" in script
+                fake.boot(node.gce_zone, node.gce_instance_name, NODE_ADDRESS)
+            assert node.host_public_key == identity.host_public_key
+            assert identity.host_public_key.split()[1] in script  # installed as the server's own key
+            assert identity.sync_public_key.split()[1] in script  # the only key bioaf-sync accepts
+            # The staging the VM runs at boot puts the registered input's bytes under /data.
+            _run_staging(script, tmp_path / "data", node_env)
+            assert (tmp_path / "data" / "uploads" / "sample one.fastq.gz").read_bytes() == input_bytes
 
             for task in [t for t in asyncio.all_tasks() if t.get_name() == "bioaf:work-node-readiness"]:
                 await asyncio.wait_for(task, 5)
@@ -286,16 +319,12 @@ async def test_one_work_node_from_build_to_registered_outputs(
             assert node.heartbeat_at is None
 
             # -- A report from the node ------------------------------------------------------------------
-            from app.adapters.work_nodes.node_ssh import NodeReport
-
-            with patch(
-                "app.services.work_node_contact.read_node_report",
-                return_value=NodeReport(ssh_policy_status="applied"),
-            ):
-                await report_round(async_session_factory)
+            # Over the real verified connection: the host key pinned to this launch, the sync key authenticated.
+            await report_round(async_session_factory)
             async with async_session_factory() as db:
                 node = await db.get(ComputeSession, node_id)
             assert node.heartbeat_at is not None
+            assert node_ssh.report_command() in host.commands
 
             # -- Nested outputs, then Stop ---------------------------------------------------------------
             outputs = {
@@ -324,13 +353,16 @@ async def test_one_work_node_from_build_to_registered_outputs(
             assert sorted(registered) == sorted(outputs)
             for rel, data in outputs.items():
                 file = registered[rel]
-                assert file.storage_uri.startswith(f"gs://bioaf-results/sessions/{node_id}/outputs/")
+                assert file.storage_uri.startswith(f"{scheme}://bioaf-results/sessions/{node_id}/outputs/")
                 assert (
                     hashlib.sha256(await store.read_bytes(file.storage_uri)).digest() == hashlib.sha256(data).digest()
                 )
+        # The save ran on the node through the provider's own sync command.
+        assert any(("aws s3 sync" if cloud == "aws" else "gsutil -m rsync") in c for c in host.commands)
         if cloud == "aws":
             assert [c for c in fake.calls if c[0] == "terminate_instances"]
         else:
             assert [c for c in fake.calls if c[0] == "delete"]
+        host.close()
     finally:
         cp.reset_resolved_backends()
