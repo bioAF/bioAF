@@ -458,6 +458,23 @@ async def advance_launches(adapter, session_factory) -> None:
             logger.exception("Advancing the launch of work node %s raised; next pass retries", node.id)
 
 
+async def recorded_binding(session_factory, node_id: int, org_id: int) -> dict | None:
+    """The row's recorded binding (``binding_of``), read fresh: what readiness observes is always the
+    binding as recorded, with the owner, image and deployment the launch bound."""
+    from sqlalchemy import select
+
+    from app.models.notebook_session import ComputeSession
+    from app.platform.work_node_inventory import binding_of
+
+    async with session_factory() as db:
+        row = (
+            await db.execute(
+                select(ComputeSession).where(ComputeSession.id == node_id, ComputeSession.organization_id == org_id)
+            )
+        ).scalar_one_or_none()
+        return binding_of(row) if row is not None and row.gce_instance_name else None
+
+
 def expected_image_of(journal) -> str | None:
     """The image the launch pinned (its journal target), which every readiness path verifies."""
     image = (journal.target or {}).get("image") if journal is not None else None
@@ -677,14 +694,9 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
                 attempt_id=node.launch_attempt_id,
                 change=journal_with_readiness(deadline, launch_runner()),
             )
-            binding = {
-                "instance_name": outcome.instance.name,
-                "zone": outcome.instance.zone,
-                "location": (journal.target or {}).get("location"),
-                "provider_instance_id": outcome.instance.provider_instance_id,
-                "launch_attempt_id": node.launch_attempt_id,
-                "session_id": node.id,
-            }
+            binding = await recorded_binding(session_factory, node.id, node.organization_id)
+            if binding is None:
+                return
             start_readiness(
                 adapter,
                 session_factory,

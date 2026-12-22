@@ -69,3 +69,7 @@
 - Fail a starting Work Node whose launch was interrupted with nothing outstanding, so it stops counting
   against the user's limit; verify the pinned image on resumed and discovered launches too.
 - Claim each discovery round under the row lock, and never replace a recorded VM identity.
+- Act on a Work Node VM (save, contact, delete) only when its immutable ID, managed, session, launch and
+  owner labels, deployment and pinned image all match what its launch recorded, on both clouds.
+- Confirm an EC2 Work Node gone only from its `terminated` state, not from a "not found" right after
+  termination.

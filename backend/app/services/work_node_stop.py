@@ -590,25 +590,42 @@ def _address(observation, sync_route: str | None) -> str | None:
     return route_address(observation, sync_route)
 
 
-def _gone(observation, *, terminated_by_us: bool) -> bool:
+# EC2 lists a terminated instance (state "terminated") for about an hour; a NotFound right after a termination
+# is accepted can still answer for a running instance (eventual consistency). Only well past that listing
+# window is a NotFound for this accepted termination taken as final.
+TERMINATED_LISTING_WINDOW = timedelta(hours=2)
+
+
+def _gone(observation, *, accepted_at: datetime | None) -> bool:
     """Whether ``observation`` proves the bound VM gone: the provider reports it terminated, or answers that
-    no such instance exists where that answer is authoritative, or after this VM's termination was accepted."""
+    no such instance exists where that answer is authoritative, or (EC2) this VM's termination was accepted
+    longer ago than the provider keeps terminated instances listed."""
     if observation.state == "terminated":
         return True
-    return observation.state == "absent" and (observation.absence_proven or terminated_by_us)
+    if observation.state != "absent":
+        return False
+    if observation.absence_proven:
+        return True
+    return accepted_at is not None and _now() - accepted_at >= TERMINATED_LISTING_WINDOW
 
 
-def _termination_accepted(state: dict, vm: str | None) -> bool:
-    return state.get("delete") == "accepted" and bool(vm) and (state.get("save") or {}).get("vm") == vm
+def _termination_accepted_at(state: dict, vm: str | None) -> datetime | None:
+    """When this VM's termination was accepted, from the Stop record (None if it was not, or not this VM)."""
+    from app.platform.work_node_journal import parse_time
+
+    if state.get("delete") != "accepted" or not vm or (state.get("save") or {}).get("vm") != vm:
+        return None
+    return parse_time(state.get("delete_accepted_at"))
 
 
 async def _confirm_gone(adapter, binding: dict) -> bool:
-    """Poll after this VM's termination was accepted (so an EC2 NotFound counts as gone)."""
+    """Poll after this VM's termination was accepted, until the provider reports it terminated or absent
+    on authoritative evidence (an EC2 NotFound this soon is not)."""
     import asyncio
 
     for _ in range(DELETE_POLLS):
         observation = await adapter.observe_instance(binding)
-        if _gone(observation, terminated_by_us=True):
+        if _gone(observation, accepted_at=None):
             return True
         await asyncio.sleep(DELETE_POLL_INTERVAL)
     return False
@@ -627,7 +644,7 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     vm = node.provider_instance_id or node.gce_instance_name
-    if observation.state == "absent" and not _gone(observation, terminated_by_us=_termination_accepted(state, vm)):
+    if observation.state == "absent" and not _gone(observation, accepted_at=_termination_accepted_at(state, vm)):
         # Not proven gone (EC2 can answer NotFound for an instance it does not show yet): never released on it.
         logger.warning("Work node %s: its VM is not listed, and nothing proves it terminated", node.id)
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
@@ -717,7 +734,7 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
         raise ClaimLost()
     if not await adapter.delete_instance(binding):
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
-    state = {**state, "delete": "accepted"}
+    state = {**state, "delete": "accepted", "delete_accepted_at": _now().isoformat()}
     await claim.store(state)  # this VM's termination is accepted: its later absence is evidence it is gone
     if not await _confirm_gone(adapter, binding):
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)

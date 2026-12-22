@@ -336,6 +336,7 @@ def _binding(name, zone, **over):
         "provider_instance_id": None,
         "launch_attempt_id": "attempt-1",
         "session_id": 7,
+        "user_id": 3,
         "sync_route": "public",
     }
     binding.update(over)

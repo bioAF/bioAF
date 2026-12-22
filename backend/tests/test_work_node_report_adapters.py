@@ -21,6 +21,7 @@ _RECORD = dict(
     host_public_key="ssh-ed25519 AAAAhost",
     provider_instance_id="555",
     launch_attempt_id="attempt-1",
+    user_id=3,
 )
 
 
@@ -44,7 +45,7 @@ def _gce_instance(status="RUNNING", ip="34.1.2.3", session="7", attempt="attempt
     return SimpleNamespace(
         id=instance_id,
         status=status,
-        labels={"bioaf-session": session, "bioaf-launch": attempt},
+        labels={"bioaf-session": session, "bioaf-launch": attempt, "bioaf-user": "3", "bioaf-managed": "true"},
         network_interfaces=[SimpleNamespace(access_configs=access, network_i_p="10.128.0.5")],
         machine_type="zones/us-central1-b/machineTypes/n2-standard-4",
         guest_accelerators=[],
@@ -189,7 +190,12 @@ async def test_simulated_mode_reports_unavailable_rather_than_inventing_liveness
 
 
 def _ec2_instance(state="running", public="1.2.3.4", private="10.20.0.5", session="7", attempt="attempt-1"):
-    tags = [{"Key": "bioaf-session", "Value": session}, {"Key": "bioaf-launch", "Value": attempt}]
+    tags = [
+        {"Key": "bioaf-session", "Value": session},
+        {"Key": "bioaf-launch", "Value": attempt},
+        {"Key": "bioaf-user", "Value": "3"},
+        {"Key": "bioaf-managed", "Value": "true"},
+    ]
     inst = {"InstanceId": "i-0abc", "State": {"Name": state}, "Tags": tags, "PrivateIpAddress": private}
     if public:
         inst["PublicIpAddress"] = public

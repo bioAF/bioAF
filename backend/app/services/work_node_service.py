@@ -139,14 +139,9 @@ async def _apply_placement(
             attempt_id=attempt_id,
             change=lifecycle.journal_with_readiness(deadline, launch_runner()),
         )
-        binding = {
-            "instance_name": instance.name,
-            "zone": instance.zone,
-            "location": target.location,
-            "provider_instance_id": instance.provider_instance_id,
-            "launch_attempt_id": attempt_id,
-            "session_id": node_id,
-        }
+        binding = await lifecycle.recorded_binding(session_factory, node_id, org_id)
+        if binding is None:
+            return
         lifecycle.start_readiness(
             adapter,
             session_factory,

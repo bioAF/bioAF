@@ -129,7 +129,11 @@ class InstanceObservation:
 
 
 def binding_of(node) -> dict:
-    """The recorded binding a provider reads or acts on for ``node`` (a ComputeSession)."""
+    """The recorded binding a provider reads or acts on for ``node`` (a ComputeSession): the VM it bound and
+    what its launch recorded about it (owner, image, deployment), which every observation is judged against."""
+    target = ((getattr(node, "provider_metadata", None) or {}).get("launch_journal") or {}).get("target") or {}
+    image = target.get("image") if isinstance(target.get("image"), dict) else {}
+    placements = [p for p in target.get("placements") or [] if isinstance(p, dict)]
     return {
         "instance_name": node.gce_instance_name,
         "zone": node.gce_zone,
@@ -137,5 +141,56 @@ def binding_of(node) -> dict:
         "provider_instance_id": node.provider_instance_id,
         "launch_attempt_id": node.launch_attempt_id,
         "session_id": node.id,
+        "user_id": getattr(node, "user_id", None),
         "sync_route": node.sync_route,
+        "image_id": image.get("id") or None,
+        "zones": sorted({str(p["zone"]) for p in placements if p.get("zone")}),
+        "subnets": sorted({str(p["subnet_id"]) for p in placements if p.get("subnet_id")}),
+        "network": target.get("network") or None,
     }
+
+
+def _tail(value) -> str:
+    return str(value or "").rstrip("/").rsplit("/", 1)[-1]
+
+
+def target_mismatch(
+    binding: dict,
+    *,
+    instance_id,
+    labels: dict,
+    zone=None,
+    subnet=None,
+    network=None,
+    image_id=None,
+    check_image: bool = False,
+) -> str | None:
+    """The one judgment of whether an observed VM is the recorded target; None when it is, else why not.
+
+    Every part is required: the immutable ID the binding recorded (a binding without one is never
+    acted on), bioAF's managed label, this session, this launch attempt and this owner; the deployment
+    the launch recorded (its zones, EC2 subnets, GCE network); and, when ``check_image`` (the VM is running
+    and its boot image is read), the image the launch pinned. Both providers' observations use it, so a Stop,
+    a contact and a deletion all act only on the same fully verified VM."""
+    recorded = binding.get("provider_instance_id")
+    if not recorded or str(instance_id or "") != str(recorded):
+        return "immutable_id"
+    if labels.get("bioaf-managed") != "true":
+        return "unmanaged"
+    if not binding.get("session_id") or labels.get("bioaf-session") != str(binding["session_id"]):
+        return "session"
+    if binding.get("launch_attempt_id") and labels.get("bioaf-launch") != str(binding["launch_attempt_id"]):
+        return "launch"
+    if binding.get("user_id") is None or labels.get("bioaf-user") != str(binding["user_id"]):
+        return "owner"
+    if binding.get("zone") and zone is not None and _tail(zone) != _tail(binding["zone"]):
+        return "deployment"
+    if binding.get("zones") and _tail(zone or binding.get("zone")) not in binding["zones"]:
+        return "deployment"
+    if binding.get("subnets") and str(subnet or "") not in binding["subnets"]:
+        return "deployment"
+    if binding.get("network") and _tail(network) != _tail(binding["network"]):
+        return "deployment"
+    if check_image and binding.get("image_id") and str(image_id or "") != str(binding["image_id"]):
+        return "image"
+    return None

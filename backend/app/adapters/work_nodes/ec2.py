@@ -523,14 +523,23 @@ class Ec2VmInstance(VmInstance):
         if inst is None:
             # NotFound also answers while DescribeInstances lags a create: never proof of termination alone.
             return InstanceObservation(state="absent", absence_proven=False)
+        from app.platform.work_node_inventory import target_mismatch
+
         tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
-        recorded_id = binding.get("provider_instance_id")
-        matches = (
-            (not binding.get("session_id") or tags.get("bioaf-session") == str(binding["session_id"]))
-            and (not binding.get("launch_attempt_id") or tags.get("bioaf-launch") == binding["launch_attempt_id"])
-            and (not recorded_id or inst.get("InstanceId") == recorded_id)
-        )
         state = inst.get("State", {}).get("Name", "")
+        why = target_mismatch(
+            binding,
+            instance_id=inst.get("InstanceId"),
+            labels=tags,
+            zone=inst.get("Placement", {}).get("AvailabilityZone") or None,
+            subnet=inst.get("SubnetId"),
+            network=inst.get("VpcId"),
+            image_id=inst.get("ImageId"),
+            check_image=state == "running",
+        )
+        if why:
+            logger.warning("Work node instance %s is not the recorded target (%s)", inst.get("InstanceId"), why)
+        matches = why is None
         mapped = {"pending": "pending", "running": "running", "shutting-down": "stopping", "stopping": "stopping"}
         return InstanceObservation(
             state=mapped.get(

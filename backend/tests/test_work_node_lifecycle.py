@@ -270,7 +270,12 @@ async def _running_ec2_node(session, user, ec2):
         TagSpecifications=[
             {
                 "ResourceType": "instance",
-                "Tags": [{"Key": "bioaf-session", "Value": "0"}, {"Key": "bioaf-launch", "Value": "attempt-1"}],
+                "Tags": [
+                    {"Key": "bioaf-session", "Value": "0"},
+                    {"Key": "bioaf-launch", "Value": "attempt-1"},
+                    {"Key": "bioaf-user", "Value": str(user.id)},
+                    {"Key": "bioaf-managed", "Value": "true"},
+                ],
             }
         ],
     )

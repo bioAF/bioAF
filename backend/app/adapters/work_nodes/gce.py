@@ -550,13 +550,17 @@ class GceVmInstance(VmInstance):
             return InstanceObservation(state="unknown")
         if instance is None:
             return InstanceObservation(state="absent")
+        from app.platform.work_node_inventory import target_mismatch
+
         labels = dict(instance.labels or {})
-        recorded_id = binding.get("provider_instance_id")
-        matches = (
-            (not recorded_id or str(instance.id) == str(recorded_id))
-            and (not binding.get("session_id") or labels.get("bioaf-session") == str(binding["session_id"]))
-            and (not binding.get("launch_attempt_id") or labels.get("bioaf-launch") == binding["launch_attempt_id"])
-        )
+        interfaces = list(instance.network_interfaces or [])
+        facts = {
+            "instance_id": str(instance.id) if getattr(instance, "id", None) else None,
+            "labels": labels,
+            "zone": getattr(instance, "zone", None) or binding.get("zone"),
+            "network": getattr(interfaces[0], "network", None) if interfaces else None,
+        }
+        why = target_mismatch(binding, **facts)
         status = str(instance.status)
         state = {
             "PROVISIONING": "pending",
@@ -570,8 +574,12 @@ class GceVmInstance(VmInstance):
         }.get(status, "unknown")
         accelerators = list(getattr(instance, "guest_accelerators", None) or [])
         image_id = None
-        if state == "running" and matches:
+        if state == "running" and why is None:
             image_id = await asyncio.to_thread(self._boot_image_id, project, binding.get("zone") or "", instance)
+            why = target_mismatch(binding, **facts, image_id=image_id, check_image=True)
+        if why:
+            logger.warning("Work node VM %s is not the recorded target (%s)", binding.get("instance_name"), why)
+        matches = why is None
         return InstanceObservation(
             state=state,
             image_id=image_id,
@@ -597,8 +605,8 @@ class GceVmInstance(VmInstance):
         def delete():
             client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
             current = client.get(project=project, zone=zone, instance=name)
-            if binding.get("provider_instance_id") and str(current.id) != str(binding["provider_instance_id"]):
-                raise RuntimeError("a different VM holds the name")
+            if not binding.get("provider_instance_id") or str(current.id) != str(binding["provider_instance_id"]):
+                raise RuntimeError("the VM under the name is not the recorded one")
             operation = client.delete(project=project, zone=zone, instance=name)
             operation.result(timeout=120)
 

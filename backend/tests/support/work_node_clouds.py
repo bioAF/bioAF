@@ -83,6 +83,7 @@ class FakeEc2:
             "State": {"Name": "pending"},
             "Placement": {"AvailabilityZone": self.subnets.get(subnet, "")},
             "SubnetId": subnet,
+            "VpcId": "vpc-1",
             "Tags": tags,
             "ClientToken": token or "",
             "PublicIpAddress": None,
@@ -295,6 +296,10 @@ class FakeGce:
                 )
                 self.boot_images[(zone, resource.name)] = self.image_ids.get(source, self.default_image_id)
         iface = compute_v1.NetworkInterface()
+        requested = list(resource.network_interfaces or [])
+        network = requested[0].network if requested else "global/networks/default"
+        # GCE answers with the network's full URL.
+        iface.network = f"https://www.googleapis.com/compute/v1/projects/{self.project}/{network}"
         iface.network_i_p = "10.128.0.5"
         iface.access_configs = [compute_v1.AccessConfig()]
         inst.network_interfaces = [iface]

@@ -28,6 +28,7 @@ from app import runtime
 from app.adapters.registry import get_work_node_adapter
 from app.adapters.work_nodes.node_ssh import REPORT_FAILURES, REPORT_REPORTED, REPORT_UNAVAILABLE, REPORT_UNREACHABLE
 from app.models.notebook_session import ComputeSession
+from app.platform.work_node_inventory import binding_of
 
 logger = logging.getLogger("bioaf.work_node_reports")
 
@@ -53,18 +54,12 @@ class _Target:
     sync_route: str | None
     sync_private_key: str
     host_public_key: str
+    # The row's recorded binding (``binding_of``): owner, image and deployment included.
+    binding: dict
 
 
 def _binding(target: _Target) -> dict:
-    return {
-        "instance_name": target.instance_name,
-        "zone": target.zone,
-        "location": target.gcp_project_id,
-        "provider_instance_id": target.provider_instance_id,
-        "launch_attempt_id": target.launch_attempt_id,
-        "session_id": target.id,
-        "sync_route": target.sync_route,
-    }
+    return target.binding
 
 
 def _eligible():
@@ -131,6 +126,7 @@ async def _candidates(factory, now: datetime) -> list[_Target]:
                 sync_route=r.sync_route,
                 sync_private_key=r.sync_private_key,
                 host_public_key=r.host_public_key,
+                binding=binding_of(r),
             )
             for r in rows
         ]

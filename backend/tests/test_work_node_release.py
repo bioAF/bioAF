@@ -6,7 +6,7 @@ save runs, at which address, what is committed first, when deletion is requested
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -45,6 +45,7 @@ def _node(cloud, instance, *, route="public", keys=True, metadata=None):
     return SimpleNamespace(
         id=7,
         organization_id=1,
+        user_id=3,
         gce_instance_name=instance["name"],
         gce_zone=instance["zone"],
         gce_project_id="proj",
@@ -65,7 +66,12 @@ def _ec2_cloud(state="running"):
             "TagSpecifications": [
                 {
                     "ResourceType": "instance",
-                    "Tags": [{"Key": "bioaf-session", "Value": "7"}, {"Key": "bioaf-launch", "Value": "attempt-1"}],
+                    "Tags": [
+                        {"Key": "bioaf-session", "Value": "7"},
+                        {"Key": "bioaf-launch", "Value": "attempt-1"},
+                        {"Key": "bioaf-user", "Value": "3"},
+                        {"Key": "bioaf-managed", "Value": "true"},
+                    ],
                 }
             ],
             "InstanceType": "m5.xlarge",
@@ -91,7 +97,7 @@ def _gce_cloud(state="running"):
     gce = FakeGce()
     resource = compute_v1.Instance()
     resource.name = "bioaf-worknode-7"
-    resource.labels = {"bioaf-session": "7", "bioaf-launch": "attempt-1"}
+    resource.labels = {"bioaf-session": "7", "bioaf-launch": "attempt-1", "bioaf-user": "3", "bioaf-managed": "true"}
     resource.machine_type = "zones/us-central1-b/machineTypes/n2-standard-4"
     gce._make("us-central1-b", resource)
     if state == "running":
@@ -327,18 +333,7 @@ async def test_an_ec2_not_found_before_any_accepted_termination_is_never_taken_f
 
 
 @pytest.mark.asyncio
-async def test_an_ec2_not_found_after_this_vms_termination_was_accepted_releases():
-    provider, fake, instance, patches = _ec2_cloud()
-    fake.hidden.add(instance["id"])
-    saved = {"vm": instance["id"], "files": [], "count": 0}
-    node = _node("aws", instance, metadata={"stop": {"save": saved, "delete": "accepted"}})
-    result, saver, _ = await _release(provider, patches, node)
-    assert result.stop_failure is None and result.evidence_gap is None
-    saver.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_an_ec2_instance_that_vanishes_after_its_termination_is_accepted_is_confirmed_gone():
+async def test_an_ec2_instance_that_vanishes_right_after_its_termination_is_accepted_is_not_confirmed_gone():
     provider, fake, instance, patches = _ec2_cloud()
     real = fake.terminate_instances
 
@@ -349,7 +344,8 @@ async def test_an_ec2_instance_that_vanishes_after_its_termination_is_accepted_i
 
     fake.terminate_instances = terminate_then_vanish
     result, _, claim = await _release(provider, patches, _node("aws", instance))
-    assert result.stop_failure is None
+    # Review round 2: a NotFound this soon can answer for a running instance; the termination stays owed.
+    assert result.stop_failure == "delete_unconfirmed"
     assert claim.stored[-1]["delete"] == "accepted"
 
 
@@ -364,3 +360,86 @@ async def test_a_refused_termination_is_never_polled_into_a_release(cloud):
     result, _, claim = await _release(provider, patches, _node(cloud, instance))
     assert result.stop_failure == "delete_unconfirmed"
     assert claim.stored[-1]["delete"] == "requested"
+
+
+# -- Review round 2: one complete target check before contact and deletion; EC2 termination evidence ---
+
+
+def _retag(cloud, fake, instance, **labels):
+    if cloud == "aws":
+        tags = {t["Key"]: t["Value"] for t in fake.instances[instance["id"]].get("Tags", [])}
+        tags.update(labels)
+        fake.instances[instance["id"]]["Tags"] = [{"Key": k, "Value": v} for k, v in tags.items() if v is not None]
+    else:
+        vm = fake.instances[("us-central1-b", instance["name"])]
+        merged = {**dict(vm.labels), **labels}
+        vm.labels = {k: v for k, v in merged.items() if v is not None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+@pytest.mark.parametrize(
+    "mismatch",
+    ["owner", "unmanaged", "no_recorded_id", "image", "deployment"],
+)
+async def test_a_vm_failing_any_part_of_the_recorded_target_is_never_saved_or_deleted(cloud, mismatch):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    metadata: dict = {}
+    node = _node(cloud, instance)
+    node.provider_metadata = metadata
+    if mismatch == "owner":
+        _retag(cloud, fake, instance, **{"bioaf-user": "99"})
+    elif mismatch == "unmanaged":
+        _retag(cloud, fake, instance, **{"bioaf-managed": None})
+    elif mismatch == "no_recorded_id":
+        node.provider_instance_id = None
+    elif mismatch == "image":
+        metadata["launch_journal"] = {"version": 2, "target": {"image": {"id": "image-recorded"}}}
+    else:
+        if cloud == "aws":
+            target = {"placements": [{"zone": "us-west-1c", "subnet_id": "subnet-other"}]}
+        else:
+            target = {"placements": [{"zone": "us-central1-b"}], "network": "another-network"}
+        metadata["launch_journal"] = {"version": 2, "target": target}
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == "state_unknown"
+    saver.assert_not_awaited()
+    assert not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_not_found_soon_after_its_termination_was_accepted_is_not_proof_it_is_gone():
+    """AWS: NotFound can answer for an instance that is still running (eventual consistency)."""
+    provider, fake, instance, patches = _ec2_cloud()
+    fake.hidden.add(instance["id"])
+    saved = {"vm": instance["id"], "files": [], "count": 0}
+    accepted = datetime.now(timezone.utc).isoformat()
+    node = _node(
+        "aws", instance, metadata={"stop": {"save": saved, "delete": "accepted", "delete_accepted_at": accepted}}
+    )
+    result, saver, _ = await _release(provider, patches, node)
+    assert result.stop_failure is not None
+    saver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_not_found_long_after_its_termination_was_accepted_releases():
+    """A terminated instance stays listed as terminated for about an hour; NotFound well past that is final."""
+    provider, fake, instance, patches = _ec2_cloud()
+    fake.hidden.add(instance["id"])
+    saved = {"vm": instance["id"], "files": [], "count": 0}
+    accepted = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    node = _node(
+        "aws", instance, metadata={"stop": {"save": saved, "delete": "accepted", "delete_accepted_at": accepted}}
+    )
+    result, saver, _ = await _release(provider, patches, node)
+    assert result.stop_failure is None and result.evidence_gap is None
+    saver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_instance_seen_terminated_after_its_termination_is_accepted_is_confirmed_gone():
+    provider, fake, instance, patches = _ec2_cloud()
+    result, _, claim = await _release(provider, patches, _node("aws", instance))
+    assert result.stop_failure is None
+    assert claim.stored[-1]["delete"] == "accepted" and claim.stored[-1]["delete_accepted_at"]
