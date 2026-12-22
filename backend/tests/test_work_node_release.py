@@ -114,7 +114,7 @@ def _deletes(cloud, fake):
     return [c for c in fake.calls if c[0] in ("terminate_instances", "delete")]
 
 
-async def _release(provider, patches, node, *, save=None, claim=None):
+async def _release(provider, patches, node, *, save=None, claim=None, changed=None):
     save = save or work_node_stop.SaveResult(True)
     saver = AsyncMock(return_value=save)
     claim = claim or Claim()
@@ -124,6 +124,7 @@ async def _release(provider, patches, node, *, save=None, claim=None):
         for p in [
             *patches,
             patch.object(work_node_stop, "save_with_recovery", saver),
+            patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=changed)),
             patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
             patch.object(work_node_stop, "DELETE_POLLS", 3),
         ]:
@@ -300,3 +301,12 @@ async def test_a_taken_over_stop_never_reuses_the_usual_prefix_an_earlier_comman
     provider, fake, instance, patches = _ec2_cloud()  # the first release deleted its VM
     _, saver, _ = await _release(provider, patches, _node("aws", instance), claim=Claim())
     assert saver.await_args.kwargs["operations"].usual_allowed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_change_found_just_before_deletion_keeps_the_vm(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    result, _, _ = await _release(provider, patches, _node(cloud, instance), changed="files were added or removed")
+    assert result.stop_failure == "save_failed"
+    assert not _deletes(cloud, fake)

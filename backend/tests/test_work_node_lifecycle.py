@@ -848,3 +848,32 @@ def test_the_ec2_client_bounds_its_calls_and_retries():
     config = client.call_args.kwargs["config"]
     assert (config.connect_timeout, config.read_timeout) == (10, 60)
     assert config.retries == {"mode": "standard", "total_max_attempts": 3}
+
+
+@pytest.mark.asyncio
+async def test_an_output_written_during_verification_keeps_the_vm(session, comp_bio_user, tmp_path):
+    """Review issue 1: the source is inventoried again immediately before deletion."""
+    ec2 = FakeEc2()
+    node = await _running_ec2_node(session, comp_bio_user, ec2)
+    adapter = _ec2_adapter()
+    with _local_node(tmp_path, tmp_path / "objects") as local:
+        (local.root / "a.txt").write_bytes(b"alpha")
+        real_identity = local.store.object_identity
+        written = {"done": False}
+
+        async def identity_then_write(uri):
+            if not written["done"]:
+                written["done"] = True
+                (local.root / "late.txt").write_bytes(b"written while the save was being checked")
+            return await real_identity(uri)
+
+        with (
+            patch.object(adapter, "_client", return_value=ec2),
+            patch.object(adapter, "output_sync_command", side_effect=local.sync),
+            patch.object(local.store, "object_identity", side_effect=identity_then_write),
+            patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        ):
+            status = await _stop(comp_bio_user, node.id)
+    row = await _fresh(node.id)
+    assert (status, row.stop_failure) == ("stop_failed", "save_failed")
+    assert not [c for c in ec2.calls if c[0] == "terminate_instances"]

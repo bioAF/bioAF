@@ -493,6 +493,7 @@ def stop_double(adapter):
     adapter.output_sync_command = lambda prefix: f"sync {prefix}"
     stack = contextlib.ExitStack()
     stack.enter_context(patch.object(work_node_stop, "save_with_recovery", side_effect=save))
+    stack.enter_context(patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)))
     stack.enter_context(patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0))
     stack.enter_context(patch.object(work_node_stop, "DELETE_POLLS", 2))
     return stack

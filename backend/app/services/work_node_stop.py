@@ -639,6 +639,20 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
     again = await adapter.observe_instance(binding)
     if not again.identity_matches or again.state not in ("running", "stopping"):
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
+    # Immediately before deletion: the same files, unchanged, and the same stored versions. Anything written,
+    # changed or removed since the inventory, or a stored copy replaced, keeps the VM for another save.
+    changed = await revalidate_save(
+        address=address,
+        keys={"sync_private_key": node.sync_private_key, "host_public_key": node.host_public_key},
+        storage=storage,
+        files=result.files,
+        present=result.present,
+    )
+    if changed:
+        logger.warning("Work node %s: %s since the save was proven; keeping the VM", node.id, changed)
+        return StopResult(STOP_SAVE_FAILED, prefix=prefix)
+    if not await claim.renew():
+        raise ClaimLost()
     await adapter.delete_instance(binding)
     if not await _confirm_gone(adapter, binding):
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
@@ -1076,3 +1090,30 @@ async def relay_file(
         return None
     finally:
         slot.release()
+
+
+async def revalidate_save(*, address: str, keys: dict, storage, files, present: bool) -> str | None:
+    """What changed since a proven save (None when nothing did): source membership and identity on the node,
+    and each stored copy's version. Uses the node's inventory, so a new, removed or edited file is seen."""
+    try:
+        status, out = await run_node_command(
+            address, command=inventory_command(OUTPUTS, NODE_PYTHON), timeout=COMMAND_TIMEOUT, **keys
+        )
+        if status != 0:
+            return "the outputs could not be listed again"
+        now_present, sources = parse_inventory(out)
+    except (NodeSyncError, ValueError):
+        return "the outputs could not be listed again"
+    saved = {f.path: f for f in files}
+    if {s.path for s in sources} != set(saved):
+        return "files were added or removed"
+    if any(saved[s.path].ident != s.ident or saved[s.path].size != s.size for s in sources):
+        return "a file changed"
+    for f in files:
+        try:
+            identity = await storage.object_identity(f.uri)
+        except Exception:
+            return "a stored copy cannot be read"
+        if identity.version != f.version:
+            return "a stored copy was replaced"
+    return None
