@@ -1237,3 +1237,54 @@ async def test_a_partial_binding_that_cannot_be_completed_fails_at_its_readiness
         await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     row = await _fresh(node_id)
     assert (row.status, row.failure_reason) == ("failed", "unknown")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_partial_launch_still_has_its_binding_completed_within_bounded_discovery(session, comp_bio_user):
+    """Review round 5: late matching evidence after the readiness window is still requested and recorded."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
+    from app.services import work_node_lifecycle
+
+    now = datetime.now(timezone.utc)
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "requests": [
+                {"key": "us-central1-b", "state": "created", "zone": "us-central1-b", "sent_at": now.isoformat()}
+            ],
+            "runner": {"process": "gone"},
+            "reserved_at": (now - timedelta(minutes=10)).isoformat(),
+        },
+    )
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET status = 'failed', gce_instance_name = 'bioaf-worknode-x', "
+            "gce_zone = 'us-central1-b' WHERE id = :id"
+        ),
+        {"id": node_id},
+    )
+    await session.commit()
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(
+        return_value=LaunchOutcome(
+            "created",
+            ManagedInstance(
+                name="bioaf-worknode-x",
+                session_id=str(node_id),
+                zone="us-central1-b",
+                provider_instance_id="77",
+                launch_attempt_id="attempt-1",
+            ),
+        )
+    )
+    with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+        await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+        await work_node_lifecycle.advance_launches(adapter, async_session_factory)  # same minute: no second read
+    row = await _fresh(node_id)
+    assert (row.status, row.provider_instance_id) == ("failed", "77")
+    assert adapter.settle_launch.await_count == 1

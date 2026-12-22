@@ -474,7 +474,11 @@ async def advance_launches(adapter, session_factory) -> None:
                         ComputeSession.launch_attempt_id.is_not(None),
                         or_(
                             ComputeSession.status == "starting",
-                            (ComputeSession.status == "failed") & ComputeSession.gce_instance_name.is_(None),
+                            (ComputeSession.status == "failed")
+                            & (
+                                ComputeSession.gce_instance_name.is_(None)
+                                | ComputeSession.provider_instance_id.is_(None)
+                            ),
                         ),
                     )
                 )
@@ -495,6 +499,12 @@ async def advance_launches(adapter, session_factory) -> None:
                 await _resume_readiness(adapter, session_factory, node, journal)
             elif not node.gce_instance_name:
                 await _advance_unbound(adapter, session_factory, node, journal)
+            elif not node.provider_instance_id and not sender_may_still_run(node, journal):
+                # A launch that failed bound by name only: its ID is still completed from settlement, in the
+                # same bounded discovery rounds as an unbound launch (never a send, a revival or a change).
+                if await _claim_discovery_round(session_factory, node, journal, _now()):
+                    if await complete_partial_binding(adapter, session_factory, node):
+                        await _end_discovery(session_factory, node, "completed")
         except Exception:
             logger.exception("Advancing the launch of work node %s raised; next pass retries", node.id)
 
@@ -754,21 +764,23 @@ async def bind_found(session_factory, node, instance, *, journal=None) -> bool:
     )
 
 
-async def _discovery_round(adapter, session_factory, node, journal, now: datetime) -> None:
+async def _claim_discovery_round(session_factory, node, journal, now: datetime) -> bool:
+    """Claim this minute's bounded discovery round (one provider read per round, at most
+    ``DISCOVERY_MAX_ROUNDS`` within ``DISCOVERY_WINDOW``), against the locked journal. True when claimed."""
     from app.platform.work_node_journal import Discovery
 
     discovery = journal.discovery
     if discovery.ended:
-        return
+        return False
     reserved = parse_time(journal.reserved_at) or node.created_at or now
     cutoff = parse_time(discovery.cutoff) or reserved + DISCOVERY_WINDOW
     due = parse_time(discovery.next_check)
     if due is not None and now < due:
-        return
+        return False
     if now >= cutoff or discovery.rounds >= DISCOVERY_MAX_ROUNDS:
         await _end_discovery(session_factory, node, "exhausted")
         logger.warning("Work node %s: discovery ended without proof; outstanding work kept for the operator", node.id)
-        return
+        return False
 
     # Persist the round (count and next check) before reading, so a restart never repeats or resets it.
     # Decided against the locked journal: a round another worker claimed (or ended) since it was read
@@ -796,7 +808,11 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
         attempt_id=node.launch_attempt_id,
         change=claim,
     )
-    if claimed is None:
+    return claimed is not None
+
+
+async def _discovery_round(adapter, session_factory, node, journal, now: datetime) -> None:
+    if not await _claim_discovery_round(session_factory, node, journal, now):
         return
     outcome = await settled_outcome(adapter, node)  # the one settlement entry point
     if outcome.state == "created" and outcome.instance is not None:
