@@ -371,3 +371,34 @@ async def test_gce_two_zones_each_holding_the_launchs_vm_never_settle_to_one():
     other = {**REQ, "key": "us-central1-c", "zone": "us-central1-c"}
     outcome, _ = await _settle([REQ, other], ops=[_op(error=None)], instance=_gce_instance(instance_id=4242))
     assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_settlement_refuses_a_vm_that_is_not_the_recorded_answer():
+    """Review round 4: the journal recorded 777; a VM 99999 under the name is not this request's."""
+    answered = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "created",
+        "instance_id": "777",
+    }
+    outcome, _ = await _settle([answered], ops=[_op(error=None)], instance=_gce_instance(instance_id=99999))
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stamp", ["not-a-time", "2026-12-22T09:58:00+00:00"])
+async def test_gce_a_malformed_or_earlier_failure_never_proves_nothing_was_made(stamp):
+    sent = "2026-12-22T10:00:00+00:00"
+    request = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "sent_at": sent,
+    }
+    failed = _op(error=MagicMock(errors=[MagicMock()]))
+    failed.insert_time = stamp
+    outcome, _ = await _settle([request], ops=[failed])
+    assert outcome.state == "unknown"

@@ -849,7 +849,7 @@ class GceVmInstance(VmInstance):
             operations = compute_v1.ZoneOperationsClient(credentials=credentials)
             name = f"bioaf-worknode-{session_id}"
 
-            def read_vm(project: str, zone: str):
+            def read_vm(project: str, zone: str, recorded_id: str | None = None):
                 """The attempt's VM as an outcome, None when GCE says it does not exist. Raises otherwise."""
                 try:
                     found = instances.get(project=project, zone=zone, instance=name)
@@ -860,6 +860,8 @@ class GceVmInstance(VmInstance):
                     attempt_id is not None and labels.get("bioaf-launch") != attempt_id
                 ):
                     raise _ForeignVm()
+                if recorded_id and str(found.id) != str(recorded_id):
+                    raise _ForeignVm()  # the request's answer named another VM: this one is not it
                 return LaunchOutcome(
                     "created",
                     ManagedInstance(
@@ -881,7 +883,7 @@ class GceVmInstance(VmInstance):
                     continue  # GCE finished this request's operation with an error
                 project, zone = req.location or "", req.zone or ""
                 try:
-                    vm = read_vm(project, zone)
+                    vm = read_vm(project, zone, req.instance_id)
                 except _ForeignVm:
                     logger.warning("VM %s in %s belongs to another launch; not this attempt's", name, zone)
                     unknown = True
@@ -925,7 +927,7 @@ class GceVmInstance(VmInstance):
                     # An insert finished without an error after the first read: read the VM again so it
                     # is bound, never discarded (creation is asynchronous).
                     try:
-                        vm = read_vm(project, zone)
+                        vm = read_vm(project, zone, req.instance_id)
                     except Exception as exc:
                         logger.warning("Could not re-read VM %s in %s: %s", name, zone, type(exc).__name__)
                         unknown = True
@@ -1051,14 +1053,23 @@ class _ForeignVm(Exception):
     """The VM under a launch's fixed name carries another session's or attempt's labels."""
 
 
-# Clock skew allowed between the backend's record of a send and GCE's operation insert time.
-_INSERT_SKEW_SECONDS = 120
+# Clock skew allowed between the backend's record of a send and GCE's operation insert time (an operation
+# from before this is an earlier attempt's, never this request's answer).
+_INSERT_SKEW_SECONDS = 10
 
 
 def _dated(op) -> bool:
-    """Whether ``op`` carries a readable insert time."""
+    """Whether ``op`` carries a readable insert time (a malformed one is not a date)."""
+    from datetime import datetime
+
     raw = getattr(op, "insert_time", None)
-    return isinstance(raw, str) and bool(raw)
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def _inserted_since(op, sent_at: str | None) -> bool:
