@@ -56,7 +56,9 @@ def _ec2(instance=None, events=None, describe_error=None, trail_error=None):
     if describe_error:
         ec2.describe_instances.side_effect = describe_error
     else:
-        ec2.describe_instances.return_value = {"Reservations": [{"Instances": [instance or _ec2_instance()]}]}
+        ec2.describe_instances.return_value = {
+            "Reservations": [{"OwnerId": "111122223333", "Instances": [instance or _ec2_instance()]}]
+        }
     if trail_error:
         trail.lookup_events.side_effect = trail_error
     else:
@@ -70,6 +72,7 @@ def _run_instances_event(instance_id="i-0abc", tags=None, error=None, by=LAUNCHE
         "bioaf-user": "3",
         "bioaf-launch": "attempt-1",
         "bioaf-host-key-sha256": FINGERPRINT,
+        "bioaf:installation": INSTALLATION,  # RunInstances carries the ownership tag
     }
     detail = {
         "eventName": "RunInstances",
@@ -558,3 +561,32 @@ def test_both_verifiers_refuse_a_binding_without_its_recorded_deployment(missing
         name="bioaf-worknode-7",
         binding={**GCE_BINDING, missing: None},
     ).verified
+
+
+def test_ec2_verification_refuses_an_instance_owned_by_another_account():
+    """Review round 5: the reservation owner is ownership evidence in both verification modes."""
+    ec2, trail = _ec2()
+    ec2.describe_instances.return_value["Reservations"][0]["OwnerId"] = "999999999999"
+    assert not verify_ec2(ec2, trail, instance_id="i-0abc", installation=INSTALLATION, binding=BINDING).verified
+
+
+def test_ec2_outage_verification_refuses_a_creation_for_another_installation():
+    tags = {
+        "bioaf-session": "7",
+        "bioaf-user": "3",
+        "bioaf-launch": "attempt-1",
+        "bioaf-host-key-sha256": FINGERPRINT,
+        "bioaf:installation": "999999999999-us-west-1",
+    }
+    ec2, trail = _ec2(events=[_run_instances_event(tags=tags)])
+    result = verify_ec2(
+        ec2,
+        trail,
+        instance_id="i-0abc",
+        installation=INSTALLATION,
+        binding=None,
+        session_id=7,
+        user_id=3,
+        launcher=LAUNCHER,
+    )
+    assert not result.verified

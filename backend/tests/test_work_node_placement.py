@@ -802,3 +802,55 @@ async def test_gce_a_zone_without_the_machine_never_blocks_a_launch_the_other_zo
     ):
         spec = {"native_machine_type": "n2-standard-4", "image_uri": "projects/proj/global/images/img"}
         assert await provider.incompatible_image(spec, target) is None
+
+
+@pytest.mark.asyncio
+async def test_gce_refuses_a_launch_once_the_pinned_images_name_holds_another_image():
+    """Review round 5: an observable replacement stops the launch before anything is sent."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+
+    provider = _gce_provider()
+    images, machines = MagicMock(), MagicMock()
+    images.get.return_value = SimpleNamespace(id=999, architecture="X86_64", guest_os_features=[])
+    machines.get.return_value = SimpleNamespace(architecture="X86_64")
+    target = LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
+    with (
+        patch("google.cloud.compute_v1.ImagesClient", return_value=images),
+        patch("google.cloud.compute_v1.MachineTypesClient", return_value=machines),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        spec = {
+            "native_machine_type": "n2-standard-4",
+            "image_uri": "projects/proj/global/images/img",
+            "image_id": "123",
+        }
+        assert await provider.incompatible_image(spec, target) == "image_replaced"
+
+
+@pytest.mark.asyncio
+async def test_ec2_inventory_never_lists_an_image_builder():
+    from unittest.mock import MagicMock
+
+    provider = _ec2_provider()
+    ec2 = MagicMock()
+    ec2.get_paginator.return_value.paginate.return_value = [
+        {
+            "Reservations": [
+                {"Instances": [{"InstanceId": "i-packer", "Tags": [{"Key": "bioaf-managed", "Value": "true"}]}]},
+                {
+                    "Instances": [
+                        {
+                            "InstanceId": "i-node",
+                            "Tags": [{"Key": "bioaf-managed", "Value": "true"}, {"Key": "bioaf-session", "Value": "7"}],
+                        }
+                    ]
+                },
+            ]
+        }
+    ]
+    with patch.object(provider, "_client", return_value=ec2):
+        listed = await provider.inventory_instances()
+    assert [i.name for i in listed] == ["i-node"]

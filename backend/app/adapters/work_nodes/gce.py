@@ -824,6 +824,9 @@ class GceVmInstance(VmInstance):
         except Exception as exc:
             logger.warning("Could not read the image or %s for compatibility: %s", native, type(exc).__name__)
             return "unverifiable"
+        pinned = vm_spec.get("image_id")
+        if pinned and str(getattr(image, "id", "") or "") != str(pinned):
+            return "image_replaced"  # the name now holds another image than the one this launch pinned
         if not machine_types:
             return "unverifiable"
         if any(_architecture(image) != _architecture(m) for m in machine_types):
@@ -991,6 +994,8 @@ class GceVmInstance(VmInstance):
         for _zone, scoped in pages:
             for instance in getattr(scoped, "instances", None) or []:
                 labels = dict(instance.labels or {})
+                if not labels.get("bioaf-session"):
+                    continue  # a managed VM that is no Work Node (an image builder): not inventory
                 found.append(
                     ManagedInstance(
                         name=instance.name,

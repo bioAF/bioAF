@@ -174,6 +174,8 @@ def verify_ec2(
             "bioaf-user": str(user_id),
             "bioaf-launch": created.get("bioaf-launch") or "",
         }
+        if created.get("bioaf:installation") != installation:
+            return _refuse("identity: the original creation was for another installation")
         if (
             created.get("bioaf-session") != expected["bioaf-session"]
             or created.get("bioaf-user") != expected["bioaf-user"]
@@ -186,8 +188,11 @@ def verify_ec2(
     try:
         reservations = ec2.describe_instances(InstanceIds=[instance_id]).get("Reservations", [])
         (instance,) = [i for r in reservations for i in r.get("Instances", [])]
+        (owner,) = {r.get("OwnerId") for r in reservations}
     except Exception:
         return _refuse("identity: the instance cannot be read")
+    if not owner or str(owner) != str(installation or "").split("-", 1)[0]:
+        return _refuse("identity: the instance's account is not this installation's")
     if instance.get("InstanceId") != instance_id:
         return _refuse("identity: another instance answered")
     placed = (instance.get("Placement") or {}).get("AvailabilityZone")
