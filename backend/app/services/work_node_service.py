@@ -181,6 +181,10 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
     # Relay writers the Stop left open (an interrupted multipart upload or resumable session) are ended
     # first, so nothing more can arrive under the recovery prefix and no upload keeps accruing storage.
     await abandon_relays(storage, ((node.provider_metadata or {}).get("stop") or {}).get("operations") or [])
+    if working_bucket:
+        # Interrupted CLI copies leave unfinished multipart uploads under the session's prefixes: ended too.
+        for scope in (f"work-node-saves/{int(node.id)}/", f"sessions/{int(node.id)}/"):
+            await storage.abort_incomplete_uploads(storage.build_uri(working_bucket, scope))
     published = work.get("published") or {}
     retained: list[str] = []
     removed: set[str] = set()

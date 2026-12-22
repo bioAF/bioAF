@@ -185,10 +185,15 @@ class S3RelayUpload(RelayUpload):
                     Key=self.key,
                     UploadId=self.upload_id,
                     MultipartUpload={"Parts": [{"PartNumber": p["number"], "ETag": p["etag"]} for p in self.parts]},
+                    # Create-only: published only where no object is; never replaces one.
+                    IfNoneMatch="*",
                 )
             )
         except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") != "NoSuchUpload":
+            code = exc.response.get("Error", {}).get("Code")
+            if code in ("PreconditionFailed", "ConditionalRequestConflict"):
+                raise RelayStateInvalid("another object holds this relay's destination") from exc
+            if code != "NoSuchUpload":
                 raise
             # The upload ended: an earlier completion whose reply was lost, settled from the object itself
             # (its bytes are proved range by range afterwards). Any other object at the key is not ours.
@@ -392,7 +397,7 @@ async def open_gcs_relay(store, uri: str, size: int, resume: dict | None) -> Gcs
         )
         relay.offset = await relay.confirmed_offset()
         return relay
-    url = await store.create_resumable_upload_url(uri, size_bytes=size)
+    url = await store.create_resumable_upload_url(uri, size_bytes=size, create_only=True)
     return GcsRelayUpload(uri, size, 0, RELAY_CHUNK_BYTES, session_url=url, identity_reader=store.object_identity)
 
 

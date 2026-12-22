@@ -782,6 +782,11 @@ class StorageProvider(ABC):
         cannot confirm is redone. Raises ``RelayStateInvalid`` when the state names another relay."""
         raise NotImplementedError
 
+    async def abort_incomplete_uploads(self, prefix_uri: str) -> int:
+        """End every unfinished multipart upload under ``prefix_uri`` (an interrupted CLI copy leaves one, and
+        it keeps accruing storage). Returns how many were ended; a store without such uploads ends none."""
+        return 0
+
     async def abandon_relay(self, uri: str, resume: dict) -> None:
         """End the writer an earlier relay's ``state()`` names (an S3 multipart upload, a GCS resumable
         session, a local staging file) so nothing more can arrive. An already ended writer is not an error."""
@@ -872,6 +877,7 @@ class StorageProvider(ABC):
         content_type: str = "application/octet-stream",
         size_bytes: int | None = None,
         origin: str | None = None,
+        create_only: bool = False,
     ) -> str:
         """Create a resumable upload session URL the client PUTs bytes to directly.
 

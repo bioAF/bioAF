@@ -831,6 +831,24 @@ class S3StorageProvider(StorageProvider):
         bucket, key = self._parse_uri(uri)
         return await open_s3_relay(self._get_s3_client(creds), bucket, key, uri, size, resume)
 
+    async def abort_incomplete_uploads(self, prefix_uri: str) -> int:
+        if self.is_local:
+            return 0
+        creds = await self._get_credentials()
+        bucket, prefix = self._parse_uri(prefix_uri)
+        client = self._get_s3_client(creds)
+
+        def abort_all() -> int:
+            ended = 0
+            paginator = client.get_paginator("list_multipart_uploads")
+            for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+                for upload in page.get("Uploads", []) or []:
+                    client.abort_multipart_upload(Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"])
+                    ended += 1
+            return ended
+
+        return await asyncio.to_thread(abort_all)
+
     async def abandon_relay(self, uri: str, resume: dict) -> None:
         from app.adapters.storage.relay import abandon_local_relay, abandon_s3_relay
 
@@ -932,6 +950,7 @@ class S3StorageProvider(StorageProvider):
         content_type: str = "application/octet-stream",
         size_bytes: int | None = None,
         origin: str | None = None,
+        create_only: bool = False,
     ) -> str:
         # S3 has no direct analog to a GCS resumable upload session. A presigned PUT
         # satisfies the single-URL seam contract for client-direct uploads up to the

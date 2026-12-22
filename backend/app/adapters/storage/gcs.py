@@ -922,10 +922,11 @@ class GcsStorageProvider(StorageProvider):
         content_type: str = "application/octet-stream",
         size_bytes: int | None = None,
         origin: str | None = None,
+        create_only: bool = False,
     ) -> str:
         creds = await self._get_credentials()
         return await asyncio.to_thread(
-            self._gcs_create_resumable_upload_url, uri, content_type, size_bytes, origin, creds
+            self._gcs_create_resumable_upload_url, uri, content_type, size_bytes, origin, creds, create_only
         )
 
     # -- Direct-upload sessions: GCS resumable sessions (11F/11G) --
@@ -1491,10 +1492,14 @@ class GcsStorageProvider(StorageProvider):
             limits=() if project_number is not None else ("owner",),
         )
 
-    def _gcs_create_resumable_upload_url(self, uri: str, content_type, size_bytes, origin, creds) -> str:
+    def _gcs_create_resumable_upload_url(
+        self, uri: str, content_type, size_bytes, origin, creds, create_only: bool = False
+    ) -> str:
         bucket, key = self._parse_uri(uri)
         blob = self._get_gcs_client(creds).bucket(bucket).blob(key)
-        return blob.create_resumable_upload_session(content_type=content_type, size=size_bytes, origin=origin)
+        # create_only: the session can publish only where no object is (generation 0), never replace one.
+        extra = {"if_generation_match": 0} if create_only else {}
+        return blob.create_resumable_upload_session(content_type=content_type, size=size_bytes, origin=origin, **extra)
 
     # -- Local mode implementations --
 

@@ -1,6 +1,6 @@
 """Resumable relay uploads on each store (step 11, stage 6): only progress the store confirms is kept."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -77,7 +77,8 @@ async def test_gcs_keeps_only_the_bytes_a_partial_acknowledgement_confirms():
         assert relay.offset == 15
 
 
-async def _url(uri, size_bytes):
+async def _url(uri, size_bytes, create_only=False):
+    assert create_only  # a relay session can only create its object, never replace one
     return "https://session"
 
 
@@ -228,3 +229,43 @@ async def test_abandoning_a_relay_ends_its_earlier_writer_on_each_store():
     with patch.object(GcsRelayUpload, "_delete", delete):
         await abandon_gcs_relay({"uri": "gs://b/k", "size": 3, "session": "https://s"})
     assert deleted == ["https://s"]
+
+
+@pytest.mark.asyncio
+async def test_s3_relay_completion_is_create_only_and_refuses_an_occupied_key():
+    from botocore.exceptions import ClientError
+
+    client = MagicMock()
+    client.create_multipart_upload.return_value = {"UploadId": "u"}
+    client.upload_part.return_value = {"ETag": "e1"}
+    relay = await open_s3_relay(client, "b", "k", "s3://b/k", 10, None)
+    await relay.write(b"x" * 10)
+    client.complete_multipart_upload.side_effect = ClientError(
+        {"Error": {"Code": "PreconditionFailed"}}, "CompleteMultipartUpload"
+    )
+    with pytest.raises(RelayStateInvalid):
+        await relay.finish()
+    assert client.complete_multipart_upload.call_args.kwargs["IfNoneMatch"] == "*"
+
+
+@pytest.mark.asyncio
+async def test_s3_ends_every_unfinished_upload_under_a_prefix_only():
+    from app.adapters.storage.s3 import S3StorageProvider
+    from app.settings_contract import ComputeMode
+
+    store = S3StorageProvider(mode=ComputeMode.KUBERNETES)
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.return_value = [
+        {"Uploads": [{"Key": "work-node-saves/7/op/a.bin", "UploadId": "u1"}]},
+        {"Uploads": [{"Key": "work-node-saves/7/op/b.bin", "UploadId": "u2"}]},
+    ]
+    with (
+        patch.object(store, "_get_credentials", AsyncMock(return_value=None)),
+        patch.object(store, "_get_s3_client", return_value=client),
+    ):
+        ended = await store.abort_incomplete_uploads("s3://w/work-node-saves/7/")
+    assert ended == 2
+    assert client.get_paginator.return_value.paginate.call_args.kwargs == {
+        "Bucket": "w",
+        "Prefix": "work-node-saves/7/",
+    }

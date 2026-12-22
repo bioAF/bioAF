@@ -118,3 +118,6 @@
   range that did not finish, so a slow node's large files still make progress across attempts.
 - Settle every interrupted copy (keeping a recorded timeout) before a save sends anything new, never resume a
   retired relay, and prove a timed-out single-file copy that did deliver instead of relaying it again.
+- Admit a Work Node save as a background storage write (a storage pause refuses it before anything is sent),
+  publish relayed files create-only on both clouds, and end unfinished multipart uploads that interrupted
+  copies left under the session's prefixes.

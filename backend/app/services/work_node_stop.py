@@ -1043,7 +1043,21 @@ async def _settle_operations(operations: Operations) -> None:
         await operations.store(operations.log)  # type: ignore[operator]
 
 
-async def save_with_recovery(
+async def save_with_recovery(**kwargs) -> SaveResult:
+    """``_save_with_recovery`` admitted as one background storage write: a storage pause refuses it before
+    anything is reserved or sent (the VM is kept), and a destroy that pauses writes waits for it."""
+    from app.services.storage_write_admission import StorageWritesPaused, background_write
+
+    try:
+        async with background_write("work-node-save"):
+            return await _save_with_recovery(**kwargs)
+    except StorageWritesPaused:
+        return SaveResult(
+            False, STOP_SAVE_FAILED, detail="storage writes are paused", checks=dict(kwargs.get("previous") or {})
+        )
+
+
+async def _save_with_recovery(
     *,
     adapter,
     address: str,

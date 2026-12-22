@@ -856,3 +856,15 @@ async def test_a_single_file_copy_that_timed_out_after_delivering_is_proved_not_
     ):
         result = await _recover(recovering, _Adapter(recovering), ops)
     assert result.ok, result.detail
+
+
+@pytest.mark.asyncio
+async def test_a_save_is_refused_before_anything_is_reserved_while_storage_writes_are_paused(recovering):
+    from unittest.mock import AsyncMock
+
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, _ = _operations(recovering)
+    with patch("app.services.storage_write_admission._paused_now", AsyncMock(return_value=True)):
+        result = await _recover(recovering, _Adapter(recovering), ops)
+    assert not result.ok and result.detail == "storage writes are paused"
+    assert not ops.log
