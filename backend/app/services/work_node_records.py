@@ -370,6 +370,54 @@ async def renew_stop_claim(
         return now if result.rowcount else None
 
 
+async def write_stop_part(
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    held,
+    key: str,
+    value,
+    merge: bool = False,
+    attempt_id: str | None = None,
+    vm: str | None = None,
+    now=None,
+    fresh_after=None,
+    deadline=None,
+) -> bool:
+    """Store one part of the Stop state (``stop.<key>``) under the same claim guard as ``write_stop_state``,
+    without rewriting the rest: ``merge`` adds ``value``'s entries to the stored object (a page of checks)."""
+    expr = (
+        "COALESCE(provider_metadata #> ARRAY['stop', CAST(:key AS text)], '{}'::jsonb) || CAST(:value AS jsonb)"
+        if merge
+        else "CAST(:value AS jsonb)"
+    )
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = jsonb_set("
+                "jsonb_set(COALESCE(provider_metadata, '{}'::jsonb), '{stop}', "
+                "COALESCE(provider_metadata -> 'stop', '{}'::jsonb), true), "
+                f"ARRAY['stop', CAST(:key AS text)], {expr}, true) "
+                f"WHERE {_GUARD} AND {_CLAIM_HELD} AND {_CLAIM_LIVE}"
+            ),
+            {
+                "key": key,
+                "value": json.dumps(value),
+                "held": held,
+                "id": node_id,
+                "org": org_id,
+                "attempt": attempt_id,
+                "vm": vm,
+                "now": now,
+                "fresh_after": fresh_after,
+                "deadline": deadline,
+            },
+        )
+        await db.commit()
+        return bool(result.rowcount)
+
+
 async def write_stop_state(
     session_factory,
     *,

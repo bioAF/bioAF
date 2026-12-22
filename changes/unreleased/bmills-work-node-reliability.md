@@ -138,3 +138,5 @@
 - Run one File work pass at a time per Work Node: every write is guarded by the pass's own claim.
 - Commit a Work Node's output registration before moving it, keep completed moves when a later one fails, and
   let a timed-out File work pass write only under its own claim.
+- Write Stop progress in pages (only the checks that changed, and the operation log on its own), so saved
+  progress is never lost to a later write; a slow storage-side range read also halves the range.

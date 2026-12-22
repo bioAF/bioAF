@@ -632,7 +632,18 @@ async def _prove_ranges(
             raise TimeoutError("range digest did not finish") from None
         if status != 0:
             return None
-        stored = await storage.range_sha256(identity, offset, length)
+        try:
+            stored = await asyncio.wait_for(
+                storage.range_sha256(identity, offset, length), timeout=_bounded(STORAGE_TIMEOUT)
+            )
+        except TimeoutError:
+            deadline = _PHASE_DEADLINE.get()
+            if deadline is None or _now() < deadline:
+                # The stored side's read did not finish (not the attempt's deadline): smaller ranges next time.
+                check["range_bytes"] = max(MIN_RANGE_BYTES, step // 2)
+                checks[source.path] = check
+                await progress.save(checks, force=True)
+            raise
         if out.decode().strip() != stored:
             return None
         check["ranges"].append([offset, length, stored])
@@ -711,6 +722,21 @@ class StopClaim:
             return False
         self.held = guard["now"]
         return True
+
+    async def store_part(self, key: str, value, *, merge: bool = False) -> None:
+        """Store one part of the Stop state (``merge``: add these entries), never rewriting the rest."""
+        from app.services import work_node_records as records
+
+        if not await records.write_stop_part(
+            self.session_factory,
+            node_id=self.node_id,
+            org_id=self.org_id,
+            key=key,
+            value=value,
+            merge=merge,
+            **self.guard(),
+        ):
+            raise ClaimLost()
 
     async def store(self, state: dict) -> None:
         from app.services import work_node_records as records
@@ -830,14 +856,22 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     if not (working_bucket and address and node.sync_private_key and node.host_public_key):
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
 
+    stored_checks = dict(state.get("checks") or {})
+
     async def checkpoint(checks: dict) -> None:
-        await claim.store({**state, "checks": checks})
+        # Paged: only the entries that changed since the last checkpoint are written, merged into the stored
+        # checks; the local state follows, so a later full write never drops them.
+        delta = {path: check for path, check in checks.items() if stored_checks.get(path) != check}
+        if delta:
+            await claim.store_part("checks", delta, merge=True)
+            stored_checks.update(delta)
+        state["checks"] = dict(stored_checks)
 
     progress = Progress(renew=claim.renew, save_deadline=claim.started_at + SAVE_BUDGET, checkpoint=checkpoint)
 
     async def store_operations(log: list) -> None:
         state["operations"] = log
-        await claim.store(state)
+        await claim.store_part("operations", log)  # only the operation log, never the checks
 
     operations = Operations(
         store=store_operations,

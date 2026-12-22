@@ -328,3 +328,30 @@ async def test_a_displaced_worker_never_settles_an_expired_attempt(session, comp
         stale = datetime.now(timezone.utc) - timedelta(minutes=1)  # the claim this worker held, since displaced
         await WorkNodeService._settle_expired_attempt(db, row, actor_user_id=comp_bio_user.id, held=stale)
     assert not (await _fresh(node.id)).stop_attempts
+
+
+@pytest.mark.asyncio
+async def test_checkpoints_are_paged_and_never_lost_to_a_later_operations_write(session, comp_bio_user):
+    """Review round 4: a page of checks merges into the stored ones; the operation log is written alone."""
+    held = datetime.now(timezone.utc)
+    node = await _row(
+        session, comp_bio_user, status="stopping", claimed=held, metadata={"stop": {"attempt": {"id": "a"}}}
+    )
+    claim = _stop_claim(node, held, started_at=held)
+    await claim.store_part("checks", {"a.bin": {"ranges": [[0, 1, "x"]]}}, merge=True)
+    await claim.store_part("operations", [{"id": "op-1", "kind": "dir"}])
+    await claim.store_part("checks", {"b.bin": {"md5": "y"}}, merge=True)
+    stop = (await _fresh(node.id)).provider_metadata["stop"]
+    assert set(stop["checks"]) == {"a.bin", "b.bin"}
+    assert stop["operations"] == [{"id": "op-1", "kind": "dir"}] and stop["attempt"] == {"id": "a"}
+
+
+@pytest.mark.asyncio
+async def test_an_expired_claim_cannot_write_a_part_either(session, comp_bio_user):
+    from app.services.work_node_stop import ClaimLost
+
+    held = datetime.now(timezone.utc) - timedelta(minutes=20)
+    node = await _row(session, comp_bio_user, status="stopping", claimed=held)
+    claim = _stop_claim(node, held, started_at=held)
+    with pytest.raises(ClaimLost):
+        await claim.store_part("checks", {"a": {}}, merge=True)
