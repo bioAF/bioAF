@@ -797,8 +797,17 @@ class Operations:
         await self.store(self.log)  # type: ignore[operator]
 
 
-async def _run_wrapped(address: str, keys: dict, op: dict, copy: str, *, python: str) -> str:
-    """Run ``copy`` under the wrapper; ``"ok"``, ``"failed"``, ``"timeout"`` or ``"unresolved"``."""
+async def _run_wrapped(
+    address: str, keys: dict, op: dict, copy: str, *, python: str, operations: Operations | None = None
+) -> str:
+    """Run ``copy`` under the wrapper; ``"ok"``, ``"failed"``, ``"timeout"`` or ``"unresolved"``.
+
+    The wrapper's start acknowledgement is recorded on the operation as soon as it arrives (not when the
+    command ends). A full timeout observed after it is recorded before the record is probed, and a probe
+    that cannot read the record never erases it.
+    """
+    import time
+
     from app.services import work_node_copy
 
     command = work_node_copy.wrapped_command(
@@ -809,10 +818,29 @@ async def _run_wrapped(address: str, keys: dict, op: dict, copy: str, *, python:
         record_dir=work_node_copy.RECORD_DIR,
         python=python,
     )
+    started: list[float] = []
+
+    async def on_started() -> None:
+        started.append(time.monotonic())
+        if operations is not None:
+            await operations.mark(op, "started", started_at=_now().isoformat())
+
     try:
-        status, out = await run_node_command(address, command=command, timeout=work_node_copy.COPY_TIMEOUT + 30, **keys)
+        status, out = await run_node_command(
+            address,
+            command=command,
+            timeout=work_node_copy.COPY_TIMEOUT + 30,
+            on_started=on_started,
+            **keys,
+        )
     except NodeSyncError:
-        return await _probe(address, keys, op, python=python)
+        observed = bool(started) and time.monotonic() - started[0] >= work_node_copy.COPY_TIMEOUT
+        if observed and operations is not None:
+            await operations.mark(op, "started", timeout_observed=True)
+        probed = await _probe(address, keys, op, python=python)
+        if probed == "unresolved" and (observed or op.get("timeout_observed")):
+            return "timeout"
+        return probed
     if status == 0:
         return "ok"
     if status == work_node_copy.EXIT_TIMEOUT and out.startswith(b"started\n"):
@@ -900,7 +928,7 @@ async def save_with_recovery(
         )
     op = await operations.reserve("dir")
     copy = sync_outputs_command(adapter.output_sync_command(op["prefix"]), outputs=root)
-    outcome = await _run_wrapped(address, keys, op, copy, python=python)
+    outcome = await _run_wrapped(address, keys, op, copy, python=python, operations=operations)
     await operations.mark(op, outcome)
     if outcome == "ok":
         return await save_and_verify(
@@ -1030,7 +1058,7 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         from app.platform.shell_args import shell_word
 
         copy = f"[ -f {shell_word(path)} ] && [ ! -L {shell_word(path)} ] || exit 1; {storage.cli_copy_out_file(path, uri)}"
-        outcome = await _run_wrapped(address, keys, op, copy, python=python)
+        outcome = await _run_wrapped(address, keys, op, copy, python=python, operations=operations)
         await operations.mark(op, outcome)
         if outcome == "ok":
             locations[source.path] = uri

@@ -10,7 +10,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -30,14 +30,11 @@ def node(tmp_path):
     fs = LocalObjectFilesystem(str(tmp_path / "objects"), store._parse_uri, store.build_uri)
     calls: list[str] = []
 
-    async def run_node_command(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
-        calls.append(command)
-        assert keys == {"sync_private_key": "sync-private", "host_public_key": "ssh-ed25519 AAAAhost"}
-        proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
-        )
-        out, _ = await proc.communicate(stdin or b"")
-        return proc.returncode, out
+    from tests.support.work_node_clouds import local_node_command
+
+    run_node_command = local_node_command(
+        calls=calls, expect_keys={"sync_private_key": "sync-private", "host_public_key": "ssh-ed25519 AAAAhost"}
+    )
 
     with (
         patch.object(store, "_local_fs", lambda: fs),
@@ -484,6 +481,7 @@ async def test_a_lost_reply_is_settled_from_the_operation_record(recovering):
     real = work_node_stop.run_node_command.side_effect
 
     async def lose_first_reply(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
+        keys.pop("on_started", None)
         result = await real(address, command=command, stdin=stdin, timeout=timeout, **keys)
         # The first wrapped command runs to completion on the node, but its reply never arrives.
         if "os.fork()" in command and not lose_first_reply.__dict__.get("lost"):
@@ -558,3 +556,45 @@ async def test_a_carried_copy_that_is_no_longer_the_file_is_copied_again_and_the
     assert by_path["b.txt"] == first.checks["b.txt"]["uri"]
     assert by_path["a.txt"] != first.checks["a.txt"]["uri"]
     assert await recovering.store.read_bytes(by_path["a.txt"]) == b"ALPHA"
+
+
+@pytest.mark.asyncio
+async def test_a_wrapped_copys_start_is_recorded_before_the_command_ends(recovering):
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, log = _operations(recovering)
+    result = await _recover(recovering, _Adapter(recovering), ops)
+    assert result.ok
+    states = [snapshot[0]["state"] for snapshot in log]
+    assert states.index("started") < states.index("ok")
+    assert "started_at" in log[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_a_full_timeout_observed_after_the_start_is_kept_when_the_record_cannot_be_read(recovering):
+    from app.adapters.work_nodes.node_ssh import NodeSyncError
+    from app.services import work_node_copy
+
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, log = _operations(recovering)
+    real = work_node_stop.run_node_command.side_effect
+
+    async def lose_reply_after_timeout(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
+        if "os.fork()" in command and not lose_reply_after_timeout.__dict__.get("lost"):
+            lose_reply_after_timeout.lost = True
+            # The wrapper acknowledges its start, then the connection drops only after the full timeout.
+            await keys["on_started"]()
+            await asyncio.sleep(work_node_copy.COPY_TIMEOUT + 0.1)
+            raise NodeSyncError("ConnectionLost")
+        return await real(address, command=command, stdin=stdin, timeout=timeout, **keys)
+
+    with (
+        patch.object(work_node_stop, "run_node_command", side_effect=lose_reply_after_timeout),
+        patch.object(work_node_stop, "_probe", AsyncMock(return_value="unresolved")),
+    ):
+        result = await _recover(recovering, _Adapter(recovering), ops)
+    first = log[-1][0]
+    assert first["kind"] == "dir" and first["timeout_observed"] is True
+    assert (first["state"], first["cause"]) == ("retired", "timeout")
+    # The observed timeout settles the method: the save continued one file per copy.
+    assert result.ok, result.detail
+    assert any(o["kind"] == "file" for o in log[-1])

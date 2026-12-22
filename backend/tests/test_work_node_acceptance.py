@@ -102,14 +102,9 @@ async def _build(session, builds: BuildCloud, user, env, version, image_id: str)
 def _node_shell(root, fs):
     """bioaf-sync on the node: each command runs in a local shell whose /outputs is ``root``."""
 
-    async def run_node_command(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
-        proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
-        )
-        out, _ = await proc.communicate(stdin or b"")
-        return proc.returncode, out
+    from tests.support.work_node_clouds import local_node_command
 
-    return run_node_command
+    return local_node_command()
 
 
 def _sync(fs, root):

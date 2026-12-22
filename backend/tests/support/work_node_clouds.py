@@ -514,3 +514,35 @@ async def seed_working_bucket(session, name: str = "bioaf-working") -> None:
         {"v": name},
     )
     await session.commit()
+
+
+def local_node_command(*, calls: list | None = None, expect_keys: dict | None = None):
+    """``run_node_command`` for a node whose bioaf-sync commands run in a local shell.
+
+    Streams the command's output as the real one does with ``on_started``: the wrapper's start line is
+    acknowledged as soon as it arrives, before the command ends.
+    """
+    import asyncio
+
+    async def run_node_command(address, *, command, stdin=None, timeout=300, max_output=None, on_started=None, **keys):
+        if calls is not None:
+            calls.append(command)
+        if expect_keys is not None:
+            assert keys == expect_keys
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(stdin or b"")
+        proc.stdin.close()
+        received = bytearray()
+        acknowledged = False
+        while chunk := await proc.stdout.read(65536):
+            received.extend(chunk)
+            if on_started is not None and not acknowledged and received.startswith(b"started\n"):
+                acknowledged = True
+                await on_started()
+        await proc.wait()
+        return proc.returncode, bytes(received)
+
+    return run_node_command

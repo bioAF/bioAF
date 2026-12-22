@@ -210,12 +210,27 @@ async def run_node_command(
     port: int = 22,
     timeout: float = 300,
     max_output: int = NODE_OUTPUT_MAX_BYTES,
+    on_started=None,
 ) -> tuple[int, bytes]:
     """Run ``command`` as ``bioaf-sync`` on the verified node and return (exit status, stdout bytes).
 
     The same trust as ``run_sync_command``. Output beyond ``max_output`` bytes raises NodeSyncError
-    (an inventory too large to hold is never truncated into a smaller one).
+    (an inventory too large to hold is never truncated into a smaller one). ``on_started`` (an async
+    callable): the output is read as it arrives and ``on_started`` is awaited as soon as it begins with the
+    wrapper's ``started`` line, before the command ends, so its start is known even if the reply is lost.
     """
+    if on_started is not None:
+        return await _run_streaming(
+            address,
+            sync_private_key=sync_private_key,
+            host_public_key=host_public_key,
+            command=command,
+            stdin=stdin,
+            port=port,
+            timeout=timeout,
+            max_output=max_output,
+            on_started=on_started,
+        )
     async with _verified_connection(
         address,
         sync_private_key=sync_private_key,
@@ -233,6 +248,46 @@ async def run_node_command(
     if len(out) > max_output:
         raise NodeSyncError("node output exceeded its bound")
     return (result.exit_status if result.exit_status is not None else 255), out
+
+
+STARTED_LINE = b"started\n"
+
+
+async def _run_streaming(
+    address, *, sync_private_key, host_public_key, command, stdin, port, timeout, max_output, on_started
+) -> tuple[int, bytes]:
+    async def exchange(conn) -> tuple[int, bytes]:
+        received = bytearray()
+        acknowledged = False
+        async with conn.create_process(command, encoding=None) as process:
+            if stdin:
+                process.stdin.write(stdin)
+            process.stdin.write_eof()
+            while True:
+                chunk = await process.stdout.read(65536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+                if len(received) > max_output:
+                    raise NodeSyncError("node output exceeded its bound")
+                if not acknowledged and received.startswith(STARTED_LINE):
+                    acknowledged = True
+                    await on_started()
+            await process.wait()
+            status = process.exit_status
+        return (status if status is not None else 255), bytes(received)
+
+    async with _verified_connection(
+        address,
+        sync_private_key=sync_private_key,
+        host_public_key=host_public_key,
+        port=port,
+        connect_timeout=min(timeout, 30),
+    ) as conn:
+        try:
+            return await asyncio.wait_for(exchange(conn), timeout=timeout)
+        except (OSError, asyncio.TimeoutError, asyncssh.Error) as exc:
+            raise NodeSyncError(type(exc).__name__) from exc
 
 
 # -- Liveness and policy report (plan 03.5D) -------------------------------------------------------
