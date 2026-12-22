@@ -825,6 +825,7 @@ class WorkNodeService:
             node.organization_id,
             held=node.stop_claimed_at,  # type: ignore[arg-type]
         )
+        claim.takeover = old_status == "stopping"
         attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
         outcome = work_node_stop.StopResult(None)
         if not node.gce_instance_name and node.launch_attempt_id:

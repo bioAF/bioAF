@@ -25,6 +25,7 @@ class Claim:
         self.stored: list[dict] = []
         self.started_at = datetime.now(timezone.utc)
         self.lost = False
+        self.takeover = False
 
     async def renew(self):
         return not self.lost
@@ -287,3 +288,15 @@ async def test_partial_save_progress_is_kept_for_the_next_attempt():
     )
     assert result.stop_failure == "save_failed"
     assert claim.stored[-1]["checks"] == partial and not _deletes("aws", fake)
+
+
+@pytest.mark.asyncio
+async def test_a_taken_over_stop_never_reuses_the_usual_prefix_an_earlier_command_may_still_write():
+    provider, fake, instance, patches = _ec2_cloud()
+    claim = Claim()
+    claim.takeover = True  # an interrupted Stop, from before the upgrade or not, with no operation recorded
+    _, saver, _ = await _release(provider, patches, _node("aws", instance), claim=claim)
+    assert saver.await_args.kwargs["operations"].usual_allowed is False
+    provider, fake, instance, patches = _ec2_cloud()  # the first release deleted its VM
+    _, saver, _ = await _release(provider, patches, _node("aws", instance), claim=Claim())
+    assert saver.await_args.kwargs["operations"].usual_allowed is True

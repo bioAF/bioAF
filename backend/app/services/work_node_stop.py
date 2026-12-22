@@ -519,6 +519,8 @@ class StopClaim:
     org_id: int
     held: datetime
     started_at: datetime = field(default_factory=_now)
+    # True when this Stop took over an interrupted one: an earlier command may still be writing.
+    takeover: bool = False
 
     async def renew(self) -> bool:
         from app.services import work_node_records as records
@@ -603,7 +605,8 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
         # A prior send is possible after any recorded operation, an earlier failed Stop or a resumed attempt.
         usual_allowed=not state.get("operations")
         and not (node.stop_attempts or 0)
-        and not (state.get("attempt") or {}).get("resumed"),
+        and not (state.get("attempt") or {}).get("resumed")
+        and not getattr(claim, "takeover", False),
     )
     result = await save_with_recovery(
         adapter=adapter,
