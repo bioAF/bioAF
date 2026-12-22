@@ -1115,3 +1115,85 @@ async def test_a_binding_never_replaces_a_recorded_immutable_id(session, comp_bi
     row = await _fresh(node_id)
     assert not bound
     assert (row.provider_instance_id, row.gce_instance_name) == ("i-1", None)
+
+
+@pytest.mark.asyncio
+async def test_a_bound_launch_with_no_recorded_observer_is_resumed_and_claimed_once(session, comp_bio_user):
+    """Review round 3: a restart between the binding and the readiness handoff never strands the launch."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    reserved = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    node_id = await _starting_row(
+        session, comp_bio_user, {"version": 2, "requests": [], "runner": {"process": "gone"}, "reserved_at": reserved}
+    )
+    await session.execute(
+        text("UPDATE compute_sessions SET gce_instance_name = 'i-1', provider_instance_id = 'i-1' WHERE id = :id"),
+        {"id": node_id},
+    )
+    await session.commit()
+    started = []
+
+    def start(*a, **kw):
+        work_node_lifecycle._OBSERVING.add(kw["node_id"])  # what the real start does before its task runs
+        started.append(kw)
+
+    with patch.object(work_node_lifecycle, "start_readiness", side_effect=start):
+        await asyncio.gather(
+            work_node_lifecycle.advance_launches(MagicMock(), async_session_factory),
+            work_node_lifecycle.advance_launches(MagicMock(), async_session_factory),
+        )
+    assert len(started) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_binding_recorded_without_its_immutable_id_is_completed_from_settlement(session, comp_bio_user):
+    """Review round 3: a GCE insert whose VM could not be read afterwards is bound by name only; the ID is
+    filled from correlated settlement before readiness observes anything."""
+    from datetime import datetime, timezone
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
+    from app.services import work_node_lifecycle
+
+    now = datetime.now(timezone.utc).isoformat()
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "requests": [{"key": "us-central1-b", "state": "created", "zone": "us-central1-b", "sent_at": now}],
+            "runner": {"process": "gone"},
+            "reserved_at": now,
+        },
+    )
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET gce_instance_name = 'bioaf-worknode-x', gce_zone = 'us-central1-b' WHERE id = :id"
+        ),
+        {"id": node_id},
+    )
+    await session.commit()
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(
+        return_value=LaunchOutcome(
+            "created",
+            ManagedInstance(
+                name="bioaf-worknode-x",
+                session_id=str(node_id),
+                zone="us-central1-b",
+                provider_instance_id="77",
+                launch_attempt_id="attempt-1",
+            ),
+        )
+    )
+    started = []
+    with (
+        patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False),
+        patch.object(work_node_lifecycle, "start_readiness", side_effect=lambda *a, **kw: started.append(kw)),
+    ):
+        await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    assert (await _fresh(node_id)).provider_instance_id == "77"
+    assert len(started) == 1 and started[0]["binding"]["provider_instance_id"] == "77"

@@ -126,7 +126,9 @@ async def _apply_placement(
             change=lifecycle.journal_with_readiness(deadline, launch_runner()),
         )
         binding = await lifecycle.recorded_binding(session_factory, node_id, org_id)
-        if binding is None:
+        if binding is None or not binding.get("provider_instance_id"):
+            # No immutable ID yet: the background pass completes the binding from settlement, then resumes
+            # readiness (nothing is observed or contacted on a name alone).
             return
         lifecycle.start_readiness(
             adapter,
@@ -838,6 +840,12 @@ class WorkNodeService:
             unresolved = await WorkNodeService._bind_unrecorded_launch(session, node)
             if unresolved:
                 outcome = work_node_stop.StopResult(unresolved)
+        if node.gce_instance_name and not node.provider_instance_id and not outcome.stop_failure:
+            from app.services.work_node_lifecycle import complete_partial_binding
+
+            if not await complete_partial_binding(get_work_node_adapter(), async_session_factory, node):
+                outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
+            await session.refresh(node)
         if node.gce_instance_name and not outcome.stop_failure:
             try:
                 await session.refresh(node)

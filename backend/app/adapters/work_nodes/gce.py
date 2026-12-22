@@ -419,6 +419,8 @@ class GceVmInstance(VmInstance):
                     name=d["instance_name"],
                     session_id=str(vm_spec.get("session_id")),
                     zone=d["zone"],
+                    # A simulated VM's name is its identity (as on EC2's local mode).
+                    provider_instance_id=d["instance_name"],
                     launch_attempt_id=vm_spec.get("launch_attempt_id"),
                     state="running",
                 ),

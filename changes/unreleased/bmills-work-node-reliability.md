@@ -109,3 +109,6 @@
   unanswered, a VM that is not the recorded answer, two VMs, or an undated GCE failure is unresolved.
 - Never fail an EC2 Work Node launch over to another zone on a refusal the SDK received after retrying the
   same request: an earlier send may have been accepted.
+- Resume readiness of a bound Work Node launch that a restart left without an observer, with one observer per
+  launch; complete a GCE binding recorded without its immutable ID from the launch's own settlement before
+  anything is observed, saved or deleted.

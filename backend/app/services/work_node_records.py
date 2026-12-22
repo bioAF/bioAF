@@ -202,6 +202,24 @@ async def bind_instance(
         return bool(result.rowcount)
 
 
+async def complete_binding(
+    session_factory, *, node_id: int, org_id: int, attempt_id: str, instance_name: str, provider_instance_id: str
+) -> bool:
+    """Fill the immutable ID of a binding recorded without one (its name was recorded, its ID could not be
+    read), only for the same launch attempt and the same name, and only while no ID is recorded."""
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_instance_id = :iid "
+                f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name = :name "
+                "AND provider_instance_id IS NULL"
+            ),
+            {"iid": provider_instance_id, "name": instance_name, "id": node_id, "org": org_id, "attempt": attempt_id},
+        )
+        await db.commit()
+        return bool(result.rowcount)
+
+
 async def transition(
     session_factory,
     *,

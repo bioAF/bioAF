@@ -350,8 +350,11 @@ def start_readiness(
     allocation: dict | None,
     expected_image: str | None = None,
 ):
-    """Run ``observe_readiness`` as owned background work (the request returns at once)."""
+    """Run ``observe_readiness`` as owned background work (the request returns at once). The observer is
+    registered here, before the task runs, so no other pass in this process starts a second one meanwhile."""
     from app import runtime
+
+    _OBSERVING.add(node_id)
 
     return runtime.spawn(
         observe_readiness(
@@ -507,21 +510,47 @@ def expected_image_of(journal) -> str | None:
 async def _resume_readiness(adapter, session_factory, node, journal) -> None:
     from app.platform.work_node_inventory import binding_of
 
-    if runner_may_still_run(journal.readiness_runner, active_here=node.id in _OBSERVING):
+    if node.id in _OBSERVING:
         return
-    deadline = readiness_deadline_of(journal) or readiness_deadline_from(node.created_at or _now())
+    if not node.provider_instance_id:
+        # Bound by name only (the ID could not be read after the insert): completed from settlement first.
+        if not await complete_partial_binding(adapter, session_factory, node):
+            return
+        refreshed = await recorded_binding(session_factory, node.id, node.organization_id)
+        if refreshed is None or not refreshed.get("provider_instance_id"):
+            return
+        node.provider_instance_id = refreshed["provider_instance_id"]
+    # No recorded observer (a restart between the binding's commit and the readiness handoff) is no
+    # observer at all: the launch is resumed, never left waiting on nobody.
+    if journal.readiness_runner is not None and runner_may_still_run(journal.readiness_runner, active_here=False):
+        return
+    deadline = readiness_deadline_of(journal) or readiness_deadline_from(
+        _request_start(journal, node.created_at) or node.created_at or _now()
+    )
     from app.services.work_node_service import launch_runner
+
+    seen = journal.readiness_runner
+
+    def claim(j):
+        # Compare-and-set: only the observer read above is replaced; a competing claimant that got there
+        # first keeps it.
+        return replace(j, readiness_runner=launch_runner()) if j.readiness_runner == seen else None
 
     claimed = await records.update_journal(
         session_factory,
         node_id=node.id,
         org_id=node.organization_id,
         attempt_id=node.launch_attempt_id,
-        change=lambda j: replace(j, readiness_runner=launch_runner()),
+        change=claim,
     )
-    if claimed is None:
-        return
-    username = await _ssh_username(session_factory, node.user_id)
+    if claimed is None or node.id in _OBSERVING:
+        return  # another claimant (or this process's own observer, registered right after its claim) has it
+    _OBSERVING.add(node.id)
+    try:
+        username = await _ssh_username(session_factory, node.user_id)
+    except BaseException:
+        _OBSERVING.discard(node.id)  # nothing was started: the next pass may claim it again
+        raise
     logger.info("Resuming readiness of work node %s until %s", node.id, deadline.isoformat())
     start_readiness(
         adapter,
@@ -603,6 +632,27 @@ async def settled_outcome(adapter, node):
     except Exception:
         logger.exception("Settling the launch of work node %s raised", node.id)
         return LaunchOutcome("unknown")
+
+
+async def complete_partial_binding(adapter, session_factory, node) -> bool:
+    """Complete a binding recorded without its immutable ID from this launch's correlated settlement (the
+    same name, this attempt's labels). True when the row now has an ID; nothing is acted on before that."""
+    if node.provider_instance_id or not node.gce_instance_name:
+        return bool(node.provider_instance_id)
+    outcome = await settled_outcome(adapter, node)
+    instance = outcome.instance if outcome.state == "created" else None
+    if instance is None or instance.name != node.gce_instance_name or not instance.provider_instance_id:
+        return False
+    if instance.launch_attempt_id not in (None, node.launch_attempt_id):
+        return False
+    return await records.complete_binding(
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        instance_name=instance.name,
+        provider_instance_id=str(instance.provider_instance_id),
+    )
 
 
 async def settle_unbound(adapter, session_factory, node) -> str:

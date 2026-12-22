@@ -943,6 +943,7 @@ def _node(user: User, tag: str, **extra) -> ComputeSession:
         status="running",
         access_url=f"ssh://10.0.0.{user.id}:22",
         gce_instance_name=f"{tag}-instance",
+        provider_instance_id=f"{tag}-id",
         gce_zone="us-central1-a",
         gce_project_id="test-project",
         # Durable trust: a Stop saves with these (a node without them cannot be saved, step 11).
