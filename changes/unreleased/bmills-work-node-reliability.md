@@ -114,3 +114,5 @@
   anything is observed, saved or deleted.
 - Count an expired Stop attempt exactly once, together with marking it settled, and recheck the background
   retry bound when the Stop runs, so background work never starts a fourth attempt.
+- Prove files in ranges from the next attempt on when their whole-file digests did not finish, and halve a
+  range that did not finish, so a slow node's large files still make progress across attempts.

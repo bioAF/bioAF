@@ -746,3 +746,70 @@ async def test_a_copy_whose_timeout_cannot_fit_in_the_attempt_is_never_started(r
         work_node_stop._PHASE_DEADLINE.reset(token)
     assert not result.ok and "not enough time" in (result.detail or "")
     assert not ops.log  # nothing reserved, nothing sent
+
+
+@pytest.mark.asyncio
+async def test_a_whole_file_digest_that_does_not_finish_moves_the_files_to_ranges_and_the_retry_resumes(recovering):
+    """Review round 3: the fallback is recorded before the attempt ends; the retry never re-copies."""
+    _write(recovering.root, "a.bin", os.urandom(3000))
+    ops, log = _operations(recovering)
+
+    async def recover(previous):
+        return await work_node_stop.save_with_recovery(
+            adapter=_Adapter(recovering),
+            address="10.0.0.5",
+            sync_private_key="sync-private",
+            host_public_key="ssh-ed25519 AAAAhost",
+            storage=recovering.store,
+            operations=ops,
+            previous=previous,
+            root=str(recovering.root),
+            python=sys.executable,
+        )
+
+    with patch.object(work_node_stop, "digest_command", return_value="exit 7"):
+        first = await recover({})
+    assert not first.ok and "ranges" in first.checks["a.bin"]
+    ops.usual_allowed = False
+    with patch.object(work_node_stop, "RANGE_BYTES", 1024):
+        second = await recover(first.checks)
+    assert second.ok, second.detail
+    assert second.files[0].method == "sha256_ranges"
+    assert len([o for o in log[-1] if o.get("kind") == "dir"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_range_that_does_not_finish_is_subdivided_for_the_next_attempt(node):
+    from app.adapters.work_nodes.node_ssh import NodeSyncError
+
+    _write(node.root, "big.bin", os.urandom(4096))
+    real = work_node_stop.run_node_command
+    calls = {"n": 0}
+
+    async def slow_first_range(address, *, command, **kw):
+        if "sha256" in command and " 0 2048" in command:  # the first range command
+            calls["n"] += 1
+            raise NodeSyncError("timed out")
+        return await real(address, command=command, **kw)
+
+    with (
+        patch.object(work_node_stop, "RANGE_BYTES", 2048),
+        patch.object(work_node_stop, "MIN_RANGE_BYTES", 512),
+        patch.object(work_node_stop, "run_node_command", side_effect=slow_first_range),
+    ):
+        first = await _save(node)
+        assert not first.ok and first.checks["big.bin"]["range_bytes"] == 1024
+        second = await work_node_stop.save_and_verify(
+            sync_command=None,
+            address="10.0.0.5",
+            sync_private_key="sync-private",
+            host_public_key="ssh-ed25519 AAAAhost",
+            storage=node.store,
+            prefix_uri=PREFIX,
+            previous=first.checks,
+            root=str(node.root),
+            python=sys.executable,
+        )
+    assert second.ok, second.detail
+    assert [r[1] for r in second.checks["big.bin"]["ranges"]] == [1024] * 4
+    assert calls["n"] == 1

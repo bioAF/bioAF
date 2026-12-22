@@ -42,6 +42,8 @@ OUTPUTS = "/outputs"
 # Files whose bytes must be streamed back and are larger than this are proved in ranges of this size, so a
 # single large file makes progress across attempts.
 RANGE_BYTES = 64 * 1024 * 1024
+# The smallest range a repeatedly slow range proof is subdivided to.
+MIN_RANGE_BYTES = 1024 * 1024
 # One attempt: 45 minutes to resolve the target, sync, verify and commit the save, 5 more to release.
 SAVE_BUDGET = timedelta(minutes=45)
 ATTEMPT_BUDGET = timedelta(minutes=50)
@@ -378,11 +380,31 @@ async def save_and_verify(
         source_md5: dict[str, str] = {}
         if whole:
             stdin = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in whole)
-            status, out = await run_node_command(
-                address, command=digest_command(root, python), stdin=stdin, timeout=_bounded(COMMAND_TIMEOUT), **keys
-            )
+            try:
+                status, out = await run_node_command(
+                    address,
+                    command=digest_command(root, python),
+                    stdin=stdin,
+                    timeout=_bounded(COMMAND_TIMEOUT),
+                    **keys,
+                )
+            except (NodeSyncError, TimeoutError):
+                status, out = -1, b""
             if status != 0:
-                return SaveResult(False, STOP_SAVE_FAILED, detail=f"digest exited {status}", checks=checks)
+                # The whole-file digests did not finish: each of these files is proved in ranges from now on,
+                # recorded before returning, so the next attempt makes progress instead of repeating this.
+                for path in whole:
+                    checks[path] = {
+                        "ident": next(x.ident for x in sources if x.path == path),
+                        "size": identities[path].size_bytes,
+                        "uri": identities[path].uri,
+                        "version": identities[path].version,
+                        "ranges": [],
+                    }
+                await progress.save(checks, force=True)
+                return SaveResult(
+                    False, STOP_SAVE_FAILED, detail="the whole-file digests did not finish", checks=checks
+                )
             source_md5 = parse_digests(out)
         current = None
         try:
@@ -509,6 +531,7 @@ async def _prove_ranges(
             ranges, expected_next = [], 0
             break
         expected_next = r[0] + r[1]
+    step = int(check.get("range_bytes") or RANGE_BYTES)
     check = {
         "ident": source.ident,
         "size": source.size,
@@ -516,16 +539,25 @@ async def _prove_ranges(
         "version": identity.version,
         "ranges": ranges,
         "method": "sha256_ranges",
+        "range_bytes": step,
     }
     offset = expected_next
     while offset < source.size:
-        length = min(RANGE_BYTES, source.size - offset)
-        status, out = await run_node_command(
-            address,
-            command=range_digest_command(source.path, source.ident, offset, length, root, python),
-            timeout=_bounded(COMMAND_TIMEOUT),
-            **keys,
-        )
+        length = min(step, source.size - offset)
+        try:
+            status, out = await run_node_command(
+                address,
+                command=range_digest_command(source.path, source.ident, offset, length, root, python),
+                timeout=_bounded(COMMAND_TIMEOUT),
+                **keys,
+            )
+        except NodeSyncError:
+            # This range did not finish in one command: later ranges are half the size (never below
+            # MIN_RANGE_BYTES), recorded before the attempt ends, so a slow node still makes progress.
+            check["range_bytes"] = max(MIN_RANGE_BYTES, step // 2)
+            checks[source.path] = check
+            await progress.save(checks, force=True)
+            raise TimeoutError("range digest did not finish") from None
         if status != 0:
             return None
         stored = await storage.range_sha256(identity, offset, length)
