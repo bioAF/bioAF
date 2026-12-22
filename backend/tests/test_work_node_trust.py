@@ -613,7 +613,7 @@ async def test_a_taken_over_stop_resumes_the_same_attempt_with_its_original_dead
     assert save["progress"].save_deadline == started + work_node_stop.SAVE_BUDGET
     row = await _row(session, durable_node.id)
     assert row.status == "stopped" and row.stop_attempts == 0
-    assert row.provider_metadata["stop"]["attempt"]["id"] == "A1"
+    assert (row.provider_metadata or {})["stop"]["attempt"]["id"] == "A1"
 
 
 @pytest.mark.asyncio
@@ -631,7 +631,7 @@ async def test_an_expired_attempt_is_not_resumed_and_a_new_attempt_gets_fresh_ti
     (save,) = adapter.saves
     assert save["progress"].save_deadline >= before + work_node_stop.SAVE_BUDGET - timedelta(seconds=5)
     row = await _row(session, durable_node.id)
-    assert row.provider_metadata["stop"]["attempt"]["id"] != "OLD"
+    assert (row.provider_metadata or {})["stop"]["attempt"]["id"] != "OLD"
 
 
 @pytest.mark.asyncio
@@ -640,7 +640,7 @@ async def test_a_failed_attempt_is_counted_once_and_finished(client, session, co
     await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     row = await _row(session, durable_node.id)
     assert row.stop_attempts == 1
-    assert row.provider_metadata["stop"]["attempt"]["finished"] is True
+    assert (row.provider_metadata or {})["stop"]["attempt"]["finished"] is True
 
 
 @pytest.mark.asyncio

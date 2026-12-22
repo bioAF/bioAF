@@ -6,6 +6,7 @@ each later stage removes the marker when its fix lands.
 """
 
 import asyncio
+from typing import Any
 import contextlib
 import threading
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -355,10 +356,10 @@ async def test_a_proven_save_is_committed_before_deletion_and_registered_from_it
             status = await _stop(comp_bio_user, node.id)
     row = await _fresh(node.id)
     assert status == "stopped" and seen.get("terminated")
-    save = row.provider_metadata["stop"]["save"]
+    save = (row.provider_metadata or {})["stop"]["save"]
     assert sorted(f["path"] for f in save["files"]) == ["a/counts.csv", "b/counts.csv", "empty.txt"]
     assert save["count"] == 3 and save["bytes"] == 8 + 5
-    assert row.provider_metadata["file_work"]["state"] == "done"
+    assert (row.provider_metadata or {})["file_work"]["state"] == "done"
     from app.database import async_session_factory
 
     async with async_session_factory() as db:
@@ -392,8 +393,8 @@ async def test_journal_writes_merge_with_the_current_row_and_never_replace_a_new
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
         node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
     row = await _fresh(node_id)
-    assert row.provider_metadata["ssh_policy_status"] == "applied"
-    assert [(r["key"], r["state"]) for r in row.provider_metadata["launch_journal"]["requests"]] == [
+    assert (row.provider_metadata or {})["ssh_policy_status"] == "applied"
+    assert [(r["key"], r["state"]) for r in (row.provider_metadata or {})["launch_journal"]["requests"]] == [
         ("us-central1-b", "created")
     ]
 
@@ -492,7 +493,9 @@ async def _cloud(session, cloud: str, fake):
 
 async def _journal(node_id):
     row = await _fresh(node_id)
-    return [(r["key"], r["state"], r.get("reason")) for r in row.provider_metadata["launch_journal"]["requests"]]
+    return [
+        (r["key"], r["state"], r.get("reason")) for r in (row.provider_metadata or {})["launch_journal"]["requests"]
+    ]
 
 
 @pytest.mark.asyncio
@@ -570,7 +573,7 @@ async def test_capacity_exhausted_in_every_zone_is_the_existing_capacity_failure
 async def test_the_binding_is_committed_before_readiness_and_readiness_publishes_running_once(
     session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
 ):
-    fake = FakeEc2() if cloud == "aws" else FakeGce()
+    fake: Any = FakeEc2() if cloud == "aws" else FakeGce()
     async with _cloud(session, cloud, fake):
         node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
         bound = await _fresh(node_id)
@@ -636,7 +639,7 @@ async def test_an_unanswered_launch_fails_after_its_window_keeps_its_keys_and_a_
             await _tick()
             failed = await _fresh(node_id)
             assert (failed.status, failed.failure_reason) == ("failed", "unknown")
-            assert "charges" in failed.failure_message
+            assert failed.failure_message and "charges" in failed.failure_message
             assert failed.sync_private_key and failed.gce_instance_name is None
             ec2.hidden.clear()
             ec2.boot(iid)
@@ -700,7 +703,7 @@ async def test_discovery_is_bounded_one_round_a_minute_and_ends_at_the_cutoff(
             now[0] = start + timedelta(hours=2)
             await _tick()
             assert reads() == total
-    journal = (await _fresh(node_id)).provider_metadata["launch_journal"]
+    journal = ((await _fresh(node_id)).provider_metadata or {})["launch_journal"]
     assert journal["discovery"]["ended"]
     assert 1 <= journal["discovery"]["rounds"] <= 60
 
@@ -801,12 +804,15 @@ async def test_a_save_recovered_on_fresh_prefixes_is_published_never_registered_
             status = await _stop(comp_bio_user, node.id)
         row = await _fresh(node.id)
         assert status == "stopped", row.provider_metadata.get("stop")
-        assert row.provider_metadata["file_work"]["state"] == "done"
+        assert (row.provider_metadata or {})["file_work"]["state"] == "done"
         from app.database import async_session_factory
 
         async with async_session_factory() as db:
             uris = sorted(
-                (await db.execute(select(File.storage_uri).where(File.source_notebook_session_id == node.id)))
+                uri or ""
+                for uri in (
+                    await db.execute(select(File.storage_uri).where(File.source_notebook_session_id == node.id))
+                )
                 .scalars()
                 .all()
             )
@@ -827,13 +833,14 @@ async def test_a_vm_booted_from_another_image_is_never_made_available(
     async with _cloud(session, "aws", ec2):
         node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
         bound = await _fresh(node_id)
+        assert bound.gce_instance_name
         ec2.instances[bound.gce_instance_name]["ImageId"] = "ami-0substituted"
         ec2.boot(bound.gce_instance_name, "34.0.0.9")
         for task in await _readiness_tasks():
             await asyncio.wait_for(task, 5)
     row = await _fresh(node_id)
     assert (row.status, row.access_url) == ("failed", None)
-    assert "does not match" in row.failure_message
+    assert row.failure_message and "does not match" in row.failure_message
 
 
 def test_the_ec2_client_bounds_its_calls_and_retries():

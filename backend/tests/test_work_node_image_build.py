@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import tarfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -58,7 +59,7 @@ class Cloud:
     # What a submission's reply does: "ok", "lost" (the build starts, the reply never arrives) or
     # "refused" (the provider answers that it started nothing). ``on_submit`` runs before it answers.
     reply: str = "ok"
-    on_submit: object = None
+    on_submit: Callable[[], object] | None = None
 
     def storage(self):
         from app.adapters.models import ObjectIdentity
@@ -326,9 +327,9 @@ async def test_only_a_verified_owned_image_of_the_current_attempt_makes_the_vers
     await _poll(session, cloud)
     await session.refresh(version)
     assert version.status == "ready"
-    assert version.vm_image["image_id"] == ("ami-0aaa" if cloud.name == "aws" else "777")
-    assert version.vm_image["image_name"] == submission.image_name
-    assert version.vm_image["build_id"] == build_id
+    assert (version.vm_image or {})["image_id"] == ("ami-0aaa" if cloud.name == "aws" else "777")
+    assert (version.vm_image or {})["image_name"] == submission.image_name
+    assert (version.vm_image or {})["build_id"] == build_id
 
 
 @pytest.mark.asyncio
@@ -437,7 +438,7 @@ async def test_a_lost_submission_reply_is_reconciled_from_the_image_it_produces(
     with pytest.raises(Exception):
         await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
     row = await _version(version.id)
-    assert (row.status, row.vm_image["state"]) == ("building", "submitting")
+    assert (row.status, (row.vm_image or {})["state"]) == ("building", "submitting")
 
     await _poll(session, cloud)  # no image yet: still waiting, never released as unpollable
     assert (await _version(version.id)).status == "building"
@@ -447,7 +448,7 @@ async def test_a_lost_submission_reply_is_reconciled_from_the_image_it_produces(
     await session.commit()
     row = await _version(version.id)
     assert row.status == "ready"
-    assert row.vm_image["state"] == "verified" and row.vm_image["image_id"] in ("ami-0abc", "77")
+    assert (row.vm_image or {})["state"] == "verified" and (row.vm_image or {})["image_id"] in ("ami-0abc", "77")
 
 
 @pytest.mark.asyncio
@@ -473,7 +474,7 @@ async def test_a_lost_submission_with_no_image_by_its_window_fails(session, admi
     await _poll(session, cloud)
     await session.commit()
     row = await _version(version.id)
-    assert row.status == "failed" and row.vm_image["reason"] == "submission_unconfirmed"
+    assert row.status == "failed" and (row.vm_image or {})["reason"] == "submission_unconfirmed"
 
 
 @pytest.mark.asyncio
@@ -484,4 +485,4 @@ async def test_a_refused_submission_fails_the_version_at_once(session, admin_use
     with pytest.raises(Exception):
         await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
     row = await _version(version.id)
-    assert row.status == "failed" and row.vm_image["reason"] == "submission_refused"
+    assert row.status == "failed" and (row.vm_image or {})["reason"] == "submission_refused"

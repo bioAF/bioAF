@@ -120,6 +120,7 @@ async def test_ec2_launch_requires_image_uri():
 @pytest.mark.asyncio
 async def test_inspect_image_reports_every_owned_namesake_and_reads_a_pinned_image_by_id():
     p = _aws_provider()
+    assert p._aws_config is not None
     p._aws_config["aws_account_id"] = "123456789012"
     ec2 = MagicMock()
     ec2.describe_images.return_value = {
@@ -333,6 +334,7 @@ async def test_ec2_launch_tags_the_instance_volume_and_interface_as_this_install
     """The narrowed app policy (plan 04B) lets RunInstances create only resources tagged with this
     installation, and later changes (terminate) need the same tag."""
     p = _aws_provider()
+    assert p._aws_config is not None
     assert p._aws_config is not None
     p._aws_config["aws_account_id"] = "123456789012"
     ec2 = MagicMock()

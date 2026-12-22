@@ -10,6 +10,8 @@ Every call is recorded in ``calls`` as ``(operation, kwargs)``.
 
 from __future__ import annotations
 
+import builtins
+
 import itertools
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -361,7 +363,7 @@ class FakeGce:
             rows.append(row)
         return iter(rows)
 
-    def inserts(self) -> list[dict]:
+    def inserts(self) -> "builtins.list[dict]":
         return [kw for op, kw in self.calls if op == "insert"]
 
 

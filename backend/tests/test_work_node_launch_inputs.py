@@ -325,8 +325,10 @@ async def test_gce_inspect_image_reports_a_publicly_shared_image_as_not_private(
         patch("google.cloud.compute_v1.ImagesClient", return_value=images),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
     ):
-        (found,) = await provider.inspect_image({"image_uri": "projects/proj/global/images/bioaf-worknode-a"})
-    assert found.private is False
+        found = await provider.inspect_image({"image_uri": "projects/proj/global/images/bioaf-worknode-a"})
+    assert found is not None
+    (facts,) = found
+    assert facts.private is False
 
 
 @pytest.mark.asyncio

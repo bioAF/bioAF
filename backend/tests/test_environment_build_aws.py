@@ -327,8 +327,8 @@ async def test_build_version_work_node_on_aws_submits_codebuild_packer(session, 
     assert version.status == "building"
     assert version.build_id == "bioaf-image-build:ami-run-1"
     assert version.image_uri == env_vars["PKR_VAR_image_name"]
-    assert version.vm_image["image_name"] == env_vars["PKR_VAR_image_name"]
-    assert version.vm_image["state"] == "submitted"
+    assert (version.vm_image or {})["image_name"] == env_vars["PKR_VAR_image_name"]
+    assert (version.vm_image or {})["state"] == "submitted"
 
 
 @pytest.mark.asyncio

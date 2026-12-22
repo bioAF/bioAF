@@ -19,6 +19,7 @@ import gzip
 import hashlib
 import json
 import sys
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -101,7 +102,7 @@ async def _build(session, builds: BuildCloud, user, env, version, image_id: str)
     finally:
         patch.stopall()
     await session.refresh(version)
-    assert version.status == "ready" and version.vm_image["image_id"] == image_id
+    assert version.status == "ready" and (version.vm_image or {})["image_id"] == image_id
 
 
 NODE_ADDRESS = "34.0.0.9"
@@ -167,7 +168,7 @@ async def test_one_work_node_from_build_to_registered_outputs(
         )
         await session.commit()
         await _build(session, builds, comp_bio_user, env, rebuilt, rebuilt_image)
-        rebuilt_name = rebuilt.vm_image["image_name"]
+        rebuilt_name = (rebuilt.vm_image or {})["image_name"]
 
         # -- A registered input in the working store --------------------------------------------------
         scheme = "s3" if cloud == "aws" else "gs"
@@ -192,6 +193,7 @@ async def test_one_work_node_from_build_to_registered_outputs(
         await session.commit()
 
         # -- The cloud and the node ------------------------------------------------------------------
+        fake: Any
         if cloud == "aws":
             fake = FakeEc2()
             fake.images.append(
@@ -345,9 +347,9 @@ async def test_one_work_node_from_build_to_registered_outputs(
             node = await db.get(ComputeSession, node_id)
             files = (await db.execute(select(File).where(File.source_notebook_session_id == node_id))).scalars().all()
         assert node.sync_private_key is None and node.stopped_at is not None
-        save = node.provider_metadata["stop"]["save"]
+        save = (node.provider_metadata or {})["stop"]["save"]
         assert sorted(f["path"] for f in save["files"]) == sorted(outputs)
-        assert node.provider_metadata["file_work"]["state"] == "done"
+        assert (node.provider_metadata or {})["file_work"]["state"] == "done"
         with patch.object(store, "_local_fs", lambda: fs):
             registered = {f.storage_uri.split("/outputs/", 1)[-1]: f for f in files}
             assert sorted(registered) == sorted(outputs)
