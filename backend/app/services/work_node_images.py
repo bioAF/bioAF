@@ -10,11 +10,13 @@ supplied. Provider facts come from the Image Build BAL (``inspect_vm_image``).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.platform.vm_image_policy import Verdict, VmImageFacts, judge
 
 EVIDENCE_VERSION = 1
+# Recorded (and committed) before the build is sent; the build's ID is not known yet.
+SUBMITTING = "submitting"
 SUBMITTED = "submitted"
 VERIFIED = "verified"
 REJECTED = "rejected"
@@ -26,14 +28,19 @@ PROVIDERS = {"aws": "ec2", "gcp": "gce"}
 __all__ = ["Verdict", "VmImageFacts", "judge", "launch_image", "resolve_launch_image", "vm_image_submission"]
 
 
+# How long a submission whose reply was lost may still produce its image: the build's own timeout (one
+# hour) plus time for it to be queued. Past it, no build of this attempt can still finish.
+SUBMISSION_WINDOW = timedelta(minutes=90)
+
+
 def vm_image_submission(
-    cloud: str, *, attempt_id: str, image_name: str, build_id: str, location: str, region: str
+    cloud: str, *, attempt_id: str, image_name: str, build_id: str | None, location: str, region: str
 ) -> dict:
-    """The ``vm_image`` record of a just-submitted build."""
+    """The ``vm_image`` record of a build: ``submitting`` until its ID is known, then ``submitted``."""
     return {
         "version": EVIDENCE_VERSION,
         "provider": PROVIDERS.get(cloud, cloud),
-        "state": SUBMITTED,
+        "state": SUBMITTED if build_id else SUBMITTING,
         "attempt_id": attempt_id,
         "image_name": image_name,
         "build_id": build_id,

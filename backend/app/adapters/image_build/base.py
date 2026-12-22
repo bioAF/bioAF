@@ -23,6 +23,12 @@ from typing import Any
 
 from app.platform.vm_image_policy import VmImageFacts
 
+
+class ImageBuildRefused(Exception):
+    """The builder answered that it started nothing (a client error it will not retry). Any other failure
+    of a submission (a timeout, a lost reply, a server error) leaves its outcome unknown."""
+
+
 # Neutral build-status contract. Cloud Build returns these verbatim; other
 # backends map their native statuses onto this set. UNKNOWN is the off-contract
 # fallback a provider returns when it cannot read the status.

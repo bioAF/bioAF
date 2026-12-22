@@ -208,7 +208,18 @@ class GcpCloudBuildProvider(ImageBuildProvider):
             build_body["serviceAccount"] = f"projects/{project_id}/serviceAccounts/{build_sa}"
             build_body["options"]["defaultLogsBucketBehavior"] = "REGIONAL_USER_OWNED_BUCKET"
 
-        result = authorized_request(credentials, "POST", f"{_CLOUD_BUILD_API}/projects/{project_id}/builds", build_body)
+        import urllib.error
+
+        from app.adapters.image_build.base import ImageBuildRefused
+
+        try:
+            result = authorized_request(
+                credentials, "POST", f"{_CLOUD_BUILD_API}/projects/{project_id}/builds", build_body
+            )
+        except urllib.error.HTTPError as exc:
+            if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                raise ImageBuildRefused(f"Cloud Build refused the build ({exc.code})") from exc
+            raise
         build_id = result.get("metadata", {}).get("build", {}).get("id", "")
         logger.info(
             "Submitted Cloud Build Packer build %s for image %s (zone %s)", build_id, image_name, packer_vars["zone"]

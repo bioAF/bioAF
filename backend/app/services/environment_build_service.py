@@ -8,6 +8,7 @@ Uses Cloud Build REST APIs with google-auth credentials.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import io
 import logging
 import tarfile
@@ -756,6 +757,66 @@ async def _release_unpollable(session: AsyncSession, version: EnvironmentVersion
     return True
 
 
+async def _reconcile_submission(session: AsyncSession, version: EnvironmentVersion) -> bool:
+    """Settle a submission whose reply was lost (``vm_image`` ``submitting``, no build ID). True when changed.
+
+    Its image name belongs to this attempt alone, so a verified, owned image under it is this build's:
+    the version is ready. No image yet: still waiting while a build of the attempt could still finish
+    (``SUBMISSION_WINDOW``), failed after. An unusable image fails it as a finished build's would.
+    """
+    from app.platform.work_node_journal import parse_time
+    from app.services import work_node_images as images
+
+    submission = dict(version.vm_image or {})
+    platform = await resolve_image_platform(session)
+    credentials = await resolve_image_credentials(session, platform)
+    found = await asyncio.to_thread(
+        get_image_build_provider().inspect_vm_image, credentials, platform.config, submission["image_name"]
+    )
+    verdict = images.judge(found)
+    if not await _still_current(session, version, None):  # type: ignore[arg-type]
+        return False
+    if (version.vm_image or {}).get("attempt_id") != submission.get("attempt_id"):
+        return False
+    submitted = parse_time(submission.get("submitted_at"))
+    expired = submitted is None or datetime.now(timezone.utc) >= submitted + images.SUBMISSION_WINDOW
+    if verdict.outcome == "verified" and verdict.facts is not None:
+        version.vm_image = images.verified_record(submission, verdict.facts)
+        version.status = "ready"
+        await log_action(
+            session,
+            user_id=None,
+            entity_type="environment_version",
+            entity_id=version.id,
+            action="build_succeeded",
+            details={
+                "build_id": None,
+                "version_number": version.version_number,
+                "image_id": verdict.facts.image_id,
+                "image_name": submission["image_name"],
+            },
+        )
+        return True
+    if verdict.outcome == "rejected" and verdict.reason != "image_missing":
+        reason = verdict.reason or "image_unverifiable"
+    elif expired:
+        reason = "submission_unconfirmed"
+    else:
+        return False
+    version.vm_image = images.rejected_record(submission, reason)
+    version.status = "failed"
+    logger.error("Work Node image build for version %d failed (%s)", version.id, reason)
+    await log_action(
+        session,
+        user_id=None,
+        entity_type="environment_version",
+        entity_id=version.id,
+        action="build_failed",
+        details={"build_id": None, "version_number": version.version_number, "reason": reason},
+    )
+    return True
+
+
 async def _settle_vm_image(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> bool:
     """Apply a successful Work Node build's image verification. True when the row changed.
 
@@ -1054,9 +1115,27 @@ class EnvironmentBuildService:
             build_sa = platform.build_sa or getattr(credentials, "service_account_email", None)
             image_uri = _gce_image_uri(platform.config["project_id"], image_name)
 
-        # Logged before submitting: if the reply is lost the build may still run. The archive above is the
-        # durable record of this attempt; its image name is derived from the attempt and is never promoted
-        # by a later submission.
+        # The attempt is recorded and committed before the build is sent: if the reply is lost the build may
+        # still run, and the poller reconciles it from the image its attempt alone can produce (its name).
+        from app.adapters.image_build.base import ImageBuildRefused
+        from app.services import work_node_images as images
+
+        location = platform.config.get("project_id") or platform.config.get("account_id") or ""
+        reserved = vm_image_submission(
+            platform.cloud_provider,
+            attempt_id=attempt.attempt_id,
+            image_name=image_name,
+            build_id=None,
+            location=location,
+            region=platform.config.get("region") or "",
+        )
+        version.status = "building"
+        # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
+        version.notebook_capability = None
+        version.build_id = None
+        version.image_uri = image_uri
+        version.vm_image = reserved
+        await session.commit()
         logger.info(
             "Submitting Work Node image build for environment version %d attempt %s from %s as %s",
             version.id,
@@ -1064,32 +1143,33 @@ class EnvironmentBuildService:
             context_uri,
             image_name,
         )
-        build_id = await asyncio.to_thread(
-            get_image_build_provider().submit_vm_image_build,
-            credentials,
-            platform.config,
-            context_object_uri=context_uri,
-            image_name=image_name,
-            build_vars=build_vars,
-            timeout="3600s",
-            build_sa=build_sa,
-            idempotency_key=attempt.attempt_id,
-        )
+        try:
+            build_id = await asyncio.to_thread(
+                get_image_build_provider().submit_vm_image_build,
+                credentials,
+                platform.config,
+                context_object_uri=context_uri,
+                image_name=image_name,
+                build_vars=build_vars,
+                timeout="3600s",
+                build_sa=build_sa,
+                idempotency_key=attempt.attempt_id,
+            )
+            _require_build_id(build_id, version)
+        except ImageBuildRefused:
+            # Nothing started: the version can be built again at once.
+            version.status = "failed"
+            version.vm_image = images.rejected_record(reserved, "submission_refused")
+            await session.commit()
+            raise
+        except Exception:
+            # The outcome is unknown: the reserved attempt stays for the poller to reconcile.
+            logger.warning("Work Node image build for version %d: submission outcome unknown", version.id)
+            await session.commit()
+            raise
 
-        _require_build_id(build_id, version)
-        version.status = "building"
-        # A new build proves (or not) again; nothing is claimed while it runs (plan 03.5B).
-        version.notebook_capability = None
         version.build_id = build_id
-        version.image_uri = image_uri
-        version.vm_image = vm_image_submission(
-            platform.cloud_provider,
-            attempt_id=attempt.attempt_id,
-            image_name=image_name,
-            build_id=build_id,
-            location=platform.config.get("project_id") or platform.config.get("account_id") or "",
-            region=platform.config.get("region") or "",
-        )
+        version.vm_image = {**reserved, "state": images.SUBMITTED, "build_id": build_id}
         await session.flush()
 
         await log_action(
@@ -1137,6 +1217,13 @@ class EnvironmentBuildService:
         for version in building_versions:
             build_id = version.build_id
             if not build_id:
+                if (version.vm_image or {}).get("state") == "submitting":
+                    # A submission whose reply was lost: settled from the image only its attempt can produce.
+                    if await _reconcile_submission(session, version):
+                        changed += 1
+                        if version.status == "ready":
+                            completed_versions.append(version)
+                    continue
                 # Building with no build to poll (recorded before submissions required an ID): it can
                 # never finish, and while it is building it cannot be retried. Release it as failed.
                 if await _release_unpollable(session, version):

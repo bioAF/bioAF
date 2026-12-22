@@ -55,6 +55,10 @@ class Cloud:
     # What the provider reports for each image name: a dict describing the image, or absent.
     images: dict[str, list[dict]] = field(default_factory=dict)
     status: dict[str, str] = field(default_factory=dict)
+    # What a submission's reply does: "ok", "lost" (the build starts, the reply never arrives) or
+    # "refused" (the provider answers that it started nothing). ``on_submit`` runs before it answers.
+    reply: str = "ok"
+    on_submit: object = None
 
     def storage(self):
         from app.adapters.models import ObjectIdentity
@@ -90,10 +94,21 @@ class Cloud:
             codebuild, ec2 = MagicMock(), MagicMock()
 
             def start_build(**kwargs):
+                from botocore.exceptions import ClientError, ReadTimeoutError
+
+                if self.on_submit:
+                    self.on_submit()
+                if self.reply == "refused":
+                    raise ClientError(
+                        {"Error": {"Code": "InvalidInputException"}, "ResponseMetadata": {"HTTPStatusCode": 400}},
+                        "StartBuild",
+                    )
                 env = {e["name"]: e["value"] for e in kwargs["environmentVariablesOverride"]}
                 self.submissions.append(
                     VmSubmission(env["CONTEXT_URI"], env["PKR_VAR_image_name"], kwargs.get("idempotencyToken"))
                 )
+                if self.reply == "lost":
+                    raise ReadTimeoutError(endpoint_url="https://codebuild")
                 return {"build": {"id": f"bioaf-image-build:run-{len(self.submissions)}"}}
 
             def batch_get_builds(ids):
@@ -117,10 +132,18 @@ class Cloud:
 
         def authorized_request(credentials, method, url, body=None):
             if method == "POST" and url.endswith("/builds"):
+                import urllib.error
+
+                if self.on_submit:
+                    self.on_submit()
+                if self.reply == "refused":
+                    raise urllib.error.HTTPError(url, 400, "Bad Request", hdrs=None, fp=None)
                 source = body["source"]["storageSource"]
                 args = body["steps"][-1]["args"]
                 name = next(a.split("=", 2)[2] for a in args if a.startswith("-var=image_name="))
                 self.submissions.append(VmSubmission(f"gs://{source['bucket']}/{source['object']}", name))
+                if self.reply == "lost":
+                    raise TimeoutError("the reply never arrived")
                 return {"metadata": {"build": {"id": f"gcp-build-{len(self.submissions)}"}}}
             if method == "GET" and "/builds/" in url:
                 build_id = url.rsplit("/", 1)[-1]
@@ -373,3 +396,92 @@ def test_image_names_are_distinct_per_attempt_and_valid_on_both_clouds():
     assert a != b
     for name in (a, b, vm_image_name("x", 1, 1, "a" * 32)):
         assert re.fullmatch(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?", name), name
+
+
+# -- The submission is recorded before it is sent, and its lost reply is reconciled -------------------
+
+
+async def _version(version_id: int) -> EnvironmentVersion:
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        return (await db.execute(select(EnvironmentVersion).where(EnvironmentVersion.id == version_id))).scalar_one()
+
+
+@pytest.mark.asyncio
+async def test_a_build_submission_is_recorded_before_it_is_sent(session, admin_user, cloud):
+    import asyncio
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    seen: list = []
+
+    def read_record():
+        # The provider receives the request only after the attempt is durable (read on another connection).
+        seen.append(asyncio.run_coroutine_threadsafe(_version(version.id), loop).result(10))
+
+    loop = asyncio.get_running_loop()
+    cloud.on_submit = read_record
+    await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    (before,) = seen
+    assert before.status == "building"
+    assert before.vm_image["state"] == "submitting" and before.vm_image["image_name"]
+    assert before.build_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_lost_submission_reply_is_reconciled_from_the_image_it_produces(session, admin_user, cloud):
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    cloud.reply = "lost"
+    with pytest.raises(Exception):
+        await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    row = await _version(version.id)
+    assert (row.status, row.vm_image["state"]) == ("building", "submitting")
+
+    await _poll(session, cloud)  # no image yet: still waiting, never released as unpollable
+    assert (await _version(version.id)).status == "building"
+    (submission,) = cloud.submissions
+    cloud.produce(submission, image_id="ami-0abc" if cloud.name == "aws" else "77")
+    await _poll(session, cloud)
+    await session.commit()
+    row = await _version(version.id)
+    assert row.status == "ready"
+    assert row.vm_image["state"] == "verified" and row.vm_image["image_id"] in ("ami-0abc", "77")
+
+
+@pytest.mark.asyncio
+async def test_a_lost_submission_with_no_image_by_its_window_fails(session, admin_user, cloud):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import work_node_images as images
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    cloud.reply = "lost"
+    with pytest.raises(Exception):
+        await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    row = await _version(version.id)
+    record = dict(row.vm_image)
+    record["submitted_at"] = (datetime.now(timezone.utc) - images.SUBMISSION_WINDOW - timedelta(minutes=1)).isoformat()
+    await session.execute(
+        text("UPDATE environment_versions SET vm_image = CAST(:v AS jsonb) WHERE id = :id"),
+        {"v": __import__("json").dumps(record), "id": version.id},
+    )
+    await session.commit()
+    session.expire_all()
+    await _poll(session, cloud)
+    await session.commit()
+    row = await _version(version.id)
+    assert row.status == "failed" and row.vm_image["reason"] == "submission_unconfirmed"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_submission_fails_the_version_at_once(session, admin_user, cloud):
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    cloud.reply = "refused"
+    with pytest.raises(Exception):
+        await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    row = await _version(version.id)
+    assert row.status == "failed" and row.vm_image["reason"] == "submission_refused"

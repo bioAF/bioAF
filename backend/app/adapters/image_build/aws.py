@@ -210,16 +210,31 @@ class CodeBuildImageBuildProvider(ImageBuildProvider):
         cb = self._client(region)
         # A retried StartBuild after a lost reply returns this submission's build, not a second one.
         token = {"idempotencyToken": idempotency_key} if idempotency_key else {}
-        result = cb.start_build(
-            **token,
-            projectName=project,
-            buildspecOverride=_PACKER_BUILDSPEC,
-            # Packer drives a separate builder EC2 instance, so the CodeBuild
-            # container itself stays MEDIUM (it only runs the packer CLI).
-            computeTypeOverride="BUILD_GENERAL1_MEDIUM",
-            timeoutInMinutesOverride=minutes,
-            environmentVariablesOverride=env_overrides,
-        )
+        from botocore.exceptions import ClientError
+
+        from app.adapters.image_build.base import ImageBuildRefused
+
+        try:
+            result = cb.start_build(
+                **token,
+                projectName=project,
+                buildspecOverride=_PACKER_BUILDSPEC,
+                # Packer drives a separate builder EC2 instance, so the CodeBuild
+                # container itself stays MEDIUM (it only runs the packer CLI).
+                computeTypeOverride="BUILD_GENERAL1_MEDIUM",
+                timeoutInMinutesOverride=minutes,
+                environmentVariablesOverride=env_overrides,
+            )
+        except ClientError as exc:
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or 0
+            code = exc.response.get("Error", {}).get("Code", "")
+            if (
+                400 <= status < 500
+                and "Throttl" not in code
+                and code not in ("RequestLimitExceeded", "TooManyRequests")
+            ):
+                raise ImageBuildRefused(f"CodeBuild refused the build ({code})") from exc
+            raise
         build_id = result.get("build", {}).get("id", "")
         logger.info("Started CodeBuild Packer AMI build %s for image %s", build_id, image_name)
         return build_id
