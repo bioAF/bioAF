@@ -788,6 +788,14 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     if released_record(node) is not None:
         # A proof this exact VM is gone was already recorded: nothing more is asked of the provider.
         return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
+    accepted_at = _termination_accepted_at(state, vm)
+    if accepted_at is not None:
+        # This VM's deletion was accepted and is still outstanding: it is reconciled before any other effect.
+        gone = await _confirm_gone(adapter, binding)
+        if gone is not None:
+            await claim.store({**state, "gone": _gone_record(vm, gone)})
+            return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
+    # Every observation below passes the one release judgment: identity first, then proof of absence.
     seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
     observation = seen.observation
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
@@ -795,25 +803,16 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     if observation.state == "absent" and not proves_released(observation):
         # Not proven gone (EC2 can answer NotFound for an instance it does not show yet): never released on it.
         logger.warning("Work node %s: its VM is not listed, and nothing proves it terminated", node.id)
-        return StopResult(
-            STOP_STATE_UNKNOWN if not _termination_accepted_at(state, vm) else STOP_DELETE_UNCONFIRMED, prefix=prefix
-        )
-    accepted_at = _termination_accepted_at(state, vm)
-    if accepted_at is not None and observation.state != "terminated":
-        # This VM's deletion was accepted and is still outstanding: it is reconciled before any other effect.
-        # Within the settle window nothing is saved or deleted again; after it the deletion is settled as
-        # lapsed, and only then may this attempt save and delete again.
-        gone = await _confirm_gone(adapter, binding)
-        if gone is not None:
-            await claim.store({**state, "gone": _gone_record(vm, gone)})
-            return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
-        if _now() < accepted_at + DELETE_SETTLE_WINDOW:
+        return StopResult(STOP_DELETE_UNCONFIRMED if accepted_at else STOP_STATE_UNKNOWN, prefix=prefix)
+    if accepted_at is not None and not proves_released(observation):
+        # Still verifiably there after an accepted deletion. Within the settle window nothing is saved or
+        # deleted again; after it, and only while the same verified VM is running, the deletion is settled as
+        # lapsed and this attempt may save and delete again.
+        if _now() < accepted_at + DELETE_SETTLE_WINDOW or observation.state != "running":
             return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
-        logger.warning("Work node %s: its accepted deletion lapsed (the VM is still there)", node.id)
+        logger.warning("Work node %s: its accepted deletion lapsed (the VM is still running)", node.id)
         state = {**state, "delete": "lapsed"}
         await claim.store(state)
-        seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
-        observation = seen.observation
     if observation.state in ("absent", "terminated"):
         await claim.store({**state, "gone": _gone_record(vm, observation)})
         if committed:

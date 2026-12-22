@@ -381,3 +381,27 @@ async def test_ec2_a_listed_instance_that_is_not_the_recorded_answer_never_settl
         "instance_id": "i-0recorded",
     }
     assert (await _ec2_settle([answered], reservations=[EC2_INSTANCE]))[0].state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_ec2_a_legacy_created_answer_without_an_instance_id_never_settles_to_no_vm():
+    """Review round 4: the journal `6fb57fff` wrote can record `created` with no ID; empty reads prove nothing."""
+    created = {"client_token": "attempt9", "region": "us-west-1", "state": "created"}
+    assert (await _ec2_settle([created]))[0].state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_ec2_settlement_reads_in_the_requests_recorded_region():
+    p = _aws_provider()
+    regions = []
+    ec2 = MagicMock()
+    ec2.get_paginator.return_value.paginate.return_value = iter([{"Reservations": []}])
+
+    def client(service, region=None):
+        regions.append(region)
+        return ec2
+
+    request = {"key": "subnet-a", "state": "requested", "idempotency": "t", "location": "eu-west-2"}
+    with patch.object(p, "_client", side_effect=client):
+        await p.settle_launch([request], session_id=7)
+    assert regions == ["eu-west-2"]

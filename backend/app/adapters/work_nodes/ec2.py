@@ -702,9 +702,16 @@ class Ec2VmInstance(VmInstance):
             return LaunchOutcome("unknown")
         tokens = [r.idempotency for r in live if r.idempotency]
         answered_ids = [r.instance_id for r in live if r.state == "created" and r.instance_id]
+        # A request answered "created" without the instance's ID (an older journal) proves a VM was made:
+        # nothing about it can settle to "none".
+        created_unnamed = any(r.state == "created" and not r.instance_id for r in live)
+        regions = {r.location for r in live if r.location}
+        if len(regions) > 1:
+            return LaunchOutcome("unknown")  # one launch is one Region; anything else is not this launch's
         try:
             await self.load_config()
-            ec2 = self._client("ec2")
+            # Read where the requests were sent (their recorded Region), never the current configuration's.
+            ec2 = self._client("ec2", region=next(iter(regions), None))
             found: dict[str, dict] = {}
             if tokens:
                 paginator = ec2.get_paginator("describe_instances")
@@ -754,8 +761,8 @@ class Ec2VmInstance(VmInstance):
                     state=inst.get("State", {}).get("Name"),
                 ),
             )
-        # Nothing listed: proof only if every live request was answered and none named an instance.
-        if any(r.state == "requested" for r in live) or answered_ids:
+        # Nothing listed: proof only if every live request was answered and none named or made an instance.
+        if any(r.state == "requested" for r in live) or answered_ids or created_unnamed:
             return LaunchOutcome("unknown")
         return LaunchOutcome("none")
 

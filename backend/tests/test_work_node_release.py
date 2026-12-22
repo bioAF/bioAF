@@ -516,3 +516,33 @@ async def test_an_ec2_vm_reads_and_terminates_in_its_recorded_region():
         result, _, _ = await _release(provider, [], node)
     assert result.stop_failure is None
     assert regions and set(regions) == {"us-east-2"}
+
+
+@pytest.mark.asyncio
+async def test_an_unproven_absence_after_the_settle_window_is_never_recorded_as_gone():
+    """Review round 4: the lapsed-deletion path passes the same release judgment as every observation."""
+    provider, fake, instance, patches = _ec2_cloud()
+    fake.hidden.add(instance["id"])  # a NotFound that proves nothing
+    saved = {"vm": instance["id"], "files": [], "count": 0}
+    accepted = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    node = _node(
+        "aws", instance, metadata={"stop": {"save": saved, "delete": "accepted", "delete_accepted_at": accepted}}
+    )
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == "delete_unconfirmed"
+    assert not any("gone" in s for s in claim.stored)
+    saver.assert_not_awaited()
+    assert not _deletes("aws", fake)
+
+
+@pytest.mark.asyncio
+async def test_a_verified_running_vm_after_the_settle_window_is_saved_and_deleted_again():
+    provider, fake, instance, patches = _ec2_cloud()
+    saved = {"vm": instance["id"], "files": [], "count": 0}
+    accepted = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    node = _node(
+        "aws", instance, metadata={"stop": {"save": saved, "delete": "accepted", "delete_accepted_at": accepted}}
+    )
+    result, saver, claim = await _release(provider, patches, node)
+    saver.assert_awaited()
+    assert claim.stored[0]["delete"] == "lapsed"
