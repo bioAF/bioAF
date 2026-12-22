@@ -288,3 +288,32 @@ async def test_a_failed_output_listing_never_stands_for_an_empty_save(
     row = await _fresh(node.id)
     assert (status, row.stop_failure) == ("stop_failed", "save_failed")
     assert not [c for c in ec2.calls if c[0] == "terminate_instances"]
+
+
+@pytest.mark.asyncio
+async def test_journal_writes_merge_with_the_current_row_and_never_replace_a_newer_document(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    """A report or heartbeat that lands mid-launch keeps its field; every request entry survives."""
+    from app.adapters.models import ServiceState, VmInfo
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    async def launch(vm_spec):
+        await vm_spec["record_launch_request"]({"key": "z1", "zone": "z1", "project": "p", "state": "requested"})
+        async with async_session_factory() as other:
+            node = await other.get(ComputeSession, vm_spec["session_id"])
+            assert await WorkNodeService.record_heartbeat(
+                other, node.id, node.heartbeat_token, ssh_policy_status="applied"
+            )
+            await other.commit()
+        await vm_spec["record_launch_request"]({"key": "z1", "zone": "z1", "project": "p", "state": "created"})
+        return VmInfo(instance_name="vm-1", zone="z1", status=ServiceState.STARTING)
+
+    adapter = MagicMock()
+    adapter.launch_vm = AsyncMock(side_effect=launch)
+    with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert row.provider_metadata["ssh_policy_status"] == "applied"
+    assert [(r["key"], r["state"]) for r in row.provider_metadata["launch_journal"]["requests"]] == [("z1", "created")]

@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncssh
 import pytest
+
+from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
 from sqlalchemy import func, select
 
@@ -332,5 +334,5 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
 
     assert (await generate("unknown")).status_code == 409
     assert (await generate("created")).status_code == 409
-    assert adapter.settle_launch.await_args.args[0] == requests
+    assert adapter.settle_launch.await_args.args[0] == list(coerce_requests(requests))
     assert (await generate("none")).status_code == 200

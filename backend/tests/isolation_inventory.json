@@ -7274,6 +7274,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_work_node_journal.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_launch_inputs.py": {
    "category": "no_database",
    "evidence": [],

@@ -911,7 +911,9 @@ class Ec2VmInstance(VmInstance):
         """
         from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
 
-        live = [r for r in requests if r.get("state") != "failed"]
+        from app.platform.work_node_journal import coerce_requests
+
+        live = [r for r in coerce_requests(requests) if r.state != "refused"]
         if not live:
             return LaunchOutcome("none")
         if self.is_local:
@@ -919,7 +921,7 @@ class Ec2VmInstance(VmInstance):
         try:
             await self.load_config()
             ec2 = self._client("ec2")
-            filters = [{"Name": "client-token", "Values": [r.get("client_token", "") for r in live]}]
+            filters = [{"Name": "client-token", "Values": [r.idempotency or "" for r in live]}]
             resp = await asyncio.to_thread(lambda: ec2.describe_instances(Filters=filters))
         except Exception as exc:
             logger.warning("Could not read the launch of work node %s: %s", session_id, type(exc).__name__)
@@ -939,7 +941,7 @@ class Ec2VmInstance(VmInstance):
                         launch_attempt_id=tags.get("bioaf-launch"),
                     ),
                 )
-        if any(r.get("state") == "requested" for r in live):
+        if any(r.state == "requested" for r in live):
             return LaunchOutcome("unknown")
         return LaunchOutcome("none")
 

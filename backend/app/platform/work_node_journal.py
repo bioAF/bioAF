@@ -1,0 +1,252 @@
+"""The Work Node launch journal: what each launch asked each provider, read the same way everywhere.
+
+A launch reserves one logical attempt and records every provider request before it is sent, then
+the provider's answer as soon as it is known. The journal lives on the session row
+(``provider_metadata["launch_journal"]``). This module is its only reader and the only place its
+shape is defined; services and adapters use the typed records, never the raw dictionaries.
+
+Version 2 adds the bound target, per-request idempotency, refusal reasons, timestamps and the
+readiness and discovery deadlines. Rows written before it (version 1) are decoded here:
+
+- GCE: ``{"key": zone, "state", "zone", "project"}``
+- EC2: ``{"key": client_token, "state", "client_token", "region"}``
+
+A version 1 ``failed`` request is one the provider proved it never acted on (GCE finished its
+operation with an error, or EC2 refused it), which version 2 calls ``refused``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
+from typing import Any, Literal
+
+JOURNAL_KEY = "launch_journal"
+JOURNAL_VERSION = 2
+
+# requested: recorded, may have been sent. created: the provider answered with an instance.
+# refused: the provider proved it made nothing for this request (reason says why).
+RequestState = Literal["requested", "created", "refused"]
+REQUEST_STATES = ("requested", "created", "refused")
+
+# Why a request was refused. Only "capacity" lets placement move to another zone.
+REFUSAL_CAPACITY = "capacity"
+REFUSAL_QUOTA = "quota"
+REFUSAL_PERMISSION = "permission"
+REFUSAL_INVALID = "invalid_configuration"
+REFUSAL_OTHER = "rejected"
+REFUSAL_REASONS = (REFUSAL_CAPACITY, REFUSAL_QUOTA, REFUSAL_PERMISSION, REFUSAL_INVALID, REFUSAL_OTHER)
+
+
+class JournalError(ValueError):
+    """A journal document that cannot be read safely (an unknown version or a malformed request)."""
+
+
+def _iso(value: datetime | str | None) -> str | None:
+    if value is None or isinstance(value, str):
+        return value
+    return value.isoformat()
+
+
+def parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        from datetime import timezone
+
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+@dataclass(frozen=True)
+class LaunchRequest:
+    """One provider request of a launch attempt, for exactly one candidate placement."""
+
+    key: str
+    state: RequestState
+    zone: str | None = None
+    # EC2: the subnet the request was sent to; its ClientToken is ``idempotency``.
+    subnet: str | None = None
+    idempotency: str | None = None
+    # GCE: the project; EC2: the region.
+    location: str | None = None
+    reason: str | None = None
+    operation: str | None = None
+    instance_id: str | None = None
+    sent_at: str | None = None
+    answered_at: str | None = None
+
+    def to_dict(self) -> dict:
+        return {k: v for k, v in asdict(self).items() if v is not None}
+
+    @property
+    def settled_without_vm(self) -> bool:
+        return self.state == "refused"
+
+
+@dataclass(frozen=True)
+class Discovery:
+    """The bounded automatic discovery of an unresolved launch (one read-only round per minute)."""
+
+    cutoff: str | None = None
+    rounds: int = 0
+    next_check: str | None = None
+    ended: str | None = None
+
+
+@dataclass(frozen=True)
+class LaunchJournal:
+    version: int
+    requests: tuple[LaunchRequest, ...] = ()
+    runner: dict | None = None
+    target: dict | None = None
+    reserved_at: str | None = None
+    readiness_deadline: str | None = None
+    discovery: Discovery = field(default_factory=Discovery)
+
+    @property
+    def sent_any(self) -> bool:
+        return bool(self.requests)
+
+    @property
+    def outstanding(self) -> tuple[LaunchRequest, ...]:
+        """Requests that may have made a VM: everything not proved refused."""
+        return tuple(r for r in self.requests if r.state != "refused")
+
+    def request(self, key: str) -> LaunchRequest | None:
+        return next((r for r in self.requests if r.key == key), None)
+
+    def with_request(self, entry: LaunchRequest) -> "LaunchJournal":
+        """This journal with ``entry`` merged in by key: earlier entries keep their order, and a known
+        answer is never replaced by an earlier state (a late ``requested`` cannot undo ``created``)."""
+        merged: list[LaunchRequest] = []
+        placed = False
+        for existing in self.requests:
+            if existing.key != entry.key:
+                merged.append(existing)
+                continue
+            placed = True
+            merged.append(_merge_request(existing, entry))
+        if not placed:
+            merged.append(entry)
+        return replace(self, requests=tuple(merged))
+
+    def to_dict(self) -> dict:
+        doc: dict[str, Any] = {
+            "version": JOURNAL_VERSION,
+            "requests": [r.to_dict() for r in self.requests],
+        }
+        if self.runner is not None:
+            doc["runner"] = self.runner
+        if self.target is not None:
+            doc["target"] = self.target
+        if self.reserved_at:
+            doc["reserved_at"] = self.reserved_at
+        if self.readiness_deadline:
+            doc["readiness_deadline"] = self.readiness_deadline
+        discovery = {k: v for k, v in asdict(self.discovery).items() if v not in (None, 0)}
+        if discovery:
+            doc["discovery"] = discovery
+        return doc
+
+
+def _merge_request(existing: LaunchRequest, entry: LaunchRequest) -> LaunchRequest:
+    if existing.state != "requested" and entry.state == "requested":
+        return existing  # a late or repeated "requested" never undoes a known answer
+    fields = {k: v for k, v in asdict(entry).items() if v is not None}
+    return replace(existing, **fields)
+
+
+def new_journal(*, runner: dict, reserved_at: datetime, target: dict | None = None) -> LaunchJournal:
+    return LaunchJournal(version=JOURNAL_VERSION, runner=runner, target=target, reserved_at=_iso(reserved_at))
+
+
+def read_journal(metadata: dict | None) -> LaunchJournal | None:
+    """The launch journal of a session's ``provider_metadata``; None when the row has none.
+
+    Raises JournalError for a document this code cannot read: callers treat that as unresolved
+    evidence (never as "no request was sent").
+    """
+    doc = (metadata or {}).get(JOURNAL_KEY)
+    if doc is None:
+        return None
+    if not isinstance(doc, dict):
+        raise JournalError("launch journal is not a document")
+    version = doc.get("version", 1)
+    if version == 1:
+        return _read_v1(doc)
+    if version == JOURNAL_VERSION:
+        return _read_v2(doc)
+    raise JournalError(f"unknown launch journal version {version!r}")
+
+
+def _v1_request(raw: dict) -> LaunchRequest:
+    if not isinstance(raw, dict):
+        raise JournalError("malformed version 1 launch request")
+    key = raw.get("key") or raw.get("client_token") or raw.get("zone")
+    if not key:
+        raise JournalError("malformed version 1 launch request")
+    state = raw.get("state")
+    if state == "failed":
+        state = "refused"
+    if state not in REQUEST_STATES:
+        raise JournalError(f"unknown version 1 launch request state {raw.get('state')!r}")
+    if "client_token" in raw:  # EC2
+        return LaunchRequest(
+            key=key, state=state, idempotency=raw.get("client_token") or None, location=raw.get("region") or None
+        )
+    return LaunchRequest(  # GCE
+        key=key, state=state, zone=raw.get("zone") or None, location=raw.get("project") or None
+    )
+
+
+_V2_FIELDS = frozenset(LaunchRequest.__dataclass_fields__)
+
+
+def _v2_request(raw: dict) -> LaunchRequest:
+    if not isinstance(raw, dict) or not raw.get("key") or raw.get("state") not in REQUEST_STATES:
+        raise JournalError("malformed launch request")
+    return LaunchRequest(**{k: v for k, v in raw.items() if k in _V2_FIELDS})
+
+
+def coerce_requests(requests) -> tuple[LaunchRequest, ...]:
+    """Typed requests from typed records or raw entries of either version (adapter boundary)."""
+    out = []
+    for raw in requests or ():
+        if isinstance(raw, LaunchRequest):
+            out.append(raw)
+        elif isinstance(raw, dict) and ("client_token" in raw or "project" in raw or raw.get("state") == "failed"):
+            out.append(_v1_request(raw))
+        elif isinstance(raw, dict) and set(raw) <= _V2_FIELDS:
+            out.append(_v2_request(raw))
+        else:
+            out.append(_v1_request(raw))
+    return tuple(out)
+
+
+def _read_v1(doc: dict) -> LaunchJournal:
+    requests = [_v1_request(raw) for raw in doc.get("requests") or []]
+    runner = doc.get("runner") if isinstance(doc.get("runner"), dict) else None
+    return LaunchJournal(version=1, requests=tuple(requests), runner=runner)
+
+
+def _read_v2(doc: dict) -> LaunchJournal:
+    requests = [_v2_request(raw) for raw in doc.get("requests") or []]
+    discovery_raw = doc.get("discovery") or {}
+    discovery = Discovery(
+        cutoff=discovery_raw.get("cutoff"),
+        rounds=int(discovery_raw.get("rounds") or 0),
+        next_check=discovery_raw.get("next_check"),
+        ended=discovery_raw.get("ended"),
+    )
+    runner = doc.get("runner") if isinstance(doc.get("runner"), dict) else None
+    return LaunchJournal(
+        version=JOURNAL_VERSION,
+        requests=tuple(requests),
+        runner=runner,
+        target=doc.get("target") if isinstance(doc.get("target"), dict) else None,
+        reserved_at=doc.get("reserved_at"),
+        readiness_deadline=doc.get("readiness_deadline"),
+        discovery=discovery,
+    )

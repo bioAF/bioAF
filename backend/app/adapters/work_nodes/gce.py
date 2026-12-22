@@ -1115,6 +1115,7 @@ class GceVmInstance(VmInstance):
         read); one still running, no operation at all, or anything unreadable, unknown.
         """
         from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
+        from app.platform.work_node_journal import coerce_requests
 
         if not requests:
             return LaunchOutcome("none")
@@ -1149,10 +1150,10 @@ class GceVmInstance(VmInstance):
                 )
 
             unknown = False
-            for req in requests:
-                if req.get("state") == "failed":
+            for req in coerce_requests(requests):
+                if req.state == "refused":
                     continue  # GCE finished this request's operation with an error
-                project, zone = req.get("project", ""), req.get("zone", "")
+                project, zone = req.location or "", req.zone or ""
                 try:
                     vm = read_vm(project, zone)
                 except Exception as exc:

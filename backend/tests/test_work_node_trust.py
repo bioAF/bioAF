@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
+from app.platform.work_node_journal import coerce_requests
 import pytest_asyncio
 from sqlalchemy import select, text
 
@@ -484,7 +486,7 @@ async def test_stop_of_an_unbound_launch_completes_only_when_the_provider_confir
     adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("none"))
     response = await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.json()["status"] == "stopped"
-    assert adapter.settle_launch.await_args.args[0] == REQUESTED
+    assert adapter.settle_launch.await_args.args[0] == list(coerce_requests(REQUESTED))
     assert adapter.settle_launch.await_args.kwargs["session_id"] == durable_node.id
     adapter.terminate_vm.assert_not_called()
     row = await _row(session, durable_node.id)

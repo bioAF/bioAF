@@ -80,6 +80,24 @@ def _launch_may_still_run(session_id: int, runner: dict | None) -> bool:
     return not container_restarted(runner, now)
 
 
+def _request_from_adapter(entry: dict):
+    """An adapter's journal entry (``journal_entry``) as a typed launch request."""
+    from app.platform.work_node_journal import LaunchRequest
+
+    state = entry.get("state")
+    return LaunchRequest(
+        key=str(entry["key"]),
+        state="refused" if state == "failed" else state,
+        zone=entry.get("zone") or None,
+        subnet=entry.get("subnet") or None,
+        idempotency=entry.get("client_token") or entry.get("idempotency") or None,
+        location=entry.get("project") or entry.get("region") or entry.get("location") or None,
+        reason=entry.get("reason") or None,
+        operation=entry.get("operation") or None,
+        instance_id=entry.get("instance_id") or None,
+    )
+
+
 class WorkNodeService:
     @staticmethod
     async def launch_work_node(
@@ -364,19 +382,30 @@ class WorkNodeService:
 
             # Each provider request is journalled before it is sent (with the process running it), so
             # a Stop or key replacement after a restart settles from the provider's record of it.
+            from app.platform.work_node_journal import JOURNAL_KEY, new_journal
+
             compute_session.provider_metadata = {
                 **(compute_session.provider_metadata or {}),
-                "launch_journal": {"runner": launch_runner(), "requests": []},
+                JOURNAL_KEY: new_journal(runner=launch_runner(), reserved_at=datetime.now(timezone.utc)).to_dict(),
             }
+            node_id, node_org, attempt_id = (
+                compute_session.id,
+                compute_session.organization_id,
+                compute_session.launch_attempt_id,
+            )
 
             async def record_launch_request(entry: dict) -> None:
-                metadata = dict(compute_session.provider_metadata or {})
-                journal = dict(metadata.get("launch_journal") or {})
-                requests = [r for r in journal.get("requests") or [] if r.get("key") != entry.get("key")]
-                journal["requests"] = [*requests, entry]
-                metadata["launch_journal"] = journal
-                compute_session.provider_metadata = metadata
-                await session.commit()
+                # Merged into the current row in its own transaction (never a stale snapshot rewrite).
+                from app.database import async_session_factory
+                from app.services.work_node_records import record_request
+
+                await record_request(
+                    async_session_factory,
+                    node_id=node_id,
+                    org_id=node_org,
+                    attempt_id=attempt_id,
+                    entry=_request_from_adapter(entry),
+                )
 
             vm_spec["record_launch_request"] = record_launch_request
 
@@ -503,13 +532,19 @@ class WorkNodeService:
         """
         from app.platform.work_node_inventory import LaunchOutcome
 
-        journal = (node.provider_metadata or {}).get("launch_journal")
-        if not isinstance(journal, dict):
+        from app.platform.work_node_journal import JournalError, read_journal
+
+        try:
+            journal = read_journal(node.provider_metadata)
+        except JournalError:
+            logger.warning("Work node %d has an unreadable launch journal; its launch stays unresolved", node.id)
             return LaunchOutcome("unknown")
-        if _launch_may_still_run(node.id, journal.get("runner")):
+        if journal is None:
+            return LaunchOutcome("unknown")
+        if _launch_may_still_run(node.id, journal.runner):
             return LaunchOutcome("unknown")
         try:
-            return await get_work_node_adapter().settle_launch(list(journal.get("requests") or []), session_id=node.id)
+            return await get_work_node_adapter().settle_launch(list(journal.requests), session_id=node.id)
         except Exception:
             logger.exception("Settling the launch of work node %d raised", node.id)
             return LaunchOutcome("unknown")
@@ -803,13 +838,21 @@ class WorkNodeService:
             return False
 
         compute_session.heartbeat_at = datetime.now(timezone.utc)
-        # The node's own report of the login policy it applied (plan 03B); unknown values are ignored.
-        if ssh_policy_status in ("applied", "failed", "failed_closed"):
-            metadata = dict(compute_session.provider_metadata or {})
-            if metadata.get("ssh_policy_status") != ssh_policy_status:
-                metadata["ssh_policy_status"] = ssh_policy_status
-                compute_session.provider_metadata = metadata
         await session.flush()
+        # The node's own report of the login policy it applied (plan 03B); unknown values are ignored.
+        # Merged into the current row so a concurrent journal or report write is never lost.
+        if ssh_policy_status in ("applied", "failed", "failed_closed"):
+            if (compute_session.provider_metadata or {}).get("ssh_policy_status") != ssh_policy_status:
+                from app.services.work_node_records import merge_metadata
+
+                await merge_metadata(
+                    session,
+                    node_id=compute_session.id,
+                    org_id=compute_session.organization_id,
+                    key="ssh_policy_status",
+                    value=ssh_policy_status,
+                )
+                await session.refresh(compute_session, ["provider_metadata"])
         return True
 
     @staticmethod
