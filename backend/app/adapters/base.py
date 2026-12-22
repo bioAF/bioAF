@@ -1170,6 +1170,12 @@ async def provision_first_candidate(provider, vm_spec: dict) -> VmInfo:
 class WorkNodeProvider(ABC):
     """Abstract interface for work node VM backends (GCE)."""
 
+    @property
+    def is_local(self) -> bool:
+        """Simulated (local mode) Work Nodes have no VM to observe, contact, save or delete. Every backend
+        states it; callers read this typed property rather than inspecting the adapter."""
+        return False
+
     def capabilities(self) -> ProviderCapabilities:
         """Declare what this backend can do. Default: nothing (see ComputeProvider)."""
         return ProviderCapabilities()

@@ -162,7 +162,7 @@ async def test_replacement_succeeds_once_affected_nodes_are_confirmed_gone(
     adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
     # Review round 2: confirmed gone is the provider's answer for the exact instance, not an empty listing.
-    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="terminated"))
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="terminated", identity_matches=True))
     with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
@@ -354,7 +354,8 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
         ({"state": "running"}, 409),
         ({"state": "unknown"}, 409),
         ({"state": "absent", "absence_proven": False}, 409),
-        ({"state": "terminated"}, 200),
+        ({"state": "terminated", "identity_matches": True}, 200),
+        ({"state": "terminated"}, 409),  # another VM under the name: never proof
         ({"state": "absent", "absence_proven": True}, 200),
     ],
 )

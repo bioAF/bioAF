@@ -549,7 +549,7 @@ class Ec2VmInstance(VmInstance):
         from app.platform.work_node_inventory import InstanceObservation
 
         if self.is_local:
-            return InstanceObservation(state="running", external_address="127.0.0.1")
+            return InstanceObservation(state="running", identity_matches=True, external_address="127.0.0.1")
         try:
             await self.load_config()
             ec2 = self._client("ec2", region=binding.get("region"))

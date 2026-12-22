@@ -50,7 +50,7 @@ async def contact(adapter, binding: dict) -> Contact:
     recorded route."""
     from app.platform.work_node_inventory import InstanceObservation
 
-    if getattr(adapter, "is_local", False) is True:
+    if adapter.is_local:
         return Contact(InstanceObservation(state="running"), None, REPORT_UNAVAILABLE)  # nothing to contact
     observation = await adapter.observe_instance(binding)
     if observation.state == "unknown":

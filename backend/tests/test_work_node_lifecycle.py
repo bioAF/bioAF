@@ -925,7 +925,9 @@ async def test_a_vm_first_seen_ready_after_its_deadline_is_not_made_available(se
     await session.commit()
     adapter = AsyncMock()
     adapter.observe_instance = AsyncMock(
-        return_value=InstanceObservation(state="running", external_address="34.0.0.9", native_type="m5.xlarge")
+        return_value=InstanceObservation(
+            state="running", identity_matches=True, external_address="34.0.0.9", native_type="m5.xlarge"
+        )
     )
     adapter.readiness_failure = AsyncMock(return_value=("unknown", "did not become ready"))
     from app.database import async_session_factory
@@ -1075,13 +1077,16 @@ async def test_two_workers_never_claim_the_same_discovery_round(session, comp_bi
     adapter = MagicMock()
     adapter.settle_launch = AsyncMock(side_effect=slow_settle)
     now = datetime.now(timezone.utc)
-    rounds = [
-        asyncio.create_task(work_node_lifecycle._discovery_round(adapter, async_session_factory, node, journal, now))
-        for _ in range(2)
-    ]
-    await asyncio.sleep(0.5)
-    gate.set()
-    await asyncio.gather(*rounds)
+    with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+        rounds = [
+            asyncio.create_task(
+                work_node_lifecycle._discovery_round(adapter, async_session_factory, node, journal, now)
+            )
+            for _ in range(2)
+        ]
+        await asyncio.sleep(0.5)
+        gate.set()
+        await asyncio.gather(*rounds)
     assert adapter.settle_launch.await_count == 1
     stored = read_journal((await _fresh(node_id)).provider_metadata)
     assert stored.discovery.rounds == 1

@@ -116,8 +116,9 @@ class InstanceObservation:
     """
 
     state: str
-    identity_matches: bool = True
-    absence_proven: bool = True
+    # Evidence is never assumed: both are False unless the adapter's read established them.
+    identity_matches: bool = False
+    absence_proven: bool = False
     instance_id: str | None = None
     external_address: str | None = None
     internal_address: str | None = None

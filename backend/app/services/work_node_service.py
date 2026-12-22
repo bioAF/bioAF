@@ -324,6 +324,15 @@ class WorkNodeService:
         # Require session credentials for SSH
         from app.services.session_credential_service import SessionCredentialService
 
+        # The image is read before any lock is taken: a provider read never holds the credential row.
+        from app.services.work_node_images import ImageUnverifiable, resolve_launch_image
+
+        image_refusal: ImageUnverifiable | None = None
+        try:
+            pinned_image = await resolve_launch_image(get_work_node_adapter(), env_version)
+        except ImageUnverifiable as exc:
+            pinned_image, image_refusal = None, exc
+
         # The credential row stays locked until 'starting' is committed below, so a concurrent key
         # replacement either finishes first (this launch uses the new key) or sees this launch.
         cred = await SessionCredentialService.lock_for_user(session, user_id)
@@ -482,11 +491,8 @@ class WorkNodeService:
             adapter = get_work_node_adapter()
             # The image is pinned before anything is reserved or sent (step 11): the recorded, verified build,
             # or a legacy reference that resolves to exactly one owned image. Never the newest namesake.
-            from app.services.work_node_images import ImageUnverifiable, resolve_launch_image
-
-            try:
-                image = await resolve_launch_image(adapter, env_version)
-            except ImageUnverifiable as exc:
+            image = pinned_image
+            if image_refusal is not None or image is None:
                 from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
 
                 compute_session.status = "failed"
@@ -496,7 +502,10 @@ class WorkNodeService:
                     "Rebuild the environment version, then launch again."
                 )
                 logger.warning(
-                    "Work node %d not launched: image %s (%s)", compute_session.id, exc.reason, env_version.id
+                    "Work node %d not launched: image %s (%s)",
+                    compute_session.id,
+                    getattr(image_refusal, "reason", "unverifiable"),
+                    env_version.id,
                 )
                 raise _NotLaunched from None
             vm_spec: dict = {

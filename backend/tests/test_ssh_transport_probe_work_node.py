@@ -71,7 +71,9 @@ class _Adapter:
         from app.platform.work_node_inventory import InstanceObservation
 
         self.calls.append((binding["instance_name"], binding["session_id"]))
-        return InstanceObservation(state="running", external_address="127.0.0.1", internal_address="127.0.0.1")
+        return InstanceObservation(
+            state="running", identity_matches=True, external_address="127.0.0.1", internal_address="127.0.0.1"
+        )
 
 
 # As _Adapter: the product's report already carries the transport evidence.

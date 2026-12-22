@@ -711,7 +711,7 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
     )
     if claimed is None:
         return
-    outcome = await adapter.settle_launch(list(journal.requests), session_id=node.id, attempt_id=node.launch_attempt_id)
+    outcome = await settled_outcome(adapter, node)  # the one settlement entry point
     if outcome.state == "created" and outcome.instance is not None:
         if not await bind_found(session_factory, node, outcome.instance, journal=journal):
             return  # another launch's VM, or the row was bound meanwhile: never bound here

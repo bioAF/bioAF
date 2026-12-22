@@ -673,7 +673,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     state = dict((node.provider_metadata or {}).get("stop") or {})
     prefix = storage.build_uri(working_bucket, f"sessions/{node.id}/outputs/") if working_bucket else ""
     binding = binding_of(node)
-    if getattr(adapter, "is_local", False) is True:
+    if adapter.is_local:
         return StopResult(None, prefix=prefix)  # simulated nodes have no VM and nothing to save
     from app.services.work_node_contact import contact
 

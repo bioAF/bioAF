@@ -532,7 +532,7 @@ class GceVmInstance(VmInstance):
         from app.platform.work_node_inventory import InstanceObservation
 
         if self.is_local:
-            return InstanceObservation(state="running", external_address="127.0.0.1")
+            return InstanceObservation(state="running", identity_matches=True, external_address="127.0.0.1")
         try:
             from google.cloud import compute_v1
 
@@ -547,7 +547,7 @@ class GceVmInstance(VmInstance):
         if instance is _UNKNOWN:
             return InstanceObservation(state="unknown")
         if instance is None:
-            return InstanceObservation(state="absent")
+            return InstanceObservation(state="absent", absence_proven=True)  # GCE NotFound is authoritative
         from app.platform.work_node_inventory import target_mismatch
 
         labels = dict(instance.labels or {})

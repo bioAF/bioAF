@@ -431,6 +431,7 @@ def adapter_double(name: str = "work node adapter"):
     )
 
     adapter = MagicMock(name=name)
+    adapter.is_local = False  # a real backend: it states it has VMs
     adapter.inspect_image = AsyncMock(
         return_value=[VmImageFacts(image_id="image-1", name="image", owned=True, private=True, available=True)]
     )
@@ -497,11 +498,13 @@ def stop_double(adapter):
             raise result
         if state["deleted"] and result.stop_failure != "delete_unconfirmed":
             state["current"] = None
-            return InstanceObservation(state="absent")
+            return InstanceObservation(state="absent", absence_proven=True)
         if result.stop_failure == "state_unknown":
             state["current"] = None
             return InstanceObservation(state="unknown")
-        return InstanceObservation(state="running", external_address="34.1.2.3", internal_address="10.0.0.5")
+        return InstanceObservation(
+            state="running", identity_matches=True, external_address="34.1.2.3", internal_address="10.0.0.5"
+        )
 
     async def delete(binding):
         state["deleted"] = True
