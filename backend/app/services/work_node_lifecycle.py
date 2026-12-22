@@ -107,13 +107,15 @@ async def place(
     # Every request carries the one deployment snapshot the target was read with.
     vm_spec = {**vm_spec, "deployment": dict(target.deployment)}
     candidates = list(target.placements)
-    if await adapter.incompatible_image(vm_spec, target):
-        # The pinned image cannot boot on this machine, or that cannot be verified: nothing is sent anywhere.
-        return Placed("refused", reason="invalid_configuration")
     offered = await _offered(adapter, vm_spec, target)
     if offered is not None:
         candidates = [p for p in candidates if p.zone is None or p.zone in offered]
     if not candidates:
+        return Placed("refused", reason="invalid_configuration")
+    # Compatibility is judged where the machine is offered (the same zones the listing counts), never in a
+    # zone that does not offer it.
+    if await adapter.incompatible_image(vm_spec, replace(target, placements=tuple(candidates))):
+        # The pinned image cannot boot on this machine, or that cannot be verified: nothing is sent anywhere.
         return Placed("refused", reason="invalid_configuration")
     deadline = _now() + PLACEMENT_DEADLINE
     sent = 0

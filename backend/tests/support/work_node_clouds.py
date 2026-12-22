@@ -168,7 +168,8 @@ class FakeEc2:
                 images = [i for i in images if i.get("Name") in flt["Values"]]
             elif flt["Name"] == "state":
                 images = [i for i in images if i.get("State", "available") in flt["Values"]]
-        return {"Images": images}
+        # Every AMI states its architecture (the catalog's are x86-64).
+        return {"Images": [{"Architecture": "x86_64", **i} for i in images]}
 
     def describe_instance_types(self, InstanceTypes=None, **kwargs):
         """Every type is x86-64 and boots either way (what the catalog's types are on EC2)."""

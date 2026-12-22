@@ -368,10 +368,14 @@ class Ec2VmInstance(VmInstance):
             return "unverifiable"
         image, shape = images[0], types[0]
         architectures = (shape.get("ProcessorInfo") or {}).get("SupportedArchitectures") or []
-        if image.get("Architecture") and architectures and image["Architecture"] not in architectures:
-            return "architecture"
         modes = shape.get("SupportedBootModes") or []
-        if image.get("BootMode") and modes and image["BootMode"] not in modes:
+        if not image.get("Architecture") or not architectures or not modes:
+            return "unverifiable"  # every fact the decision needs, or no decision
+        if image["Architecture"] not in architectures:
+            return "architecture"
+        # An AMI without a recorded boot mode boots as its architecture's default (AWS: x86-64 legacy BIOS).
+        boot = image.get("BootMode") or ("uefi" if image["Architecture"] == "arm64" else "legacy-bios")
+        if boot not in modes and not (boot == "uefi-preferred" and set(modes) & {"uefi", "legacy-bios"}):
             return "boot_mode"
         return None
 

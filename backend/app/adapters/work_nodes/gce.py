@@ -803,14 +803,24 @@ class GceVmInstance(VmInstance):
             from google.cloud import compute_v1
 
             credentials = self._get_gcp_credentials()
+            from google.api_core.exceptions import NotFound
+
             image = compute_v1.ImagesClient(credentials=credentials).get(project=parts[1], image=parts[4])
             machines = compute_v1.MachineTypesClient(credentials=credentials)
-            return image, [machines.get(project=target.location, zone=z, machine_type=native) for z in zones]
+            found = []
+            for z in zones:
+                try:
+                    found.append(machines.get(project=target.location, zone=z, machine_type=native))
+                except NotFound:
+                    continue  # not offered in this zone: no request goes there, so it is not judged
+            return image, found
 
         try:
             image, machine_types = await asyncio.to_thread(read)
         except Exception as exc:
             logger.warning("Could not read the image or %s for compatibility: %s", native, type(exc).__name__)
+            return "unverifiable"
+        if not machine_types:
             return "unverifiable"
         if any(_architecture(image) != _architecture(m) for m in machine_types):
             return "architecture"

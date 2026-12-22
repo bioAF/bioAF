@@ -527,13 +527,22 @@ async def test_an_uncertain_answer_keeps_its_operation_reference_for_settlement(
 @pytest.mark.parametrize(
     "image,shape,why",
     [
-        ({"Architecture": "arm64"}, {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}}, "architecture"),
+        (
+            {"Architecture": "arm64"},
+            {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}, "SupportedBootModes": ["legacy-bios", "uefi"]},
+            "architecture",
+        ),
         (
             {"Architecture": "x86_64", "BootMode": "uefi"},
             {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}, "SupportedBootModes": ["legacy-bios"]},
             "boot_mode",
         ),
-        ({"Architecture": "x86_64"}, {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}}, None),
+        (
+            {"Architecture": "x86_64"},
+            {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}, "SupportedBootModes": ["legacy-bios", "uefi"]},
+            None,
+        ),
+        ({"Architecture": "x86_64"}, {"ProcessorInfo": {"SupportedArchitectures": ["x86_64"]}}, "unverifiable"),
     ],
 )
 async def test_ec2_refuses_an_image_that_cannot_boot_on_the_instance_type(image, shape, why):
@@ -620,6 +629,7 @@ async def test_an_incompatible_image_sends_nothing():
     from app.services import work_node_lifecycle
 
     adapter = MagicMock()
+    adapter.offered_zones = AsyncMock(return_value=None)
     adapter.incompatible_image = AsyncMock(return_value="architecture")
     adapter.send_request = AsyncMock()
     placed = await work_node_lifecycle.place(
@@ -760,3 +770,34 @@ def test_an_instance_without_zone_evidence_is_not_the_recorded_target():
     labels = {"bioaf-managed": "true", "bioaf-session": "7", "bioaf-user": "3", "bioaf-launch": "a"}
     assert target_mismatch(binding, instance_id="i-1", labels=labels, zone=None) == "deployment"
     assert target_mismatch(binding, instance_id="i-1", labels=labels, zone="us-west-1a") is None
+
+
+@pytest.mark.asyncio
+async def test_gce_a_zone_without_the_machine_never_blocks_a_launch_the_other_zones_offer():
+    """Review round 4: compatibility is judged only where the machine is offered."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from google.api_core.exceptions import NotFound
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+
+    provider = _gce_provider()
+    images, machines = MagicMock(), MagicMock()
+    images.get.return_value = SimpleNamespace(architecture="X86_64", guest_os_features=[])
+
+    def machine(project, zone, machine_type):
+        if zone == "us-central1-f":
+            raise NotFound("not here")
+        return SimpleNamespace(architecture="X86_64")
+
+    machines.get.side_effect = machine
+    zones = ("us-central1-b", "us-central1-c", "us-central1-f", "us-central1-a")
+    target = LaunchTarget("gce", "proj", "us-central1", tuple(Placement(zone=z) for z in zones))
+    with (
+        patch("google.cloud.compute_v1.ImagesClient", return_value=images),
+        patch("google.cloud.compute_v1.MachineTypesClient", return_value=machines),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        spec = {"native_machine_type": "n2-standard-4", "image_uri": "projects/proj/global/images/img"}
+        assert await provider.incompatible_image(spec, target) is None

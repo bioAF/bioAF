@@ -142,3 +142,5 @@
   progress is never lost to a later write; a slow storage-side range read also halves the range.
 - Bound revalidation reads and every relay storage call by the attempt's remaining time (a revalidation that
   ends late never authorizes deletion), and keep File work inline after a Stop to 60 seconds.
+- Judge a Work Node image's compatibility only in the zones that offer the machine (a zone without it no longer
+  blocks the launch), and on EC2 only from complete architecture and boot-mode evidence.
