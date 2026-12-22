@@ -673,3 +673,60 @@ async def test_stop_of_an_unbound_launch_never_overwrites_a_binding_recorded_mea
     await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
     row = await _row(session, durable_node.id)
     assert (row.gce_instance_name, row.gce_zone) == ("recorded", "z-1")
+
+
+# -- The launch's recorded target governs later operations (step 11) ------------------------------------
+
+
+async def _record_target(session, node, *, bucket: str, generation: str):
+    from app.platform.work_node_journal import new_journal
+
+    journal = new_journal(
+        runner={},
+        reserved_at=datetime.now(timezone.utc),
+        target={
+            "provider": "gce",
+            "location": "proj",
+            "region": "us-central1",
+            "placements": [],
+            "image": {"id": "9"},
+            "storage": {"generation": generation, "working_bucket": bucket},
+        },
+    ).to_dict()
+    node.provider_metadata = {"launch_journal": journal}
+    await session.commit()
+
+
+async def _config(session, **kv):
+    for k, v in kv.items():
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ),
+            {"k": k, "v": v},
+        )
+    await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_stop_saves_to_the_store_the_launch_recorded_even_after_the_default_changes(
+    client, session, comp_bio_token, durable_node, adapter
+):
+    await _config(session, working_bucket_name="bioaf-working-new", storage_stack_uid="gen-1")
+    await _record_target(session, durable_node, bucket="bioaf-working", generation="gen-1")
+    await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
+    (save,) = adapter.saves
+    assert save["operations"].usual_prefix == f"gs://bioaf-working/sessions/{durable_node.id}/outputs/"
+
+
+@pytest.mark.asyncio
+async def test_stop_never_saves_into_a_store_from_another_storage_generation(
+    client, session, comp_bio_token, durable_node, adapter
+):
+    await _config(session, working_bucket_name="bioaf-working", storage_stack_uid="gen-2")
+    await _record_target(session, durable_node, bucket="bioaf-working", generation="gen-1")
+    await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
+    row = await _row(session, durable_node.id)
+    assert (row.status, row.stop_failure) == ("stop_failed", "save_failed")
+    assert not adapter.saves and not adapter.delete_instance.await_count

@@ -211,13 +211,38 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict) -> list[s
             raise RuntimeError("storage writes are paused")
         if outcome in ("deleted", "absent"):
             removed.add(f["uri"])
-    working_bucket = (await _config_value("working_bucket_name")) or ""
+    working_bucket = await _recorded_working_bucket(session, node)
     if working_bucket:
         prefix = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
         retained = sorted(o.storage_uri for o in await storage.list_objects(prefix) if o.storage_uri not in removed)
     if retained:
         logger.warning("Work node %d: %d recovery object(s) retained for the operator", node.id, len(retained))
     return retained
+
+
+def _recorded_storage(node) -> dict:
+    """The storage the launch bound (its generation and working bucket), from the launch journal's target."""
+    from app.platform.work_node_journal import JOURNAL_KEY
+
+    target = ((node.provider_metadata or {}).get(JOURNAL_KEY) or {}).get("target") or {}
+    storage = target.get("storage")
+    return storage if isinstance(storage, dict) else {}
+
+
+async def _recorded_working_bucket(session, node) -> str:
+    """The working bucket this node saves to: the one its launch bound (the node was granted that store),
+    never a default changed since. Empty (nothing is saved) when the launch's storage generation is no
+    longer the installation's. A launch recorded before targets carried storage uses the current setting."""
+    current = (await PlatformConfigService.get(session, "working_bucket_name") or "").strip()
+    current = "" if current == "null" else current
+    recorded = _recorded_storage(node)
+    if not recorded:
+        return current
+    generation = (await PlatformConfigService.get(session, "storage_stack_uid") or "").strip()
+    if recorded.get("generation") and recorded.get("generation") != generation:
+        logger.warning("Work node %d: its launch's storage generation is no longer current; not saved", node.id)
+        return ""
+    return str(recorded.get("working_bucket") or "")
 
 
 async def _config_value(key: str) -> str | None:
@@ -433,6 +458,7 @@ class WorkNodeService:
                 "gcp_zone",
                 "work_node_boot_disk_gb",
                 "work_node_boot_disk_type",
+                "storage_stack_uid",
             ],
         )
 
@@ -576,7 +602,17 @@ class WorkNodeService:
                 **(compute_session.provider_metadata or {}),
                 "allocation": machine.allocation(),
                 JOURNAL_KEY: new_journal(
-                    runner=launch_runner(), reserved_at=datetime.now(timezone.utc), target=target.to_dict()
+                    runner=launch_runner(),
+                    reserved_at=datetime.now(timezone.utc),
+                    target={
+                        **target.to_dict(),
+                        # Bound once with the placement: later operations use these, never current defaults.
+                        "image": {"id": image.image_id},
+                        "storage": {
+                            "generation": (config_map.get("storage_stack_uid") or "").strip(),
+                            "working_bucket": bucket_name,
+                        },
+                    },
                 ).to_dict(),
             }
             compute_session.status = "starting"
@@ -814,12 +850,7 @@ class WorkNodeService:
         Returns True when the node is stopped. On any kept outcome the node stays 'stop_failed'
         with its sync credential, save obligation and no stopped timestamp or event.
         """
-        working_bucket = ""
-        working_bucket_value = await PlatformConfigService.get(session, "working_bucket_name")
-        if working_bucket_value is not None:
-            val = (working_bucket_value or "").strip()
-            if val and val != "null":
-                working_bucket = val
+        working_bucket = await _recorded_working_bucket(session, node)
 
         from app.adapters.registry import get_storage_adapter
         from app.database import async_session_factory
@@ -983,7 +1014,7 @@ class WorkNodeService:
         work = dict((node.provider_metadata or {}).get("file_work") or {}) if node else {}
         if node is None or work.get("state") not in ("pending", "cleanup"):
             return True
-        working_bucket = (await PlatformConfigService.get(session, "working_bucket_name") or "").strip()
+        working_bucket = await _recorded_working_bucket(session, node)
         try:
             from app.adapters.registry import get_storage_adapter
 
