@@ -544,12 +544,25 @@ class StopClaim:
     started_at: datetime = field(default_factory=_now)
     # True when this Stop took over an interrupted one: an earlier command may still be writing.
     takeover: bool = False
+    # Set once known: the attempt this claim recorded, and the VM it is releasing.
+    attempt_id: str | None = None
+    vm: str | None = None
 
     async def renew(self) -> bool:
         from app.services import work_node_records as records
+        from app.services.work_node_service import STOP_CLAIM_TTL
 
+        now = _now()
         new = await records.renew_stop_claim(
-            self.session_factory, node_id=self.node_id, org_id=self.org_id, held=self.held, now=_now()
+            self.session_factory,
+            node_id=self.node_id,
+            org_id=self.org_id,
+            held=self.held,
+            now=now,
+            fresh_after=now - STOP_CLAIM_TTL,
+            deadline=self.started_at + ATTEMPT_BUDGET,
+            attempt_id=self.attempt_id,
+            vm=self.vm,
         )
         if new is None:
             return False
@@ -560,7 +573,13 @@ class StopClaim:
         from app.services import work_node_records as records
 
         if not await records.write_stop_state(
-            self.session_factory, node_id=self.node_id, org_id=self.org_id, held=self.held, state=state
+            self.session_factory,
+            node_id=self.node_id,
+            org_id=self.org_id,
+            held=self.held,
+            state=state,
+            attempt_id=self.attempt_id,
+            vm=self.vm,
         ):
             raise ClaimLost()
 
@@ -728,6 +747,7 @@ async def begin_attempt(node, claim: StopClaim, *, resuming: bool) -> dict:
         attempt = {"id": uuid.uuid4().hex, "started_at": _now().isoformat()}
         claim.started_at = _now()
     await claim.store({**state, "attempt": attempt})
+    claim.attempt_id = attempt["id"]
     # Never assigned to the loaded row: the caller re-reads it, so no stale document is flushed later.
     return attempt
 

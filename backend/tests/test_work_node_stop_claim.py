@@ -1,0 +1,129 @@
+"""The Stop claim: who may take it, and when its holder may still renew it or write under it.
+
+Real database. A claim is taken only on a Work Node row that can still be stopped; it is renewed and
+written under only while it is fresh, within its attempt's time, for the attempt it recorded and the VM it
+bound.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select
+
+from app.models.notebook_session import ComputeSession
+
+
+async def _row(session, user, *, status="running", session_type="ssh", claimed=None, metadata=None):
+    node = ComputeSession(
+        user_id=user.id,
+        organization_id=user.organization_id,
+        session_type=session_type,
+        resource_profile="custom",
+        machine_type="n2-standard-4",
+        cpu_cores=4,
+        memory_gb=16,
+        status=status,
+        gce_instance_name="vm-1",
+        gce_zone="z",
+        provider_instance_id="i-1",
+        launch_attempt_id="attempt-1",
+        stop_claimed_at=claimed,
+        provider_metadata=metadata or {},
+    )
+    session.add(node)
+    await session.commit()
+    return node
+
+
+async def _fresh(node_id):
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        return (await db.execute(select(ComputeSession).where(ComputeSession.id == node_id))).scalar_one()
+
+
+async def _claim(node):
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    async with async_session_factory() as db:
+        row = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
+        return await WorkNodeService._claim_stop(db, row)
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_work_node_is_never_claimed_again(session, comp_bio_user):
+    node = await _row(session, comp_bio_user, status="stopped")
+    assert not await _claim(node)
+    row = await _fresh(node.id)
+    assert (row.status, row.stop_claimed_at) == ("stopped", None)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_of_a_stopped_work_node_changes_nothing(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    node = await _row(session, comp_bio_user, status="stopped")
+    async with async_session_factory() as db:
+        result = await WorkNodeService.stop_work_node(
+            db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id
+        )
+    assert result.status == "stopped"
+    assert (await _fresh(node.id)).stop_claimed_at is None
+
+
+@pytest.mark.asyncio
+async def test_only_a_work_node_row_is_ever_claimed(session, comp_bio_user):
+    node = await _row(session, comp_bio_user, session_type="jupyter")
+    assert not await _claim(node)
+    assert (await _fresh(node.id)).status == "running"
+
+
+def _stop_claim(node, held, **kw):
+    from app.database import async_session_factory
+    from app.services.work_node_stop import StopClaim
+
+    return StopClaim(async_session_factory, node.id, node.organization_id, held=held, **kw)
+
+
+@pytest.mark.asyncio
+async def test_a_claim_is_not_renewed_past_its_attempts_time(session, comp_bio_user):
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    held = datetime.now(timezone.utc)
+    node = await _row(session, comp_bio_user, status="stopping", claimed=held)
+    claim = _stop_claim(node, held, started_at=held - ATTEMPT_BUDGET - timedelta(seconds=1))
+    assert not await claim.renew()
+
+
+@pytest.mark.asyncio
+async def test_an_expired_claim_is_never_revived(session, comp_bio_user):
+    from app.services.work_node_service import STOP_CLAIM_TTL
+
+    held = datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=1)
+    node = await _row(session, comp_bio_user, status="stopping", claimed=held)
+    claim = _stop_claim(node, held, started_at=datetime.now(timezone.utc))
+    assert not await claim.renew()
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_written_under_a_claim_for_another_attempt_or_another_vm(session, comp_bio_user):
+    from app.services.work_node_stop import ClaimLost
+
+    held = datetime.now(timezone.utc)
+    node = await _row(
+        session, comp_bio_user, status="stopping", claimed=held, metadata={"stop": {"attempt": {"id": "theirs"}}}
+    )
+    other_attempt = _stop_claim(node, held, attempt_id="mine", vm="i-1")
+    with pytest.raises(ClaimLost):
+        await other_attempt.store({"attempt": {"id": "mine"}, "x": 1})
+    assert not await other_attempt.renew()
+    other_vm = _stop_claim(node, held, attempt_id="theirs", vm="i-2")
+    with pytest.raises(ClaimLost):
+        await other_vm.store({"attempt": {"id": "theirs"}, "x": 1})
+    ours = _stop_claim(node, held, attempt_id="theirs", vm="i-1")
+    await ours.store({"attempt": {"id": "theirs"}, "x": 1})
+    assert (await _fresh(node.id)).provider_metadata["stop"]["x"] == 1

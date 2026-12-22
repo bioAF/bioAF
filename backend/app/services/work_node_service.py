@@ -43,6 +43,8 @@ DEFAULT_BOOT_DISK_TYPE = "pd-ssd"
 ACTIVE_NODE_STATUSES = ("pending", "starting", "running", "stopping", "stop_failed")
 # A Stop claim older than this is treated as abandoned (its worker died) and may be retried.
 STOP_CLAIM_TTL = timedelta(minutes=15)
+# Statuses a Stop may claim from: never a released ('stopped') node.
+STOP_CLAIMABLE = ("pending", "starting", "running", "idle", "failed", "stop_failed", "stopping")
 # Background idle cleanup retries a kept node this many times, then leaves it for Retry stop.
 MAX_BACKGROUND_STOP_ATTEMPTS = 3
 # Released nodes' output File work (registration, relocation) is retried this many times by the job.
@@ -694,6 +696,8 @@ class WorkNodeService:
         if not compute_session:
             raise NotFoundError("Work node not found")
         old_status = compute_session.status
+        if old_status == "stopped":
+            return compute_session  # already released: nothing to claim, nothing changes
         if not await WorkNodeService._claim_stop(session, compute_session):
             raise ConflictError("This work node is already stopping. Try again shortly.")
         await WorkNodeService._finish_stop(session, compute_session, actor_user_id=user_id, old_status=old_status)
@@ -708,6 +712,8 @@ class WorkNodeService:
             .where(
                 ComputeSession.id == node.id,
                 ComputeSession.organization_id == node.organization_id,
+                ComputeSession.session_type == "ssh",
+                ComputeSession.status.in_(STOP_CLAIMABLE),
                 or_(
                     ComputeSession.status != "stopping",
                     ComputeSession.stop_claimed_at.is_(None),
@@ -834,6 +840,7 @@ class WorkNodeService:
         if node.gce_instance_name and not outcome.stop_failure:
             try:
                 await session.refresh(node)
+                claim.vm = node.provider_instance_id or None
                 outcome = await work_node_stop.release(
                     node,
                     adapter=get_work_node_adapter(),
