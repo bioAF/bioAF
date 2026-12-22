@@ -80,3 +80,6 @@
   records that build attempt, so a replaced attempt never becomes ready.
 - Resume a Work Node save whose transfer finished but whose verification ran out of time on the copies
   already made, so each retry carries the earlier checks forward instead of copying everything again.
+- Relay a Work Node file with at most 8 MiB in memory at any object size (larger S3 parts are spooled to a
+  temporary file), settle a relay whose completion reply was lost from the finished object, end an earlier
+  relay's writer before starting another, and end every relay writer a Stop left open during File work.

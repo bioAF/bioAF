@@ -18,7 +18,8 @@ async def test_s3_resumes_only_the_leading_parts_s3_confirms_with_the_same_etag(
         "upload_id": "u1",
         "parts": [{"number": 1, "etag": "e1", "size": 10}, {"number": 2, "etag": "e2", "size": 10}],
     }
-    relay = await open_s3_relay(client, "b", "k", "s3://b/k", 30, resume)
+    with patch("app.adapters.storage.relay._s3_part_bytes", return_value=10):
+        relay = await open_s3_relay(client, "b", "k", "s3://b/k", 30, resume)
     assert relay.offset == 10 and [p["number"] for p in relay.parts] == [1]
     client.upload_part.return_value = {"ETag": "e2b"}
     await relay.write(b"x" * 10)
@@ -107,8 +108,8 @@ async def test_s3_relay_parts_are_sized_by_the_shared_multipart_rule():
     client.create_multipart_upload.return_value = {"UploadId": "u"}
     size = 200 * 1024**3  # 200 GiB: more than 10,000 parts of 8 MiB
     relay = await open_s3_relay(client, "b", "k", "s3://b/k", size, None)
-    assert relay.chunk_bytes == multipart_part_size(size)
-    assert -(-size // relay.chunk_bytes) <= 10_000
+    assert relay.part_bytes == multipart_part_size(size)
+    assert -(-size // relay.part_bytes) <= 10_000
 
 
 @pytest.mark.asyncio
@@ -143,3 +144,77 @@ async def test_s3_finish_never_settles_on_an_object_of_another_size():
     client.head_object.return_value = {"ContentLength": 7, "VersionId": "v3"}
     with pytest.raises(RelayStateInvalid):
         await relay.finish()
+
+
+# -- Review round 2: settle before resuming, bounded buffers, the earlier writer ended -------------------
+
+
+@pytest.mark.asyncio
+async def test_s3_resume_after_a_lost_completion_settles_from_the_completed_object():
+    from botocore.exceptions import ClientError
+
+    client = MagicMock()
+    client.list_parts.side_effect = ClientError({"Error": {"Code": "NoSuchUpload"}}, "ListParts")
+    client.head_object.return_value = {"ContentLength": 20, "VersionId": "v7"}
+    resume = {
+        "uri": "s3://b/k",
+        "size": 20,
+        "offset": 20,
+        "upload_id": "u1",
+        "parts": [{"number": 1, "etag": "e1", "size": 20}],
+    }
+    relay = await open_s3_relay(client, "b", "k", "s3://b/k", 20, resume)
+    assert relay.offset == 20
+    identity = await relay.finish()
+    assert identity.version == "versionid:v7"
+    client.complete_multipart_upload.assert_not_called()
+    client.create_multipart_upload.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_s3_resume_of_an_ended_upload_without_its_object_is_invalid():
+    from botocore.exceptions import ClientError
+
+    client = MagicMock()
+    client.list_parts.side_effect = ClientError({"Error": {"Code": "NoSuchUpload"}}, "ListParts")
+    client.head_object.side_effect = ClientError({"Error": {"Code": "404"}}, "HeadObject")
+    resume = {"uri": "s3://b/k", "size": 20, "offset": 10, "upload_id": "u1", "parts": []}
+    with pytest.raises(RelayStateInvalid):
+        await open_s3_relay(client, "b", "k", "s3://b/k", 20, resume)
+
+
+@pytest.mark.asyncio
+async def test_a_huge_s3_relay_reads_at_most_the_relay_buffer_and_spools_each_part():
+    from app.adapters.storage import relay as relay_module
+
+    client = MagicMock()
+    client.create_multipart_upload.return_value = {"UploadId": "u"}
+    size = 500 * 1024**3
+    big = await open_s3_relay(client, "b", "k", "s3://b/k", size, None)
+    assert big.chunk_bytes <= relay_module.RELAY_CHUNK_BYTES  # 8 MiB in memory, whatever the part size
+
+    bodies = []
+    client.upload_part.side_effect = lambda **kw: bodies.append(kw["Body"].read()) or {"ETag": f"e{len(bodies)}"}
+    with (
+        patch.object(relay_module, "_s3_part_bytes", return_value=10),
+        patch.object(relay_module, "RELAY_CHUNK_BYTES", 4),
+    ):
+        small = await open_s3_relay(client, "b", "k2", "s3://b/k2", 14, None)
+        while small.position < 14:
+            await small.write(b"z" * small.next_length)
+    assert bodies == [b"z" * 10, b"z" * 4]
+    assert small.offset == 14
+
+
+@pytest.mark.asyncio
+async def test_abandoning_a_relay_ends_its_earlier_writer_on_each_store():
+    from app.adapters.storage.relay import GcsRelayUpload, abandon_gcs_relay, abandon_s3_relay
+
+    client = MagicMock()
+    await abandon_s3_relay(client, "b", "k", {"uri": "s3://b/k", "upload_id": "u1"})
+    client.abort_multipart_upload.assert_called_once_with(Bucket="b", Key="k", UploadId="u1")
+
+    deleted = []
+    with patch.object(GcsRelayUpload, "_delete", lambda self: deleted.append(self.session_url) or 499):
+        await abandon_gcs_relay({"uri": "gs://b/k", "size": 3, "session": "https://s"})
+    assert deleted == ["https://s"]

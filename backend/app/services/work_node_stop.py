@@ -1269,19 +1269,32 @@ async def relay_file(
         try:
             relay = await storage.open_relay(dest, source.size, resume)
         except RelayStateInvalid:
+            # Never a second writer at the same destination: the earlier one is ended first, this operation
+            # is retired, and the relay starts over on a fresh operation's own prefix.
+            if resume:
+                await storage.abandon_relay(dest, resume)
+            await operations.mark(op, "retired", cause="relay_invalid", relay_state=None)
+            op = await operations.reserve("relay", source.path)
+            op["ident"] = source.ident
+            dest = op["prefix"] + source.path
             relay = await storage.open_relay(dest, source.size, None)
-        while relay.offset < source.size:
-            length = min(relay.chunk_bytes, source.size - relay.offset)
+        if resume is None or op.get("relay_state") is None:
+            # Recorded before any byte is sent: a writer this Stop opened is always known for cleanup.
+            await operations.mark(op, "relaying", relay_state=_sealed(relay.state()))
+        while relay.position < source.size:
+            length = relay.next_length
             command = shell_join(
-                [python, "-I", "-c", _READ_RANGE, root, source.path, source.ident, str(relay.offset), str(length)]
+                [python, "-I", "-c", _READ_RANGE, root, source.path, source.ident, str(relay.position), str(length)]
             )
             status, data = await run_node_command(
                 address, command=command, timeout=COMMAND_TIMEOUT, max_output=length, **keys
             )
             if status != 0 or len(data) != length:
                 return None  # the source changed or could not be read: it must qualify again
+            before = relay.offset
             await relay.write(data)
-            await operations.mark(op, "relaying", relay_state=_sealed(relay.state()))
+            if relay.offset != before:  # only confirmed progress is recorded (a spooled part is not yet)
+                await operations.mark(op, "relaying", relay_state=_sealed(relay.state()))
             await progress.tick()
         await relay.finish()
         await operations.mark(op, "relayed", relay_state=None)
@@ -1290,6 +1303,22 @@ async def relay_file(
         return None
     finally:
         slot.release()
+
+
+async def abandon_relays(storage, operations_log: list) -> int:
+    """End every relay writer a finished Stop left open (a relay not ``relayed``: a multipart upload or a
+    resumable session still accepting bytes). Called once the Stop is over and the VM gone, so no relay
+    runs. Returns how many were ended; a store failure raises and leaves the work owed."""
+    ended = 0
+    for op in operations_log or []:
+        if op.get("kind") != "relay" or op.get("state") == "relayed":
+            continue
+        resume = _unsealed(op.get("relay_state"))
+        if not resume or not resume.get("uri"):
+            continue
+        await storage.abandon_relay(resume["uri"], resume)
+        ended += 1
+    return ended
 
 
 async def revalidate_save(*, address: str, keys: dict, storage, files, present: bool) -> str | None:

@@ -782,6 +782,11 @@ class StorageProvider(ABC):
         cannot confirm is redone. Raises ``RelayStateInvalid`` when the state names another relay."""
         raise NotImplementedError
 
+    async def abandon_relay(self, uri: str, resume: dict) -> None:
+        """End the writer an earlier relay's ``state()`` names (an S3 multipart upload, a GCS resumable
+        session, a local staging file) so nothing more can arrive. An already ended writer is not an error."""
+        raise NotImplementedError
+
     async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
         """SHA-256 of exactly ``length`` bytes at ``offset`` of the object version ``identity`` names.
 

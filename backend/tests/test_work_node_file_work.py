@@ -349,3 +349,29 @@ async def test_a_changed_storage_generation_publishes_and_registers_nothing(sess
         assert await store.read_bytes(saved.uri) == b"verified"
         work = await _work(node.id)
         assert work["state"] == "exhausted" and work["last_error"] == "storage_generation_changed"
+
+
+@pytest.mark.asyncio
+async def test_file_work_ends_every_relay_writer_the_stop_left_open(session, comp_bio_user, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from app.services import work_node_stop
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        open_state = {"uri": _recovery(store, node.id, "big.bin", "op-9"), "size": 9, "upload_id": "u1"}
+        done_state = {"uri": _recovery(store, node.id, "done.bin", "op-8"), "size": 9, "upload_id": "u2"}
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": []},
+            "stop": {
+                "operations": [
+                    {"kind": "relay", "state": "relaying", "relay_state": work_node_stop._sealed(open_state)},
+                    {"kind": "relay", "state": "relayed", "relay_state": work_node_stop._sealed(done_state)},
+                ]
+            },
+        }
+        await session.commit()
+        with patch.object(store, "abandon_relay", AsyncMock()) as abandon:
+            assert await _settle(comp_bio_user, node.id)
+        abandon.assert_awaited_once_with(open_state["uri"], open_state)

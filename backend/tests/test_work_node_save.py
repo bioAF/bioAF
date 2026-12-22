@@ -646,3 +646,57 @@ async def test_a_verification_cut_off_by_its_deadline_resumes_on_the_finished_co
     assert len([o for o in log[-1] if o.get("kind") == "dir"]) == 1  # one transfer, one destination
     proved = [o for attempt in offsets for o in attempt]
     assert len(proved) == len(set(proved)) == 12  # every range proved once, never restarted from zero
+
+
+@pytest.mark.asyncio
+async def test_an_unresumable_relay_ends_its_earlier_writer_and_starts_on_a_fresh_destination():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.adapters.storage.relay import RelayStateInvalid, RelayUpload
+
+    class Upload(RelayUpload):
+        async def write(self, data):
+            self.offset += len(data)
+
+        async def finish(self):
+            return None
+
+    storage = MagicMock()
+    storage.build_uri.side_effect = lambda bucket, key: f"gs://{bucket}/{key}"
+    opened: list = []
+
+    async def open_relay(uri, size, resume):
+        opened.append((uri, resume))
+        if resume is not None:
+            raise RelayStateInvalid("another relay")
+        return Upload(uri, size)
+
+    storage.open_relay = AsyncMock(side_effect=open_relay)
+    storage.abandon_relay = AsyncMock()
+    stored: list = []
+
+    async def store(log):
+        stored.append(json_copy(log))
+
+    ops = work_node_stop.Operations(
+        store=store, storage=storage, working_bucket="w", session_id=7, usual_prefix="gs://w/sessions/7/outputs/"
+    )
+    op = await ops.reserve("relay", "big.bin")
+    earlier = {"uri": op["prefix"] + "big.bin", "size": 3, "session": "https://old"}
+    op["relay_state"] = work_node_stop._sealed(earlier)
+    source = work_node_stop.SourceFile("big.bin", 3, "1:2")
+    with patch.object(work_node_stop, "run_node_command", AsyncMock(return_value=(0, b"abc"))):
+        uri = await work_node_stop.relay_file(
+            storage=storage,
+            address="10.0.0.5",
+            keys={},
+            source=source,
+            op=op,
+            operations=ops,
+            progress=work_node_stop.Progress(),
+            root="/outputs",
+            python="python3",
+        )
+    storage.abandon_relay.assert_awaited_once_with(earlier["uri"], earlier)
+    assert uri is not None and uri != earlier["uri"]  # never a second writer at the earlier destination
+    assert op["state"] == "retired" and op["cause"] == "relay_invalid"

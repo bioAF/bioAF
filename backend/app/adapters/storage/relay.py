@@ -35,6 +35,16 @@ class RelayUpload:
     def state(self) -> dict:
         return {"uri": self.uri, "size": self.size, "offset": self.offset}
 
+    @property
+    def position(self) -> int:
+        """The next source offset to send: the confirmed offset plus anything accepted but not yet stored."""
+        return self.offset
+
+    @property
+    def next_length(self) -> int:
+        """How many bytes the next write takes (at most the relay buffer)."""
+        return min(self.chunk_bytes, self.size - self.position)
+
     async def write(self, data: bytes) -> None:
         raise NotImplementedError
 
@@ -104,28 +114,68 @@ def open_local_relay(fs, uri: str, size: int, resume: dict | None) -> LocalRelay
 
 @dataclass
 class S3RelayUpload(RelayUpload):
+    """An S3 multipart upload. Each part is the shared multipart size for the object (up to 10,000 parts),
+    which can exceed the relay buffer: the bytes of a part are spooled to a private temporary file as they
+    arrive (at most ``RELAY_CHUNK_BYTES`` in memory) and the part is sent from it once full. Only uploaded
+    parts are confirmed progress; a spooled, unsent part is read from the node again after a restart."""
+
     client: object = None
     bucket: str = ""
     key: str = ""
     upload_id: str = ""
     parts: list = field(default_factory=list)
+    part_bytes: int = RELAY_CHUNK_BYTES
+    # Set when the upload had already completed (a lost completion reply settled from the object).
+    completed: ObjectIdentity | None = None
+    _spool: object = None
+    _spooled: int = 0
 
     def state(self) -> dict:
         return {**super().state(), "upload_id": self.upload_id, "parts": self.parts}
 
+    @property
+    def position(self) -> int:
+        return self.offset + self._spooled
+
+    @property
+    def next_length(self) -> int:
+        return min(self.chunk_bytes, self.part_bytes - self._spooled, self.size - self.position)
+
     async def write(self, data: bytes) -> None:
+        import tempfile
+
+        if len(data) > self.next_length:
+            raise RelayStateInvalid("a write crosses the part boundary")
+
+        if self._spool is None:
+            self._spool = tempfile.TemporaryFile(prefix="bioaf-relay-")
+        spool = self._spool
+        await asyncio.to_thread(spool.write, data)  # type: ignore[attr-defined]
+        self._spooled += len(data)
+        if self._spooled < self.part_bytes and self.position < self.size:
+            return
         number = len(self.parts) + 1
-        answer = await asyncio.to_thread(
-            lambda: self.client.upload_part(  # type: ignore[attr-defined]
-                Bucket=self.bucket, Key=self.key, UploadId=self.upload_id, PartNumber=number, Body=data
+        length = self._spooled
+
+        def upload():
+            spool.seek(0)  # type: ignore[attr-defined]
+            answer = self.client.upload_part(  # type: ignore[attr-defined]
+                Bucket=self.bucket, Key=self.key, UploadId=self.upload_id, PartNumber=number, Body=spool
             )
-        )
-        self.parts.append({"number": number, "etag": answer["ETag"], "size": len(data)})
-        self.offset += len(data)
+            spool.seek(0)  # type: ignore[attr-defined]
+            spool.truncate()  # type: ignore[attr-defined]
+            return answer
+
+        answer = await asyncio.to_thread(upload)
+        self.parts.append({"number": number, "etag": answer["ETag"], "size": length})
+        self.offset += length
+        self._spooled = 0
 
     async def finish(self) -> ObjectIdentity:
         from botocore.exceptions import ClientError
 
+        if self.completed is not None:
+            return self.completed
         if self.offset != self.size:
             raise RelayStateInvalid("relay incomplete")
         try:
@@ -142,17 +192,13 @@ class S3RelayUpload(RelayUpload):
                 raise
             # The upload ended: an earlier completion whose reply was lost, settled from the object itself
             # (its bytes are proved range by range afterwards). Any other object at the key is not ours.
-            answer = await asyncio.to_thread(
-                lambda: self.client.head_object(Bucket=self.bucket, Key=self.key)  # type: ignore[attr-defined]
+            settled = await asyncio.to_thread(
+                _completed_object, self.client, self.bucket, self.key, self.uri, self.size
             )
-            if int(answer.get("ContentLength") or -1) != self.size:
+            if settled is None:
                 raise RelayStateInvalid("the upload ended without this relay's object") from exc
-        version = answer.get("VersionId")
-        return ObjectIdentity(
-            uri=self.uri,
-            size_bytes=self.size,
-            version=f"versionid:{version}" if version else f"etag:{answer.get('ETag', '')}",
-        )
+            return settled
+        return _s3_identity(self.uri, self.size, answer)
 
     async def abort(self) -> None:
         await asyncio.to_thread(
@@ -162,38 +208,85 @@ class S3RelayUpload(RelayUpload):
         )
 
 
+def _s3_identity(uri: str, size: int, answer: dict) -> ObjectIdentity:
+    version = answer.get("VersionId")
+    return ObjectIdentity(
+        uri=uri, size_bytes=size, version=f"versionid:{version}" if version else f"etag:{answer.get('ETag', '')}"
+    )
+
+
+def _completed_object(client, bucket: str, key: str, uri: str, size: int) -> ObjectIdentity | None:
+    """The object an ended upload left at the key when it has exactly the relay's size, else None."""
+    from botocore.exceptions import ClientError
+
+    try:
+        answer = client.head_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+    if int(answer.get("ContentLength") or -1) != size:
+        return None
+    return _s3_identity(uri, size, answer)
+
+
+def _s3_relay(client, bucket, key, uri, size, *, upload_id, parts=(), completed=None) -> S3RelayUpload:
+    part_bytes = _s3_part_bytes(size)
+    return S3RelayUpload(
+        uri,
+        size,
+        size if completed is not None else sum(p["size"] for p in parts),
+        chunk_bytes=min(RELAY_CHUNK_BYTES, part_bytes),
+        client=client,
+        bucket=bucket,
+        key=key,
+        upload_id=upload_id,
+        parts=list(parts),
+        part_bytes=part_bytes,
+        completed=completed,
+    )
+
+
 async def open_s3_relay(client, bucket: str, key: str, uri: str, size: int, resume: dict | None) -> S3RelayUpload:
+    from botocore.exceptions import ClientError
+
     if resume:
         if resume.get("uri") != uri or resume.get("size") != size or not resume.get("upload_id"):
             raise RelayStateInvalid("another relay")
-        confirmed = await asyncio.to_thread(_confirmed_parts, client, bucket, key, resume["upload_id"])
+        try:
+            confirmed = await asyncio.to_thread(_confirmed_parts, client, bucket, key, resume["upload_id"])
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "NoSuchUpload":
+                raise
+            # The upload ended (a completion whose reply was lost, or an abort): settled from the object.
+            settled = await asyncio.to_thread(_completed_object, client, bucket, key, uri, size)
+            if settled is None:
+                raise RelayStateInvalid("the upload ended without this relay's object") from exc
+            return _s3_relay(client, bucket, key, uri, size, upload_id=resume["upload_id"], completed=settled)
         parts = []
         for p in resume.get("parts") or []:  # only the leading run of parts S3 confirms with the same ETag
             if confirmed.get(p["number"]) != p["etag"]:
                 break
             parts.append(p)
-        return S3RelayUpload(
-            uri,
-            size,
-            sum(p["size"] for p in parts),
-            chunk_bytes=_s3_part_bytes(size),
-            client=client,
-            bucket=bucket,
-            key=key,
-            upload_id=resume["upload_id"],
-            parts=parts,
-        )
+        return _s3_relay(client, bucket, key, uri, size, upload_id=resume["upload_id"], parts=parts)
     answer = await asyncio.to_thread(lambda: client.create_multipart_upload(Bucket=bucket, Key=key))
-    return S3RelayUpload(
-        uri,
-        size,
-        0,
-        chunk_bytes=_s3_part_bytes(size),
-        client=client,
-        bucket=bucket,
-        key=key,
-        upload_id=answer["UploadId"],
-    )
+    return _s3_relay(client, bucket, key, uri, size, upload_id=answer["UploadId"])
+
+
+async def abandon_s3_relay(client, bucket: str, key: str, resume: dict) -> None:
+    """End an earlier relay's multipart upload so nothing more can arrive (an ended upload is already so)."""
+    from botocore.exceptions import ClientError
+
+    if not resume.get("upload_id"):
+        return
+    try:
+        await asyncio.to_thread(
+            lambda: client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=resume["upload_id"])
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "NoSuchUpload":
+            raise
 
 
 def _s3_part_bytes(size: int) -> int:
@@ -259,6 +352,23 @@ class GcsRelayUpload(RelayUpload):
             raise RelayStateInvalid("relay incomplete")
         return await self.identity_reader(self.uri)  # type: ignore[operator]
 
+    def _delete(self) -> int:
+        """Cancel the resumable session (GCS answers 499); an ended session answers 4xx, also ended."""
+        import urllib.error
+        import urllib.request
+
+        request = urllib.request.Request(self.session_url, method="DELETE")
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.status
+        except urllib.error.HTTPError as exc:
+            if 400 <= exc.code < 500:
+                return exc.code
+            raise
+
+    async def abort(self) -> None:
+        await asyncio.to_thread(self._delete)
+
     async def confirmed_offset(self) -> int:
         status, headers = await asyncio.to_thread(self._put, b"", f"bytes */{self.size}")
         if status in (200, 201):
@@ -284,3 +394,22 @@ async def open_gcs_relay(store, uri: str, size: int, resume: dict | None) -> Gcs
         return relay
     url = await store.create_resumable_upload_url(uri, size_bytes=size)
     return GcsRelayUpload(uri, size, 0, RELAY_CHUNK_BYTES, session_url=url, identity_reader=store.object_identity)
+
+
+async def abandon_gcs_relay(resume: dict) -> None:
+    """Cancel an earlier relay's resumable session so nothing more can arrive at its object."""
+    if not resume.get("session"):
+        return
+    relay = GcsRelayUpload(resume.get("uri") or "", int(resume.get("size") or 0), session_url=resume["session"])
+    await relay.abort()
+
+
+def abandon_local_relay(fs, resume: dict) -> None:
+    """Remove an earlier local relay's staging file (nothing was published from it)."""
+    root = os.path.join(fs._base(), ".bioaf-relay")  # type: ignore[attr-defined]
+    staging = resume.get("staging") or ""
+    if staging and os.path.dirname(staging) == root:
+        try:
+            os.unlink(staging)
+        except FileNotFoundError:
+            pass

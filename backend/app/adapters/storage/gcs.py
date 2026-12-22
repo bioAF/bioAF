@@ -836,6 +836,14 @@ class GcsStorageProvider(StorageProvider):
             return await asyncio.to_thread(open_local_relay, self._local_fs(), uri, size, resume)
         return await open_gcs_relay(self, uri, size, resume)
 
+    async def abandon_relay(self, uri: str, resume: dict) -> None:
+        from app.adapters.storage.relay import abandon_gcs_relay, abandon_local_relay
+
+        if self.is_local:
+            await asyncio.to_thread(abandon_local_relay, self._local_fs(), resume)
+            return
+        await abandon_gcs_relay(resume)
+
     async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
         from app.adapters.storage.digest import ordered_range_sha256
 

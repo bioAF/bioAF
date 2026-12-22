@@ -199,7 +199,11 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
     from app.adapters.models import ObjectIdentity
     from app.services.session_output_service import SessionOutputService
     from app.services.storage_cleanup import remove_unclaimed
+    from app.services.work_node_stop import abandon_relays
 
+    # Relay writers the Stop left open (an interrupted multipart upload or resumable session) are ended
+    # first, so nothing more can arrive under the recovery prefix and no upload keeps accruing storage.
+    await abandon_relays(storage, ((node.provider_metadata or {}).get("stop") or {}).get("operations") or [])
     published = work.get("published") or {}
     retained: list[str] = []
     removed: set[str] = set()
