@@ -6479,6 +6479,11 @@
    "evidence": [],
    "route": "none"
   },
+  "test_storage_relay.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_storage_staging_image.py": {
    "category": "no_database",
    "evidence": [],

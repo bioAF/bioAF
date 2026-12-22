@@ -822,6 +822,15 @@ class S3StorageProvider(StorageProvider):
             on_progress=on_progress,
         )
 
+    async def open_relay(self, uri: str, size: int, resume: dict | None = None):
+        from app.adapters.storage.relay import open_local_relay, open_s3_relay
+
+        if self.is_local:
+            return await asyncio.to_thread(open_local_relay, self._local_fs(), uri, size, resume)
+        creds = await self._get_credentials()
+        bucket, key = self._parse_uri(uri)
+        return await open_s3_relay(self._get_s3_client(creds), bucket, key, uri, size, resume)
+
     async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
         from app.adapters.storage.digest import ordered_range_sha256
 

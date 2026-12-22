@@ -21,6 +21,7 @@ and the stored object's version are unchanged.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -782,6 +783,14 @@ async def _probe(address: str, keys: dict, op: dict, *, python: str) -> str:
     return "unresolved"
 
 
+def _relay_operation(operations: Operations, source: SourceFile) -> dict | None:
+    """An unfinished relay of exactly this source file (same path and identity), to resume."""
+    for op in reversed(operations.log):
+        if op.get("kind") == "relay" and op.get("path") == source.path and op.get("state") not in ("relayed",):
+            return op if op.get("ident") == source.ident else None
+    return None
+
+
 def _durable_version(version: str) -> bool:
     """A version that names immutable bytes (GCS generation, S3 version ID, the local store's inode stamp)."""
     return version.startswith(("generation:", "versionid:", "local:"))
@@ -887,6 +896,24 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
             first.checks[source.path].get("md5") or first.checks[source.path].get("ranges") is not None
         ):
             continue
+        pending_relay = _relay_operation(operations, source)
+        if pending_relay is not None:
+            uri = await relay_file(
+                storage=storage,
+                address=address,
+                keys=keys,
+                source=source,
+                op=pending_relay,
+                operations=operations,
+                progress=progress,
+                root=root,
+                python=python,
+            )
+            if uri is None:
+                relay.append(source.path)
+            else:
+                locations[source.path] = uri
+            continue
         op = await operations.reserve("file", source.path)
         uri = op["prefix"] + source.path
         path = f"{root}/{source.path}"
@@ -900,12 +927,29 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
             continue
         await operations.mark(op, "retired", cause=outcome)
         if outcome == "timeout":
-            relay.append(source.path)
+            # This file qualifies for relay: its own copy ran to the full timeout and was ended.
             await operations.mark(op, "retired", cause=outcome, relay={"path": source.path, "ident": source.ident})
+            relay_op = _relay_operation(operations, source) or await operations.reserve("relay", source.path)
+            relay_op.setdefault("ident", source.ident)
+            uri = await relay_file(
+                storage=storage,
+                address=address,
+                keys=keys,
+                source=source,
+                op=relay_op,
+                operations=operations,
+                progress=progress,
+                root=root,
+                python=python,
+            )
+            if uri is None:
+                relay.append(source.path)
+                continue
+            locations[source.path] = uri
             continue
         return SaveResult(False, STOP_SAVE_FAILED, detail=f"a file's copy {outcome}", checks=first.checks)
     if relay:
-        return SaveResult(False, STOP_SAVE_FAILED, detail=f"{len(relay)} file(s) need a relay", checks=first.checks)
+        return SaveResult(False, STOP_SAVE_FAILED, detail=f"{len(relay)} relay(s) not finished", checks=first.checks)
     return await save_and_verify(
         sync_command=None,
         address=address,
@@ -919,3 +963,113 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         python=python,
         locations=locations,
     )
+
+
+# -- Relay of one file whose own copy timed out ------------------------------------------------------
+
+_READ_RANGE = r"""
+import os, stat, sys
+root, rel, ident, offset, length = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+fd = os.open(os.path.join(root, rel), os.O_RDONLY | os.O_NOFOLLOW)
+def current():
+    s = os.fstat(fd)
+    return "%d:%d:%d:%d" % (s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns), s
+now, st = current()
+if not stat.S_ISREG(st.st_mode) or now != ident: sys.exit(4)
+os.lseek(fd, offset, os.SEEK_SET)
+out = sys.stdout.buffer; left = length
+while left:
+    chunk = os.read(fd, min(left, 1 << 20))
+    if not chunk: sys.exit(5)
+    out.write(chunk); left -= len(chunk)
+out.flush()
+if current()[0] != ident: sys.exit(4)
+"""
+
+# One active relay per backend process, across API and scheduled Stops.
+_RELAY_SLOT: asyncio.Semaphore | None = None
+# Time kept back before the save deadline to record the result under the claim.
+RELAY_RESERVE = timedelta(minutes=1)
+
+
+def _relay_slot() -> asyncio.Semaphore:
+    global _RELAY_SLOT
+    if _RELAY_SLOT is None:
+        _RELAY_SLOT = asyncio.Semaphore(1)
+    return _RELAY_SLOT
+
+
+def _sealed(state: dict) -> str:
+    import json
+
+    from app.platform import encryption_service
+
+    return encryption_service.encrypt(json.dumps(state)) or ""
+
+
+def _unsealed(sealed: str | None) -> dict | None:
+    import json
+
+    from app.platform import encryption_service
+
+    if not sealed:
+        return None
+    try:
+        return json.loads(encryption_service.decrypt(sealed) or "null")
+    except Exception:
+        return None
+
+
+async def relay_file(
+    *,
+    storage,
+    address: str,
+    keys: dict,
+    source: SourceFile,
+    op: dict,
+    operations: Operations,
+    progress: Progress,
+    root: str,
+    python: str,
+) -> str | None:
+    """Stream ``source`` from the node through the backend into ``op``'s fresh object, resuming the relay
+    recorded on ``op``. Returns the object's URI once published, or None (progress kept for the next
+    attempt). The relay state (a GCS session URL is a bearer credential) is stored encrypted, never logged."""
+    from app.adapters.storage.relay import RELAY_CHUNK_BYTES, RelayStateInvalid
+    from app.platform.shell_args import shell_join
+
+    remaining = (progress.save_deadline - _now() - RELAY_RESERVE).total_seconds()
+    if remaining <= 0:
+        return None
+    slot = _relay_slot()
+    try:
+        await asyncio.wait_for(slot.acquire(), timeout=remaining)
+    except TimeoutError:
+        return None  # waiting for the relay slot never renews the claim
+    try:
+        dest = op["prefix"] + source.path
+        resume = _unsealed(op.get("relay_state"))
+        try:
+            relay = await storage.open_relay(dest, source.size, resume)
+        except RelayStateInvalid:
+            relay = await storage.open_relay(dest, source.size, None)
+        while relay.offset < source.size:
+            length = min(RELAY_CHUNK_BYTES, source.size - relay.offset)
+            command = shell_join(
+                [python, "-I", "-c", _READ_RANGE, root, source.path, source.ident, str(relay.offset), str(length)]
+            )
+            status, data = await run_node_command(
+                address, command=command, timeout=COMMAND_TIMEOUT, max_output=length, **keys
+            )
+            if status != 0 or len(data) != length:
+                return None  # the source changed or could not be read: it must qualify again
+            await relay.write(data)
+            await operations.mark(op, "relaying", relay_state=_sealed(relay.state()))
+            await progress.tick()
+        await relay.finish()
+        await operations.mark(op, "relayed", relay_state=None)
+        return dest
+    except TimeoutError:
+        return None
+    finally:
+        slot.release()

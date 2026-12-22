@@ -776,6 +776,12 @@ class StorageProvider(ABC):
         """
         raise NotImplementedError
 
+    async def open_relay(self, uri: str, size: int, resume: dict | None = None):
+        """A resumable backend-side upload of exactly ``size`` bytes to the fresh object ``uri``
+        (``storage.relay.RelayUpload``). ``resume`` is an earlier relay's ``state()``; progress the store
+        cannot confirm is redone. Raises ``RelayStateInvalid`` when the state names another relay."""
+        raise NotImplementedError
+
     async def range_sha256(self, identity: ObjectIdentity, offset: int, length: int) -> str:
         """SHA-256 of exactly ``length`` bytes at ``offset`` of the object version ``identity`` names.
 

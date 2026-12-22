@@ -242,7 +242,7 @@ def _local_node(tmp_path, storage_fs_root):
     store = GcsStorageProvider(mode=ComputeMode.LOCAL)
     fs = LocalObjectFilesystem(str(storage_fs_root), store._parse_uri, store.build_uri)
 
-    async def run_node_command(address, *, command, stdin=None, timeout=300, **keys):
+    async def run_node_command(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
         proc = await asyncio.create_subprocess_exec(
             "bash", "-c", command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
         )

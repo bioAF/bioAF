@@ -30,7 +30,7 @@ def node(tmp_path):
     fs = LocalObjectFilesystem(str(tmp_path / "objects"), store._parse_uri, store.build_uri)
     calls: list[str] = []
 
-    async def run_node_command(address, *, command, stdin=None, timeout=300, **keys):
+    async def run_node_command(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
         calls.append(command)
         assert keys == {"sync_private_key": "sync-private", "host_public_key": "ssh-ed25519 AAAAhost"}
         proc = await asyncio.create_subprocess_exec(
@@ -383,9 +383,10 @@ async def test_a_directory_sync_that_reaches_its_timeout_continues_one_file_per_
 
 
 @pytest.mark.asyncio
-async def test_a_file_whose_own_copy_times_out_is_marked_for_relay_and_the_save_stays_owed(recovering):
+async def test_a_file_whose_own_copy_times_out_is_relayed_through_the_backend_and_verified(recovering):
     _write(recovering.root, "a.txt", b"alpha")
-    _write(recovering.root, "huge.bin", b"h" * 100)
+    huge = os.urandom(3000)
+    _write(recovering.root, "huge.bin", huge)
     ops, log = _operations(recovering)
     real = recovering.store.cli_copy_out_file.side_effect
 
@@ -393,10 +394,85 @@ async def test_a_file_whose_own_copy_times_out_is_marked_for_relay_and_the_save_
         return "sleep 30" if local.endswith("huge.bin") else real(local, uri)
 
     recovering.store.cli_copy_out_file.side_effect = slow
-    result = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
-    assert (result.ok, result.reason) == (False, "save_failed")
-    relayed = [o for o in log[-1] if o.get("relay")]
-    assert [o["relay"]["path"] for o in relayed] == ["huge.bin"]
+    with patch("app.adapters.storage.relay.RELAY_CHUNK_BYTES", 1024):
+        result = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
+    assert result.ok, result.detail
+    relayed = [o for o in log[-1] if o["kind"] == "relay"]
+    assert [(o["path"], o["state"]) for o in relayed] == [("huge.bin", "relayed")]
+    saved = {f.path: f for f in result.files}
+    assert saved["huge.bin"].uri == relayed[0]["prefix"] + "huge.bin"
+    assert await recovering.store.read_bytes(saved["huge.bin"].uri) == huge
+    # The relay state (a session handle on GCS) is stored only encrypted, and cleared once published.
+    assert all("relay_state" not in o or o["relay_state"] is None for o in log[-1])
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_relay_resumes_from_its_confirmed_offset(recovering):
+    from datetime import datetime, timedelta, timezone
+
+    data = os.urandom(4096)
+    _write(recovering.root, "huge.bin", data)
+    ops, log = _operations(recovering)
+    recovering.store.cli_copy_out_file.side_effect = lambda local, uri: "sleep 30"
+    reads: list[str] = []
+    real = work_node_stop.run_node_command.side_effect
+
+    async def counting(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
+        if "O_NOFOLLOW" in command and "out.write(chunk)" in command:
+            reads.append(command.split()[-2])  # the offset argument
+        return await real(address, command=command, stdin=stdin, timeout=timeout, **keys)
+
+    class StopsAfterTwoChunks(work_node_stop.Progress):
+        ticks = 0
+
+        async def tick(self):
+            self.ticks += 1
+            if len(reads) >= 2:
+                self.save_deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
+            await super().tick()
+
+    with (
+        patch("app.adapters.storage.relay.RELAY_CHUNK_BYTES", 1024),
+        patch.object(work_node_stop, "run_node_command", side_effect=counting),
+        patch.object(work_node_stop, "RELAY_RESERVE", timedelta(seconds=0)),
+    ):
+        first = await work_node_stop.save_with_recovery(
+            adapter=_Adapter(recovering, hang_sync=True),
+            address="10.0.0.5",
+            sync_private_key="sync-private",
+            host_public_key="ssh-ed25519 AAAAhost",
+            storage=recovering.store,
+            operations=ops,
+            progress=StopsAfterTwoChunks(),
+            root=str(recovering.root),
+            python=sys.executable,
+        )
+        assert not first.ok
+        assert [o["state"] for o in log[-1] if o["kind"] == "relay"] == ["relaying"]
+        reads.clear()
+        again_ops = work_node_stop.Operations(
+            store=ops.store,
+            storage=recovering.store,
+            working_bucket="bioaf-working",
+            session_id=7,
+            usual_prefix=PREFIX,
+            log=json_copy(log[-1]),
+            usual_allowed=False,
+        )
+        second = await work_node_stop.save_with_recovery(
+            adapter=_Adapter(recovering, hang_sync=True),
+            address="10.0.0.5",
+            sync_private_key="sync-private",
+            host_public_key="ssh-ed25519 AAAAhost",
+            storage=recovering.store,
+            operations=again_ops,
+            root=str(recovering.root),
+            python=sys.executable,
+        )
+    assert second.ok, second.detail
+    assert reads and int(reads[0].strip("'")) >= 2048  # resumed, not restarted from byte zero
+    (saved,) = second.files
+    assert await recovering.store.read_bytes(saved.uri) == data
 
 
 @pytest.mark.asyncio
@@ -407,7 +483,7 @@ async def test_a_lost_reply_is_settled_from_the_operation_record(recovering):
     ops, _ = _operations(recovering)
     real = work_node_stop.run_node_command.side_effect
 
-    async def lose_first_reply(address, *, command, stdin=None, timeout=300, **keys):
+    async def lose_first_reply(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
         result = await real(address, command=command, stdin=stdin, timeout=timeout, **keys)
         # The first wrapped command runs to completion on the node, but its reply never arrives.
         if "os.fork()" in command and not lose_first_reply.__dict__.get("lost"):

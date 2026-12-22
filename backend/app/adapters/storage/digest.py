@@ -210,7 +210,12 @@ def forward_source(file_obj, size_bytes: int | None):
 
 
 async def ordered_range_sha256(
-    read: Callable[[int], bytes], close: Callable[[], None], *, uri: str, length: int, chunk_size: int = DIGEST_CHUNK_BYTES
+    read: Callable[[int], bytes],
+    close: Callable[[], None],
+    *,
+    uri: str,
+    length: int,
+    chunk_size: int = DIGEST_CHUNK_BYTES,
 ) -> str:
     """SHA-256 of exactly ``length`` bytes from ``read`` (a reader already positioned at the range's start),
     hashed in bounded chunks off the event loop. A short or long read is ObjectChanged."""
