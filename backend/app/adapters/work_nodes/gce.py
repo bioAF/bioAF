@@ -330,9 +330,7 @@ class GceVmInstance(VmInstance):
         image_uri = vm_spec.get("image_uri", "")
         if not image_uri:
             raise ValidationError("No image_uri provided for work node")
-        machine_type = (
-            vm_spec.get("native_machine_type") or vm_spec.get("gce_machine_type") or vm_spec.get("machine_type")
-        )
+        machine_type = vm_spec.get("native_machine_type")
         # Service account attached to the work-node VM. The legacy gcp_service_account_email field is used for
         # bioaf-bootstrap impersonation, NOT for VM identity, so it is intentionally not consulted here.
         sa_email = vm_spec.get("service_account_email") or cfg.get("notebook_runner_sa_email", "")
@@ -758,7 +756,7 @@ class GceVmInstance(VmInstance):
         bounded read per zone). None when a read fails: the insert's own refusal is then authoritative."""
         if self.is_local:
             return None
-        native = vm_spec.get("native_machine_type") or vm_spec.get("gce_machine_type")
+        native = vm_spec.get("native_machine_type")
         accelerator = vm_spec.get("accelerator_type")
         zones = [p.zone for p in target.placements if p.zone]
         if not native or not zones:
@@ -790,7 +788,7 @@ class GceVmInstance(VmInstance):
 
     async def incompatible_image(self, vm_spec: dict, target) -> str | None:
         """The pinned image's architecture against the machine type's (read in the first candidate zone)."""
-        native = vm_spec.get("native_machine_type") or vm_spec.get("gce_machine_type")
+        native = vm_spec.get("native_machine_type")
         parts = str(vm_spec.get("image_uri") or "").split("/")
         zones = [p.zone for p in target.placements if p.zone]
         if self.is_local or not native or not zones or len(parts) < 5 or parts[2:4] != ["global", "images"]:

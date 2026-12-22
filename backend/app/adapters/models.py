@@ -410,6 +410,12 @@ DIGEST_CHUNK_BYTES = 8 * 1024 * 1024
 MAX_STREAM_UPLOAD_BYTES = 10_000 * 128 * 1024 * 1024
 
 
+def immutable_version(version: str) -> bool:
+    """Whether an ``ObjectIdentity.version`` names immutable bytes: a GCS generation, an S3 version ID or the
+    local store's inode stamp (an S3 ETag alone does not: a later write can reuse the key)."""
+    return version.startswith(("generation:", "versionid:", "local:"))
+
+
 class ObjectIdentity(BaseModel):
     """One exact stored object: its size, its version identity, and a trustworthy native MD5 if any.
 

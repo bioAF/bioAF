@@ -55,8 +55,7 @@ def _spec(**over) -> dict:
         "organization_id": 1,
         "user_id": 3,
         "machine_type": "n2-standard-4",
-        "gce_machine_type": "n2-standard-4",
-        "ec2_instance_type": "m5.xlarge",
+        "native_machine_type": "n2-standard-4",
         "image_uri": "ami-0123456789abcdef0",
         "image_id": "ami-0123456789abcdef0",
         "image_verified": True,
@@ -82,7 +81,9 @@ async def test_ec2_an_empty_listing_after_a_created_reply_is_not_proof_of_no_vm(
     ec2 = FakeEc2()
     provider = _ec2_provider()
     with patch.object(provider, "_client", return_value=ec2):
-        outcome = await provider.send_request(_spec(), _placement("us-west-1a", "subnet-a"), idempotency="attempt-1-0")
+        outcome = await provider.send_request(
+            _spec(native_machine_type="m5.xlarge"), _placement("us-west-1a", "subnet-a"), idempotency="attempt-1-0"
+        )
         ec2.hidden.add(outcome.instance.name)  # DescribeInstances lags the create
         requests = [
             {"key": "subnet-a", "state": "created", "idempotency": "attempt-1-0", "instance_id": outcome.instance.name}
@@ -115,7 +116,9 @@ async def test_ec2_a_lost_reply_stays_unresolved_and_settles_to_its_instance():
     ec2 = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
     provider = _ec2_provider()
     with patch.object(provider, "_client", return_value=ec2):
-        sent = await provider.send_request(_spec(), _placement("us-west-1a", "subnet-a"), idempotency="attempt-1-0")
+        sent = await provider.send_request(
+            _spec(native_machine_type="m5.xlarge"), _placement("us-west-1a", "subnet-a"), idempotency="attempt-1-0"
+        )
         assert sent.kind == "uncertain"
         settled = await provider.settle_launch(
             [{"key": "subnet-a", "state": "requested", "idempotency": "attempt-1-0"}], session_id=7
@@ -229,7 +232,7 @@ async def _ec2_send(ec2, placement=None, token="attempt-1-a"):
     provider = _ec2_provider()
     with patch.object(provider, "_client", return_value=ec2):
         return await provider.send_request(
-            _spec(), placement or _placement("us-west-1a", "subnet-a"), idempotency=token
+            _spec(native_machine_type="m5.xlarge"), placement or _placement("us-west-1a", "subnet-a"), idempotency=token
         )
 
 

@@ -307,7 +307,7 @@ class Ec2VmInstance(VmInstance):
         """The candidate zones whose offerings include the requested instance type (one bounded lookup)."""
         if self.is_local:
             return None
-        native = vm_spec.get("native_machine_type") or vm_spec.get("ec2_instance_type")
+        native = vm_spec.get("native_machine_type")
         zones = [p.zone for p in target.placements if p.zone]
         if not native or not zones:
             return None
@@ -329,7 +329,7 @@ class Ec2VmInstance(VmInstance):
 
     async def incompatible_image(self, vm_spec: dict, target) -> str | None:
         """The pinned AMI's architecture and boot mode against the instance type's supported ones."""
-        native = vm_spec.get("native_machine_type") or vm_spec.get("ec2_instance_type")
+        native = vm_spec.get("native_machine_type")
         image_id = vm_spec.get("image_id")
         if self.is_local or not native or not image_id:
             return None
@@ -401,9 +401,7 @@ class Ec2VmInstance(VmInstance):
             raise ValidationError("Work-node networking is not deployed. Deploy compute infrastructure first.")
         session_id = vm_spec.get("session_id", 0)
         user_id = vm_spec.get("user_id", 0)
-        instance_type = (
-            vm_spec.get("native_machine_type") or vm_spec.get("ec2_instance_type") or vm_spec.get("machine_type")
-        )
+        instance_type = vm_spec.get("native_machine_type")
         if not vm_spec.get("image_uri"):
             raise ValidationError("No image_uri provided for work node")
         # Only the image the service verified and pinned (step 11): never a name lookup or a raw ID here.

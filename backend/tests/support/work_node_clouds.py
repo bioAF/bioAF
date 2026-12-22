@@ -536,10 +536,28 @@ def stop_double(adapter):
     stack.enter_context(patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)))
     # The double's saved inventory has no stored objects: its versions stand as held (the real check is
     # proven in tests/test_work_node_file_work.py).
-    stack.enter_context(patch("app.services.work_node_service._holds_version", AsyncMock(return_value=True)))
+    from types import SimpleNamespace
+
+    from app.services.session_output_service import SessionOutputService
+
+    real_entries = SessionOutputService.saved_entries
+
+    async def held_entries(adapter, files, published, *, recovered):
+        held = SimpleNamespace(object_identity=AsyncMock(side_effect=lambda uri: _held(uri, files)))
+        return await real_entries(held, files, published, recovered=recovered)
+
+    stack.enter_context(patch.object(SessionOutputService, "saved_entries", side_effect=held_entries))
     stack.enter_context(patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0))
     stack.enter_context(patch.object(work_node_stop, "DELETE_POLLS", 2))
     return stack
+
+
+def _held(uri: str, files):
+    """The double's saved object at ``uri``, as still holding the version its save recorded."""
+    from app.adapters.models import ObjectIdentity
+
+    f = next(f for f in files if f["uri"] == uri)
+    return ObjectIdentity(uri=uri, size_bytes=int(f["size"]), version=f["version"])
 
 
 async def seed_working_bucket(session, name: str = "bioaf-working") -> None:

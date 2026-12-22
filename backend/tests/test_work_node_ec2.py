@@ -38,7 +38,7 @@ def _vm_spec(**over) -> dict:
         "session_id": 7,
         "user_id": 3,
         "machine_type": "n2-standard-4",
-        "ec2_instance_type": "m5.xlarge",
+        "native_machine_type": "m5.xlarge",
         "image_uri": "bioaf-worknode-bench-env-v1-1",
         # The service pins the verified image before the adapter is called (step 11).
         "image_id": "ami-new",

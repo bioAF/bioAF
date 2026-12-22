@@ -91,7 +91,7 @@ async def test_the_v100_alias_still_launches_on_gcp_as_today(
         )
     assert response.status_code == 200
     spec = adapter.launch_vm.await_args.args[0]
-    assert (spec["gce_machine_type"], spec["accelerator_type"], spec["accelerator_count"]) == (
+    assert (spec["native_machine_type"], spec["accelerator_type"], spec["accelerator_count"]) == (
         "n1-standard-16",
         "nvidia-tesla-v100",
         1,

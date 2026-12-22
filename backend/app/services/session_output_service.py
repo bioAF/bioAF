@@ -111,6 +111,40 @@ class SessionOutputService:
         return entries
 
     @staticmethod
+    async def saved_entries(
+        adapter, files: list[dict], published: dict[str, dict], *, recovered
+    ) -> tuple[list[dict], list[str]]:
+        """Which saved files register, and where: the one registration decision for a proven save.
+
+        A recovery copy (``recovered(file)``) registers only at its verified publication (``published``),
+        never where it was staged. A copy saved at its own path registers only while that path still holds
+        the exact version the save verified: a later object never stands in for saved bytes. Returns
+        (registration entries, [paths with no safe registration yet])."""
+        from app.adapters.models import StorageObjectNotFound
+
+        entries: list[dict] = []
+        unsafe: list[str] = []
+        for f in files:
+            if recovered(f):
+                record = published.get(f["path"])
+                if record is None:
+                    unsafe.append(f["path"])
+                    continue
+                uri = record["uri"]
+            else:
+                try:
+                    current = await adapter.object_identity(f["uri"])
+                except StorageObjectNotFound:
+                    current = None
+                if current is None or current.version != f["version"]:
+                    logger.warning("Saved output %s is no longer the saved version; kept", f["path"])
+                    unsafe.append(f["path"])
+                    continue
+                uri = f["uri"]
+            entries.append({"filename": f["path"].rsplit("/", 1)[-1], "gcs_uri": uri, "size_bytes": f["size"]})
+        return entries, unsafe
+
+    @staticmethod
     async def publication_holds(adapter, record: dict) -> bool:
         """Whether a recorded publication (``{"uri", "version", "size"}``) is still exactly at its URI."""
         from app.adapters.models import StorageObjectNotFound

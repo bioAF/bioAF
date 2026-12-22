@@ -10,6 +10,7 @@ is reached at its internal address and never retried over its public one. The SS
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 from app.adapters.models import NodeReportResult
 from app.adapters.work_nodes.node_ssh import (
@@ -32,21 +33,42 @@ def route_address(observation, sync_route: str | None) -> str | None:
     return observation.internal_address if sync_route == PRIVATE_ROUTE else observation.external_address
 
 
-async def reachable(adapter, binding: dict) -> tuple[str | None, str | None]:
-    """(address, None) when the bound instance may be contacted, else (None, the report outcome why not)."""
+@dataclass(frozen=True)
+class Contact:
+    """One read of the bound instance and what it allows: ``address`` set when it may be contacted, else
+    ``refused`` (the report outcome why not). ``observation`` is the read itself, for a caller (Stop) that
+    also decides from the instance's state."""
+
+    observation: object
+    address: str | None
+    refused: str | None
+
+
+async def contact(adapter, binding: dict) -> Contact:
+    """The one decision of whether, and where, the bound instance may be contacted (report, save, the checks
+    before deletion): only the recorded target (``target_mismatch``), only while running, only over the
+    recorded route."""
+    from app.platform.work_node_inventory import InstanceObservation
+
     if getattr(adapter, "is_local", False) is True:
-        return None, REPORT_UNAVAILABLE  # a simulated node has nothing to contact
+        return Contact(InstanceObservation(state="running"), None, REPORT_UNAVAILABLE)  # nothing to contact
     observation = await adapter.observe_instance(binding)
     if observation.state == "unknown":
-        return None, REPORT_UNAVAILABLE
+        return Contact(observation, None, REPORT_UNAVAILABLE)
     if observation.state == "absent" or not observation.identity_matches:
-        return None, REPORT_MISMATCH  # another instance, or none: never contacted
+        return Contact(observation, None, REPORT_MISMATCH)  # another instance, or none: never contacted
     if observation.state != "running":
-        return None, REPORT_UNREACHABLE
+        return Contact(observation, None, REPORT_UNREACHABLE)
     address = route_address(observation, binding.get("sync_route"))
     if not address:
-        return None, REPORT_UNREACHABLE
-    return address, None
+        return Contact(observation, None, REPORT_UNREACHABLE)
+    return Contact(observation, address, None)
+
+
+async def reachable(adapter, binding: dict) -> tuple[str | None, str | None]:
+    """(address, None) when the bound instance may be contacted, else (None, the report outcome why not)."""
+    seen = await contact(adapter, binding)
+    return seen.address, seen.refused
 
 
 async def read_report(

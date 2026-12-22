@@ -617,12 +617,6 @@ class StopClaim:
             raise ClaimLost()
 
 
-def _address(observation, sync_route: str | None) -> str | None:
-    from app.services.work_node_contact import route_address
-
-    return route_address(observation, sync_route)
-
-
 # EC2 lists a terminated instance (state "terminated") for about an hour; a NotFound right after a termination
 # is accepted can still answer for a running instance (eventual consistency). Only well past that listing
 # window is a NotFound for this accepted termination taken as final.
@@ -685,7 +679,10 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     binding = binding_of(node)
     if getattr(adapter, "is_local", False) is True:
         return StopResult(None, prefix=prefix)  # simulated nodes have no VM and nothing to save
-    observation = await adapter.observe_instance(binding)
+    from app.services.work_node_contact import contact
+
+    seen = await contact(adapter, binding)
+    observation = seen.observation
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     vm = node.provider_instance_id or node.gce_instance_name
@@ -706,7 +703,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     if observation.state != "running":
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     # The VM is running: the scientist may have kept working, so any earlier save is saved again.
-    address = _address(observation, node.sync_route)
+    address = seen.address
     if not (working_bucket and address and node.sync_private_key and node.host_public_key):
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
 
@@ -764,8 +761,9 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     await claim.store(state)  # committed before deletion is authorized
     if not await claim.renew():
         raise ClaimLost()
-    again = await adapter.observe_instance(binding)
-    if not again.identity_matches or again.state not in ("running", "stopping"):
+    again = await contact(adapter, binding)
+    if again.address != address:
+        # Immediately before deletion: the same verified instance, still running, at the same address.
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     # Immediately before deletion: the same files, unchanged, and the same stored versions. Anything written,
     # changed or removed since the inventory, or a stored copy replaced, keeps the VM for another save.
@@ -968,11 +966,6 @@ def _relay_operation(operations: Operations, source: SourceFile) -> dict | None:
     return None
 
 
-def _durable_version(version: str) -> bool:
-    """A version that names immutable bytes (GCS generation, S3 version ID, the local store's inode stamp)."""
-    return version.startswith(("generation:", "versionid:", "local:"))
-
-
 async def save_with_recovery(
     *,
     adapter,
@@ -1106,6 +1099,8 @@ def _complete(check: dict | None, size: int) -> bool:
 
 
 async def _save_file_by_file(*, adapter, address, keys, storage, operations, retired, previous, progress, root, python):
+    from app.adapters.models import immutable_version
+
     status, out = await run_node_command(
         address, command=inventory_command(root, python), timeout=_bounded(COMMAND_TIMEOUT), **keys
     )
@@ -1123,7 +1118,7 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
                 if (
                     relative
                     and relative not in locations
-                    and _durable_version((await storage.object_identity(obj.storage_uri)).version)
+                    and immutable_version((await storage.object_identity(obj.storage_uri)).version)
                 ):
                     locations[relative] = obj.storage_uri
         except Exception:

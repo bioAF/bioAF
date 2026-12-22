@@ -161,17 +161,6 @@ def _staged(uri: str, node_id: int) -> bool:
     return f"/work-node-saves/{int(node_id)}/" in uri
 
 
-async def _holds_version(storage, f: dict) -> bool:
-    """Whether ``f``'s name still holds the exact version its save verified."""
-    from app.adapters.models import StorageObjectNotFound
-
-    try:
-        current = await storage.object_identity(f["uri"])
-    except StorageObjectNotFound:
-        return False
-    return current.version == f["version"]
-
-
 async def _clean_recovery_prefixes(session, storage, node, work: dict, working_bucket: str) -> list[str]:
     """Remove this save's recorded recovery copies once their published copies are registered.
 
@@ -512,10 +501,8 @@ class WorkNodeService:
                 "organization_id": compute_session.organization_id,
                 "user_id": user_id,
                 "machine_type": machine_type,
-                # The resolved native machine (the one decision); the per-cloud names stay for older readers.
+                # The resolved native machine: the one machine decision the adapters act on.
                 "native_machine_type": machine.native_type,
-                "gce_machine_type": machine.native_type if machine.provider == "gcp" else mt.get("gce_machine_type"),
-                "ec2_instance_type": machine.native_type if machine.provider == "aws" else mt.get("ec2_instance_type"),
                 **image.as_spec(),
                 "input_files": input_files_spec,
                 "heartbeat_token": heartbeat_token,
@@ -1052,24 +1039,17 @@ class WorkNodeService:
                     unsafe += refused
                 else:
                     unsafe += [f["path"] for f in staged]
-            # A saved object is registered only while its name still holds the saved version: a later
-            # object (a late write from an already-submitted request) never stands in for saved bytes.
-            for f in committed.values():
-                if _staged(f["uri"], node.id):
-                    continue
-                if not await _holds_version(storage, f):
-                    logger.warning("Work node %d output %s: no longer the saved version; kept", node.id, f["path"])
-                    unsafe.append(f["path"])
+            # The registration decision for saved files is the output service's (staged copies at their
+            # publication only; a saved path only while it holds the saved version).
+            saved, refused_saves = await SessionOutputService.saved_entries(
+                storage,
+                [f for f in committed.values() if f["path"] not in unsafe],
+                published,
+                recovered=lambda f: _staged(f["uri"], node.id),
+            )
+            unsafe += refused_saves
             saved_paths = {f"outputs/{f['path']}" for f in committed.values()}
-            entries = [
-                {
-                    "filename": f["path"].rsplit("/", 1)[-1],
-                    "gcs_uri": published[f["path"]]["uri"] if f["path"] in published else f["uri"],
-                    "size_bytes": f["size"],
-                }
-                for f in committed.values()
-                if f["path"] not in unsafe and (f["path"] in published or not _staged(f["uri"], node.id))
-            ] + await SessionOutputService.late_captures(
+            entries = saved + await SessionOutputService.late_captures(
                 # Late writes are only the node's own shutdown capture, never at a saved path.
                 storage,
                 [o for o in listed if o.storage_uri not in committed],

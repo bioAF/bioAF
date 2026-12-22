@@ -31,7 +31,7 @@ def _spec(**over) -> dict:
         "organization_id": 1,
         "user_id": 3,
         "machine_type": "n2-standard-4",
-        "ec2_instance_type": "m5.xlarge",
+        "native_machine_type": "m5.xlarge",
         "image_uri": "bioaf-worknode-bench-v1-1",
         "launch_attempt_id": "attempt-1",
         "session_credentials": {"username": "scientist", "password_hash": "$2b$12$" + "x" * 53},
