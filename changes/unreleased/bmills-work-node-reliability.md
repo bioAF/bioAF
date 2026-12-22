@@ -112,3 +112,5 @@
 - Resume readiness of a bound Work Node launch that a restart left without an observer, with one observer per
   launch; complete a GCE binding recorded without its immutable ID from the launch's own settlement before
   anything is observed, saved or deleted.
+- Count an expired Stop attempt exactly once, together with marking it settled, and recheck the background
+  retry bound when the Stop runs, so background work never starts a fourth attempt.

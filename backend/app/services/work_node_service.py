@@ -811,6 +811,7 @@ class WorkNodeService:
         actor_user_id: int,
         old_status: str,
         stopped_event: tuple[str, str, str] | None = None,
+        background: bool = False,
     ) -> bool:
         """Run the provider save-then-delete for a claimed node and record the truthful outcome.
 
@@ -832,6 +833,15 @@ class WorkNodeService:
         claim.takeover = old_status == "stopping"
         if claim.takeover:
             await WorkNodeService._settle_expired_attempt(session, node, actor_user_id=actor_user_id)
+        if background and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS:
+            # The bound is rechecked under the claim, after any expired attempt was counted: background work
+            # never starts another attempt past it. The node waits for its owner's Retry stop.
+            node.status = "stop_failed"
+            node.stop_failure = node.stop_failure or STOP_STATE_UNKNOWN
+            node.stop_claimed_at = None
+            await session.commit()
+            logger.warning("Work node %d: background Stop attempts exhausted; left for Retry stop", node.id)
+            return False
         attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
         outcome = work_node_stop.StopResult(None)
         if not node.gce_instance_name and node.launch_attempt_id:
@@ -963,15 +973,40 @@ class WorkNodeService:
         started = parse_time(attempt.get("started_at"))
         if attempt.get("finished") or started is None or datetime.now(timezone.utc) < started + ATTEMPT_BUDGET:
             return
-        node.stop_attempts = (node.stop_attempts or 0) + 1
-        await session.flush()
+        import json
+
+        from sqlalchemy import text
+
+        # One statement: counted and marked settled together, only while that attempt is still unsettled, so
+        # a repeated or concurrent settlement never counts it twice.
+        counted = await session.execute(
+            text(
+                "UPDATE compute_sessions SET stop_attempts = COALESCE(stop_attempts, 0) + 1, "
+                "provider_metadata = jsonb_set(provider_metadata, '{stop,attempt}', CAST(:settled AS jsonb), true) "
+                "WHERE id = :id AND organization_id = :org AND status = 'stopping' "
+                "AND provider_metadata #>> '{stop,attempt,id}' = :attempt "
+                "AND COALESCE(provider_metadata #>> '{stop,attempt,finished}', 'false') <> 'true' "
+                "RETURNING stop_attempts"
+            ),
+            {
+                "settled": json.dumps({**attempt, "finished": True, "expired": True}),
+                "id": node.id,
+                "org": node.organization_id,
+                "attempt": attempt.get("id"),
+            },
+        )
+        count = counted.scalar_one_or_none()
+        if count is None:
+            await session.rollback()
+            await session.refresh(node)
+            return
         await log_action(
             session,
             user_id=actor_user_id,
             entity_type="work_node",
             entity_id=node.id,
             action="stop_failed",
-            details={"reason": "attempt_expired", "attempt": node.stop_attempts, "attempt_id": attempt.get("id")},
+            details={"reason": "attempt_expired", "attempt": count, "attempt_id": attempt.get("id")},
             previous_value={"status": "stopping"},
         )
         await session.commit()
@@ -1374,8 +1409,12 @@ class WorkNodeService:
                 ).scalar_one_or_none()
                 if node is None or node.status != old_status:
                     return
+                if old_status == "stop_failed" and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS:
+                    return  # rechecked when the Stop runs, not only when it was scheduled
                 if await WorkNodeService._claim_stop(session, node):
-                    await WorkNodeService._finish_stop(session, node, actor_user_id=node.user_id, old_status=old_status)
+                    await WorkNodeService._finish_stop(
+                        session, node, actor_user_id=node.user_id, old_status=old_status, background=True
+                    )
         except Exception:
             logger.exception("Background Stop of work node %d raised; the next pass retries", node_id)
 

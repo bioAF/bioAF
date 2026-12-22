@@ -249,3 +249,36 @@ async def test_background_stops_run_bounded_and_never_hold_up_the_report_round(s
         gate.set()
         await WorkNodeService.drain_background_stops()
     assert set(started) <= {n.id for n in nodes}
+
+
+@pytest.mark.asyncio
+async def test_an_expired_attempt_is_counted_once_and_a_background_stop_never_exceeds_the_bound(session, comp_bio_user):
+    """Review round 3: starting from two failures, the expired attempt is the third; no fourth starts."""
+    from app.database import async_session_factory
+    from app.services import work_node_stop
+    from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    started = datetime.now(timezone.utc) - ATTEMPT_BUDGET - timedelta(minutes=2)
+    node = await _row(
+        session,
+        comp_bio_user,
+        status="stopping",
+        claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
+        metadata={"stop": {"attempt": {"id": "old", "started_at": started.isoformat()}}},
+    )
+    node.stop_attempts = 2
+    await session.commit()
+    release = AsyncMock()
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter"),
+        patch.object(work_node_stop, "release", release),
+    ):
+        await WorkNodeService._background_stop(node.id, node.organization_id, "stopping")
+        async with async_session_factory() as db:
+            row = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
+            await WorkNodeService._settle_expired_attempt(db, row, actor_user_id=comp_bio_user.id)  # repeated
+    row = await _fresh(node.id)
+    assert row.stop_attempts == 3
+    assert row.status == "stop_failed"
+    release.assert_not_awaited()
