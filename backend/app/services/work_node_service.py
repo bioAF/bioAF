@@ -355,7 +355,8 @@ class WorkNodeService:
             status="pending",
             started_at=datetime.now(timezone.utc),
             heartbeat_token=heartbeat_token,
-            heartbeat_at=datetime.now(timezone.utc),
+            # Set only by an authenticated report (step 11): a new node awaits its first one.
+            heartbeat_at=None,
             login_key_fingerprint=SessionCredentialService.key_fingerprint(login_public_key),
             ssh_policy_revision=ssh_policy.revision,
         )

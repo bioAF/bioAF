@@ -7392,6 +7392,11 @@
    ],
    "route": "committed_reset_candidate"
   },
+  "test_work_node_startup.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_sync_command.py": {
    "category": "no_database",
    "evidence": [],

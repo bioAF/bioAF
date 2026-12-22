@@ -22,7 +22,6 @@ providers); no explicit credentials object is threaded.
 import asyncio
 import gzip
 import logging
-import posixpath
 import uuid
 from datetime import datetime, timezone
 
@@ -39,7 +38,6 @@ from app.adapters.models import (
     VmStatus,
     to_service_state,
 )
-from app.adapters.work_nodes.sshd_policy import sshd_policy_install_lines
 from app.adapters.work_nodes.node_ssh import (
     STOP_DELETE_UNCONFIRMED,
     STOP_SAVE_FAILED,
@@ -49,21 +47,14 @@ from app.adapters.work_nodes.node_ssh import (
     REPORT_UNAVAILABLE,
     REPORT_UNREACHABLE,
     NodeSyncError,
-    host_key_install_lines,
     read_node_report,
     report_error_outcome,
     run_sync_command,
     sync_outputs_command,
 )
 from app.exceptions import ValidationError
-from app.platform.git_trust import (
-    LEGACY_UNVERIFIED_OPTIONS,
-    STRICT_OPTIONS,
-    github_known_hosts,
-    ssh_host,
-    write_known_hosts_lines,
-)
-from app.platform.shell_args import ShellExpr, safe_relative_path, shell_join, shell_word
+from app.platform.shell_args import shell_join
+from app.adapters.work_nodes.startup import EACH_FILE, StartupTooling, render_startup_script
 
 logger = logging.getLogger("bioaf.adapters.work_nodes.ec2")
 
@@ -86,7 +77,7 @@ _EC2_STATE_MAP = {
 
 
 # The loop variable `find -exec sh -c '...' sh {} +` binds each found name to.
-_EACH_FILE = ShellExpr('"$f"')
+_EACH_FILE = EACH_FILE
 
 
 def _capture_each(scripts_prefix: str) -> str:
@@ -95,241 +86,19 @@ def _capture_each(scripts_prefix: str) -> str:
     return f"for f do {copy} || exit 1; done"
 
 
+EC2_STARTUP_TOOLING = StartupTooling(
+    label="S3",
+    tool="aws s3",
+    scheme="s3",
+    copy_in=lambda uri, dest: shell_join(["aws", "s3", "cp", uri, dest]),
+    sync_out=lambda local, prefix: f"aws s3 sync {local} {prefix}",
+    capture_each=_capture_each,
+)
+
+
 def _build_ec2_startup_script(vm_spec: dict) -> str:
-    """Build the EC2 user-data startup script from a work node spec.
-
-    Mirrors the GCE ``_build_startup_script``: the Packer-built AMI already has
-    conda, sshd, awscli, and system packages; this configures the user session.
-    Object staging uses ``aws s3`` + s3:// prefixes instead of gsutil + gs://.
-    """
-    creds = vm_spec.get("session_credentials", {})
-    username = creds.get("username", "bioaf")
-    password_hash = creds.get("password_hash", "")
-    home_dir = f"/home/{username}"
-
-    ssh_private_key = vm_spec.get("ssh_private_key", "")
-    ssh_public_key = vm_spec.get("ssh_public_key", "")
-    heartbeat_token = vm_spec.get("heartbeat_token", "")
-    github_repos = vm_spec.get("github_repos", [])
-    input_files = vm_spec.get("input_files", [])
-    working_bucket = vm_spec.get("working_bucket", "")
-    session_id = vm_spec.get("session_id", 0)
-    env_name = vm_spec.get("conda_env_name", "base")
-    env_label = vm_spec.get("environment_label", "")
-
-    lines = [
-        "#!/bin/bash",
-        "# Log all output for debugging",
-        "exec > >(tee -a /var/log/bioaf-startup.log) 2>&1",
-    ]
-    host_private_key = vm_spec.get("host_private_key", "")
-    host_public_key = vm_spec.get("host_public_key", "")
-    if host_private_key and host_public_key:
-        lines += host_key_install_lines(host_private_key, host_public_key)
-    lines += [
-        "",
-        "# 1. Create PAM user with session credentials",
-        f"useradd -m -d {home_dir} -s /bin/bash {username} || true",
-    ]
-
-    if password_hash.startswith("$2"):
-        lines.append(f"echo '{username}:{password_hash}' | chpasswd -e")
-    else:
-        lines.append(f"echo '{username}:{password_hash}' | chpasswd")
-
-    # 1b. Account-scoped SSH login policy (plan 03B, D03-5): the scientist's password works from
-    # anywhere without a Work Node range, only inside it with one; bioaf-sync is key-only. Replaces
-    # the older global PasswordAuthentication override, which an AWS cloudimg default would beat and
-    # which cannot express a range.
-    ssh_policy = vm_spec.get("ssh_policy") or {}
-    lines += sshd_policy_install_lines(username, list(ssh_policy.get("ranges") or []))
-
-    # 2. SSH keys for GitHub
-    if ssh_private_key:
-        escaped_key = ssh_private_key.replace("'", "'\\''")
-        lines += [
-            "",
-            "# 2. SSH keys for GitHub",
-            f"mkdir -p {home_dir}/.ssh",
-            f"printf '%s\\n' '{escaped_key}' > {home_dir}/.ssh/id_rsa",
-            f"chmod 600 {home_dir}/.ssh/id_rsa",
-        ]
-        # Git server trust: shipped GitHub keys plus operator-approved hosts, never a key scan.
-        lines += write_known_hosts_lines(
-            f"{home_dir}/.ssh/known_hosts", vm_spec.get("git_known_hosts") or github_known_hosts()
-        )
-        if ssh_public_key:
-            escaped_pub = ssh_public_key.replace("'", "'\\''")
-            lines.append(f"printf '%s\\n' '{escaped_pub}' > {home_dir}/.ssh/id_rsa.pub")
-        lines.append(f"chown -R {username}:{username} {home_dir}/.ssh")
-
-    # 2b. The user's own login key (plan 03B, D03-6): only this user's public key, in their own
-    # authorized_keys, with sshd's required ownership and permissions.
-    login_public_key = (vm_spec.get("login_public_key") or "").strip()
-    if login_public_key:
-        safe_login = login_public_key.replace("'", "")
-        lines += [
-            "",
-            "# 2b. The user's login key",
-            f"mkdir -p {home_dir}/.ssh",
-            f"printf '%s\\n' '{safe_login}' > {home_dir}/.ssh/authorized_keys",
-            f"chmod 700 {home_dir}/.ssh",
-            f"chmod 600 {home_dir}/.ssh/authorized_keys",
-            f"chown -R {username}:{username} {home_dir}/.ssh",
-        ]
-
-    # 3. Clone GitHub repos
-    if github_repos:
-        lines += [
-            "",
-            "# 3. Clone GitHub repos",
-            f"mkdir -p {home_dir}/repos",
-        ]
-        untrusted = set(vm_spec.get("git_untrusted_hosts") or [])
-        strict = STRICT_OPTIONS.format(path=f"{home_dir}/.ssh/known_hosts")
-        for repo in github_repos:
-            url = repo["git_ssh_url"]
-            name = repo["display_name"]
-            safe_name = name.replace("'", "'\\''")
-            safe_url = url.replace("'", "'\\''")
-            host = ssh_host(url)
-            # A custom host with no approved key keeps its previous behavior for this repository only
-            # (plan 03C deferral; reported to operators). Everything else is verified.
-            options = LEGACY_UNVERIFIED_OPTIONS if host and f"{host[0]}:{host[1]}" in untrusted else strict
-            lines.append(
-                f"cd {home_dir}/repos && "
-                f"GIT_SSH_COMMAND='ssh {options} -i {home_dir}/.ssh/id_rsa' "
-                f"git clone '{safe_url}' '{safe_name}' || "
-                f"echo 'Warning: failed to clone {safe_name}'"
-            )
-        lines.append(f"chown -R {username}:{username} {home_dir}/repos")
-
-    # 4. Copy input files from object storage (S3)
-    if input_files:
-        lines += [
-            "",
-            "# 4. Copy input files from S3",
-            "mkdir -p /data",
-        ]
-        for input_file in input_files:
-            # Every operand is one quoted literal (a filename is data, never shell), and the path
-            # cannot leave /data. The value is the file's storage_uri (s3:// on AWS).
-            rel_path = safe_relative_path(input_file["relative_path"])
-            dest_path = f"/data/{rel_path}"
-            lines.append(
-                f"mkdir -p {shell_word(posixpath.dirname(dest_path))} && "
-                + shell_join(["aws", "s3", "cp", input_file["gcs_uri"], dest_path])
-                + f" || echo {shell_word('Warning: failed to copy ' + rel_path)}"
-            )
-
-    # 5. Create output and scratch directories
-    lines += [
-        "",
-        "# 5. Create output and scratch directories",
-        "mkdir -p /outputs /scratch",
-        f"chown {username}:{username} /outputs /scratch",
-    ]
-
-    # 6. Create bioaf-sync user for backend SSH access (output sync at stop)
-    sync_public_key = vm_spec.get("sync_public_key", "")
-    if sync_public_key:
-        lines += [
-            "",
-            "# 6. Create bioaf-sync user for output sync",
-            "useradd -r -m -s /bin/bash bioaf-sync || true",
-            "mkdir -p /home/bioaf-sync/.ssh",
-            f"echo '{sync_public_key}' > /home/bioaf-sync/.ssh/authorized_keys",
-            "chmod 700 /home/bioaf-sync/.ssh",
-            "chmod 600 /home/bioaf-sync/.ssh/authorized_keys",
-            "chown -R bioaf-sync:bioaf-sync /home/bioaf-sync/.ssh",
-            "# Allow bioaf-sync to read /outputs/ and run aws s3",
-            "usermod -aG root bioaf-sync 2>/dev/null || true",
-        ]
-
-    # 7. Install shutdown sync service (fallback for unclean stops)
-    if working_bucket and session_id:
-        s3_output_prefix = f"s3://{working_bucket}/sessions/{session_id}/outputs/"
-        s3_scripts_prefix = f"s3://{working_bucket}/sessions/{session_id}/scripts/"
-        lines += [
-            "",
-            "# 7. Install shutdown sync service",
-            "cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'",
-            "#!/bin/bash",
-            'if [ -d /outputs ] && [ "$(ls -A /outputs)" ]; then',
-            f"  aws s3 sync /outputs {s3_output_prefix}",
-            "fi",
-            f"find /home -maxdepth 4 "
-            r"\( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) "
-            f"-type f "
-            f"-exec sh -c {shell_word(_capture_each(s3_scripts_prefix))} sh {{}} +",
-            "SYNCEOF",
-            "chmod +x /usr/local/bin/bioaf-shutdown-sync.sh",
-            "",
-            "cat > /etc/systemd/system/bioaf-shutdown-sync.service << 'SVCEOF'",
-            "[Unit]",
-            "Description=bioAF output sync on shutdown",
-            "DefaultDependencies=no",
-            "Before=shutdown.target reboot.target halt.target",
-            "",
-            "[Service]",
-            "Type=oneshot",
-            "ExecStart=/usr/local/bin/bioaf-shutdown-sync.sh",
-            "TimeoutStartSec=300",
-            "",
-            "[Install]",
-            "WantedBy=halt.target reboot.target shutdown.target",
-            "SVCEOF",
-            "systemctl daemon-reload",
-            "systemctl enable bioaf-shutdown-sync.service",
-        ]
-
-    # 8. Activate conda env in user's shell
-    if env_name and env_name != "base":
-        lines += [
-            "",
-            "# 8. Activate conda environment",
-            f"echo 'source /opt/conda/etc/profile.d/conda.sh && conda activate {env_name}' >> {home_dir}/.bashrc",
-        ]
-
-    # 9. Generate MOTD
-    repo_names = ", ".join(r["display_name"] for r in github_repos) if github_repos else "(none)"
-    file_count = len(input_files)
-    lines += [
-        "",
-        "# 9. Generate MOTD",
-        "cat > /etc/motd << 'MOTD_EOF'",
-        "",
-        "=== bioAF Work Node ===",
-        "",
-        "  Input data:     /data/                    (copied from S3 at boot)",
-        f"  Your repos:     {home_dir}/repos/          (cloned from GitHub)",
-        "  Output files:   /outputs/                  (synced to S3 on stop)",
-        "  Scratch space:  /scratch/                  (LOST on stop)",
-        "",
-        f"  Environment:    {env_label}",
-        f"  Repos:          {repo_names}",
-        f"  Input files:    {file_count} file(s)",
-        "",
-        "MOTD_EOF",
-    ]
-
-    # 10. Heartbeat token
-    if heartbeat_token:
-        lines += [
-            "",
-            "# 10. Heartbeat token (kept for existing clients; the backend reads reports over SSH)",
-            "mkdir -p /etc/bioaf",
-            f"echo '{heartbeat_token}' > /etc/bioaf/token",
-        ]
-
-    # 11. Ownership
-    lines += [
-        "",
-        "# 11. Final ownership",
-        f"chown -R {username}:{username} {home_dir}",
-    ]
-
-    return "\n".join(lines)
+    """The EC2 user-data startup script (the shared Work Node sequence with aws s3 commands)."""
+    return render_startup_script(vm_spec, EC2_STARTUP_TOOLING)
 
 
 # EC2 limits raw user data to 16 KB (before base64). The script is sent gzip-compressed, which the

@@ -32,5 +32,7 @@
 - Try the next zone only when the cloud confirms the previous one has no capacity; on AWS this now uses
   every deployed zone. An unanswered request is never retried elsewhere: it is reconciled, and a VM that
   appears later is recorded for the operator instead of being started.
+- Show a newly launched Work Node as awaiting its first report until the node actually reports, instead of
+  as reporting from the moment it was created.
 - Keep a Work Node's reported SSH policy and launch record when they arrive while the node is still
   launching.

@@ -659,3 +659,24 @@ async def test_a_refusal_found_before_sending_fails_the_launch_with_its_own_mess
     row = await _fresh(node_id)
     assert (row.status, row.failure_message) == ("failed", "Choose fewer input files.")
     assert not ec2.requests()
+
+
+@pytest.mark.asyncio
+async def test_a_new_node_awaits_its_first_report_instead_of_reading_as_current(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from datetime import datetime, timezone
+
+    from app.adapters.models import ServiceState, VmInfo
+    from app.services.work_node_reports import report_status
+
+    adapter = adapter_double()
+    adapter.launch_vm = AsyncMock(
+        return_value=VmInfo(instance_name="vm-1", zone="z", status=ServiceState.RUNNING, access_url="ssh://x:22")
+    )
+    with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    row = await _fresh(node_id)
+    assert row.status == "running"
+    assert row.heartbeat_at is None  # only an authenticated reply sets it
+    assert report_status(row, datetime.now(timezone.utc)) == "awaiting"
