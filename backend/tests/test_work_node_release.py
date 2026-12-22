@@ -503,6 +503,7 @@ async def test_an_ec2_vm_reads_and_terminates_in_its_recorded_region():
         return fake
 
     node = _node("aws", instance)
+    node.gce_project_id = "111122223333"  # an EC2 row records its launch's account
     node.provider_metadata = {
         "launch_journal": {
             "version": 2,
