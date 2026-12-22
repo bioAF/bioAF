@@ -546,3 +546,25 @@ async def test_a_verified_running_vm_after_the_settle_window_is_saved_and_delete
     result, saver, claim = await _release(provider, patches, node)
     saver.assert_awaited()
     assert claim.stored[0]["delete"] == "lapsed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_binding_whose_row_and_journal_disagree_is_never_observed_released_or_deleted(cloud):
+    """Review round 5: an absence read against another project or zone than the launch recorded proves nothing."""
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    node = _node(cloud, instance)
+    node.provider_metadata = {"launch_journal": {"version": 2, "target": {"location": "the-launchs-own-project"}}}
+    result, saver, claim = await _release(provider, patches, node)
+    assert result.stop_failure == "state_unknown"
+    saver.assert_not_awaited()
+    assert not _deletes(cloud, fake) and not any("gone" in s for s in claim.stored)
+
+
+def test_a_recorded_account_needs_the_reservation_owners_evidence():
+    from app.platform.work_node_inventory import target_mismatch
+
+    binding = {"provider_instance_id": "i-1", "session_id": 7, "user_id": 3, "account": "111122223333"}
+    labels = {"bioaf-managed": "true", "bioaf-session": "7", "bioaf-user": "3"}
+    assert target_mismatch(binding, instance_id="i-1", labels=labels, provider="ec2", account=None) == "deployment"
+    assert target_mismatch(binding, instance_id="i-1", labels=labels, provider="ec2", account="111122223333") is None

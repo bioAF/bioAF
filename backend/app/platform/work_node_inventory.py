@@ -175,7 +175,20 @@ def binding_of(node) -> dict:
         "zones": sorted({str(p["zone"]) for p in placements if p.get("zone")}),
         "subnets": sorted({str(p["subnet_id"]) for p in placements if p.get("subnet_id")}),
         "network": target.get("network") or None,
+        # The row and its launch's journal must describe the same deployment: a binding they disagree on is
+        # never interpreted (no observation of it, absent or present, is evidence of anything).
+        "conflict": _binding_conflict(node, target, placements),
     }
+
+
+def _binding_conflict(node, target: dict, placements: list[dict]) -> str | None:
+    row_location, row_zone = node.gce_project_id, node.gce_zone
+    if target.get("location") and row_location and str(row_location) != str(target["location"]):
+        return "location"
+    zones = {str(p["zone"]) for p in placements if p.get("zone")}
+    if zones and row_zone and str(row_zone) not in zones:
+        return "zone"
+    return None
 
 
 def installation_tag_key(provider: str | None) -> str:
@@ -215,8 +228,8 @@ def target_mismatch(
         return "immutable_id"
     if binding.get("provider") and provider and binding["provider"] != provider:
         return "deployment"
-    if binding.get("account") and account is not None and str(account) != str(binding["account"]):
-        return "deployment"
+    if binding.get("account") and provider == "ec2" and str(account or "") != str(binding["account"]):
+        return "deployment"  # a recorded account needs the reservation owner's own evidence, and the same
     if installation is not None and labels.get(installation_tag_key(provider)) != installation:
         return "deployment"
     if labels.get("bioaf-managed") != "true":

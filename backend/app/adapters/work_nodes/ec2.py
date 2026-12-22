@@ -577,6 +577,8 @@ class Ec2VmInstance(VmInstance):
         """One read of the bound instance (InstanceObservation); never raises."""
         from app.platform.work_node_inventory import InstanceObservation
 
+        if binding.get("conflict"):
+            return InstanceObservation(state="unknown")  # the row and its journal disagree: nothing is read
         if self.is_local:
             return InstanceObservation(state="running", identity_matches=True, external_address="127.0.0.1")
         try:
@@ -631,6 +633,8 @@ class Ec2VmInstance(VmInstance):
 
     async def delete_instance(self, binding: dict) -> bool:
         """Request termination of the bound instance by its immutable ID; True when the request was accepted."""
+        if binding.get("conflict"):
+            return False  # never acted on a binding its row and journal disagree on
         instance_id = binding.get("provider_instance_id") or binding["instance_name"]
         try:
             await self.load_config()

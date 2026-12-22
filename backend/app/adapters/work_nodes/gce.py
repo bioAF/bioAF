@@ -533,6 +533,8 @@ class GceVmInstance(VmInstance):
         """One read of the bound VM (InstanceObservation); never raises."""
         from app.platform.work_node_inventory import InstanceObservation
 
+        if binding.get("conflict"):
+            return InstanceObservation(state="unknown")  # the row and its journal disagree: nothing is read
         if self.is_local:
             return InstanceObservation(state="running", identity_matches=True, external_address="127.0.0.1")
         try:
@@ -603,6 +605,8 @@ class GceVmInstance(VmInstance):
 
     async def delete_instance(self, binding: dict) -> bool:
         """Request deletion of the bound VM, only while the VM under its name is still the recorded one."""
+        if binding.get("conflict"):
+            return False  # never acted on a binding its row and journal disagree on
         from google.cloud import compute_v1
 
         project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")
