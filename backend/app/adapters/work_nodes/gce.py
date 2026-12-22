@@ -790,29 +790,33 @@ class GceVmInstance(VmInstance):
             return None
 
     async def incompatible_image(self, vm_spec: dict, target) -> str | None:
-        """The pinned image's architecture against the machine type's (read in the first candidate zone)."""
+        """The pinned image against the machine type in every candidate zone: architecture, and the boot
+        features the machine family needs (UEFI, gVNIC). An unread fact is ``unverifiable``, never compatible."""
         native = vm_spec.get("native_machine_type")
         parts = str(vm_spec.get("image_uri") or "").split("/")
         zones = [p.zone for p in target.placements if p.zone]
         if self.is_local or not native or not zones or len(parts) < 5 or parts[2:4] != ["global", "images"]:
             return None
 
-        def read() -> tuple[str, str]:
+        def read():
             from google.cloud import compute_v1
 
             credentials = self._get_gcp_credentials()
             image = compute_v1.ImagesClient(credentials=credentials).get(project=parts[1], image=parts[4])
-            machine = compute_v1.MachineTypesClient(credentials=credentials).get(
-                project=target.location, zone=zones[0], machine_type=native
-            )
-            return _architecture(image), _architecture(machine)
+            machines = compute_v1.MachineTypesClient(credentials=credentials)
+            return image, [machines.get(project=target.location, zone=z, machine_type=native) for z in zones]
 
         try:
-            image_arch, machine_arch = await asyncio.to_thread(read)
+            image, machine_types = await asyncio.to_thread(read)
         except Exception as exc:
             logger.warning("Could not read the image or %s for compatibility: %s", native, type(exc).__name__)
-            return None
-        return "architecture" if image_arch != machine_arch else None
+            return "unverifiable"
+        if any(_architecture(image) != _architecture(m) for m in machine_types):
+            return "architecture"
+        features = {str(getattr(f, "type_", getattr(f, "type", "")) or "").upper() for f in (image.guest_os_features or [])}
+        family = native.split("-", 1)[0].lower()
+        missing = _GCE_BOOT_FEATURES.get(family, set()) - features
+        return "boot_features" if missing else None
 
     async def settle_launch(self, requests: list[dict], *, session_id: int, attempt_id: str | None = None):
         """Settle a launch attempt from its recorded zone requests (see LaunchOutcome).
@@ -1025,6 +1029,12 @@ def _finished_with_error(operation) -> bool:
         )
     except Exception:
         return False
+
+
+# Machine families whose VMs boot only from images declaring these guest OS features.
+_GCE_BOOT_FEATURES: dict[str, set[str]] = {
+    family: {"UEFI_COMPATIBLE", "GVNIC"} for family in ("c3", "c3d", "c4", "c4a", "c4d", "n4", "h3", "z3", "a3", "x4")
+}
 
 
 def _architecture(resource) -> str:

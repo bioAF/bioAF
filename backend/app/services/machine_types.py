@@ -270,3 +270,54 @@ def work_node_provider() -> str:
     from app.platform.cloud_provider import backend_for
 
     return "aws" if backend_for("work_node") == "ec2" else "gcp"
+
+
+
+# -- Availability on the deployment (one decision for listing and launch) ------------------------------------
+
+# Offerings read per (target, machine) are reused for this long: scoped to the exact target, never across.
+OFFERING_CACHE_SECONDS = 300
+_OFFERINGS: dict[tuple, tuple[float, frozenset[str] | None]] = {}
+
+
+def offering_spec(resolved: MachineResolution) -> dict:
+    """The machine facts an offering read needs (the native type and, for GCE, its accelerator)."""
+    spec = {"native_machine_type": resolved.native_type}
+    if resolved.accelerator_type:
+        spec["accelerator_type"] = resolved.accelerator_type
+    return spec
+
+
+async def offered_zones(adapter, resolved: MachineResolution, target) -> frozenset[str] | None:
+    """The target's zones that offer ``resolved`` (None when the provider cannot say), the one offering
+    decision for the machine listing and a launch's candidate zones. Bounded: one provider read per
+    (target, machine) every ``OFFERING_CACHE_SECONDS``."""
+    import time
+
+    key = (
+        target.provider,
+        target.location,
+        target.region,
+        tuple(p.key for p in target.placements),
+        resolved.native_type,
+        resolved.accelerator_type,
+    )
+    cached = _OFFERINGS.get(key)
+    if cached is not None and time.monotonic() - cached[0] < OFFERING_CACHE_SECONDS:
+        return cached[1]
+    found = await adapter.offered_zones(offering_spec(resolved), target)
+    value = frozenset(found) if found is not None else None
+    _OFFERINGS[key] = (time.monotonic(), value)
+    return value
+
+
+async def availability_on(adapter, resolved: MachineResolution, target) -> tuple[bool, str | None]:
+    """Whether ``resolved`` can launch on ``target`` now: the catalog's verdict, then the provider's
+    offerings (no candidate zone offers it: ``not_offered``). An unreadable offering does not change the
+    catalog's verdict; the provider's own refusal of a request is then authoritative."""
+    if not resolved.available:
+        return False, resolved.unavailable_reason
+    zones = await offered_zones(adapter, resolved, target)
+    if zones is not None and not any(p.zone is None or p.zone in zones for p in target.placements):
+        return False, "not_offered"
+    return True, None

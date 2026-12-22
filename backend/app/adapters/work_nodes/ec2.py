@@ -349,9 +349,9 @@ class Ec2VmInstance(VmInstance):
             )
         except Exception as exc:
             logger.warning("Could not read %s or %s for compatibility: %s", image_id, native, type(exc).__name__)
-            return None
+            return "unverifiable"  # an unread fact is never taken as compatible
         if not images or not types:
-            return None
+            return "unverifiable"
         image, shape = images[0], types[0]
         architectures = (shape.get("ProcessorInfo") or {}).get("SupportedArchitectures") or []
         if image.get("Architecture") and architectures and image["Architecture"] not in architectures:

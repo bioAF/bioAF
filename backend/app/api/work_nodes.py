@@ -113,11 +113,21 @@ async def _get_config_value(session: AsyncSession, key: str) -> str | None:
 async def list_machine_types(
     current_user: dict = require_permission("work_nodes", "view"),
 ):
-    from app.services.machine_types import get_machine_type, offered_machines, work_node_provider
+    from app.adapters.registry import get_work_node_adapter
+    from app.services.machine_types import availability_on, get_machine_type, offered_machines, work_node_provider
 
+    adapter = get_work_node_adapter()
+    try:
+        target = await adapter.launch_target({})
+    except Exception:
+        target = None  # no deployment to read offerings from: the catalog's verdict stands
     rows = []
     for resolved in offered_machines(work_node_provider()):
         mt = get_machine_type(resolved.name) or {}
+        available, reason = resolved.available, resolved.unavailable_reason
+        if target is not None:
+            # The same availability decision a launch makes (catalog, then the deployment's offerings).
+            available, reason = await availability_on(adapter, resolved, target)
         rows.append(
             MachineTypeResponse(
                 name=resolved.name,
@@ -128,8 +138,8 @@ async def list_machine_types(
                 memory_unit=resolved.memory_unit,
                 gpu=mt.get("gpu"),
                 description=mt["description"],
-                available=resolved.available,
-                unavailable_reason=resolved.unavailable_reason,
+                available=available,
+                unavailable_reason=reason,
                 native_type=resolved.native_type,
             )
         )

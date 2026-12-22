@@ -78,6 +78,16 @@ class Placed:
     message: str | None = None
 
 
+async def _offered(adapter, vm_spec: dict, target):
+    """The candidate zones offering the launch's machine, through the same decision the listing uses."""
+    from app.services.machine_types import offered_zones, resolve_machine, work_node_provider
+
+    resolved = resolve_machine(vm_spec.get("machine_type") or "", work_node_provider())
+    if resolved is None or resolved.native_type != vm_spec.get("native_machine_type"):
+        return await adapter.offered_zones(vm_spec, target)  # a direct spec: read for exactly what it asks
+    return await offered_zones(adapter, resolved, target)
+
+
 def candidate_key(attempt_id: str, index: int) -> str:
     """The idempotency identity of one candidate request (EC2 ClientToken: at most 64 characters)."""
     return f"{attempt_id}-{index}"
@@ -96,9 +106,9 @@ async def place(
     """Send one candidate request at a time, in order, and decide from each reply (the one loop)."""
     candidates = list(target.placements)
     if await adapter.incompatible_image(vm_spec, target):
-        # The pinned image cannot boot on this machine: nothing is sent anywhere.
+        # The pinned image cannot boot on this machine, or that cannot be verified: nothing is sent anywhere.
         return Placed("refused", reason="invalid_configuration")
-    offered = await adapter.offered_zones(vm_spec, target)
+    offered = await _offered(adapter, vm_spec, target)
     if offered is not None:
         candidates = [p for p in candidates if p.zone is None or p.zone in offered]
     if not candidates:

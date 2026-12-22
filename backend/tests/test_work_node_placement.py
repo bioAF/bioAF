@@ -657,3 +657,59 @@ def test_a_refusal_after_sdk_retries_stays_uncertain():
     assert classify_run_instances_error(exc) == ("refused", "capacity")
     exc.response["ResponseMetadata"]["RetryAttempts"] = 2
     assert classify_run_instances_error(exc) == ("uncertain", None)
+
+
+@pytest.mark.asyncio
+async def test_unreadable_compatibility_facts_are_never_taken_as_compatible():
+    from unittest.mock import MagicMock
+
+    provider = _ec2_provider()
+    ec2 = MagicMock()
+    ec2.describe_images.side_effect = RuntimeError("denied")
+    with patch.object(provider, "_client", return_value=ec2):
+        why = await provider.incompatible_image({"native_machine_type": "m5.xlarge", "image_id": "ami-1"}, None)
+    assert why == "unverifiable"
+
+
+@pytest.mark.asyncio
+async def test_gce_refuses_an_image_without_the_boot_features_its_machine_family_needs():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+
+    provider = _gce_provider()
+    images, machines = MagicMock(), MagicMock()
+    images.get.return_value = SimpleNamespace(
+        architecture="X86_64", guest_os_features=[SimpleNamespace(type_="UEFI_COMPATIBLE")]
+    )
+    machines.get.return_value = SimpleNamespace(architecture="X86_64")
+    target = LaunchTarget(
+        "gce", "proj", "us-central1", (Placement(zone="us-central1-b"), Placement(zone="us-central1-c"))
+    )
+    with (
+        patch("google.cloud.compute_v1.ImagesClient", return_value=images),
+        patch("google.cloud.compute_v1.MachineTypesClient", return_value=machines),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ):
+        spec = {"native_machine_type": "c3-standard-8", "image_uri": "projects/proj/global/images/img"}
+        assert await provider.incompatible_image(spec, target) == "boot_features"
+        assert machines.get.call_count == 2  # every candidate zone is checked
+        spec["native_machine_type"] = "n2-standard-4"
+        assert await provider.incompatible_image(spec, target) is None
+
+
+@pytest.mark.asyncio
+async def test_listing_and_launch_share_one_availability_decision():
+    from unittest.mock import MagicMock
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+    from app.services.machine_types import availability_on, resolve_machine
+
+    adapter = MagicMock()
+    adapter.offered_zones = AsyncMock(return_value=set())
+    target = LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
+    resolved = resolve_machine("n2-standard-4", "gcp")
+    assert await availability_on(adapter, resolved, target) == (False, "not_offered")
+    await availability_on(adapter, resolved, target)
+    assert adapter.offered_zones.await_count == 1  # cached for this exact target

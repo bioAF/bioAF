@@ -170,6 +170,20 @@ class FakeEc2:
                 images = [i for i in images if i.get("State", "available") in flt["Values"]]
         return {"Images": images}
 
+    def describe_instance_types(self, InstanceTypes=None, **kwargs):
+        """Every type is x86-64 and boots either way (what the catalog's types are on EC2)."""
+        self.calls.append(("describe_instance_types", {"InstanceTypes": InstanceTypes}))
+        return {
+            "InstanceTypes": [
+                {
+                    "InstanceType": t,
+                    "ProcessorInfo": {"SupportedArchitectures": ["x86_64"]},
+                    "SupportedBootModes": ["legacy-bios", "uefi"],
+                }
+                for t in InstanceTypes or []
+            ]
+        }
+
     def describe_instance_type_offerings(self, LocationType=None, Filters=None, **kwargs):
         self.calls.append(("describe_instance_type_offerings", {"LocationType": LocationType, "Filters": Filters}))
         types = next((f["Values"] for f in Filters or [] if f["Name"] == "instance-type"), [])
@@ -312,8 +326,17 @@ class FakeGce:
         inst.status = "RUNNING"
         inst.network_interfaces[0].access_configs[0].nat_i_p = ip
 
-    def get(self, project, zone, instance=None, disk=None, operation=None):
+    def get(self, project, zone, instance=None, disk=None, operation=None, machine_type=None, accelerator_type=None):
         from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+        if machine_type is not None or accelerator_type is not None:
+            # MachineTypesClient / AcceleratorTypesClient.get: offered in every zone, x86-64.
+            from types import SimpleNamespace
+
+            self.calls.append(
+                ("get_type", {"zone": zone, "machine_type": machine_type, "accelerator": accelerator_type})
+            )
+            return SimpleNamespace(name=machine_type or accelerator_type, architecture="")
 
         if operation is not None:  # ZoneOperationsClient.get: one recorded operation by name
             self.calls.append(("get_operation", {"project": project, "zone": zone, "operation": operation}))
@@ -404,6 +427,8 @@ def patch_gce(gce: FakeGce, provider) -> list:
         patch("google.cloud.compute_v1.ZoneOperationsClient", return_value=gce),
         patch("google.cloud.compute_v1.DisksClient", return_value=gce),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+        patch("google.cloud.compute_v1.MachineTypesClient", return_value=gce),
+        patch("google.cloud.compute_v1.AcceleratorTypesClient", return_value=gce),
     ]
 
 
