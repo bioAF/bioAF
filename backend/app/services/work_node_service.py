@@ -248,6 +248,10 @@ async def _config_value(key: str) -> str | None:
     return value if value and value != "null" else None
 
 
+class _OutputsChanged(Exception):
+    """An output changed after its version was verified: registration is rolled back, the work stays owed."""
+
+
 class _NotLaunched(Exception):
     """The launch was refused before anything was sent; its failure is already recorded on the row."""
 
@@ -1067,6 +1071,12 @@ class WorkNodeService:
                     gcs_files=entries,
                     source_type="work_node_output",
                 )
+                # Re-proven after registration: an object replaced since its version was checked is never
+                # moved or treated as saved; the work stays owed (its File waits on the verified version).
+                changed = await SessionOutputService.still_verified(storage, entries)
+                if changed:
+                    unsafe += changed
+                    raise _OutputsChanged(f"{len(changed)} output(s) changed after verification")
                 results_bucket = (await PlatformConfigService.get(session, "results_bucket_name") or "").strip()
                 if working_bucket and results_bucket and results_bucket != "null":
                     node.gcs_output_prefix = await SessionOutputService.move_outputs_to_results_bucket(

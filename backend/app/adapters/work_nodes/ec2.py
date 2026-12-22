@@ -24,7 +24,7 @@ import gzip
 import logging
 import uuid
 
-from app.platform.aws_installation import ownership_tags
+from app.platform.aws_installation import installation_id, ownership_tags
 from app.config import compute_mode_for
 from app.settings_contract import ComputeMode, is_simulated
 from app.adapters.base import VmInstance, WorkNodeProvider
@@ -204,13 +204,14 @@ class Ec2VmInstance(VmInstance):
 
         return self._aws_config
 
-    def _client(self, service: str):
-        """Construct a boto3 client (ambient instance-profile credentials)."""
+    def _client(self, service: str, region: str | None = None):
+        """Construct a boto3 client (ambient instance-profile credentials), in ``region`` when given (a
+        bound VM's recorded Region), else the configured one."""
         import boto3
 
         from botocore.config import Config
 
-        cfg = self._aws_config or {}
+        cfg = {**(self._aws_config or {}), **({"aws_region": region} if region else {})}
         # Bounded: no call (or the claim or lock a caller holds) waits on an unresponsive endpoint, and the
         # SDK's own retries are few, so an unanswered request is reported rather than hidden.
         bounded = Config(connect_timeout=10, read_timeout=60, retries={"mode": "standard", "total_max_attempts": 3})
@@ -547,7 +548,7 @@ class Ec2VmInstance(VmInstance):
             return InstanceObservation(state="running", external_address="127.0.0.1")
         try:
             await self.load_config()
-            ec2 = self._client("ec2")
+            ec2 = self._client("ec2", region=binding.get("region"))
         except Exception:
             return InstanceObservation(state="unknown")
         inst = await self._describe_instance(ec2, binding["instance_name"])
@@ -569,6 +570,11 @@ class Ec2VmInstance(VmInstance):
             network=inst.get("VpcId"),
             image_id=inst.get("ImageId"),
             check_image=state == "running",
+            provider="ec2",
+            account=inst.get("_owner"),
+            installation=installation_id(binding.get("account"), binding.get("region"))
+            if binding.get("account") and binding.get("region")
+            else None,
         )
         if why:
             logger.warning("Work node instance %s is not the recorded target (%s)", inst.get("InstanceId"), why)
@@ -595,7 +601,7 @@ class Ec2VmInstance(VmInstance):
         instance_id = binding.get("provider_instance_id") or binding["instance_name"]
         try:
             await self.load_config()
-            ec2 = self._client("ec2")
+            ec2 = self._client("ec2", region=binding.get("region"))
             await asyncio.to_thread(lambda: ec2.terminate_instances(InstanceIds=[instance_id]))
             return True
         except Exception as exc:
@@ -623,7 +629,8 @@ class Ec2VmInstance(VmInstance):
         reservations = resp.get("Reservations", [])
         if not reservations or not reservations[0].get("Instances"):
             return None
-        return reservations[0]["Instances"][0]
+        # The account that owns the reservation, compared with the recorded deployment's.
+        return {**reservations[0]["Instances"][0], "_owner": reservations[0].get("OwnerId")}
 
     async def _ec2_get_vm_status(self, instance_name: str, zone: str) -> VmStatus:
         ec2 = self._client("ec2")

@@ -375,3 +375,33 @@ async def test_file_work_ends_every_relay_writer_the_stop_left_open(session, com
         with patch.object(store, "abandon_relay", AsyncMock()) as abandon:
             assert await _settle(comp_bio_user, node.id)
         abandon.assert_awaited_once_with(open_state["uri"], open_state)
+
+
+# -- Review round 3: the verified identity is carried through registration and relocation -----------------
+
+
+@pytest.mark.asyncio
+async def test_bytes_replaced_between_verification_and_registration_are_never_registered_or_moved(
+    session, comp_bio_user, tmp_path
+):
+    from app.services.session_output_service import SessionOutputService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        uri = store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt")
+        saved = await _put(store, uri, b"saved")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
+        await session.commit()
+        real = SessionOutputService.register_outputs
+
+        async def replace_then_register(*a, **kw):
+            await store.write_bytes(uri, b"swapped")  # after the version check, before registration
+            return await real(*a, **kw)
+
+        with patch.object(SessionOutputService, "register_outputs", side_effect=replace_then_register):
+            assert not await _settle(comp_bio_user, node.id)
+        assert (await _work(node.id))["state"] == "pending"
+        moved = store.build_uri(RESULTS, f"sessions/{node.id}/outputs/a.txt")
+        assert not await store.list_objects(store.build_uri(RESULTS, f"sessions/{node.id}/"))
+        assert moved not in await _registered(node.id)

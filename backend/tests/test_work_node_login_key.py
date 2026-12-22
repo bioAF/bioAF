@@ -372,3 +372,31 @@ async def test_replacement_needs_the_exact_instance_proved_gone_not_only_an_empt
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == code
     assert adapter.observe_instance.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_replacement_accepts_the_release_proof_a_stop_recorded_without_asking_again(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Review round 3: Stop and key replacement share one judgment; a recorded proof stands for both."""
+    from app.platform.work_node_inventory import InstanceObservation
+
+    session.add(
+        _node(
+            comp_bio_user,
+            "stopped",
+            gce_instance_name="i-6",
+            provider_instance_id="i-6",
+            provider_metadata={
+                "stop": {"gone": {"vm": "i-6", "at": "2026-12-22T00:00:00+00:00", "state": "terminated"}}
+            },
+        )
+    )
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="absent", absence_proven=False))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 200
+    adapter.observe_instance.assert_not_awaited()

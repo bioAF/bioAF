@@ -130,6 +130,22 @@ class InstanceObservation:
     failure_message: str | None = None
 
 
+def proves_released(observation) -> bool:
+    """The one judgment of whether an observation proves the bound VM gone: the provider reports this exact
+    VM (identity verified) terminated, or answers authoritatively that no such instance exists. An EC2
+    NotFound is never enough (it also answers for an instance the provider does not show yet)."""
+    if observation.state == "terminated":
+        return bool(observation.identity_matches)
+    return observation.state == "absent" and bool(observation.absence_proven)
+
+
+def released_record(node) -> dict | None:
+    """The terminal evidence a Stop recorded for the node's bound VM (``stop.gone``), or None."""
+    gone = (((getattr(node, "provider_metadata", None) or {}).get("stop") or {}).get("gone")) or None
+    vm = node.provider_instance_id or node.gce_instance_name
+    return gone if isinstance(gone, dict) and vm and gone.get("vm") == vm else None
+
+
 def binding_of(node) -> dict:
     """The recorded binding a provider reads or acts on for ``node`` (a ComputeSession): the VM it bound and
     what its launch recorded about it (owner, image, deployment), which every observation is judged against."""
@@ -145,11 +161,22 @@ def binding_of(node) -> dict:
         "session_id": node.id,
         "user_id": getattr(node, "user_id", None),
         "sync_route": node.sync_route,
+        # The deployment the launch bound: every read and action uses it, never the current configuration.
+        "provider": target.get("provider") or None,
+        "region": target.get("region") or None,
+        "account": target.get("location") or None,
         "image_id": image.get("id") or None,
         "zones": sorted({str(p["zone"]) for p in placements if p.get("zone")}),
         "subnets": sorted({str(p["subnet_id"]) for p in placements if p.get("subnet_id")}),
         "network": target.get("network") or None,
     }
+
+
+def installation_tag_key(provider: str | None) -> str:
+    """The label or tag naming the installation a VM belongs to."""
+    from app.platform.aws_installation import INSTALLATION_TAG
+
+    return INSTALLATION_TAG
 
 
 def _tail(value) -> str:
@@ -166,6 +193,9 @@ def target_mismatch(
     network=None,
     image_id=None,
     check_image: bool = False,
+    provider: str | None = None,
+    account: str | None = None,
+    installation: str | None = None,
 ) -> str | None:
     """The one judgment of whether an observed VM is the recorded target; None when it is, else why not.
 
@@ -177,6 +207,12 @@ def target_mismatch(
     recorded = binding.get("provider_instance_id")
     if not recorded or str(instance_id or "") != str(recorded):
         return "immutable_id"
+    if binding.get("provider") and provider and binding["provider"] != provider:
+        return "deployment"
+    if binding.get("account") and account is not None and str(account) != str(binding["account"]):
+        return "deployment"
+    if installation is not None and labels.get(installation_tag_key(provider)) != installation:
+        return "deployment"
     if labels.get("bioaf-managed") != "true":
         return "unmanaged"
     if not binding.get("session_id") or labels.get("bioaf-session") != str(binding["session_id"]):

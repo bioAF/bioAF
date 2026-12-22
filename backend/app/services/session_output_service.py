@@ -141,8 +141,33 @@ class SessionOutputService:
                     unsafe.append(f["path"])
                     continue
                 uri = f["uri"]
-            entries.append({"filename": f["path"].rsplit("/", 1)[-1], "gcs_uri": uri, "size_bytes": f["size"]})
+            entries.append(
+                {
+                    "filename": f["path"].rsplit("/", 1)[-1],
+                    "gcs_uri": uri,
+                    "size_bytes": f["size"],
+                    # The exact version verified: registration records it, readiness and relocation hold to it.
+                    "version": record["version"] if recovered(f) else f["version"],
+                }
+            )
         return entries, unsafe
+
+    @staticmethod
+    async def still_verified(adapter, entries: list[dict]) -> list[str]:
+        """The entries whose registered object is no longer the exact version verified (by filename)."""
+        from app.adapters.models import StorageObjectNotFound
+
+        changed: list[str] = []
+        for e in entries:
+            if not e.get("version"):
+                continue
+            try:
+                live = await adapter.object_identity(e["gcs_uri"])
+            except StorageObjectNotFound:
+                live = None
+            if live is None or live.version != e["version"]:
+                changed.append(e["filename"])
+        return changed
 
     @staticmethod
     async def publication_holds(adapter, record: dict) -> bool:
@@ -344,7 +369,12 @@ class SessionOutputService:
             await session.flush()
             await FileService.finalize_registration(session, file_record)
             await FileVerificationService.begin(
-                session, file_record, Expectation.none(source_type), expected_size=f.get("size_bytes") or None
+                session,
+                file_record,
+                Expectation.none(source_type),
+                expected_size=f.get("size_bytes") or None,
+                # A caller that verified an exact version: readiness and every later move hold to it.
+                expected_version=f.get("version") or None,
             )
             registered += 1
 

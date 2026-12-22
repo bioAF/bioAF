@@ -553,6 +553,7 @@ class GceVmInstance(VmInstance):
         labels = dict(instance.labels or {})
         interfaces = list(instance.network_interfaces or [])
         facts = {
+            "provider": "gce",
             "instance_id": str(instance.id) if getattr(instance, "id", None) else None,
             "labels": labels,
             "zone": getattr(instance, "zone", None) or binding.get("zone"),

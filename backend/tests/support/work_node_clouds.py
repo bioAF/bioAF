@@ -42,6 +42,7 @@ class FakeEc2:
     """
 
     subnets: dict[str, str] = field(default_factory=lambda: {"subnet-a": "us-west-1a", "subnet-b": "us-west-1c"})
+    account: str = "111122223333"
     images: list[dict] = field(default_factory=list)
     run_behaviors: list[Any] = field(default_factory=list)
     hidden: set[str] = field(default_factory=set)
@@ -123,7 +124,7 @@ class FakeEc2:
             found.append(self._public(inst))
         if InstanceIds and not found:
             raise client_error("InvalidInstanceID.NotFound", 400, "DescribeInstances")
-        return {"Reservations": [{"Instances": [i]} for i in found]}
+        return {"Reservations": [{"OwnerId": self.account, "Instances": [i]} for i in found]}
 
     @staticmethod
     def _matches(inst: dict, flt: dict) -> bool:
@@ -547,6 +548,7 @@ def stop_double(adapter):
         return await real_entries(held, files, published, recovered=recovered)
 
     stack.enter_context(patch.object(SessionOutputService, "saved_entries", side_effect=held_entries))
+    stack.enter_context(patch.object(SessionOutputService, "still_verified", AsyncMock(return_value=[])))
     stack.enter_context(patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0))
     stack.enter_context(patch.object(work_node_stop, "DELETE_POLLS", 2))
     return stack

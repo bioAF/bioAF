@@ -617,23 +617,9 @@ class StopClaim:
             raise ClaimLost()
 
 
-# EC2 lists a terminated instance (state "terminated") for about an hour; a NotFound right after a termination
-# is accepted can still answer for a running instance (eventual consistency). Only well past that listing
-# window is a NotFound for this accepted termination taken as final.
-TERMINATED_LISTING_WINDOW = timedelta(hours=2)
-
-
-def _gone(observation, *, accepted_at: datetime | None) -> bool:
-    """Whether ``observation`` proves the bound VM gone: the provider reports it terminated, or answers that
-    no such instance exists where that answer is authoritative, or (EC2) this VM's termination was accepted
-    longer ago than the provider keeps terminated instances listed."""
-    if observation.state == "terminated":
-        return True
-    if observation.state != "absent":
-        return False
-    if observation.absence_proven:
-        return True
-    return accepted_at is not None and _now() - accepted_at >= TERMINATED_LISTING_WINDOW
+# How long an accepted deletion is waited for before it is settled as lapsed (the provider accepted it, but
+# the VM is still there): only then may a later attempt save and delete again.
+DELETE_SETTLE_WINDOW = timedelta(minutes=30)
 
 
 def _termination_accepted_at(state: dict, vm: str | None) -> datetime | None:
@@ -645,17 +631,27 @@ def _termination_accepted_at(state: dict, vm: str | None) -> datetime | None:
     return parse_time(state.get("delete_accepted_at"))
 
 
-async def _confirm_gone(adapter, binding: dict) -> bool:
-    """Poll after this VM's termination was accepted, until the provider reports it terminated or absent
-    on authoritative evidence (an EC2 NotFound this soon is not)."""
+async def _confirm_gone(adapter, binding: dict):
+    """Poll after this VM's termination was accepted, until the provider proves it gone
+    (``proves_released``); the proving observation, or None."""
     import asyncio
 
-    for _ in range(DELETE_POLLS):
-        observation = await adapter.observe_instance(binding)
-        if _gone(observation, accepted_at=None):
-            return True
-        await asyncio.sleep(DELETE_POLL_INTERVAL)
-    return False
+    from app.platform.work_node_inventory import proves_released
+
+    try:
+        for _ in range(DELETE_POLLS):
+            observation = await asyncio.wait_for(adapter.observe_instance(binding), timeout=_bounded(60))
+            if proves_released(observation):
+                return observation
+            await asyncio.sleep(_bounded(DELETE_POLL_INTERVAL))
+    except TimeoutError:
+        pass  # the attempt's time ran out: the deletion stays outstanding for the next attempt
+    return None
+
+
+def _gone_record(vm: str | None, observation) -> dict:
+    """The terminal evidence a Stop persists: this VM, when, and what the provider reported."""
+    return {"vm": vm, "at": _now().isoformat(), "state": observation.state}
 
 
 async def release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
@@ -681,17 +677,41 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         return StopResult(None, prefix=prefix)  # simulated nodes have no VM and nothing to save
     from app.services.work_node_contact import contact
 
-    seen = await contact(adapter, binding)
+    from app.platform.work_node_inventory import proves_released, released_record
+
+    vm = node.provider_instance_id or node.gce_instance_name
+    committed = state.get("save") if (state.get("save") or {}).get("vm") == node.provider_instance_id else None
+    if released_record(node) is not None:
+        # A proof this exact VM is gone was already recorded: nothing more is asked of the provider.
+        return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
+    seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
     observation = seen.observation
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
-    vm = node.provider_instance_id or node.gce_instance_name
-    if observation.state == "absent" and not _gone(observation, accepted_at=_termination_accepted_at(state, vm)):
+    if observation.state == "absent" and not proves_released(observation):
         # Not proven gone (EC2 can answer NotFound for an instance it does not show yet): never released on it.
         logger.warning("Work node %s: its VM is not listed, and nothing proves it terminated", node.id)
-        return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
-    committed = state.get("save") if (state.get("save") or {}).get("vm") == node.provider_instance_id else None
+        return StopResult(
+            STOP_STATE_UNKNOWN if not _termination_accepted_at(state, vm) else STOP_DELETE_UNCONFIRMED, prefix=prefix
+        )
+    accepted_at = _termination_accepted_at(state, vm)
+    if accepted_at is not None and observation.state != "terminated":
+        # This VM's deletion was accepted and is still outstanding: it is reconciled before any other effect.
+        # Within the settle window nothing is saved or deleted again; after it the deletion is settled as
+        # lapsed, and only then may this attempt save and delete again.
+        gone = await _confirm_gone(adapter, binding)
+        if gone is not None:
+            await claim.store({**state, "gone": _gone_record(vm, gone)})
+            return StopResult(None, files=_files(committed) if committed else (), prefix=prefix)
+        if _now() < accepted_at + DELETE_SETTLE_WINDOW:
+            return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
+        logger.warning("Work node %s: its accepted deletion lapsed (the VM is still there)", node.id)
+        state = {**state, "delete": "lapsed"}
+        await claim.store(state)
+        seen = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
+        observation = seen.observation
     if observation.state in ("absent", "terminated"):
+        await claim.store({**state, "gone": _gone_record(vm, observation)})
         if committed:
             return StopResult(None, files=_files(committed), prefix=prefix)
         # Removed outside bioAF before a proven save: nothing is invented and nothing waits for it.
@@ -782,9 +802,11 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     if not await adapter.delete_instance(binding):
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
     state = {**state, "delete": "accepted", "delete_accepted_at": _now().isoformat()}
-    await claim.store(state)  # this VM's termination is accepted: its later absence is evidence it is gone
-    if not await _confirm_gone(adapter, binding):
+    await claim.store(state)  # accepted: until proven gone (or lapsed), nothing else is done to this VM
+    gone = await _confirm_gone(adapter, binding)
+    if gone is None:
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
+    await claim.store({**state, "gone": _gone_record(vm, gone)})
     return StopResult(None, files=result.files, prefix=prefix)
 
 

@@ -158,7 +158,9 @@ async def test_a_proven_save_is_committed_then_the_original_vm_is_deleted_and_co
     assert call.kwargs["address"] in ("34.0.0.9", "34.1.2.3")
     assert call.kwargs["sync_private_key"] == "sync-private"
     assert call.kwargs["operations"].usual_prefix == "gs://bioaf-working/sessions/7/outputs/"
-    stored, accepted = claim.stored  # the save before deletion is requested, then its acceptance
+    # The save before deletion is requested, its acceptance, then the recorded proof this VM is gone.
+    stored, accepted, gone = claim.stored
+    assert gone["gone"]["vm"] == instance["id"]
     assert stored["save"]["files"][0]["path"] == "r.csv" and stored["delete"] == "requested"
     assert accepted["delete"] == "accepted"
     assert len(_deletes(cloud, fake)) == 1
@@ -423,8 +425,8 @@ async def test_an_ec2_not_found_soon_after_its_termination_was_accepted_is_not_p
 
 
 @pytest.mark.asyncio
-async def test_an_ec2_not_found_long_after_its_termination_was_accepted_releases():
-    """A terminated instance stays listed as terminated for about an hour; NotFound well past that is final."""
+async def test_an_ec2_not_found_long_after_its_termination_was_accepted_is_still_not_proof():
+    """Review round 3: no elapsed time turns a NotFound into proof; the VM may still be running."""
     provider, fake, instance, patches = _ec2_cloud()
     fake.hidden.add(instance["id"])
     saved = {"vm": instance["id"], "files": [], "count": 0}
@@ -433,8 +435,32 @@ async def test_an_ec2_not_found_long_after_its_termination_was_accepted_releases
         "aws", instance, metadata={"stop": {"save": saved, "delete": "accepted", "delete_accepted_at": accepted}}
     )
     result, saver, _ = await _release(provider, patches, node)
-    assert result.stop_failure is None and result.evidence_gap is None
+    assert result.stop_failure == "delete_unconfirmed"
     saver.assert_not_awaited()
+    assert not _deletes("aws", fake)
+
+
+@pytest.mark.asyncio
+async def test_a_running_vm_after_an_accepted_deletion_is_reconciled_before_any_new_save_or_delete():
+    provider, fake, instance, patches = _ec2_cloud()
+    saved = {"vm": instance["id"], "files": [], "count": 0}
+    accepted = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+    node = _node(
+        "aws", instance, metadata={"stop": {"save": saved, "delete": "accepted", "delete_accepted_at": accepted}}
+    )
+    result, saver, _ = await _release(provider, patches, node)
+    assert result.stop_failure == "delete_unconfirmed"
+    saver.assert_not_awaited()
+    assert not _deletes("aws", fake)
+
+
+@pytest.mark.asyncio
+async def test_a_terminated_observation_of_another_vm_never_confirms_release():
+    from app.platform.work_node_inventory import InstanceObservation, proves_released
+
+    assert not proves_released(InstanceObservation(state="terminated", identity_matches=False))
+    assert proves_released(InstanceObservation(state="terminated", identity_matches=True))
+    assert not proves_released(InstanceObservation(state="absent", absence_proven=False))
 
 
 @pytest.mark.asyncio
@@ -443,3 +469,50 @@ async def test_an_ec2_instance_seen_terminated_after_its_termination_is_accepted
     result, _, claim = await _release(provider, patches, _node("aws", instance))
     assert result.stop_failure is None
     assert claim.stored[-1]["delete"] == "accepted" and claim.stored[-1]["delete_accepted_at"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["account", "installation", "provider"])
+async def test_an_ec2_vm_from_another_deployment_is_never_saved_or_deleted(conflict):
+    """Review round 3: the recorded deployment (provider, account, Region, installation) is the target."""
+    provider, fake, instance, patches = _ec2_cloud()
+    target = {"provider": "ec2", "location": "111122223333", "region": "us-west-1"}
+    if conflict == "account":
+        fake.account = "999999999999"
+    elif conflict == "provider":
+        target["provider"] = "gce"
+    node = _node("aws", instance)
+    node.provider_metadata = {"launch_journal": {"version": 2, "target": target}}
+    tags = {t["Key"]: t["Value"] for t in fake.instances[instance["id"]]["Tags"]}
+    if conflict != "installation":
+        tags["bioaf:installation"] = "111122223333-us-west-1"
+    fake.instances[instance["id"]]["Tags"] = [{"Key": k, "Value": v} for k, v in tags.items()]
+    result, saver, _ = await _release(provider, patches, node)
+    assert result.stop_failure == "state_unknown"
+    saver.assert_not_awaited()
+    assert not _deletes("aws", fake)
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_vm_reads_and_terminates_in_its_recorded_region():
+    provider, fake, instance, patches = _ec2_cloud()
+    regions: list = []
+
+    def client(service, region=None):
+        regions.append(region)
+        return fake
+
+    node = _node("aws", instance)
+    node.provider_metadata = {
+        "launch_journal": {
+            "version": 2,
+            "target": {"provider": "ec2", "location": "111122223333", "region": "us-east-2"},
+        }
+    }
+    tags = {t["Key"]: t["Value"] for t in fake.instances[instance["id"]]["Tags"]}
+    tags["bioaf:installation"] = "111122223333-us-east-2"
+    fake.instances[instance["id"]]["Tags"] = [{"Key": k, "Value": v} for k, v in tags.items()]
+    with patch.object(provider, "_client", side_effect=client):
+        result, _, _ = await _release(provider, [], node)
+    assert result.stop_failure is None
+    assert regions and set(regions) == {"us-east-2"}

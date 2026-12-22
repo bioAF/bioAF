@@ -261,7 +261,7 @@ class SessionCredentialService:
             raise ConflictError(KEY_REPLACEMENT_REFUSAL)
         # Not listed is not proof (a listing lags, and one page can be empty): each recorded instance is read
         # by itself, and only the provider's own answer that it is terminated or proven absent lets go.
-        from app.platform.work_node_inventory import binding_of
+        from app.platform.work_node_inventory import binding_of, proves_released, released_record
 
         adapter = get_work_node_adapter()
         recorded = (
@@ -274,9 +274,11 @@ class SessionCredentialService:
             .all()
         )
         for node in recorded:
+            # The same judgment a Stop releases on, and the proof it recorded: they never disagree.
+            if released_record(node) is not None:
+                continue
             observation = await adapter.observe_instance(binding_of(node))
-            gone = observation.state == "terminated" or (observation.state == "absent" and observation.absence_proven)
-            if not gone:
+            if not proves_released(observation):
                 logger.info(
                     "Work node %s may still exist (%s); keeping the current SSH key", node.id, observation.state
                 )

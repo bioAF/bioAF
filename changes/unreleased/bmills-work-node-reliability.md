@@ -99,3 +99,9 @@
   and on GCP skip zones that do not offer the machine type or its GPU; a GCE VM with the right GPU count
   but another GPU model is a mismatch.
 - Refuse a new EC2 Work Node launch after a confirmed compute teardown, whose networking settings are kept.
+- Register and move a Work Node output only as the exact version its save verified; a later replacement
+  leaves the work owed and the File waiting.
+- Release a Work Node only on proof that its exact VM is gone (an EC2 "not found" never is, however late),
+  record that proof, and reconcile an accepted deletion before saving or deleting again; key replacement
+  uses the same proof.
+- Read, save and terminate an EC2 Work Node in the Region, account and installation its launch recorded.
