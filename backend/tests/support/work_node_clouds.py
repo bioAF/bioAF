@@ -494,6 +494,9 @@ def stop_double(adapter):
     stack = contextlib.ExitStack()
     stack.enter_context(patch.object(work_node_stop, "save_with_recovery", side_effect=save))
     stack.enter_context(patch.object(work_node_stop, "revalidate_save", AsyncMock(return_value=None)))
+    # The double's saved inventory has no stored objects: its versions stand as held (the real check is
+    # proven in tests/test_work_node_file_work.py).
+    stack.enter_context(patch("app.services.work_node_service._holds_version", AsyncMock(return_value=True)))
     stack.enter_context(patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0))
     stack.enter_context(patch.object(work_node_stop, "DELETE_POLLS", 2))
     return stack

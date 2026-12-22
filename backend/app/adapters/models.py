@@ -377,7 +377,14 @@ class DestinationExists(Exception):
 # Metadata keys only bioAF writes, on create-only publication: a source's (or a client's) values for
 # them are never carried to a destination, so they can serve as evidence of which File, organization
 # and upload an object was published for.
-RESERVED_OWNER_METADATA = ("bioaf-file-uuid", "bioaf-organization-id", "bioaf-upload-id")
+RESERVED_OWNER_METADATA = (
+    "bioaf-file-uuid",
+    "bioaf-organization-id",
+    "bioaf-upload-id",
+    "bioaf-session-id",
+    "bioaf-output-path",
+    "bioaf-source-version",
+)
 
 
 def owner_metadata(source: dict[str, str] | None, authoritative: dict[str, str] | None) -> dict[str, str]:

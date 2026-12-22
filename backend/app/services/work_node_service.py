@@ -174,53 +174,48 @@ def _staged(uri: str, node_id: int) -> bool:
     return f"/work-node-saves/{int(node_id)}/" in uri
 
 
-async def _publish_recovered(storage, node, files, work: dict) -> tuple[dict, int]:
-    """Publish each recovered copy at ``sessions/<id>/outputs/<path>`` in the results store.
+async def _holds_version(storage, f: dict) -> bool:
+    """Whether ``f``'s name still holds the exact version its save verified."""
+    from app.adapters.models import StorageObjectNotFound
 
-    Create-only from the pinned version; an existing destination (a lost reply's earlier publication) is
-    adopted only when its bytes match the verified save. Returns ({path: published URI}, unsafe count): a
-    copy with no results store, or a conflicting destination, stays where it is for the operator.
+    try:
+        current = await storage.object_identity(f["uri"])
+    except StorageObjectNotFound:
+        return False
+    return current.version == f["version"]
+
+
+async def _clean_recovery_prefixes(session, storage, node, work: dict) -> list[str]:
+    """Remove this save's recorded recovery copies once their published copies are registered.
+
+    Only the exact recorded version of each published copy, through the shared cleanup protections
+    (``storage_cleanup.remove_unclaimed``), after the VM is confirmed gone. Anything else under
+    ``work-node-saves/<session>/`` (a partial copy of an abandoned attempt, a late arrival, a replaced
+    version) is never deleted here: it is returned, for the operator, as retained. A storage failure
+    raises and leaves the work owed.
     """
-    from app.adapters.models import DestinationExists, ObjectIdentity
+    from app.adapters.models import ObjectIdentity
+    from app.services.storage_cleanup import remove_unclaimed
 
-    published = dict(work.get("published") or {})
-    results_bucket = (await _config_value("results_bucket_name")) or ""
-    unsafe = 0
-    for f in files:
-        if not _staged(f["uri"], node.id) or f["path"] in published:
+    published = work.get("published") or {}
+    retained: list[str] = []
+    removed: set[str] = set()
+    for f in work.get("files") or []:
+        if not _staged(f["uri"], node.id) or f["path"] not in published:
             continue
-        if not results_bucket:
-            unsafe += 1
-            continue
-        dest = storage.build_uri(results_bucket, f"sessions/{node.id}/outputs/{f['path']}")
-        source = ObjectIdentity(uri=f["uri"], size_bytes=f["size"], version=f["version"])
-        try:
-            await storage.copy_create_only(f["uri"], dest, source_identity=source)
-        except DestinationExists:
-            current = await storage.object_identity(dest)
-            digest = current.native_md5 or (await storage.stream_md5(current)).hex
-            if current.size_bytes != f["size"] or (f.get("md5") and digest != f["md5"]):
-                logger.warning("Work node %d output %s: a different object holds its destination", node.id, f["path"])
-                unsafe += 1
-                continue
-        published[f["path"]] = dest
-    return published, unsafe
-
-
-async def _clean_recovery_prefixes(storage, node) -> None:
-    """Remove this save's recovery copies once their published copies are registered.
-
-    Only objects under ``work-node-saves/<session>/`` (no other writer uses them) and only the exact version
-    found, after the VM is confirmed gone (no node can write there any more); a later arrival from an
-    already-submitted request is removed by the next pass. A failure leaves the work owed.
-    """
+        pinned = ObjectIdentity(uri=f["uri"], size_bytes=int(f["size"]), version=f["version"])
+        outcome = await remove_unclaimed(session, pinned)
+        if outcome == "paused":
+            raise RuntimeError("storage writes are paused")
+        if outcome in ("deleted", "absent"):
+            removed.add(f["uri"])
     working_bucket = (await _config_value("working_bucket_name")) or ""
-    if not working_bucket:
-        return
-    prefix = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
-    for obj in await storage.list_objects(prefix):
-        identity = await storage.object_identity(obj.storage_uri)
-        await storage.delete_if_unchanged(identity)
+    if working_bucket:
+        prefix = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
+        retained = sorted(o.storage_uri for o in await storage.list_objects(prefix) if o.storage_uri not in removed)
+    if retained:
+        logger.warning("Work node %d: %d recovery object(s) retained for the operator", node.id, len(retained))
+    return retained
 
 
 async def _config_value(key: str) -> str | None:
@@ -965,7 +960,7 @@ class WorkNodeService:
         session prefix (the shutdown capture) are reconciled from a fresh listing, separately from the
         committed inventory. A File error never leads to another VM operation. True when done.
         """
-        from app.services.session_output_service import SessionOutputService
+        from app.services.session_output_service import SessionOutputService, session_relative_path
         from app.services.work_node_records import merge_metadata
 
         node = (
@@ -992,11 +987,34 @@ class WorkNodeService:
                 except Exception as exc:
                     # The committed inventory is registered anyway; late writes are reconciled on a retry.
                     listing_failed = type(exc).__name__
+            published = dict(work.get("published") or {})
+            unsafe: list[str] = []
             # A copy verified under a recovery prefix is published at the session's own path first (never
             # registered where it was staged): create-only from its pinned version, in the results store.
-            published, unsafe = await _publish_recovered(storage, node, committed.values(), work)
-            if unsafe:
-                raise RuntimeError(f"{unsafe} recovered output(s) have no safe destination yet")
+            pending = [f for f in committed.values() if _staged(f["uri"], node.id) and f["path"] not in published]
+            if pending:
+                results_bucket = (await _config_value("results_bucket_name")) or ""
+                if results_bucket:
+                    done, refused = await SessionOutputService.publish_recovered(
+                        session,
+                        session_id=node.id,
+                        organization_id=node.organization_id,
+                        results_bucket=results_bucket,
+                        files=pending,
+                    )
+                    published.update(done)
+                    unsafe += refused
+                else:
+                    unsafe += [f["path"] for f in pending]
+            # A saved object is registered only while its name still holds the saved version: a later
+            # object (a late write from an already-submitted request) never stands in for saved bytes.
+            for f in committed.values():
+                if _staged(f["uri"], node.id):
+                    continue
+                if not await _holds_version(storage, f):
+                    logger.warning("Work node %d output %s: no longer the saved version; kept", node.id, f["path"])
+                    unsafe.append(f["path"])
+            saved_paths = {f"outputs/{f['path']}" for f in committed.values()}
             entries = [
                 {
                     "filename": f["path"].rsplit("/", 1)[-1],
@@ -1004,10 +1022,12 @@ class WorkNodeService:
                     "size_bytes": f["size"],
                 }
                 for f in committed.values()
+                if f["path"] not in unsafe and (f["path"] in published or not _staged(f["uri"], node.id))
             ] + [
+                # Late writes (the shutdown capture) are reconciled separately, never at a saved path.
                 {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
                 for o in listed
-                if o.storage_uri not in committed
+                if o.storage_uri not in committed and session_relative_path(o.storage_uri, node.id) not in saved_paths
             ]
             if entries:
                 await SessionOutputService.register_outputs(
@@ -1029,21 +1049,26 @@ class WorkNodeService:
                         results_bucket=results_bucket,
                         organization_id=node.organization_id,
                     )
-            if listing_failed is not None:
-                await session.commit()  # keep what was registered and moved; only the listing is retried
-                raise RuntimeError(f"listing {listing_failed}")
+            work = {**work, "published": published}
+            if listing_failed is not None or unsafe:
+                # Keep what was registered, moved and published; the rest stays owed (verified copies kept).
+                await merge_metadata(session, node_id=node.id, org_id=node.organization_id, key="file_work", value=work)
+                await session.commit()
+                raise RuntimeError(
+                    f"listing {listing_failed}"
+                    if listing_failed
+                    else f"{len(unsafe)} output(s) have no safe destination"
+                )
+            work = {**work, "state": "cleanup"}
+            await merge_metadata(session, node_id=node.id, org_id=node.organization_id, key="file_work", value=work)
+            await session.commit()
+            retained = await _clean_recovery_prefixes(session, storage, node, work)
             await merge_metadata(
                 session,
                 node_id=node.id,
                 org_id=node.organization_id,
                 key="file_work",
-                value={**work, "published": published, "state": "cleanup"},
-            )
-            await session.commit()
-            work = {**work, "published": published, "state": "cleanup"}
-            await _clean_recovery_prefixes(storage, node)
-            await merge_metadata(
-                session, node_id=node.id, org_id=node.organization_id, key="file_work", value={**work, "state": "done"}
+                value={**work, "state": "done", "retained": retained},
             )
             await session.commit()
             return True

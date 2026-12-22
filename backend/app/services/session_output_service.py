@@ -66,6 +66,74 @@ def _file_type_from_extension(filename: str) -> str:
 
 class SessionOutputService:
     @staticmethod
+    def recovered_owner(session_id: int, organization_id: int, path: str) -> dict[str, str]:
+        """The ownership a recovered output's publication carries: this session's save of this path."""
+        return {
+            "bioaf-session-id": str(int(session_id)),
+            "bioaf-organization-id": str(int(organization_id)),
+            "bioaf-output-path": path,
+        }
+
+    @staticmethod
+    async def publish_recovered(
+        db: AsyncSession, *, session_id: int, organization_id: int, results_bucket: str, files: list[dict]
+    ) -> tuple[dict[str, str], list[str]]:
+        """Publish verified recovery copies at ``sessions/<id>/outputs/<path>`` in the results store.
+
+        Under storage write admission (StorageWritesPaused while paused; nothing is written). Each copy is
+        published create-only from its exact recorded version, carrying this save's ownership. An object
+        already at the destination (a lost reply's earlier publication) is adopted only when it carries
+        this save's ownership and its bytes are proven to be the verified copy's; anything else is left
+        alone and reported. Returns ({path: published URI}, [paths with no safe destination yet]).
+        """
+        from app.adapters.models import DestinationExists, ObjectChanged, ObjectIdentity, StorageObjectNotFound
+        from app.adapters.registry import get_storage_adapter
+        from app.services.file_organization import FileOrganizationService
+        from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused, admitted
+
+        adapter = get_storage_adapter()
+        published: dict[str, str] = {}
+        unsafe: list[str] = []
+        async with admitted(db, error=StorageWritesPaused, message=STORAGE_PAUSED):
+            for f in files:
+                path = f["path"]
+                dest = adapter.build_uri(results_bucket, f"sessions/{int(session_id)}/outputs/{path}")
+                owner = SessionOutputService.recovered_owner(session_id, organization_id, path)
+                pinned = ObjectIdentity(uri=f["uri"], size_bytes=int(f["size"]), version=f["version"])
+                try:
+                    await adapter.copy_create_only(f["uri"], dest, source_identity=pinned, metadata=owner)
+                    published[path] = dest
+                    continue
+                except ObjectChanged:
+                    logger.warning("Session %d output %s: its verified copy changed; kept", session_id, path)
+                    unsafe.append(path)
+                    continue
+                except DestinationExists:
+                    pass
+                try:
+                    source = await adapter.object_identity(f["uri"])
+                    observed = await adapter.inspect_object(dest)
+                except StorageObjectNotFound:
+                    unsafe.append(path)
+                    continue
+                tags = observed.metadata or {}
+                ours = all(tags.get(k) == v for k, v in owner.items())
+                same = (
+                    source.version == pinned.version
+                    and await FileOrganizationService._compare_copy(adapter, source, observed.identity) == "same"
+                )
+                if not (ours and same):
+                    logger.warning("Session %d output %s: another object holds its destination", session_id, path)
+                    unsafe.append(path)
+                    continue
+                live = await adapter.object_identity(dest)
+                if live.version != observed.identity.version:
+                    unsafe.append(path)
+                    continue
+                published[path] = dest
+        return published, unsafe
+
+    @staticmethod
     async def register_outputs(
         session: AsyncSession,
         session_id: int,
