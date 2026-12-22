@@ -18,6 +18,10 @@ class ManagedInstance:
     zone: str | None = None
     provider_instance_id: str | None = None
     launch_attempt_id: str | None = None
+    # What the provider reports the instance is (empty when the read did not say).
+    native_type: str | None = None
+    image_id: str | None = None
+    state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -78,3 +82,57 @@ class LaunchTarget:
         if self.network:
             doc["network"] = self.network
         return doc
+
+
+@dataclass(frozen=True)
+class RequestOutcome:
+    """What one candidate request's reply proves.
+
+    ``created``: the provider answered with this request's instance. ``refused``: it proved it made
+    nothing (``reason``: capacity, quota, permission, invalid_configuration, rejected); only a capacity
+    refusal lets placement move to another zone. ``uncertain``: anything else (a timeout, transport
+    loss, throttling, a server error, an unfinished operation): the request stays outstanding and is
+    reconciled, never replayed or treated as free capacity.
+    """
+
+    kind: str
+    reason: str | None = None
+    instance: ManagedInstance | None = None
+    operation: str | None = None
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class InstanceObservation:
+    """One read of a bound Work Node instance.
+
+    ``state``: pending, running, stopping, stopped, terminated, absent (the provider confirms there is
+    no such instance) or unknown (the read failed). ``identity_matches`` is False when the instance
+    under the recorded name or ID carries another session's or launch's labels or another immutable ID:
+    such an instance is never contacted, bound or deleted. ``gpu_count`` and ``native_type`` are the
+    provider's own report, for comparison with the requested allocation.
+    """
+
+    state: str
+    identity_matches: bool = True
+    instance_id: str | None = None
+    external_address: str | None = None
+    internal_address: str | None = None
+    native_type: str | None = None
+    image_id: str | None = None
+    gpu_count: int | None = None
+    failure_reason: str | None = None
+    failure_message: str | None = None
+
+
+def binding_of(node) -> dict:
+    """The recorded binding a provider reads or acts on for ``node`` (a ComputeSession)."""
+    return {
+        "instance_name": node.gce_instance_name,
+        "zone": node.gce_zone,
+        "location": node.gce_project_id,
+        "provider_instance_id": node.provider_instance_id,
+        "launch_attempt_id": node.launch_attempt_id,
+        "session_id": node.id,
+        "sync_route": node.sync_route,
+    }

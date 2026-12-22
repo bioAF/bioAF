@@ -197,8 +197,9 @@ class FakeGceOperation:
 
     def __init__(self, gce: "FakeGce", zone: str, name: str, outcome: str):
         self._gce, self.zone, self.name, self.outcome = gce, zone, name, outcome
-        self.error_code = "ZONE_RESOURCE_POOL_EXHAUSTED" if outcome == "stockout" else None
-        self.error_message = "does not have enough resources" if outcome == "stockout" else None
+        self.error_code = {"stockout": "ZONE_RESOURCE_POOL_EXHAUSTED", "quota": "QUOTA_EXCEEDED"}.get(outcome)
+        self.error_message = {"stockout": "does not have enough resources", "quota": "Quota exceeded"}.get(outcome)
+        self.name = f"operation-{zone}-{name}"
 
     def done(self) -> bool:
         return self.outcome != "running"
@@ -208,6 +209,8 @@ class FakeGceOperation:
 
         if self.outcome == "stockout":
             raise Exception("operation failed: ZONE_RESOURCE_POOL_EXHAUSTED: does not have enough resources")
+        if self.outcome == "quota":
+            raise Exception("operation failed: QUOTA_EXCEEDED")
         if self.outcome == "running":
             raise DeadlineExceeded("operation still running")
         return None
@@ -247,6 +250,8 @@ class FakeGce:
         op_row = {"zone": zone, "name": name, "status": "DONE", "error": None}
         if behavior == "stockout":
             op_row["error"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        elif behavior == "quota":
+            op_row["error"] = "QUOTA_EXCEEDED"
         elif behavior == "running":
             op_row["status"] = "RUNNING"
             self.pending[(zone, name)] = instance_resource
@@ -366,17 +371,50 @@ Behavior = Callable[..., Any]
 
 
 def adapter_double(name: str = "work node adapter"):
-    """A mocked Work Node adapter whose image inspection reports one verified, owned image.
+    """A mocked Work Node adapter for service tests.
 
-    Service tests that mock the adapter need this: a launch pins its image (``resolve_launch_image``)
-    before anything is reserved or sent.
+    Its image inspection reports one verified, owned image (a launch pins its image first), its launch
+    target is one zone, and ``send_request`` delegates to ``launch_vm`` so a test sets
+    ``adapter.launch_vm`` (a VmInfo, or an exception for an unanswered request) as before. A bound
+    instance reads as still booting, so readiness never changes a test's node on its own.
     """
     from unittest.mock import AsyncMock, MagicMock
 
+    from app.adapters.models import ServiceState
     from app.platform.vm_image_policy import VmImageFacts
+    from app.platform.work_node_inventory import (
+        InstanceObservation,
+        LaunchTarget,
+        ManagedInstance,
+        Placement,
+        RequestOutcome,
+    )
 
     adapter = MagicMock(name=name)
     adapter.inspect_image = AsyncMock(
         return_value=[VmImageFacts(image_id="image-1", name="image", owned=True, private=True, available=True)]
     )
+    adapter.launch_target = AsyncMock(
+        return_value=LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
+    )
+    adapter.offered_zones = AsyncMock(return_value=None)
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="pending"))
+    adapter.readiness_failure = AsyncMock(return_value=("unknown", "did not start"))
+
+    async def send_request(vm_spec, placement, *, idempotency=None):
+        info = await adapter.launch_vm(vm_spec)
+        details = getattr(info, "provider_details", None) or {}
+        return RequestOutcome(
+            "created",
+            instance=ManagedInstance(
+                name=info.instance_name,
+                session_id=str(vm_spec.get("session_id")),
+                zone=info.zone,
+                provider_instance_id=details.get("provider_instance_id"),
+                launch_attempt_id=vm_spec.get("launch_attempt_id"),
+            ),
+            detail="local" if info.status == ServiceState.RUNNING else None,
+        )
+
+    adapter.send_request = AsyncMock(side_effect=send_request)
     return adapter

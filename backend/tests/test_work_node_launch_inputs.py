@@ -9,7 +9,7 @@ from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
 from app.exceptions import ValidationError
 from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
-from tests.support.work_node_clouds import FakeEc2
+from tests.support.work_node_clouds import FakeEc2, adapter_double
 
 
 def _ec2_provider() -> Ec2WorkNodeProvider:
@@ -44,7 +44,7 @@ def _spec(**over) -> dict:
 
 
 async def _send(provider, ec2, spec):
-    with patch.object(provider, "_client", return_value=ec2), patch.object(provider, "_poll_vm_ready", new=AsyncMock()):
+    with patch.object(provider, "_client", return_value=ec2):
         return await provider.launch_vm(spec)
 
 
@@ -174,12 +174,11 @@ async def test_a_launch_boots_only_the_recorded_or_uniquely_verified_owned_image
     sends,
 ):
     from app.adapters.models import ServiceState, VmInfo
-    from unittest.mock import MagicMock
 
     version = seed_environment["ready_version"]
     version.vm_image = recorded
     await session.commit()
-    adapter = MagicMock()
+    adapter = adapter_double()
     adapter.inspect_image = AsyncMock(return_value=found)
     adapter.launch_vm = AsyncMock(return_value=VmInfo(instance_name="vm", zone="z", status=ServiceState.STARTING))
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):

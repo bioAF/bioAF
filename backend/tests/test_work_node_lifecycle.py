@@ -186,11 +186,10 @@ async def test_a_key_replacement_during_a_launch_is_refused_once_the_launch_is_a
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 4: a late readiness poll revives a node whose Stop already won")
 async def test_a_late_readiness_result_never_revives_a_node_stopped_during_its_launch(
     session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
 ):
-    ec2 = FakeEc2(images=[{"ImageId": "ami-1", "Name": IMAGE_NAME, "State": "available"}])
+    ec2 = FakeEc2()
     entered, proceed = threading.Event(), threading.Event()
     original_run = ec2.run_instances
 
@@ -202,11 +201,7 @@ async def test_a_late_readiness_result_never_revives_a_node_stopped_during_its_l
         return reply
 
     ec2.run_instances = blocking_run  # type: ignore[method-assign]
-    adapter = _ec2_adapter()
-    with (
-        patch.object(adapter, "_client", return_value=ec2),
-        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
-    ):
+    async with _cloud(session, "aws", ec2):
         launch = asyncio.create_task(_launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id))
         await _wait_until(entered.is_set)
         node_id = (
@@ -300,14 +295,13 @@ async def test_journal_writes_merge_with_the_current_row_and_never_replace_a_new
     from app.services.work_node_service import WorkNodeService
 
     async def launch(vm_spec):
-        await vm_spec["record_launch_request"]({"key": "z1", "zone": "z1", "project": "p", "state": "requested"})
+        # The service journalled this request before sending it; a report lands while it is in flight.
         async with async_session_factory() as other:
             node = await other.get(ComputeSession, vm_spec["session_id"])
             assert await WorkNodeService.record_heartbeat(
                 other, node.id, node.heartbeat_token, ssh_policy_status="applied"
             )
             await other.commit()
-        await vm_spec["record_launch_request"]({"key": "z1", "zone": "z1", "project": "p", "state": "created"})
         return VmInfo(instance_name="vm-1", zone="z1", status=ServiceState.STARTING)
 
     adapter = adapter_double()
@@ -316,4 +310,204 @@ async def test_journal_writes_merge_with_the_current_row_and_never_replace_a_new
         node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
     row = await _fresh(node_id)
     assert row.provider_metadata["ssh_policy_status"] == "applied"
-    assert [(r["key"], r["state"]) for r in row.provider_metadata["launch_journal"]["requests"]] == [("z1", "created")]
+    assert [(r["key"], r["state"]) for r in row.provider_metadata["launch_journal"]["requests"]] == [
+        ("us-central1-b", "created")
+    ]
+
+
+# -- One placement loop and readiness through the real adapters (stage 4) --------------------------
+
+import contextlib  # noqa: E402
+import json  # noqa: E402
+
+from tests.support.work_node_clouds import FakeGce, client_error, patch_gce  # noqa: E402
+
+
+async def _seed(session, **kv):
+    for k, v in kv.items():
+        await session.execute(
+            text(
+                "INSERT INTO platform_config (key, value) VALUES (:k, :v) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ),
+            {"k": k, "v": v},
+        )
+    await session.commit()
+
+
+def _backend(cloud: str):
+    from app.platform import cloud_provider
+
+    real = cloud_provider.backend_for
+    return patch(
+        "app.platform.cloud_provider.backend_for",
+        side_effect=lambda cap: ("ec2" if cloud == "aws" else "gce") if cap == "work_node" else real(cap),
+    )
+
+
+@contextlib.asynccontextmanager
+async def _cloud(session, cloud: str, fake):
+    """The real adapter for ``cloud`` against ``fake``, its configuration seeded, readiness made fast."""
+    from app.database import async_session_factory
+    from app.services import work_node_lifecycle
+
+    if cloud == "aws":
+        await _seed(
+            session,
+            aws_region="us-west-1",
+            aws_account_id="111122223333",
+            aws_work_node_subnet_id="subnet-a",
+            aws_work_node_subnets=json.dumps(
+                {
+                    "version": 1,
+                    "vpc_id": "vpc-1",
+                    "subnets": [
+                        {"id": "subnet-a", "availability_zone": "us-west-1a"},
+                        {"id": "subnet-b", "availability_zone": "us-west-1c"},
+                    ],
+                }
+            ),
+            aws_work_node_security_group_id="sg-1",
+            aws_work_node_instance_profile="bioaf-work-node",
+        )
+        fake.images.append(
+            {"ImageId": "ami-1", "Name": IMAGE_NAME, "State": "available", "OwnerId": "111122223333", "Public": False}
+        )
+        adapter = build_mode_adapter(
+            Ec2WorkNodeProvider, session_factory=async_session_factory, mode=ComputeMode.KUBERNETES
+        )
+        patches = [patch.object(adapter, "_client", return_value=fake)]
+    else:
+        from google.cloud import compute_v1
+
+        from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+
+        await _seed(
+            session,
+            gcp_project_id="test-project",
+            gcp_zone="us-central1-b",
+            notebook_runner_sa_email="runner@test-project.iam.gserviceaccount.com",
+        )
+        fake.project = "test-project"
+        adapter = build_mode_adapter(
+            GCEWorkNodeProvider, session_factory=async_session_factory, mode=ComputeMode.KUBERNETES
+        )
+        image = compute_v1.Image()
+        image.id, image.name, image.status = 9, "bioaf-worknode-test-v1-1", "READY"
+        images = MagicMock()
+        images.get.return_value = image
+        patches = [*patch_gce(fake, adapter), patch("google.cloud.compute_v1.ImagesClient", return_value=images)]
+    adapter._delete_poll_interval = 0
+    with contextlib.ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        stack.enter_context(_backend(cloud))
+        stack.enter_context(patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter))
+        stack.enter_context(patch.object(work_node_lifecycle, "READINESS_INTERVAL", 0.01))
+        yield adapter
+
+
+async def _journal(node_id):
+    row = await _fresh(node_id)
+    return [(r["key"], r["state"], r.get("reason")) for r in row.provider_metadata["launch_journal"]["requests"]]
+
+
+@pytest.mark.asyncio
+async def test_ec2_a_capacity_refusal_fails_over_to_the_next_deployed_zone_with_the_same_request(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    ec2 = FakeEc2(run_behaviors=[client_error("InsufficientInstanceCapacity", 500)])
+    async with _cloud(session, "aws", ec2):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    first, second = ec2.requests()
+    assert [r["NetworkInterfaces"][0]["SubnetId"] for r in (first, second)] == ["subnet-a", "subnet-b"]
+    for field in ("ImageId", "InstanceType", "UserData", "BlockDeviceMappings", "TagSpecifications"):
+        assert first[field] == second[field]
+    assert first["ClientToken"] != second["ClientToken"]
+    assert len(ec2.instances) == 1
+    row = await _fresh(node_id)
+    assert row.gce_zone == "us-west-1c" and row.provider_instance_id == next(iter(ec2.instances))
+    assert [state for _, state, _ in await _journal(node_id)] == ["refused", "created"]
+
+
+@pytest.mark.asyncio
+async def test_gce_stockout_text_on_an_unanswered_insert_keeps_the_request_and_opens_no_other_zone(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from google.api_core.exceptions import DeadlineExceeded
+
+    gce = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("ZONE_RESOURCE_POOL_EXHAUSTED"))})
+    async with _cloud(session, "gcp", gce):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    assert [c["zone"] for c in gce.inserts()] == ["us-central1-b"]
+    row = await _fresh(node_id)
+    assert row.status == "starting" and row.gce_instance_name is None
+    assert row.sync_private_key  # credentials kept while the request is unresolved
+    assert [state for _, state, _ in await _journal(node_id)] == ["requested"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_quota_refusal_stops_placement_with_its_reason(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    if cloud == "aws":
+        fake = FakeEc2(run_behaviors=[client_error("VcpuLimitExceeded", 400)])
+    else:
+        fake = FakeGce()
+        fake.zone_behaviors = {"us-central1-b": "quota"}
+    async with _cloud(session, cloud, fake):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    sent = fake.requests() if cloud == "aws" else fake.inserts()
+    assert len(sent) == 1
+    row = await _fresh(node_id)
+    assert (row.status, row.failure_reason) == ("failed", "quota_exceeded")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_capacity_exhausted_in_every_zone_is_the_existing_capacity_failure(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    if cloud == "aws":
+        fake = FakeEc2(run_behaviors=[client_error("InsufficientInstanceCapacity", 500)] * 2)
+    else:
+        fake = FakeGce(zone_behaviors={f"us-central1-{z}": "stockout" for z in "bcfa"})
+    async with _cloud(session, cloud, fake):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    sent = fake.requests() if cloud == "aws" else fake.inserts()
+    assert len(sent) == (2 if cloud == "aws" else 4)
+    row = await _fresh(node_id)
+    assert (row.status, row.failure_reason) == ("failed", "resource_exhausted")
+    assert "capacity" in row.failure_message.lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_the_binding_is_committed_before_readiness_and_readiness_publishes_running_once(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config, cloud
+):
+    fake = FakeEc2() if cloud == "aws" else FakeGce()
+    async with _cloud(session, cloud, fake):
+        node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+        bound = await _fresh(node_id)
+        assert bound.gce_instance_name and bound.status == "starting" and bound.access_url is None
+        if cloud == "aws":
+            fake.boot(bound.gce_instance_name, "34.0.0.9")
+        else:
+            fake.boot(bound.gce_zone, bound.gce_instance_name, "34.0.0.9")
+        for task in await _readiness_tasks():
+            await asyncio.wait_for(task, 5)
+    row = await _fresh(node_id)
+    assert row.status == "running"
+    assert row.access_url.endswith("@34.0.0.9:22")
+
+
+@pytest.mark.asyncio
+async def test_ec2_a_zone_that_does_not_offer_the_machine_is_never_sent_a_request(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    ec2 = FakeEc2(offerings={"m5.xlarge": {"us-west-1c"}})
+    async with _cloud(session, "aws", ec2):
+        await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+    assert [r["NetworkInterfaces"][0]["SubnetId"] for r in ec2.requests()] == ["subnet-b"]

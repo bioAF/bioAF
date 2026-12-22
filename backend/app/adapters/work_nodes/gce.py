@@ -22,7 +22,6 @@ from app.adapters.models import (
     VmStatus,
     to_service_state,
 )
-from app.adapters.session_status import update_compute_session
 from app.adapters.work_nodes.sshd_policy import sshd_policy_install_lines
 from app.adapters.work_nodes.node_ssh import (
     STOP_DELETE_UNCONFIRMED,
@@ -50,9 +49,13 @@ from app.platform.git_trust import (
 from app.adapters.storage.gcs import gcs_cli_source, gcs_fetch_command
 from app.platform.shell_args import ShellExpr, safe_relative_path, shell_join, shell_word
 from app.adapters.credentials.credential_injector import load_gcp_credentials
-from app import runtime
 
 logger = logging.getLogger("bioaf.adapters.work_nodes.gce")
+
+# How long one candidate request waits for GCE to finish its insert operation before it is uncertain.
+INSERT_WAIT_SECONDS = 120
+# The insert operation error codes that prove a zone had no capacity for the request.
+_STOCKOUT_CODES = {"ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}
 
 # The order a launch tries the configured region's zones in (avoiding -a, often capacity-constrained).
 GCE_ZONE_SUFFIXES = ("b", "c", "f", "a")
@@ -407,7 +410,8 @@ class GceVmInstance(VmInstance):
             return self._gcp_config
 
         if not self._session_factory:
-            self._gcp_config = {}
+            # Nothing to read from: keep what was given (or nothing).
+            self._gcp_config = self._gcp_config or {}
             return self._gcp_config
 
         async with self._session_factory() as session:
@@ -441,8 +445,11 @@ class GceVmInstance(VmInstance):
         return load_gcp_credentials(cfg)
 
     async def provision(self, vm_spec: dict) -> VmInfo:
-        d = self._local_launch_vm(vm_spec) if self.is_local else await self._gce_launch_vm(vm_spec)
-        return _vm_info_from_dict(d)
+        if self.is_local:
+            return _vm_info_from_dict(self._local_launch_vm(vm_spec))
+        from app.adapters.base import provision_first_candidate
+
+        return await provision_first_candidate(self, vm_spec)
 
     async def delete(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
         d = (
@@ -490,6 +497,8 @@ class GceVmInstance(VmInstance):
         """The zones a new launch may use: the configured zone's region, in the established order."""
         from app.platform.work_node_inventory import LaunchTarget, Placement
 
+        if self.is_local:
+            return LaunchTarget("gce", "local-project", "us-central1", (Placement(zone="us-central1-a"),))
         cfg = await self.load_gcp_config(force=True)
         project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
         configured_zone = vm_spec.get("gcp_zone") or cfg.get("gcp_zone", "")
@@ -544,284 +553,172 @@ class GceVmInstance(VmInstance):
 
     # -- GCE API implementations --
 
-    async def _gce_launch_vm(self, vm_spec: dict) -> dict:
-        """Create a GCE VM instance for a work node."""
+    def _instance_resource(self, vm_spec: dict, zone: str):
+        """The compute_v1.Instance one candidate request inserts into ``zone``."""
         from google.cloud import compute_v1
 
-        await self.load_gcp_config()
         cfg = self._gcp_config or {}
-
-        project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
-        configured_zone = vm_spec.get("gcp_zone") or cfg.get("gcp_zone", "")
-        if not project or not configured_zone:
-            raise RuntimeError("GCP project or zone not configured")
-
-        # Derive region and build a list of zones to try, avoiding repeated
-        # capacity failures in a single zone.
-        region = configured_zone.rsplit("-", 1)[0]
-        zones_to_try = [f"{region}-{s}" for s in GCE_ZONE_SUFFIXES]
-
         session_id = vm_spec.get("session_id", 0)
-        user_id = vm_spec.get("user_id", 0)
-        machine_type = vm_spec.get("machine_type", "n2-standard-4")
         image_uri = vm_spec.get("image_uri", "")
-
         if not image_uri:
             raise ValidationError("No image_uri provided for work node")
-
-        instance_name = f"bioaf-worknode-{session_id}"
-
-        # Resolve GCE machine type for GPU types
-        gce_machine_type = vm_spec.get("gce_machine_type", machine_type)
-
-        boot_disk_gb = vm_spec.get("boot_disk_gb", 100)
-        boot_disk_type = vm_spec.get("boot_disk_type", "pd-ssd")
-
-        # The service generated and committed the sync key and host identity before this call;
-        # only their public halves (and the node's own host key) are in the spec.
-        # Build startup script
-        startup_script = _build_startup_script(vm_spec)
-
-        # Service account attached to the work-node VM. The legacy
-        # gcp_service_account_email field is now used for bioaf-bootstrap
-        # impersonation, NOT for VM identity, so it is intentionally not
-        # consulted here.
+        machine_type = (
+            vm_spec.get("native_machine_type") or vm_spec.get("gce_machine_type") or vm_spec.get("machine_type")
+        )
+        # Service account attached to the work-node VM. The legacy gcp_service_account_email field is used for
+        # bioaf-bootstrap impersonation, NOT for VM identity, so it is intentionally not consulted here.
         sa_email = vm_spec.get("service_account_email") or cfg.get("notebook_runner_sa_email", "")
         if not sa_email:
             raise ValidationError(
                 "No service account configured for work node -- set notebook_runner_sa_email in admin settings"
             )
 
-        credentials = self._get_gcp_credentials()
-        instances_client = compute_v1.InstancesClient(credentials=credentials)
+        instance = compute_v1.Instance()
+        instance.name = f"bioaf-worknode-{session_id}"
+        instance.machine_type = f"zones/{zone}/machineTypes/{machine_type}"
 
-        # Try creating the VM across zones until one succeeds
-        accelerator_type = vm_spec.get("accelerator_type")
-        accelerator_count = vm_spec.get("accelerator_count", 1)
-        zone = zones_to_try[0]  # default for error reporting
+        disk = compute_v1.AttachedDisk()
+        disk.auto_delete = True
+        disk.boot = True
+        init_params = compute_v1.AttachedDiskInitializeParams()
+        init_params.source_image = image_uri
+        init_params.disk_size_gb = vm_spec.get("boot_disk_gb", 100)
+        init_params.disk_type = f"zones/{zone}/diskTypes/{vm_spec.get('boot_disk_type', 'pd-ssd')}"
+        disk.initialize_params = init_params
+        instance.disks = [disk]
 
-        record = vm_spec.get("record_launch_request")
+        network_interface = compute_v1.NetworkInterface()
+        # The application VM's own network (plan 03B private sync); "default" otherwise.
+        network_interface.network = f"global/networks/{vm_spec.get('network') or 'default'}"
+        access_config = compute_v1.AccessConfig()
+        access_config.name = "External NAT"
+        access_config.type_ = "ONE_TO_ONE_NAT"
+        network_interface.access_configs = [access_config]
+        instance.network_interfaces = [network_interface]
 
-        async def journal(zone_name: str, state: str) -> None:
-            # Each request is recorded before it is sent, then with GCE's answer (plan 03A review).
-            if record is not None:
-                from app.platform.work_node_inventory import journal_entry
+        sa = compute_v1.ServiceAccount()
+        sa.email = sa_email
+        sa.scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+        instance.service_accounts = [sa]
 
-                await record(journal_entry(zone_name, state, zone=zone_name, project=project))
+        tags = compute_v1.Tags()
+        tags.items = ["bioaf-work-node"]
+        if vm_spec.get("sync_route") == "private-v1" and vm_spec.get("sync_tag"):
+            tags.items.append(vm_spec["sync_tag"])
+        instance.tags = tags
 
-        for try_zone in zones_to_try:
-            await journal(try_zone, "requested")
-            operation = None
-            try:
-                instance = compute_v1.Instance()
-                instance.name = instance_name
-                instance.machine_type = f"zones/{try_zone}/machineTypes/{gce_machine_type}"
-
-                disk = compute_v1.AttachedDisk()
-                disk.auto_delete = True
-                disk.boot = True
-                init_params = compute_v1.AttachedDiskInitializeParams()
-                init_params.source_image = image_uri
-                init_params.disk_size_gb = boot_disk_gb
-                init_params.disk_type = f"zones/{try_zone}/diskTypes/{boot_disk_type}"
-                disk.initialize_params = init_params
-                instance.disks = [disk]
-
-                network_interface = compute_v1.NetworkInterface()
-                # The application VM's own network (plan 03B private sync); "default" otherwise.
-                network_interface.network = f"global/networks/{vm_spec.get('network') or 'default'}"
-                access_config = compute_v1.AccessConfig()
-                access_config.name = "External NAT"
-                access_config.type_ = "ONE_TO_ONE_NAT"
-                network_interface.access_configs = [access_config]
-                instance.network_interfaces = [network_interface]
-
-                if sa_email:
-                    sa = compute_v1.ServiceAccount()
-                    sa.email = sa_email
-                    sa.scopes = ["https://www.googleapis.com/auth/cloud-platform"]
-                    instance.service_accounts = [sa]
-
-                tags = compute_v1.Tags()
-                tags.items = ["bioaf-work-node"]
-                if vm_spec.get("sync_route") == "private-v1" and vm_spec.get("sync_tag"):
-                    tags.items.append(vm_spec["sync_tag"])
-                instance.tags = tags
-
-                instance.labels = {
-                    "bioaf-session": str(session_id),
-                    "bioaf-user": str(user_id),
-                    "bioaf-managed": "true",
-                }
-                if vm_spec.get("launch_attempt_id"):
-                    instance.labels["bioaf-launch"] = str(vm_spec["launch_attempt_id"])
-
-                metadata = compute_v1.Metadata()
-                metadata.items = [
-                    compute_v1.Items(key="startup-script", value=startup_script),
-                ]
-                if vm_spec.get("host_public_key"):
-                    # The node's server identity, readable by authorized cloud users with bioAF down.
-                    metadata.items.append(
-                        compute_v1.Items(key="bioaf-host-public-key", value=vm_spec["host_public_key"])
-                    )
-                instance.metadata = metadata
-
-                if accelerator_type:
-                    accel = compute_v1.AcceleratorConfig()
-                    accel.accelerator_type = f"zones/{try_zone}/acceleratorTypes/{accelerator_type}"
-                    accel.accelerator_count = accelerator_count
-                    instance.guest_accelerators = [accel]
-                    scheduling = compute_v1.Scheduling()
-                    scheduling.on_host_maintenance = "TERMINATE"
-                    instance.scheduling = scheduling
-
-                operation = instances_client.insert(
-                    project=project,
-                    zone=try_zone,
-                    instance_resource=instance,
-                )
-                # insert() is asynchronous: it returns an accepted operation and
-                # a capacity stockout (ZONE_RESOURCE_POOL_EXHAUSTED) only surfaces
-                # when the operation is resolved. Resolve it here so the failover
-                # loop below can actually advance to the next zone.
-                operation.result()
-                zone = try_zone
-                await journal(try_zone, "created")
-                logger.info("Creating GCE instance %s in %s/%s", instance_name, project, zone)
-                break
-            except Exception as e:
-                exhausted = "ZONE_RESOURCE_POOL_EXHAUSTED" in str(e) or "does not have enough resources" in str(e)
-                if _finished_with_error(operation):
-                    # GCE finished this request's operation with an error: it made no VM. Anything else
-                    # (a polling deadline, a failed or lost insert call) stays "requested" and is settled
-                    # from the zone's own record (settle_launch).
-                    await journal(try_zone, "failed")
-                if exhausted:
-                    logger.warning("Zone %s exhausted for %s, trying next zone", try_zone, machine_type)
-                    continue
-                raise
-        else:
-            # All zones exhausted -- for loop completed without break
-            raise ValidationError(
-                f"GCP resources unavailable: no {machine_type} capacity in any {region} zone. "
-                "Try again later or choose a different machine type."
-            )
-
-        # Bind the immutable instance id: a later VM recreated under this name is a different server.
-        provider_instance_id = ""
-        try:
-            provider_instance_id = str(instances_client.get(project=project, zone=zone, instance=instance_name).id)
-        except Exception as exc:
-            logger.warning("Could not read the instance id of %s: %s", instance_name, exc)
-
-        # Launch background poller
-        creds = vm_spec.get("session_credentials", {})
-        ssh_username = creds.get("username", "")
-        runtime.spawn(
-            self._poll_vm_ready(
-                session_id,
-                instance_name,
-                project,
-                zone,
-                ssh_username,
-                organization_id=vm_spec.get("organization_id"),
-            ),
-            role="work-node-readiness",
-        )
-
-        return {
-            "instance_name": instance_name,
-            "zone": zone,
-            "gcp_project_id": project,
-            "provider_instance_id": provider_instance_id,
-            "status": "starting",
-            "access_url": None,
+        instance.labels = {
+            "bioaf-session": str(session_id),
+            "bioaf-user": str(vm_spec.get("user_id", 0)),
+            "bioaf-managed": "true",
         }
+        if vm_spec.get("launch_attempt_id"):
+            instance.labels["bioaf-launch"] = str(vm_spec["launch_attempt_id"])
 
-    async def _poll_vm_ready(
-        self,
-        session_id: int,
-        instance_name: str,
-        project: str,
-        zone: str,
-        ssh_username: str = "",
-        *,
-        organization_id: int | None = None,
-    ) -> None:
-        """Background: poll for VM running status + external IP, then update DB."""
-        try:
-            from google.cloud import compute_v1
+        metadata = compute_v1.Metadata()
+        # The service generated and committed the sync key and host identity before this call;
+        # only their public halves (and the node's own host key) are in the spec.
+        metadata.items = [compute_v1.Items(key="startup-script", value=_build_startup_script(vm_spec))]
+        if vm_spec.get("host_public_key"):
+            # The node's server identity, readable by authorized cloud users with bioAF down.
+            metadata.items.append(compute_v1.Items(key="bioaf-host-public-key", value=vm_spec["host_public_key"]))
+        instance.metadata = metadata
 
-            credentials = self._get_gcp_credentials()
-            instances_client = compute_v1.InstancesClient(credentials=credentials)
+        accelerator_type = vm_spec.get("accelerator_type")
+        if accelerator_type:
+            accel = compute_v1.AcceleratorConfig()
+            accel.accelerator_type = f"zones/{zone}/acceleratorTypes/{accelerator_type}"
+            accel.accelerator_count = vm_spec.get("accelerator_count", 1)
+            instance.guest_accelerators = [accel]
+            scheduling = compute_v1.Scheduling()
+            scheduling.on_host_maintenance = "TERMINATE"
+            instance.scheduling = scheduling
+        return instance
 
-            external_ip = None
-            last_terminal_status = None
-            for _ in range(60):  # up to 5 minutes
-                try:
-                    instance = instances_client.get(project=project, zone=zone, instance=instance_name)
-                    if instance.status == "RUNNING":
-                        for iface in instance.network_interfaces:
-                            for ac in iface.access_configs:
-                                if ac.nat_i_p:
-                                    external_ip = ac.nat_i_p
-                                    break
-                            if external_ip:
-                                break
-                        if external_ip:
-                            break
-                    elif instance.status in ("TERMINATED", "STOPPED", "SUSPENDED"):
-                        last_terminal_status = instance.status
-                        logger.error("VM %s entered %s status", instance_name, instance.status)
-                        reason, message = self._classify_vm_failure_from_operations(
-                            instances_client, project, zone, instance_name, last_terminal_status
-                        )
-                        await self._update_session_in_db(
-                            organization_id,
-                            session_id,
-                            status="failed",
-                            access_url=None,
-                            failure_reason=reason,
-                            failure_message=message,
-                        )
-                        return
-                except Exception:
-                    pass
-                await asyncio.sleep(5)
+    async def send_request(self, vm_spec: dict, placement, *, idempotency: str | None):
+        """Insert the VM into ``placement.zone`` and report what GCE's answer proves (RequestOutcome).
 
-            if not external_ip:
-                logger.error("VM %s not running with external IP after 5 min", instance_name)
-                reason, message = self._classify_vm_failure_from_operations(
-                    instances_client, project, zone, instance_name, last_terminal_status
-                )
-                await self._update_session_in_db(
-                    organization_id,
-                    session_id,
-                    status="failed",
-                    access_url=None,
-                    failure_reason=reason,
-                    failure_message=message,
-                )
-                return
+        GCE inserts are asynchronous: only an insert operation GCE reports done with an error proves no VM
+        was made (a zone stockout is the capacity refusal). A synchronous 4xx rejection made nothing. A
+        timeout, an unavailable service or an operation still running is uncertain, whatever its message
+        says. Blocking calls run off the event loop.
+        """
+        from app.platform.work_node_inventory import ManagedInstance, RequestOutcome
 
-            user_prefix = f"{ssh_username}@" if ssh_username else ""
-            access_url = f"ssh://{user_prefix}{external_ip}:22"
-            logger.info("VM %s ready at %s", instance_name, external_ip)
-            await self._update_session_in_db(organization_id, session_id, status="running", access_url=access_url)
-
-        except Exception as e:
-            from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
-
-            logger.exception("Background poll failed for VM session %s", session_id)
-            await self._update_session_in_db(
-                organization_id,
-                session_id,
-                status="failed",
-                access_url=None,
-                failure_reason=FAILURE_REASON_UNKNOWN,
-                failure_message=f"Background poll raised: {e}",
+        if self.is_local:
+            d = self._local_launch_vm(vm_spec)
+            return RequestOutcome(
+                "created",
+                instance=ManagedInstance(
+                    name=d["instance_name"],
+                    session_id=str(vm_spec.get("session_id")),
+                    zone=d["zone"],
+                    launch_attempt_id=vm_spec.get("launch_attempt_id"),
+                    state="running",
+                ),
+                detail="local",
             )
+        from google.api_core import exceptions as gexc
+        from google.cloud import compute_v1
+
+        await self.load_gcp_config()
+        cfg = self._gcp_config or {}
+        project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
+        zone = placement.zone
+        instance = self._instance_resource(vm_spec, zone)
+        client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+
+        def insert():
+            return client.insert(project=project, zone=zone, instance_resource=instance)
+
+        try:
+            operation = await asyncio.to_thread(insert)
+        except (gexc.Forbidden, gexc.Unauthorized, gexc.PermissionDenied) as exc:
+            return RequestOutcome("refused", reason="permission", detail=type(exc).__name__)
+        except (gexc.BadRequest, gexc.NotFound, gexc.Conflict) as exc:
+            return RequestOutcome("refused", reason="invalid_configuration", detail=type(exc).__name__)
+        except Exception as exc:
+            logger.warning("Insert of work node %s in %s unanswered: %s", instance.name, zone, type(exc).__name__)
+            return RequestOutcome("uncertain", detail=type(exc).__name__)
+        operation_ref = str(getattr(operation, "name", "") or "")
+        try:
+            await asyncio.to_thread(operation.result, timeout=INSERT_WAIT_SECONDS)
+        except Exception as exc:
+            if not _finished_with_error(operation):
+                logger.warning("Insert of work node %s in %s not settled: %s", instance.name, zone, type(exc).__name__)
+                return RequestOutcome("uncertain", operation=operation_ref, detail=type(exc).__name__)
+            code = str(getattr(operation, "error_code", "") or "")
+            message = str(getattr(operation, "error_message", "") or "")
+            if _STOCKOUT_CODES & {code} or "does not have enough resources" in message:
+                return RequestOutcome("refused", reason="capacity", operation=operation_ref, detail=code)
+            if "QUOTA" in code.upper():
+                return RequestOutcome("refused", reason="quota", operation=operation_ref, detail=code)
+            return RequestOutcome("refused", reason="rejected", operation=operation_ref, detail=code)
+
+        def read():
+            return client.get(project=project, zone=zone, instance=instance.name)
+
+        found = None
+        try:
+            found = await asyncio.to_thread(read)
+        except Exception as exc:
+            # Created (the operation finished cleanly) but not readable yet: still created; the binding's
+            # immutable ID is read again before any action.
+            logger.warning("Could not read the instance id of %s: %s", instance.name, type(exc).__name__)
+        logger.info("Created GCE instance %s in %s/%s", instance.name, project, zone)
+        return RequestOutcome(
+            "created",
+            instance=ManagedInstance(
+                name=instance.name,
+                session_id=str(vm_spec.get("session_id")),
+                zone=zone,
+                provider_instance_id=str(found.id) if found is not None and getattr(found, "id", None) else None,
+                launch_attempt_id=vm_spec.get("launch_attempt_id"),
+                native_type=str(getattr(found, "machine_type", "") or instance.machine_type).rsplit("/", 1)[-1],
+                state=str(getattr(found, "status", "") or "") or None,
+            ),
+            operation=operation_ref,
+        )
 
     def _classify_vm_failure_from_operations(
         self,
@@ -863,27 +760,6 @@ class GceVmInstance(VmInstance):
         if last_terminal_status:
             return classify_gce_vm_failure(f"VM entered {last_terminal_status} status")
         return (FAILURE_REASON_UNKNOWN, "VM did not start within 5 minutes.")
-
-    async def _update_session_in_db(
-        self,
-        organization_id: int | None,
-        session_id: int,
-        status: str,
-        access_url: str | None,
-        failure_reason: str | None = None,
-        failure_message: str | None = None,
-    ) -> None:
-        """Record the poll's outcome on the session row (id AND organization; see
-        ``app.adapters.session_status``). Failure fields are written only when set."""
-        await update_compute_session(
-            self._session_factory,
-            organization_id=organization_id,
-            session_id=session_id,
-            status=status,
-            access_url=access_url,
-            failure_reason=failure_reason,
-            failure_message=failure_message,
-        )
 
     async def _gce_terminate_vm(
         self,
@@ -1049,6 +925,71 @@ class GceVmInstance(VmInstance):
             ssh_policy_status=report.ssh_policy_status,
             transport=report.transport.as_dict() if report.transport else None,
         )
+
+    async def observe_instance(self, binding: dict):
+        """One read of the bound VM (InstanceObservation); never raises."""
+        from app.platform.work_node_inventory import InstanceObservation
+
+        if self.is_local:
+            return InstanceObservation(state="running", external_address="127.0.0.1")
+        try:
+            from google.cloud import compute_v1
+
+            await self.load_gcp_config()
+            project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")
+            client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+        except Exception:
+            return InstanceObservation(state="unknown")
+        instance = await asyncio.to_thread(
+            self._get_instance, client, project, binding.get("zone") or "", binding["instance_name"]
+        )
+        if instance is _UNKNOWN:
+            return InstanceObservation(state="unknown")
+        if instance is None:
+            return InstanceObservation(state="absent")
+        labels = dict(instance.labels or {})
+        recorded_id = binding.get("provider_instance_id")
+        matches = (
+            (not recorded_id or str(instance.id) == str(recorded_id))
+            and (not binding.get("session_id") or labels.get("bioaf-session") == str(binding["session_id"]))
+            and (not binding.get("launch_attempt_id") or labels.get("bioaf-launch") == binding["launch_attempt_id"])
+        )
+        status = str(instance.status)
+        state = {
+            "PROVISIONING": "pending",
+            "STAGING": "pending",
+            "RUNNING": "running",
+            "STOPPING": "stopping",
+            "SUSPENDING": "stopping",
+            "TERMINATED": "stopped",
+            "STOPPED": "stopped",
+            "SUSPENDED": "stopped",
+        }.get(status, "unknown")
+        accelerators = list(getattr(instance, "guest_accelerators", None) or [])
+        return InstanceObservation(
+            state=state,
+            identity_matches=matches,
+            instance_id=str(instance.id),
+            external_address=_external_ip(instance),
+            internal_address=_internal_ip(instance),
+            native_type=str(instance.machine_type or "").rsplit("/", 1)[-1] or None,
+            gpu_count=sum(int(getattr(a, "accelerator_count", 0) or 0) for a in accelerators),
+        )
+
+    async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:
+        """Why a bound VM did not become ready, from its zone's operations (failure_reason, message)."""
+        from google.cloud import compute_v1
+
+        project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")
+        terminal = {"stopped": "TERMINATED", "stopping": "STOPPING"}.get(last_state or "")
+
+        def classify():
+            client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+            return self._classify_vm_failure_from_operations(
+                client, project, binding.get("zone") or "", binding["instance_name"], terminal
+            )
+
+        return await asyncio.to_thread(classify)
 
     @staticmethod
     def _get_instance(instances_client, project: str, zone: str, instance_name: str):

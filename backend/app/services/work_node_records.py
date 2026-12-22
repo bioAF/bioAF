@@ -95,3 +95,142 @@ async def record_request(
         )
         await db.commit()
         return merged
+
+
+async def _locked_journal(db: AsyncSession, *, node_id: int, org_id: int, attempt_id: str, extra: str = ""):
+    """The row's status, stop claim and journal, locked for a read-merge-write; None when not this attempt."""
+    row = (
+        await db.execute(
+            text(
+                "SELECT status, stop_claimed_at, gce_instance_name, provider_metadata FROM compute_sessions "
+                f"WHERE {_GUARD} AND launch_attempt_id = :attempt {extra} FOR UPDATE"
+            ),
+            {"id": node_id, "org": org_id, "attempt": attempt_id},
+        )
+    ).first()
+    return row
+
+
+async def _store_journal(db: AsyncSession, *, node_id: int, org_id: int, journal: LaunchJournal) -> None:
+    await db.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = "
+            "COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object(CAST(:key AS text), CAST(:doc AS jsonb)) "
+            f"WHERE {_GUARD}"
+        ),
+        {"key": JOURNAL_KEY, "doc": json.dumps(journal.to_dict()), "id": node_id, "org": org_id},
+    )
+
+
+async def open_request(session_factory, *, node_id: int, org_id: int, attempt_id: str, entry: LaunchRequest) -> bool:
+    """Record a request as ``requested`` before it is sent, only while this launch still owns the node.
+
+    The launch owns it while the row is ``starting`` for this attempt with no Stop claimed and no VM
+    bound. Returns False (nothing recorded, nothing may be sent) otherwise: a Stop that won, a
+    replaced attempt or a bound VM ends sending.
+    """
+    async with session_factory() as db:
+        row = await _locked_journal(db, node_id=node_id, org_id=org_id, attempt_id=attempt_id)
+        if row is None or row.status != "starting" or row.stop_claimed_at is not None or row.gce_instance_name:
+            await db.rollback()
+            return False
+        journal = read_journal(row.provider_metadata) or LaunchJournal(version=2)
+        await _store_journal(db, node_id=node_id, org_id=org_id, journal=journal.with_request(entry))
+        await db.commit()
+        return True
+
+
+async def update_journal(
+    session_factory, *, node_id: int, org_id: int, attempt_id: str, change
+) -> LaunchJournal | None:
+    """Apply ``change(journal) -> journal`` to the current row's journal under the row lock."""
+    async with session_factory() as db:
+        row = await _locked_journal(db, node_id=node_id, org_id=org_id, attempt_id=attempt_id)
+        if row is None:
+            await db.rollback()
+            return None
+        journal = read_journal(row.provider_metadata) or LaunchJournal(version=2)
+        updated = change(journal)
+        await _store_journal(db, node_id=node_id, org_id=org_id, journal=updated)
+        await db.commit()
+        return updated
+
+
+async def bind_instance(
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    attempt_id: str,
+    instance_name: str,
+    zone: str | None,
+    location: str | None,
+    provider_instance_id: str | None,
+) -> bool:
+    """Fill the row's missing VM binding from a correlated create. Never overwrites a recorded binding.
+
+    Independent of status: a late reply adds matching evidence (so a Stop can find the VM) without
+    winning ownership or changing the node's state.
+    """
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE compute_sessions SET gce_instance_name = :name, gce_zone = :zone, "
+                "gce_project_id = COALESCE(:location, gce_project_id), "
+                "provider_instance_id = COALESCE(:iid, provider_instance_id) "
+                f"WHERE {_GUARD} AND launch_attempt_id = :attempt AND gce_instance_name IS NULL"
+            ),
+            {
+                "name": instance_name,
+                "zone": zone,
+                "location": location,
+                "iid": provider_instance_id,
+                "id": node_id,
+                "org": org_id,
+                "attempt": attempt_id,
+            },
+        )
+        await db.commit()
+        return bool(result.rowcount)
+
+
+async def transition(
+    session_factory,
+    *,
+    node_id: int,
+    org_id: int,
+    attempt_id: str,
+    from_statuses: tuple[str, ...],
+    to: str,
+    access_url: str | None = None,
+    failure_reason: str | None = None,
+    failure_message: str | None = None,
+) -> bool:
+    """Move the node to ``to`` only from ``from_statuses``, for this attempt, with no Stop claimed.
+
+    The one writer of launch-driven status changes (readiness, launch failure, discovery). A Stop that
+    already claimed the node, or a node that moved on, is never changed: a late result never revives a
+    stopped node or publishes access.
+    """
+    params: dict = {
+        "to": to,
+        "url": access_url,
+        "id": node_id,
+        "org": org_id,
+        "attempt": attempt_id,
+        "from_statuses": list(from_statuses),
+    }
+    sets = "status = :to, access_url = :url"
+    if failure_reason is not None or failure_message is not None:
+        sets += ", failure_reason = :reason, failure_message = :msg"
+        params.update(reason=failure_reason, msg=failure_message)
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                f"UPDATE compute_sessions SET {sets} WHERE {_GUARD} AND launch_attempt_id = :attempt "
+                "AND status = ANY(:from_statuses) AND stop_claimed_at IS NULL"
+            ),
+            params,
+        )
+        await db.commit()
+        return bool(result.rowcount)

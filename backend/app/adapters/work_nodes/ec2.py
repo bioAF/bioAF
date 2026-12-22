@@ -38,7 +38,6 @@ from app.adapters.models import (
     VmStatus,
     to_service_state,
 )
-from app.adapters.session_status import update_compute_session
 from app.adapters.work_nodes.sshd_policy import sshd_policy_install_lines
 from app.adapters.work_nodes.node_ssh import (
     STOP_DELETE_UNCONFIRMED,
@@ -64,7 +63,6 @@ from app.platform.git_trust import (
     write_known_hosts_lines,
 )
 from app.platform.shell_args import ShellExpr, safe_relative_path, shell_join, shell_word
-from app import runtime
 
 logger = logging.getLogger("bioaf.adapters.work_nodes.ec2")
 
@@ -333,21 +331,40 @@ def _build_ec2_startup_script(vm_spec: dict) -> str:
     return "\n".join(lines)
 
 
-# Documented RunInstances capacity errors: AWS returns them as server errors, but nothing was launched.
-_CAPACITY_ERRORS = {
-    "InsufficientInstanceCapacity",
-    "InsufficientHostCapacity",
-    "InsufficientReservedInstanceCapacity",
-    "InsufficientCapacity",
-}
+# The one documented RunInstances refusal that proves a zone has no capacity for this request (step 11):
+# only this one lets placement move to another zone.
+_CAPACITY_REFUSAL = "InsufficientInstanceCapacity"
+# Other documented errors that launched nothing but do not mean "try another zone".
+_OTHER_CAPACITY_ERRORS = {"InsufficientHostCapacity", "InsufficientReservedInstanceCapacity", "InsufficientCapacity"}
+_QUOTA_ERRORS = {"InstanceLimitExceeded", "VcpuLimitExceeded", "MaxSpotInstanceCountExceeded"}
+_PERMISSION_ERRORS = {"UnauthorizedOperation", "AccessDenied", "AuthFailure", "Blocked", "OptInRequired"}
+# Throttling is a refusal to answer, not a refusal to create: the request may still have been processed.
+_THROTTLING_ERRORS = {"RequestLimitExceeded", "Throttling", "ThrottlingException"}
 
 
-def _definite_refusal(exc) -> bool:
-    """A RunInstances error that proves no instance was launched: a 4xx, or a capacity error."""
+def classify_run_instances_error(exc) -> tuple[str, str | None]:
+    """(kind, reason) for a RunInstances error: ("refused", reason) when AWS proves nothing was launched,
+    ("uncertain", None) otherwise (a server error may have been processed; transport loss is no answer)."""
+    from botocore.exceptions import ClientError
+
+    if not isinstance(exc, ClientError):
+        return "uncertain", None
     response = getattr(exc, "response", {}) or {}
     code = (response.get("Error") or {}).get("Code", "")
     status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
-    return code in _CAPACITY_ERRORS or (isinstance(status, int) and 400 <= status < 500)
+    if code == _CAPACITY_REFUSAL:
+        return "refused", "capacity"
+    if code in _OTHER_CAPACITY_ERRORS:
+        return "refused", "rejected"
+    if code in _THROTTLING_ERRORS:
+        return "uncertain", None
+    if code in _QUOTA_ERRORS:
+        return "refused", "quota"
+    if code in _PERMISSION_ERRORS:
+        return "refused", "permission"
+    if isinstance(status, int) and 400 <= status < 500:
+        return "refused", "invalid_configuration"
+    return "uncertain", None
 
 
 class Ec2VmInstance(VmInstance):
@@ -381,7 +398,8 @@ class Ec2VmInstance(VmInstance):
             return self._aws_config
 
         if not self._session_factory:
-            self._aws_config = {}
+            # Nothing to read from: keep what was given (or nothing).
+            self._aws_config = self._aws_config or {}
             return self._aws_config
 
         async with self._session_factory() as session:
@@ -412,7 +430,9 @@ class Ec2VmInstance(VmInstance):
     async def provision(self, vm_spec: dict) -> VmInfo:
         if self.is_local:
             return self._local_launch_vm(vm_spec)
-        return await self._ec2_launch_vm(vm_spec)
+        from app.adapters.base import provision_first_candidate
+
+        return await provision_first_candidate(self, vm_spec)
 
     async def delete(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
         if self.is_local:
@@ -446,6 +466,8 @@ class Ec2VmInstance(VmInstance):
 
         from app.platform.work_node_inventory import LaunchTarget, Placement
 
+        if self.is_local:
+            return LaunchTarget("ec2", "local", "local", (Placement(zone="us-west-1a", subnet_id="local"),))
         cfg = await self.load_config(force=True)
         subnet_id = self._clean(cfg.get("aws_work_node_subnet_id"))
         if not subnet_id or not self._clean(cfg.get("aws_work_node_security_group_id")):
@@ -486,6 +508,30 @@ class Ec2VmInstance(VmInstance):
             placements.append(Placement(zone=s["availability_zone"], subnet_id=s["id"]))
         return LaunchTarget("ec2", account, region, tuple(placements), network=doc["vpc_id"])
 
+    async def offered_zones(self, vm_spec: dict, target) -> set[str] | None:
+        """The candidate zones whose offerings include the requested instance type (one bounded lookup)."""
+        if self.is_local:
+            return None
+        native = vm_spec.get("native_machine_type") or vm_spec.get("ec2_instance_type")
+        zones = [p.zone for p in target.placements if p.zone]
+        if not native or not zones:
+            return None
+        try:
+            ec2 = self._client("ec2")
+            resp = await asyncio.to_thread(
+                lambda: ec2.describe_instance_type_offerings(
+                    LocationType="availability-zone",
+                    Filters=[
+                        {"Name": "instance-type", "Values": [native]},
+                        {"Name": "location", "Values": zones},
+                    ],
+                )
+            )
+        except Exception as exc:
+            logger.warning("Could not read %s offerings: %s", native, type(exc).__name__)
+            return None
+        return {o.get("Location") for o in resp.get("InstanceTypeOfferings", []) if o.get("InstanceType") == native}
+
     async def inspect_image(self, reference: dict) -> list | None:
         """The AMIs a launch reference names, as neutral facts (see ``vm_image_policy``).
 
@@ -525,49 +571,38 @@ class Ec2VmInstance(VmInstance):
             for i in resp.get("Images", [])
         ]
 
-    async def _ec2_launch_vm(self, vm_spec: dict) -> VmInfo:
-        """Create an EC2 instance for a work node."""
-        await self.load_config()
+    def _run_kwargs(self, vm_spec: dict, placement, idempotency: str | None) -> dict:
+        """The RunInstances request for one candidate placement (subnet), with its own ClientToken."""
         cfg = self._aws_config or {}
-
-        subnet_id = self._clean(cfg.get("aws_work_node_subnet_id"))
         security_group_id = self._clean(cfg.get("aws_work_node_security_group_id"))
         instance_profile = self._clean(cfg.get("aws_work_node_instance_profile"))
-        if not subnet_id or not security_group_id:
+        if not placement.subnet_id or not security_group_id:
             raise ValidationError("Work-node networking is not deployed. Deploy compute infrastructure first.")
-
         session_id = vm_spec.get("session_id", 0)
         user_id = vm_spec.get("user_id", 0)
-        instance_type = vm_spec.get("ec2_instance_type") or vm_spec.get("machine_type", "m5.xlarge")
-        image_uri = vm_spec.get("image_uri", "")
-        if not image_uri:
+        instance_type = (
+            vm_spec.get("native_machine_type") or vm_spec.get("ec2_instance_type") or vm_spec.get("machine_type")
+        )
+        if not vm_spec.get("image_uri"):
             raise ValidationError("No image_uri provided for work node")
         # Only the image the service verified and pinned (step 11): never a name lookup or a raw ID here.
         ami_id = vm_spec.get("image_id") if vm_spec.get("image_verified") else None
         if not ami_id:
             raise ValidationError("The work node image was not verified, so nothing was launched.")
-
-        boot_disk_gb = vm_spec.get("boot_disk_gb", 100)
-        instance_label = f"bioaf-worknode-{session_id}"
-
-        # The service generated and committed the sync key and host identity before this call;
-        # only their public halves (and the node's own host key) are in the spec.
-        startup_script = _build_ec2_startup_script(vm_spec)
-
-        ec2 = self._client("ec2")
         owned = ownership_tags(cfg.get("aws_account_id"), cfg.get("aws_region"))
-
         run_kwargs: dict = {
             "ImageId": ami_id,
             "InstanceType": instance_type,
             "MinCount": 1,
             "MaxCount": 1,
-            "UserData": startup_script,
+            # The service generated and committed the sync key and host identity before this call;
+            # only their public halves (and the node's own host key) are in the spec.
+            "UserData": _build_ec2_startup_script(vm_spec),
             "BlockDeviceMappings": [
                 {
                     "DeviceName": "/dev/sda1",
                     "Ebs": {
-                        "VolumeSize": boot_disk_gb,
+                        "VolumeSize": vm_spec.get("boot_disk_gb", 100),
                         "VolumeType": "gp3",
                         "DeleteOnTermination": True,
                     },
@@ -578,7 +613,7 @@ class Ec2VmInstance(VmInstance):
             "NetworkInterfaces": [
                 {
                     "DeviceIndex": 0,
-                    "SubnetId": subnet_id,
+                    "SubnetId": placement.subnet_id,
                     "Groups": [security_group_id]
                     + (
                         [vm_spec["backend_sync_security_group"]]
@@ -593,7 +628,7 @@ class Ec2VmInstance(VmInstance):
                 {
                     "ResourceType": "instance",
                     "Tags": [
-                        {"Key": "Name", "Value": instance_label},
+                        {"Key": "Name", "Value": f"bioaf-worknode-{session_id}"},
                         {"Key": "bioaf-session", "Value": str(session_id)},
                         {"Key": "bioaf-user", "Value": str(user_id)},
                         {"Key": "bioaf-managed", "Value": "true"},
@@ -609,143 +644,63 @@ class Ec2VmInstance(VmInstance):
         }
         if instance_profile:
             run_kwargs["IamInstanceProfile"] = {"Name": instance_profile}
+        # One stable token per candidate request: AWS returns this request's instance, never a second one,
+        # and the instance can be found by it. Tokens are zonal, so each subnet has its own.
+        if idempotency:
+            run_kwargs["ClientToken"] = idempotency
+        return run_kwargs
 
-        # The attempt id is the idempotency token: AWS returns this attempt's instance, never a second
-        # one, and the instance can be found by it. The request is recorded before it is sent.
-        client_token = str(vm_spec.get("launch_attempt_id") or "")
-        if client_token:
-            run_kwargs["ClientToken"] = client_token
-        record = vm_spec.get("record_launch_request")
+    async def send_request(self, vm_spec: dict, placement, *, idempotency: str | None):
+        """Send one RunInstances request for ``placement`` and report what its reply proves (RequestOutcome).
 
-        async def journal(state: str) -> None:
-            if record is not None and client_token:
-                from app.platform.work_node_inventory import journal_entry
+        Never raises for a provider answer: a documented refusal is ``refused`` with its reason, anything
+        else (a 5xx, throttling, a lost or timed-out reply) is ``uncertain``. Configuration errors found
+        before sending raise ValidationError (nothing was sent).
+        """
+        from app.platform.work_node_inventory import ManagedInstance, RequestOutcome
 
-                await record(
-                    journal_entry(
-                        client_token,
-                        state,
-                        client_token=client_token,
-                        region=str((self._aws_config or {}).get("aws_region") or ""),
-                    )
-                )
-
-        await journal("requested")
+        if self.is_local:
+            info = self._local_launch_vm(vm_spec)
+            return RequestOutcome(
+                "created",
+                instance=ManagedInstance(
+                    name=info.instance_name,
+                    session_id=str(vm_spec.get("session_id")),
+                    zone=info.zone,
+                    provider_instance_id=info.instance_name,
+                    launch_attempt_id=vm_spec.get("launch_attempt_id"),
+                    state="running",
+                ),
+                detail="local",
+            )
+        run_kwargs = self._run_kwargs(vm_spec, placement, idempotency)
+        ec2 = self._client("ec2")
         try:
             result = await asyncio.to_thread(lambda: ec2.run_instances(**run_kwargs))
         except Exception as exc:
-            from botocore.exceptions import ClientError
-
-            if isinstance(exc, ClientError) and _definite_refusal(exc):
-                # AWS refused the request: no instance. A 5xx may have been processed, and a timeout
-                # or lost connection is no answer; those stay "requested" and are settled later.
-                await journal("failed")
-            raise
-        await journal("created")
+            kind, reason = classify_run_instances_error(exc)
+            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code") or type(exc).__name__
+            logger.warning(
+                "RunInstances for work node %s in %s: %s (%s)", vm_spec.get("session_id"), placement.key, kind, code
+            )
+            return RequestOutcome(kind, reason=reason, detail=str(code))
         instance = result["Instances"][0]
         instance_id = instance["InstanceId"]
-        az = instance.get("Placement", {}).get("AvailabilityZone", "")
-        logger.info("Launched EC2 work node %s (%s) in %s", instance_id, instance_type, az)
-
-        # Background readiness poll
-        creds = vm_spec.get("session_credentials", {})
-        ssh_username = creds.get("username", "")
-        runtime.spawn(
-            self._poll_vm_ready(session_id, instance_id, ssh_username, organization_id=vm_spec.get("organization_id")),
-            role="work-node-readiness",
-        )
-
-        return VmInfo(
-            instance_name=instance_id,
-            status=to_service_state("starting"),
-            zone=az,
-            access_url=None,
-            provider_details={
-                "image_id": ami_id,
-                "provider_instance_id": instance_id,
-                "aws_account_id": result.get("OwnerId", ""),
-            },
-        )
-
-    async def _poll_vm_ready(
-        self, session_id: int, instance_id: str, ssh_username: str = "", *, organization_id: int | None = None
-    ) -> None:
-        """Background: poll for running status + public IP, then update the DB."""
-        try:
-            ec2 = self._client("ec2")
-            public_ip = None
-            last_state = None
-            for _ in range(60):  # up to 5 minutes
-                try:
-                    resp = await asyncio.to_thread(lambda: ec2.describe_instances(InstanceIds=[instance_id]))
-                    inst = resp["Reservations"][0]["Instances"][0]
-                    state = inst.get("State", {}).get("Name", "")
-                    last_state = state
-                    if state == "running":
-                        public_ip = inst.get("PublicIpAddress")
-                        if public_ip:
-                            break
-                    elif state in ("terminated", "stopped", "shutting-down"):
-                        logger.error("EC2 work node %s entered %s", instance_id, state)
-                        await self._update_session_in_db(
-                            organization_id,
-                            session_id,
-                            status="failed",
-                            access_url=None,
-                            failure_message=f"Instance entered {state} state before becoming ready.",
-                        )
-                        return
-                except Exception:
-                    pass
-                await asyncio.sleep(5)
-
-            if not public_ip:
-                logger.error("EC2 work node %s not running with a public IP after 5 min", instance_id)
-                await self._update_session_in_db(
-                    organization_id,
-                    session_id,
-                    status="failed",
-                    access_url=None,
-                    failure_message=f"Instance did not become reachable within 5 minutes (last state: {last_state}).",
-                )
-                return
-
-            user_prefix = f"{ssh_username}@" if ssh_username else ""
-            access_url = f"ssh://{user_prefix}{public_ip}:22"
-            logger.info("EC2 work node %s ready at %s", instance_id, public_ip)
-            await self._update_session_in_db(organization_id, session_id, status="running", access_url=access_url)
-        except Exception as e:
-            from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
-
-            logger.exception("Background poll failed for EC2 work node session %s", session_id)
-            await self._update_session_in_db(
-                organization_id,
-                session_id,
-                status="failed",
-                access_url=None,
-                failure_reason=FAILURE_REASON_UNKNOWN,
-                failure_message=f"Background poll raised: {e}",
-            )
-
-    async def _update_session_in_db(
-        self,
-        organization_id: int | None,
-        session_id: int,
-        status: str,
-        access_url: str | None,
-        failure_reason: str | None = None,
-        failure_message: str | None = None,
-    ) -> None:
-        """Record the poll's outcome on the session row (id AND organization; see
-        ``app.adapters.session_status``). Failure fields are written only when set."""
-        await update_compute_session(
-            self._session_factory,
-            organization_id=organization_id,
-            session_id=session_id,
-            status=status,
-            access_url=access_url,
-            failure_reason=failure_reason,
-            failure_message=failure_message,
+        az = instance.get("Placement", {}).get("AvailabilityZone", "") or placement.zone
+        logger.info("Launched EC2 work node %s (%s) in %s", instance_id, run_kwargs["InstanceType"], az)
+        return RequestOutcome(
+            "created",
+            instance=ManagedInstance(
+                name=instance_id,
+                session_id=str(vm_spec.get("session_id")),
+                zone=az,
+                provider_instance_id=instance_id,
+                launch_attempt_id=vm_spec.get("launch_attempt_id"),
+                native_type=instance.get("InstanceType") or run_kwargs["InstanceType"],
+                image_id=instance.get("ImageId") or run_kwargs["ImageId"],
+                state=(instance.get("State") or {}).get("Name"),
+            ),
+            detail=str(result.get("OwnerId") or ""),
         )
 
     async def _ec2_terminate_vm(
@@ -882,6 +837,51 @@ class Ec2VmInstance(VmInstance):
             ssh_policy_status=report.ssh_policy_status,
             transport=report.transport.as_dict() if report.transport else None,
         )
+
+    async def observe_instance(self, binding: dict):
+        """One read of the bound instance (InstanceObservation); never raises."""
+        from app.platform.work_node_inventory import InstanceObservation
+
+        if self.is_local:
+            return InstanceObservation(state="running", external_address="127.0.0.1")
+        try:
+            await self.load_config()
+            ec2 = self._client("ec2")
+        except Exception:
+            return InstanceObservation(state="unknown")
+        inst = await self._describe_instance(ec2, binding["instance_name"])
+        if inst is _UNKNOWN:
+            return InstanceObservation(state="unknown")
+        if inst is None:
+            return InstanceObservation(state="absent")
+        tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+        recorded_id = binding.get("provider_instance_id")
+        matches = (
+            (not binding.get("session_id") or tags.get("bioaf-session") == str(binding["session_id"]))
+            and (not binding.get("launch_attempt_id") or tags.get("bioaf-launch") == binding["launch_attempt_id"])
+            and (not recorded_id or inst.get("InstanceId") == recorded_id)
+        )
+        state = inst.get("State", {}).get("Name", "")
+        mapped = {"pending": "pending", "running": "running", "shutting-down": "stopping", "stopping": "stopping"}
+        return InstanceObservation(
+            state=mapped.get(
+                state, "terminated" if state == "terminated" else "stopped" if state == "stopped" else "unknown"
+            ),
+            identity_matches=matches,
+            instance_id=inst.get("InstanceId"),
+            external_address=inst.get("PublicIpAddress"),
+            internal_address=inst.get("PrivateIpAddress"),
+            native_type=inst.get("InstanceType"),
+            image_id=inst.get("ImageId"),
+        )
+
+    async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:
+        """Why a bound instance did not become ready: (failure_reason, message) for the user."""
+        from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
+
+        if last_state in ("terminated", "stopped", "stopping"):
+            return FAILURE_REASON_UNKNOWN, f"Instance entered {last_state} state before becoming ready."
+        return FAILURE_REASON_UNKNOWN, f"Instance did not become reachable within 5 minutes (last state: {last_state})."
 
     async def _describe_instance(self, ec2, instance_id: str):
         """The instance dict, None when AWS confirms it does not exist, or _UNKNOWN."""

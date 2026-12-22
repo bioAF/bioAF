@@ -131,7 +131,7 @@ async def test_each_provider_request_is_journalled_and_committed_before_the_laun
 
     async def fake_launch(vm_spec):
         seen["in_flight"] = vm_spec["session_id"] in _LAUNCHING
-        await vm_spec["record_launch_request"]({"key": "us-central1-b", "zone": "us-central1-b", "state": "requested"})
+        # The service journalled this request before sending it (step 11: the one placement loop).
         async with async_session_factory() as other:
             seen["metadata"] = (
                 await other.execute(
@@ -146,7 +146,9 @@ async def test_each_provider_request_is_journalled_and_committed_before_the_laun
         await _launch(client, comp_bio_token, seed_project, seed_environment)
 
     journal = seen["metadata"]["launch_journal"]
-    assert journal["requests"] == [{"key": "us-central1-b", "zone": "us-central1-b", "state": "requested"}]
+    (request,) = journal["requests"]
+    assert (request["key"], request["zone"], request["state"]) == ("us-central1-b", "us-central1-b", "requested")
+    assert request["idempotency"] and request["sent_at"]
     assert journal["runner"]["process"] == launch_runner()["process"]
     assert seen["in_flight"] is True
     assert not _LAUNCHING

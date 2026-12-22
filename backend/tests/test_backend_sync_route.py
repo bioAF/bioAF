@@ -140,17 +140,19 @@ async def test_simulated_installations_keep_the_public_route(session):
 async def test_gce_private_route_nodes_get_the_sync_tag_and_sync_over_the_internal_address():
     from tests.test_gce_adapter import _gce_delete, _gce_instance, _launch_provider, _launch_vm_spec, _not_found
 
+    from app.platform.work_node_inventory import Placement
+
     provider = _launch_provider()
     client = MagicMock()
     client.insert.return_value.result.return_value = None
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=MagicMock()),
-        patch("app.adapters.work_nodes.gce.runtime.spawn"),
     ):
-        await provider._gce_launch_vm(
-            {**_launch_vm_spec(), "sync_route": "private-v1", "network": "lab-net", "sync_tag": "bioaf-backend-sync"}
+        await provider.send_request(
+            {**_launch_vm_spec(), "sync_route": "private-v1", "network": "lab-net", "sync_tag": "bioaf-backend-sync"},
+            Placement(zone="us-central1-b"),
+            idempotency="a-0",
         )
     instance = client.insert.call_args.kwargs["instance_resource"]
     assert "bioaf-backend-sync" in instance.tags.items
@@ -171,12 +173,14 @@ async def test_ec2_private_route_nodes_join_the_sync_group_and_sync_over_the_pri
     ec2 = MagicMock()
     ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-1", "CreationDate": "2026"}]}
     ec2.run_instances.return_value = {"OwnerId": "1", "Instances": [{"InstanceId": "i-0new", "Placement": {}}]}
-    with (
-        patch.object(provider, "_client", return_value=ec2),
-        patch.object(provider, "_poll_vm_ready", new=MagicMock()),
-        patch("app.adapters.work_nodes.ec2.runtime.spawn"),
-    ):
-        await provider.provision(_vm_spec(sync_route="private-v1", backend_sync_security_group="sg-0sync"))
+    from app.platform.work_node_inventory import Placement
+
+    with patch.object(provider, "_client", return_value=ec2):
+        await provider.send_request(
+            _vm_spec(sync_route="private-v1", backend_sync_security_group="sg-0sync"),
+            Placement(zone="us-west-1a", subnet_id="subnet-abc"),
+            idempotency="a-0",
+        )
     groups = ec2.run_instances.call_args.kwargs["NetworkInterfaces"][0]["Groups"]
     assert groups == ["sg-xyz", "sg-0sync"]
 

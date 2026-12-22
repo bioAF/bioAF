@@ -15,6 +15,7 @@ from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
 from app.adapters.work_nodes.ec2 import Ec2VmInstance, Ec2WorkNodeProvider, _build_ec2_startup_script
 from app.exceptions import ValidationError
+from app.platform.work_node_inventory import Placement
 
 
 def _aws_provider() -> Ec2VmInstance:
@@ -71,7 +72,6 @@ async def test_ec2_launch_runs_instance_with_resolved_ami_and_networking():
 
     with (
         patch.object(p, "_client", return_value=ec2),
-        patch.object(p, "_poll_vm_ready", new=AsyncMock()),
     ):
         info = await p.provision(_vm_spec())
 
@@ -351,18 +351,18 @@ async def test_ec2_launch_installs_the_launch_host_key_and_tags_the_attempt():
     )
     with (
         patch.object(p, "_client", return_value=ec2),
-        patch.object(p, "_poll_vm_ready", new=MagicMock()),
-        patch("app.adapters.work_nodes.ec2.runtime.spawn"),
     ):
-        info = await p.provision(spec)
+        outcome = await p.send_request(
+            spec, Placement(zone="us-west-1b", subnet_id="subnet-abc"), idempotency="attempt-9-0"
+        )
 
     kwargs = ec2.run_instances.call_args.kwargs
     assert "/etc/ssh/bioaf_host_ed25519_key" in kwargs["UserData"]
     assert identity.sync_public_key in kwargs["UserData"]
     tags = {t["Key"]: t["Value"] for t in kwargs["TagSpecifications"][0]["Tags"]}
     assert tags["bioaf-launch"] == "attempt-9"
-    assert info.provider_details["provider_instance_id"] == "i-0new"
-    assert info.provider_details["aws_account_id"] == "123456789012"
+    assert kwargs["ClientToken"] == "attempt-9-0"
+    assert outcome.instance.provider_instance_id == "i-0new"
 
 
 @pytest.mark.asyncio
@@ -412,56 +412,6 @@ def test_every_machine_type_has_an_ec2_instance_type():
 # -- Recorded launch requests and their settled outcome (review 3, item 4) ----------------------
 
 
-@pytest.mark.asyncio
-async def test_ec2_launch_records_the_request_before_sending_it_with_the_attempt_as_client_token():
-    p = _aws_provider()
-    events: list[tuple] = []
-
-    async def record(entry):
-        events.append(("record", entry["state"], entry["client_token"]))
-
-    ec2 = MagicMock()
-    ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-1", "CreationDate": "2026"}]}
-
-    def run(**kwargs):
-        events.append(("run", kwargs.get("ClientToken")))
-        return {
-            "OwnerId": "1",
-            "Instances": [{"InstanceId": "i-0new", "Placement": {"AvailabilityZone": "us-west-1b"}}],
-        }
-
-    ec2.run_instances.side_effect = run
-    spec = _vm_spec(launch_attempt_id="attempt9", record_launch_request=record)
-    with (
-        patch.object(p, "_client", return_value=ec2),
-        patch.object(p, "_poll_vm_ready", new=MagicMock()),
-        patch("app.adapters.work_nodes.ec2.runtime.spawn"),
-    ):
-        await p.provision(spec)
-    assert events == [("record", "requested", "attempt9"), ("run", "attempt9"), ("record", "created", "attempt9")]
-
-
-@pytest.mark.asyncio
-async def test_ec2_a_refused_request_is_recorded_as_failed():
-    from botocore.exceptions import ClientError
-
-    p = _aws_provider()
-    states: list[str] = []
-
-    async def record(entry):
-        states.append(entry["state"])
-
-    ec2 = MagicMock()
-    ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-1", "CreationDate": "2026"}]}
-    ec2.run_instances.side_effect = ClientError({"Error": {"Code": "InsufficientInstanceCapacity"}}, "RunInstances")
-    with (
-        patch.object(p, "_client", return_value=ec2),
-        pytest.raises(Exception),
-    ):
-        await p.provision(_vm_spec(launch_attempt_id="attempt9", record_launch_request=record))
-    assert states == ["requested", "failed"]
-
-
 async def _ec2_settle(requests, reservations=(), error=None):
     p = _aws_provider()
     ec2 = MagicMock()
@@ -494,37 +444,6 @@ async def test_ec2_an_unanswered_request_with_no_listed_instance_stays_unknown()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "code,status,recorded",
-    [
-        ("InternalError", 500, ["requested"]),
-        ("Unavailable", 503, ["requested"]),
-        ("InvalidParameterValue", 400, ["requested", "failed"]),
-        ("InsufficientInstanceCapacity", 500, ["requested", "failed"]),
-    ],
-)
-async def test_ec2_only_a_definite_refusal_is_recorded_as_failed(code, status, recorded):
-    """Review 4 item 1: a 5xx may have been processed, so it stays "requested" for settlement; a 4xx
-    refusal or a documented capacity error launched nothing."""
-    from botocore.exceptions import ClientError
-
-    p = _aws_provider()
-    states: list[str] = []
-
-    async def record(entry):
-        states.append(entry["state"])
-
-    ec2 = MagicMock()
-    ec2.describe_images.return_value = {"Images": [{"ImageId": "ami-1", "CreationDate": "2026"}]}
-    ec2.run_instances.side_effect = ClientError(
-        {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "RunInstances"
-    )
-    with patch.object(p, "_client", return_value=ec2), pytest.raises(Exception):
-        await p.provision(_vm_spec(launch_attempt_id="attempt9", record_launch_request=record))
-    assert states == recorded
-
-
-@pytest.mark.asyncio
 async def test_ec2_launch_tags_the_instance_volume_and_interface_as_this_installations():
     """The narrowed app policy (plan 04B) lets RunInstances create only resources tagged with this
     installation, and later changes (terminate) need the same tag."""
@@ -536,7 +455,7 @@ async def test_ec2_launch_tags_the_instance_volume_and_interface_as_this_install
     ec2.run_instances.return_value = {
         "Instances": [{"InstanceId": "i-0abc", "Placement": {"AvailabilityZone": "us-west-1a"}}]
     }
-    with patch.object(p, "_client", return_value=ec2), patch.object(p, "_poll_vm_ready", new=AsyncMock()):
+    with patch.object(p, "_client", return_value=ec2):
         await p.provision(_vm_spec())
 
     specs = {

@@ -7,7 +7,7 @@ import pytest
 from app.settings_contract import ComputeMode
 from tests.support.mode_adapters import build_mode_adapter
 from app.adapters.work_nodes.gce import GCEWorkNodeProvider
-from app.exceptions import ValidationError
+from app.platform.work_node_inventory import Placement
 
 
 def _launch_provider():
@@ -33,43 +33,6 @@ def _launch_vm_spec():
 
 
 @pytest.mark.asyncio
-async def test_launch_advances_past_exhausted_zone():
-    """A zone stockout must skip to the next zone, not silently succeed.
-
-    GCE instances.insert is asynchronous: it returns an accepted operation and
-    the ZONE_RESOURCE_POOL_EXHAUSTED failure only surfaces when the operation
-    result is resolved. The adapter must resolve the operation so the existing
-    zone-failover loop actually advances past the exhausted zone.
-    """
-    provider = _launch_provider()
-    insert_calls: list[str] = []
-
-    def insert_side_effect(**kwargs):
-        zone = kwargs["zone"]
-        insert_calls.append(zone)
-        op = MagicMock()
-        if zone.endswith("-b"):
-            op.result.side_effect = Exception("operation failed: ZONE_RESOURCE_POOL_EXHAUSTED")
-        else:
-            op.result.return_value = None
-        return op
-
-    fake_client = MagicMock()
-    fake_client.insert.side_effect = insert_side_effect
-
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
-    ):
-        result = await provider._gce_launch_vm(_launch_vm_spec())
-
-    assert result["zone"] == "us-central1-c"
-    assert insert_calls[0] == "us-central1-b"
-    assert "us-central1-c" in insert_calls
-
-
-@pytest.mark.asyncio
 async def test_launch_applies_configured_boot_disk():
     """vm_spec boot_disk_gb / boot_disk_type drive the created boot disk."""
     provider = _launch_provider()
@@ -91,9 +54,8 @@ async def test_launch_applies_configured_boot_disk():
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
     ):
-        await provider._gce_launch_vm(vm_spec)
+        await provider.send_request(vm_spec, Placement(zone="us-central1-b"), idempotency="a-0")
 
     init_params = captured["instance"].disks[0].initialize_params
     assert init_params.disk_size_gb == 150
@@ -118,44 +80,12 @@ async def test_launch_boot_disk_defaults_to_100gb_pd_ssd():
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
     ):
-        await provider._gce_launch_vm(_launch_vm_spec())
+        await provider.send_request(_launch_vm_spec(), Placement(zone="us-central1-b"), idempotency="a-0")
 
     init_params = captured["instance"].disks[0].initialize_params
     assert init_params.disk_size_gb == 100
     assert init_params.disk_type.endswith("/diskTypes/pd-ssd")
-
-
-@pytest.mark.asyncio
-async def test_launch_raises_when_all_zones_exhausted():
-    """If every zone is exhausted, the adapter raises after trying them all."""
-    provider = _launch_provider()
-    insert_calls: list[str] = []
-
-    def insert_side_effect(**kwargs):
-        insert_calls.append(kwargs["zone"])
-        op = MagicMock()
-        op.result.side_effect = Exception("operation failed: ZONE_RESOURCE_POOL_EXHAUSTED")
-        return op
-
-    fake_client = MagicMock()
-    fake_client.insert.side_effect = insert_side_effect
-
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
-    ):
-        with pytest.raises(ValidationError, match="resources unavailable"):
-            await provider._gce_launch_vm(_launch_vm_spec())
-
-    assert insert_calls == [
-        "us-central1-b",
-        "us-central1-c",
-        "us-central1-f",
-        "us-central1-a",
-    ]
 
 
 def test_get_gcp_credentials_uses_credential_injector_in_vm_default():
@@ -400,55 +330,18 @@ async def test_gce_launch_installs_host_key_labels_attempt_and_returns_instance_
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
     ):
-        result = await provider._gce_launch_vm(spec)
+        result = await provider.send_request(spec, Placement(zone="us-central1-b"), idempotency="a-0")
 
     instance = fake_client.insert.call_args.kwargs["instance_resource"]
     items = {i.key: i.value for i in instance.metadata.items}
     assert "/etc/ssh/bioaf_host_ed25519_key" in items["startup-script"]
     assert items["bioaf-host-public-key"] == identity.host_public_key
     assert instance.labels["bioaf-launch"] == "attempt-9"
-    assert result["provider_instance_id"] == "4242"
+    assert result.instance.provider_instance_id == "4242"
 
 
 # -- Recorded launch requests and their settled outcome (review 3, item 4) ----------------------
-
-
-@pytest.mark.asyncio
-async def test_gce_launch_records_each_zone_request_before_sending_it():
-    provider = _launch_provider()
-    events: list[tuple] = []
-
-    async def record(entry):
-        events.append(("record", entry["zone"], entry["state"]))
-
-    def insert_side_effect(**kwargs):
-        events.append(("insert", kwargs["zone"]))
-        op = MagicMock()
-        if kwargs["zone"].endswith("-b"):
-            op.result.side_effect = Exception("operation failed: ZONE_RESOURCE_POOL_EXHAUSTED")
-        return op
-
-    fake_client = MagicMock()
-    fake_client.insert.side_effect = insert_side_effect
-    spec = {**_launch_vm_spec(), "launch_attempt_id": "attempt-9", "record_launch_request": record}
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
-    ):
-        await provider._gce_launch_vm(spec)
-
-    b, c = "us-central1-b", "us-central1-c"
-    assert events == [
-        ("record", b, "requested"),
-        ("insert", b),
-        ("record", b, "failed"),
-        ("record", c, "requested"),
-        ("insert", c),
-        ("record", c, "created"),
-    ]
 
 
 def _op(status="DONE", error=None, target_id=4242):
@@ -528,38 +421,6 @@ async def test_gce_an_unfinished_or_unreadable_operation_is_unknown(case):
     else:
         outcome, _ = await _settle([REQ], ops_error=RuntimeError("denied"))
     assert outcome.state == "unknown"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["deadline_while_polling", "insert_unavailable"])
-async def test_gce_an_ambiguous_error_is_not_recorded_as_a_failed_request(case):
-    """Review 4 item 1: only an operation GCE reports done with an error proves no VM; a polling
-    deadline on an accepted operation or a failed insert call stays "requested" for settlement."""
-    from google.api_core.exceptions import DeadlineExceeded, ServiceUnavailable
-
-    provider = _launch_provider()
-    states: list[str] = []
-
-    async def record(entry):
-        states.append(entry["state"])
-
-    fake_client = MagicMock()
-    if case == "deadline_while_polling":
-        op = MagicMock()
-        op.done.return_value = False
-        op.result.side_effect = DeadlineExceeded("still running")
-        fake_client.insert.return_value = op
-    else:
-        fake_client.insert.side_effect = ServiceUnavailable("try later")
-    spec = {**_launch_vm_spec(), "launch_attempt_id": "attempt-9", "record_launch_request": record}
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=fake_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch.object(provider, "_poll_vm_ready", new=AsyncMock()),
-        pytest.raises(Exception),
-    ):
-        await provider._gce_launch_vm(spec)
-    assert states == ["requested"]
 
 
 @pytest.mark.asyncio

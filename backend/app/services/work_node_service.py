@@ -80,6 +80,94 @@ def _launch_may_still_run(session_id: int, runner: dict | None) -> bool:
     return not container_restarted(runner, now)
 
 
+async def _apply_placement(
+    adapter, session_factory, placed, *, node_id, org_id, attempt_id, target, machine, ssh_username
+) -> None:
+    """Record what the placement loop decided, through the guarded lifecycle writes only."""
+    from app.services import work_node_lifecycle as lifecycle
+    from app.services import work_node_records as records
+
+    if placed.kind == "created" and placed.instance is not None:
+        instance = placed.instance
+        await records.bind_instance(
+            session_factory,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            instance_name=instance.name,
+            zone=instance.zone,
+            location=target.location,
+            provider_instance_id=instance.provider_instance_id,
+        )
+        if placed.local:
+            # Synchronous (simulated) adapters have nothing to poll: their result is immediate.
+            await records.transition(
+                session_factory,
+                node_id=node_id,
+                org_id=org_id,
+                attempt_id=attempt_id,
+                from_statuses=("starting",),
+                to="running",
+                access_url="ssh://127.0.0.1:22",
+            )
+            return
+        allocation = machine.allocation()
+        if lifecycle.mismatch(instance.native_type, allocation):
+            await records.transition(
+                session_factory,
+                node_id=node_id,
+                org_id=org_id,
+                attempt_id=attempt_id,
+                from_statuses=("starting",),
+                to="failed",
+                failure_reason=lifecycle.FAILURE_REASON_UNKNOWN,
+                failure_message=lifecycle._MISMATCH[1],
+            )
+            return
+        deadline = lifecycle.readiness_deadline_from(datetime.now(timezone.utc))
+        await records.update_journal(
+            session_factory,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            change=lifecycle.journal_with_readiness(deadline, launch_runner()),
+        )
+        binding = {
+            "instance_name": instance.name,
+            "zone": instance.zone,
+            "location": target.location,
+            "provider_instance_id": instance.provider_instance_id,
+            "launch_attempt_id": attempt_id,
+            "session_id": node_id,
+        }
+        lifecycle.start_readiness(
+            adapter,
+            session_factory,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            binding=binding,
+            deadline=deadline,
+            ssh_username=ssh_username,
+            allocation=allocation,
+        )
+        return
+    failure = lifecycle.failure_for(placed, machine_type=machine.name, region=target.region)
+    if failure is not None:
+        reason, message = failure
+        await records.transition(
+            session_factory,
+            node_id=node_id,
+            org_id=org_id,
+            attempt_id=attempt_id,
+            from_statuses=("starting",),
+            to="failed",
+            failure_reason=reason,
+            failure_message=message,
+        )
+    # "uncertain": the request stays outstanding and is reconciled; "stopped": the Stop owns the node.
+
+
 class _NotLaunched(Exception):
     """The launch was refused before anything was sent; its failure is already recorded on the row."""
 
@@ -302,6 +390,7 @@ class WorkNodeService:
         env_label = f"{env_version.environment.name} v{env_version.version_number}.{env_version.build_number}"
 
         # Launch via the Work Node adapter
+        reserved = False
         try:
             adapter = get_work_node_adapter()
             # The image is pinned before anything is reserved or sent (step 11): the recorded, verified build,
@@ -415,6 +504,9 @@ class WorkNodeService:
             vm_spec["host_public_key"] = identity.host_public_key
             vm_spec["launch_attempt_id"] = compute_session.launch_attempt_id
 
+            # Where this launch may place its VM: one fresh, verified deployment snapshot, bound to the launch.
+            target = await adapter.launch_target(vm_spec)
+
             # Each provider request is journalled before it is sent (with the process running it), so
             # a Stop or key replacement after a restart settles from the provider's record of it.
             from app.platform.work_node_journal import JOURNAL_KEY, new_journal
@@ -422,63 +514,74 @@ class WorkNodeService:
             compute_session.provider_metadata = {
                 **(compute_session.provider_metadata or {}),
                 "allocation": machine.allocation(),
-                JOURNAL_KEY: new_journal(runner=launch_runner(), reserved_at=datetime.now(timezone.utc)).to_dict(),
+                JOURNAL_KEY: new_journal(
+                    runner=launch_runner(), reserved_at=datetime.now(timezone.utc), target=target.to_dict()
+                ).to_dict(),
             }
+            compute_session.status = "starting"
+            await session.commit()
+            reserved = True
+
+            from app.database import async_session_factory
+            from app.services import work_node_lifecycle as lifecycle
+
             node_id, node_org, attempt_id = (
                 compute_session.id,
                 compute_session.organization_id,
                 compute_session.launch_attempt_id,
             )
-
-            async def record_launch_request(entry: dict) -> None:
-                # Merged into the current row in its own transaction (never a stale snapshot rewrite).
-                from app.database import async_session_factory
-                from app.services.work_node_records import record_request
-
-                await record_request(
+            _LAUNCHING.add(node_id)
+            try:
+                placed = await lifecycle.place(
+                    adapter,
                     async_session_factory,
                     node_id=node_id,
                     org_id=node_org,
                     attempt_id=attempt_id,
-                    entry=_request_from_adapter(entry),
+                    vm_spec=vm_spec,
+                    target=target,
                 )
-
-            vm_spec["record_launch_request"] = record_launch_request
-
-            compute_session.status = "starting"
-            await session.commit()
-
-            _LAUNCHING.add(compute_session.id)
-            try:
-                result = await adapter.launch_vm(vm_spec)
             finally:
-                _LAUNCHING.discard(compute_session.id)
-
-            compute_session.gce_instance_name = result.instance_name
-            compute_session.gce_zone = result.zone
-            compute_session.gce_project_id = result.provider_details.get("gcp_project_id")
-            compute_session.provider_instance_id = result.provider_details.get("provider_instance_id")
-            adapter_status = result.status
-            if adapter_status == "error":
-                compute_session.status = "failed"
-            elif adapter_status == "running":
-                # Synchronous adapters (e.g. local/mock) have no poll; honor the
-                # status they report immediately.
-                compute_session.status = "running"
-            # adapter_status == "starting": leave the start -> running/failed
-            # transition to the background readiness poll, do not overwrite it.
-            if result.access_url:
-                compute_session.access_url = result.access_url
+                _LAUNCHING.discard(node_id)
+            await _apply_placement(
+                adapter,
+                async_session_factory,
+                placed,
+                node_id=node_id,
+                org_id=node_org,
+                attempt_id=attempt_id,
+                target=target,
+                machine=machine,
+                ssh_username=cred.username,
+            )
         except _NotLaunched:
             pass
         except Exception as e:
-            from app.adapters.failure_classification import classify_gce_vm_failure
+            logger.error("Failed to launch work node %d: %s", compute_session.id, type(e).__name__)
+            message = str(e) if isinstance(e, ValidationError) else "The work node could not be launched."
+            from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
 
-            compute_session.status = "failed"
-            reason, message = classify_gce_vm_failure(str(e))
-            compute_session.failure_reason = reason
-            compute_session.failure_message = message
-            logger.error("Failed to launch work node %d: %s", compute_session.id, e)
+            if not reserved:
+                compute_session.status = "failed"
+                compute_session.failure_reason = FAILURE_REASON_UNKNOWN
+                compute_session.failure_message = message
+            else:
+                from app.database import async_session_factory
+                from app.services import work_node_records as records
+
+                # After the reservation only a guarded write: a Stop that won keeps its state.
+                await records.transition(
+                    async_session_factory,
+                    node_id=compute_session.id,
+                    org_id=compute_session.organization_id,
+                    attempt_id=compute_session.launch_attempt_id,
+                    from_statuses=("starting",),
+                    to="failed",
+                    failure_reason=FAILURE_REASON_UNKNOWN,
+                    failure_message=message,
+                )
+        if reserved:
+            await session.refresh(compute_session)
 
         await session.flush()
 

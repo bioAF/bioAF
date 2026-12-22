@@ -12,7 +12,7 @@ blocks already classify the common cases.
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from unittest.mock import patch, AsyncMock, MagicMock
+from unittest.mock import patch, AsyncMock
 
 from app.services.auth_service import AuthService
 
@@ -317,10 +317,13 @@ async def test_work_node_launch_records_resource_exhausted_when_adapter_says_so(
     ev = await _seed_environment_version(session, org_id=org_id)
     await session.commit()
 
-    fake_adapter = MagicMock()
-    fake_adapter.launch_vm = AsyncMock(
-        side_effect=ValueError("GCP resources unavailable: no e2-standard-8 capacity in any us-central1 zone.")
-    )
+    from app.platform.work_node_inventory import RequestOutcome
+    from tests.support.work_node_clouds import adapter_double
+
+    # Step 11: capacity failure is the provider's verified refusal in every candidate zone, never the text of
+    # an exception (an unanswered request stays unresolved instead).
+    fake_adapter = adapter_double()
+    fake_adapter.send_request = AsyncMock(return_value=RequestOutcome("refused", reason="capacity"))
 
     with patch("app.services.work_node_service.get_work_node_adapter", return_value=fake_adapter):
         resp = await client.post(
@@ -338,4 +341,4 @@ async def test_work_node_launch_records_resource_exhausted_when_adapter_says_so(
     assert body["status"] == "failed"
     assert body["failure_reason"] == "resource_exhausted"
     assert body["failure_message"] is not None
-    assert "GCP resources unavailable" in body["failure_message"]
+    assert "capacity" in body["failure_message"]

@@ -71,47 +71,10 @@ def _spec(**over) -> dict:
     return spec
 
 
-async def _journal_recorder(entries: list):
-    async def record(entry):
-        entries[:] = [e for e in entries if e.get("key") != entry.get("key")] + [entry]
-
-    return record
-
-
-# -- Reproductions recorded at stage 1 (expected to fail on the baseline) ---------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 4: EC2 sends one request and never fails over")
-async def test_ec2_capacity_refusal_in_the_first_zone_fails_over_to_the_next_deployed_subnet():
-    ec2 = FakeEc2(run_behaviors=[client_error("InsufficientInstanceCapacity", 500)])
-    provider = _ec2_provider(subnets=[("subnet-a", "us-west-1a"), ("subnet-b", "us-west-1c")])
-    entries: list = []
-    spec = _spec(record_launch_request=await _journal_recorder(entries))
-    with patch.object(provider, "_client", return_value=ec2), patch.object(provider, "_poll_vm_ready", new=AsyncMock()):
-        info = await provider.launch_vm(spec)
-    sent = [r["NetworkInterfaces"][0]["SubnetId"] for r in ec2.requests()]
-    assert sent == ["subnet-a", "subnet-b"]
-    assert info.zone == "us-west-1c"
-
-
-@pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 4: stockout text on an unanswered insert advances the zone loop")
-async def test_gce_stockout_text_without_a_finished_operation_does_not_open_another_zone():
-    from google.api_core.exceptions import DeadlineExceeded
-
-    gce = FakeGce(zone_behaviors={"us-central1-b": ("made", DeadlineExceeded("ZONE_RESOURCE_POOL_EXHAUSTED"))})
-    provider = _gce_provider()
-    entries: list = []
-    spec = _spec(record_launch_request=await _journal_recorder(entries))
-    patches = patch_gce(gce, provider)
-    with patches[0], patches[1], patches[2], patch.object(provider, "_poll_vm_ready", new=AsyncMock()):
-        try:
-            await provider.launch_vm(spec)
-        except Exception:
-            pass
-    assert [c["zone"] for c in gce.inserts()] == ["us-central1-b"]
-    assert len(gce.instances) == 1
+# -- Settlement of recorded requests (stage 1 reproductions, fixed in stage 4) ---------------------
+#
+# The stage 1 failover and stockout reproductions moved to the service (test_work_node_lifecycle.py):
+# the placement loop is the service's, and each adapter sends exactly one request (send_request).
 
 
 @pytest.mark.asyncio
@@ -119,13 +82,14 @@ async def test_gce_stockout_text_without_a_finished_operation_does_not_open_anot
 async def test_ec2_an_empty_listing_after_a_created_reply_is_not_proof_of_no_vm():
     ec2 = FakeEc2()
     provider = _ec2_provider()
-    entries: list = []
-    spec = _spec(record_launch_request=await _journal_recorder(entries))
-    with patch.object(provider, "_client", return_value=ec2), patch.object(provider, "_poll_vm_ready", new=AsyncMock()):
-        info = await provider.launch_vm(spec)
-        ec2.hidden.add(info.instance_name)  # DescribeInstances lags the create
-        outcome = await provider.settle_launch(entries, session_id=7)
-    assert outcome.state == "unknown"
+    with patch.object(provider, "_client", return_value=ec2):
+        outcome = await provider.send_request(_spec(), _placement("us-west-1a", "subnet-a"), idempotency="attempt-1-0")
+        ec2.hidden.add(outcome.instance.name)  # DescribeInstances lags the create
+        requests = [
+            {"key": "subnet-a", "state": "created", "idempotency": "attempt-1-0", "instance_id": outcome.instance.name}
+        ]
+        settled = await provider.settle_launch(requests, session_id=7)
+    assert settled.state == "unknown"
 
 
 @pytest.mark.asyncio
@@ -146,41 +110,19 @@ async def test_ec2_two_instances_for_one_launch_are_a_conflict_not_a_binding():
     assert outcome.state == "unknown"
 
 
-# -- Controls that pass on the baseline -----------------------------------------------------------
-
-
 @pytest.mark.asyncio
-async def test_gce_a_finished_stockout_advances_to_the_next_zone_with_the_same_request():
-    gce = FakeGce(zone_behaviors={"us-central1-b": "stockout"})
-    provider = _gce_provider()
-    entries: list = []
-    spec = _spec(record_launch_request=await _journal_recorder(entries))
-    patches = patch_gce(gce, provider)
-    with patches[0], patches[1], patches[2], patch.object(provider, "_poll_vm_ready", new=AsyncMock()):
-        info = await provider.launch_vm(spec)
-    inserts = gce.inserts()
-    assert [c["zone"] for c in inserts] == ["us-central1-b", "us-central1-c"]
-    first, second = (c["instance"] for c in inserts)
-    assert first.machine_type.rsplit("/", 1)[-1] == second.machine_type.rsplit("/", 1)[-1] == "n2-standard-4"
-    assert first.disks[0].initialize_params.source_image == second.disks[0].initialize_params.source_image
-    assert info.zone == "us-central1-c"
-    assert {e["zone"]: e["state"] for e in entries} == {"us-central1-b": "failed", "us-central1-c": "created"}
-
-
-@pytest.mark.asyncio
-async def test_ec2_a_lost_reply_stays_requested_and_settles_to_its_instance():
+async def test_ec2_a_lost_reply_stays_unresolved_and_settles_to_its_instance():
     from botocore.exceptions import ReadTimeoutError
 
     ec2 = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
     provider = _ec2_provider()
-    entries: list = []
-    spec = _spec(record_launch_request=await _journal_recorder(entries))
-    with patch.object(provider, "_client", return_value=ec2), patch.object(provider, "_poll_vm_ready", new=AsyncMock()):
-        with pytest.raises(ReadTimeoutError):
-            await provider.launch_vm(spec)
-        assert [e["state"] for e in entries] == ["requested"]
-        outcome = await provider.settle_launch(entries, session_id=7)
-    assert outcome.state == "created"
+    with patch.object(provider, "_client", return_value=ec2):
+        sent = await provider.send_request(_spec(), _placement("us-west-1a", "subnet-a"), idempotency="attempt-1-0")
+        assert sent.kind == "uncertain"
+        settled = await provider.settle_launch(
+            [{"key": "subnet-a", "state": "requested", "idempotency": "attempt-1-0"}], session_id=7
+        )
+    assert settled.state == "created"
     assert len(ec2.requests()) == 1
 
 
@@ -274,3 +216,186 @@ async def test_gce_candidates_are_the_configured_regions_zones_in_the_existing_o
         "europe-west4-a",
     ]
     assert (target.provider, target.location, target.region) == ("gce", "proj", "europe-west4")
+
+
+# -- One candidate request, one typed outcome (stage 4) --------------------------------------------
+
+
+def _placement(zone, subnet=None):
+    from app.platform.work_node_inventory import Placement
+
+    return Placement(zone=zone, subnet_id=subnet)
+
+
+async def _ec2_send(ec2, placement=None, token="attempt-1-a"):
+    provider = _ec2_provider()
+    with patch.object(provider, "_client", return_value=ec2):
+        return await provider.send_request(
+            _spec(), placement or _placement("us-west-1a", "subnet-a"), idempotency=token
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,kind,reason",
+    [
+        (client_error("InsufficientInstanceCapacity", 500), "refused", "capacity"),
+        (client_error("InsufficientHostCapacity", 500), "refused", "rejected"),
+        (client_error("VcpuLimitExceeded", 400), "refused", "quota"),
+        (client_error("InstanceLimitExceeded", 400), "refused", "quota"),
+        (client_error("UnauthorizedOperation", 403), "refused", "permission"),
+        (client_error("InvalidSubnetID.NotFound", 400), "refused", "invalid_configuration"),
+        (client_error("Unsupported", 400), "refused", "invalid_configuration"),
+        (client_error("InternalError", 500), "uncertain", None),
+        (client_error("RequestLimitExceeded", 503), "uncertain", None),
+        (client_error("Unavailable", 503), "uncertain", None),
+    ],
+)
+async def test_ec2_classifies_each_refusal_and_keeps_anything_else_uncertain(error, kind, reason):
+    ec2 = FakeEc2(run_behaviors=[error])
+    outcome = await _ec2_send(ec2)
+    assert (outcome.kind, outcome.reason) == (kind, reason)
+    assert outcome.instance is None
+
+
+@pytest.mark.asyncio
+async def test_ec2_a_transport_loss_is_uncertain_even_when_the_instance_was_made():
+    from botocore.exceptions import ReadTimeoutError
+
+    ec2 = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
+    outcome = await _ec2_send(ec2)
+    assert outcome.kind == "uncertain"
+    assert len(ec2.instances) == 1
+
+
+@pytest.mark.asyncio
+async def test_ec2_a_created_reply_carries_the_instance_its_zone_type_and_image():
+    ec2 = FakeEc2()
+    outcome = await _ec2_send(ec2, _placement("us-west-1c", "subnet-b"), token="attempt-1-b")
+    assert outcome.kind == "created"
+    (sent,) = ec2.requests()
+    assert sent["NetworkInterfaces"][0]["SubnetId"] == "subnet-b"
+    assert sent["ClientToken"] == "attempt-1-b"
+    assert outcome.instance.zone == "us-west-1c"
+    assert outcome.instance.provider_instance_id == outcome.instance.name
+    assert (outcome.instance.native_type, outcome.instance.image_id) == ("m5.xlarge", "ami-0123456789abcdef0")
+
+
+async def _gce_send(gce, zone="us-central1-b"):
+    provider = _gce_provider()
+    patches = patch_gce(gce, provider)
+    with patches[0], patches[1], patches[2]:
+        return await provider.send_request(_spec(), _placement(zone), idempotency="attempt-1-" + zone)
+
+
+@pytest.mark.asyncio
+async def test_gce_a_finished_stockout_is_a_capacity_refusal():
+    outcome = await _gce_send(FakeGce(zone_behaviors={"us-central1-b": "stockout"}))
+    assert (outcome.kind, outcome.reason) == ("refused", "capacity")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("behavior", ["running", "made", "unavailable"])
+async def test_gce_an_unanswered_insert_is_uncertain_whatever_its_message_says(behavior):
+    from google.api_core.exceptions import DeadlineExceeded, ServiceUnavailable
+
+    mapping = {
+        "running": "running",
+        "made": ("made", DeadlineExceeded("ZONE_RESOURCE_POOL_EXHAUSTED")),
+        "unavailable": ServiceUnavailable("ZONE_RESOURCE_POOL_EXHAUSTED"),
+    }
+    outcome = await _gce_send(FakeGce(zone_behaviors={"us-central1-b": mapping[behavior]}))
+    assert outcome.kind == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_gce_a_synchronous_rejection_is_a_terminal_refusal():
+    from google.api_core.exceptions import Forbidden
+
+    outcome = await _gce_send(FakeGce(zone_behaviors={"us-central1-b": Forbidden("denied")}))
+    assert (outcome.kind, outcome.reason) == ("refused", "permission")
+
+
+@pytest.mark.asyncio
+async def test_gce_a_created_insert_carries_the_instance_id_zone_and_type():
+    gce = FakeGce()
+    outcome = await _gce_send(gce, "us-central1-c")
+    assert outcome.kind == "created"
+    assert outcome.instance.zone == "us-central1-c"
+    assert outcome.instance.provider_instance_id == str(gce.instances[("us-central1-c", "bioaf-worknode-7")].id)
+    assert outcome.instance.native_type == "n2-standard-4"
+    assert outcome.operation
+
+
+# -- Observing a bound instance (stage 4 readiness) ------------------------------------------------
+
+
+def _binding(name, zone, **over):
+    binding = {
+        "instance_name": name,
+        "zone": zone,
+        "location": "proj",
+        "provider_instance_id": None,
+        "launch_attempt_id": "attempt-1",
+        "session_id": 7,
+        "sync_route": "public",
+    }
+    binding.update(over)
+    return binding
+
+
+@pytest.mark.asyncio
+async def test_ec2_observation_reports_state_addresses_type_and_identity():
+    ec2 = FakeEc2()
+    outcome = await _ec2_send(ec2)
+    iid = outcome.instance.name
+    provider = _ec2_provider()
+    with patch.object(provider, "_client", return_value=ec2):
+        pending = await provider.observe_instance(_binding(iid, "us-west-1a", provider_instance_id=iid))
+        ec2.boot(iid, "34.0.0.9")
+        running = await provider.observe_instance(_binding(iid, "us-west-1a", provider_instance_id=iid))
+        other = await provider.observe_instance(_binding(iid, "us-west-1a", launch_attempt_id="attempt-2"))
+        ec2.describe_failures = 1
+        unreadable = await provider.observe_instance(_binding(iid, "us-west-1a"))
+        gone = await provider.observe_instance(_binding("i-0000000000000dead", "us-west-1a"))
+    assert pending.state == "pending"
+    assert (running.state, running.external_address, running.native_type, running.instance_id) == (
+        "running",
+        "34.0.0.9",
+        "m5.xlarge",
+        iid,
+    )
+    assert running.identity_matches and not other.identity_matches
+    assert unreadable.state == "unknown"
+    assert gone.state == "absent"
+
+
+@pytest.mark.asyncio
+async def test_gce_observation_reports_state_addresses_type_gpu_and_identity():
+    gce = FakeGce()
+    await _gce_send(gce)
+    provider = _gce_provider()
+    real_id = str(gce.instances[("us-central1-b", "bioaf-worknode-7")].id)
+    patches = patch_gce(gce, provider)
+    with patches[0], patches[1], patches[2]:
+        pending = await provider.observe_instance(_binding("bioaf-worknode-7", "us-central1-b"))
+        gce.boot("us-central1-b", "bioaf-worknode-7", "34.1.2.3")
+        running = await provider.observe_instance(
+            _binding("bioaf-worknode-7", "us-central1-b", provider_instance_id=real_id)
+        )
+        replaced = await provider.observe_instance(
+            _binding("bioaf-worknode-7", "us-central1-b", provider_instance_id="1")
+        )
+        gce.get_failures = 1
+        unreadable = await provider.observe_instance(_binding("bioaf-worknode-7", "us-central1-b"))
+        gone = await provider.observe_instance(_binding("bioaf-worknode-9", "us-central1-b"))
+    assert pending.state == "pending"
+    assert (running.state, running.external_address, running.native_type, running.gpu_count) == (
+        "running",
+        "34.1.2.3",
+        "n2-standard-4",
+        0,
+    )
+    assert running.identity_matches and not replaced.identity_matches
+    assert unreadable.state == "unknown"
+    assert gone.state == "absent"

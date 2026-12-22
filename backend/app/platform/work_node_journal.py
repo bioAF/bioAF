@@ -103,6 +103,8 @@ class LaunchJournal:
     target: dict | None = None
     reserved_at: str | None = None
     readiness_deadline: str | None = None
+    # The process observing readiness, so a restart's successor resumes it without overlapping it.
+    readiness_runner: dict | None = None
     discovery: Discovery = field(default_factory=Discovery)
 
     @property
@@ -145,6 +147,8 @@ class LaunchJournal:
             doc["reserved_at"] = self.reserved_at
         if self.readiness_deadline:
             doc["readiness_deadline"] = self.readiness_deadline
+        if self.readiness_runner is not None:
+            doc["readiness_runner"] = self.readiness_runner
         discovery = {k: v for k, v in asdict(self.discovery).items() if v not in (None, 0)}
         if discovery:
             doc["discovery"] = discovery
@@ -248,5 +252,6 @@ def _read_v2(doc: dict) -> LaunchJournal:
         target=doc.get("target") if isinstance(doc.get("target"), dict) else None,
         reserved_at=doc.get("reserved_at"),
         readiness_deadline=doc.get("readiness_deadline"),
+        readiness_runner=doc.get("readiness_runner") if isinstance(doc.get("readiness_runner"), dict) else None,
         discovery=discovery,
     )

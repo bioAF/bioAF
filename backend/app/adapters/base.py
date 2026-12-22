@@ -55,6 +55,7 @@ from app.adapters.models import (
     UploadedPart,
     UploadSessionGrant,
     UploadSessionStatus,
+    ServiceState,
     VmInfo,
     VmStatus,
 )
@@ -1122,6 +1123,31 @@ class VmInstance(ABC):
         raise NotImplementedError("This VM backend cannot probe zone capacity")
 
 
+async def provision_first_candidate(provider, vm_spec: dict) -> VmInfo:
+    """The VmInstance ``provision`` primitive on a Work Node backend: one request to the first candidate.
+
+    No failover, journal or readiness: the Work Node lifecycle (``work_node_lifecycle.place``) owns those.
+    Raises when the provider refuses the request or its answer is uncertain.
+    """
+    target = await provider.launch_target(vm_spec)
+    outcome = await provider.send_request(
+        vm_spec, target.placements[0], idempotency=vm_spec.get("launch_attempt_id") or None
+    )
+    if outcome.kind != "created" or outcome.instance is None:
+        raise RuntimeError(f"VM request {outcome.kind}: {outcome.reason or outcome.detail or 'no answer'}")
+    instance = outcome.instance
+    return VmInfo(
+        instance_name=instance.name,
+        status=ServiceState.RUNNING if outcome.detail == "local" else ServiceState.STARTING,
+        zone=instance.zone,
+        access_url="ssh://127.0.0.1:22" if outcome.detail == "local" else None,
+        provider_details={
+            "provider_instance_id": instance.provider_instance_id,
+            "gcp_project_id": target.location if target.provider == "gce" else None,
+        },
+    )
+
+
 class WorkNodeProvider(ABC):
     """Abstract interface for work node VM backends (GCE)."""
 
@@ -1156,6 +1182,11 @@ class WorkNodeProvider(ABC):
 
     async def inspect_image(self, reference: dict) -> list | None:
         """The images a launch reference names, as ``vm_image_policy.VmImageFacts`` (None: unreadable)."""
+        return None
+
+    async def offered_zones(self, vm_spec: dict, target) -> set[str] | None:
+        """The target's zones that offer the requested machine; None when the provider has no such check
+        or the lookup failed (the provider's own refusal of a request is then authoritative)."""
         return None
 
     async def settle_launch(self, requests: list[dict], *, session_id: int):
