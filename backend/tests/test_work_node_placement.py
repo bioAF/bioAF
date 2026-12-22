@@ -647,3 +647,13 @@ async def test_ec2_never_launches_from_a_torn_down_compute_deployments_leftover_
         pytest.raises(ValidationError),
     ):
         await provider.launch_target(_spec())
+
+
+def test_a_refusal_after_sdk_retries_stays_uncertain():
+    """Review round 3: an earlier send of the same request may have been accepted; never fail over on it."""
+    from app.adapters.work_nodes.ec2 import classify_run_instances_error
+
+    exc = client_error("InsufficientInstanceCapacity", 500)
+    assert classify_run_instances_error(exc) == ("refused", "capacity")
+    exc.response["ResponseMetadata"]["RetryAttempts"] = 2
+    assert classify_run_instances_error(exc) == ("uncertain", None)

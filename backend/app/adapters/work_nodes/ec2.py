@@ -134,6 +134,10 @@ def classify_run_instances_error(exc) -> tuple[str, str | None]:
     response = getattr(exc, "response", {}) or {}
     code = (response.get("Error") or {}).get("Code", "")
     status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    if int((response.get("ResponseMetadata") or {}).get("RetryAttempts") or 0) > 0:
+        # The SDK sent this request more than once: an earlier send may have been accepted (its answer was
+        # lost), so the final refusal proves nothing about it and no other zone may be tried.
+        return "uncertain", None
     if code == _CAPACITY_REFUSAL:
         return "refused", "capacity"
     if code in _OTHER_CAPACITY_ERRORS:

@@ -107,3 +107,5 @@
 - Read, save and terminate an EC2 Work Node in the Region, account and installation its launch recorded.
 - Settle a Work Node launch only once every recorded request is settled: one VM with another request still
   unanswered, a VM that is not the recorded answer, two VMs, or an undated GCE failure is unresolved.
+- Never fail an EC2 Work Node launch over to another zone on a refusal the SDK received after retrying the
+  same request: an earlier send may have been accepted.
