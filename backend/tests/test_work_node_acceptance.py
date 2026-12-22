@@ -289,7 +289,7 @@ async def test_one_work_node_from_build_to_registered_outputs(
             from app.adapters.work_nodes.node_ssh import NodeReport
 
             with patch(
-                f"app.adapters.work_nodes.{'ec2' if cloud == 'aws' else 'gce'}.read_node_report",
+                "app.services.work_node_contact.read_node_report",
                 return_value=NodeReport(ssh_policy_status="applied"),
             ):
                 await report_round(async_session_factory)

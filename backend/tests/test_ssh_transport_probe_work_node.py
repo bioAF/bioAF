@@ -1,7 +1,7 @@
 """The transport probe's ``work-node`` mode observes the product's own liveness report for one session.
 
-The provider adapter is stood in for at ``report_vm``, which runs the real ``read_node_report`` exchange against
-an in-process AsyncSSH server holding the session's recorded host key. The session lookup is scoped to the
+The provider adapter is stood in for at ``observe_instance``; the product's contact owner then runs the real
+``read_node_report`` exchange against an in-process AsyncSSH server holding the session's recorded host key. The session lookup is scoped to the
 organization.
 """
 
@@ -9,13 +9,10 @@ import asyncssh
 import pytest
 import pytest_asyncio
 
-from app.adapters.models import NodeReportResult
 from app.adapters.work_nodes.node_ssh import (
-    REPORT_REPORTED,
     generate_node_identity,
     read_node_report,
     report_command,
-    report_error_outcome,
 )
 from app.cli import ssh_transport_probe as probe
 from app.models.notebook_session import ComputeSession
@@ -60,45 +57,40 @@ async def _report_server(identity, kex_algs=()):
 
 
 class _Adapter:
-    """Stands in for the provider lookup only; the SSH exchange is the product's."""
+    """Stands in for the provider's read of the bound instance only; the contact and the SSH exchange are the
+    product's (``work_node_contact.read_report`` and ``read_node_report``), reaching the in-process server."""
+
+    is_local = False
 
     def __init__(self, port):
         self.port = port
         self.calls = []
+        _PORTS.append(port)
 
-    async def report_vm(self, instance_name, zone, **kwargs):
-        self.calls.append((instance_name, kwargs["session_id"]))
-        try:
-            await read_node_report(
-                "127.0.0.1",
-                sync_private_key=kwargs["sync_private_key"],
-                host_public_key=kwargs["host_public_key"],
-                port=self.port,
-                timeout=kwargs["timeout"],
-            )
-        except Exception as exc:
-            return NodeReportResult(outcome=report_error_outcome(exc))
-        return NodeReportResult(outcome=REPORT_REPORTED, ssh_policy_status="applied")
+    async def observe_instance(self, binding):
+        from app.platform.work_node_inventory import InstanceObservation
+
+        self.calls.append((binding["instance_name"], binding["session_id"]))
+        return InstanceObservation(state="running", external_address="127.0.0.1", internal_address="127.0.0.1")
 
 
-class _TransportAdapter(_Adapter):
-    """As _Adapter, passing the report's transport evidence through as the providers do."""
+# As _Adapter: the product's report already carries the transport evidence.
+_TransportAdapter = _Adapter
 
-    async def report_vm(self, instance_name, zone, **kwargs):
-        self.calls.append((instance_name, kwargs["session_id"]))
-        try:
-            report = await read_node_report(
-                "127.0.0.1",
-                sync_private_key=kwargs["sync_private_key"],
-                host_public_key=kwargs["host_public_key"],
-                port=self.port,
-                timeout=kwargs["timeout"],
-            )
-        except Exception as exc:
-            return NodeReportResult(outcome=report_error_outcome(exc))
-        return NodeReportResult(
-            outcome=REPORT_REPORTED, ssh_policy_status="applied", transport=report.transport.as_dict()
-        )
+_PORTS: list[int] = []
+
+
+@pytest.fixture(autouse=True)
+def _reach_the_test_server():
+    """The node's sshd listens on a test port: the product's exchange is pointed at it."""
+    from unittest.mock import patch
+
+    async def at_test_port(address, **kwargs):
+        return await read_node_report(address, port=_PORTS[-1], **kwargs)
+
+    with patch("app.services.work_node_contact.read_node_report", side_effect=at_test_port):
+        yield
+    _PORTS.clear()
 
 
 @pytest_asyncio.fixture
@@ -317,8 +309,9 @@ def test_the_command_exits_on_time_when_gce_credentials_block():
         "    provider = GCEWorkNodeProvider(mode=ComputeMode.KUBERNETES)\n"
         "    provider._gcp_config = {'gcp_project_id': 'proj'}\n"
         "    with patch.object(provider, '_get_gcp_credentials', side_effect=lambda: time.sleep(30)):\n"
-        "        await provider.report_vm('bioaf-worknode-1', 'us-central1-b', session_id=1,\n"
-        "            sync_private_key='k', host_public_key='h', timeout=timeout)\n"
+        "        from app.services.work_node_contact import read_report\n"
+        "        await read_report(provider, {'instance_name': 'bioaf-worknode-1', 'zone': 'us-central1-b',\n"
+        "            'session_id': 1}, sync_private_key='k', host_public_key='h', timeout=timeout)\n"
         "    return {'error': None}\n"
     )
     assert done.returncode == 1, done.stderr

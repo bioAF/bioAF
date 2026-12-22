@@ -1,6 +1,7 @@
-"""Plan 03.5D: each provider reads a Work Node's report only from the instance it launched, over the
-route it recorded, with the credentials it recorded. Provider SDKs are mocked; the SSH exchange is
-covered against a real server in test_work_node_report.py.
+"""Plan 03.5D: a Work Node's report is read only from the instance it launched, over the route it recorded,
+with the credentials it recorded, on each provider (``work_node_contact.read_report`` over the real
+adapters' ``observe_instance``). Provider SDKs are mocked; the SSH exchange is covered against a real server
+in test_work_node_report.py.
 """
 
 from types import SimpleNamespace
@@ -23,6 +24,18 @@ _RECORD = dict(
 )
 
 
+async def _read(provider, instance_name, zone, *, sync_private_key, host_public_key, timeout=15, **binding):
+    from app.services.work_node_contact import read_report
+
+    return await read_report(
+        provider,
+        {"instance_name": instance_name, "zone": zone, **binding},
+        sync_private_key=sync_private_key,
+        host_public_key=host_public_key,
+        timeout=timeout,
+    )
+
+
 # -- GCE -------------------------------------------------------------------------------------------
 
 
@@ -33,6 +46,9 @@ def _gce_instance(status="RUNNING", ip="34.1.2.3", session="7", attempt="attempt
         status=status,
         labels={"bioaf-session": session, "bioaf-launch": attempt},
         network_interfaces=[SimpleNamespace(access_configs=access, network_i_p="10.128.0.5")],
+        machine_type="zones/us-central1-b/machineTypes/n2-standard-4",
+        guest_accelerators=[],
+        disks=[],
     )
 
 
@@ -48,9 +64,9 @@ async def _gce_report(get, read=None, **over):
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch("app.adapters.work_nodes.gce.read_node_report", read),
+        patch("app.services.work_node_contact.read_node_report", read),
     ):
-        result = await provider.report_vm("bioaf-worknode-7", "us-central1-b", **{**_RECORD, **over})
+        result = await _read(provider, "bioaf-worknode-7", "us-central1-b", **{**_RECORD, **over})
     return result, read, client
 
 
@@ -156,16 +172,16 @@ async def test_gce_the_provider_read_does_not_hold_the_event_loop():
     with (
         patch("google.cloud.compute_v1.InstancesClient", return_value=client),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch("app.adapters.work_nodes.gce.read_node_report", AsyncMock(return_value=NodeReport(None))),
+        patch("app.services.work_node_contact.read_node_report", AsyncMock(return_value=NodeReport(None))),
     ):
-        await provider.report_vm("bioaf-worknode-7", "us-central1-b", sync_route="public", **_RECORD)
+        await _read(provider, "bioaf-worknode-7", "us-central1-b", sync_route="public", **_RECORD)
     assert seen["thread"] is not threading.main_thread()
 
 
 @pytest.mark.asyncio
 async def test_simulated_mode_reports_unavailable_rather_than_inventing_liveness():
     provider = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.LOCAL)
-    result = await provider.report_vm("bioaf-worknode-7", "us-central1-b", sync_route="public", **_RECORD)
+    result = await _read(provider, "bioaf-worknode-7", "us-central1-b", sync_route="public", **_RECORD)
     assert result.outcome == "unavailable"
 
 
@@ -191,9 +207,10 @@ async def _ec2_report(describe, read=None, **over):
     read = read or AsyncMock(return_value=NodeReport(ssh_policy_status="failed_closed"))
     with (
         patch.object(provider, "_client", return_value=ec2),
-        patch("app.adapters.work_nodes.ec2.read_node_report", read),
+        patch("app.services.work_node_contact.read_node_report", read),
     ):
-        result = await provider.report_vm("i-0abc", "us-west-1a", **{**_RECORD, **over})
+        # The immutable ID is EC2's own instance ID.
+        result = await _read(provider, "i-0abc", "us-west-1a", **{**_RECORD, "provider_instance_id": "i-0abc", **over})
     return result, read
 
 

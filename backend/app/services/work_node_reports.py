@@ -55,6 +55,18 @@ class _Target:
     host_public_key: str
 
 
+def _binding(target: _Target) -> dict:
+    return {
+        "instance_name": target.instance_name,
+        "zone": target.zone,
+        "location": target.gcp_project_id,
+        "provider_instance_id": target.provider_instance_id,
+        "launch_attempt_id": target.launch_attempt_id,
+        "session_id": target.id,
+        "sync_route": target.sync_route,
+    }
+
+
 def _eligible():
     return (
         ComputeSession.session_type == "ssh",
@@ -177,17 +189,14 @@ async def _report_one(factory, adapter, target: _Target, now: datetime, node_dea
     claimed.add(target.id)
     policy = None
     try:
+        from app.services.work_node_contact import read_report
+
         result = await asyncio.wait_for(
-            adapter.report_vm(
-                target.instance_name,
-                target.zone,
-                gcp_project_id=target.gcp_project_id,
-                session_id=target.id,
+            read_report(
+                adapter,
+                _binding(target),
                 sync_private_key=target.sync_private_key,
                 host_public_key=target.host_public_key,
-                provider_instance_id=target.provider_instance_id,
-                launch_attempt_id=target.launch_attempt_id,
-                sync_route=target.sync_route,
                 timeout=node_deadline,
             ),
             timeout=node_deadline,

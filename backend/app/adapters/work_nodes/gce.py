@@ -14,21 +14,11 @@ from app.settings_contract import ComputeMode, is_simulated
 from app.adapters.base import VmInstance, WorkNodeProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.models import (
-    NodeReportResult,
     StoredObject,
     TerminationResult,
     VmInfo,
     VmStatus,
     to_service_state,
-)
-from app.adapters.work_nodes.node_ssh import (
-    REPORT_MISMATCH,
-    REPORT_REPORTED,
-    REPORT_UNAVAILABLE,
-    REPORT_UNREACHABLE,
-    NodeSyncError,
-    read_node_report,
-    report_error_outcome,
 )
 from app.exceptions import ValidationError
 from app.adapters.storage.gcs import gcs_cli_source, gcs_fetch_command
@@ -532,67 +522,6 @@ class GceVmInstance(VmInstance):
             return classify_gce_vm_failure(f"VM entered {last_terminal_status} status")
         return (FAILURE_REASON_UNKNOWN, "VM did not start within 5 minutes.")
 
-    async def report_vm(
-        self,
-        instance_name: str,
-        zone: str,
-        *,
-        gcp_project_id: str = "",
-        session_id: int = 0,
-        sync_private_key: str | None = None,
-        host_public_key: str | None = None,
-        provider_instance_id: str | None = None,
-        launch_attempt_id: str | None = None,
-        sync_route: str | None = None,
-        timeout: float = 15,
-        **kwargs,
-    ) -> NodeReportResult:
-        """Read the node's report from the instance it was launched as, over its recorded route only.
-
-        A replaced or missing instance is a mismatch and is not contacted. A private-route node is
-        read over its internal address; a failure there is never retried over the public address.
-        """
-        if self.is_local:
-            return NodeReportResult(outcome=REPORT_UNAVAILABLE)
-        from google.cloud import compute_v1
-
-        try:
-            await self.load_gcp_config()
-            project = gcp_project_id or (self._gcp_config or {}).get("gcp_project_id", "")
-            instances_client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
-        except Exception as exc:
-            logger.warning("Work node report for %s: provider unavailable (%s)", instance_name, type(exc).__name__)
-            return NodeReportResult(outcome=REPORT_UNAVAILABLE)
-        instance = await asyncio.to_thread(self._get_instance, instances_client, project, zone, instance_name)
-        if instance is _UNKNOWN:
-            return NodeReportResult(outcome=REPORT_UNAVAILABLE)
-        if instance is None:
-            return NodeReportResult(outcome=REPORT_MISMATCH)
-        labels = dict(instance.labels or {})
-        if (
-            (provider_instance_id and str(instance.id) != str(provider_instance_id))
-            or (session_id and labels.get("bioaf-session") != str(session_id))
-            or (launch_attempt_id and labels.get("bioaf-launch") != launch_attempt_id)
-        ):
-            return NodeReportResult(outcome=REPORT_MISMATCH)
-        if instance.status != "RUNNING":
-            return NodeReportResult(outcome=REPORT_UNREACHABLE)
-        address = _internal_ip(instance) if sync_route == "private-v1" else _external_ip(instance)
-        if not address:
-            return NodeReportResult(outcome=REPORT_UNREACHABLE)
-        try:
-            report = await read_node_report(
-                address, sync_private_key=sync_private_key, host_public_key=host_public_key, timeout=timeout
-            )
-        except NodeSyncError as exc:
-            logger.info("Work node report for %s failed: %s", instance_name, type(exc).__name__)
-            return NodeReportResult(outcome=report_error_outcome(exc))
-        return NodeReportResult(
-            outcome=REPORT_REPORTED,
-            ssh_policy_status=report.ssh_policy_status,
-            transport=report.transport.as_dict() if report.transport else None,
-        )
-
     async def observe_instance(self, binding: dict):
         """One read of the bound VM (InstanceObservation); never raises."""
         from app.platform.work_node_inventory import InstanceObservation
@@ -692,7 +621,7 @@ class GceVmInstance(VmInstance):
         """The ID of the image the instance's boot disk was made from, as GCE reports it; None when unread."""
         from google.cloud import compute_v1
 
-        boot = next((d for d in instance.disks or [] if d.boot), None)
+        boot = next((d for d in getattr(instance, "disks", None) or [] if d.boot), None)
         if boot is None or not boot.source:
             return None
         try:

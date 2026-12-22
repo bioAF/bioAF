@@ -232,7 +232,13 @@ def test_every_catalog_mapping_resolves_to_a_known_native_shape_on_both_clouds()
 
 @pytest.mark.asyncio
 async def test_the_aws_t4_is_listed_and_recorded_at_the_size_it_launches(
-    client, comp_bio_token, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+    client,
+    comp_bio_token,
+    comp_bio_user,
+    seed_environment,
+    seed_project,
+    seed_session_credentials,
+    seed_platform_config,
 ):
     listed = await _machine_types(client, comp_bio_token, "aws")
     assert listed["n1-standard-8-nvidia-tesla-t4"]["memory_gb"] == 32  # g4dn.2xlarge: 32 GiB, not GCE's 30

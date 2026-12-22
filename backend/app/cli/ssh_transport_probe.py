@@ -238,16 +238,14 @@ async def _report_with_observation(obs: dict, organization_id: int, session_id: 
     remaining = max(1.0, deadline - asyncio.get_running_loop().time())
     observer = ssh_transport.KexObserver()
     with observer.active():
-        result = await adapter.report_vm(
-            node.gce_instance_name,
-            node.gce_zone or "",
-            gcp_project_id=node.gce_project_id or "",
-            session_id=node.id,
+        from app.platform.work_node_inventory import binding_of
+        from app.services.work_node_contact import read_report
+
+        result = await read_report(
+            adapter,
+            binding_of(node),
             sync_private_key=node.sync_private_key,
             host_public_key=node.host_public_key,
-            provider_instance_id=node.provider_instance_id,
-            launch_attempt_id=node.launch_attempt_id,
-            sync_route=node.sync_route,
             timeout=remaining,
         )
     obs["report"] = result.outcome

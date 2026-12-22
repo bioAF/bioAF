@@ -874,7 +874,7 @@ class TerminationResult(BaseModel):
 
 
 class NodeReportResult(BaseModel):
-    """Returned from report_vm (plan 03.5D): the outcome of one Work Node report attempt.
+    """Returned from work_node_contact.read_report (plan 03.5D): the outcome of one Work Node report attempt.
 
     ``outcome`` is "reported" only for an authenticated, well-formed reply from the recorded
     instance. Otherwise: "unreachable" (not running, no address, transport failure or timeout),

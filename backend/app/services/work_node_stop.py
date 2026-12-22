@@ -585,7 +585,9 @@ class StopClaim:
 
 
 def _address(observation, sync_route: str | None) -> str | None:
-    return observation.internal_address if sync_route == "private-v1" else observation.external_address
+    from app.services.work_node_contact import route_address
+
+    return route_address(observation, sync_route)
 
 
 def _gone(observation, *, terminated_by_us: bool) -> bool:

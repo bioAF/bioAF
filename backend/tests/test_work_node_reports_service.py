@@ -1,8 +1,8 @@
 """Plan 03.5D: the backend polls Work Node reports, records only authenticated replies as heartbeats,
 bounds its work, and never stops a node because reports are missing.
 
-The provider adapter is mocked at ``report_vm``; its route/identity checks are proven in
-test_work_node_report_adapters.py and the SSH exchange in test_work_node_report.py.
+The contact owner (``work_node_contact.read_report``) is mocked; its route/identity checks over the real adapters
+are proven in test_work_node_report_adapters.py and the SSH exchange in test_work_node_report.py.
 """
 
 import asyncio
@@ -68,12 +68,15 @@ async def node(session, comp_bio_user):
 
 def _adapter(result=None, side_effect=None):
     adapter = adapter_double()
-    adapter.report_vm = AsyncMock(return_value=result, side_effect=side_effect)
+    adapter.report = AsyncMock(return_value=result, side_effect=side_effect)
     return adapter
 
 
 async def _round(adapter, **kwargs):
-    with patch("app.services.work_node_reports.get_work_node_adapter", return_value=adapter):
+    with (
+        patch("app.services.work_node_reports.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_contact.read_report", adapter.report),
+    ):
         return await report_round(_factory(), **kwargs)
 
 
@@ -88,14 +91,16 @@ async def test_an_authenticated_report_is_the_heartbeat_and_carries_the_policy(n
     adapter = _adapter(NodeReportResult(outcome="reported", ssh_policy_status="failed_closed"))
     await _round(adapter)
 
-    kwargs = adapter.report_vm.call_args.kwargs
-    assert adapter.report_vm.call_args.args[:2] == ("bioaf-worknode-1", "us-central1-b")
+    kwargs = adapter.report.call_args.kwargs
+    used, binding = adapter.report.call_args.args
+    assert used is adapter
+    assert (binding["instance_name"], binding["zone"]) == ("bioaf-worknode-1", "us-central1-b")
     assert kwargs["sync_private_key"] == "sync-private"
     assert kwargs["host_public_key"] == "ssh-ed25519 AAAAhost"
-    assert kwargs["provider_instance_id"] == "555"
-    assert kwargs["launch_attempt_id"] == "attempt-1"
-    assert kwargs["sync_route"] == "private-v1"
-    assert kwargs["session_id"] == node.id
+    assert binding["provider_instance_id"] == "555"
+    assert binding["launch_attempt_id"] == "attempt-1"
+    assert binding["sync_route"] == "private-v1"
+    assert binding["session_id"] == node.id
 
     row = await _row(node.id)
     assert row.heartbeat_at is not None and row.heartbeat_at >= before
@@ -168,7 +173,7 @@ async def test_a_node_without_durable_trust_is_never_contacted(session, comp_bio
     await session.commit()
     adapter = _adapter(NodeReportResult(outcome="reported"))
     await _round(adapter)
-    adapter.report_vm.assert_not_called()
+    adapter.report.assert_not_called()
     row = await _row(legacy.id)
     assert report_status(row, datetime.now(timezone.utc)) == "unavailable"
 
@@ -181,7 +186,7 @@ async def test_only_running_or_kept_nodes_are_contacted(session, comp_bio_user, 
     await session.commit()
     adapter = _adapter(NodeReportResult(outcome="reported"))
     await _round(adapter)
-    adapter.report_vm.assert_not_called()
+    adapter.report.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -198,7 +203,7 @@ async def test_a_node_attempted_within_the_interval_is_not_contacted_again(node)
     adapter = _adapter(NodeReportResult(outcome="reported"))
     await _round(adapter)
     await _round(adapter)
-    assert adapter.report_vm.await_count == 1
+    assert adapter.report.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -212,9 +217,12 @@ async def test_concurrent_rounds_in_two_workers_contact_each_node_once(session, 
         return NodeReportResult(outcome="reported")
 
     adapter = _adapter(side_effect=slow)
-    with patch("app.services.work_node_reports.get_work_node_adapter", return_value=adapter):
+    with (
+        patch("app.services.work_node_reports.get_work_node_adapter", return_value=adapter),
+        patch("app.services.work_node_contact.read_report", adapter.report),
+    ):
         await asyncio.gather(report_round(_factory()), report_round(_factory()))
-    names = sorted(c.args[0] for c in adapter.report_vm.call_args_list)
+    names = sorted(c.args[1]["instance_name"] for c in adapter.report.call_args_list)
     assert names == ["bioaf-worknode-1", "bioaf-worknode-2"]
 
 
@@ -230,7 +238,7 @@ async def test_least_recently_attempted_nodes_go_first(session, comp_bio_user):
     await session.commit()
     adapter = _adapter(NodeReportResult(outcome="reported"))
     await _round(adapter, concurrency=1)
-    assert [c.args[0] for c in adapter.report_vm.call_args_list] == ["never", "oldest", "recent"]
+    assert [c.args[1]["instance_name"] for c in adapter.report.call_args_list] == ["never", "oldest", "recent"]
 
 
 @pytest.mark.asyncio
@@ -239,8 +247,8 @@ async def test_a_hung_node_is_cut_off_at_its_deadline_and_others_still_report(se
     session.add(healthy)
     await session.commit()
 
-    async def report(name, zone, **kwargs):
-        if name == "bioaf-worknode-1":
+    async def report(adapter, binding, **kwargs):
+        if binding["instance_name"] == "bioaf-worknode-1":
             await asyncio.sleep(30)
         return NodeReportResult(outcome="reported")
 
