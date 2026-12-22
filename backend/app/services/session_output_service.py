@@ -103,7 +103,7 @@ class SessionOutputService:
                 continue
             metadata = observed.metadata or {}
             if any(metadata.get(k) != v for k, v in tags.items()):
-                logger.info("Session %d: %s is not the node's shutdown capture; not registered", session_id, relative)
+                logger.info("Session %d: a late object is not the node's shutdown capture; not registered", session_id)
                 continue
             entries.append(
                 {"filename": obj.filename, "gcs_uri": obj.storage_uri, "size_bytes": observed.identity.size_bytes}
@@ -125,19 +125,20 @@ class SessionOutputService:
         entries: list[dict] = []
         unsafe: list[str] = []
         for f in files:
+            version = f["version"]
             if recovered(f):
                 record = published.get(f["path"])
                 if record is None:
                     unsafe.append(f["path"])
                     continue
-                uri = record["uri"]
+                uri, version = record["uri"], record["version"]
             else:
                 try:
                     current = await adapter.object_identity(f["uri"])
                 except StorageObjectNotFound:
                     current = None
                 if current is None or current.version != f["version"]:
-                    logger.warning("Saved output %s is no longer the saved version; kept", f["path"])
+                    logger.warning("A saved output is no longer the saved version; kept")
                     unsafe.append(f["path"])
                     continue
                 uri = f["uri"]
@@ -147,7 +148,7 @@ class SessionOutputService:
                     "gcs_uri": uri,
                     "size_bytes": f["size"],
                     # The exact version verified: registration records it, readiness and relocation hold to it.
-                    "version": record["version"] if recovered(f) else f["version"],
+                    "version": version,
                 }
             )
         return entries, unsafe
@@ -231,7 +232,7 @@ class SessionOutputService:
                     published[path] = record(made)
                     continue
                 except (ObjectChanged, StorageObjectNotFound):
-                    logger.warning("Session %d output %s: its verified copy changed; kept", session_id, path)
+                    logger.warning("Session %d: a verified copy changed; kept", session_id)
                     unsafe.append(path)
                     continue
                 except DestinationExists:
@@ -249,7 +250,7 @@ class SessionOutputService:
                     and await FileOrganizationService._compare_copy(adapter, source, observed.identity) == "same"
                 )
                 if not (ours and same):
-                    logger.warning("Session %d output %s: another object holds its destination", session_id, path)
+                    logger.warning("Session %d: another object holds an output's destination", session_id)
                     unsafe.append(path)
                     continue
                 live = await adapter.object_identity(dest)

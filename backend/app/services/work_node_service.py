@@ -187,7 +187,7 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
         if not _staged(f["uri"], node.id) or not isinstance(record, dict):
             continue
         if not await SessionOutputService.publication_holds(storage, record):
-            logger.warning("Work node %d output %s: its publication changed; recovery copy kept", node.id, f["path"])
+            logger.warning("Work node %d: an output's publication changed; recovery copy kept", node.id)
             continue
         pinned = ObjectIdentity(uri=f["uri"], size_bytes=int(f["size"]), version=f["version"])
         outcome = await remove_unclaimed(session, pinned)
