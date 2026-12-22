@@ -257,6 +257,7 @@ def _local_node(tmp_path, storage_fs_root):
         patch.object(work_node_stop, "NODE_PYTHON", sys.executable),
         patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
         patch("app.adapters.registry.get_storage_adapter", return_value=store),
+        patch("app.services.work_node_copy.RECORD_DIR", str(tmp_path / "ops")),
     ):
         node.sync = lambda prefix: _sync_command(node).replace(
             fs.path("gs://bioaf-working/sessions/7/outputs/x").rsplit("/", 1)[0],

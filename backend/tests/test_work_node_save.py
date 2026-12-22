@@ -269,3 +269,152 @@ async def test_a_same_size_edit_invalidates_every_earlier_range(node):
                 python=sys.executable,
             )
     assert second.ok and len(reads.call_args_list) == 3
+
+
+# -- A copy that outlives its connection (stage 6 "Recovering a disconnected copy") -----------------
+
+
+def _copy_file_program(node):
+    """The test store's single-file copy (stands in for the storage CLI's cp): one regular file, no links."""
+    import sys
+
+    from app.platform.shell_args import shell_join
+
+    def cli_copy_out_file(local_path, uri):
+        dest = node.fs.path(uri)
+        program = (
+            "import os, shutil, sys\n"
+            "src, dest = sys.argv[1:3]\n"
+            "os.makedirs(os.path.dirname(dest), exist_ok=True)\n"
+            "shutil.copyfile(src, dest)\n"
+        )
+        return shell_join([sys.executable, "-c", program, local_path, dest])
+
+    return cli_copy_out_file
+
+
+class _Adapter:
+    def __init__(self, node, *, hang_sync=False, hang_file: str | None = None):
+        self.node, self.hang_sync, self.hang_file = node, hang_sync, hang_file
+
+    def output_sync_command(self, prefix):
+        if self.hang_sync:
+            return "sleep 30"
+        dest = self.node.fs.path(prefix + "x").rsplit("/", 1)[0]
+        return _sync_command(self.node).replace(self.node.fs.path(PREFIX + "x").rsplit("/", 1)[0], dest)
+
+
+@pytest.fixture
+def recovering(node, tmp_path):
+    from app.services import work_node_copy
+
+    store_cp = _copy_file_program(node)
+    with (
+        patch.object(work_node_copy, "COPY_TIMEOUT", 1),
+        patch.object(work_node_copy, "TERMINATE_GRACE", 0.2),
+        patch.object(work_node_copy, "RECORD_DIR", str(tmp_path / "ops")),
+        patch.object(node.store, "cli_copy_out_file", side_effect=store_cp),
+    ):
+        yield node
+
+
+def _operations(node, *, usual_allowed=True):
+    log_store: list = []
+
+    async def store(log):
+        log_store.append(json_copy(log))
+
+    ops = work_node_stop.Operations(
+        store=store,
+        storage=node.store,
+        working_bucket="bioaf-working",
+        session_id=7,
+        usual_prefix=PREFIX,
+        usual_allowed=usual_allowed,
+    )
+    return ops, log_store
+
+
+def json_copy(value):
+    import json
+
+    return json.loads(json.dumps(value))
+
+
+async def _recover(node, adapter, ops, previous=None):
+    return await work_node_stop.save_with_recovery(
+        adapter=adapter,
+        address="10.0.0.5",
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+        storage=node.store,
+        operations=ops,
+        previous=previous,
+        root=str(node.root),
+        python=sys.executable,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_first_save_uses_the_usual_prefix_and_a_later_one_a_fresh_prefix(recovering):
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, _ = _operations(recovering)
+    first = await _recover(recovering, _Adapter(recovering), ops)
+    assert first.ok and first.files[0].uri == PREFIX + "a.txt"
+    later_ops, _ = _operations(recovering, usual_allowed=False)
+    later = await _recover(recovering, _Adapter(recovering), later_ops)
+    assert later.ok and "/work-node-saves/7/" in later.files[0].uri
+
+
+@pytest.mark.asyncio
+async def test_a_directory_sync_that_reaches_its_timeout_continues_one_file_per_copy_on_fresh_prefixes(recovering):
+    _write(recovering.root, "a.txt", b"alpha")
+    _write(recovering.root, "d/b.txt", b"beta")
+    ops, log = _operations(recovering)
+    result = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
+    assert result.ok, result.detail
+    states = [(o["kind"], o["state"]) for o in log[-1]]
+    assert states[0] == ("dir", "retired") and log[-1][0]["cause"] == "timeout"
+    assert sorted(o.get("path") for o in log[-1][1:]) == ["a.txt", "d/b.txt"]
+    prefixes = {o["prefix"] for o in log[-1]}
+    assert len(prefixes) == 3 and all("/work-node-saves/7/" in p for p in prefixes - {PREFIX})
+    for saved in result.files:
+        assert "/work-node-saves/7/" in saved.uri and saved.uri.endswith(saved.path)
+
+
+@pytest.mark.asyncio
+async def test_a_file_whose_own_copy_times_out_is_marked_for_relay_and_the_save_stays_owed(recovering):
+    _write(recovering.root, "a.txt", b"alpha")
+    _write(recovering.root, "huge.bin", b"h" * 100)
+    ops, log = _operations(recovering)
+    real = recovering.store.cli_copy_out_file.side_effect
+
+    def slow(local, uri):
+        return "sleep 30" if local.endswith("huge.bin") else real(local, uri)
+
+    recovering.store.cli_copy_out_file.side_effect = slow
+    result = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
+    assert (result.ok, result.reason) == (False, "save_failed")
+    relayed = [o for o in log[-1] if o.get("relay")]
+    assert [o["relay"]["path"] for o in relayed] == ["huge.bin"]
+
+
+@pytest.mark.asyncio
+async def test_a_lost_reply_is_settled_from_the_operation_record(recovering):
+    from app.adapters.work_nodes.node_ssh import NodeSyncError
+
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, _ = _operations(recovering)
+    real = work_node_stop.run_node_command.side_effect
+
+    async def lose_first_reply(address, *, command, stdin=None, timeout=300, **keys):
+        result = await real(address, command=command, stdin=stdin, timeout=timeout, **keys)
+        # The first wrapped command runs to completion on the node, but its reply never arrives.
+        if "os.fork()" in command and not lose_first_reply.__dict__.get("lost"):
+            lose_first_reply.lost = True
+            raise NodeSyncError("ConnectionLost")
+        return result
+
+    with patch.object(work_node_stop, "run_node_command", side_effect=lose_first_reply):
+        result = await _recover(recovering, _Adapter(recovering), ops)
+    assert result.ok and result.files[0].uri == PREFIX + "a.txt"

@@ -262,7 +262,7 @@ class Progress:
 
 async def save_and_verify(
     *,
-    sync_command: str,
+    sync_command: str | None,
     address: str,
     sync_private_key: str,
     host_public_key: str,
@@ -272,20 +272,26 @@ async def save_and_verify(
     progress: Progress | None = None,
     root: str | None = None,
     python: str | None = None,
+    locations: dict[str, str] | None = None,
 ) -> SaveResult:
-    """Sync ``root`` to ``prefix_uri`` and prove every regular file arrived intact (see module docstring)."""
+    """Sync ``root`` to ``prefix_uri`` and prove every regular file arrived intact (see module docstring).
+
+    ``sync_command`` None: the copies already ran (the recovery path). ``locations``: where each file's copy
+    is (relative path -> URI) instead of below ``prefix_uri``; a file with no location was not stored.
+    """
     root = root or OUTPUTS
     python = python or NODE_PYTHON
     progress = progress or Progress()
     keys = {"sync_private_key": sync_private_key, "host_public_key": host_public_key}
     previous = previous or {}
     try:
-        status, _ = await run_node_command(
-            address, command=sync_outputs_command(sync_command, outputs=root), timeout=COMMAND_TIMEOUT, **keys
-        )
-        if status != 0:
-            return SaveResult(False, STOP_SAVE_FAILED, detail=f"sync exited {status}")
-        await progress.tick()
+        if sync_command is not None:
+            status, _ = await run_node_command(
+                address, command=sync_outputs_command(sync_command, outputs=root), timeout=COMMAND_TIMEOUT, **keys
+            )
+            if status != 0:
+                return SaveResult(False, STOP_SAVE_FAILED, detail=f"sync exited {status}")
+            await progress.tick()
         status, out = await run_node_command(
             address, command=inventory_command(root, python), timeout=COMMAND_TIMEOUT, **keys
         )
@@ -294,17 +300,18 @@ async def save_and_verify(
         present, sources = parse_inventory(out)
         if not sources:
             return SaveResult(True, present=present)
-        stored = {}
-        for obj in await storage.list_objects(prefix_uri):
-            relative = obj.storage_uri[len(prefix_uri) :] if obj.storage_uri.startswith(prefix_uri) else None
-            if relative:
-                stored[relative] = obj
+        if locations is None:
+            locations = {}
+            for obj in await storage.list_objects(prefix_uri):
+                relative = obj.storage_uri[len(prefix_uri) :] if obj.storage_uri.startswith(prefix_uri) else None
+                if relative:
+                    locations[relative] = obj.storage_uri
         identities = {}
         for source in sources:
-            obj = stored.get(source.path)
-            if obj is None:
+            uri = locations.get(source.path)
+            if uri is None:
                 return SaveResult(False, STOP_SAVE_FAILED, detail="a file was not stored")
-            identity = await storage.object_identity(obj.storage_uri)
+            identity = await storage.object_identity(uri)
             if identity.size_bytes != source.size:
                 return SaveResult(False, STOP_SAVE_FAILED, detail="a stored file's size differs")
             identities[source.path] = identity
@@ -580,13 +587,30 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
         await claim.store({**state, "checks": checks})
 
     progress = Progress(renew=claim.renew, save_deadline=claim.started_at + SAVE_BUDGET, checkpoint=checkpoint)
-    result = await save_and_verify(
-        sync_command=adapter.output_sync_command(prefix),
+
+    async def store_operations(log: list) -> None:
+        state["operations"] = log
+        await claim.store(state)
+
+    operations = Operations(
+        store=store_operations,
+        storage=storage,
+        working_bucket=working_bucket,
+        session_id=node.id,
+        usual_prefix=prefix,
+        log=list(state.get("operations") or []),
+        # A prior send is possible after any recorded operation, an earlier failed Stop or a resumed attempt.
+        usual_allowed=not state.get("operations")
+        and not (node.stop_attempts or 0)
+        and not (state.get("attempt") or {}).get("resumed"),
+    )
+    result = await save_with_recovery(
+        adapter=adapter,
         address=address,
         sync_private_key=node.sync_private_key,
         host_public_key=node.host_public_key,
         storage=storage,
-        prefix_uri=prefix,
+        operations=operations,
         previous=state.get("checks") or {},
         progress=progress,
     )
@@ -658,4 +682,240 @@ async def finish_attempt(session, node, attempt: dict) -> None:
             "'{stop,attempt}', CAST(:attempt AS jsonb), true) WHERE id = :id AND organization_id = :org"
         ),
         {"attempt": json.dumps({**attempt, "finished": True}), "id": node.id, "org": node.organization_id},
+    )
+
+
+# -- Recovering a disconnected copy ------------------------------------------------------------------
+
+
+def _operation_id() -> str:
+    import uuid
+
+    return uuid.uuid4().hex
+
+
+@dataclass
+class Operations:
+    """The save's copy operations and their destinations, recorded under the claim before each send.
+
+    The first directory sync of a node's first save uses the usual ``sessions/<id>/outputs/`` prefix. Once
+    a prior send is possible (any recorded operation, or an earlier or interrupted Stop), every new command
+    gets a fresh ``work-node-saves/<session>/<operation>/`` prefix no other writer can have used.
+    """
+
+    store: object  # async callable(list[dict]) persisting the operation log
+    storage: object
+    working_bucket: str
+    session_id: int
+    usual_prefix: str
+    log: list = field(default_factory=list)
+    usual_allowed: bool = True
+
+    def _fresh_prefix(self, op_id: str) -> str:
+        return self.storage.build_uri(self.working_bucket, f"work-node-saves/{self.session_id}/{op_id}/")
+
+    async def reserve(self, kind: str, path: str | None = None) -> dict:
+        op_id = _operation_id()
+        use_usual = kind == "dir" and self.usual_allowed and not self.log
+        op = {
+            "id": op_id,
+            "kind": kind,
+            "prefix": self.usual_prefix if use_usual else self._fresh_prefix(op_id),
+            "state": "reserved",
+            "at": _now().isoformat(),
+        }
+        if path is not None:
+            op["path"] = path
+        self.log.append(op)
+        await self.store(self.log)  # type: ignore[operator]
+        return op
+
+    async def mark(self, op: dict, state: str, **fields) -> None:
+        op.update(state=state, **fields)
+        await self.store(self.log)  # type: ignore[operator]
+
+
+async def _run_wrapped(address: str, keys: dict, op: dict, copy: str, *, python: str) -> str:
+    """Run ``copy`` under the wrapper; ``"ok"``, ``"failed"``, ``"timeout"`` or ``"unresolved"``."""
+    from app.services import work_node_copy
+
+    command = work_node_copy.wrapped_command(
+        copy,
+        operation_id=op["id"],
+        timeout=work_node_copy.COPY_TIMEOUT,
+        grace=work_node_copy.TERMINATE_GRACE,
+        record_dir=work_node_copy.RECORD_DIR,
+        python=python,
+    )
+    try:
+        status, out = await run_node_command(address, command=command, timeout=work_node_copy.COPY_TIMEOUT + 30, **keys)
+    except NodeSyncError:
+        return await _probe(address, keys, op, python=python)
+    if status == 0:
+        return "ok"
+    if status == work_node_copy.EXIT_TIMEOUT and out.startswith(b"started\n"):
+        return "timeout"
+    return "failed"
+
+
+async def _probe(address: str, keys: dict, op: dict, *, python: str) -> str:
+    """After a lost reply: read the operation's record once (10 seconds). Missing status never erases an
+    observed timeout; only a record of this operation on this boot is used."""
+    from app.services import work_node_copy
+
+    try:
+        status, out = await run_node_command(
+            address,
+            command=work_node_copy.probe_command(op["id"], record_dir=work_node_copy.RECORD_DIR, python=python),
+            timeout=10,
+            **keys,
+        )
+    except NodeSyncError:
+        return "unresolved"
+    if status != 0:
+        return "unresolved"
+    record = work_node_copy.parse_probe(out, operation_id=op["id"], expected_boot=None)
+    if record.state == "timeout":
+        return "timeout"
+    if record.state == "exited":
+        return "ok" if record.exit == 0 else "failed"
+    return "unresolved"
+
+
+def _durable_version(version: str) -> bool:
+    """A version that names immutable bytes (GCS generation, S3 version ID, the local store's inode stamp)."""
+    return version.startswith(("generation:", "versionid:", "local:"))
+
+
+async def save_with_recovery(
+    *,
+    adapter,
+    address: str,
+    sync_private_key: str,
+    host_public_key: str,
+    storage,
+    operations: Operations,
+    previous: dict | None = None,
+    progress: Progress | None = None,
+    root: str | None = None,
+    python: str | None = None,
+) -> SaveResult:
+    """Save ``root`` with every copy under the wrapper, recovering from a copy that outlives its connection.
+
+    A directory sync that finishes is verified as usual. One that reached its full timeout switches this
+    save to one regular file per copy command, each on a fresh prefix, after the interrupted destination is
+    retired (only durable versions already there are verified in place). A lost reply with no proven
+    timeout retires its destination and the next attempt starts on a fresh prefix. A file whose own copy
+    timed out is marked for relay through the backend.
+    """
+    root = root or OUTPUTS
+    python = python or NODE_PYTHON
+    progress = progress or Progress()
+    keys = {"sync_private_key": sync_private_key, "host_public_key": host_public_key}
+    op = await operations.reserve("dir")
+    copy = sync_outputs_command(adapter.output_sync_command(op["prefix"]), outputs=root)
+    outcome = await _run_wrapped(address, keys, op, copy, python=python)
+    await operations.mark(op, outcome)
+    if outcome == "ok":
+        return await save_and_verify(
+            sync_command=None,
+            address=address,
+            sync_private_key=sync_private_key,
+            host_public_key=host_public_key,
+            storage=storage,
+            prefix_uri=op["prefix"],
+            previous=previous,
+            progress=progress,
+            root=root,
+            python=python,
+        )
+    if outcome == "failed":
+        return SaveResult(False, STOP_SAVE_FAILED, detail="the sync failed")
+    # The destination may still receive writes from the interrupted command: retired before any replacement.
+    await operations.mark(op, "retired", cause=outcome)
+    if outcome == "unresolved":
+        return SaveResult(False, STOP_SAVE_FAILED, detail="the sync's outcome is unknown; retried on a fresh prefix")
+    return await _save_file_by_file(
+        adapter=adapter,
+        address=address,
+        keys=keys,
+        storage=storage,
+        operations=operations,
+        retired=op,
+        previous=previous,
+        progress=progress,
+        root=root,
+        python=python,
+    )
+
+
+async def _save_file_by_file(*, adapter, address, keys, storage, operations, retired, previous, progress, root, python):
+    status, out = await run_node_command(
+        address, command=inventory_command(root, python), timeout=COMMAND_TIMEOUT, **keys
+    )
+    if status != 0:
+        return SaveResult(False, STOP_SAVE_FAILED, detail=f"inventory exited {status}")
+    present, sources = parse_inventory(out)
+    locations: dict[str, str] = {}
+    # Durable versions the interrupted sync already delivered are verified where they are.
+    try:
+        for obj in await storage.list_objects(retired["prefix"]):
+            relative = obj.storage_uri[len(retired["prefix"]) :]
+            if relative and _durable_version((await storage.object_identity(obj.storage_uri)).version):
+                locations[relative] = obj.storage_uri
+    except Exception:
+        locations = {}
+    first = await save_and_verify(
+        sync_command=None,
+        address=address,
+        sync_private_key=keys["sync_private_key"],
+        host_public_key=keys["host_public_key"],
+        storage=storage,
+        prefix_uri=retired["prefix"],
+        previous=previous,
+        progress=progress,
+        root=root,
+        python=python,
+        locations=locations,
+    )
+    if first.ok:
+        return first
+    verified = set(first.checks)
+    relay = []
+    for source in sources:
+        if source.path in verified and (
+            first.checks[source.path].get("md5") or first.checks[source.path].get("ranges") is not None
+        ):
+            continue
+        op = await operations.reserve("file", source.path)
+        uri = op["prefix"] + source.path
+        path = f"{root}/{source.path}"
+        from app.platform.shell_args import shell_word
+
+        copy = f"[ -f {shell_word(path)} ] && [ ! -L {shell_word(path)} ] || exit 1; {storage.cli_copy_out_file(path, uri)}"
+        outcome = await _run_wrapped(address, keys, op, copy, python=python)
+        await operations.mark(op, outcome)
+        if outcome == "ok":
+            locations[source.path] = uri
+            continue
+        await operations.mark(op, "retired", cause=outcome)
+        if outcome == "timeout":
+            relay.append(source.path)
+            await operations.mark(op, "retired", cause=outcome, relay={"path": source.path, "ident": source.ident})
+            continue
+        return SaveResult(False, STOP_SAVE_FAILED, detail=f"a file's copy {outcome}", checks=first.checks)
+    if relay:
+        return SaveResult(False, STOP_SAVE_FAILED, detail=f"{len(relay)} file(s) need a relay", checks=first.checks)
+    return await save_and_verify(
+        sync_command=None,
+        address=address,
+        sync_private_key=keys["sync_private_key"],
+        host_public_key=keys["host_public_key"],
+        storage=storage,
+        prefix_uri=retired["prefix"],
+        previous=first.checks,
+        progress=progress,
+        root=root,
+        python=python,
+        locations=locations,
     )

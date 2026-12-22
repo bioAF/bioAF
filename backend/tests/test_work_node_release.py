@@ -53,6 +53,7 @@ def _node(cloud, instance, *, route="public", keys=True, metadata=None):
         sync_private_key="sync-private" if keys else None,
         host_public_key="ssh-ed25519 AAAAhost" if keys else None,
         provider_metadata=metadata or {},
+        stop_attempts=0,
     )
 
 
@@ -121,7 +122,7 @@ async def _release(provider, patches, node, *, save=None, claim=None):
     with contextlib.ExitStack() as stack:
         for p in [
             *patches,
-            patch.object(work_node_stop, "save_and_verify", saver),
+            patch.object(work_node_stop, "save_with_recovery", saver),
             patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
             patch.object(work_node_stop, "DELETE_POLLS", 3),
         ]:
@@ -148,7 +149,7 @@ async def test_a_proven_save_is_committed_then_the_original_vm_is_deleted_and_co
     (call,) = saver.await_args_list
     assert call.kwargs["address"] in ("34.0.0.9", "34.1.2.3")
     assert call.kwargs["sync_private_key"] == "sync-private"
-    assert call.kwargs["prefix_uri"] == "gs://bioaf-working/sessions/7/outputs/"
+    assert call.kwargs["operations"].usual_prefix == "gs://bioaf-working/sessions/7/outputs/"
     (stored,) = claim.stored
     assert stored["save"]["files"][0]["path"] == "r.csv" and stored["delete"] == "requested"
     assert len(_deletes(cloud, fake)) == 1
