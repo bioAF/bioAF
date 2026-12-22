@@ -1015,9 +1015,32 @@ async def _probe(address: str, keys: dict, op: dict, *, python: str) -> str:
 def _relay_operation(operations: Operations, source: SourceFile) -> dict | None:
     """An unfinished relay of exactly this source file (same path and identity), to resume."""
     for op in reversed(operations.log):
-        if op.get("kind") == "relay" and op.get("path") == source.path and op.get("state") not in ("relayed",):
+        if op.get("kind") == "relay" and op.get("path") == source.path:
+            # The latest relay of this path decides: a retired one (its writer ended) is never resumed.
+            if op.get("state") in ("relayed", "retired"):
+                return None
             return op if op.get("ident") == source.ident else None
     return None
+
+
+# Copy operation states that end nothing: an operation found in one of them at the start of a save was
+# interrupted (a restart between its outcome and its retirement, or before any outcome).
+_UNSETTLED_COPY_STATES = ("reserved", "started", "timeout", "unresolved", "failed")
+
+
+async def _settle_operations(operations: Operations) -> None:
+    """The one durable decision about earlier copies, made before anything new is sent: every directory or
+    file copy left unsettled by an interruption is retired, with the cause its record proves (a recorded
+    or observed full timeout stays a timeout, so the save method it settles is kept)."""
+    changed = False
+    for op in operations.log:
+        if op.get("kind") not in ("dir", "file") or op.get("state") not in _UNSETTLED_COPY_STATES:
+            continue
+        timed_out = op.get("state") == "timeout" or op.get("timeout_observed")
+        op.update(state="retired", cause="timeout" if timed_out else op.get("state"))
+        changed = True
+    if changed:
+        await operations.store(operations.log)  # type: ignore[operator]
 
 
 async def save_with_recovery(
@@ -1046,6 +1069,7 @@ async def save_with_recovery(
     progress = progress or Progress()
     keys = {"sync_private_key": sync_private_key, "host_public_key": host_public_key}
     previous = previous or {}
+    await _settle_operations(operations)
     if _directory_sync_timed_out(operations.log):
         # A directory sync that ran to its full timeout settles the method for this save, across attempts:
         # one file per copy, keeping every copy an earlier attempt already verified.
@@ -1133,6 +1157,16 @@ def _finished_directory_copy(log: list, previous: dict) -> dict | None:
         prefix = op.get("prefix") or ""
         return op if any(str(c.get("uri") or "").startswith(prefix) for c in previous.values()) else None
     return None
+
+
+async def _delivered(storage, uri: str, source: SourceFile) -> bool:
+    """Whether a whole object of ``source``'s size is at ``uri`` (proved byte for byte afterwards)."""
+    from app.adapters.models import StorageObjectNotFound
+
+    try:
+        return (await storage.object_identity(uri)).size_bytes == source.size
+    except StorageObjectNotFound:
+        return False
 
 
 def _directory_sync_timed_out(log: list) -> bool:
@@ -1237,6 +1271,11 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
             continue
         await operations.mark(op, "retired", cause=outcome)
         locations.pop(source.path, None)
+        if outcome == "timeout" and await _delivered(storage, uri, source):
+            # The copy ran to its timeout but its object was published whole (objects appear atomically) and
+            # the wrapper ended the command: the final check proves it, and no relay is started for it.
+            locations[source.path] = uri
+            continue
         if outcome == "timeout":
             # This file qualifies for relay: its own copy ran to the full timeout and was ended.
             await operations.mark(op, "retired", cause=outcome, relay={"path": source.path, "ident": source.ident})

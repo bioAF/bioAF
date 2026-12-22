@@ -813,3 +813,46 @@ async def test_a_range_that_does_not_finish_is_subdivided_for_the_next_attempt(n
     assert second.ok, second.detail
     assert [r[1] for r in second.checks["big.bin"]["ranges"]] == [1024] * 4
     assert calls["n"] == 1
+
+
+def test_a_retired_relay_is_never_resumed():
+    ops = work_node_stop.Operations(store=None, storage=None, working_bucket="w", session_id=7, usual_prefix="p/")
+    source = work_node_stop.SourceFile("big.bin", 3, "1:2")
+    ops.log = [{"kind": "relay", "path": "big.bin", "ident": "1:2", "state": "retired", "cause": "relay_invalid"}]
+    assert work_node_stop._relay_operation(ops, source) is None
+    ops.log.append({"kind": "relay", "path": "big.bin", "ident": "1:2", "state": "relaying"})
+    assert work_node_stop._relay_operation(ops, source) is ops.log[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_directory_timeout_recorded_before_its_retirement_still_settles_the_method(recovering):
+    """Review round 3: interrupted between the outcome and the retirement, the timeout is not lost."""
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, log = _operations(recovering, usual_allowed=False)
+    ops.log = [{"id": "op-1", "kind": "dir", "prefix": PREFIX, "state": "timeout"}]
+    adapter = _Adapter(recovering)
+    adapter.output_sync_command = lambda prefix: pytest.fail("a timed-out directory sync is never retried")
+    result = await _recover(recovering, adapter, ops)
+    assert result.ok, result.detail
+    assert ops.log[0]["state"] == "retired" and ops.log[0]["cause"] == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_a_single_file_copy_that_timed_out_after_delivering_is_proved_not_relayed(recovering):
+    from unittest.mock import AsyncMock
+
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, log = _operations(recovering, usual_allowed=False)
+    ops.log = [{"id": "op-1", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"}]
+    real_run = work_node_stop._run_wrapped
+
+    async def deliver_then_time_out(address, keys, op, copy, **kw):
+        await real_run(address, keys, op, copy, **kw)  # the copy completes...
+        return "timeout"  # ...but its reply reports the full timeout
+
+    with (
+        patch.object(work_node_stop, "_run_wrapped", side_effect=deliver_then_time_out),
+        patch.object(work_node_stop, "relay_file", AsyncMock(side_effect=AssertionError("relayed"))),
+    ):
+        result = await _recover(recovering, _Adapter(recovering), ops)
+    assert result.ok, result.detail

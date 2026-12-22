@@ -116,3 +116,5 @@
   retry bound when the Stop runs, so background work never starts a fourth attempt.
 - Prove files in ranges from the next attempt on when their whole-file digests did not finish, and halve a
   range that did not finish, so a slow node's large files still make progress across attempts.
+- Settle every interrupted copy (keeping a recorded timeout) before a save sends anything new, never resume a
+  retired relay, and prove a timed-out single-file copy that did deliver instead of relaying it again.
