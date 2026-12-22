@@ -292,8 +292,24 @@ async def test_gce_a_request_the_zone_never_accepted_settles_as_no_vm():
 
 @pytest.mark.asyncio
 async def test_gce_a_failed_insert_operation_settles_as_no_vm():
-    outcome, _ = await _settle([REQ], ops=[_op(error=MagicMock(errors=[MagicMock()]))])
+    # Review round 3: only this request's own dated failure proves nothing was made; an undated one might
+    # be another attempt's under the same name, so it is not proof.
+    sent = "2026-12-22T10:00:00+00:00"
+    request = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "requested",
+        "sent_at": sent,
+    }
+    failed = _op(error=MagicMock(errors=[MagicMock()]))
+    failed.insert_time = "2026-12-22T10:00:05+00:00"
+    outcome, _ = await _settle([request], ops=[failed])
     assert outcome.state == "none"
+    undated = _op(error=MagicMock(errors=[MagicMock()]))
+    undated.insert_time = ""
+    outcome, _ = await _settle([REQ], ops=[undated])
+    assert outcome.state == "unknown"
 
 
 @pytest.mark.asyncio
@@ -347,3 +363,11 @@ async def test_gce_a_recorded_failure_settles_as_no_vm_without_reading_anything(
     outcome, zone_ops = await _settle([{**REQ, "state": "failed"}])
     assert outcome.state == "none"
     zone_ops.list.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gce_two_zones_each_holding_the_launchs_vm_never_settle_to_one():
+    """Review round 3: every request is settled before concluding; two VMs answer nothing."""
+    other = {**REQ, "key": "us-central1-c", "zone": "us-central1-c"}
+    outcome, _ = await _settle([REQ, other], ops=[_op(error=None)], instance=_gce_instance(instance_id=4242))
+    assert outcome.state == "unknown"

@@ -305,12 +305,18 @@ async def _ec2_settle(requests, reservations=(), error=None):
         paginate.side_effect = error
     else:
         paginate.return_value = iter([{"Reservations": [{"Instances": list(reservations)}]}])
+    ec2.describe_instances.return_value = {"Reservations": []}  # an answered ID read alone: not listed yet
     with patch.object(p, "_client", return_value=ec2):
         return await p.settle_launch(requests, session_id=7), ec2
 
 
 EC2_REQ = {"client_token": "attempt9", "region": "us-west-1", "state": "requested"}
-EC2_INSTANCE = {"InstanceId": "i-0new", "State": {"Name": "pending"}, "Placement": {"AvailabilityZone": "us-west-1b"}}
+EC2_INSTANCE = {
+    "InstanceId": "i-0new",
+    "ClientToken": "attempt9",  # DescribeInstances returns the token the instance was launched with
+    "State": {"Name": "pending"},
+    "Placement": {"AvailabilityZone": "us-west-1b"},
+}
 
 
 @pytest.mark.asyncio
@@ -356,3 +362,22 @@ async def test_ec2_launch_tags_the_instance_volume_and_interface_as_this_install
         assert tags["bioaf:installation"] == "123456789012-us-west-1", resource_type
         assert tags["bioaf-managed"] == "true"
     assert specs["instance"]["bioaf-session"] == "7"
+
+
+@pytest.mark.asyncio
+async def test_ec2_one_listed_instance_never_settles_a_launch_with_another_request_unresolved():
+    """Review round 3: the second request's instance may not be listed yet; two paid VMs are possible."""
+    other = {"client_token": "attempt9-b", "region": "us-west-1", "state": "requested"}
+    assert (await _ec2_settle([EC2_REQ, other], reservations=[EC2_INSTANCE]))[0].state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_ec2_a_listed_instance_that_is_not_the_recorded_answer_never_settles_the_launch():
+    answered = {
+        "key": "subnet-a",
+        "state": "created",
+        "idempotency": "attempt9",
+        "location": "us-west-1",
+        "instance_id": "i-0recorded",
+    }
+    assert (await _ec2_settle([answered], reservations=[EC2_INSTANCE]))[0].state == "unknown"

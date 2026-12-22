@@ -862,7 +862,11 @@ class GceVmInstance(VmInstance):
                     ),
                 )
 
+            # Every recorded request is settled before anything is concluded: one VM is the answer only when
+            # every other request is proven to have made none; two VMs, or any request still unproven, is
+            # unknown. Absence needs each request's own dated (or recorded) insert finished with an error.
             unknown = False
+            found: list = []
             for req in coerce_requests(requests):
                 if req.state == "refused":
                     continue  # GCE finished this request's operation with an error
@@ -878,21 +882,24 @@ class GceVmInstance(VmInstance):
                     unknown = True
                     continue
                 if vm is not None:
-                    return vm
+                    found.append(vm)
+                    continue
                 target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
                 query = f'(operationType = "insert") AND (targetLink = "{target}")'
                 try:
                     if req.operation:
                         # This request's own operation, recorded from its answer: never another attempt's.
                         found_ops = [operations.get(project=project, zone=zone, operation=req.operation)]
+                        dated = True
                     else:
-                        found_ops = [
-                            op
-                            for op in operations.list(
+                        listed = list(
+                            operations.list(
                                 request=compute_v1.ListZoneOperationsRequest(project=project, zone=zone, filter=query)
                             )
-                            if _inserted_since(op, req.sent_at)
-                        ]
+                        )
+                        found_ops = [op for op in listed if _inserted_since(op, req.sent_at)]
+                        # Without a recorded operation, only operations dated after the send can prove anything.
+                        dated = all(_dated(op) for op in found_ops) and req.sent_at is not None
                 except Exception as exc:
                     logger.warning("Could not read insert operations in %s: %s", zone, type(exc).__name__)
                     unknown = True
@@ -915,9 +922,19 @@ class GceVmInstance(VmInstance):
                         unknown = True
                         continue
                     if vm is not None:
-                        return vm
-                    # Created and since deleted: nothing remains of this request.
+                        found.append(vm)
+                    else:
+                        unknown = True  # created and not readable now: never proof that nothing exists
+                    continue
+                if not dated:
+                    unknown = True  # an undated failure may be another attempt's: not this request's answer
+                    continue
                 # Every insert for it finished with an error: no VM from this request.
+            if len(found) > 1:
+                logger.warning("Work node %s: %d VMs answer one launch; not binding any", session_id, len(found))
+                return LaunchOutcome("unknown")
+            if found:
+                return found[0] if not unknown else LaunchOutcome("unknown")
             return LaunchOutcome("unknown") if unknown else LaunchOutcome("none")
 
         return await asyncio.to_thread(check)
@@ -1021,6 +1038,12 @@ class _ForeignVm(Exception):
 
 # Clock skew allowed between the backend's record of a send and GCE's operation insert time.
 _INSERT_SKEW_SECONDS = 120
+
+
+def _dated(op) -> bool:
+    """Whether ``op`` carries a readable insert time."""
+    raw = getattr(op, "insert_time", None)
+    return isinstance(raw, str) and bool(raw)
 
 
 def _inserted_since(op, sent_at: str | None) -> bool:

@@ -727,6 +727,15 @@ class Ec2VmInstance(VmInstance):
             return LaunchOutcome("unknown")
         if len(found) == 1:
             (inst,) = found.values()
+            # The one instance answers the launch only when nothing else is unsettled: every answered request
+            # named this instance, and no other request is still unanswered (its instance may not be listed yet).
+            if any(i != inst["InstanceId"] for i in answered_ids):
+                logger.warning("Work node %s: the listed instance is not the recorded answer", session_id)
+                return LaunchOutcome("unknown")
+            token = inst.get("ClientToken")
+            unanswered_elsewhere = [r for r in live if r.state == "requested" and r.idempotency != token]
+            if unanswered_elsewhere:
+                return LaunchOutcome("unknown")
             tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
             return LaunchOutcome(
                 "created",

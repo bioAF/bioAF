@@ -406,8 +406,10 @@ class SessionOutputService:
 
         from app.adapters.registry import get_storage_adapter
         from app.models.file import File
+        from app.exceptions import ConflictError
         from app.services import storage_cleanup
         from app.services.file_organization import FileOrganizationService
+        from app.services.file_verification_service import recorded_bytes_evidence
 
         adapter = get_storage_adapter()
         working_prefix = adapter.build_uri(working_bucket, f"sessions/{session_id}/")
@@ -439,6 +441,11 @@ class SessionOutputService:
                     if relative is None:
                         continue
                     destination_uri = adapter.build_uri(results_bucket, f"sessions/{session_id}/{relative}")
+                    # A session output is moved only as the bytes it was registered with: an object its record
+                    # positively contradicts stays where it is and the move stays owed.
+                    current = await adapter.object_identity(file.storage_uri)
+                    if await recorded_bytes_evidence(db, file, current) is False:
+                        raise ConflictError("This output changed since it was registered, so it was not moved.")
                     previous, destination, proven = await FileOrganizationService.publish_copy(
                         db, file, org_id=organization_id, source_uri=file.storage_uri, destination_uri=destination_uri
                     )

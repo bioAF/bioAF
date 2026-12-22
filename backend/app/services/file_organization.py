@@ -134,10 +134,6 @@ class FileOrganizationService:
                 previous = await adapter.object_identity(source_uri)
             except StorageObjectNotFound:
                 previous = None
-            if previous is not None and await recorded_bytes_evidence(session, file, previous) is False:
-                # The object at the File's name is provably not the bytes it was registered with: it is
-                # never published as the File's (the conflict stays for the caller to settle).
-                raise ConflictError("This file's stored copy changed since it was registered, so it was not moved.")
             for _attempt in range(2):
                 try:
                     observed = await adapter.inspect_object(destination_uri)

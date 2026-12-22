@@ -105,3 +105,5 @@
   record that proof, and reconcile an accepted deletion before saving or deleting again; key replacement
   uses the same proof.
 - Read, save and terminate an EC2 Work Node in the Region, account and installation its launch recorded.
+- Settle a Work Node launch only once every recorded request is settled: one VM with another request still
+  unanswered, a VM that is not the recorded answer, two VMs, or an undated GCE failure is unresolved.
