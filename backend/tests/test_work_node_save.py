@@ -895,3 +895,68 @@ def test_a_reboot_changes_every_files_identity():
     _, (first,) = work_node_stop.parse_inventory(out)
     _, (second,) = work_node_stop.parse_inventory(out.replace(b"boot-a", b"boot-b"))
     assert first.ident != second.ident
+
+
+@pytest.mark.asyncio
+async def test_a_restart_after_a_dedicated_timeout_relays_and_after_a_relay_copies_nothing(recovering):
+    """Review round 4: eligibility and a completed delivery are durable decisions across a restart."""
+    from unittest.mock import AsyncMock
+
+    _write(recovering.root, "a.txt", b"alpha")
+    inventory = await work_node_stop.run_node_command(
+        "10.0.0.5",
+        command=work_node_stop.inventory_command(str(recovering.root), sys.executable),
+        timeout=30,
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+    )
+    (_, (source,)) = work_node_stop.parse_inventory(inventory[1])
+    ops, log = _operations(recovering, usual_allowed=False)
+    ops.log = [
+        {"id": "op-0", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"},
+        # Interrupted right after its timeout was recorded: settled to a retired timeout on restart.
+        {"id": "op-1", "kind": "file", "path": "a.txt", "ident": source.ident, "prefix": "x/", "state": "timeout"},
+    ]
+    relayed = AsyncMock(return_value=None)
+    with (
+        patch.object(work_node_stop, "relay_file", relayed),
+        patch.object(work_node_stop, "_run_wrapped", AsyncMock(side_effect=AssertionError("copied directly again"))),
+    ):
+        await _recover(recovering, _Adapter(recovering), ops)
+    relayed.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_restart_after_a_completed_relay_proves_its_object_and_copies_nothing(recovering):
+    from unittest.mock import AsyncMock
+
+    _write(recovering.root, "a.txt", b"alpha")
+    status, out = await work_node_stop.run_node_command(
+        "10.0.0.5",
+        command=work_node_stop.inventory_command(str(recovering.root), sys.executable),
+        timeout=30,
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+    )
+    (_, (source,)) = work_node_stop.parse_inventory(out)
+    relay_prefix = recovering.store.build_uri("bioaf-working", "work-node-saves/7/op-2/")
+    await recovering.store.write_bytes(relay_prefix + "a.txt", b"alpha")
+    ops, _ = _operations(recovering, usual_allowed=False)
+    ops.log = [
+        {"id": "op-0", "kind": "dir", "prefix": PREFIX, "state": "retired", "cause": "timeout"},
+        {
+            "id": "op-2",
+            "kind": "relay",
+            "path": "a.txt",
+            "ident": source.ident,
+            "prefix": relay_prefix,
+            "state": "relayed",
+        },
+    ]
+    with (
+        patch.object(work_node_stop, "relay_file", AsyncMock(side_effect=AssertionError("relayed again"))),
+        patch.object(work_node_stop, "_run_wrapped", AsyncMock(side_effect=AssertionError("copied directly"))),
+    ):
+        result = await _recover(recovering, _Adapter(recovering), ops)
+    assert result.ok, result.detail
+    assert result.files[0].uri == relay_prefix + "a.txt"

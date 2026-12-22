@@ -1137,6 +1137,28 @@ def _relay_operation(operations: Operations, source: SourceFile) -> dict | None:
 _UNSETTLED_COPY_STATES = ("reserved", "started", "timeout", "unresolved", "failed")
 
 
+def _relayed_delivery(operations: Operations, source: SourceFile) -> str | None:
+    """The object a finished relay of exactly this source delivered (path and identity), or None."""
+    for op in reversed(operations.log):
+        if op.get("kind") == "relay" and op.get("path") == source.path:
+            if op.get("state") == "relayed" and op.get("ident") == source.ident:
+                return str(op["prefix"]) + source.path
+            return None
+    return None
+
+
+def _relay_eligible(operations: Operations, source: SourceFile) -> bool:
+    """Whether this exact source's own direct copy ran to its full timeout (it is relayed from then on)."""
+    return any(
+        op.get("kind") == "file"
+        and op.get("path") == source.path
+        and op.get("state") == "retired"
+        and op.get("cause") == "timeout"
+        and (op.get("ident") == source.ident or (op.get("relay") or {}).get("ident") == source.ident)
+        for op in operations.log
+    )
+
+
 async def _settle_operations(operations: Operations) -> None:
     """The one durable decision about earlier copies, made before anything new is sent: every directory or
     file copy left unsettled by an interruption is retired, with the cause its record proves (a recorded
@@ -1360,7 +1382,17 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         check = first.checks.get(source.path)
         if check is not None and check.get("uri"):
             continue  # a range proof in progress on a stored copy: resumed by the final check
+        delivered = _relayed_delivery(operations, source)
+        if delivered is not None:
+            # A relay of exactly this file finished before a restart: its object is proved, never copied again.
+            locations[source.path] = delivered
+            continue
         pending_relay = _relay_operation(operations, source)
+        if pending_relay is None and _relay_eligible(operations, source):
+            # This exact file's own copy already ran to its full timeout (recorded before any restart): it is
+            # relayed, never sent as a direct copy again.
+            pending_relay = await operations.reserve("relay", source.path)
+            pending_relay["ident"] = source.ident
         if pending_relay is not None:
             uri = await relay_file(
                 storage=storage,
@@ -1382,6 +1414,7 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
             failed += 1  # no copy is started that cannot finish in this attempt: the next one makes it
             continue
         op = await operations.reserve("file", source.path)
+        op["ident"] = source.ident  # the exact source this copy is of, for every later decision about it
         uri = op["prefix"] + source.path
         path = f"{root}/{source.path}"
         from app.platform.shell_args import shell_word
