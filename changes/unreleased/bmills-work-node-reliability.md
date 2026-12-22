@@ -34,5 +34,11 @@
   appears later is recorded for the operator instead of being started.
 - Show a newly launched Work Node as awaiting its first report until the node actually reports, instead of
   as reporting from the moment it was created.
+- Save a Work Node's `/outputs` file by file before deleting it: every regular file must be stored with the
+  same size and contents (large files in checked parts), links are never followed, and the VM is deleted
+  only after the provider confirms it is gone. A long save continues from its checked progress on the next
+  attempt; a copy that outlives its connection is recovered without trusting its destination.
+- Register a stopped node's outputs from what was proven saved, and keep registration and relocation owed
+  (retried in the background) if they fail, instead of finishing the Stop without them.
 - Keep a Work Node's reported SSH policy and launch record when they arrive while the node is still
   launching.

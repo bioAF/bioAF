@@ -1,0 +1,98 @@
+# Work Nodes: failures, recovery and charges
+
+For installation operators. Each case below gives what to look up, the evidence to expect, who retries,
+when to stop retrying, what stays and what may still be charged. Use sanitized identifiers in reports
+(session ID, operation ID, instance ID): never tokens, private keys, user data, signed URLs, datasets,
+raw logs or Terraform state.
+
+Related: [Work Node images](work-node-images.md),
+[verifying a Work Node's SSH host with bioAF down](work-node-host-verification.md).
+
+## Where the evidence is
+
+Everything bioAF knows about a node is on its `compute_sessions` row:
+
+- `provider_metadata.launch_journal`: every provider request of the launch (zone, subnet, idempotency
+  token, state `requested`/`created`/`refused`, refusal reason, times), the bound target, the readiness
+  deadline and the bounded discovery (`discovery.rounds`, `discovery.ended`).
+- `provider_metadata.allocation`: the native machine the launch requested.
+- `provider_metadata.stop`: the current Stop attempt, its copy operations (IDs, kinds, prefixes, states),
+  the verified per-file checks, the committed save inventory and any evidence gap.
+- `provider_metadata.file_work`: registration and relocation still owed after release.
+
+Read individual fields; never dump the row or the metadata document.
+
+## Launch did not finish
+
+| What the user sees | Evidence | Who acts |
+| --- | --- | --- |
+| `failed`, capacity ("No … capacity is available in any … zone") | every journal request `refused` with reason `capacity` | The user launches again later or picks another machine. Nothing to clean up. |
+| `failed`, quota, permission or configuration message | one request `refused` with that reason, no later request | Raise the quota, fix the installation's permissions or deployment. Nothing was created. |
+| `failed`, "launch could not be confirmed … may still incur charges" | a request still `requested` after the readiness window; `discovery` running or ended | Discovery reads the provider once a minute for an hour. If it ends without proof, look the request up yourself (below). |
+| `failed`, "does not match what was requested" | a bound instance whose type, GPU count or identity differs | Check the instance; it may be running and charged. |
+
+A failed launch frees the user's admission slot at once, but its keys stay until creation is ruled out
+or the VM is released, so the user's SSH key cannot be replaced meanwhile.
+
+**Looking up an unresolved request.** With the recorded target (`launch_journal.target`) and request:
+
+- AWS: `aws ec2 describe-instances --region <region> --filters Name=client-token,Values=<idempotency>`
+  (also `Name=tag:bioaf-session,Values=<session>`), including terminated instances.
+- GCP: `gcloud compute operations list --project <project> --zones <zone> --filter='targetLink~bioaf-worknode-<session> AND operationType=insert'`
+  and `gcloud compute instances describe bioaf-worknode-<session> --zone <zone>`.
+
+A VM found this way is not made available to the user. To release it, the owner (or an authorized manager)
+requests Stop through `POST /api/v1/work-nodes/sessions/<id>/stop`; bioAF saves and deletes it only after
+verifying its identity. If ownership, ID or image evidence conflicts, bioAF will not contact or delete it:
+prove ownership and exact identity yourself, preserve its outputs, obtain explicit authorization, then
+terminate it with your own cloud access. If the provider never gives a decisive answer, escalate to the
+provider; never clear the journal by hand. Withholding the access URL does not revoke access already
+installed on an unexpected image: treat that as a possible credential exposure.
+
+## Stop failed
+
+| Reason | Meaning | Retry |
+| --- | --- | --- |
+| `save_failed` | `/outputs` was not proven saved: a copy, a listing page, a checksum or the deadline failed. VM and disk kept. | bioAF retries in the background up to 3 failed attempts, then only Retry stop. Progress (checked files and ranges) is kept between attempts. |
+| `delete_unconfirmed` | Saved, but the provider has not confirmed the VM is gone. | Retry stop; a VM still running is saved again first. |
+| `state_unknown` | The VM or the launch could not be read, or the VM under the name is not this launch's. | Retry stop once the provider answers; for a conflicting VM see above. |
+
+Each attempt is bounded: up to 45 minutes to save and verify, 5 more to release. A long save renews its
+claim while it makes progress; a stalled one ends with `save_failed`. A successor that takes over an
+abandoned claim resumes the same attempt with its original deadlines. To tell progress from repeated
+timeouts, compare the count of checked files and ranges in `stop.checks` between attempts. When nothing
+progresses (files that keep changing, or an inventory too large for one attempt), coordinate with the
+owner to finish writing or to move completed outputs, then Retry stop. Save verification is never
+bypassed. Every kept node still counts toward the owner's limit and costs.
+
+**Copies that outlived their connection.** Each copy runs under a wrapper with an operation record on the
+node (`/home/bioaf-sync/.bioaf-ops/<operation>.json`) and a 300-second watchdog. After a timeout or a lost
+reply its destination is retired and later copies use fresh `work-node-saves/<session>/<operation>/`
+prefixes in the working bucket; a file whose own copy timed out is relayed through the backend (one relay
+at a time per backend process). These prefixes are not session outputs: after release, bioAF publishes the
+verified copies to `sessions/<id>/outputs/` in the results store and removes the prefix's objects by exact
+version. Charges: the extra objects until cleanup, the relay's transfer, and server-side copies.
+
+**VM removed outside bioAF before a proven save.** The Stop completes and records
+`stop.evidence_gap = vm_removed_before_save`; whatever was saved to storage is registered, nothing is
+invented. Tell the owner what may be missing.
+
+## File work after release
+
+`file_work.state` is `pending` or `cleanup` while registration, publication, relocation or cleanup is
+owed; the job retries it up to 10 times, then `exhausted` (with `last_error`). It never touches the VM
+again. A recovered copy with no results bucket, or a destination already holding different bytes, stays
+where it is: resolve the destination, then the next retry publishes it.
+
+## Upgrade and rollback
+
+- Readers ship before writers: version 1 launch journals, nodes with no Stop state and Stops interrupted
+  before the upgrade keep working; an interrupted Stop resumes on a fresh prefix. Nothing is rewritten,
+  rebuilt or rotated.
+- AWS: run the installer's IAM reconciliation (identity tags fixed at launch, no bulk tag deletion), then
+  refresh the compute deployment to publish every subnet as a placement candidate. Until then the one
+  existing subnet stays the only candidate; to roll placement back, deploy the earlier compute output.
+- Do not roll back to code older than this release while a node is `starting` with an unresolved request,
+  a Stop is running, or File work is owed: older code cannot read the version 2 journal or the Stop state
+  and could treat an unresolved launch as settled. Finish or settle those first. A rollback never deletes
+  images, discards keys or undoes security checks.
