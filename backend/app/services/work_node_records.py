@@ -37,9 +37,10 @@ async def merge_metadata(db: AsyncSession, *, node_id: int, org_id: int, key: st
     return bool(result.rowcount)
 
 
-async def claim_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_id: str, now, stale_before) -> bool:
+async def claim_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_id: str, now, stale_before):
     """Claim the row's owed File work for one pass (``file_work.pass``): only while it is owed and no other
-    pass holds a claim newer than ``stale_before``. In the caller's transaction (the caller commits)."""
+    pass holds a claim newer than ``stale_before``. Returns the File work document as stored at the claim (the
+    pass works from exactly that, never an earlier read), or None. In the caller's transaction."""
     result = await db.execute(
         text(
             "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, '{file_work,pass}', "
@@ -47,11 +48,24 @@ async def claim_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_i
             f"WHERE {_GUARD} AND provider_metadata #>> '{{file_work,state}}' IN ('pending', 'cleanup', 'late') "
             "AND (provider_metadata #> '{file_work,pass}' IS NULL "
             "OR provider_metadata #> '{file_work,pass}' = 'null'::jsonb "
-            "OR CAST(provider_metadata #>> '{file_work,pass,at}' AS timestamptz) < CAST(:stale AS timestamptz))"
+            "OR CAST(provider_metadata #>> '{file_work,pass,at}' AS timestamptz) < CAST(:stale AS timestamptz)) "
+            "RETURNING provider_metadata -> 'file_work'"
         ),
         {"pass": pass_id, "now": now.isoformat(), "stale": stale_before, "id": node_id, "org": org_id},
     )
-    return bool(result.rowcount)
+    row = result.first()
+    return dict(row[0]) if row is not None and row[0] else None
+
+
+async def holds_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_id: str) -> bool:
+    """Whether ``pass_id`` still holds the row's File work (read in the caller's transaction)."""
+    result = await db.execute(
+        text(
+            f"SELECT 1 FROM compute_sessions WHERE {_GUARD} AND provider_metadata #>> '{{file_work,pass,id}}' = :pass"
+        ),
+        {"pass": pass_id, "id": node_id, "org": org_id},
+    )
+    return result.first() is not None
 
 
 async def write_file_work(db: AsyncSession, *, node_id: int, org_id: int, pass_id: str, value: dict) -> bool:

@@ -1183,18 +1183,26 @@ class WorkNodeService:
         # guarded by its claim, so a displaced pass changes nothing.
         pass_id = pass_id or uuid.uuid4().hex
         now = datetime.now(timezone.utc)
-        if not await claim_file_work(
+        claimed_work = await claim_file_work(
             session,
             node_id=node.id,
             org_id=node.organization_id,
             pass_id=pass_id,
             now=now,
             stale_before=now - FILE_WORK_BUDGET,
-        ):
+        )
+        if claimed_work is None:
             await session.rollback()
             return False
         await session.commit()
-        work = {**work, "pass": {"id": pass_id, "at": now.isoformat()}}
+        work = claimed_work  # exactly what the claim saw (retries, phases), never the earlier read
+
+        async def require_pass() -> None:
+            """Before every effect (publication, registration, relocation): this pass still owns the work."""
+            from app.services.work_node_records import holds_file_work
+
+            if not await holds_file_work(session, node_id=node.id, org_id=node.organization_id, pass_id=pass_id):
+                raise _FileWorkPassLost()
 
         async def store(value: dict) -> None:
             if not await write_file_work(
@@ -1235,6 +1243,7 @@ class WorkNodeService:
             if staged:
                 results_bucket = (await _config_value("results_bucket_name")) or ""
                 if results_bucket:
+                    await require_pass()
                     published, refused = await SessionOutputService.publish_recovered(
                         session,
                         session_id=node.id,
@@ -1273,6 +1282,7 @@ class WorkNodeService:
                 untagged_allowed=_legacy_capture_trusted(node),
             )
             if entries:
+                await require_pass()
                 await SessionOutputService.register_outputs(
                     session,
                     session_id=node.id,
@@ -1290,10 +1300,13 @@ class WorkNodeService:
                     unsafe += changed
                     raise _OutputsChanged(f"{len(changed)} output(s) changed after verification")
                 # The registration is its own phase: committed before anything moves, so a failed move never
-                # takes back the Files (and their ownership) of copies already published.
+                # takes back the Files (and their ownership) of copies already published. Committed together
+                # with a guarded write of the work, so a pass that lost ownership registers nothing.
+                await store({**work, "registered": True})
                 await session.commit()
             results_bucket = (await PlatformConfigService.get(session, "results_bucket_name") or "").strip()
             if working_bucket and results_bucket and results_bucket != "null":
+                await require_pass()
                 try:
                     node.gcs_output_prefix = await SessionOutputService.move_outputs_to_results_bucket(
                         session,

@@ -630,3 +630,67 @@ async def test_a_timed_out_pass_never_erases_its_successors_claim(session, comp_
                 assert not await WorkNodeService.bounded_file_work(db, node.id, organization_id=node.organization_id)
         work = await _work(node.id)
         assert work["pass"] == successor and not work.get("attempts")
+
+
+async def _set_work(node_id: int, **fields):
+    import json
+
+    from app.database import async_session_factory
+
+    async with async_session_factory() as other:
+        for key, value in fields.items():
+            await other.execute(
+                text(
+                    "UPDATE compute_sessions SET provider_metadata = jsonb_set(provider_metadata, "
+                    "ARRAY['file_work', CAST(:k AS text)], CAST(:v AS jsonb)) WHERE id = :id"
+                ),
+                {"k": key, "v": json.dumps(value), "id": node_id},
+            )
+        await other.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_pass_works_from_the_file_work_as_its_claim_found_it(session, comp_bio_user, tmp_path):
+    """Review round 5: retries recorded between the first read and the claim are never lost."""
+    from app.services import work_node_records
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        saved = await _put(store, _recovery(store, node.id, "a.bin"), b"verified")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.bin", saved)]}}
+        await session.commit()
+        real = work_node_records.claim_file_work
+
+        async def retries_recorded_meanwhile(*a, **kw):
+            await _set_work(node.id, attempts=6)
+            return await real(*a, **kw)
+
+        with patch.object(work_node_records, "claim_file_work", side_effect=retries_recorded_meanwhile):
+            assert not await _settle(comp_bio_user, node.id)  # no results bucket: the staged copy waits
+        assert (await _work(node.id))["attempts"] == 7
+
+
+@pytest.mark.asyncio
+async def test_a_displaced_pass_registers_nothing(session, comp_bio_user, tmp_path):
+    from datetime import datetime, timezone
+
+    from app.services.session_output_service import SessionOutputService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        saved = await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt"), b"saved")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
+        await session.commit()
+        real = SessionOutputService.register_outputs
+        successor = {"id": "successor", "at": datetime.now(timezone.utc).isoformat()}
+
+        async def taken_over_then_register(*a, **kw):
+            await _set_work(node.id, **{"pass": successor})
+            return await real(*a, **kw)
+
+        with patch.object(SessionOutputService, "register_outputs", side_effect=taken_over_then_register):
+            assert not await _settle(comp_bio_user, node.id)
+        assert await _registered(node.id) == []
+        assert (await _work(node.id))["pass"] == successor
