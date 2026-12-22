@@ -1199,3 +1199,38 @@ async def test_a_binding_recorded_without_its_immutable_id_is_completed_from_set
         await work_node_lifecycle.advance_launches(adapter, async_session_factory)
     assert (await _fresh(node_id)).provider_instance_id == "77"
     assert len(started) == 1 and started[0]["binding"]["provider_instance_id"] == "77"
+
+
+@pytest.mark.asyncio
+async def test_a_partial_binding_that_cannot_be_completed_fails_at_its_readiness_window(session, comp_bio_user):
+    """Review round 4: never `starting` forever; the same window and outcome as an unresolved launch."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import LaunchOutcome
+    from app.services import work_node_lifecycle
+
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    node_id = await _starting_row(
+        session,
+        comp_bio_user,
+        {
+            "version": 2,
+            "requests": [{"key": "us-central1-b", "state": "created", "zone": "us-central1-b", "sent_at": old}],
+            "runner": {"process": "gone"},
+            "reserved_at": old,
+        },
+    )
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET gce_instance_name = 'bioaf-worknode-x', gce_zone = 'us-central1-b' WHERE id = :id"
+        ),
+        {"id": node_id},
+    )
+    await session.commit()
+    adapter = MagicMock()
+    adapter.settle_launch = AsyncMock(return_value=LaunchOutcome("unknown"))
+    with patch.object(work_node_lifecycle, "runner_may_still_run", return_value=False):
+        await work_node_lifecycle.advance_launches(adapter, async_session_factory)
+    row = await _fresh(node_id)
+    assert (row.status, row.failure_reason) == ("failed", "unknown")

@@ -527,6 +527,20 @@ async def _resume_readiness(adapter, session_factory, node, journal) -> None:
     if not node.provider_instance_id:
         # Bound by name only (the ID could not be read after the insert): completed from settlement first.
         if not await complete_partial_binding(adapter, session_factory, node):
+            # Through the same readiness window as every launch: past it, the launch fails as unresolved (its
+            # keys and evidence kept, possible charges said) instead of waiting forever.
+            deadline = readiness_deadline_of(journal) or readiness_deadline_from(
+                _request_start(journal, node.created_at) or node.created_at or _now()
+            )
+            if _now() >= deadline:
+                await _fail(
+                    session_factory,
+                    node.id,
+                    node.organization_id,
+                    node.launch_attempt_id,
+                    FAILURE_REASON_UNKNOWN,
+                    UNRESOLVED_MESSAGE,
+                )
             return
         refreshed = await recorded_binding(session_factory, node.id, node.organization_id)
         if refreshed is None or not refreshed.get("provider_instance_id"):
@@ -656,6 +670,11 @@ async def complete_partial_binding(adapter, session_factory, node) -> bool:
     if instance is None or instance.name != node.gce_instance_name or not instance.provider_instance_id:
         return False
     if instance.launch_attempt_id not in (None, node.launch_attempt_id):
+        return False
+    # Every fact the settlement reports must agree with what the row recorded: session and zone too.
+    if instance.session_id not in (None, str(node.id)):
+        return False
+    if node.gce_zone and instance.zone and instance.zone != node.gce_zone:
         return False
     return await records.complete_binding(
         session_factory,
