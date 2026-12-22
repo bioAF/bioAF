@@ -7244,6 +7244,16 @@
    "evidence": [],
    "route": "none"
   },
+  "test_work_node_catalog.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_work_node_ec2.py": {
    "category": "no_database",
    "evidence": [],
@@ -7264,6 +7274,23 @@
    "evidence": [],
    "route": "none"
   },
+  "test_work_node_launch_inputs.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
+  "test_work_node_lifecycle.py": {
+   "category": "real_commit",
+   "evidence": [
+    "fixture:client",
+    "fixture:db_engine",
+    "fixture:session",
+    "async_session_factory",
+    "create_task",
+    "http requests use their own sessions"
+   ],
+   "route": "committed_reset_candidate"
+  },
   "test_work_node_login_key.py": {
    "category": "real_commit",
    "evidence": [
@@ -7273,6 +7300,11 @@
     "http requests use their own sessions"
    ],
    "route": "committed_reset_candidate"
+  },
+  "test_work_node_placement.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
   },
   "test_work_node_readiness.py": {
    "category": "single_connection",

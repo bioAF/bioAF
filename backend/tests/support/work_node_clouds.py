@@ -1,0 +1,365 @@
+"""Cloud boundary doubles for the Work Node adapters (EC2 and GCE).
+
+The real adapters run against these in place of boto3's EC2 client and google-cloud-compute's
+clients, so a test exercises the adapter's own request building, journalling, settlement and
+deletion. The doubles model what makes Work Nodes hard: a request can be refused, lost after the
+provider acted, or still running; listings lag creation; pages can fail; a name can be reused.
+
+Every call is recorded in ``calls`` as ``(operation, kwargs)``.
+"""
+
+from __future__ import annotations
+
+import itertools
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+
+# -- EC2 ----------------------------------------------------------------------------------------
+
+
+def client_error(code: str, status: int, operation: str = "RunInstances"):
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {"Error": {"Code": code, "Message": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, operation
+    )
+
+
+@dataclass
+class FakeEc2:
+    """An EC2 client double: RunInstances, DescribeInstances (with lag), TerminateInstances,
+    DescribeImages and DescribeInstanceTypeOfferings.
+
+    ``run_behaviors`` is consumed one entry per RunInstances call: ``"create"`` (default), a
+    ``ClientError`` to raise with no instance made, or ``("lost", exc)`` to make the instance and
+    then raise ``exc`` as if the reply was lost.
+
+    ``hidden`` holds instance ids DescribeInstances does not list yet (eventual consistency);
+    ``describe_failures`` is a count of DescribeInstances calls that raise before succeeding.
+    """
+
+    subnets: dict[str, str] = field(default_factory=lambda: {"subnet-a": "us-west-1a", "subnet-b": "us-west-1c"})
+    images: list[dict] = field(default_factory=list)
+    run_behaviors: list[Any] = field(default_factory=list)
+    hidden: set[str] = field(default_factory=set)
+    describe_failures: int = 0
+    offerings: dict[str, set[str]] | None = None
+    instances: dict[str, dict] = field(default_factory=dict)
+    calls: list[tuple[str, dict]] = field(default_factory=list)
+    _ids: Any = field(default_factory=lambda: itertools.count(1))
+    terminate_error: Exception | None = None
+    # Termination is reported in this many DescribeInstances reads after TerminateInstances.
+    terminate_after_reads: int = 0
+    owner_id: str = "111122223333"
+
+    def run_instances(self, **kwargs):
+        self.calls.append(("run_instances", kwargs))
+        behavior = self.run_behaviors.pop(0) if self.run_behaviors else "create"
+        if isinstance(behavior, Exception):
+            raise behavior
+        token = kwargs.get("ClientToken")
+        subnet = kwargs["NetworkInterfaces"][0]["SubnetId"]
+        for inst in self.instances.values():
+            if token and inst["_token"] == token and inst["_subnet"] == subnet:
+                return {"Instances": [self._public(inst)], "OwnerId": self.owner_id}
+        inst = self._make(kwargs, token, subnet)
+        if isinstance(behavior, tuple) and behavior[0] == "lost":
+            raise behavior[1]
+        return {"Instances": [self._public(inst)], "OwnerId": self.owner_id}
+
+    def _make(self, kwargs: dict, token: str | None, subnet: str) -> dict:
+        iid = f"i-{next(self._ids):017x}"
+        tags = []
+        for spec in kwargs.get("TagSpecifications", []):
+            if spec["ResourceType"] == "instance":
+                tags = list(spec["Tags"])
+        inst = {
+            "InstanceId": iid,
+            "InstanceType": kwargs.get("InstanceType"),
+            "ImageId": kwargs.get("ImageId"),
+            "State": {"Name": "pending"},
+            "Placement": {"AvailabilityZone": self.subnets.get(subnet, "")},
+            "SubnetId": subnet,
+            "Tags": tags,
+            "ClientToken": token or "",
+            "PublicIpAddress": None,
+            "PrivateIpAddress": f"10.0.0.{len(self.instances) + 10}",
+            "_token": token,
+            "_subnet": subnet,
+            "_user_data": kwargs.get("UserData"),
+            "_terminate_reads": None,
+        }
+        self.instances[iid] = inst
+        return inst
+
+    @staticmethod
+    def _public(inst: dict) -> dict:
+        return {k: v for k, v in inst.items() if not k.startswith("_")}
+
+    def boot(self, instance_id: str, ip: str = "34.0.0.9") -> None:
+        """Move an instance to running with a public address."""
+        inst = self.instances[instance_id]
+        inst["State"] = {"Name": "running"}
+        inst["PublicIpAddress"] = ip
+
+    def describe_instances(self, InstanceIds=None, Filters=None, **kwargs):
+        self.calls.append(("describe_instances", {"InstanceIds": InstanceIds, "Filters": Filters}))
+        if self.describe_failures:
+            self.describe_failures -= 1
+            raise client_error("RequestLimitExceeded", 503, "DescribeInstances")
+        found = []
+        for inst in self.instances.values():
+            self._advance_termination(inst)
+            if inst["InstanceId"] in self.hidden:
+                continue
+            if InstanceIds and inst["InstanceId"] not in InstanceIds:
+                continue
+            if Filters and not all(self._matches(inst, f) for f in Filters):
+                continue
+            found.append(self._public(inst))
+        if InstanceIds and not found:
+            raise client_error("InvalidInstanceID.NotFound", 400, "DescribeInstances")
+        return {"Reservations": [{"Instances": [i]} for i in found]}
+
+    @staticmethod
+    def _matches(inst: dict, flt: dict) -> bool:
+        name, values = flt["Name"], flt["Values"]
+        tags = {t["Key"]: t["Value"] for t in inst["Tags"]}
+        if name.startswith("tag:"):
+            return tags.get(name[4:]) in values
+        if name == "client-token":
+            return inst["ClientToken"] in values
+        if name == "instance-state-name":
+            return inst["State"]["Name"] in values
+        return True
+
+    def _advance_termination(self, inst: dict) -> None:
+        reads = inst["_terminate_reads"]
+        if reads is None:
+            return
+        if reads <= 0:
+            inst["State"] = {"Name": "terminated"}
+        else:
+            inst["_terminate_reads"] = reads - 1
+
+    def terminate_instances(self, InstanceIds):
+        self.calls.append(("terminate_instances", {"InstanceIds": InstanceIds}))
+        if self.terminate_error:
+            raise self.terminate_error
+        for iid in InstanceIds:
+            inst = self.instances.get(iid)
+            if inst:
+                inst["State"] = {"Name": "shutting-down"}
+                inst["_terminate_reads"] = self.terminate_after_reads
+        return {}
+
+    def describe_images(self, Owners=None, Filters=None, ImageIds=None, **kwargs):
+        self.calls.append(("describe_images", {"Owners": Owners, "Filters": Filters, "ImageIds": ImageIds}))
+        images = list(self.images)
+        if ImageIds:
+            images = [i for i in images if i["ImageId"] in ImageIds]
+        for flt in Filters or []:
+            if flt["Name"] == "name":
+                images = [i for i in images if i.get("Name") in flt["Values"]]
+            elif flt["Name"] == "state":
+                images = [i for i in images if i.get("State", "available") in flt["Values"]]
+        return {"Images": images}
+
+    def describe_instance_type_offerings(self, LocationType=None, Filters=None, **kwargs):
+        self.calls.append(("describe_instance_type_offerings", {"LocationType": LocationType, "Filters": Filters}))
+        types = next((f["Values"] for f in Filters or [] if f["Name"] == "instance-type"), [])
+        rows = []
+        for zone in set(self.subnets.values()):
+            for t in types:
+                if self.offerings is None or zone in self.offerings.get(t, set()):
+                    rows.append({"InstanceType": t, "LocationType": "availability-zone", "Location": zone})
+        return {"InstanceTypeOfferings": rows}
+
+    def get_paginator(self, name: str):
+        fake = self
+
+        class _Paginator:
+            def paginate(self, **kwargs):
+                return iter([getattr(fake, name)(**kwargs)])
+
+        return _Paginator()
+
+    def requests(self) -> list[dict]:
+        return [kw for op, kw in self.calls if op == "run_instances"]
+
+
+# -- GCE ----------------------------------------------------------------------------------------
+
+
+class FakeGceOperation:
+    """A zonal insert operation: ``result()`` waits for it, ``done()`` and the error fields read it."""
+
+    def __init__(self, gce: "FakeGce", zone: str, name: str, outcome: str):
+        self._gce, self.zone, self.name, self.outcome = gce, zone, name, outcome
+        self.error_code = "ZONE_RESOURCE_POOL_EXHAUSTED" if outcome == "stockout" else None
+        self.error_message = "does not have enough resources" if outcome == "stockout" else None
+
+    def done(self) -> bool:
+        return self.outcome != "running"
+
+    def result(self, timeout=None):
+        from google.api_core.exceptions import DeadlineExceeded
+
+        if self.outcome == "stockout":
+            raise Exception("operation failed: ZONE_RESOURCE_POOL_EXHAUSTED: does not have enough resources")
+        if self.outcome == "running":
+            raise DeadlineExceeded("operation still running")
+        return None
+
+
+@dataclass
+class FakeGce:
+    """The compute_v1 Instances and ZoneOperations clients in one double.
+
+    ``zone_behaviors`` maps a zone to its insert behavior: ``"ok"`` (default), ``"stockout"`` (the
+    operation finishes with a stockout error, no VM), ``"running"`` (accepted, never finishes while
+    the adapter waits; a VM appears when ``finish`` is called), or an Exception raised by ``insert``
+    itself, optionally as ``("made", exc)`` when the VM is created anyway.
+    """
+
+    project: str = "proj"
+    zone_behaviors: dict[str, Any] = field(default_factory=dict)
+    instances: dict[tuple[str, str], Any] = field(default_factory=dict)
+    operations: list[dict] = field(default_factory=list)
+    calls: list[tuple[str, dict]] = field(default_factory=list)
+    get_failures: int = 0
+    _ids: Any = field(default_factory=lambda: itertools.count(4242))
+    pending: dict[tuple[str, str], Any] = field(default_factory=dict)
+    delete_error: Exception | None = None
+
+    # InstancesClient
+    def insert(self, project, zone, instance_resource):
+        self.calls.append(("insert", {"project": project, "zone": zone, "instance": instance_resource}))
+        behavior = self.zone_behaviors.get(zone, "ok")
+        name = instance_resource.name
+        if isinstance(behavior, tuple) and behavior[0] == "made":
+            self._make(zone, instance_resource)
+            self.operations.append({"zone": zone, "name": name, "status": "DONE", "error": None})
+            raise behavior[1]
+        if isinstance(behavior, Exception):
+            raise behavior
+        op_row = {"zone": zone, "name": name, "status": "DONE", "error": None}
+        if behavior == "stockout":
+            op_row["error"] = "ZONE_RESOURCE_POOL_EXHAUSTED"
+        elif behavior == "running":
+            op_row["status"] = "RUNNING"
+            self.pending[(zone, name)] = instance_resource
+        else:
+            self._make(zone, instance_resource)
+        self.operations.append(op_row)
+        return FakeGceOperation(self, zone, name, behavior)
+
+    def finish(self, zone: str, name: str) -> None:
+        """A running insert completes and its VM appears."""
+        resource = self.pending.pop((zone, name))
+        self._make(zone, resource)
+        for op in self.operations:
+            if op["zone"] == zone and op["name"] == name and op["status"] == "RUNNING":
+                op["status"] = "DONE"
+
+    def _make(self, zone: str, resource) -> None:
+        from google.cloud import compute_v1
+
+        inst = compute_v1.Instance()
+        inst.name = resource.name
+        inst.id = next(self._ids)
+        inst.status = "PROVISIONING"
+        inst.zone = f"https://www.googleapis.com/compute/v1/projects/{self.project}/zones/{zone}"
+        inst.labels = dict(resource.labels)
+        inst.machine_type = resource.machine_type
+        inst.guest_accelerators = list(resource.guest_accelerators)
+        inst.disks = list(resource.disks)
+        iface = compute_v1.NetworkInterface()
+        iface.network_i_p = "10.128.0.5"
+        iface.access_configs = [compute_v1.AccessConfig()]
+        inst.network_interfaces = [iface]
+        inst.metadata = resource.metadata
+        self.instances[(zone, resource.name)] = inst
+
+    def boot(self, zone: str, name: str, ip: str = "34.1.2.3") -> None:
+        inst = self.instances[(zone, name)]
+        inst.status = "RUNNING"
+        inst.network_interfaces[0].access_configs[0].nat_i_p = ip
+
+    def get(self, project, zone, instance):
+        from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+        self.calls.append(("get", {"project": project, "zone": zone, "instance": instance}))
+        if self.get_failures:
+            self.get_failures -= 1
+            raise ServiceUnavailable("try later")
+        found = self.instances.get((zone, instance))
+        if found is None:
+            raise NotFound(f"{instance} not found")
+        return found
+
+    def delete(self, project, zone, instance):
+        self.calls.append(("delete", {"project": project, "zone": zone, "instance": instance}))
+        if self.delete_error:
+            raise self.delete_error
+        self.instances.pop((zone, instance), None)
+        op = FakeGceOperation(self, zone, instance, "ok")
+        return op
+
+    def aggregated_list(self, request):
+        self.calls.append(("aggregated_list", {"request": request}))
+
+        class _Scoped:
+            def __init__(self, instances):
+                self.instances = instances
+
+        by_zone: dict[str, list] = {}
+        for (zone, _name), inst in self.instances.items():
+            by_zone.setdefault(f"zones/{zone}", []).append(inst)
+        return iter([(z, _Scoped(v)) for z, v in by_zone.items()])
+
+    def list(self, request):
+        """ZoneOperationsClient.list: operations matching the filter's targetLink."""
+        self.calls.append(("list_operations", {"request": request}))
+        rows = []
+        for op in self.operations:
+            if op["zone"] != request.zone:
+                continue
+            if f"/instances/{op['name']}" not in (request.filter or ""):
+                continue
+            row = _OpRow(op)
+            rows.append(row)
+        return iter(rows)
+
+    def inserts(self) -> list[dict]:
+        return [kw for op, kw in self.calls if op == "insert"]
+
+
+class _OpRow:
+    def __init__(self, op: dict):
+        self.status = op["status"]
+        self.error = _OpError(op["error"]) if op["error"] else None
+        self.target_id = 0
+
+
+class _OpError:
+    def __init__(self, code: str):
+        self.errors = [type("E", (), {"code": code, "message": code})()]
+
+    def __bool__(self) -> bool:
+        return True
+
+
+def patch_gce(gce: FakeGce, provider) -> list:
+    """Context managers that route the GCE adapter's clients and credentials to ``gce``."""
+    from unittest.mock import MagicMock, patch
+
+    return [
+        patch("google.cloud.compute_v1.InstancesClient", return_value=gce),
+        patch("google.cloud.compute_v1.ZoneOperationsClient", return_value=gce),
+        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
+    ]
+
+
+Behavior = Callable[..., Any]
