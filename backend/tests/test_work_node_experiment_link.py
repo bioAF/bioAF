@@ -227,19 +227,21 @@ async def test_stop_keeps_the_experiment_and_saved_outputs_carry_it(
     await session.commit()
     node_id, experiment_id, project_id = node.id, project_experiment.id, seed_project.id
 
+    from tests.support.work_node_clouds import seed_working_bucket, stop_double
+
+    await seed_working_bucket(session)
     adapter = adapter_double()
-    adapter.terminate_vm = AsyncMock(
-        return_value=TerminationResult(
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        patch.object(event_bus, "emit", AsyncMock()),
+        stop_double(adapter),
+    ):
+        adapter.stop_result = TerminationResult(
             output_files=[
                 StoredObject(filename="counts.csv", storage_uri="gs://w/sessions/1/outputs/counts.csv", size_bytes=3)
             ],
             output_prefix="gs://w/sessions/1/outputs/",
         )
-    )
-    with (
-        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
-        patch.object(event_bus, "emit", AsyncMock()),
-    ):
         response = await client.post(f"/api/v1/work-nodes/sessions/{node.id}/stop", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
     body = response.json()

@@ -234,3 +234,38 @@ async def transition(
         )
         await db.commit()
         return bool(result.rowcount)
+
+
+# -- Stop claim (step 11, stage 6) ----------------------------------------------------------------------
+#
+# ``stop_claimed_at`` is the claim's generation: the claimant knows the exact value it wrote, renews it only
+# while it still holds it, and every Stop write compares it, so a displaced or expired worker changes nothing.
+
+
+async def renew_stop_claim(session_factory, *, node_id: int, org_id: int, held, now) -> object | None:
+    """Move the claim's timestamp forward if ``held`` is still the claim; the new value, or None when lost."""
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE compute_sessions SET stop_claimed_at = :now "
+                f"WHERE {_GUARD} AND status = 'stopping' AND stop_claimed_at = :held"
+            ),
+            {"now": now, "held": held, "id": node_id, "org": org_id},
+        )
+        await db.commit()
+        return now if result.rowcount else None
+
+
+async def write_stop_state(session_factory, *, node_id: int, org_id: int, held, state: dict) -> bool:
+    """Store the Stop's durable state (``provider_metadata["stop"]``) while ``held`` is still the claim."""
+    async with session_factory() as db:
+        result = await db.execute(
+            text(
+                "UPDATE compute_sessions SET provider_metadata = "
+                "COALESCE(provider_metadata, '{}'::jsonb) || jsonb_build_object('stop', CAST(:doc AS jsonb)) "
+                f"WHERE {_GUARD} AND status = 'stopping' AND stop_claimed_at = :held"
+            ),
+            {"doc": json.dumps(state), "held": held, "id": node_id, "org": org_id},
+        )
+        await db.commit()
+        return bool(result.rowcount)

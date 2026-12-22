@@ -61,12 +61,9 @@ def run(args, *, ec2=None, trail=None, instances=None, operations=None, binding=
 
     if args.provider == "ec2":
         if ec2 is None or trail is None:
-            import boto3
+            from app.adapters.work_nodes.host_verification import clients
 
-            ec2, trail = (
-                boto3.client("ec2", region_name=args.region),
-                boto3.client("cloudtrail", region_name=args.region),
-            )
+            ec2, trail = clients("ec2", args.region)
         return verify_ec2(
             ec2,
             trail,
@@ -77,9 +74,9 @@ def run(args, *, ec2=None, trail=None, instances=None, operations=None, binding=
             user_id=args.owner,
         )
     if instances is None or operations is None:
-        from google.cloud import compute_v1
+        from app.adapters.work_nodes.host_verification import clients
 
-        instances, operations = compute_v1.InstancesClient(), compute_v1.ZoneOperationsClient()
+        instances, operations = clients("gce")
     return verify_gce(
         instances,
         operations,

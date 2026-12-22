@@ -227,10 +227,12 @@ async def save_and_verify(
     prefix_uri: str,
     previous: dict | None = None,
     progress: Progress | None = None,
-    root: str = OUTPUTS,
-    python: str = NODE_PYTHON,
+    root: str | None = None,
+    python: str | None = None,
 ) -> SaveResult:
     """Sync ``root`` to ``prefix_uri`` and prove every regular file arrived intact (see module docstring)."""
+    root = root or OUTPUTS
+    python = python or NODE_PYTHON
     progress = progress or Progress()
     keys = {"sync_private_key": sync_private_key, "host_public_key": host_public_key}
     previous = previous or {}
@@ -350,3 +352,129 @@ __all__ = [
     "save_and_verify",
     "verified_checks",
 ]
+
+
+# -- Release -------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StopResult:
+    """``stop_failure`` None: the VM is confirmed gone; ``files`` is the committed inventory to register."""
+
+    stop_failure: str | None
+    files: tuple[SavedFile, ...] = ()
+    prefix: str = ""
+    evidence_gap: str | None = None
+
+
+@dataclass
+class StopClaim:
+    """The claim a Stop holds (its ``stop_claimed_at``), renewed on progress, and the attempt's deadlines."""
+
+    session_factory: object
+    node_id: int
+    org_id: int
+    held: datetime
+    started_at: datetime = field(default_factory=_now)
+
+    async def renew(self) -> bool:
+        from app.services import work_node_records as records
+
+        new = await records.renew_stop_claim(
+            self.session_factory, node_id=self.node_id, org_id=self.org_id, held=self.held, now=_now()
+        )
+        if new is None:
+            return False
+        self.held = new  # type: ignore[assignment]
+        return True
+
+    async def store(self, state: dict) -> None:
+        from app.services import work_node_records as records
+
+        if not await records.write_stop_state(
+            self.session_factory, node_id=self.node_id, org_id=self.org_id, held=self.held, state=state
+        ):
+            raise ClaimLost()
+
+
+def _address(observation, sync_route: str | None) -> str | None:
+    return observation.internal_address if sync_route == "private-v1" else observation.external_address
+
+
+async def _confirm_gone(adapter, binding: dict) -> bool:
+    import asyncio
+
+    for _ in range(DELETE_POLLS):
+        observation = await adapter.observe_instance(binding)
+        if observation.state in ("absent", "terminated"):
+            return True
+        await asyncio.sleep(DELETE_POLL_INTERVAL)
+    return False
+
+
+async def release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
+    """Save then delete the node's bound VM and confirm it is gone (see module docstring)."""
+    from app.platform.work_node_inventory import binding_of
+
+    state = dict((node.provider_metadata or {}).get("stop") or {})
+    prefix = storage.build_uri(working_bucket, f"sessions/{node.id}/outputs/") if working_bucket else ""
+    binding = binding_of(node)
+    if getattr(adapter, "is_local", False) is True:
+        return StopResult(None, prefix=prefix)  # simulated nodes have no VM and nothing to save
+    observation = await adapter.observe_instance(binding)
+    if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
+        return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
+    committed = state.get("save") if (state.get("save") or {}).get("vm") == node.provider_instance_id else None
+    if observation.state in ("absent", "terminated"):
+        if committed:
+            return StopResult(None, files=_files(committed), prefix=prefix)
+        # Removed outside bioAF before a proven save: nothing is invented and nothing waits for it.
+        logger.warning("Work node %s was removed before its outputs were proven saved", node.id)
+        await claim.store({**state, "evidence_gap": "vm_removed_before_save", "evidence_gap_at": _now().isoformat()})
+        return StopResult(None, prefix=prefix, evidence_gap="vm_removed_before_save")
+    if observation.state == "stopping":
+        return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
+    if observation.state != "running":
+        return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
+    # The VM is running: the scientist may have kept working, so any earlier save is saved again.
+    address = _address(observation, node.sync_route)
+    if not (working_bucket and address and node.sync_private_key and node.host_public_key):
+        return StopResult(STOP_SAVE_FAILED, prefix=prefix)
+    progress = Progress(renew=claim.renew, save_deadline=claim.started_at + SAVE_BUDGET)
+    result = await save_and_verify(
+        sync_command=adapter.output_sync_command(prefix),
+        address=address,
+        sync_private_key=node.sync_private_key,
+        host_public_key=node.host_public_key,
+        storage=storage,
+        prefix_uri=prefix,
+        previous=state.get("checks") or {},
+        progress=progress,
+    )
+    if not result.ok:
+        logger.warning("Work node %s: save not proven (%s); keeping the VM", node.id, result.detail)
+        return StopResult(STOP_SAVE_FAILED, prefix=prefix)
+    save = {
+        "vm": node.provider_instance_id or node.gce_instance_name,
+        "prefix": prefix,
+        "count": len(result.files),
+        "bytes": result.total_bytes,
+        "present": result.present,
+        "files": [f.to_dict() for f in result.files],
+        "at": _now().isoformat(),
+    }
+    state = {**state, "save": save, "checks": verified_checks(result), "delete": "requested"}
+    await claim.store(state)  # committed before deletion is authorized
+    if not await claim.renew():
+        raise ClaimLost()
+    again = await adapter.observe_instance(binding)
+    if not again.identity_matches or again.state not in ("running", "stopping"):
+        return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
+    await adapter.delete_instance(binding)
+    if not await _confirm_gone(adapter, binding):
+        return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
+    return StopResult(None, files=result.files, prefix=prefix)
+
+
+def _files(save: dict) -> tuple[SavedFile, ...]:
+    return tuple(SavedFile(**f) for f in save.get("files") or [])

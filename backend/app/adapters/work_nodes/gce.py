@@ -22,9 +22,6 @@ from app.adapters.models import (
     to_service_state,
 )
 from app.adapters.work_nodes.node_ssh import (
-    STOP_DELETE_UNCONFIRMED,
-    STOP_SAVE_FAILED,
-    STOP_STATE_UNKNOWN,
     REPORT_MISMATCH,
     REPORT_REPORTED,
     REPORT_UNAVAILABLE,
@@ -32,8 +29,6 @@ from app.adapters.work_nodes.node_ssh import (
     NodeSyncError,
     read_node_report,
     report_error_outcome,
-    run_sync_command,
-    sync_outputs_command,
 )
 from app.exceptions import ValidationError
 from app.adapters.storage.gcs import gcs_cli_source, gcs_fetch_command
@@ -224,12 +219,11 @@ class GceVmInstance(VmInstance):
         return await provision_first_candidate(self, vm_spec)
 
     async def delete(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
-        d = (
-            self._local_terminate_vm(instance_name)
-            if self.is_local
-            else await self._gce_terminate_vm(instance_name, zone, **kwargs)
-        )
-        return _termination_result_from_dict(d)
+        """The VmInstance primitive: request deletion (no save; the Work Node Stop owner saves first)."""
+        if self.is_local:
+            return _termination_result_from_dict(self._local_terminate_vm(instance_name))
+        accepted = await self.delete_instance({"instance_name": instance_name, "zone": zone, **kwargs})
+        return TerminationResult(status=to_service_state("stopping" if accepted else "unknown"))
 
     async def inspect(self, instance_name: str, zone: str) -> VmStatus:
         d = (
@@ -533,110 +527,6 @@ class GceVmInstance(VmInstance):
             return classify_gce_vm_failure(f"VM entered {last_terminal_status} status")
         return (FAILURE_REASON_UNKNOWN, "VM did not start within 5 minutes.")
 
-    async def _gce_terminate_vm(
-        self,
-        instance_name: str,
-        zone: str,
-        *,
-        gcp_project_id: str = "",
-        session_id: int = 0,
-        working_bucket: str = "",
-        sync_private_key: str | None = None,
-        host_public_key: str | None = None,
-        provider_instance_id: str | None = None,
-        launch_attempt_id: str | None = None,
-        sync_route: str | None = None,
-        **kwargs,
-    ) -> dict:
-        """Save the node's outputs over verified SSH, then delete the VM and confirm it is gone.
-
-        The VM is deleted only after every required transfer succeeded. Unknown state, a
-        different instance under the recorded name, missing credentials/bucket/address, an
-        untrusted server or a failed transfer keep the VM and its disks and report why.
-        """
-        from google.cloud import compute_v1
-
-        await self.load_gcp_config()
-        cfg = self._gcp_config or {}
-        project = gcp_project_id or cfg.get("gcp_project_id", "")
-        gcs_output_prefix = f"gs://{working_bucket}/sessions/{session_id}/outputs/" if working_bucket else ""
-
-        def kept(reason: str, state: str = "unknown") -> dict:
-            logger.warning("Kept work node VM %s (session %s): %s", instance_name, session_id, reason)
-            return {
-                "instance_name": instance_name,
-                "status": state,
-                "output_files": [],
-                "gcs_output_prefix": gcs_output_prefix,
-                "stop_failure": reason,
-            }
-
-        credentials = self._get_gcp_credentials()
-        instances_client = compute_v1.InstancesClient(credentials=credentials)
-        instance = self._get_instance(instances_client, project, zone, instance_name)
-        if instance is _UNKNOWN:
-            return kept(STOP_STATE_UNKNOWN)
-        if instance is not None:
-            labels = dict(instance.labels or {})
-            if provider_instance_id and str(instance.id) != str(provider_instance_id):
-                return kept(STOP_STATE_UNKNOWN)
-            if session_id and labels.get("bioaf-session") != str(session_id):
-                return kept(STOP_STATE_UNKNOWN)
-            if launch_attempt_id and labels.get("bioaf-launch") != launch_attempt_id:
-                return kept(STOP_STATE_UNKNOWN)
-            if instance.status != "RUNNING":
-                return kept(STOP_STATE_UNKNOWN)
-            if session_id:
-                # Private-route nodes are saved over the internal network (plan 03B); earlier
-                # generations keep the public route they were launched with.
-                address = _internal_ip(instance) if sync_route == "private-v1" else _external_ip(instance)
-                if not (working_bucket and address and sync_private_key and host_public_key):
-                    return kept(STOP_SAVE_FAILED, "running")
-                command = sync_outputs_command(f"gsutil -m rsync -r /outputs {gcs_output_prefix}")
-                try:
-                    status = await run_sync_command(
-                        address,
-                        sync_private_key=sync_private_key,
-                        host_public_key=host_public_key,
-                        command=command,
-                    )
-                except NodeSyncError as exc:
-                    logger.warning("Output sync for VM %s failed: %s", instance_name, exc)
-                    return kept(STOP_SAVE_FAILED, "running")
-                if status != 0:
-                    logger.warning("Output sync for VM %s exited %s", instance_name, status)
-                    return kept(STOP_SAVE_FAILED, "running")
-                logger.info("Output sync complete for VM %s", instance_name)
-
-            if not await self._delete_and_confirm(instances_client, project, zone, instance_name):
-                return kept(STOP_DELETE_UNCONFIRMED, "running")
-
-        output_files: list[dict] = []
-        if working_bucket and session_id:
-            try:
-                from google.cloud import storage
-
-                storage_client = storage.Client(project=project, credentials=credentials)
-                bucket = storage_client.bucket(working_bucket)
-                for blob in bucket.list_blobs(prefix=f"sessions/{session_id}/"):
-                    output_files.append(
-                        {
-                            "gcs_uri": f"gs://{working_bucket}/{blob.name}",
-                            "size_bytes": blob.size or 0,
-                            "filename": blob.name.split("/")[-1],
-                        }
-                    )
-            except Exception as e:
-                logger.warning("Failed to list output files for session %s: %s", session_id, e)
-
-        return {
-            "instance_name": instance_name,
-            "status": "stopped",
-            "stopped_at": datetime.now(timezone.utc).isoformat(),
-            "output_files": output_files,
-            "gcs_output_prefix": gcs_output_prefix,
-        }
-
     async def report_vm(
         self,
         instance_name: str,
@@ -748,6 +638,32 @@ class GceVmInstance(VmInstance):
             gpu_count=sum(int(getattr(a, "accelerator_count", 0) or 0) for a in accelerators),
         )
 
+    def output_sync_command(self, prefix_uri: str) -> str:
+        """The node-side copy of /outputs to ``prefix_uri`` (``-e``: links are not followed)."""
+        return shell_join(["gsutil", "-m", "rsync", "-r", "-e", "/outputs", prefix_uri])
+
+    async def delete_instance(self, binding: dict) -> bool:
+        """Request deletion of the bound VM, only while the VM under its name is still the recorded one."""
+        from google.cloud import compute_v1
+
+        project = binding.get("location") or (self._gcp_config or {}).get("gcp_project_id", "")
+        zone, name = binding.get("zone") or "", binding["instance_name"]
+
+        def delete():
+            client = compute_v1.InstancesClient(credentials=self._get_gcp_credentials())
+            current = client.get(project=project, zone=zone, instance=name)
+            if binding.get("provider_instance_id") and str(current.id) != str(binding["provider_instance_id"]):
+                raise RuntimeError("a different VM holds the name")
+            operation = client.delete(project=project, zone=zone, instance=name)
+            operation.result(timeout=120)
+
+        try:
+            await asyncio.to_thread(delete)
+            return True
+        except Exception as exc:
+            logger.warning("Deletion of work node %s not confirmed by its operation: %s", name, type(exc).__name__)
+            return False
+
     async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:
         """Why a bound VM did not become ready, from its zone's operations (failure_reason, message)."""
         from google.cloud import compute_v1
@@ -775,19 +691,6 @@ class GceVmInstance(VmInstance):
         except Exception as exc:
             logger.warning("Could not read VM %s: %s", instance_name, exc)
             return _UNKNOWN
-
-    async def _delete_and_confirm(self, instances_client, project: str, zone: str, instance_name: str) -> bool:
-        try:
-            operation = instances_client.delete(project=project, zone=zone, instance=instance_name)
-            await asyncio.to_thread(operation.result)
-        except Exception as exc:
-            logger.warning("Failed to delete VM %s: %s", instance_name, exc)
-        for _ in range(self._delete_poll_attempts):
-            if self._get_instance(instances_client, project, zone, instance_name) is None:
-                logger.info("Deleted VM %s", instance_name)
-                return True
-            await asyncio.sleep(self._delete_poll_interval)
-        return False
 
     async def _gce_get_vm_status(self, instance_name: str, zone: str) -> dict:
         """Query GCE API for VM status."""
@@ -1072,9 +975,6 @@ class GCEWorkNodeProvider(GceVmInstance, WorkNodeProvider):
 
     async def launch_vm(self, vm_spec: dict) -> VmInfo:
         return await self.provision(vm_spec)
-
-    async def terminate_vm(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
-        return await self.delete(instance_name, zone, **kwargs)
 
     async def get_vm_status(self, instance_name: str, zone: str) -> VmStatus:
         return await self.inspect(instance_name, zone)

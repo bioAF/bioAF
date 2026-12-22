@@ -6,6 +6,7 @@ each later stage removes the marker when its fix lands.
 """
 
 import asyncio
+import contextlib
 import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -225,12 +226,46 @@ async def test_a_late_readiness_result_never_revives_a_node_stopped_during_its_l
     assert row.access_url is None
 
 
-@pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 6: an unreadable output listing after termination ends as stopped")
-async def test_a_failed_output_listing_never_stands_for_an_empty_save(
-    session, comp_bio_user, seed_environment, seed_project
-):
-    ec2 = FakeEc2()
+@contextlib.contextmanager
+def _local_node(tmp_path, storage_fs_root):
+    """A Work Node whose bioaf-sync commands run in a local shell against ``tmp_path/outputs``, saving into
+    the real local-mode object store (the provider's sync CLI is replaced by a copy of regular files)."""
+    import sys
+
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.adapters.storage.local_fs import LocalObjectFilesystem
+    from app.services import work_node_stop
+    from tests.test_work_node_save import _sync_command
+
+    root = tmp_path / "outputs"
+    root.mkdir()
+    store = GcsStorageProvider(mode=ComputeMode.LOCAL)
+    fs = LocalObjectFilesystem(str(storage_fs_root), store._parse_uri, store.build_uri)
+
+    async def run_node_command(address, *, command, stdin=None, timeout=300, **keys):
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-c", command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
+        )
+        out, _ = await proc.communicate(stdin or b"")
+        return proc.returncode, out
+
+    node = type("Node", (), {"root": root, "store": store, "fs": fs})
+    with (
+        patch.object(store, "_local_fs", lambda: fs),
+        patch.object(work_node_stop, "run_node_command", side_effect=run_node_command),
+        patch.object(work_node_stop, "OUTPUTS", str(root)),
+        patch.object(work_node_stop, "NODE_PYTHON", sys.executable),
+        patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
+        patch("app.adapters.registry.get_storage_adapter", return_value=store),
+    ):
+        node.sync = lambda prefix: _sync_command(node).replace(
+            fs.path("gs://bioaf-working/sessions/7/outputs/x").rsplit("/", 1)[0],
+            fs.path(prefix + "x").rsplit("/", 1)[0],
+        )
+        yield node
+
+
+async def _running_ec2_node(session, user, ec2):
     reply = ec2.run_instances(
         NetworkInterfaces=[{"SubnetId": "subnet-a"}],
         TagSpecifications=[
@@ -243,8 +278,8 @@ async def test_a_failed_output_listing_never_stands_for_an_empty_save(
     instance_id = reply["Instances"][0]["InstanceId"]
     ec2.boot(instance_id)
     node = ComputeSession(
-        user_id=comp_bio_user.id,
-        organization_id=comp_bio_user.organization_id,
+        user_id=user.id,
+        organization_id=user.organization_id,
         session_type="ssh",
         resource_profile="custom",
         machine_type="n2-standard-4",
@@ -260,29 +295,79 @@ async def test_a_failed_output_listing_never_stands_for_an_empty_save(
         node_trust_version=1,
     )
     session.add(node)
-    await session.execute(
-        text(
-            "INSERT INTO platform_config (key, value) VALUES ('working_bucket_name', 'bioaf-working') "
-            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
-        )
-    )
+    await _seed(session, working_bucket_name="bioaf-working")
     await session.commit()
     for tag in ec2.instances[instance_id]["Tags"]:
         if tag["Key"] == "bioaf-session":
             tag["Value"] = str(node.id)
+    return node
 
-    s3 = MagicMock()
-    s3.get_paginator.return_value.paginate.side_effect = RuntimeError("AccessDenied on page 2")
+
+@pytest.mark.asyncio
+async def test_a_failed_output_listing_never_stands_for_an_empty_save(session, comp_bio_user, tmp_path):
+    ec2 = FakeEc2()
+    node = await _running_ec2_node(session, comp_bio_user, ec2)
     adapter = _ec2_adapter()
-    with (
-        patch.object(adapter, "_client", side_effect=lambda service: ec2 if service == "ec2" else s3),
-        patch("app.adapters.work_nodes.ec2.run_sync_command", new=AsyncMock(return_value=0)),
-        patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
-    ):
-        status = await _stop(comp_bio_user, node.id)
+    with _local_node(tmp_path, tmp_path / "objects") as local:
+        (local.root / "results.csv").write_bytes(b"a,b\n")
+        with (
+            patch.object(adapter, "_client", return_value=ec2),
+            patch.object(adapter, "output_sync_command", side_effect=local.sync),
+            patch.object(local.store, "list_objects", side_effect=RuntimeError("AccessDenied on page 2")),
+            patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        ):
+            status = await _stop(comp_bio_user, node.id)
     row = await _fresh(node.id)
     assert (status, row.stop_failure) == ("stop_failed", "save_failed")
     assert not [c for c in ec2.calls if c[0] == "terminate_instances"]
+
+
+@pytest.mark.asyncio
+async def test_a_proven_save_is_committed_before_deletion_and_registered_from_its_inventory(
+    session, comp_bio_user, tmp_path
+):
+    from app.models.file import File
+
+    ec2 = FakeEc2()
+    node = await _running_ec2_node(session, comp_bio_user, ec2)
+    adapter = _ec2_adapter()
+    seen: dict = {}
+    with _local_node(tmp_path, tmp_path / "objects") as local:
+        (local.root / "a").mkdir()
+        (local.root / "a" / "counts.csv").write_bytes(b"x,y\n1,2\n")
+        (local.root / "b").mkdir()
+        (local.root / "b" / "counts.csv").write_bytes(b"other")
+        (local.root / "empty.txt").write_bytes(b"")
+        original_terminate = ec2.terminate_instances
+
+        def terminate(InstanceIds):
+            import asyncio as _a  # noqa: F401
+
+            from sqlalchemy import create_engine  # noqa: F401
+
+            seen["terminated"] = True
+            return original_terminate(InstanceIds=InstanceIds)
+
+        ec2.terminate_instances = terminate  # type: ignore[method-assign]
+        with (
+            patch.object(adapter, "_client", return_value=ec2),
+            patch.object(adapter, "output_sync_command", side_effect=local.sync),
+            patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
+        ):
+            status = await _stop(comp_bio_user, node.id)
+    row = await _fresh(node.id)
+    assert status == "stopped" and seen.get("terminated")
+    save = row.provider_metadata["stop"]["save"]
+    assert sorted(f["path"] for f in save["files"]) == ["a/counts.csv", "b/counts.csv", "empty.txt"]
+    assert save["count"] == 3 and save["bytes"] == 8 + 5
+    assert row.provider_metadata["file_work"]["state"] == "done"
+    from app.database import async_session_factory
+
+    async with async_session_factory() as db:
+        files = (
+            await db.execute(select(File.filename, File.storage_uri).where(File.source_notebook_session_id == node.id))
+        ).all()
+    assert sorted(uri.split("/outputs/", 1)[-1] for _, uri in files) == ["a/counts.csv", "b/counts.csv", "empty.txt"]
 
 
 @pytest.mark.asyncio
@@ -317,7 +402,6 @@ async def test_journal_writes_merge_with_the_current_row_and_never_replace_a_new
 
 # -- One placement loop and readiness through the real adapters (stage 4) --------------------------
 
-import contextlib  # noqa: E402
 import json  # noqa: E402
 
 from tests.support.work_node_clouds import FakeGce, client_error, patch_gce  # noqa: E402

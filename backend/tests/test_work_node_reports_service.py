@@ -69,7 +69,6 @@ async def node(session, comp_bio_user):
 def _adapter(result=None, side_effect=None):
     adapter = adapter_double()
     adapter.report_vm = AsyncMock(return_value=result, side_effect=side_effect)
-    adapter.terminate_vm = AsyncMock()
     return adapter
 
 
@@ -159,7 +158,7 @@ async def test_missing_reports_never_stop_a_node(session, node):
                 await WorkNodeService.check_heartbeat_timeouts(s, idle_timeout_hours=1)
     row = await _row(node.id)
     assert row.status == "running"
-    adapter.terminate_vm.assert_not_called()
+    adapter.delete_instance.assert_not_called()
 
 
 @pytest.mark.asyncio

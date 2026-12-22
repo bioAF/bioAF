@@ -23,7 +23,6 @@ import asyncio
 import gzip
 import logging
 import uuid
-from datetime import datetime, timezone
 
 from app.platform.aws_installation import ownership_tags
 from app.config import compute_mode_for
@@ -32,16 +31,12 @@ from app.adapters.base import VmInstance, WorkNodeProvider
 from app.adapters.capabilities import ProviderCapabilities
 from app.adapters.models import (
     NodeReportResult,
-    StoredObject,
     TerminationResult,
     VmInfo,
     VmStatus,
     to_service_state,
 )
 from app.adapters.work_nodes.node_ssh import (
-    STOP_DELETE_UNCONFIRMED,
-    STOP_SAVE_FAILED,
-    STOP_STATE_UNKNOWN,
     REPORT_MISMATCH,
     REPORT_REPORTED,
     REPORT_UNAVAILABLE,
@@ -49,8 +44,6 @@ from app.adapters.work_nodes.node_ssh import (
     NodeSyncError,
     read_node_report,
     report_error_outcome,
-    run_sync_command,
-    sync_outputs_command,
 )
 from app.exceptions import ValidationError
 from app.platform.shell_args import shell_join
@@ -107,17 +100,9 @@ EC2_USER_DATA_LIMIT = 16 * 1024
 
 
 def _host_key_fingerprint(public_key: str | None) -> str | None:
-    """OpenSSH SHA256 fingerprint of a public key line (``SHA256:<base64>``), or None."""
-    import base64
-    import hashlib
+    from app.platform.ssh_fingerprint import key_fingerprint
 
-    if not public_key:
-        return None
-    try:
-        blob = base64.b64decode(public_key.split()[1])
-    except (IndexError, ValueError):
-        return None
-    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+    return key_fingerprint(public_key)
 
 
 def encode_user_data(script: str) -> bytes:
@@ -235,9 +220,11 @@ class Ec2VmInstance(VmInstance):
         return await provision_first_candidate(self, vm_spec)
 
     async def delete(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
+        """The VmInstance primitive: request deletion (no save; the Work Node Stop owner saves first)."""
         if self.is_local:
             return self._local_terminate_vm(instance_name)
-        return await self._ec2_terminate_vm(instance_name, zone, **kwargs)
+        accepted = await self.delete_instance({"instance_name": instance_name, "zone": zone, **kwargs})
+        return TerminationResult(status=to_service_state("stopping" if accepted else "unknown"))
 
     async def inspect(self, instance_name: str, zone: str) -> VmStatus:
         if self.is_local:
@@ -517,87 +504,6 @@ class Ec2VmInstance(VmInstance):
             detail=str(result.get("OwnerId") or ""),
         )
 
-    async def _ec2_terminate_vm(
-        self,
-        instance_name: str,
-        zone: str,
-        *,
-        session_id: int = 0,
-        working_bucket: str = "",
-        sync_private_key: str | None = None,
-        host_public_key: str | None = None,
-        launch_attempt_id: str | None = None,
-        sync_route: str | None = None,
-        **kwargs,
-    ) -> TerminationResult:
-        """Save the node's outputs over verified SSH, then terminate it and confirm termination.
-
-        The instance is terminated only after every required transfer succeeded. Unknown state,
-        a binding mismatch, missing credentials/bucket/address, an untrusted server or a failed
-        transfer keep the instance and report why (``TerminationResult.stop_failure``).
-        """
-        await self.load_config()
-        ec2 = self._client("ec2")
-        s3_output_prefix = f"s3://{working_bucket}/sessions/{session_id}/outputs/" if working_bucket else ""
-
-        def kept(reason: str, state: str = "unknown") -> TerminationResult:
-            logger.warning("Kept EC2 work node %s (session %s): %s", instance_name, session_id, reason)
-            return TerminationResult(
-                status=to_service_state(state),
-                output_prefix=s3_output_prefix,
-                provider_details={"instance_name": instance_name},
-                stop_failure=reason,
-            )
-
-        inst = await self._describe_instance(ec2, instance_name)
-        if inst is _UNKNOWN:
-            return kept(STOP_STATE_UNKNOWN)
-        if inst is not None:
-            state = inst.get("State", {}).get("Name", "")
-            if state != "terminated":
-                tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
-                if session_id and tags.get("bioaf-session") != str(session_id):
-                    return kept(STOP_STATE_UNKNOWN)
-                if launch_attempt_id and tags.get("bioaf-launch") != launch_attempt_id:
-                    return kept(STOP_STATE_UNKNOWN)
-                if state == "shutting-down":
-                    return kept(STOP_DELETE_UNCONFIRMED, "stopping")
-                if state != "running":
-                    return kept(STOP_STATE_UNKNOWN)
-                if session_id:
-                    # Private-route nodes are saved over the peered network (plan 03B).
-                    public_ip = (
-                        inst.get("PrivateIpAddress") if sync_route == "private-v1" else inst.get("PublicIpAddress")
-                    )
-                    if not (working_bucket and public_ip and sync_private_key and host_public_key):
-                        return kept(STOP_SAVE_FAILED, "running")
-                    command = sync_outputs_command(f"aws s3 sync /outputs {s3_output_prefix}")
-                    try:
-                        status = await run_sync_command(
-                            public_ip,
-                            sync_private_key=sync_private_key,
-                            host_public_key=host_public_key,
-                            command=command,
-                        )
-                    except NodeSyncError as exc:
-                        logger.warning("Output sync for EC2 work node %s failed: %s", instance_name, exc)
-                        return kept(STOP_SAVE_FAILED, "running")
-                    if status != 0:
-                        logger.warning("Output sync for EC2 work node %s exited %s", instance_name, status)
-                        return kept(STOP_SAVE_FAILED, "running")
-                    logger.info("Output sync complete for EC2 work node %s", instance_name)
-
-                if not await self._terminate_and_confirm(ec2, instance_name):
-                    return kept(STOP_DELETE_UNCONFIRMED, "running")
-
-        output_files = await self._list_outputs(working_bucket, session_id) if working_bucket and session_id else []
-        return TerminationResult(
-            status=to_service_state("stopped"),
-            output_files=output_files,
-            output_prefix=s3_output_prefix,
-            provider_details={"instance_name": instance_name, "stopped_at": datetime.now(timezone.utc).isoformat()},
-        )
-
     async def report_vm(
         self,
         instance_name: str,
@@ -689,6 +595,22 @@ class Ec2VmInstance(VmInstance):
             image_id=inst.get("ImageId"),
         )
 
+    def output_sync_command(self, prefix_uri: str) -> str:
+        """The node-side copy of /outputs to ``prefix_uri`` (links are not followed)."""
+        return shell_join(["aws", "s3", "sync", "--no-follow-symlinks", "/outputs", prefix_uri])
+
+    async def delete_instance(self, binding: dict) -> bool:
+        """Request termination of the bound instance by its immutable ID; True when the request was accepted."""
+        instance_id = binding.get("provider_instance_id") or binding["instance_name"]
+        try:
+            await self.load_config()
+            ec2 = self._client("ec2")
+            await asyncio.to_thread(lambda: ec2.terminate_instances(InstanceIds=[instance_id]))
+            return True
+        except Exception as exc:
+            logger.warning("Termination of work node %s not accepted: %s", instance_id, type(exc).__name__)
+            return False
+
     async def readiness_failure(self, binding: dict, last_state: str | None) -> tuple[str, str]:
         """Why a bound instance did not become ready: (failure_reason, message) for the user."""
         from app.adapters.failure_classification import FAILURE_REASON_UNKNOWN
@@ -711,40 +633,6 @@ class Ec2VmInstance(VmInstance):
         if not reservations or not reservations[0].get("Instances"):
             return None
         return reservations[0]["Instances"][0]
-
-    async def _terminate_and_confirm(self, ec2, instance_id: str) -> bool:
-        try:
-            await asyncio.to_thread(lambda: ec2.terminate_instances(InstanceIds=[instance_id]))
-        except Exception as exc:
-            logger.warning("Failed to terminate EC2 work node %s: %s", instance_id, exc)
-            return False
-        for _ in range(self._delete_poll_attempts):
-            inst = await self._describe_instance(ec2, instance_id)
-            if inst is None or (inst is not _UNKNOWN and inst.get("State", {}).get("Name") == "terminated"):
-                logger.info("Terminated EC2 work node %s", instance_id)
-                return True
-            await asyncio.sleep(self._delete_poll_interval)
-        return False
-
-    async def _list_outputs(self, working_bucket: str, session_id: int) -> list[StoredObject]:
-        output_files: list[StoredObject] = []
-        try:
-            s3 = self._client("s3")
-            prefix = f"sessions/{session_id}/"
-            paginator = s3.get_paginator("list_objects_v2")
-            for page in await asyncio.to_thread(lambda: list(paginator.paginate(Bucket=working_bucket, Prefix=prefix))):
-                for obj in page.get("Contents", []):
-                    key = obj["Key"]
-                    output_files.append(
-                        StoredObject(
-                            filename=key.split("/")[-1],
-                            storage_uri=f"s3://{working_bucket}/{key}",
-                            size_bytes=obj.get("Size", 0),
-                        )
-                    )
-        except Exception as e:
-            logger.warning("Failed to list output files for session %s: %s", session_id, e)
-        return output_files
 
     async def _ec2_get_vm_status(self, instance_name: str, zone: str) -> VmStatus:
         ec2 = self._client("ec2")
@@ -952,9 +840,6 @@ class Ec2WorkNodeProvider(Ec2VmInstance, WorkNodeProvider):
 
     async def launch_vm(self, vm_spec: dict) -> VmInfo:
         return await self.provision(vm_spec)
-
-    async def terminate_vm(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
-        return await self.delete(instance_name, zone, **kwargs)
 
     async def get_vm_status(self, instance_name: str, zone: str) -> VmStatus:
         return await self.inspect(instance_name, zone)

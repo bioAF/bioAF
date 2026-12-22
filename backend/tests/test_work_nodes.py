@@ -12,7 +12,7 @@ from tests.support.work_node_clouds import adapter_double
 import pytest_asyncio
 from sqlalchemy import func, select, text, update
 
-from app.adapters.models import ServiceState, TerminationResult, VmInfo
+from app.adapters.models import ServiceState, VmInfo
 from app.models.api_key import ApiKey
 from app.models.audit_log import AuditLog
 from app.models.notebook_session import ComputeSession
@@ -943,6 +943,10 @@ def _node(user: User, tag: str, **extra) -> ComputeSession:
         gce_instance_name=f"{tag}-instance",
         gce_zone="us-central1-a",
         gce_project_id="test-project",
+        # Durable trust: a Stop saves with these (a node without them cannot be saved, step 11).
+        sync_private_key="sync-private",
+        host_public_key="ssh-ed25519 AAAAhost",
+        node_trust_version=1,
     )
     fields.update(extra)
     return ComputeSession(**fields)
@@ -982,15 +986,18 @@ async def nodes(session, admin_user, comp_bio_user):
     return SimpleNamespace(admin=admins.id, comp_bio=mine.id, foreign=foreign.id, notebook=notebook.id)
 
 
-@pytest.fixture
-def provider():
+@pytest_asyncio.fixture
+async def provider(session):
     """The work node adapter and the event bus, so a test can prove whether termination was
     reached and whether a stopped event went out."""
+    from tests.support.work_node_clouds import seed_working_bucket, stop_double
+
+    await seed_working_bucket(session)
     adapter = adapter_double()
-    adapter.terminate_vm = AsyncMock(return_value=TerminationResult())
     with (
         patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),
         patch.object(event_bus, "emit", AsyncMock()) as emit,
+        stop_double(adapter),
     ):
         adapter.emit = emit
         yield adapter
@@ -1024,7 +1031,7 @@ async def _stop_audits(session, node_id: int) -> int:
 
 async def _assert_untouched(session, provider, node_id: int) -> None:
     assert await _state(session, node_id) == ("running", None)
-    provider.terminate_vm.assert_not_called()
+    assert not provider.saves and not provider.delete_instance.await_count
     assert await _stop_audits(session, node_id) == 0
     assert _stopped_events(provider, node_id) == []
 
@@ -1112,7 +1119,7 @@ async def test_a_user_reads_and_stops_their_own_node(client, session, comp_bio_t
     stopped = await client.post(f"/api/v1/work-nodes/sessions/{nodes.comp_bio}/stop", headers=_bearer(comp_bio_token))
     assert stopped.status_code == 200
     assert stopped.json()["status"] == "stopped"
-    assert provider.terminate_vm.call_args.args[0] == "comp-bio-instance"
+    assert provider.delete_instance.await_args.args[0]["instance_name"] == "comp-bio-instance"
     assert await _stop_audits(session, nodes.comp_bio) == 1
     assert len(_stopped_events(provider, nodes.comp_bio)) == 1
 
@@ -1135,7 +1142,7 @@ async def test_stopping_a_coworkers_node_needs_the_management_grant(client, sess
     allowed = await client.post(f"/api/v1/work-nodes/sessions/{nodes.admin}/stop", headers=manager)
     assert allowed.status_code == 200
     assert allowed.json()["status"] == "stopped"
-    provider.terminate_vm.assert_called_once()
+    assert len(provider.saves) == 1
 
 
 @pytest.mark.asyncio

@@ -418,3 +418,95 @@ def adapter_double(name: str = "work node adapter"):
 
     adapter.send_request = AsyncMock(side_effect=send_request)
     return adapter
+
+
+def stop_double(adapter):
+    """Drive a mocked adapter's Stop primitives from ``adapter.stop_result`` (a TerminationResult, an
+    exception, or a list of them for successive Stops), for service tests of Stop accounting.
+
+    ``stop_failure`` save_failed: the save is not proven; delete_unconfirmed: the VM is still running
+    after deletion was requested; state_unknown: the instance cannot be read; none: saved (its
+    ``output_files`` are the committed inventory) and deleted. An exception is raised by the read.
+    The save itself is proven in tests/test_work_node_save.py. Use as a context manager.
+    """
+    import contextlib
+    from unittest.mock import AsyncMock, patch
+
+    from app.adapters.models import TerminationResult
+    from app.platform.work_node_inventory import InstanceObservation
+    from app.services import work_node_stop
+
+    adapter.stop_result = TerminationResult()
+    adapter.saves = []
+    state = {"current": None, "deleted": False}
+
+    def current():
+        if state["current"] is None:
+            value = adapter.stop_result
+            if isinstance(value, list):
+                value = value.pop(0) if len(value) > 1 else value[0]
+            state["current"] = value
+            state["deleted"] = False
+        return state["current"]
+
+    async def observe(binding):
+        result = current()
+        if isinstance(result, Exception):
+            state["current"] = None
+            raise result
+        if state["deleted"] and result.stop_failure != "delete_unconfirmed":
+            state["current"] = None
+            return InstanceObservation(state="absent")
+        if result.stop_failure == "state_unknown":
+            state["current"] = None
+            return InstanceObservation(state="unknown")
+        return InstanceObservation(state="running", external_address="34.1.2.3", internal_address="10.0.0.5")
+
+    async def delete(binding):
+        state["deleted"] = True
+        if current().stop_failure == "delete_unconfirmed":
+            state["current"] = None
+        return True
+
+    async def save(**kwargs):
+        adapter.saves.append(kwargs)
+        result = current()
+        if result.stop_failure == "save_failed":
+            state["current"] = None
+            return work_node_stop.SaveResult(False, "save_failed")
+        files = tuple(
+            work_node_stop.SavedFile(
+                path=o.storage_uri.split("/outputs/", 1)[-1] if "/outputs/" in o.storage_uri else o.filename,
+                uri=o.storage_uri,
+                size=o.size_bytes or 0,
+                version="v1",
+                md5="0" * 32,
+                method="native_md5",
+                ident="1:1:1:1",
+            )
+            for o in result.output_files
+        )
+        return work_node_stop.SaveResult(True, files=files)
+
+    adapter.observe_instance = AsyncMock(side_effect=observe)
+    adapter.delete_instance = AsyncMock(side_effect=delete)
+    adapter.output_sync_command = lambda prefix: f"sync {prefix}"
+    stack = contextlib.ExitStack()
+    stack.enter_context(patch.object(work_node_stop, "save_and_verify", side_effect=save))
+    stack.enter_context(patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0))
+    stack.enter_context(patch.object(work_node_stop, "DELETE_POLLS", 2))
+    return stack
+
+
+async def seed_working_bucket(session, name: str = "bioaf-working") -> None:
+    """The working bucket a Stop saves to (``working_bucket_name``)."""
+    from sqlalchemy import text
+
+    await session.execute(
+        text(
+            "INSERT INTO platform_config (key, value) VALUES ('working_bucket_name', :v) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+        ),
+        {"v": name},
+    )
+    await session.commit()

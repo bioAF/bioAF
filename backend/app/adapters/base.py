@@ -1159,9 +1159,22 @@ class WorkNodeProvider(ABC):
     async def launch_vm(self, vm_spec: dict) -> VmInfo:
         """Create and start a work-node VM. Returns a VmInfo."""
 
-    @abstractmethod
-    async def terminate_vm(self, instance_name: str, zone: str, **kwargs) -> TerminationResult:
-        """Sync outputs, then stop and delete a VM. Returns a TerminationResult."""
+    def output_sync_command(self, prefix_uri: str) -> str:
+        """The node-side command that copies /outputs to ``prefix_uri`` without following links."""
+        raise NotImplementedError(f"{type(self).__name__} cannot save Work Node outputs")
+
+    async def observe_instance(self, binding: dict):
+        """One read of a bound instance (``work_node_inventory.InstanceObservation``); never raises."""
+        from app.platform.work_node_inventory import InstanceObservation
+
+        return InstanceObservation(state="unknown")
+
+    async def delete_instance(self, binding: dict) -> bool:
+        """Request deletion of the bound instance by its recorded identity; True when accepted.
+
+        Acceptance is not confirmation: the Stop owner confirms the instance is gone.
+        """
+        return False
 
     @abstractmethod
     async def get_vm_status(self, instance_name: str, zone: str) -> VmStatus:

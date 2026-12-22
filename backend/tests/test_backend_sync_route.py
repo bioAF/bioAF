@@ -138,7 +138,7 @@ async def test_simulated_installations_keep_the_public_route(session):
 
 @pytest.mark.asyncio
 async def test_gce_private_route_nodes_get_the_sync_tag_and_sync_over_the_internal_address():
-    from tests.test_gce_adapter import _gce_delete, _gce_instance, _launch_provider, _launch_vm_spec, _not_found
+    from tests.test_gce_adapter import _launch_provider, _launch_vm_spec
 
     from app.platform.work_node_inventory import Placement
 
@@ -158,16 +158,13 @@ async def test_gce_private_route_nodes_get_the_sync_tag_and_sync_over_the_intern
     assert "bioaf-backend-sync" in instance.tags.items
     assert instance.network_interfaces[0].network == "global/networks/lab-net"
 
-    delete_client = MagicMock()
-    delete_client.get.side_effect = [_gce_instance(), _not_found()]
-    result, sync = await _gce_delete(delete_client, sync_route="private-v1")
-    assert sync.call_args.args[0] == "10.128.0.5"
-    assert result.stop_failure is None
+    # The save over the internal address is decided by the shared Stop owner
+    # (test_work_node_release.py::test_a_private_route_node_is_saved_over_its_internal_address).
 
 
 @pytest.mark.asyncio
 async def test_ec2_private_route_nodes_join_the_sync_group_and_sync_over_the_private_address():
-    from tests.test_work_node_ec2 import _aws_provider, _delete, _instance, _vm_spec
+    from tests.test_work_node_ec2 import _aws_provider, _vm_spec
 
     provider = _aws_provider()
     ec2 = MagicMock()
@@ -183,16 +180,7 @@ async def test_ec2_private_route_nodes_join_the_sync_group_and_sync_over_the_pri
         )
     groups = ec2.run_instances.call_args.kwargs["NetworkInterfaces"][0]["Groups"]
     assert groups == ["sg-xyz", "sg-0sync"]
-
-    p = _aws_provider()
-    ec2 = MagicMock()
-    inst = _instance()
-    inst["Reservations"][0]["Instances"][0]["PrivateIpAddress"] = "10.0.1.7"
-    term = _instance(state="terminated")
-    ec2.describe_instances.side_effect = [inst, term]
-    sync = AsyncMock(return_value=0)
-    await _delete(p, ec2, sync, sync_route="private-v1")
-    assert sync.call_args.args[0] == "10.0.1.7"
+    # The save over the private address: test_work_node_release.py (both adapters).
 
 
 from tests import test_work_nodes as _work_node_suite  # noqa: E402

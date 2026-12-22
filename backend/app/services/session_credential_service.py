@@ -1,5 +1,3 @@
-import base64
-import hashlib
 import logging
 import re
 
@@ -157,13 +155,9 @@ class SessionCredentialService:
     @staticmethod
     def key_fingerprint(public_key: str | None) -> str | None:
         """OpenSSH SHA256 fingerprint of a public key line, or None."""
-        if not public_key:
-            return None
-        try:
-            blob = base64.b64decode(public_key.split()[1])
-        except (IndexError, ValueError):
-            return None
-        return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+        from app.platform.ssh_fingerprint import key_fingerprint
+
+        return key_fingerprint(public_key)
 
     @staticmethod
     def _key_is_complete(cred: SessionCredential) -> bool:

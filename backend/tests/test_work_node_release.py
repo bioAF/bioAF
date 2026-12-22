@@ -1,0 +1,248 @@
+"""Releasing a Work Node: one decision through both real adapters (step 11, stage 6.3-6.4).
+
+``work_node_stop.release`` runs against the EC2 and GCE adapters on their cloud doubles. The save itself
+is replaced here (it is proven file by file in test_work_node_save.py); what is decided here is when a
+save runs, at which address, what is committed first, when deletion is requested and what confirms it.
+"""
+
+import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
+from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+from app.services import work_node_stop
+from app.settings_contract import ComputeMode
+from tests.support.mode_adapters import build_mode_adapter
+from tests.support.work_node_clouds import FakeEc2, FakeGce, patch_gce
+
+
+class Claim:
+    def __init__(self):
+        self.stored: list[dict] = []
+        self.started_at = datetime.now(timezone.utc)
+        self.lost = False
+
+    async def renew(self):
+        return not self.lost
+
+    async def store(self, state):
+        if self.lost:
+            raise work_node_stop.ClaimLost()
+        self.stored.append(json.loads(json.dumps(state)))
+
+
+class Storage:
+    def build_uri(self, bucket, key):
+        return f"gs://{bucket}/{key}"
+
+
+def _node(cloud, instance, *, route="public", keys=True, metadata=None):
+    return SimpleNamespace(
+        id=7,
+        organization_id=1,
+        gce_instance_name=instance["name"],
+        gce_zone=instance["zone"],
+        gce_project_id="proj",
+        provider_instance_id=instance["id"],
+        launch_attempt_id="attempt-1",
+        sync_route=route,
+        sync_private_key="sync-private" if keys else None,
+        host_public_key="ssh-ed25519 AAAAhost" if keys else None,
+        provider_metadata=metadata or {},
+    )
+
+
+def _ec2_cloud(state="running"):
+    ec2 = FakeEc2()
+    inst = ec2._make(
+        {
+            "TagSpecifications": [
+                {
+                    "ResourceType": "instance",
+                    "Tags": [{"Key": "bioaf-session", "Value": "7"}, {"Key": "bioaf-launch", "Value": "attempt-1"}],
+                }
+            ],
+            "InstanceType": "m5.xlarge",
+        },
+        "attempt-1-0",
+        "subnet-a",
+    )
+    if state == "running":
+        ec2.boot(inst["InstanceId"], "34.0.0.9")
+    provider = build_mode_adapter(Ec2WorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._aws_config = {"aws_region": "us-west-1", "aws_account_id": "111122223333"}
+    return provider, ec2, {"name": inst["InstanceId"], "zone": "us-west-1a", "id": inst["InstanceId"]}, [
+        patch.object(provider, "_client", return_value=ec2)
+    ]
+
+
+def _gce_cloud(state="running"):
+    from google.cloud import compute_v1
+
+    gce = FakeGce()
+    resource = compute_v1.Instance()
+    resource.name = "bioaf-worknode-7"
+    resource.labels = {"bioaf-session": "7", "bioaf-launch": "attempt-1"}
+    resource.machine_type = "zones/us-central1-b/machineTypes/n2-standard-4"
+    gce._make("us-central1-b", resource)
+    if state == "running":
+        gce.boot("us-central1-b", "bioaf-worknode-7", "34.1.2.3")
+    provider = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.KUBERNETES)
+    provider._gcp_config = {"gcp_project_id": "proj"}
+    vm = gce.instances[("us-central1-b", "bioaf-worknode-7")]
+    return provider, gce, {"name": "bioaf-worknode-7", "zone": "us-central1-b", "id": str(vm.id)}, patch_gce(gce, provider)
+
+
+CLOUDS = {"aws": _ec2_cloud, "gcp": _gce_cloud}
+
+
+def _deletes(cloud, fake):
+    return [c for c in fake.calls if c[0] in ("terminate_instances", "delete")]
+
+
+async def _release(provider, patches, node, *, save=None, claim=None):
+    save = save or work_node_stop.SaveResult(True)
+    saver = AsyncMock(return_value=save)
+    claim = claim or Claim()
+    import contextlib
+
+    with contextlib.ExitStack() as stack:
+        for p in [
+            *patches,
+            patch.object(work_node_stop, "save_and_verify", saver),
+            patch.object(work_node_stop, "DELETE_POLL_INTERVAL", 0),
+            patch.object(work_node_stop, "DELETE_POLLS", 3),
+        ]:
+            stack.enter_context(p)
+        result = await work_node_stop.release(
+            node, adapter=provider, storage=Storage(), working_bucket="bioaf-working", claim=claim
+        )
+    return result, saver, claim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_proven_save_is_committed_then_the_original_vm_is_deleted_and_confirmed_gone(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    files = (work_node_stop.SavedFile("r.csv", "gs://bioaf-working/sessions/7/outputs/r.csv", 3, "v1", "a" * 32, "native_md5", "1:2:3:4"),)
+    result, saver, claim = await _release(provider, patches, _node(cloud, instance), save=work_node_stop.SaveResult(True, files=files))
+    assert result.stop_failure is None and result.files == files
+    (call,) = saver.await_args_list
+    assert call.kwargs["address"] in ("34.0.0.9", "34.1.2.3")
+    assert call.kwargs["sync_private_key"] == "sync-private"
+    assert call.kwargs["prefix_uri"] == "gs://bioaf-working/sessions/7/outputs/"
+    (stored,) = claim.stored
+    assert stored["save"]["files"][0]["path"] == "r.csv" and stored["delete"] == "requested"
+    assert len(_deletes(cloud, fake)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_private_route_node_is_saved_over_its_internal_address(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    _, saver, _ = await _release(provider, patches, _node(cloud, instance, route="private-v1"))
+    assert saver.await_args.kwargs["address"].startswith("10.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_an_unproven_save_keeps_the_vm_and_commits_nothing(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    result, _, claim = await _release(provider, patches, _node(cloud, instance), save=work_node_stop.SaveResult(False, "save_failed"))
+    assert result.stop_failure == "save_failed"
+    assert not claim.stored and not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_missing_credentials_or_address_are_an_owed_save_never_a_delete(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    result, saver, _ = await _release(provider, patches, _node(cloud, instance, keys=False))
+    assert result.stop_failure == "save_failed"
+    saver.assert_not_awaited()
+    assert not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_vm_that_is_another_launch_or_another_vm_under_the_name_is_never_touched(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    node = _node(cloud, instance)
+    node.launch_attempt_id = "attempt-other"
+    result, saver, _ = await _release(provider, patches, node)
+    assert result.stop_failure == "state_unknown"
+    saver.assert_not_awaited()
+    assert not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_an_unreadable_vm_is_an_unknown_state(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    if cloud == "aws":
+        fake.describe_failures = 5
+    else:
+        fake.get_failures = 5
+    result, saver, _ = await _release(provider, patches, _node(cloud, instance))
+    assert result.stop_failure == "state_unknown"
+    saver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_delete_that_is_never_confirmed_is_reported_and_the_next_attempt_saves_again(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    if cloud == "aws":
+        fake.terminate_error = RuntimeError("denied")
+    else:
+        fake.delete_error = RuntimeError("denied")
+    result, saver, claim = await _release(provider, patches, _node(cloud, instance))
+    assert result.stop_failure == "delete_unconfirmed"
+    # The VM is still running and may have been used since: a retry saves again before deleting.
+    node = _node(cloud, instance, metadata={"stop": claim.stored[-1]})
+    again, saver2, _ = await _release(provider, patches, node)
+    saver2.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_vm_already_gone_is_never_contacted_and_the_missing_save_is_recorded(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    if cloud == "aws":
+        fake.instances[instance["id"]]["State"] = {"Name": "terminated"}
+    else:
+        fake.instances.clear()
+    result, saver, claim = await _release(provider, patches, _node(cloud, instance))
+    assert result.stop_failure is None and result.evidence_gap == "vm_removed_before_save"
+    saver.assert_not_awaited()
+    assert claim.stored[-1]["evidence_gap"] == "vm_removed_before_save"
+    assert not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_vm_gone_after_a_committed_save_releases_with_that_inventory(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    saved = {"vm": instance["id"], "files": [{"path": "r.csv", "uri": "u", "size": 1, "version": "v", "md5": "a" * 32, "method": "native_md5", "ident": "i"}]}
+    if cloud == "aws":
+        fake.instances[instance["id"]]["State"] = {"Name": "terminated"}
+    else:
+        fake.instances.clear()
+    result, saver, _ = await _release(provider, patches, _node(cloud, instance, metadata={"stop": {"save": saved}}))
+    assert result.stop_failure is None and [f.path for f in result.files] == ["r.csv"]
+    saver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_lost_claim_stops_before_any_deletion(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    claim = Claim()
+    claim.lost = True
+    with pytest.raises(work_node_stop.ClaimLost):
+        await _release(provider, patches, _node(cloud, instance), claim=claim)
+    assert not _deletes(cloud, fake)

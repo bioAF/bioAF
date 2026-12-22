@@ -7340,6 +7340,11 @@
    ],
    "route": "rollback_candidate"
   },
+  "test_work_node_release.py": {
+   "category": "no_database",
+   "evidence": [],
+   "route": "none"
+  },
   "test_work_node_report.py": {
    "category": "no_database",
    "evidence": [],

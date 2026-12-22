@@ -26,7 +26,6 @@ from app.services.event_types import (
 )
 from app.services.machine_types import MACHINE_TYPES, get_machine_type
 from app.services.session_bucket import _bucket_filter
-from app.adapters.models import ServiceState, TerminationResult
 from app.adapters.registry import get_work_node_adapter
 from app.adapters.work_nodes.node_ssh import NODE_TRUST_VERSION, STOP_STATE_UNKNOWN, generate_node_identity
 from app.exceptions import ConflictError, NotFoundError, ValidationError
@@ -46,6 +45,8 @@ ACTIVE_NODE_STATUSES = ("pending", "starting", "running", "stopping", "stop_fail
 STOP_CLAIM_TTL = timedelta(minutes=15)
 # Background idle cleanup retries a kept node this many times, then leaves it for Retry stop.
 MAX_BACKGROUND_STOP_ATTEMPTS = 3
+# Released nodes' output File work (registration, relocation) is retried this many times by the job.
+MAX_FILE_WORK_ATTEMPTS = 10
 
 
 # Work Node launches running in this process (session ids), so a Stop or key check never settles one
@@ -753,35 +754,50 @@ class WorkNodeService:
             if val and val != "null":
                 working_bucket = val
 
-        terminate_result = TerminationResult()
+        from app.adapters.registry import get_storage_adapter
+        from app.database import async_session_factory
+        from app.services import work_node_stop
+
+        claim = work_node_stop.StopClaim(
+            async_session_factory,
+            node.id,
+            node.organization_id,
+            held=node.stop_claimed_at,  # type: ignore[arg-type]
+        )
+        outcome = work_node_stop.StopResult(None)
         if not node.gce_instance_name and node.launch_attempt_id:
             # The launch was committed before the provider call; a restart can lose the result.
             # Only the provider can say whether a VM exists, so ask it before anything is discarded.
             unresolved = await WorkNodeService._bind_unrecorded_launch(session, node)
             if unresolved:
-                terminate_result = TerminationResult(status=ServiceState.UNKNOWN, stop_failure=unresolved)
-        if node.gce_instance_name and not terminate_result.stop_failure:
+                outcome = work_node_stop.StopResult(unresolved)
+        if node.gce_instance_name and not outcome.stop_failure:
             try:
-                adapter = get_work_node_adapter()
-                terminate_result = await adapter.terminate_vm(
-                    node.gce_instance_name,
-                    node.gce_zone or "",
-                    gcp_project_id=node.gce_project_id or "",
-                    session_id=node.id,
+                await session.refresh(node)
+                outcome = await work_node_stop.release(
+                    node,
+                    adapter=get_work_node_adapter(),
+                    storage=get_storage_adapter(),
                     working_bucket=working_bucket,
-                    sync_private_key=node.sync_private_key,
-                    host_public_key=node.host_public_key,
-                    provider_instance_id=node.provider_instance_id,
-                    launch_attempt_id=node.launch_attempt_id,
-                    sync_route=node.sync_route,
+                    claim=claim,
                 )
+            except work_node_stop.ClaimLost:
+                # Displaced: another worker owns this Stop now. Nothing is recorded or counted here.
+                logger.warning("Stop of work node %d was taken over; leaving it to its new owner", node.id)
+                await session.rollback()
+                return False
             except Exception:
                 logger.exception("Stopping work node %d raised; keeping it", node.id)
-                terminate_result = TerminationResult(status=ServiceState.UNKNOWN, stop_failure=STOP_STATE_UNKNOWN)
+                outcome = work_node_stop.StopResult(STOP_STATE_UNKNOWN)
 
-        if terminate_result.stop_failure:
+        # Every outcome is recorded only while this worker still holds the claim.
+        if not await WorkNodeService._still_claimed(session, node, claim.held):
+            logger.warning("Stop of work node %d lost its claim; its outcome is not recorded", node.id)
+            return False
+
+        if outcome.stop_failure:
             node.status = "stop_failed"
-            node.stop_failure = terminate_result.stop_failure
+            node.stop_failure = outcome.stop_failure
             node.stop_attempts = (node.stop_attempts or 0) + 1
             node.stop_claimed_at = None
             await session.flush()
@@ -791,58 +807,30 @@ class WorkNodeService:
                 entity_type="work_node",
                 entity_id=node.id,
                 action="stop_failed",
-                details={"reason": terminate_result.stop_failure, "attempt": node.stop_attempts},
+                details={"reason": outcome.stop_failure, "attempt": node.stop_attempts},
                 previous_value={"status": old_status},
             )
             await session.commit()
-            logger.warning("Work node %d kept after Stop: %s", node.id, terminate_result.stop_failure)
+            logger.warning("Work node %d kept after Stop: %s", node.id, outcome.stop_failure)
             return False
 
-        # Register output files (ADR-040); a retry does not register a file twice.
-        output_files = terminate_result.output_files
-        if output_files:
-            try:
-                from app.services.session_output_service import SessionOutputService
+        if outcome.prefix:
+            node.gcs_output_prefix = outcome.prefix
+        # Released: the File work is recorded as owed with the release, then done (or retried by the job).
+        from app.services.work_node_records import merge_metadata
 
-                await SessionOutputService.register_outputs(
-                    session,
-                    session_id=node.id,
-                    organization_id=node.organization_id,
-                    project_id=node.project_id,
-                    experiment_id=node.experiment_id,
-                    user_id=node.user_id,
-                    gcs_files=[
-                        {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
-                        for o in output_files
-                    ],
-                    source_type="work_node_output",
-                )
-            except Exception as e:
-                logger.warning("Output registration failed for work node %d: %s", node.id, e)
-
-        gcs_output_prefix = terminate_result.output_prefix
-        if gcs_output_prefix:
-            node.gcs_output_prefix = gcs_output_prefix
-
-        # Move outputs from working to results bucket (ADR-040: two-phase)
-        if working_bucket and output_files:
-            try:
-                results_bucket_value = await PlatformConfigService.get(session, "results_bucket_name")
-                results_bucket = (results_bucket_value or "").strip() if results_bucket_value is not None else ""
-                if results_bucket and results_bucket != "null":
-                    from app.services.session_output_service import SessionOutputService
-
-                    final_prefix = await SessionOutputService.move_outputs_to_results_bucket(
-                        session,
-                        session_id=node.id,
-                        working_bucket=working_bucket,
-                        results_bucket=results_bucket,
-                        organization_id=node.organization_id,
-                    )
-                    node.gcs_output_prefix = final_prefix
-            except Exception as e:
-                logger.warning("Failed to move outputs to results bucket for work node %d: %s", node.id, e)
-
+        await merge_metadata(
+            session,
+            node_id=node.id,
+            org_id=node.organization_id,
+            key="file_work",
+            value={
+                "state": "pending",
+                "attempts": 0,
+                "files": [f.to_dict() for f in outcome.files],
+                "evidence_gap": outcome.evidence_gap,
+            },
+        )
         node.status = "stopped"
         node.stopped_at = datetime.now(timezone.utc)
         node.stop_failure = None
@@ -881,7 +869,119 @@ class WorkNodeService:
                 "summary": message if event_type != WORK_NODE_STOPPED else f"Work node {node.id} stopped",
             },
         )
+        await session.commit()
+        await WorkNodeService.settle_file_work(session, node.id, organization_id=node.organization_id)
         return True
+
+    @staticmethod
+    async def _still_claimed(session: AsyncSession, node: ComputeSession, held) -> bool:
+        """Lock the row and confirm this worker's Stop claim is the current one."""
+        current = (
+            await session.execute(
+                select(ComputeSession.status, ComputeSession.stop_claimed_at)
+                .where(ComputeSession.id == node.id, ComputeSession.organization_id == node.organization_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).one_or_none()
+        if current is None or current.status != "stopping" or current.stop_claimed_at != held:
+            await session.rollback()
+            return False
+        await session.refresh(node)
+        return True
+
+    @staticmethod
+    async def settle_file_work(session: AsyncSession, node_id: int, *, organization_id: int) -> bool:
+        """Register and move a released node's outputs from its committed inventory (step 11, 6.6).
+
+        The work is durable (``provider_metadata["file_work"]``) from the moment the release is recorded,
+        so a failure here, or a restart, leaves it for the job's bounded retries. Late writes under the
+        session prefix (the shutdown capture) are reconciled from a fresh listing, separately from the
+        committed inventory. A File error never leads to another VM operation. True when done.
+        """
+        from app.services.session_output_service import SessionOutputService
+        from app.services.work_node_records import merge_metadata
+
+        node = (
+            await session.execute(
+                select(ComputeSession)
+                .where(ComputeSession.id == node_id, ComputeSession.organization_id == organization_id)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        work = dict((node.provider_metadata or {}).get("file_work") or {}) if node else {}
+        if node is None or work.get("state") != "pending":
+            return True
+        working_bucket = (await PlatformConfigService.get(session, "working_bucket_name") or "").strip()
+        try:
+            from app.adapters.registry import get_storage_adapter
+
+            storage = get_storage_adapter()
+            committed = {f["uri"]: f for f in work.get("files") or []}
+            listed = []
+            listing_failed = None
+            if working_bucket and working_bucket != "null":
+                try:
+                    listed = await storage.list_objects(storage.build_uri(working_bucket, f"sessions/{node.id}/"))
+                except Exception as exc:
+                    # The committed inventory is registered anyway; late writes are reconciled on a retry.
+                    listing_failed = type(exc).__name__
+            entries = [
+                {"filename": f["path"].rsplit("/", 1)[-1], "gcs_uri": f["uri"], "size_bytes": f["size"]}
+                for f in committed.values()
+            ] + [
+                {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
+                for o in listed
+                if o.storage_uri not in committed
+            ]
+            if entries:
+                await SessionOutputService.register_outputs(
+                    session,
+                    session_id=node.id,
+                    organization_id=node.organization_id,
+                    project_id=node.project_id,
+                    experiment_id=node.experiment_id,
+                    user_id=node.user_id,
+                    gcs_files=entries,
+                    source_type="work_node_output",
+                )
+                results_bucket = (await PlatformConfigService.get(session, "results_bucket_name") or "").strip()
+                if working_bucket and results_bucket and results_bucket != "null":
+                    node.gcs_output_prefix = await SessionOutputService.move_outputs_to_results_bucket(
+                        session,
+                        session_id=node.id,
+                        working_bucket=working_bucket,
+                        results_bucket=results_bucket,
+                        organization_id=node.organization_id,
+                    )
+            if listing_failed is not None:
+                await session.commit()  # keep what was registered and moved; only the listing is retried
+                raise RuntimeError(f"listing {listing_failed}")
+            await merge_metadata(
+                session, node_id=node.id, org_id=node.organization_id, key="file_work", value={**work, "state": "done"}
+            )
+            await session.commit()
+            return True
+        except Exception as exc:
+            await session.rollback()
+            attempts = int(work.get("attempts") or 0) + 1
+            state = "pending" if attempts < MAX_FILE_WORK_ATTEMPTS else "exhausted"
+            logger.warning(
+                "Output File work for work node %d failed (attempt %d, %s): %s",
+                node_id,
+                attempts,
+                state,
+                type(exc).__name__,
+            )
+            await merge_metadata(
+                session,
+                node_id=node_id,
+                org_id=organization_id,
+                key="file_work",
+                value={**work, "state": state, "attempts": attempts, "last_error": type(exc).__name__},
+            )
+            await session.commit()
+            return False
 
     @staticmethod
     async def list_work_nodes(
@@ -1017,6 +1117,18 @@ class WorkNodeService:
                 await work_node_lifecycle.advance_launches(get_work_node_adapter(), async_session_factory)
             except Exception:
                 logger.exception("Advancing unfinished work node launches raised")
+            # Released nodes whose output File work is still owed (bounded retries, never a VM operation).
+            owed = (
+                await session.execute(
+                    select(ComputeSession.id, ComputeSession.organization_id).where(
+                        ComputeSession.session_type == "ssh",
+                        ComputeSession.status == "stopped",
+                        ComputeSession.provider_metadata["file_work"]["state"].astext == "pending",
+                    )
+                )
+            ).all()
+            for owed_id, owed_org in owed:
+                await WorkNodeService.settle_file_work(session, owed_id, organization_id=owed_org)
             result = await session.execute(
                 select(ComputeSession).where(
                     ComputeSession.session_type == "ssh",

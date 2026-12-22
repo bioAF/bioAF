@@ -1,6 +1,6 @@
 """Tests for GCE work-node adapter SA hardening (Breakages 1, 2)."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -203,112 +203,6 @@ _GCE_CREDS = dict(
     provider_instance_id="555",
     launch_attempt_id="attempt-1",
 )
-
-
-async def _gce_delete(client, sync=None, **over):
-    provider = _launch_provider()
-    provider._delete_poll_interval = 0
-    sync = sync or AsyncMock(return_value=0)
-    blob = MagicMock()
-    blob.name = "sessions/7/outputs/result.csv"
-    blob.size = 12
-    storage_client = MagicMock()
-    storage_client.bucket.return_value.list_blobs.return_value = [blob]
-    with (
-        patch("google.cloud.compute_v1.InstancesClient", return_value=client),
-        patch("google.cloud.storage.Client", return_value=storage_client),
-        patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
-        patch("app.adapters.work_nodes.gce.run_sync_command", sync),
-    ):
-        result = await provider.delete("bioaf-worknode-7", "us-central1-b", **{**_GCE_CREDS, **over})
-    return result, sync
-
-
-def _not_found():
-    from google.api_core.exceptions import NotFound
-
-    return NotFound("gone")
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_saves_with_recorded_identity_then_confirms_deletion():
-    client = MagicMock()
-    client.get.side_effect = [_gce_instance(), _not_found()]
-    result, sync = await _gce_delete(client)
-    assert sync.call_args.args[0] == "34.1.2.3"
-    assert sync.call_args.kwargs["host_public_key"] == "ssh-ed25519 AAAAhost"
-    assert "|| exit 1" in sync.call_args.kwargs["command"]
-    client.delete.assert_called_once()
-    assert result.stop_failure is None
-    assert result.status.value == "stopped"
-    assert [o.filename for o in result.output_files] == ["result.csv"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("exit_status", [1, 255])
-async def test_gce_delete_keeps_the_vm_when_the_save_fails(exit_status):
-    client = MagicMock()
-    client.get.return_value = _gce_instance()
-    result, _ = await _gce_delete(client, AsyncMock(return_value=exit_status))
-    client.delete.assert_not_called()
-    client.stop.assert_not_called()
-    assert result.stop_failure == "save_failed"
-    assert result.status.value == "running"
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_keeps_the_vm_without_an_address_or_credentials():
-    for over, instance in [
-        ({}, _gce_instance(ip=None)),
-        ({"sync_private_key": None}, _gce_instance()),
-        ({"host_public_key": None}, _gce_instance()),
-        ({"working_bucket": ""}, _gce_instance()),
-    ]:
-        client = MagicMock()
-        client.get.return_value = instance
-        result, sync = await _gce_delete(client, **over)
-        sync.assert_not_called()
-        client.delete.assert_not_called()
-        assert result.stop_failure == "save_failed", over
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_refuses_a_replacement_vm_with_the_same_name():
-    """A VM recreated under the recorded name is a different instance: it is never trusted or deleted."""
-    client = MagicMock()
-    client.get.return_value = _gce_instance(instance_id=999)
-    result, sync = await _gce_delete(client)
-    sync.assert_not_called()
-    client.delete.assert_not_called()
-    assert result.stop_failure == "state_unknown"
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_reports_unknown_when_the_vm_cannot_be_read():
-    client = MagicMock()
-    client.get.side_effect = RuntimeError("permission denied")
-    result, _ = await _gce_delete(client)
-    client.delete.assert_not_called()
-    assert result.stop_failure == "state_unknown"
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_reports_unconfirmed_deletion_after_a_save():
-    client = MagicMock()
-    client.get.return_value = _gce_instance()  # still there after delete
-    result, _ = await _gce_delete(client)
-    client.delete.assert_called_once()
-    assert result.stop_failure == "delete_unconfirmed"
-
-
-@pytest.mark.asyncio
-async def test_gce_delete_of_a_missing_vm_is_stopped():
-    client = MagicMock()
-    client.get.side_effect = _not_found()
-    result, sync = await _gce_delete(client)
-    sync.assert_not_called()
-    client.delete.assert_not_called()
-    assert result.stop_failure is None
 
 
 @pytest.mark.asyncio
