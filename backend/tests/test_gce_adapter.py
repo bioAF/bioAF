@@ -213,6 +213,7 @@ async def test_gce_launch_installs_host_key_labels_attempt_and_returns_instance_
     provider = _launch_provider()
     fake_client = MagicMock()
     fake_client.insert.return_value.result.return_value = None
+    fake_client.insert.return_value.target_id = 4242  # the insert names the VM it made
     fake_client.get.return_value = _gce_instance(instance_id=4242)
     spec = {
         **_launch_vm_spec(),
@@ -401,4 +402,26 @@ async def test_gce_a_malformed_or_earlier_failure_never_proves_nothing_was_made(
     failed = _op(error=MagicMock(errors=[MagicMock()]))
     failed.insert_time = stamp
     outcome, _ = await _settle([request], ops=[failed])
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_settlement_refuses_a_vm_its_insert_operation_does_not_name():
+    """Review round 5: the operation's target ID 777 and a VM 99999 under the name never correlate."""
+    outcome, _ = await _settle([REQ], ops=[_op(error=None, target_id=777)], instance=_gce_instance(instance_id=99999))
+    assert outcome.state == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_gce_a_recorded_creation_never_settles_to_none_on_another_inserts_failure():
+    created = {
+        "key": "us-central1-b",
+        "zone": "us-central1-b",
+        "location": "proj",
+        "state": "created",
+        "sent_at": "2026-12-22T10:00:00+00:00",
+    }
+    failed = _op(error=MagicMock(errors=[MagicMock()]))
+    failed.insert_time = "2026-12-22T10:00:05+00:00"
+    outcome, _ = await _settle([created], ops=[failed])
     assert outcome.state == "unknown"

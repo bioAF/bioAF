@@ -473,6 +473,11 @@ class GceVmInstance(VmInstance):
             # Created (the operation finished cleanly) but not readable yet: still created; the binding's
             # immutable ID is read again before any action.
             logger.warning("Could not read the instance id of %s: %s", instance.name, type(exc).__name__)
+        target_id = str(getattr(operation, "target_id", "") or "")
+        if found is not None and target_id and str(found.id) != target_id:
+            # The VM under the name is not the one this insert made: another attempt's, or a replacement.
+            logger.warning("Work node %s: the VM under its name is not this insert's target", instance.name)
+            return RequestOutcome("uncertain", operation=operation_ref, detail="target_mismatch")
         logger.info("Created GCE instance %s in %s/%s", instance.name, project, zone)
         return RequestOutcome(
             "created",
@@ -911,11 +916,36 @@ class GceVmInstance(VmInstance):
                     logger.warning("Could not read VM %s in %s: %s", name, zone, type(exc).__name__)
                     unknown = True
                     continue
-                if vm is not None:
-                    found.append(vm)
-                    continue
                 target = f"https://www.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{name}"
                 query = f'(operationType = "insert") AND (targetLink = "{target}")'
+                if vm is not None:
+                    if not req.instance_id:
+                        # No recorded answer names it: the VM is this request's only when this request's own
+                        # insert operation names the same immutable ID.
+                        try:
+                            ops = (
+                                [operations.get(project=project, zone=zone, operation=req.operation)]
+                                if req.operation
+                                else [
+                                    op
+                                    for op in operations.list(
+                                        request=compute_v1.ListZoneOperationsRequest(
+                                            project=project, zone=zone, filter=query
+                                        )
+                                    )
+                                    if _inserted_since(op, req.sent_at)
+                                ]
+                            )
+                        except Exception:
+                            unknown = True
+                            continue
+                        targets = {str(getattr(op, "target_id", "") or "") for op in ops if not op.error} - {"", "0"}
+                        if targets and targets != {str(vm.instance.provider_instance_id)}:
+                            logger.warning("Work node %s: the VM under its name is not its insert's target", session_id)
+                            unknown = True
+                            continue
+                    found.append(vm)
+                    continue
                 try:
                     if req.operation:
                         # This request's own operation, recorded from its answer: never another attempt's.
@@ -942,11 +972,21 @@ class GceVmInstance(VmInstance):
                 if any(str(getattr(op.status, "name", op.status)) != "DONE" for op in found_ops):
                     unknown = True
                     continue
+                if req.state == "created" and not any(not op.error for op in found_ops):
+                    # This request was answered "created": another insert's failure never undoes that.
+                    unknown = True
+                    continue
                 if any(not op.error for op in found_ops):
                     # An insert finished without an error after the first read: read the VM again so it
-                    # is bound, never discarded (creation is asynchronous).
+                    # is bound, never discarded (creation is asynchronous). Its immutable ID must be the one
+                    # that insert names.
+                    targets = {str(getattr(op, "target_id", "") or "") for op in found_ops if not op.error} - {"", "0"}
+                    expected = req.instance_id or (next(iter(targets)) if len(targets) == 1 else None)
+                    if len(targets) > 1:
+                        unknown = True
+                        continue
                     try:
-                        vm = read_vm(project, zone, req.instance_id)
+                        vm = read_vm(project, zone, expected)
                     except Exception as exc:
                         logger.warning("Could not re-read VM %s in %s: %s", name, zone, type(exc).__name__)
                         unknown = True
