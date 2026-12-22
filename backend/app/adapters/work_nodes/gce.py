@@ -54,6 +54,9 @@ from app import runtime
 
 logger = logging.getLogger("bioaf.adapters.work_nodes.gce")
 
+# The order a launch tries the configured region's zones in (avoiding -a, often capacity-constrained).
+GCE_ZONE_SUFFIXES = ("b", "c", "f", "a")
+
 # In-memory session store for local mode
 _local_vms: dict[str, dict] = {}
 
@@ -483,6 +486,19 @@ class GceVmInstance(VmInstance):
             machine_type=machine_type,
         )
 
+    async def launch_target(self, vm_spec: dict):
+        """The zones a new launch may use: the configured zone's region, in the established order."""
+        from app.platform.work_node_inventory import LaunchTarget, Placement
+
+        cfg = await self.load_gcp_config(force=True)
+        project = vm_spec.get("gcp_project_id") or cfg.get("gcp_project_id", "")
+        configured_zone = vm_spec.get("gcp_zone") or cfg.get("gcp_zone", "")
+        if not project or not configured_zone:
+            raise ValidationError("GCP project or zone not configured")
+        region = configured_zone.rsplit("-", 1)[0]
+        zones = tuple(Placement(zone=f"{region}-{suffix}") for suffix in GCE_ZONE_SUFFIXES)
+        return LaunchTarget("gce", project, region, zones, network=vm_spec.get("network") or "default")
+
     async def inspect_image(self, reference: dict) -> list | None:
         """The GCE image a launch reference names, as neutral facts (see ``vm_image_policy``).
 
@@ -543,8 +559,7 @@ class GceVmInstance(VmInstance):
         # Derive region and build a list of zones to try, avoiding repeated
         # capacity failures in a single zone.
         region = configured_zone.rsplit("-", 1)[0]
-        zone_suffixes = ["b", "c", "f", "a"]
-        zones_to_try = [f"{region}-{s}" for s in zone_suffixes]
+        zones_to_try = [f"{region}-{s}" for s in GCE_ZONE_SUFFIXES]
 
         session_id = vm_spec.get("session_id", 0)
         user_id = vm_spec.get("user_id", 0)

@@ -13,7 +13,6 @@ from app.database import get_session
 from app.api.dependencies import has_effective_permission, require_permission
 from app.platform.platform_config_service import PlatformConfigService
 from app.services.work_node_service import WorkNodeService
-from app.services.machine_types import MACHINE_TYPES
 from app.schemas.work_node import (
     WorkNodeLaunchRequest,
     WorkNodeResponse,
@@ -67,6 +66,7 @@ def _work_node_response(cs) -> WorkNodeResponse:
         cpu_cores=cs.cpu_cores,
         memory_gb=cs.memory_gb,
         requested_disk_gb=cs.requested_disk_gb,
+        allocation=(cs.provider_metadata or {}).get("allocation"),
         status=cs.status,
         stop_failure=cs.stop_failure,
         ssh_policy_revision=cs.ssh_policy_revision,
@@ -113,17 +113,25 @@ async def _get_config_value(session: AsyncSession, key: str) -> str | None:
 async def list_machine_types(
     current_user: dict = require_permission("work_nodes", "view"),
 ):
-    return [
-        MachineTypeResponse(
-            name=mt["name"],
-            category=mt["category"],
-            cpu=mt["cpu"],
-            memory_gb=mt["memory_gb"],
-            gpu=mt.get("gpu"),
-            description=mt["description"],
+    from app.services.machine_types import get_machine_type, offered_machines, work_node_provider
+
+    rows = []
+    for resolved in offered_machines(work_node_provider()):
+        mt = get_machine_type(resolved.name) or {}
+        rows.append(
+            MachineTypeResponse(
+                name=resolved.name,
+                category=mt["category"],
+                cpu=mt["cpu"],
+                memory_gb=mt["memory_gb"],
+                gpu=mt.get("gpu"),
+                description=mt["description"],
+                available=resolved.available,
+                unavailable_reason=resolved.unavailable_reason,
+                native_type=resolved.native_type,
+            )
         )
-        for mt in MACHINE_TYPES
-    ]
+    return rows
 
 
 # -- Sessions --

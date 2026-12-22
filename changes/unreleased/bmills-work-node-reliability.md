@@ -14,5 +14,12 @@
 - Mark a Work Node version ready only when its build produced exactly one private image owned by this
   installation, and launch that exact image. A launch never picks the newest image that shares a name,
   and never boots an image ID it cannot verify as this installation's build.
+- Offer and launch exactly the machine a Work Node choice advertises. On AWS the 16-CPU V100 choice
+  would launch an 8-vCPU `p3.2xlarge`, so it is shown as unavailable and refused instead of shrunk;
+  choices that are the same EC2 machine are listed once (older clients can still send either name).
+  Each new node records the native machine it was requested as (`allocation` in the API).
+- Publish every deployed AWS public subnet as a Work Node placement candidate (`work_node_subnets`,
+  a new compute output that changes no resources). Until the compute deployment is refreshed, the one
+  existing subnet stays the only candidate.
 - Keep a Work Node's reported SSH policy and launch record when they arrive while the node is still
   launching.

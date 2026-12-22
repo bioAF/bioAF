@@ -68,3 +68,27 @@ describe("resolveWorkNodeProfiles", () => {
     expect(byId.large.machineType).toBeNull();
   });
 });
+
+describe("unavailable machine types (the API's provider resolution)", () => {
+  const v100Unavailable = fullCatalog.map((m) =>
+    m.name === "n1-standard-16-nvidia-tesla-v100"
+      ? { ...m, available: false, unavailable_reason: "fewer_vcpus_than_advertised" }
+      : m
+  );
+
+  it("never offers an unavailable machine type as a quick choice", () => {
+    const onlyV100 = v100Unavailable.filter((m) => m.name !== "n1-standard-8-nvidia-tesla-t4");
+    const gpu = resolveWorkNodeProfiles(onlyV100).find((p) => p.id === "gpu");
+    expect(gpu?.machineType).toBeNull();
+  });
+
+  it("still resolves the available GPU when another is unavailable", () => {
+    const gpu = resolveWorkNodeProfiles(v100Unavailable).find((p) => p.id === "gpu");
+    expect(gpu?.machineType?.name).toBe("n1-standard-8-nvidia-tesla-t4");
+  });
+
+  it("treats a machine type without an availability field (an older API) as available", () => {
+    const profiles = resolveWorkNodeProfiles(fullCatalog);
+    expect(profiles.find((p) => p.id === "gpu")?.machineType?.name).toBe("n1-standard-8-nvidia-tesla-t4");
+  });
+});

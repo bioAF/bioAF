@@ -182,3 +182,95 @@ async def test_ec2_a_lost_reply_stays_requested_and_settles_to_its_instance():
         outcome = await provider.settle_launch(entries, session_id=7)
     assert outcome.state == "created"
     assert len(ec2.requests()) == 1
+
+
+# -- Launch target: one coherent deployment snapshot per launch (stage 3) -------------------------
+
+
+def _subnets_doc(*subnets, version=1, vpc="vpc-1"):
+    import json
+
+    return json.dumps(
+        {"version": version, "vpc_id": vpc, "subnets": [{"id": s, "availability_zone": z} for s, z in subnets]}
+    )
+
+
+async def _ec2_target(config_overrides: dict):
+    provider = _ec2_provider()
+    stored = {**provider._aws_config, **config_overrides}
+
+    async def reload(force=False):
+        provider._aws_config = dict(stored)
+        return provider._aws_config
+
+    with patch.object(provider, "load_config", side_effect=reload):
+        return await provider.launch_target(_spec())
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_deployment_has_its_one_subnet_as_the_only_candidate():
+    target = await _ec2_target({"aws_work_node_subnets": "null"})
+    assert [(p.subnet_id, p.zone) for p in target.placements] == [("subnet-a", None)]
+    assert (target.provider, target.location, target.region) == ("ec2", "111122223333", "us-west-1")
+
+
+@pytest.mark.asyncio
+async def test_deployed_subnets_are_candidates_in_index_order_one_per_zone():
+    doc = _subnets_doc(("subnet-a", "us-west-1a"), ("subnet-b", "us-west-1c"), ("subnet-c", "us-west-1a"))
+    target = await _ec2_target({"aws_work_node_subnets": doc})
+    assert [(p.subnet_id, p.zone) for p in target.placements] == [
+        ("subnet-a", "us-west-1a"),
+        ("subnet-b", "us-west-1c"),
+    ]
+    assert target.network == "vpc-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "doc",
+    [
+        "{not json",
+        _subnets_doc(("subnet-a", "us-west-1a"), version=2),
+        _subnets_doc(),
+        _subnets_doc(("subnet-z", "us-west-1a"), ("subnet-a", "us-west-1c")),  # index zero is another subnet
+        '{"version": 1, "vpc_id": "vpc-1", "subnets": [{"id": "subnet-a"}]}',
+    ],
+)
+async def test_a_malformed_or_mixed_candidate_document_refuses_the_launch_without_falling_back(doc):
+    from app.exceptions import ValidationError
+
+    with pytest.raises(ValidationError):
+        await _ec2_target({"aws_work_node_subnets": doc})
+
+
+@pytest.mark.asyncio
+async def test_each_launch_reads_a_fresh_snapshot_not_the_cached_configuration():
+    provider = _ec2_provider()
+    stored = {**provider._aws_config, "aws_work_node_subnets": "null"}
+    calls = []
+
+    async def reload(force=False):
+        calls.append(force)
+        provider._aws_config = dict(stored)
+        return provider._aws_config
+
+    with patch.object(provider, "load_config", side_effect=reload):
+        await provider.launch_target(_spec())
+        stored["aws_work_node_subnet_id"] = "subnet-new"
+        target = await provider.launch_target(_spec())
+    assert calls == [True, True]
+    assert target.placements[0].subnet_id == "subnet-new"
+
+
+@pytest.mark.asyncio
+async def test_gce_candidates_are_the_configured_regions_zones_in_the_existing_order():
+    provider = _gce_provider()
+    with patch.object(provider, "load_gcp_config", new=AsyncMock(return_value=provider._gcp_config)):
+        target = await provider.launch_target(_spec(gcp_zone="europe-west4-a"))
+    assert [p.zone for p in target.placements] == [
+        "europe-west4-b",
+        "europe-west4-c",
+        "europe-west4-f",
+        "europe-west4-a",
+    ]
+    assert (target.provider, target.location, target.region) == ("gce", "proj", "europe-west4")

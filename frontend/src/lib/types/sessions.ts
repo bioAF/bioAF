@@ -378,6 +378,11 @@ export interface MachineType {
   memory_gb: number;
   gpu: string | null;
   description: string;
+  /** Whether this installation's cloud can launch it; absent from older APIs (treated as available). */
+  available?: boolean;
+  unavailable_reason?: string | null;
+  /** The provider's own machine this choice launches. */
+  native_type?: string | null;
 }
 
 export interface DataMount {

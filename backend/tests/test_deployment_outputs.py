@@ -291,3 +291,61 @@ async def test_aws_compute_deploy_writes_no_gke_location(session, db_engine):
     await session.commit()
 
     assert await _committed(db_engine, "gke_cluster_location") is None
+
+
+SUBNETS_DOC = '{"version":1,"vpc_id":"vpc-1","subnets":[{"id":"subnet-a","availability_zone":"us-west-1a"}]}'
+
+
+def test_the_work_node_placement_candidates_are_an_aws_compute_output():
+    assert COMPUTE_AWS_OUTPUTS["work_node_subnets"] == "aws_work_node_subnets"
+    assert "aws_work_node_subnets" not in COMPUTE_OUTPUTS.values()
+
+
+@pytest.mark.asyncio
+async def test_aws_deploy_records_the_candidates_and_blanks_them_when_the_stack_has_none(session, db_engine):
+    from tests.test_deployment_characterization import _deploy
+
+    user_id = await _seed_user(session)
+    await _seed_config(
+        session,
+        cloud_provider="aws",
+        aws_account_id="111122223333",
+        aws_region="us-west-1",
+        terraform_initialized="true",
+        compute_deployed="false",
+        storage_deployed="true",
+        aws_codebuild_project="bioaf-build",
+        aws_work_node_subnets="stale",
+    )
+    for doc, expected in ((SUBNETS_DOC, SUBNETS_DOC), ("", "null")):
+        with patch("app.services.stack_deployment._ensure_aws_cluster_autoscaler", AsyncMock(return_value="installed")):
+            await _deploy(
+                session,
+                user_id,
+                {
+                    "compute": [
+                        _event(
+                            "apply_complete",
+                            extra={"outputs": _outputs(cluster_name="eks", work_node_subnets=doc)},
+                        )
+                    ]
+                },
+            )
+        await session.commit()
+        await _seed_config(session, compute_deployed="false")
+        assert await _committed(db_engine, "aws_work_node_subnets") == expected
+
+
+@pytest.mark.asyncio
+async def test_aws_sync_restores_the_candidates_and_keeps_them_when_the_output_is_blank(session, db_engine):
+    from app.services.stack_deployment import sync_compute_config
+
+    await _seed_config(session, cloud_provider="aws", aws_work_node_subnets=SUBNETS_DOC)
+    for doc in ("", SUBNETS_DOC.replace("subnet-a", "subnet-z")):
+        with patch(
+            "app.services.stack_deployment.TerraformExecutor.read_module_outputs",
+            AsyncMock(return_value=_outputs(cluster_name="eks", work_node_subnets=doc)),
+        ):
+            await sync_compute_config(session)
+        await session.commit()
+    assert await _committed(db_engine, "aws_work_node_subnets") == SUBNETS_DOC.replace("subnet-a", "subnet-z")

@@ -394,6 +394,7 @@ class Ec2VmInstance(VmInstance):
                     "aws_account_id",
                     "working_bucket_name",
                     "aws_work_node_subnet_id",
+                    "aws_work_node_subnets",
                     "aws_work_node_security_group_id",
                     "aws_work_node_instance_profile",
                 ],
@@ -432,6 +433,58 @@ class Ec2VmInstance(VmInstance):
 
     def _clean(self, value) -> str:
         return value if value and value != "null" else ""
+
+    async def launch_target(self, vm_spec: dict):
+        """The deployed subnets a new launch may use, from a fresh read of this deployment's configuration.
+
+        ``aws_work_node_subnets`` (versioned JSON) lists every candidate in index order; index zero must be
+        the subnet ``aws_work_node_subnet_id`` names, or the two keys come from different deployments and
+        nothing is launched. A deployment from before that output has its one subnet as the only candidate.
+        One candidate per availability zone, first wins (zonal idempotency).
+        """
+        import json
+
+        from app.platform.work_node_inventory import LaunchTarget, Placement
+
+        cfg = await self.load_config(force=True)
+        subnet_id = self._clean(cfg.get("aws_work_node_subnet_id"))
+        if not subnet_id or not self._clean(cfg.get("aws_work_node_security_group_id")):
+            raise ValidationError("Work-node networking is not deployed. Deploy compute infrastructure first.")
+        region = self._clean(cfg.get("aws_region"))
+        account = self._clean(cfg.get("aws_account_id"))
+        raw = self._clean(cfg.get("aws_work_node_subnets"))
+        if not raw:
+            return LaunchTarget("ec2", account, region, (Placement(zone=None, subnet_id=subnet_id),))
+        refused = ValidationError(
+            "This installation's Work Node networking does not match one deployment. "
+            "Refresh the compute deployment, then launch again."
+        )
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            raise refused from None
+        subnets = doc.get("subnets") if isinstance(doc, dict) else None
+        if (
+            not isinstance(doc, dict)
+            or doc.get("version") != 1
+            or not isinstance(doc.get("vpc_id"), str)
+            or not isinstance(subnets, list)
+            or not subnets
+            or not all(
+                isinstance(s, dict) and isinstance(s.get("id"), str) and isinstance(s.get("availability_zone"), str)
+                for s in subnets
+            )
+            or subnets[0]["id"] != subnet_id
+        ):
+            raise refused
+        placements: list[Placement] = []
+        zones: set[str] = set()
+        for s in subnets:
+            if s["availability_zone"] in zones:
+                continue
+            zones.add(s["availability_zone"])
+            placements.append(Placement(zone=s["availability_zone"], subnet_id=s["id"]))
+        return LaunchTarget("ec2", account, region, tuple(placements), network=doc["vpc_id"])
 
     async def inspect_image(self, reference: dict) -> list | None:
         """The AMIs a launch reference names, as neutral facts (see ``vm_image_policy``).

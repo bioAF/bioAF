@@ -19,7 +19,7 @@ import {
   projectOptionsFromError,
   type ProjectOptions,
 } from "@/lib/projectOptions";
-import { resolveWorkNodeProfiles } from "@/lib/workNodeProfiles";
+import { isMachineAvailable, resolveWorkNodeProfiles } from "@/lib/workNodeProfiles";
 import type { WorkNodeRecreatePrefill } from "@/lib/sessionRecreate";
 import { useLaunchSelection } from "@/components/launch/useLaunchSelection";
 import { ExperimentPicker } from "@/components/experiments/ExperimentPicker";
@@ -345,11 +345,14 @@ export function WorkNodeLaunchDialog({
                             <button
                               key={mt.name}
                               type="button"
+                              disabled={!isMachineAvailable(mt)}
                               onClick={() => setSelectedMachineType(mt.name)}
                               className={`w-full text-left p-2 border rounded-lg text-xs transition-colors ${
-                                selectedMachineType === mt.name
-                                  ? "border-bioaf-500 bg-bioaf-50"
-                                  : "border-gray-200 hover:border-gray-300"
+                                !isMachineAvailable(mt)
+                                  ? "border-gray-200 opacity-50 cursor-not-allowed"
+                                  : selectedMachineType === mt.name
+                                    ? "border-bioaf-500 bg-bioaf-50"
+                                    : "border-gray-200 hover:border-gray-300"
                               }`}
                             >
                               <div className="flex justify-between items-center">
@@ -359,6 +362,11 @@ export function WorkNodeLaunchDialog({
                                   {mt.gpu ? ` / ${mt.gpu}` : ""}
                                 </span>
                               </div>
+                              {!isMachineAvailable(mt) && (
+                                <div className="mt-1 text-gray-500">
+                                  Not available on this installation&apos;s cloud
+                                </div>
+                              )}
                             </button>
                           ))}
                         </div>

@@ -1145,6 +1145,19 @@ class WorkNodeProvider(ABC):
     async def list_vms(self, filters: dict | None = None) -> list[VmStatus]:
         """List active work node VMs."""
 
+    async def launch_target(self, vm_spec: dict):
+        """Where a new launch may place its VM (LaunchTarget), from one fresh deployment snapshot.
+
+        Raises ValidationError when the deployment is missing, malformed or mixed: no fallback.
+        """
+        from app.exceptions import ValidationError
+
+        raise ValidationError(f"{type(self).__name__} cannot place Work Nodes")
+
+    async def inspect_image(self, reference: dict) -> list | None:
+        """The images a launch reference names, as ``vm_image_policy.VmImageFacts`` (None: unreadable)."""
+        return None
+
     async def settle_launch(self, requests: list[dict], *, session_id: int):
         """The settled outcome of a launch attempt from its recorded provider requests (LaunchOutcome).
 

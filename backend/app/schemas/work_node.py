@@ -38,6 +38,9 @@ class WorkNodeResponse(BaseModel):
     cpu_cores: int
     memory_gb: int
     requested_disk_gb: int | None = None
+    # The native machine this node was requested as (provider, native type, vCPUs, memory and unit, GPU),
+    # recorded at launch; null for nodes launched before allocations were recorded.
+    allocation: dict | None = None
     status: str
     # Set while status is "stop_failed": save_failed | delete_unconfirmed | state_unknown.
     stop_failure: str | None = None
@@ -75,6 +78,12 @@ class MachineTypeResponse(BaseModel):
     memory_gb: int
     gpu: str | None = None
     description: str
+    # Whether this installation's provider can launch this choice, and why not. A choice whose native
+    # machine would be smaller than advertised is unavailable rather than shrunk.
+    available: bool = True
+    unavailable_reason: str | None = None
+    # The provider's own machine this choice launches (GCE machine type or EC2 instance type).
+    native_type: str | None = None
 
 
 class WorkNodeSettings(BaseModel):

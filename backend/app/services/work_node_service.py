@@ -121,6 +121,16 @@ class WorkNodeService:
         if not mt:
             valid_names = sorted(m["name"] for m in MACHINE_TYPES)
             raise ValidationError(f"Invalid machine type: {machine_type}. Valid types: {', '.join(valid_names)}")
+        # The same resolution the catalog list uses (step 11): a choice this provider cannot launch at its
+        # advertised size is refused, never shrunk, whatever the client sent.
+        from app.services.machine_types import resolve_machine, work_node_provider
+
+        machine = resolve_machine(machine_type, work_node_provider())
+        if machine is None or not machine.available:
+            raise ValidationError(
+                f"The machine type {machine_type} is not available on this installation's cloud. "
+                "Choose another machine type."
+            )
 
         # Validate environment version is ready and is a work_node environment
         try:
@@ -319,8 +329,10 @@ class WorkNodeService:
                 "organization_id": compute_session.organization_id,
                 "user_id": user_id,
                 "machine_type": machine_type,
-                "gce_machine_type": mt.get("gce_machine_type", machine_type),
-                "ec2_instance_type": mt.get("ec2_instance_type", machine_type),
+                # The resolved native machine (the one decision); the per-cloud names stay for older readers.
+                "native_machine_type": machine.native_type,
+                "gce_machine_type": machine.native_type if machine.provider == "gcp" else mt.get("gce_machine_type"),
+                "ec2_instance_type": machine.native_type if machine.provider == "aws" else mt.get("ec2_instance_type"),
                 **image.as_spec(),
                 "input_files": input_files_spec,
                 "heartbeat_token": heartbeat_token,
@@ -368,10 +380,10 @@ class WorkNodeService:
             disk_type = (config_map.get("work_node_boot_disk_type") or "").strip()
             vm_spec["boot_disk_type"] = disk_type if disk_type and disk_type != "null" else DEFAULT_BOOT_DISK_TYPE
 
-            # GPU accelerator info
-            if mt.get("accelerator_type"):
-                vm_spec["accelerator_type"] = mt["accelerator_type"]
-                vm_spec["accelerator_count"] = mt.get("accelerator_count", 1)
+            # GPU accelerator info (GCE attaches it; on EC2 the GPU ships with the instance type)
+            if machine.accelerator_type:
+                vm_spec["accelerator_type"] = machine.accelerator_type
+                vm_spec["accelerator_count"] = machine.gpu_count
 
             # Commit 'starting' before launching. The GCE adapter kicks off a
             # background readiness poll that can mark the session 'running' (on
@@ -409,6 +421,7 @@ class WorkNodeService:
 
             compute_session.provider_metadata = {
                 **(compute_session.provider_metadata or {}),
+                "allocation": machine.allocation(),
                 JOURNAL_KEY: new_journal(runner=launch_runner(), reserved_at=datetime.now(timezone.utc)).to_dict(),
             }
             node_id, node_org, attempt_id = (

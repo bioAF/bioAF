@@ -77,6 +77,9 @@ COMPUTE_AWS_OUTPUTS: OutputMap = {
     "oidc_provider_url": "eks_oidc_provider_url",
     "cluster_autoscaler_role_arn": "cluster_autoscaler_role_arn",
     "work_node_subnet_id": "aws_work_node_subnet_id",
+    # Every placement candidate (step 11): versioned JSON, index zero the same subnet as above. An older
+    # stack has no such output, so its single subnet stays the only candidate.
+    "work_node_subnets": "aws_work_node_subnets",
     "work_node_security_group_id": "aws_work_node_security_group_id",
     "work_node_instance_profile": "aws_work_node_instance_profile",
     # Plan 03B private backend sync: empty until the application network is recorded and peered.

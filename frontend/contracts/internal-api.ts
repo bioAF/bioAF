@@ -13745,6 +13745,11 @@ export interface components {
         };
         /** MachineTypeResponse */
         MachineTypeResponse: {
+            /**
+             * Available
+             * @default true
+             */
+            available: boolean;
             /** Category */
             category: string;
             /** Cpu */
@@ -13757,6 +13762,10 @@ export interface components {
             memory_gb: number;
             /** Name */
             name: string;
+            /** Native Type */
+            native_type?: string | null;
+            /** Unavailable Reason */
+            unavailable_reason?: string | null;
         };
         /** ManifestEntryResponse */
         ManifestEntryResponse: {
@@ -18952,6 +18961,10 @@ export interface components {
         WorkNodeResponse: {
             /** Access Url */
             access_url?: string | null;
+            /** Allocation */
+            allocation?: {
+                [key: string]: unknown;
+            } | null;
             /** Cpu Cores */
             cpu_cores: number;
             /**
