@@ -142,7 +142,11 @@ def verify_ec2(
     """
     created_at = None
     if binding is not None:
-        if binding.get("provider_instance_id") and binding["provider_instance_id"] != instance_id:
+        # The recorded binding must be complete and agree with itself: its immutable ID (an EC2 instance's
+        # name is that ID) and its launch attempt are all required, and all must name this instance.
+        if not binding.get("provider_instance_id") or not binding.get("launch_attempt_id"):
+            return _refuse("identity: the recorded binding is incomplete")
+        if binding["provider_instance_id"] != instance_id or binding.get("instance_name") not in (None, instance_id):
             return _refuse("identity: the recorded instance ID differs")
         expected = {
             "bioaf-session": str(binding["session_id"]),
@@ -254,8 +258,10 @@ def verify_gce(
         expected_session = str(binding["session_id"])
         expected_owner = str(binding["user_id"])
         recorded_key = binding.get("host_public_key")
-        if not expected_id or not recorded_key:
-            return _refuse("identity: the binding has no immutable ID or host key")
+        if not expected_id or not recorded_key or not binding.get("launch_attempt_id"):
+            return _refuse("identity: the binding has no immutable ID, launch or host key")
+        if binding.get("instance_name") not in (None, name):
+            return _refuse("identity: the recorded VM name differs")
     else:
         if session_id is None or user_id is None:
             return _refuse("identity: the session and owner are required")
@@ -279,11 +285,7 @@ def verify_gce(
         not labels.get("bioaf-launch") or not _same_moment(instance.creation_timestamp, created_at)
     ):
         return _refuse("identity: the VM was not made by the recorded creation")
-    if (
-        binding is not None
-        and binding.get("launch_attempt_id")
-        and labels.get("bioaf-launch") != binding["launch_attempt_id"]
-    ):
+    if binding is not None and labels.get("bioaf-launch") != binding["launch_attempt_id"]:
         return _refuse("identity: the VM's launch differs")
     published = next((i.value for i in instance.metadata.items if i.key == "bioaf-host-public-key"), None)
     fingerprint = key_fingerprint(published)

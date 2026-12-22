@@ -12,7 +12,8 @@ You need existing read-only access: `ec2:DescribeInstances` and `cloudtrail:Look
 ## What is checked
 
 - **The trusted record.** With PostgreSQL readable, the session's committed binding (the query
-  below). With the database down too, the provider's own record of the original creation: the
+  below), which must be complete: an immutable ID, a launch attempt and a recorded host key, with its
+  recorded name agreeing with the instance checked. A binding missing any of them is refused. With the database down too, the provider's own record of the original creation: the
   successful `RunInstances` event in the region's CloudTrail history (AWS), or the successful zonal
   insert operation for the VM's name (GCP), whose target ID is the VM's numeric ID.
 - **The current instance** must have that immutable ID and carry this installation's, session's,

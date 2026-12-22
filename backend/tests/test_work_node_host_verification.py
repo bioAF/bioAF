@@ -472,3 +472,40 @@ def test_gce_verification_from_the_binding_refuses_another_owner():
         binding={**GCE_BINDING, "user_id": 4},
     )
     assert not result.verified and "owner" in result.reason
+
+
+# -- Review round 2: a recorded binding must be complete and agree with itself --------------------------
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"provider_instance_id": None},
+        {"instance_name": "i-0other"},
+        {"launch_attempt_id": None},
+    ],
+)
+def test_ec2_verification_refuses_an_incomplete_or_conflicting_recorded_binding(change):
+    ec2, trail = _ec2()
+    result = verify_ec2(ec2, trail, instance_id="i-0abc", installation=INSTALLATION, binding={**BINDING, **change})
+    assert not result.verified
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"instance_name": "bioaf-worknode-other"},
+        {"launch_attempt_id": None},
+    ],
+)
+def test_gce_verification_refuses_an_incomplete_or_conflicting_recorded_binding(change):
+    instances, ops = _gce()
+    result = verify_gce(
+        instances,
+        ops,
+        project="proj",
+        zone="us-central1-b",
+        name="bioaf-worknode-7",
+        binding={**GCE_BINDING, **change},
+    )
+    assert not result.verified

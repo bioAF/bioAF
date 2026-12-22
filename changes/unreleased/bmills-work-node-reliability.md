@@ -89,3 +89,5 @@
 - Launch an EC2 Work Node only from a complete deployment (Region, account, instance profile, and subnets
   in that Region); settle a GCE launch only from its own attempt's VM and its own insert operation (kept
   even when the answer was uncertain), never another attempt's under the same name.
+- Refuse Work Node host verification from a recorded binding that lacks its immutable ID or launch, or whose
+  recorded name names another instance.
