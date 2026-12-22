@@ -578,7 +578,8 @@ class Ec2VmInstance(VmInstance):
         if inst is _UNKNOWN:
             return InstanceObservation(state="unknown")
         if inst is None:
-            return InstanceObservation(state="absent")
+            # NotFound also answers while DescribeInstances lags a create: never proof of termination alone.
+            return InstanceObservation(state="absent", absence_proven=False)
         tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
         recorded_id = binding.get("provider_instance_id")
         matches = (

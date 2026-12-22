@@ -110,11 +110,14 @@ class InstanceObservation:
     no such instance) or unknown (the read failed). ``identity_matches`` is False when the instance
     under the recorded name or ID carries another session's or launch's labels or another immutable ID:
     such an instance is never contacted, bound or deleted. ``gpu_count`` and ``native_type`` are the
-    provider's own report, for comparison with the requested allocation.
+    provider's own report, for comparison with the requested allocation. ``absence_proven`` is False when
+    an ``absent`` answer cannot by itself prove the instance is gone (EC2's NotFound also answers for an
+    instance its reads do not show yet): the lifecycle then needs its own termination evidence.
     """
 
     state: str
     identity_matches: bool = True
+    absence_proven: bool = True
     instance_id: str | None = None
     external_address: str | None = None
     internal_address: str | None = None

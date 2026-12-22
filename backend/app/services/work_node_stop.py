@@ -546,12 +546,25 @@ def _address(observation, sync_route: str | None) -> str | None:
     return observation.internal_address if sync_route == "private-v1" else observation.external_address
 
 
+def _gone(observation, *, terminated_by_us: bool) -> bool:
+    """Whether ``observation`` proves the bound VM gone: the provider reports it terminated, or answers that
+    no such instance exists where that answer is authoritative, or after this VM's termination was accepted."""
+    if observation.state == "terminated":
+        return True
+    return observation.state == "absent" and (observation.absence_proven or terminated_by_us)
+
+
+def _termination_accepted(state: dict, vm: str | None) -> bool:
+    return state.get("delete") == "accepted" and bool(vm) and (state.get("save") or {}).get("vm") == vm
+
+
 async def _confirm_gone(adapter, binding: dict) -> bool:
+    """Poll after this VM's termination was accepted (so an EC2 NotFound counts as gone)."""
     import asyncio
 
     for _ in range(DELETE_POLLS):
         observation = await adapter.observe_instance(binding)
-        if observation.state in ("absent", "terminated"):
+        if _gone(observation, terminated_by_us=True):
             return True
         await asyncio.sleep(DELETE_POLL_INTERVAL)
     return False
@@ -568,6 +581,11 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
         return StopResult(None, prefix=prefix)  # simulated nodes have no VM and nothing to save
     observation = await adapter.observe_instance(binding)
     if observation.state == "unknown" or (observation.state not in ("absent",) and not observation.identity_matches):
+        return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
+    vm = node.provider_instance_id or node.gce_instance_name
+    if observation.state == "absent" and not _gone(observation, terminated_by_us=_termination_accepted(state, vm)):
+        # Not proven gone (EC2 can answer NotFound for an instance it does not show yet): never released on it.
+        logger.warning("Work node %s: its VM is not listed, and nothing proves it terminated", node.id)
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
     committed = state.get("save") if (state.get("save") or {}).get("vm") == node.provider_instance_id else None
     if observation.state in ("absent", "terminated"):
@@ -653,7 +671,10 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
     if not await claim.renew():
         raise ClaimLost()
-    await adapter.delete_instance(binding)
+    if not await adapter.delete_instance(binding):
+        return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
+    state = {**state, "delete": "accepted"}
+    await claim.store(state)  # this VM's termination is accepted: its later absence is evidence it is gone
     if not await _confirm_gone(adapter, binding):
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
     return StopResult(None, files=result.files, prefix=prefix)

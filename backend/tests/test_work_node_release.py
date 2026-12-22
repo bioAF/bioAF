@@ -152,8 +152,9 @@ async def test_a_proven_save_is_committed_then_the_original_vm_is_deleted_and_co
     assert call.kwargs["address"] in ("34.0.0.9", "34.1.2.3")
     assert call.kwargs["sync_private_key"] == "sync-private"
     assert call.kwargs["operations"].usual_prefix == "gs://bioaf-working/sessions/7/outputs/"
-    (stored,) = claim.stored
+    stored, accepted = claim.stored  # the save before deletion is requested, then its acceptance
     assert stored["save"]["files"][0]["path"] == "r.csv" and stored["delete"] == "requested"
+    assert accepted["delete"] == "accepted"
     assert len(_deletes(cloud, fake)) == 1
 
 
@@ -310,3 +311,56 @@ async def test_a_change_found_just_before_deletion_keeps_the_vm(cloud):
     result, _, _ = await _release(provider, patches, _node(cloud, instance), changed="files were added or removed")
     assert result.stop_failure == "save_failed"
     assert not _deletes(cloud, fake)
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_not_found_before_any_accepted_termination_is_never_taken_for_gone():
+    # DescribeInstances can answer NotFound for an instance that exists (it lags a create), so with no
+    # termination of this VM accepted or observed, absence is unknown: nothing is recorded and nothing waits.
+    provider, fake, instance, patches = _ec2_cloud()
+    fake.hidden.add(instance["id"])
+    result, saver, claim = await _release(provider, patches, _node("aws", instance))
+    assert result.stop_failure == "state_unknown"
+    assert result.evidence_gap is None
+    saver.assert_not_awaited()
+    assert not claim.stored and not _deletes("aws", fake)
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_not_found_after_this_vms_termination_was_accepted_releases():
+    provider, fake, instance, patches = _ec2_cloud()
+    fake.hidden.add(instance["id"])
+    saved = {"vm": instance["id"], "files": [], "count": 0}
+    node = _node("aws", instance, metadata={"stop": {"save": saved, "delete": "accepted"}})
+    result, saver, _ = await _release(provider, patches, node)
+    assert result.stop_failure is None and result.evidence_gap is None
+    saver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_ec2_instance_that_vanishes_after_its_termination_is_accepted_is_confirmed_gone():
+    provider, fake, instance, patches = _ec2_cloud()
+    real = fake.terminate_instances
+
+    def terminate_then_vanish(InstanceIds):
+        out = real(InstanceIds)
+        fake.hidden.update(InstanceIds)
+        return out
+
+    fake.terminate_instances = terminate_then_vanish
+    result, _, claim = await _release(provider, patches, _node("aws", instance))
+    assert result.stop_failure is None
+    assert claim.stored[-1]["delete"] == "accepted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cloud", ["aws", "gcp"])
+async def test_a_refused_termination_is_never_polled_into_a_release(cloud):
+    provider, fake, instance, patches = CLOUDS[cloud]()
+    if cloud == "aws":
+        fake.terminate_error = RuntimeError("denied")
+    else:
+        fake.delete_error = RuntimeError("denied")
+    result, _, claim = await _release(provider, patches, _node(cloud, instance))
+    assert result.stop_failure == "delete_unconfirmed"
+    assert claim.stored[-1]["delete"] == "requested"
