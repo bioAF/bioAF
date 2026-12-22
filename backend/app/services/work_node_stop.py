@@ -1182,7 +1182,7 @@ async def relay_file(
     """Stream ``source`` from the node through the backend into ``op``'s fresh object, resuming the relay
     recorded on ``op``. Returns the object's URI once published, or None (progress kept for the next
     attempt). The relay state (a GCS session URL is a bearer credential) is stored encrypted, never logged."""
-    from app.adapters.storage.relay import RELAY_CHUNK_BYTES, RelayStateInvalid
+    from app.adapters.storage.relay import RelayStateInvalid
     from app.platform.shell_args import shell_join
 
     remaining = (progress.save_deadline - _now() - RELAY_RESERVE).total_seconds()
@@ -1201,7 +1201,7 @@ async def relay_file(
         except RelayStateInvalid:
             relay = await storage.open_relay(dest, source.size, None)
         while relay.offset < source.size:
-            length = min(RELAY_CHUNK_BYTES, source.size - relay.offset)
+            length = min(relay.chunk_bytes, source.size - relay.offset)
             command = shell_join(
                 [python, "-I", "-c", _READ_RANGE, root, source.path, source.ident, str(relay.offset), str(length)]
             )
