@@ -499,6 +499,33 @@ async def _advance_unbound(adapter, session_factory, node, journal) -> None:
     await _discovery_round(adapter, session_factory, node, journal, now)
 
 
+async def bind_found(session_factory, node, instance, *, journal=None) -> bool:
+    """Bind ``instance`` (a ManagedInstance the provider correlated with this launch) to the row: the one
+    binding owner for discovery and for a Stop that finds an unrecorded launch's VM.
+
+    Only this launch attempt's VM, only while the row has no binding, through the
+    guarded write (never an ORM assignment). True when this call recorded it.
+    """
+    # An instance correlated through this launch's own recorded requests (``journal``) may lack the label;
+    # one found by listing must carry this launch's.
+    labelled = instance.launch_attempt_id == node.launch_attempt_id
+    if not (labelled or (journal is not None and instance.launch_attempt_id is None)) or not instance.zone:
+        return False
+    if instance.session_id not in (None, str(node.id)):
+        return False
+    location = ((journal.target or {}).get("location") if journal is not None else None) or node.gce_project_id
+    return await records.bind_instance(
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        instance_name=instance.name,
+        zone=instance.zone,
+        location=location,
+        provider_instance_id=instance.provider_instance_id,
+    )
+
+
 async def _discovery_round(adapter, session_factory, node, journal, now: datetime) -> None:
     from app.platform.work_node_journal import Discovery
 
@@ -534,18 +561,8 @@ async def _discovery_round(adapter, session_factory, node, journal, now: datetim
         return
     outcome = await adapter.settle_launch(list(journal.requests), session_id=node.id)
     if outcome.state == "created" and outcome.instance is not None:
-        if outcome.instance.launch_attempt_id not in (None, node.launch_attempt_id):
-            return  # another launch's VM: never bound
-        await records.bind_instance(
-            session_factory,
-            node_id=node.id,
-            org_id=node.organization_id,
-            attempt_id=node.launch_attempt_id,
-            instance_name=outcome.instance.name,
-            zone=outcome.instance.zone,
-            location=(journal.target or {}).get("location") or node.gce_project_id,
-            provider_instance_id=outcome.instance.provider_instance_id,
-        )
+        if not await bind_found(session_factory, node, outcome.instance, journal=journal):
+            return  # another launch's VM, or the row was bound meanwhile: never bound here
         await _end_discovery(session_factory, node, "created")
         start = _request_start(journal, node.created_at) or now
         deadline = readiness_deadline_from(start)

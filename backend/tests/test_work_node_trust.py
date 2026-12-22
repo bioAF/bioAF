@@ -641,3 +641,35 @@ async def test_a_failed_attempt_is_counted_once_and_finished(client, session, co
     row = await _row(session, durable_node.id)
     assert row.stop_attempts == 1
     assert row.provider_metadata["stop"]["attempt"]["finished"] is True
+
+
+@pytest.mark.asyncio
+async def test_stop_of_an_unbound_launch_never_overwrites_a_binding_recorded_meanwhile(
+    client, session, comp_bio_token, durable_node, adapter
+):
+    from app.database import async_session_factory
+    from app.services.work_node_readiness import ManagedInstance
+
+    await _unbound(session, durable_node)
+
+    async def inventory_while_the_launch_records_its_vm():
+        async with async_session_factory() as db:
+            await db.execute(
+                text("UPDATE compute_sessions SET gce_instance_name = 'recorded', gce_zone = 'z-1' WHERE id = :id"),
+                {"id": durable_node.id},
+            )
+            await db.commit()
+        return [
+            ManagedInstance(
+                name="bioaf-worknode-1",
+                session_id=str(durable_node.id),
+                zone="us-central1-c",
+                provider_instance_id="777",
+                launch_attempt_id="attempt-1",
+            )
+        ]
+
+    adapter.inventory_instances = AsyncMock(side_effect=inventory_while_the_launch_records_its_vm)
+    await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
+    row = await _row(session, durable_node.id)
+    assert (row.gce_instance_name, row.gce_zone) == ("recorded", "z-1")

@@ -776,6 +776,7 @@ class WorkNodeService:
             logger.exception("Inventory for work node %d raised", node.id)
             return STOP_STATE_UNKNOWN
         mine = [i for i in instances if i.session_id == str(node.id)]
+        journal = None
         if not mine:
             # Not listed is not proof (lists lag creates; a launch may be in flight): ask what the
             # recorded requests settled to.
@@ -786,15 +787,17 @@ class WorkNodeService:
                 logger.info("Work node %d: its launch has no settled outcome yet; keeping it", node.id)
                 return STOP_STATE_UNKNOWN
             mine = [outcome.instance]
-        if len(mine) != 1 or mine[0].launch_attempt_id != node.launch_attempt_id or not mine[0].zone:
-            logger.warning("Work node %d: provider instances do not match its launch attempt", node.id)
+            from app.platform.work_node_journal import read_journal
+
+            journal = read_journal(node.provider_metadata)  # correlated through its own recorded requests
+        from app.database import async_session_factory
+        from app.services.work_node_lifecycle import bind_found
+
+        if len(mine) != 1 or not await bind_found(async_session_factory, node, mine[0], journal=journal):
+            logger.warning("Work node %d: provider instances do not match its unbound launch attempt", node.id)
+            await session.refresh(node)  # whatever binding was recorded meanwhile is the one that stands
             return STOP_STATE_UNKNOWN
-        found = mine[0]
-        node.gce_instance_name = found.name
-        node.gce_zone = found.zone
-        if found.provider_instance_id:
-            node.provider_instance_id = found.provider_instance_id
-        await session.commit()
+        await session.refresh(node)
         return None
 
     @staticmethod
