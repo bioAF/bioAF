@@ -254,9 +254,17 @@ async def _observe(
         if observation.state not in ("unknown", "absent") and not observation.identity_matches:
             logger.warning("Work node %s: the instance under its binding is not this launch's", node_id)
             return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH)
-        if observation.state == "running" and observation.external_address:
+        if _now() >= deadline:
+            # The deadline is checked before any success: a VM first seen ready after it is not made available.
+            reason, message = await adapter.readiness_failure(binding, last_state)
+            return await _fail(session_factory, node_id, org_id, attempt_id, reason, message)
+        if (
+            observation.state == "running"
+            and observation.external_address
+            and _facts_reported(observation, allocation, expected_image)
+        ):
             if mismatch(observation.native_type, allocation, observation.gpu_count) or (
-                expected_image and observation.image_id and observation.image_id != expected_image
+                expected_image and observation.image_id != expected_image
             ):
                 logger.warning("Work node %s: the VM's machine differs from the requested one", node_id)
                 return await _fail(session_factory, node_id, org_id, attempt_id, *_MISMATCH)
@@ -274,10 +282,15 @@ async def _observe(
         if observation.state in ("stopped", "terminated"):
             reason, message = await adapter.readiness_failure(binding, last_state)
             return await _fail(session_factory, node_id, org_id, attempt_id, reason, message)
-        if _now() >= deadline:
-            reason, message = await adapter.readiness_failure(binding, last_state)
-            return await _fail(session_factory, node_id, org_id, attempt_id, reason, message)
         await asyncio.sleep(READINESS_INTERVAL)
+
+
+def _facts_reported(observation, allocation: dict | None, expected_image: str | None) -> bool:
+    """Whether the provider has said what the VM is (its machine type, and its image when one was pinned):
+    a ready VM is never accepted on facts it has not reported yet."""
+    if allocation and allocation.get("native_type") and not observation.native_type:
+        return False
+    return not (expected_image and not observation.image_id)
 
 
 _MISMATCH = (

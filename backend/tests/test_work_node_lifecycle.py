@@ -874,3 +874,58 @@ async def test_an_output_written_during_verification_keeps_the_vm(session, comp_
     row = await _fresh(node.id)
     assert (status, row.stop_failure) == ("stop_failed", "save_failed")
     assert not [c for c in ec2.calls if c[0] == "terminate_instances"]
+
+
+@pytest.mark.asyncio
+async def test_readiness_never_accepts_a_vm_on_facts_the_provider_has_not_reported(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from datetime import timedelta
+
+    from app.services import work_node_lifecycle
+
+    gce = FakeGce(default_image_id=None)  # the boot disk does not say which image it came from
+    async with _cloud(session, "gcp", gce):
+        with patch.object(work_node_lifecycle, "READINESS_BUDGET", timedelta(seconds=1)):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            for zone, name in list(gce.instances):
+                gce.boot(zone, name)
+            for _ in range(300):
+                if (await _fresh(node_id)).status != "starting":
+                    break
+                await asyncio.sleep(0.02)
+    row = await _fresh(node_id)
+    assert row.status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_vm_first_seen_ready_after_its_deadline_is_not_made_available(session, comp_bio_user):
+    from datetime import datetime, timedelta, timezone
+
+    from app.platform.work_node_inventory import InstanceObservation
+    from app.services import work_node_lifecycle
+
+    ec2 = FakeEc2()
+    node = await _running_ec2_node(session, comp_bio_user, ec2)
+    node.status = "starting"
+    await session.commit()
+    adapter = AsyncMock()
+    adapter.observe_instance = AsyncMock(
+        return_value=InstanceObservation(state="running", external_address="34.0.0.9", native_type="m5.xlarge")
+    )
+    adapter.readiness_failure = AsyncMock(return_value=("unknown", "did not become ready"))
+    from app.database import async_session_factory
+
+    outcome = await work_node_lifecycle.observe_readiness(
+        adapter,
+        async_session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id="attempt-1",
+        binding={"instance_name": node.gce_instance_name},
+        deadline=datetime.now(timezone.utc) - timedelta(seconds=1),
+        ssh_username="u",
+        allocation={"native_type": "m5.xlarge"},
+    )
+    assert outcome != "running"
+    assert (await _fresh(node.id)).status == "failed"

@@ -230,6 +230,10 @@ class FakeGce:
     zone_behaviors: dict[str, Any] = field(default_factory=dict)
     instances: dict[tuple[str, str], Any] = field(default_factory=dict)
     operations: list[dict] = field(default_factory=list)
+    # The image ID GCE reports for each requested image URI (``default_image_id`` otherwise; None: not said).
+    image_ids: dict[str, str] = field(default_factory=dict)
+    default_image_id: str | None = "9"
+    boot_images: dict[tuple[str, str], str | None] = field(default_factory=dict)
     calls: list[tuple[str, dict]] = field(default_factory=list)
     get_failures: int = 0
     _ids: Any = field(default_factory=lambda: itertools.count(4242))
@@ -280,6 +284,14 @@ class FakeGce:
         inst.machine_type = resource.machine_type
         inst.guest_accelerators = list(resource.guest_accelerators)
         inst.disks = list(resource.disks)
+        for disk in inst.disks:
+            if disk.boot:
+                # The boot disk GCE made from the requested image (a disk named after the instance).
+                source = disk.initialize_params.source_image
+                disk.source = (
+                    f"https://www.googleapis.com/compute/v1/projects/{self.project}/zones/{zone}/disks/{resource.name}"
+                )
+                self.boot_images[(zone, resource.name)] = self.image_ids.get(source, self.default_image_id)
         iface = compute_v1.NetworkInterface()
         iface.network_i_p = "10.128.0.5"
         iface.access_configs = [compute_v1.AccessConfig()]
@@ -292,9 +304,21 @@ class FakeGce:
         inst.status = "RUNNING"
         inst.network_interfaces[0].access_configs[0].nat_i_p = ip
 
-    def get(self, project, zone, instance):
+    def get(self, project, zone, instance=None, disk=None):
         from google.api_core.exceptions import NotFound, ServiceUnavailable
 
+        if disk is not None:  # DisksClient.get: the boot disk and the image it was made from
+            from google.cloud import compute_v1
+
+            self.calls.append(("get_disk", {"project": project, "zone": zone, "disk": disk}))
+            if (zone, disk) not in self.boot_images:
+                raise NotFound(f"{disk} not found")
+            found_disk = compute_v1.Disk()
+            found_disk.name = disk
+            image_id = self.boot_images[(zone, disk)]
+            if image_id is not None:
+                found_disk.source_image_id = image_id
+            return found_disk
         self.calls.append(("get", {"project": project, "zone": zone, "instance": instance}))
         if self.get_failures:
             self.get_failures -= 1
@@ -363,6 +387,7 @@ def patch_gce(gce: FakeGce, provider) -> list:
     return [
         patch("google.cloud.compute_v1.InstancesClient", return_value=gce),
         patch("google.cloud.compute_v1.ZoneOperationsClient", return_value=gce),
+        patch("google.cloud.compute_v1.DisksClient", return_value=gce),
         patch.object(provider, "_get_gcp_credentials", return_value=MagicMock()),
     ]
 

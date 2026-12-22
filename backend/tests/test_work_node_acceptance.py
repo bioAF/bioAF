@@ -202,7 +202,7 @@ async def test_one_work_node_from_build_to_registered_outputs(
 
             from app.adapters.work_nodes.gce import GCEWorkNodeProvider
 
-            fake = FakeGce(project=PROJECT)
+            fake = FakeGce(project=PROJECT, default_image_id=str(rebuilt_image))
             adapter = build_mode_adapter(
                 GCEWorkNodeProvider, session_factory=async_session_factory, mode=ComputeMode.KUBERNETES
             )

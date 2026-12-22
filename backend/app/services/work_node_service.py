@@ -614,7 +614,7 @@ class WorkNodeService:
                 target=target,
                 machine=machine,
                 ssh_username=cred.username,
-                image_id=image.image_id if target.provider == "ec2" else None,
+                image_id=image.image_id,
             )
         except _NotLaunched:
             pass

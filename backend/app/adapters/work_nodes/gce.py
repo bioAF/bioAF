@@ -628,8 +628,12 @@ class GceVmInstance(VmInstance):
             "SUSPENDED": "stopped",
         }.get(status, "unknown")
         accelerators = list(getattr(instance, "guest_accelerators", None) or [])
+        image_id = None
+        if state == "running" and matches:
+            image_id = await asyncio.to_thread(self._boot_image_id, project, binding.get("zone") or "", instance)
         return InstanceObservation(
             state=state,
+            image_id=image_id,
             identity_matches=matches,
             instance_id=str(instance.id),
             external_address=_external_ip(instance),
@@ -678,6 +682,22 @@ class GceVmInstance(VmInstance):
             )
 
         return await asyncio.to_thread(classify)
+
+    def _boot_image_id(self, project: str, zone: str, instance) -> str | None:
+        """The ID of the image the instance's boot disk was made from, as GCE reports it; None when unread."""
+        from google.cloud import compute_v1
+
+        boot = next((d for d in instance.disks or [] if d.boot), None)
+        if boot is None or not boot.source:
+            return None
+        try:
+            disk = compute_v1.DisksClient(credentials=self._get_gcp_credentials()).get(
+                project=project, zone=zone, disk=boot.source.rsplit("/", 1)[-1]
+            )
+        except Exception as exc:
+            logger.warning("Could not read a work node's boot disk: %s", type(exc).__name__)
+            return None
+        return str(disk.source_image_id) if disk.source_image_id else None
 
     @staticmethod
     def _get_instance(instances_client, project: str, zone: str, instance_name: str):
