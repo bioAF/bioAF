@@ -156,7 +156,9 @@ async def test_inspect_image_distinguishes_absent_from_unreadable():
 def test_ec2_startup_script_uses_aws_s3_not_gsutil():
     script = _build_ec2_startup_script(_vm_spec())
     assert "aws s3 cp" in script  # input staging
-    assert "aws s3 sync /outputs s3://bioaf-working-5f6286/sessions/7/outputs/" in script  # shutdown sync
+    assert (
+        "aws s3 sync --no-follow-symlinks /outputs s3://bioaf-working-5f6286/sessions/7/outputs/" in script
+    )  # shutdown sync
     assert "gsutil" not in script
     assert "gs://" not in script
     assert "conda activate bioaf-work" in script

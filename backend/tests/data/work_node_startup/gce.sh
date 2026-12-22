@@ -151,10 +151,10 @@ usermod -aG root bioaf-sync 2>/dev/null || true
 # 6. Install shutdown sync service
 cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'
 #!/bin/bash
-if [ -d /outputs ] && [ "$(ls -A /outputs)" ]; then
-  gsutil -m rsync -r /outputs gs://bioaf-working/sessions/42/outputs/
+if [ -d /outputs ] && [ ! -L /outputs ] && [ "$(ls -A /outputs)" ]; then
+  gsutil -m rsync -r -e /outputs gs://bioaf-working/sessions/42/outputs/
 fi
-find /home -maxdepth 4 \( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) -type f -exec sh -c 'for f do gsutil cp "$(printf '"'"'%s'"'"' "$f" | sed '"'"'s/[[*?]/[&]/g'"'"')" gs://bioaf-working/sessions/42/scripts/ || exit 1; done' sh {} +
+find -P /home -maxdepth 4 \( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) -type f -exec sh -c 'for f do gsutil cp "$(printf '"'"'%s'"'"' "$f" | sed '"'"'s/[[*?]/[&]/g'"'"')" gs://bioaf-working/sessions/42/scripts/ || exit 1; done' sh {} +
 SYNCEOF
 chmod +x /usr/local/bin/bioaf-shutdown-sync.sh
 

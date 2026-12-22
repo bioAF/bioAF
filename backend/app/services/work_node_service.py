@@ -764,6 +764,7 @@ class WorkNodeService:
             node.organization_id,
             held=node.stop_claimed_at,  # type: ignore[arg-type]
         )
+        attempt = await work_node_stop.begin_attempt(node, claim, resuming=old_status == "stopping")
         outcome = work_node_stop.StopResult(None)
         if not node.gce_instance_name and node.launch_attempt_id:
             # The launch was committed before the provider call; a restart can lose the result.
@@ -795,6 +796,7 @@ class WorkNodeService:
             logger.warning("Stop of work node %d lost its claim; its outcome is not recorded", node.id)
             return False
 
+        await work_node_stop.finish_attempt(session, node, attempt)
         if outcome.stop_failure:
             node.status = "stop_failed"
             node.stop_failure = outcome.stop_failure

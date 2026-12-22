@@ -478,3 +478,43 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
 
 def _files(save: dict) -> tuple[SavedFile, ...]:
     return tuple(SavedFile(**f) for f in save.get("files") or [])
+
+
+# -- One attempt --------------------------------------------------------------------------------------
+
+
+async def begin_attempt(node, claim: StopClaim, *, resuming: bool) -> dict:
+    """The attempt this Stop runs: the interrupted one resumed (its original start, so its deadlines hold)
+    when a successor takes over within its time, otherwise a new one with fresh time. Recorded under the
+    claim before anything else happens."""
+    import uuid
+
+    from app.platform.work_node_journal import parse_time
+
+    state = dict((node.provider_metadata or {}).get("stop") or {})
+    current = dict(state.get("attempt") or {})
+    started = parse_time(current.get("started_at")) if current else None
+    if resuming and current and not current.get("finished") and started and _now() < started + ATTEMPT_BUDGET:
+        attempt = {**current, "resumed": int(current.get("resumed") or 0) + 1}
+        claim.started_at = started
+    else:
+        attempt = {"id": uuid.uuid4().hex, "started_at": _now().isoformat()}
+        claim.started_at = _now()
+    await claim.store({**state, "attempt": attempt})
+    # Never assigned to the loaded row: the caller re-reads it, so no stale document is flushed later.
+    return attempt
+
+
+async def finish_attempt(session, node, attempt: dict) -> None:
+    """Mark the attempt finished (in the caller's transaction, under its claim)."""
+    import json
+
+    from sqlalchemy import text
+
+    await session.execute(
+        text(
+            "UPDATE compute_sessions SET provider_metadata = jsonb_set(COALESCE(provider_metadata, '{}'::jsonb), "
+            "'{stop,attempt}', CAST(:attempt AS jsonb), true) WHERE id = :id AND organization_id = :org"
+        ),
+        {"attempt": json.dumps({**attempt, "finished": True}), "id": node.id, "org": node.organization_id},
+    )

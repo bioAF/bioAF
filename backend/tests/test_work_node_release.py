@@ -75,9 +75,12 @@ def _ec2_cloud(state="running"):
         ec2.boot(inst["InstanceId"], "34.0.0.9")
     provider = build_mode_adapter(Ec2WorkNodeProvider, mode=ComputeMode.KUBERNETES)
     provider._aws_config = {"aws_region": "us-west-1", "aws_account_id": "111122223333"}
-    return provider, ec2, {"name": inst["InstanceId"], "zone": "us-west-1a", "id": inst["InstanceId"]}, [
-        patch.object(provider, "_client", return_value=ec2)
-    ]
+    return (
+        provider,
+        ec2,
+        {"name": inst["InstanceId"], "zone": "us-west-1a", "id": inst["InstanceId"]},
+        [patch.object(provider, "_client", return_value=ec2)],
+    )
 
 
 def _gce_cloud(state="running"):
@@ -94,7 +97,12 @@ def _gce_cloud(state="running"):
     provider = build_mode_adapter(GCEWorkNodeProvider, mode=ComputeMode.KUBERNETES)
     provider._gcp_config = {"gcp_project_id": "proj"}
     vm = gce.instances[("us-central1-b", "bioaf-worknode-7")]
-    return provider, gce, {"name": "bioaf-worknode-7", "zone": "us-central1-b", "id": str(vm.id)}, patch_gce(gce, provider)
+    return (
+        provider,
+        gce,
+        {"name": "bioaf-worknode-7", "zone": "us-central1-b", "id": str(vm.id)},
+        patch_gce(gce, provider),
+    )
 
 
 CLOUDS = {"aws": _ec2_cloud, "gcp": _gce_cloud}
@@ -128,8 +136,14 @@ async def _release(provider, patches, node, *, save=None, claim=None):
 @pytest.mark.parametrize("cloud", ["aws", "gcp"])
 async def test_a_proven_save_is_committed_then_the_original_vm_is_deleted_and_confirmed_gone(cloud):
     provider, fake, instance, patches = CLOUDS[cloud]()
-    files = (work_node_stop.SavedFile("r.csv", "gs://bioaf-working/sessions/7/outputs/r.csv", 3, "v1", "a" * 32, "native_md5", "1:2:3:4"),)
-    result, saver, claim = await _release(provider, patches, _node(cloud, instance), save=work_node_stop.SaveResult(True, files=files))
+    files = (
+        work_node_stop.SavedFile(
+            "r.csv", "gs://bioaf-working/sessions/7/outputs/r.csv", 3, "v1", "a" * 32, "native_md5", "1:2:3:4"
+        ),
+    )
+    result, saver, claim = await _release(
+        provider, patches, _node(cloud, instance), save=work_node_stop.SaveResult(True, files=files)
+    )
     assert result.stop_failure is None and result.files == files
     (call,) = saver.await_args_list
     assert call.kwargs["address"] in ("34.0.0.9", "34.1.2.3")
@@ -152,7 +166,9 @@ async def test_a_private_route_node_is_saved_over_its_internal_address(cloud):
 @pytest.mark.parametrize("cloud", ["aws", "gcp"])
 async def test_an_unproven_save_keeps_the_vm_and_commits_nothing(cloud):
     provider, fake, instance, patches = CLOUDS[cloud]()
-    result, _, claim = await _release(provider, patches, _node(cloud, instance), save=work_node_stop.SaveResult(False, "save_failed"))
+    result, _, claim = await _release(
+        provider, patches, _node(cloud, instance), save=work_node_stop.SaveResult(False, "save_failed")
+    )
     assert result.stop_failure == "save_failed"
     assert not claim.stored and not _deletes(cloud, fake)
 
@@ -227,7 +243,20 @@ async def test_a_vm_already_gone_is_never_contacted_and_the_missing_save_is_reco
 @pytest.mark.parametrize("cloud", ["aws", "gcp"])
 async def test_a_vm_gone_after_a_committed_save_releases_with_that_inventory(cloud):
     provider, fake, instance, patches = CLOUDS[cloud]()
-    saved = {"vm": instance["id"], "files": [{"path": "r.csv", "uri": "u", "size": 1, "version": "v", "md5": "a" * 32, "method": "native_md5", "ident": "i"}]}
+    saved = {
+        "vm": instance["id"],
+        "files": [
+            {
+                "path": "r.csv",
+                "uri": "u",
+                "size": 1,
+                "version": "v",
+                "md5": "a" * 32,
+                "method": "native_md5",
+                "ident": "i",
+            }
+        ],
+    }
     if cloud == "aws":
         fake.instances[instance["id"]]["State"] = {"Name": "terminated"}
     else:

@@ -195,10 +195,11 @@ def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
             "# 6. Install shutdown sync service",
             "cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'",
             "#!/bin/bash",
-            'if [ -d /outputs ] && [ "$(ls -A /outputs)" ]; then',
+            # Best effort, and never through a link: a linked /outputs or a linked file is another tree.
+            'if [ -d /outputs ] && [ ! -L /outputs ] && [ "$(ls -A /outputs)" ]; then',
             f"  {tooling.sync_out('/outputs', output_prefix)}",
             "fi",
-            f"find /home -maxdepth 4 "
+            f"find -P /home -maxdepth 4 "
             r"\( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) "
             f"-type f "
             f"-exec sh -c {shell_word(tooling.capture_each(scripts_prefix))} sh {{}} +",

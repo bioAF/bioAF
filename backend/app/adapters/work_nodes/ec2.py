@@ -84,7 +84,7 @@ EC2_STARTUP_TOOLING = StartupTooling(
     tool="aws s3",
     scheme="s3",
     copy_in=lambda uri, dest: shell_join(["aws", "s3", "cp", uri, dest]),
-    sync_out=lambda local, prefix: f"aws s3 sync {local} {prefix}",
+    sync_out=lambda local, prefix: f"aws s3 sync --no-follow-symlinks {local} {prefix}",
     capture_each=_capture_each,
 )
 

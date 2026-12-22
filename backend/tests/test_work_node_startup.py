@@ -69,3 +69,17 @@ def test_the_two_scripts_differ_only_in_storage_commands_and_names():
         return [line for line in lines if not any(word in line for word in storage)]
 
     assert rest(_build_startup_script(_spec("gs"))) == rest(_build_ec2_startup_script(_spec("s3")))
+
+
+def test_the_shutdown_capture_never_follows_links_on_either_cloud():
+    from app.adapters.work_nodes.ec2 import _build_ec2_startup_script
+    from app.adapters.work_nodes.gce import _build_startup_script
+
+    for script, sync in (
+        (_build_startup_script(_spec("gs")), "gsutil -m rsync -r -e /outputs "),
+        (_build_ec2_startup_script(_spec("s3")), "aws s3 sync --no-follow-symlinks /outputs "),
+    ):
+        shutdown = script.split("cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'", 1)[1].split("SYNCEOF", 1)[0]
+        assert "[ ! -L /outputs ]" in shutdown  # a linked /outputs is another tree: not captured
+        assert sync in shutdown
+        assert "find -P /home" in shutdown and "-type f" in shutdown

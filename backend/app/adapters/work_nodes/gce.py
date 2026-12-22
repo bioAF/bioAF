@@ -136,7 +136,7 @@ GCE_STARTUP_TOOLING = StartupTooling(
     tool="gsutil",
     scheme="gs",
     copy_in=_gcs_copy_in,
-    sync_out=lambda local, prefix: f"gsutil -m rsync -r {local} {prefix}",
+    sync_out=lambda local, prefix: f"gsutil -m rsync -r -e {local} {prefix}",
     capture_each=_capture_each,
 )
 

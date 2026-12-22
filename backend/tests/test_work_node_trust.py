@@ -593,3 +593,51 @@ async def test_an_unbound_launch_whose_requests_settled_to_a_vm_binds_and_saves_
     binding = adapter.delete_instance.await_args.args[0]
     assert (binding["instance_name"], binding["zone"]) == ("bioaf-worknode-1", "us-central1-b")
     assert binding["provider_instance_id"] == "999"
+
+
+# -- One Stop attempt, its deadlines and takeover (step 11, stage 6) --------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_taken_over_stop_resumes_the_same_attempt_with_its_original_deadline(session, durable_node, adapter):
+    from app.services import work_node_stop
+    from app.services.work_node_service import WorkNodeService
+
+    started = datetime.now(timezone.utc) - timedelta(minutes=20)
+    durable_node.status = "stopping"
+    durable_node.stop_claimed_at = datetime.now(timezone.utc) - timedelta(minutes=16)  # abandoned
+    durable_node.provider_metadata = {"stop": {"attempt": {"id": "A1", "started_at": started.isoformat()}}}
+    await session.commit()
+    await WorkNodeService.check_heartbeat_timeouts(session)
+    (save,) = adapter.saves
+    assert save["progress"].save_deadline == started + work_node_stop.SAVE_BUDGET
+    row = await _row(session, durable_node.id)
+    assert row.status == "stopped" and row.stop_attempts == 0
+    assert row.provider_metadata["stop"]["attempt"]["id"] == "A1"
+
+
+@pytest.mark.asyncio
+async def test_an_expired_attempt_is_not_resumed_and_a_new_attempt_gets_fresh_time(session, durable_node, adapter):
+    from app.services import work_node_stop
+    from app.services.work_node_service import WorkNodeService
+
+    durable_node.status = "stopping"
+    durable_node.stop_claimed_at = datetime.now(timezone.utc) - timedelta(hours=2)
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    durable_node.provider_metadata = {"stop": {"attempt": {"id": "OLD", "started_at": old.isoformat()}}}
+    await session.commit()
+    before = datetime.now(timezone.utc)
+    await WorkNodeService.check_heartbeat_timeouts(session)
+    (save,) = adapter.saves
+    assert save["progress"].save_deadline >= before + work_node_stop.SAVE_BUDGET - timedelta(seconds=5)
+    row = await _row(session, durable_node.id)
+    assert row.provider_metadata["stop"]["attempt"]["id"] != "OLD"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_attempt_is_counted_once_and_finished(client, session, comp_bio_token, durable_node, adapter):
+    adapter.stop_result = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
+    await client.post(f"/api/v1/work-nodes/sessions/{durable_node.id}/stop", headers=_bearer(comp_bio_token))
+    row = await _row(session, durable_node.id)
+    assert row.stop_attempts == 1
+    assert row.provider_metadata["stop"]["attempt"]["finished"] is True
