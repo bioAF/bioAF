@@ -17,7 +17,12 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.models import ServiceState, SessionStatus
-from app.adapters.notebooks.readiness import INTERACTIVE_SESSION_TYPES, decide_launch, launch_started_at
+from app.adapters.notebooks.readiness import (
+    INTERACTIVE_SESSION_TYPES,
+    WORK_NODE_SESSION_TYPE,
+    decide_launch,
+    launch_started_at,
+)
 from app.adapters.registry import get_notebook_adapter
 from app.adapters.session_status import IDENTITY_FIELDS, transition_in
 from app.models.notebook_session import NotebookSession
@@ -866,6 +871,7 @@ async def request_stop(db: AsyncSession, ns, *, idle_from: tuple[str, ...] | Non
         text(
             "WITH cur AS (SELECT id, status, provider_metadata #>> '{lifecycle,cleanup,state}' AS blocked "
             "FROM compute_sessions WHERE id = :id AND organization_id = :org "
+            "AND session_type <> :work_node "
             "AND compute_job_ref IS NOT DISTINCT FROM :ref FOR UPDATE) "
             "UPDATE compute_sessions c SET status = 'stopped', stopped_at = :stopped_at, "
             "provider_metadata = COALESCE(c.provider_metadata, '{}'::jsonb) || jsonb_build_object('lifecycle', "
@@ -883,6 +889,7 @@ async def request_stop(db: AsyncSession, ns, *, idle_from: tuple[str, ...] | Non
             "now": now.isoformat(),
             "stopped_at": now,
             "stoppable": list(idle_from if idle_from is not None else STOPPABLE),
+            "work_node": WORK_NODE_SESSION_TYPE,
         },
     )
     stopped = result.scalar_one_or_none() is not None
@@ -895,15 +902,24 @@ async def request_stop(db: AsyncSession, ns, *, idle_from: tuple[str, ...] | Non
                 "'{lifecycle,cleanup}', provider_metadata #> '{lifecycle,cleanup}' "
                 "|| jsonb_build_object('state', 'pending', 'updated_at', CAST(:now AS text))) "
                 "WHERE id = :id AND organization_id = :org AND compute_job_ref IS NOT DISTINCT FROM :ref "
+                "AND session_type <> :work_node "
                 "AND status = 'stopped' AND provider_metadata #>> '{lifecycle,cleanup,state}' = 'blocked'"
             ),
-            {"id": ns.id, "org": ns.organization_id, "ref": read_ref, "now": now.isoformat()},
+            {
+                "id": ns.id,
+                "org": ns.organization_id,
+                "ref": read_ref,
+                "now": now.isoformat(),
+                "work_node": WORK_NODE_SESSION_TYPE,
+            },
         )
     await db.commit()
     try:
         await db.refresh(ns)  # re-read from the row (an identity-mapped copy would be stale)
     except Exception:
         logger.warning("Notebook session %s is gone; nothing was stopped", ns.id)
+        return "conflict"
+    if ns.session_type == WORK_NODE_SESSION_TYPE:
         return "conflict"
     if stopped:
         return "stopped"

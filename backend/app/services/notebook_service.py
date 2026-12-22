@@ -567,7 +567,11 @@ class NotebookService:
     async def get_session(
         session: AsyncSession, session_id: int, *, org_id: int | None = None
     ) -> NotebookSession | None:
-        """A session with its relationships loaded; with ``org_id``, only one in that Organization."""
+        """A notebook session with its relationships loaded; with ``org_id``, only one in that Organization.
+
+        Never a Work Node's row: its Stop, outputs and release belong to the Work Node lifecycle only."""
+        from app.adapters.notebooks.readiness import WORK_NODE_SESSION_TYPE
+
         query = (
             select(NotebookSession)
             .options(
@@ -576,7 +580,7 @@ class NotebookService:
                 selectinload(NotebookSession.project),
                 selectinload(NotebookSession.accessed_files),
             )
-            .where(NotebookSession.id == session_id)
+            .where(NotebookSession.id == session_id, NotebookSession.session_type != WORK_NODE_SESSION_TYPE)
         )
         if org_id is not None:
             query = query.where(NotebookSession.organization_id == org_id)
