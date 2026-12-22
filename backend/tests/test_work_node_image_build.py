@@ -615,3 +615,65 @@ async def test_an_in_flight_build_from_before_the_upgrade_is_ready_only_with_its
         await session.commit()
     row = await _version(version.id)
     assert row.status == ("ready" if produced else "failed")
+
+
+@pytest.mark.asyncio
+async def test_legacy_evidence_is_never_written_over_a_newer_attempt(session, admin_user, cloud):
+    """Review round 5: the synthesized record lands only on the exact build that still has none."""
+    from sqlalchemy import text
+
+    from app.services import environment_build_service as esb
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    build_id = await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    version.vm_image = None
+    await session.commit()
+    cloud.status[build_id] = "SUCCEEDED" if cloud.name == "aws" else "SUCCESS"
+    real = esb._legacy_vm_image_record
+
+    async def newer_attempt_first(db, v, b):
+        from app.database import async_session_factory
+
+        async with async_session_factory() as other:
+            await other.execute(
+                text(
+                    "UPDATE environment_versions SET build_id = 'newer-build', "
+                    'vm_image = \'{"attempt_id": "newer", "state": "submitted"}\'::jsonb WHERE id = :id'
+                ),
+                {"id": v.id},
+            )
+            await other.commit()
+        return await real(db, v, b)
+
+    with patch.object(esb, "_legacy_vm_image_record", side_effect=newer_attempt_first):
+        await _poll(session, cloud)
+    await session.commit()
+    row = await _version(version.id)
+    assert (row.build_id, (row.vm_image or {}).get("attempt_id")) == ("newer-build", "newer")
+
+
+@pytest.mark.asyncio
+async def test_the_build_archive_is_uploaded_with_no_row_lock_held(session, admin_user, cloud):
+    from sqlalchemy import text
+
+    from app.services import environment_build_service as esb
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    real = esb._upload_vm_build_context
+    seen = {}
+
+    async def check_lock(*a, **kw):
+        from app.database import async_session_factory
+
+        async with async_session_factory() as other:
+            await other.execute(
+                text("SELECT id FROM environment_versions WHERE id = :id FOR UPDATE NOWAIT"), {"id": version.id}
+            )
+            seen["unlocked"] = True
+            await other.rollback()
+        return await real(*a, **kw)
+
+    with patch.object(esb, "_upload_vm_build_context", side_effect=check_lock):
+        await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    assert seen.get("unlocked")

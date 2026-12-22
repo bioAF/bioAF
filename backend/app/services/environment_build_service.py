@@ -465,6 +465,24 @@ async def _is_work_node_environment(session: AsyncSession, environment_id: int) 
     return env_type == "work_node"
 
 
+async def _record_legacy_submission(
+    session: AsyncSession, version: EnvironmentVersion, build_id: str, record: dict
+) -> bool:
+    import json
+
+    from sqlalchemy import text
+
+    result = await session.execute(
+        text(
+            "UPDATE environment_versions SET vm_image = CAST(:record AS jsonb) "
+            "WHERE id = :id AND status = 'building' AND build_id = :build "
+            "AND (vm_image IS NULL OR vm_image = 'null'::jsonb)"
+        ),
+        {"record": json.dumps(record), "id": version.id, "build": build_id},
+    )
+    return bool(result.rowcount)
+
+
 async def _legacy_vm_image_record(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> dict:
     """The submission record a pre-upgrade Work Node build would have had: its image name (from the version's
     image reference) in the current deployment, under this build ID."""
@@ -1157,10 +1175,6 @@ class EnvironmentBuildService:
         from app.adapters.registry import get_storage_adapter
 
         template = PACKER_VM_TEMPLATE_AWS if platform.cloud_provider == "aws" else PACKER_VM_TEMPLATE
-        object_path = await _upload_vm_build_context(working_bucket, version, attempt=attempt, template=template)
-        context_uri = get_storage_adapter().build_uri(working_bucket, object_path)
-
-        credentials = await resolve_image_credentials(session, platform)
         build_vars = {"conda_env_name": conda_env_name}
         if platform.cloud_provider == "aws":
             build_vars.update(
@@ -1168,10 +1182,8 @@ class EnvironmentBuildService:
                 image_name=image_name,
                 installation_id=installation_id(platform.config.get("account_id"), platform.config["region"]) or "",
             )
-            build_sa = None
             image_uri = image_name  # the AMI name, as readers have always seen it
         else:
-            build_sa = platform.build_sa or getattr(credentials, "service_account_email", None)
             image_uri = _gce_image_uri(platform.config["project_id"], image_name)
 
         # The attempt is recorded and committed before the build is sent: if the reply is lost the build may
@@ -1194,7 +1206,23 @@ class EnvironmentBuildService:
         version.build_id = None
         version.image_uri = image_uri
         version.vm_image = reserved
-        await session.commit()
+        await session.commit()  # the row lock is released here: no upload or provider call runs under it
+        try:
+            object_path = await _upload_vm_build_context(working_bucket, version, attempt=attempt, template=template)
+        except Exception:
+            # Nothing was sent: the attempt fails at once (only while it is still the version's).
+            if await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+                version.status = "failed"
+                version.vm_image = images.rejected_record(reserved, "context_upload_failed")
+            await session.commit()
+            raise
+        context_uri = get_storage_adapter().build_uri(working_bucket, object_path)
+        credentials = await resolve_image_credentials(session, platform)
+        build_sa = (
+            None
+            if platform.cloud_provider == "aws"
+            else platform.build_sa or getattr(credentials, "service_account_email", None)
+        )
         logger.info(
             "Submitting Work Node image build for environment version %d attempt %s from %s as %s",
             version.id,
@@ -1305,8 +1333,12 @@ class EnvironmentBuildService:
             ):
                 # A Work Node build submitted before builds were recorded (an upgrade mid-build): it gets the
                 # same artifact decision as every build, from the image its reference names in this deployment.
-                version.vm_image = await _legacy_vm_image_record(session, version, build_id)
-                await session.flush()
+                # The record is written only onto this exact build with no record yet (one guarded statement),
+                # never over a newer attempt; then the version is read again before anything else.
+                legacy = await _legacy_vm_image_record(session, version, build_id)
+                if not await _record_legacy_submission(session, version, build_id, legacy):
+                    continue
+                await session.refresh(version)
             if status == "SUCCESS" and version.vm_image:
                 # A Work Node build: ready only with its verified, owned image (step 11).
                 if await _settle_vm_image(session, version, build_id):
