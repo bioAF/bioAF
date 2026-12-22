@@ -635,7 +635,7 @@ async def test_an_unanswered_launch_fails_after_its_window_keeps_its_keys_and_a_
     start = datetime.now(timezone.utc)
     now, clock = _clock(start)
     async with _cloud(session, "aws", ec2):
-        with clock, patch("app.services.work_node_service._launch_may_still_run", return_value=False):
+        with clock, patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False):
             node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
             (iid,) = ec2.instances
             ec2.hidden.add(iid)  # the lost reply's instance is not listed yet
@@ -667,7 +667,7 @@ async def test_a_launch_resolved_inside_its_window_continues_to_readiness(
     start = datetime.now(timezone.utc)
     now, clock = _clock(start)
     async with _cloud(session, "aws", ec2):
-        with clock, patch("app.services.work_node_service._launch_may_still_run", return_value=False):
+        with clock, patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False):
             node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
             (iid,) = ec2.instances
             ec2.boot(iid, "34.0.0.7")
@@ -692,7 +692,7 @@ async def test_discovery_is_bounded_one_round_a_minute_and_ends_at_the_cutoff(
     start = datetime.now(timezone.utc)
     now, clock = _clock(start)
     async with _cloud(session, "aws", ec2):
-        with clock, patch("app.services.work_node_service._launch_may_still_run", return_value=False):
+        with clock, patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False):
             node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
             ec2.hidden.update(ec2.instances)
             reads = lambda: len([c for c in ec2.calls if c[0] == "describe_instances"])  # noqa: E731
@@ -957,7 +957,7 @@ async def test_a_stop_never_binds_a_listed_vm_without_its_launch_settled(
 
     ec2 = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
     async with _cloud(session, "aws", ec2) as adapter:
-        with patch("app.services.work_node_service._launch_may_still_run", return_value=False):
+        with patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False):
             node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
             (iid,) = ec2.instances
             ec2.boot(iid, "34.0.0.7")  # listed and tagged for this session and attempt

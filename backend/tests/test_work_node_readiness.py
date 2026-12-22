@@ -196,3 +196,42 @@ async def test_check_command_exit_status(outcome, expected, capsys):
 
     with patch.object(cli, "_check", fake_check):
         assert await cli.run() == expected
+
+
+@pytest.mark.asyncio
+async def test_a_listed_vm_with_a_durable_rows_session_tag_but_another_identity_defers(session, admin_user):
+    (row,) = await _seed(
+        session,
+        _row(
+            admin_user,
+            "running",
+            instance="bioaf-worknode-9",
+            durable=True,
+            provider_instance_id="111",
+            launch_attempt_id="attempt-1",
+        ),
+    )
+    other = ManagedInstance(
+        name="bioaf-worknode-x", session_id=str(row.id), provider_instance_id="222", launch_attempt_id="attempt-9"
+    )
+    result = await assess_update_readiness(session, AsyncMock(return_value=[other]))
+    assert not result.ready
+
+
+@pytest.mark.asyncio
+async def test_a_durable_rows_own_vm_keeps_the_update_ready(session, admin_user):
+    (row,) = await _seed(
+        session,
+        _row(
+            admin_user,
+            "running",
+            instance="bioaf-worknode-9",
+            durable=True,
+            provider_instance_id="111",
+            launch_attempt_id="attempt-1",
+        ),
+    )
+    own = ManagedInstance(
+        name="bioaf-worknode-9", session_id=str(row.id), provider_instance_id="111", launch_attempt_id="attempt-1"
+    )
+    assert (await assess_update_readiness(session, AsyncMock(return_value=[own]))).ready

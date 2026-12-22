@@ -259,3 +259,25 @@ class SessionCredentialService:
             raise ConflictError(KEY_REPLACEMENT_REFUSAL) from None
         if any(i.session_id in with_instances for i in instances):
             raise ConflictError(KEY_REPLACEMENT_REFUSAL)
+        # Not listed is not proof (a listing lags, and one page can be empty): each recorded instance is read
+        # by itself, and only the provider's own answer that it is terminated or proven absent lets go.
+        from app.platform.work_node_inventory import binding_of
+
+        adapter = get_work_node_adapter()
+        recorded = (
+            (
+                await session.execute(
+                    select(ComputeSession).where(ComputeSession.id.in_([int(i) for i in with_instances]))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for node in recorded:
+            observation = await adapter.observe_instance(binding_of(node))
+            gone = observation.state == "terminated" or (observation.state == "absent" and observation.absence_proven)
+            if not gone:
+                logger.info(
+                    "Work node %s may still exist (%s); keeping the current SSH key", node.id, observation.state
+                )
+                raise ConflictError(KEY_REPLACEMENT_REFUSAL)

@@ -65,24 +65,6 @@ def launch_runner() -> dict:
     return {**current_runner(), "process": _PROCESS_TOKEN}
 
 
-def _launch_may_still_run(session_id: int, runner: dict | None) -> bool:
-    """True unless the process that ran this launch is shown to have finished or stopped."""
-    from app.services.runner_identity import container_restarted, current_runner, pid_alive, same_container
-
-    if session_id in _LAUNCHING:
-        return True
-    if not isinstance(runner, dict):
-        return True
-    if runner.get("process") == _PROCESS_TOKEN:
-        return False  # this process ran it, and it is no longer running
-    now = current_runner()
-    if same_container(runner, now):
-        pid = runner.get("pid")
-        return not isinstance(pid, int) or pid_alive(pid)
-    # A restarted container ended every process in it; any other container cannot be vouched for.
-    return not container_restarted(runner, now)
-
-
 async def _apply_placement(
     adapter, session_factory, placed, *, node_id, org_id, attempt_id, target, machine, ssh_username, image_id=None
 ) -> None:
@@ -792,30 +774,11 @@ class WorkNodeService:
 
     @staticmethod
     async def launch_outcome(node: ComputeSession):
-        """The settled outcome of a launch attempt whose instance was never recorded (LaunchOutcome).
+        """The settled outcome of a launch attempt whose instance was never recorded (LaunchOutcome): the
+        lifecycle's one settlement (``work_node_lifecycle.settled_outcome``), never from elapsed time."""
+        from app.services.work_node_lifecycle import settled_outcome
 
-        Settled only from what the provider recorded for the attempt's requests (each one is
-        journalled before it is sent), never from elapsed time; while the launch may still be running
-        (here or in a process that cannot be shown to have stopped) the outcome is unknown.
-        """
-        from app.platform.work_node_inventory import LaunchOutcome
-
-        from app.platform.work_node_journal import JournalError, read_journal
-
-        try:
-            journal = read_journal(node.provider_metadata)
-        except JournalError:
-            logger.warning("Work node %d has an unreadable launch journal; its launch stays unresolved", node.id)
-            return LaunchOutcome("unknown")
-        if journal is None:
-            return LaunchOutcome("unknown")
-        if _launch_may_still_run(node.id, journal.runner):
-            return LaunchOutcome("unknown")
-        try:
-            return await get_work_node_adapter().settle_launch(list(journal.requests), session_id=node.id)
-        except Exception:
-            logger.exception("Settling the launch of work node %d raised", node.id)
-            return LaunchOutcome("unknown")
+        return await settled_outcome(get_work_node_adapter(), node)
 
     @staticmethod
     async def _bind_unrecorded_launch(session: AsyncSession, node: ComputeSession) -> str | None:

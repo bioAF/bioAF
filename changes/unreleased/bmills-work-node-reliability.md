@@ -83,3 +83,6 @@
 - Relay a Work Node file with at most 8 MiB in memory at any object size (larger S3 parts are spooled to a
   temporary file), settle a relay whose completion reply was lost from the finished object, end an earlier
   relay's writer before starting another, and end every relay writer a Stop left open during File work.
+- Allow an SSH key replacement only once each recorded Work Node instance is proved terminated or absent by
+  the provider itself, not from an empty listing; the update gate now treats a listed VM that carries a
+  durable node's session tag but another identity as unsafe.

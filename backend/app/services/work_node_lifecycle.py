@@ -553,34 +553,43 @@ async def _settle_without_vm(session_factory, node, journal) -> None:
         logger.warning("Work node %s: interrupted launch settled with nothing outstanding (%s)", node.id, reason)
 
 
-async def settle_unbound(adapter, session_factory, node) -> str:
-    """The one settlement of a launch whose provider result was never recorded (Stop, credentials).
+async def settled_outcome(adapter, node):
+    """What a launch whose provider result was never recorded settled to (LaunchOutcome), changing nothing.
 
-    ``"none"``: nothing could exist (nothing outstanding, or the provider settled every recorded request to
-    no VM). ``"bound"``: the provider correlated a VM through this launch's own recorded requests and it is
-    now the row's binding. ``"unknown"``: anything else (the sender may still run, the journal is unreadable,
-    the provider cannot settle it, or what it settled conflicts with the row); nothing is assumed. A listing
-    is never evidence here: only the recorded requests are."""
+    The one settlement decision (Stop, key replacement, discovery's caller): ``none`` when nothing could
+    exist (nothing outstanding, or the provider settled every recorded request to no VM); ``created`` with
+    the VM the provider correlated through this launch's own recorded requests; ``unknown`` otherwise (the
+    sender may still run, the journal is unreadable, the provider cannot settle it). A listing is never
+    evidence here: only the recorded requests are."""
+    from app.platform.work_node_inventory import LaunchOutcome
     from app.platform.work_node_journal import JournalError, read_journal
 
     try:
         journal = read_journal(node.provider_metadata)
     except JournalError:
         logger.warning("Work node %s has an unreadable launch journal; its launch stays unresolved", node.id)
-        return "unknown"
+        return LaunchOutcome("unknown")
     if journal is None or sender_may_still_run(node, journal):
-        return "unknown"
+        return LaunchOutcome("unknown")
     if not journal.outstanding:
-        return "none"
+        return LaunchOutcome("none")
     try:
-        outcome = await adapter.settle_launch(list(journal.requests), session_id=node.id)
+        return await adapter.settle_launch(list(journal.requests), session_id=node.id)
     except Exception:
         logger.exception("Settling the launch of work node %s raised", node.id)
-        return "unknown"
+        return LaunchOutcome("unknown")
+
+
+async def settle_unbound(adapter, session_factory, node) -> str:
+    """Settle an unbound launch for a Stop: ``"none"``, ``"bound"`` (the settled VM is now the row's
+    binding, through ``bind_found``) or ``"unknown"`` (including a settled VM that conflicts with the row)."""
+    from app.platform.work_node_journal import read_journal
+
+    outcome = await settled_outcome(adapter, node)
     if outcome.state == "none":
         return "none"
     if outcome.state == "created" and outcome.instance is not None:
-        if await bind_found(session_factory, node, outcome.instance, journal=journal):
+        if await bind_found(session_factory, node, outcome.instance, journal=read_journal(node.provider_metadata)):
             return "bound"
     return "unknown"
 

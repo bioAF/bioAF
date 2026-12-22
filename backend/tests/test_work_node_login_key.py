@@ -156,9 +156,13 @@ async def test_replacement_succeeds_once_affected_nodes_are_confirmed_gone(
 ):
     session.add(_node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-4"))
     await session.commit()
+    from app.platform.work_node_inventory import InstanceObservation
+
     before = keyed_user.ssh_public_key
     adapter = adapter_double()
     adapter.inventory_instances = AsyncMock(return_value=[])
+    # Review round 2: confirmed gone is the provider's answer for the exact instance, not an empty listing.
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="terminated"))
     with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
@@ -338,3 +342,33 @@ async def test_a_failed_launch_without_a_recorded_instance_is_checked_before_rep
     assert (await generate("created")).status_code == 409
     assert adapter.settle_launch.await_args.args[0] == list(coerce_requests(requests))
     assert (await generate("none")).status_code == 200
+
+
+# -- Review round 2: an empty listing is not proof; the exact instance is read ---------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "observed,code",
+    [
+        ({"state": "running"}, 409),
+        ({"state": "unknown"}, 409),
+        ({"state": "absent", "absence_proven": False}, 409),
+        ({"state": "terminated"}, 200),
+        ({"state": "absent", "absence_proven": True}, 200),
+    ],
+)
+async def test_replacement_needs_the_exact_instance_proved_gone_not_only_an_empty_listing(
+    client, session, comp_bio_token, comp_bio_user, keyed_user, observed, code
+):
+    from app.platform.work_node_inventory import InstanceObservation
+
+    session.add(_node(comp_bio_user, "stopped", gce_instance_name="bioaf-worknode-5", provider_instance_id="i-5"))
+    await session.commit()
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(return_value=[])  # lists lag: an empty page proves nothing alone
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(**observed))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == code
+    assert adapter.observe_instance.await_count == 1
