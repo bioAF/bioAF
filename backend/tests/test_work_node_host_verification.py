@@ -41,6 +41,7 @@ def _ec2_instance(**over):
     tags.update(over.pop("tags", {}))
     inst = {
         "InstanceId": "i-0abc",
+        "Placement": {"AvailabilityZone": "us-west-1a"},
         "State": {"Name": "running"},
         "PublicIpAddress": "34.0.0.9",
         "NetworkInterfaces": [{"Attachment": {"DeviceIndex": 0, "AttachTime": "2026-12-21T10:00:20+00:00"}}],
@@ -499,6 +500,36 @@ def test_ec2_verification_refuses_an_incomplete_or_conflicting_recorded_binding(
     ],
 )
 def test_gce_verification_refuses_an_incomplete_or_conflicting_recorded_binding(change):
+    instances, ops = _gce()
+    result = verify_gce(
+        instances,
+        ops,
+        project="proj",
+        zone="us-central1-b",
+        name="bioaf-worknode-7",
+        binding={**GCE_BINDING, **change},
+    )
+    assert not result.verified
+
+
+# -- Review round 3: the database binding, the requested deployment and the provider must all agree ---------
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"instance_name": None}, {"location": "999999999999"}, {"zone": "us-west-1c"}],
+)
+def test_ec2_verification_refuses_a_binding_that_disagrees_with_the_deployment(change):
+    ec2, trail = _ec2()
+    result = verify_ec2(ec2, trail, instance_id="i-0abc", installation=INSTALLATION, binding={**BINDING, **change})
+    assert not result.verified
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"instance_name": None}, {"location": "another-project"}, {"zone": "us-central1-c"}],
+)
+def test_gce_verification_refuses_a_binding_that_disagrees_with_the_deployment(change):
     instances, ops = _gce()
     result = verify_gce(
         instances,

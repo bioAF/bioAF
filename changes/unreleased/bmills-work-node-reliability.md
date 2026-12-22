@@ -128,3 +128,5 @@
   the release.
 - Never make a Work Node image build ready, or boot its image, outside the provider, project or account and
   Region its submission reserved.
+- Verify a Work Node's host only when its recorded name, zone and project or account agree with the
+  deployment asked about and with the provider's record.
