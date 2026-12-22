@@ -118,17 +118,12 @@ async def sessions(session, admin_user):
 
 
 def _adapters():
+    # Work Node adapters no longer write session rows: their launch-driven changes go through the guarded
+    # lifecycle writer (``work_node_records.transition``), tested below with the same rules.
     import app.database as database
     from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
-    from app.adapters.work_nodes.ec2 import Ec2WorkNodeProvider
-    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
 
-    factory = database.async_session_factory
-    return [
-        KubernetesNotebookProvider(session_factory=factory),
-        GCEWorkNodeProvider(session_factory=factory),
-        Ec2WorkNodeProvider(session_factory=factory),
-    ]
+    return [KubernetesNotebookProvider(session_factory=database.async_session_factory)]
 
 
 async def _reload(session, row):
@@ -146,7 +141,7 @@ async def _reload(session, row):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("index", [0, 1, 2], ids=["notebook", "gce", "ec2"])
+@pytest.mark.parametrize("index", [0], ids=["notebook"])
 async def test_the_update_writes_status_and_url_and_only_given_failure_fields(session, sessions, index):
     ours, _ = sessions
     adapter = _adapters()[index]
@@ -166,7 +161,7 @@ async def test_the_update_writes_status_and_url_and_only_given_failure_fields(se
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("index", [0, 1, 2], ids=["notebook", "gce", "ec2"])
+@pytest.mark.parametrize("index", [0], ids=["notebook"])
 async def test_an_update_naming_another_organizations_session_changes_nothing(session, sessions, index):
     ours, theirs = sessions
     adapter = _adapters()[index]
@@ -177,13 +172,61 @@ async def test_an_update_naming_another_organizations_session_changes_nothing(se
 
 @pytest.mark.asyncio
 async def test_without_a_session_factory_nothing_is_written(session, sessions):
-    from app.adapters.work_nodes.gce import GCEWorkNodeProvider
+    from app.adapters.notebooks.kubernetes import KubernetesNotebookProvider
 
     ours, _ = sessions
-    await GCEWorkNodeProvider(session_factory=None)._update_session_in_db(
+    await KubernetesNotebookProvider(session_factory=None)._update_session_in_db(
         ours.organization_id, ours.id, status="running", access_url="x"
     )
     assert (await _reload(session, ours)).status == "starting"
+
+
+async def _work_node_rows(session, sessions):
+    ours, theirs = sessions
+    for row in (ours, theirs):
+        row.session_type = "ssh"
+        row.launch_attempt_id = "attempt-1"
+    await session.commit()
+    return ours, theirs
+
+
+@pytest.mark.asyncio
+async def test_the_work_node_writer_writes_status_and_url_and_only_given_failure_fields(session, sessions):
+    import app.database as database
+    from app.services.work_node_records import transition
+
+    ours, _ = await _work_node_rows(session, sessions)
+    common = dict(node_id=ours.id, org_id=ours.organization_id, attempt_id="attempt-1")
+    factory = database.async_session_factory
+    assert await transition(factory, **common, from_statuses=("starting",), to="running", access_url="ssh://x")
+    row = await _reload(session, ours)
+    assert (row.status, row.access_url, row.failure_reason) == ("running", "ssh://x", None)
+    assert await transition(
+        factory, **common, from_statuses=("running",), to="failed", failure_reason="quota", failure_message="m"
+    )
+    assert await transition(factory, **common, from_statuses=("failed",), to="stopped")
+    row = await _reload(session, ours)
+    assert (row.status, row.failure_reason) == ("stopped", "quota")  # not clobbered
+
+
+@pytest.mark.asyncio
+async def test_a_work_node_write_naming_another_organizations_session_changes_nothing(session, sessions):
+    import app.database as database
+    from app.services.work_node_records import transition
+
+    ours, theirs = await _work_node_rows(session, sessions)
+    changed = await transition(
+        database.async_session_factory,
+        node_id=theirs.id,
+        org_id=ours.organization_id,
+        attempt_id="attempt-1",
+        from_statuses=("starting",),
+        to="running",
+        access_url="ssh://evil",
+    )
+    assert not changed
+    row = await _reload(session, theirs)
+    assert (row.status, row.access_url) == ("starting", None)
 
 
 @pytest.mark.parametrize(

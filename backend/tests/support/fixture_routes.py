@@ -444,6 +444,16 @@ MIGRATED_RESET_PILOT: frozenset[str] = frozenset(
         "test_work_node_reports_service.py",
         "test_work_node_sshd_policy.py",
         "test_work_node_trust.py",
+        "test_work_node_acceptance.py",
+        "test_work_node_catalog.py",
+        "test_work_node_file_work.py",
+        "test_work_node_image_build.py",
+        "test_work_node_launch_inputs.py",
+        "test_work_node_lifecycle.py",
+        "test_work_node_notebook_isolation.py",
+        "test_work_node_safety_gates.py",
+        "test_work_node_stop_claim.py",
+        "test_work_node_upgrade.py",
         "test_work_nodes.py",
     }
 )
@@ -622,6 +632,7 @@ ROLLBACK_PILOT: frozenset[str] = frozenset(
         "test_webhooks.py",
         "test_work_dir_reaper.py",
         "test_work_node_readiness.py",
+        "test_work_node_host_verification.py",
     }
 )
 

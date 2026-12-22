@@ -201,29 +201,29 @@ async def test_a_launch_rolled_back_after_its_intermediate_commit_is_not_announc
 
 
 async def test_a_stop_is_announced_only_with_its_committed_stopped_state(session, comp_bio_user, launch_ready, nodes):
+    # A Stop is durable inside the service (its claim, attempt and outcome are committed before and after each
+    # effect), so the announcement follows the Stop's own commit of `stopped`, not the caller's.
     env, project = launch_ready
     node = await _launch(session, comp_bio_user, env, project)
     await session.commit()
     await nodes.settle()
 
     await WorkNodeService.stop_work_node(session, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
-    await nodes.settle()
-    assert nodes.seen(WORK_NODE_STOPPED) == []
-
-    await session.commit()
     await nodes.settle()
     [(payload, committed_status)] = nodes.seen(WORK_NODE_STOPPED)
     assert committed_status == "stopped"
     assert payload["entity_id"] == node.id and payload["org_id"] == comp_bio_user.organization_id
 
 
-async def test_a_rolled_back_stop_is_not_announced(session, comp_bio_user, launch_ready, nodes):
+async def test_a_stop_whose_commit_fails_is_not_announced(session, comp_bio_user, launch_ready, nodes, monkeypatch):
     env, project = launch_ready
     node = await _launch(session, comp_bio_user, env, project)
     await session.commit()
+    await nodes.settle()
 
-    await WorkNodeService.stop_work_node(session, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
-    await session.rollback()
+    _failing_commit(monkeypatch, session)
+    with pytest.raises(RuntimeError):
+        await WorkNodeService.stop_work_node(session, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id)
     await nodes.settle()
 
     assert nodes.seen(WORK_NODE_STOPPED) == []
