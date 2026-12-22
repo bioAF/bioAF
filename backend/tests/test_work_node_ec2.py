@@ -415,10 +415,12 @@ def test_every_machine_type_has_an_ec2_instance_type():
 async def _ec2_settle(requests, reservations=(), error=None):
     p = _aws_provider()
     ec2 = MagicMock()
+    # Settlement reads every page of the client-token listing (step 11).
+    paginate = ec2.get_paginator.return_value.paginate
     if error:
-        ec2.describe_instances.side_effect = error
+        paginate.side_effect = error
     else:
-        ec2.describe_instances.return_value = {"Reservations": [{"Instances": list(reservations)}]}
+        paginate.return_value = iter([{"Reservations": [{"Instances": list(reservations)}]}])
     with patch.object(p, "_client", return_value=ec2):
         return await p.settle_launch(requests, session_id=7), ec2
 
@@ -433,7 +435,9 @@ async def test_ec2_settlement_follows_the_recorded_answer():
     assert (await _ec2_settle([{**EC2_REQ, "state": "failed"}]))[0].state == "none"
     outcome, ec2 = await _ec2_settle([EC2_REQ], reservations=[EC2_INSTANCE])
     assert outcome.state == "created" and outcome.instance.name == "i-0new"
-    assert {"Name": "client-token", "Values": ["attempt9"]} in ec2.describe_instances.call_args.kwargs["Filters"]
+    assert {"Name": "client-token", "Values": ["attempt9"]} in ec2.get_paginator.return_value.paginate.call_args.kwargs[
+        "Filters"
+    ]
 
 
 @pytest.mark.asyncio

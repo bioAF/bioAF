@@ -511,3 +511,136 @@ async def test_ec2_a_zone_that_does_not_offer_the_machine_is_never_sent_a_reques
     async with _cloud(session, "aws", ec2):
         await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
     assert [r["NetworkInterfaces"][0]["SubnetId"] for r in ec2.requests()] == ["subnet-b"]
+
+
+# -- Unresolved launches: readiness window, bounded discovery, restart (stage 4) -------------------
+
+
+def _clock(start):
+    """A controllable clock for the lifecycle (``now`` is a list so tests can move it)."""
+    from app.services import work_node_lifecycle
+
+    now = [start]
+    return now, patch.object(work_node_lifecycle, "_now", side_effect=lambda: now[0])
+
+
+async def _tick():
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+
+    async with async_session_factory() as db:
+        await WorkNodeService.check_heartbeat_timeouts(db)
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_launch_fails_after_its_window_keeps_its_keys_and_a_late_vm_is_recorded_not_revived(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from datetime import datetime, timedelta, timezone
+
+    from botocore.exceptions import ReadTimeoutError
+
+    ec2 = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
+    start = datetime.now(timezone.utc)
+    now, clock = _clock(start)
+    async with _cloud(session, "aws", ec2):
+        with clock, patch("app.services.work_node_service._launch_may_still_run", return_value=False):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            (iid,) = ec2.instances
+            ec2.hidden.add(iid)  # the lost reply's instance is not listed yet
+            assert (await _fresh(node_id)).status == "starting"
+            now[0] = start + timedelta(minutes=6)
+            await _tick()
+            failed = await _fresh(node_id)
+            assert (failed.status, failed.failure_reason) == ("failed", "unknown")
+            assert "charges" in failed.failure_message
+            assert failed.sync_private_key and failed.gce_instance_name is None
+            ec2.hidden.clear()
+            ec2.boot(iid)
+            now[0] = start + timedelta(minutes=8)
+            await _tick()
+    row = await _fresh(node_id)
+    assert (row.status, row.access_url, row.gce_instance_name) == ("failed", None, iid)
+    assert len(ec2.requests()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_launch_resolved_inside_its_window_continues_to_readiness(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from datetime import datetime, timedelta, timezone
+
+    from botocore.exceptions import ReadTimeoutError
+
+    ec2 = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
+    start = datetime.now(timezone.utc)
+    now, clock = _clock(start)
+    async with _cloud(session, "aws", ec2):
+        with clock, patch("app.services.work_node_service._launch_may_still_run", return_value=False):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            (iid,) = ec2.instances
+            ec2.boot(iid, "34.0.0.7")
+            now[0] = start + timedelta(minutes=1)
+            await _tick()
+            for task in await _readiness_tasks():
+                await asyncio.wait_for(task, 5)
+    row = await _fresh(node_id)
+    assert (row.status, row.gce_instance_name) == ("running", iid)
+    assert row.access_url.endswith("@34.0.0.7:22")
+
+
+@pytest.mark.asyncio
+async def test_discovery_is_bounded_one_round_a_minute_and_ends_at_the_cutoff(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from datetime import datetime, timedelta, timezone
+
+    from botocore.exceptions import ReadTimeoutError
+
+    ec2 = FakeEc2(run_behaviors=[("lost", ReadTimeoutError(endpoint_url="https://ec2"))])
+    start = datetime.now(timezone.utc)
+    now, clock = _clock(start)
+    async with _cloud(session, "aws", ec2):
+        with clock, patch("app.services.work_node_service._launch_may_still_run", return_value=False):
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            ec2.hidden.update(ec2.instances)
+            reads = lambda: len([c for c in ec2.calls if c[0] == "describe_instances"])  # noqa: E731
+            now[0] = start + timedelta(seconds=61)
+            await _tick()
+            first = reads()
+            await _tick()  # same minute: no second round
+            assert reads() == first
+            for minute in range(2, 70):
+                now[0] = start + timedelta(minutes=minute, seconds=1)
+                await _tick()
+            total = reads()
+            now[0] = start + timedelta(hours=2)
+            await _tick()
+            assert reads() == total
+    journal = (await _fresh(node_id)).provider_metadata["launch_journal"]
+    assert journal["discovery"]["ended"]
+    assert 1 <= journal["discovery"]["rounds"] <= 60
+
+
+@pytest.mark.asyncio
+async def test_a_restart_during_readiness_resumes_it_with_the_original_deadline(
+    session, comp_bio_user, seed_environment, seed_project, seed_session_credentials, seed_platform_config
+):
+    from datetime import datetime, timedelta, timezone
+
+    ec2 = FakeEc2()
+    start = datetime.now(timezone.utc)
+    now, clock = _clock(start)
+    async with _cloud(session, "aws", ec2):
+        with clock:
+            node_id = await _launch(comp_bio_user, seed_environment["ready_version"].id, seed_project.id)
+            for task in await _readiness_tasks():
+                task.cancel()  # the process observing it died
+            (iid,) = ec2.instances
+            ec2.boot(iid, "34.0.0.8")
+            now[0] = start + timedelta(minutes=2)
+            with patch("app.services.work_node_lifecycle.runner_may_still_run", return_value=False):
+                await _tick()
+            for task in await _readiness_tasks():
+                await asyncio.wait_for(task, 5)
+            assert (await _fresh(node_id)).status == "running"

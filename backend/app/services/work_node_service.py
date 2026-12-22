@@ -1008,6 +1008,14 @@ class WorkNodeService:
         number of times, then leaves it for its owner's Retry stop.
         """
         try:
+            # Unfinished launches first (step 11): resume or expire readiness, bounded discovery.
+            from app.database import async_session_factory
+            from app.services import work_node_lifecycle
+
+            try:
+                await work_node_lifecycle.advance_launches(get_work_node_adapter(), async_session_factory)
+            except Exception:
+                logger.exception("Advancing unfinished work node launches raised")
             result = await session.execute(
                 select(ComputeSession).where(
                     ComputeSession.session_type == "ssh",

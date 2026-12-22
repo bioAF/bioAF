@@ -980,14 +980,15 @@ class Ec2VmInstance(VmInstance):
             return []
 
     async def settle_launch(self, requests: list[dict], *, session_id: int):
-        """Settle a launch attempt from its recorded RunInstances request (see LaunchOutcome).
+        """Settle a launch attempt from its recorded RunInstances requests (see LaunchOutcome).
 
-        Refused by AWS: no instance. Otherwise the instance launched with the attempt's client token
-        is the answer. DescribeInstances is eventually consistent, so an unanswered request whose
-        instance is not listed stays unknown; an answered one whose instance is gone has none.
+        Refused by AWS: no instance from that request. Otherwise every instance launched with one of the
+        attempt's client tokens (all pages, any state) or under an answered instance ID is read. Exactly
+        one such instance is the answer; two are a conflict (unknown). DescribeInstances is eventually
+        consistent, so an empty read proves nothing while any request is unanswered or was answered with
+        an instance it cannot find yet.
         """
         from app.platform.work_node_inventory import LaunchOutcome, ManagedInstance
-
         from app.platform.work_node_journal import coerce_requests
 
         live = [r for r in coerce_requests(requests) if r.state != "refused"]
@@ -995,30 +996,53 @@ class Ec2VmInstance(VmInstance):
             return LaunchOutcome("none")
         if self.is_local:
             return LaunchOutcome("unknown")
+        tokens = [r.idempotency for r in live if r.idempotency]
+        answered_ids = [r.instance_id for r in live if r.state == "created" and r.instance_id]
         try:
             await self.load_config()
             ec2 = self._client("ec2")
-            filters = [{"Name": "client-token", "Values": [r.idempotency or "" for r in live]}]
-            resp = await asyncio.to_thread(lambda: ec2.describe_instances(Filters=filters))
+            found: dict[str, dict] = {}
+            if tokens:
+                paginator = ec2.get_paginator("describe_instances")
+                pages = await asyncio.to_thread(
+                    lambda: list(paginator.paginate(Filters=[{"Name": "client-token", "Values": tokens}]))
+                )
+                for page in pages:
+                    for reservation in page.get("Reservations", []):
+                        for inst in reservation.get("Instances", []):
+                            found[inst["InstanceId"]] = inst
+            for iid in answered_ids:
+                if iid in found:
+                    continue
+                inst = await self._describe_instance(ec2, iid)
+                if inst is _UNKNOWN:
+                    return LaunchOutcome("unknown")
+                if inst is not None:
+                    found[iid] = inst
         except Exception as exc:
             logger.warning("Could not read the launch of work node %s: %s", session_id, type(exc).__name__)
             return LaunchOutcome("unknown")
-        for reservation in resp.get("Reservations", []):
-            for inst in reservation.get("Instances", []):
-                if inst.get("State", {}).get("Name") == "terminated":
-                    continue
-                tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
-                return LaunchOutcome(
-                    "created",
-                    ManagedInstance(
-                        name=inst["InstanceId"],
-                        session_id=tags.get("bioaf-session"),
-                        zone=inst.get("Placement", {}).get("AvailabilityZone"),
-                        provider_instance_id=inst["InstanceId"],
-                        launch_attempt_id=tags.get("bioaf-launch"),
-                    ),
-                )
-        if any(r.state == "requested" for r in live):
+        if len(found) > 1:
+            logger.warning("Work node %s: %d instances answer one launch; not binding any", session_id, len(found))
+            return LaunchOutcome("unknown")
+        if len(found) == 1:
+            (inst,) = found.values()
+            tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+            return LaunchOutcome(
+                "created",
+                ManagedInstance(
+                    name=inst["InstanceId"],
+                    session_id=tags.get("bioaf-session"),
+                    zone=inst.get("Placement", {}).get("AvailabilityZone"),
+                    provider_instance_id=inst["InstanceId"],
+                    launch_attempt_id=tags.get("bioaf-launch"),
+                    native_type=inst.get("InstanceType"),
+                    image_id=inst.get("ImageId"),
+                    state=inst.get("State", {}).get("Name"),
+                ),
+            )
+        # Nothing listed: proof only if every live request was answered and none named an instance.
+        if any(r.state == "requested" for r in live) or answered_ids:
             return LaunchOutcome("unknown")
         return LaunchOutcome("none")
 

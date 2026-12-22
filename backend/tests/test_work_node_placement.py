@@ -78,7 +78,6 @@ def _spec(**over) -> dict:
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 4: an empty read after a created reply settles as no VM")
 async def test_ec2_an_empty_listing_after_a_created_reply_is_not_proof_of_no_vm():
     ec2 = FakeEc2()
     provider = _ec2_provider()
@@ -93,7 +92,6 @@ async def test_ec2_an_empty_listing_after_a_created_reply_is_not_proof_of_no_vm(
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="stage 4: settlement takes the first of two matching instances")
 async def test_ec2_two_instances_for_one_launch_are_a_conflict_not_a_binding():
     ec2 = FakeEc2()
     provider = _ec2_provider()

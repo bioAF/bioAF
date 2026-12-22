@@ -219,6 +219,16 @@ async def observe_readiness(
     running plus external-address criterion publishes ``running`` and the SSH URL. An expired poll or a
     failed start never proves the VM is free: the node keeps its credentials.
     """
+    _OBSERVING.add(node_id)
+    try:
+        return await _observe(
+            adapter, session_factory, node_id, org_id, attempt_id, binding, deadline, ssh_username, allocation
+        )
+    finally:
+        _OBSERVING.discard(node_id)
+
+
+async def _observe(adapter, session_factory, node_id, org_id, attempt_id, binding, deadline, ssh_username, allocation):
     last_state: str | None = None
     while True:
         observation = await adapter.observe_instance(binding)
@@ -327,3 +337,264 @@ __all__ = [
     "readiness_deadline_from",
     "start_readiness",
 ]
+
+
+# -- Background progress of unfinished launches (the existing work-node-heartbeat job) -------------
+
+DISCOVERY_WINDOW = timedelta(hours=1)
+DISCOVERY_INTERVAL = timedelta(minutes=1)
+DISCOVERY_MAX_ROUNDS = 60
+
+# Readiness observers running in this process (node ids), so this process never starts a second one.
+_OBSERVING: set[int] = set()
+
+UNRESOLVED_MESSAGE = (
+    "This work node's launch could not be confirmed, so it is not available. A VM may still exist and incur "
+    "charges: ask your administrator to check it."
+)
+NOTHING_CREATED_MESSAGE = "The cloud confirmed nothing was created for this work node. Launch it again."
+
+
+def runner_may_still_run(runner: dict | None, *, active_here: bool) -> bool:
+    """Whether the process recorded in ``runner`` may still be doing the work (it cannot be shown to
+    have finished): this process only while it is; another live container cannot be vouched for."""
+    from app.services.runner_identity import container_restarted, current_runner, pid_alive, same_container
+    from app.services.work_node_service import _PROCESS_TOKEN
+
+    if active_here:
+        return True
+    if not isinstance(runner, dict):
+        return True
+    if runner.get("process") == _PROCESS_TOKEN:
+        return False
+    now = current_runner()
+    if same_container(runner, now):
+        pid = runner.get("pid")
+        return not isinstance(pid, int) or pid_alive(pid)
+    return not container_restarted(runner, now)
+
+
+def _request_start(journal, created_at) -> datetime | None:
+    times: list[datetime] = [t for t in (parse_time(r.sent_at) for r in journal.requests if r.sent_at) if t is not None]
+    if times:
+        return min(times)
+    return parse_time(journal.reserved_at) or created_at
+
+
+async def advance_launches(adapter, session_factory) -> None:
+    """One bounded pass over unfinished launches: resume or expire readiness, run at most one discovery
+    round per launch per minute, and fail an unbound launch whose readiness window passed. Never sends,
+    stops, drains or replaces anything."""
+    from sqlalchemy import or_, select
+
+    from app.models.notebook_session import ComputeSession
+    from app.platform.work_node_journal import JournalError, read_journal
+
+    async with session_factory() as db:
+        rows = (
+            (
+                await db.execute(
+                    select(ComputeSession).where(
+                        ComputeSession.session_type == "ssh",
+                        ComputeSession.launch_attempt_id.is_not(None),
+                        or_(
+                            ComputeSession.status == "starting",
+                            (ComputeSession.status == "failed") & ComputeSession.gce_instance_name.is_(None),
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        nodes = list(rows)
+    for node in nodes:
+        try:
+            journal = read_journal(node.provider_metadata)
+        except JournalError:
+            continue
+        if journal is None:
+            continue
+        try:
+            if node.gce_instance_name and node.status == "starting":
+                await _resume_readiness(adapter, session_factory, node, journal)
+            elif not node.gce_instance_name:
+                await _advance_unbound(adapter, session_factory, node, journal)
+        except Exception:
+            logger.exception("Advancing the launch of work node %s raised; next pass retries", node.id)
+
+
+async def _resume_readiness(adapter, session_factory, node, journal) -> None:
+    from app.platform.work_node_inventory import binding_of
+
+    if runner_may_still_run(journal.readiness_runner, active_here=node.id in _OBSERVING):
+        return
+    deadline = readiness_deadline_of(journal) or readiness_deadline_from(node.created_at or _now())
+    from app.services.work_node_service import launch_runner
+
+    claimed = await records.update_journal(
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        change=lambda j: replace(j, readiness_runner=launch_runner()),
+    )
+    if claimed is None:
+        return
+    username = await _ssh_username(session_factory, node.user_id)
+    logger.info("Resuming readiness of work node %s until %s", node.id, deadline.isoformat())
+    start_readiness(
+        adapter,
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        binding=binding_of(node),
+        deadline=deadline,
+        ssh_username=username,
+        allocation=(node.provider_metadata or {}).get("allocation"),
+    )
+
+
+async def _advance_unbound(adapter, session_factory, node, journal) -> None:
+    from app.services.work_node_service import _LAUNCHING
+
+    if not journal.outstanding:
+        return
+    if runner_may_still_run(journal.runner, active_here=node.id in _LAUNCHING):
+        return  # the sender may still be talking to the provider
+    now = _now()
+    start = _request_start(journal, node.created_at)
+    if node.status == "starting" and start is not None and now >= readiness_deadline_from(start):
+        await _fail(
+            session_factory,
+            node.id,
+            node.organization_id,
+            node.launch_attempt_id,
+            FAILURE_REASON_UNKNOWN,
+            UNRESOLVED_MESSAGE,
+        )
+        logger.warning("Work node %s: launch unresolved past its readiness window; possible charges", node.id)
+    await _discovery_round(adapter, session_factory, node, journal, now)
+
+
+async def _discovery_round(adapter, session_factory, node, journal, now: datetime) -> None:
+    from app.platform.work_node_journal import Discovery
+
+    discovery = journal.discovery
+    if discovery.ended:
+        return
+    reserved = parse_time(journal.reserved_at) or node.created_at or now
+    cutoff = parse_time(discovery.cutoff) or reserved + DISCOVERY_WINDOW
+    due = parse_time(discovery.next_check)
+    if due is not None and now < due:
+        return
+    if now >= cutoff or discovery.rounds >= DISCOVERY_MAX_ROUNDS:
+        await _end_discovery(session_factory, node, "exhausted")
+        logger.warning("Work node %s: discovery ended without proof; outstanding work kept for the operator", node.id)
+        return
+    # Persist the round (count and next check) before reading, so a restart never repeats or resets it.
+    claimed = await records.update_journal(
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        change=lambda j: replace(
+            j,
+            discovery=Discovery(
+                cutoff=cutoff.isoformat(),
+                rounds=j.discovery.rounds + 1,
+                next_check=(now + DISCOVERY_INTERVAL).isoformat(),
+                ended=j.discovery.ended,
+            ),
+        ),
+    )
+    if claimed is None or claimed.discovery.ended:
+        return
+    outcome = await adapter.settle_launch(list(journal.requests), session_id=node.id)
+    if outcome.state == "created" and outcome.instance is not None:
+        if outcome.instance.launch_attempt_id not in (None, node.launch_attempt_id):
+            return  # another launch's VM: never bound
+        await records.bind_instance(
+            session_factory,
+            node_id=node.id,
+            org_id=node.organization_id,
+            attempt_id=node.launch_attempt_id,
+            instance_name=outcome.instance.name,
+            zone=outcome.instance.zone,
+            location=(journal.target or {}).get("location") or node.gce_project_id,
+            provider_instance_id=outcome.instance.provider_instance_id,
+        )
+        await _end_discovery(session_factory, node, "created")
+        start = _request_start(journal, node.created_at) or now
+        deadline = readiness_deadline_from(start)
+        if node.status == "starting" and now < deadline:
+            from app.services.work_node_service import launch_runner
+
+            await records.update_journal(
+                session_factory,
+                node_id=node.id,
+                org_id=node.organization_id,
+                attempt_id=node.launch_attempt_id,
+                change=journal_with_readiness(deadline, launch_runner()),
+            )
+            binding = {
+                "instance_name": outcome.instance.name,
+                "zone": outcome.instance.zone,
+                "location": (journal.target or {}).get("location"),
+                "provider_instance_id": outcome.instance.provider_instance_id,
+                "launch_attempt_id": node.launch_attempt_id,
+                "session_id": node.id,
+            }
+            start_readiness(
+                adapter,
+                session_factory,
+                node_id=node.id,
+                org_id=node.organization_id,
+                attempt_id=node.launch_attempt_id,
+                binding=binding,
+                deadline=deadline,
+                ssh_username=await _ssh_username(session_factory, node.user_id),
+                allocation=(node.provider_metadata or {}).get("allocation"),
+            )
+        return
+    if outcome.state == "none":
+        await _end_discovery(session_factory, node, "none")
+        if node.status == "starting":
+            await _fail(
+                session_factory,
+                node.id,
+                node.organization_id,
+                node.launch_attempt_id,
+                FAILURE_REASON_UNKNOWN,
+                NOTHING_CREATED_MESSAGE,
+            )
+
+
+async def _end_discovery(session_factory, node, why: str) -> None:
+    from app.platform.work_node_journal import Discovery
+
+    stamp = f"{_now().isoformat()} {why}"
+    await records.update_journal(
+        session_factory,
+        node_id=node.id,
+        org_id=node.organization_id,
+        attempt_id=node.launch_attempt_id,
+        change=lambda j: replace(
+            j,
+            discovery=Discovery(
+                cutoff=j.discovery.cutoff,
+                rounds=j.discovery.rounds,
+                next_check=j.discovery.next_check,
+                ended=j.discovery.ended or stamp,
+            ),
+        ),
+    )
+
+
+async def _ssh_username(session_factory, user_id: int) -> str:
+    from app.services.session_credential_service import SessionCredentialService
+
+    async with session_factory() as db:
+        cred = await SessionCredentialService.get_by_user_id(db, user_id)
+        return getattr(cred, "username", "") or ""
