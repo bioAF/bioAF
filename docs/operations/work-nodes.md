@@ -53,9 +53,9 @@ installed on an unexpected image: treat that as a possible credential exposure.
 
 | Reason | Meaning | Retry |
 | --- | --- | --- |
-| `save_failed` | `/outputs` was not proven saved: a copy, a listing page, a checksum or the deadline failed. VM and disk kept. | bioAF retries in the background up to 3 failed attempts, then only Retry stop. Progress (checked files and ranges) is kept between attempts. |
+| `save_failed` | `/outputs` was not proven saved: a copy, a listing page, a checksum or the deadline failed, a file was written, changed or removed after the save was proven (checked again just before deletion), or the launch's storage generation is no longer the installation's. VM and disk kept. | bioAF retries in the background up to 3 failed attempts, then only Retry stop. Progress (checked files and ranges) is kept between attempts. |
 | `delete_unconfirmed` | Saved, but the provider has not confirmed the VM is gone. | Retry stop; a VM still running is saved again first. |
-| `state_unknown` | The VM or the launch could not be read, or the VM under the name is not this launch's. | Retry stop once the provider answers; for a conflicting VM see above. |
+| `state_unknown` | The VM or the launch could not be read, the VM under the name is not this launch's, or (EC2) it is no longer listed and nothing proves it terminated: an EC2 "not found" counts as gone only after bioAF's own termination of that VM was accepted. | Retry stop once the provider answers; for a conflicting VM see above. |
 
 Each attempt is bounded: up to 45 minutes to save and verify, 5 more to release. A long save renews its
 claim while it makes progress; a stalled one ends with `save_failed`. A successor that takes over an
@@ -70,8 +70,13 @@ node (`/home/bioaf-sync/.bioaf-ops/<operation>.json`) and a 300-second watchdog.
 reply its destination is retired and later copies use fresh `work-node-saves/<session>/<operation>/`
 prefixes in the working bucket; a file whose own copy timed out is relayed through the backend (one relay
 at a time per backend process). These prefixes are not session outputs: after release, bioAF publishes the
-verified copies to `sessions/<id>/outputs/` in the results store and removes the prefix's objects by exact
-version. Charges: the extra objects until cleanup, the relay's transfer, and server-side copies.
+verified copies to `sessions/<id>/outputs/` in the results store and removes only those recorded copies,
+by exact version, while no File or upload names them. A timed-out directory copy switches that Stop to one
+file per copy for good; a later attempt keeps every copy an earlier one verified and copies only the rest.
+Charges: the extra objects until cleanup, the relay's transfer, and server-side copies.
+
+The Stop saves to the working bucket the launch recorded, even if the installation's default changed
+since (the node was granted that bucket).
 
 **VM removed outside bioAF before a proven save.** The Stop completes and records
 `stop.evidence_gap = vm_removed_before_save`; whatever was saved to storage is registered, nothing is
@@ -81,8 +86,15 @@ invented. Tell the owner what may be missing.
 
 `file_work.state` is `pending` or `cleanup` while registration, publication, relocation or cleanup is
 owed; the job retries it up to 10 times, then `exhausted` (with `last_error`). It never touches the VM
-again. A recovered copy with no results bucket, or a destination already holding different bytes, stays
-where it is: resolve the destination, then the next retry publishes it.
+again. Publication waits while storage writes are paused. A recovered copy is published only where nothing
+is, or adopted where its own earlier publication is (this save's ownership tags and the same bytes). With no
+results bucket, a replaced copy, or another object at its destination, it stays where it is: resolve the
+destination, then the next retry publishes it. A saved file whose name now holds a later version (a write
+that arrived after the save) is not registered in its place; its saved version stays for the operator.
+
+`file_work.retained` (state `done`) lists objects bioAF found under `work-node-saves/<session>/` but did
+not record: partial copies of abandoned attempts, late arrivals, replaced versions. They are never deleted
+automatically. Check each one (bucket listing with versions), keep what is unique, then delete the rest.
 
 ## Upgrade and rollback
 

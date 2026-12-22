@@ -42,3 +42,20 @@
   (retried in the background) if they fail, instead of finishing the Stop without them.
 - Keep a Work Node's reported SSH policy and launch record when they arrive while the node is still
   launching.
+- Check a Work Node's outputs once more just before deleting it, and keep the VM when anything was written,
+  changed or removed since the save was proven.
+- Publish recovered outputs only where their own earlier copy (same ownership and bytes) or nothing is, under
+  storage write admission, and never register a later object in place of a saved one. Remove only the
+  recovery copies bioAF recorded; anything else under the recovery prefix is kept and listed for the operator.
+- Keep the notebook pages and their Stop, sync, access and output registration away from Work Nodes.
+- Treat an EC2 "not found" as gone only after bioAF's own termination of that VM was accepted.
+- Make a Work Node available only before its readiness deadline, and only once the provider reports its
+  machine type and image (GCE reads the image from the boot disk). A GCE image shared publicly through its
+  IAM policy is refused, as on AWS.
+- Save to the working bucket and storage generation the launch recorded, not to a default changed since.
+- Record a Work Node image build before sending it: a build whose reply was lost is settled from the image
+  only that attempt can produce, and a build the provider refused fails at once so it can be retried.
+- List and record each Work Node machine at the size its provider launches (the AWS T4 choice is
+  `g4dn.2xlarge`, 32 GiB, not GCE's 30 GB).
+- Require the backend's launcher identity and the creation time to match when verifying a Work Node's SSH
+  host with the database down, and read every page of the CloudTrail history.
