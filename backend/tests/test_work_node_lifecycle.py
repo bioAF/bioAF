@@ -791,19 +791,22 @@ async def test_a_save_recovered_on_fresh_prefixes_is_published_never_registered_
         (local.root / "d").mkdir()
         (local.root / "d" / "b.txt").write_bytes(b"beta")
 
-        def cli_copy_out_file(local_path, uri):
+        def cli_upload_stdin(uri, size_bytes):
             import sys
 
             from app.platform.shell_args import shell_join
 
             dest = local.fs.path(uri)
-            program = "import os, shutil, sys\nos.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True)\nshutil.copyfile(*sys.argv[1:3])\n"
-            return shell_join([sys.executable, "-c", program, local_path, dest])
+            program = (
+                "import os, shutil, sys\nos.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)\n"
+                "with open(sys.argv[1], 'wb') as f: shutil.copyfileobj(sys.stdin.buffer, f)\n"
+            )
+            return shell_join([sys.executable, "-c", program, dest])
 
         with (
             patch.object(adapter, "_client", return_value=ec2),
             patch.object(adapter, "output_sync_command", return_value="sleep 30"),  # the directory sync hangs
-            patch.object(local.store, "cli_copy_out_file", side_effect=cli_copy_out_file),
+            patch.object(local.store, "cli_upload_stdin", side_effect=cli_upload_stdin),
             patch.object(work_node_copy, "COPY_TIMEOUT", 1),
             patch.object(work_node_copy, "TERMINATE_GRACE", 0.2),
             patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter),

@@ -447,6 +447,9 @@ class GcsStorageProvider(StorageProvider):
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["gcloud", "storage", "cp", "-r", self._source(absolute_path(local_path)), self._remote(uri)])
 
+    def cli_upload_stdin(self, uri: str, size_bytes: int) -> str:
+        return shell_join(["gcloud", "storage", "cp", "-", self._remote(uri)])
+
     def cli_copy_out_file(self, local_path: str, uri: str) -> str:
         return shell_join(["gcloud", "storage", "cp", self._source(absolute_path(local_path)), self._remote(uri)])
 

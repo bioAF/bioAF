@@ -272,22 +272,22 @@ async def test_a_same_size_edit_invalidates_every_earlier_range(node):
 
 
 def _copy_file_program(node):
-    """The test store's single-file copy (stands in for the storage CLI's cp): one regular file, no links."""
+    """The test store's single-file upload (stands in for the storage CLI's `cp -`): stdin to the object."""
     import sys
 
     from app.platform.shell_args import shell_join
 
-    def cli_copy_out_file(local_path, uri):
+    def cli_upload_stdin(uri, size_bytes):
         dest = node.fs.path(uri)
         program = (
             "import os, shutil, sys\n"
-            "src, dest = sys.argv[1:3]\n"
+            "dest = sys.argv[1]\n"
             "os.makedirs(os.path.dirname(dest), exist_ok=True)\n"
-            "shutil.copyfile(src, dest)\n"
+            "with open(dest, 'wb') as f: shutil.copyfileobj(sys.stdin.buffer, f)\n"
         )
-        return shell_join([sys.executable, "-c", program, local_path, dest])
+        return shell_join([sys.executable, "-c", program, dest])
 
-    return cli_copy_out_file
+    return cli_upload_stdin
 
 
 class _Adapter:
@@ -310,7 +310,7 @@ def recovering(node, tmp_path):
         patch.object(work_node_copy, "COPY_TIMEOUT", 1),
         patch.object(work_node_copy, "TERMINATE_GRACE", 0.2),
         patch.object(work_node_copy, "RECORD_DIR", str(tmp_path / "ops")),
-        patch.object(node.store, "cli_copy_out_file", side_effect=store_cp),
+        patch.object(node.store, "cli_upload_stdin", side_effect=store_cp, create=True),
     ):
         yield node
 
@@ -385,12 +385,12 @@ async def test_a_file_whose_own_copy_times_out_is_relayed_through_the_backend_an
     huge = os.urandom(3000)
     _write(recovering.root, "huge.bin", huge)
     ops, log = _operations(recovering)
-    real = recovering.store.cli_copy_out_file.side_effect
+    real = recovering.store.cli_upload_stdin.side_effect
 
-    def slow(local, uri):
-        return "sleep 30" if local.endswith("huge.bin") else real(local, uri)
+    def slow(uri, size):
+        return "sleep 30" if uri.endswith("huge.bin") else real(uri, size)
 
-    recovering.store.cli_copy_out_file.side_effect = slow
+    recovering.store.cli_upload_stdin.side_effect = slow
     with patch("app.adapters.storage.relay.RELAY_CHUNK_BYTES", 1024):
         result = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
     assert result.ok, result.detail
@@ -410,12 +410,12 @@ async def test_an_interrupted_relay_resumes_from_its_confirmed_offset(recovering
     data = os.urandom(4096)
     _write(recovering.root, "huge.bin", data)
     ops, log = _operations(recovering)
-    recovering.store.cli_copy_out_file.side_effect = lambda local, uri: "sleep 30"
+    recovering.store.cli_upload_stdin.side_effect = lambda uri, size: "sleep 30"
     reads: list[str] = []
     real = work_node_stop.run_node_command.side_effect
 
     async def counting(address, *, command, stdin=None, timeout=300, max_output=None, **keys):
-        if "O_NOFOLLOW" in command and "out.write(chunk)" in command:
+        if "os.lseek" in command and "out.write(chunk)" in command:  # a relay range read (it seeks)
             reads.append(command.split()[-2])  # the offset argument
         return await real(address, command=command, stdin=stdin, timeout=timeout, **keys)
 
@@ -501,13 +501,13 @@ async def test_a_later_attempt_keeps_earlier_verified_copies_and_never_retries_a
     _write(recovering.root, "a.txt", b"alpha")
     _write(recovering.root, "b.txt", b"beta")
     ops, log = _operations(recovering)
-    real = recovering.store.cli_copy_out_file.side_effect
+    real = recovering.store.cli_upload_stdin.side_effect
     failing = {"b.txt"}
 
-    def copy(local, uri):
-        return "exit 3" if any(local.endswith(p) for p in failing) else real(local, uri)
+    def copy(uri, size):
+        return "exit 3" if any(uri.endswith(p) for p in failing) else real(uri, size)
 
-    recovering.store.cli_copy_out_file.side_effect = copy
+    recovering.store.cli_upload_stdin.side_effect = copy
     first = await _recover(recovering, _Adapter(recovering, hang_sync=True), ops)
     assert not first.ok
     a_copy = first.checks["a.txt"]["uri"]
@@ -992,3 +992,34 @@ async def test_a_revalidation_ending_past_the_attempts_time_never_authorizes_del
     finally:
         work_node_stop._PHASE_DEADLINE.reset(token)
     assert changed == "the attempt ran out of time before deletion"
+
+
+def test_a_direct_copy_never_reads_through_a_directory_swapped_for_a_link(tmp_path):
+    """Review round 4: the single-file copy reads through the node program, never a path the CLI resolves."""
+    import subprocess
+
+    from app.platform.shell_args import shell_join
+
+    root, outside = tmp_path / "outputs", tmp_path / "outside"
+    (root / "sub").mkdir(parents=True)
+    outside.mkdir()
+    (root / "sub" / "a.txt").write_bytes(b"inside")
+    inventory = subprocess.run(
+        ["/bin/sh", "-c", work_node_stop.inventory_command(str(root), sys.executable)], capture_output=True
+    ).stdout
+    (_, (source,)) = work_node_stop.parse_inventory(inventory)
+    (outside / "a.txt").write_bytes(b"secret")
+    (root / "sub" / "a.txt").unlink()
+    (root / "sub").rmdir()
+    (root / "sub").symlink_to(outside)
+    send = shell_join([sys.executable, "-I", "-c", work_node_stop._SEND_FILE, str(root), source.path, source.ident])
+    proc = subprocess.run(["bash", "-c", f"set -o pipefail; {send} | cat"], capture_output=True)
+    assert proc.returncode != 0 and b"secret" not in proc.stdout
+
+
+def test_each_store_uploads_a_stream_as_one_object():
+    from app.adapters.storage.gcs import GcsStorageProvider
+    from app.adapters.storage.s3 import S3StorageProvider
+
+    assert GcsStorageProvider().cli_upload_stdin("gs://b/k", 5).startswith("gcloud storage cp - ")
+    assert S3StorageProvider().cli_upload_stdin("s3://b/k", 5).endswith("--expected-size 5")

@@ -94,11 +94,9 @@ def _now() -> datetime:
 # puts first on PATH.
 NODE_PYTHON = "/usr/bin/python3"
 
-_INVENTORY = r"""
-import os, stat, sys
-root = sys.argv[1]
-out = sys.stdout.buffer
-
+# The one way node programs reach a file under the outputs root: the boot identity and an open of every path
+# component beneath the root without following links (shared by inventory, digests, range reads and copies).
+_NODE_FILE_ACCESS = r"""
 def boot():
     try:
         with open("/proc/sys/kernel/random/boot_id") as f:
@@ -118,6 +116,15 @@ def open_beneath(root, rel, flags=os.O_RDONLY):
         return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
     finally:
         os.close(fd)
+"""
+
+
+_INVENTORY = r"""
+import os, stat, sys
+root = sys.argv[1]
+out = sys.stdout.buffer
+
+#ACCESS#
 try:
     st = os.lstat(root)
 except FileNotFoundError:
@@ -155,25 +162,7 @@ import hashlib, os, stat, sys
 root = sys.argv[1]
 out = sys.stdout.buffer
 
-def boot():
-    try:
-        with open("/proc/sys/kernel/random/boot_id") as f:
-            return f.read().strip() or "-"
-    except OSError:
-        return "-"
-def open_beneath(root, rel, flags=os.O_RDONLY):
-    # Every component is opened relative to the last, never following a link: a directory swapped for a
-    # link after the inventory cannot lead outside the tree.
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        parts = rel.split("/")
-        for part in parts[:-1]:
-            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = nfd
-        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
-    finally:
-        os.close(fd)
+#ACCESS#
 for raw in sys.stdin.buffer.read().split(b"\0"):
     if not raw: continue
     rel = os.fsdecode(raw)
@@ -194,25 +183,7 @@ for raw in sys.stdin.buffer.read().split(b"\0"):
 _RANGE_DIGEST = r"""
 import hashlib, os, stat, sys
 root, rel, ident, offset, length = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-def boot():
-    try:
-        with open("/proc/sys/kernel/random/boot_id") as f:
-            return f.read().strip() or "-"
-    except OSError:
-        return "-"
-def open_beneath(root, rel, flags=os.O_RDONLY):
-    # Every component is opened relative to the last, never following a link: a directory swapped for a
-    # link after the inventory cannot lead outside the tree.
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        parts = rel.split("/")
-        for part in parts[:-1]:
-            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = nfd
-        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
-    finally:
-        os.close(fd)
+#ACCESS#
 fd = open_beneath(root, rel)
 BOOT = boot()
 def current():
@@ -1416,10 +1387,12 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
         op = await operations.reserve("file", source.path)
         op["ident"] = source.ident  # the exact source this copy is of, for every later decision about it
         uri = op["prefix"] + source.path
-        path = f"{root}/{source.path}"
-        from app.platform.shell_args import shell_word
+        from app.platform.shell_args import shell_join
 
-        copy = f"[ -f {shell_word(path)} ] && [ ! -L {shell_word(path)} ] || exit 1; {storage.cli_copy_out_file(path, uri)}"
+        # The file is read by the node program (opened beneath the root, its identity checked before and after),
+        # never by a path the CLI resolves itself; a failed read fails the copy (pipefail).
+        send = shell_join([python, "-I", "-c", _SEND_FILE, root, source.path, source.ident])
+        copy = f"set -o pipefail; {send} | {storage.cli_upload_stdin(uri, source.size)}"
         outcome = await _run_wrapped(address, keys, op, copy, python=python, operations=operations)
         await operations.mark(op, outcome)
         if outcome == "ok":
@@ -1484,25 +1457,7 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
 _READ_RANGE = r"""
 import os, stat, sys
 root, rel, ident, offset, length = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
-def boot():
-    try:
-        with open("/proc/sys/kernel/random/boot_id") as f:
-            return f.read().strip() or "-"
-    except OSError:
-        return "-"
-def open_beneath(root, rel, flags=os.O_RDONLY):
-    # Every component is opened relative to the last, never following a link: a directory swapped for a
-    # link after the inventory cannot lead outside the tree.
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        parts = rel.split("/")
-        for part in parts[:-1]:
-            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = nfd
-        return os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=fd)
-    finally:
-        os.close(fd)
+#ACCESS#
 fd = open_beneath(root, rel)
 BOOT = boot()
 def current():
@@ -1519,6 +1474,31 @@ while left:
 out.flush()
 if current()[0] != ident: sys.exit(4)
 """
+
+_SEND_FILE = r"""
+import os, stat, sys
+root, rel, ident = sys.argv[1], sys.argv[2], sys.argv[3]
+#ACCESS#
+fd = open_beneath(root, rel)
+BOOT = boot()
+def current():
+    s = os.fstat(fd)
+    return "%s:%d:%d:%d:%d" % (BOOT, s.st_dev, s.st_ino, s.st_ctime_ns, s.st_mtime_ns), s
+now, st = current()
+if not stat.S_ISREG(st.st_mode) or now != ident: sys.exit(4)
+out = sys.stdout.buffer
+while True:
+    chunk = os.read(fd, 8 << 20)
+    if not chunk: break
+    out.write(chunk)
+out.flush()
+if current()[0] != ident: sys.exit(4)
+"""
+
+_INVENTORY, _DIGEST, _RANGE_DIGEST, _READ_RANGE, _SEND_FILE = (
+    program.replace("#ACCESS#", _NODE_FILE_ACCESS)
+    for program in (_INVENTORY, _DIGEST, _RANGE_DIGEST, _READ_RANGE, _SEND_FILE)
+)
 
 # One active relay per backend process, across API and scheduled Stops.
 _RELAY_SLOT: asyncio.Semaphore | None = None

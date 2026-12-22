@@ -411,6 +411,10 @@ class StorageProvider(ABC):
         """Shell command to recursively copy ``local_path`` to a bucket ``uri`` in a container."""
         raise NotImplementedError
 
+    def cli_upload_stdin(self, uri: str, size_bytes: int) -> str:
+        """Shell command that stores its standard input (exactly ``size_bytes``) as the object ``uri``."""
+        raise NotImplementedError
+
     def cli_copy_out_file(self, local_path: str, uri: str) -> str:
         """Shell command to copy a SINGLE local file ``local_path`` to object ``uri``.
 

@@ -145,3 +145,5 @@
 - Judge a Work Node image's compatibility only in the zones that offer the machine (a zone without it no longer
   blocks the launch), and on EC2 only from complete architecture and boot-mode evidence.
 - Make a Work Node image build that was in flight across the upgrade ready only with its verified image.
+- Copy a single Work Node file by streaming it from a node program that opens it beneath `/outputs` and
+  checks its identity before and after, never by a path the storage CLI resolves itself.

@@ -396,6 +396,10 @@ class S3StorageProvider(StorageProvider):
     def cli_copy_out(self, local_path: str, uri: str) -> str:
         return shell_join(["aws", "s3", "cp", "--recursive", absolute_path(local_path), self._remote(uri)])
 
+    def cli_upload_stdin(self, uri: str, size_bytes: int) -> str:
+        # The expected size lets the CLI pick multipart parts for a stream above 50 GB.
+        return shell_join(["aws", "s3", "cp", "-", self._remote(uri), "--expected-size", str(int(size_bytes))])
+
     def cli_copy_out_file(self, local_path: str, uri: str) -> str:
         return shell_join(["aws", "s3", "cp", absolute_path(local_path), self._remote(uri)])
 
