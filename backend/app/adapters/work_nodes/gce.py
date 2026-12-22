@@ -831,7 +831,9 @@ class GceVmInstance(VmInstance):
         missing = _GCE_BOOT_FEATURES.get(family, set()) - features
         return "boot_features" if missing else None
 
-    async def settle_launch(self, requests: list[dict], *, session_id: int, attempt_id: str | None = None):
+    async def settle_launch(
+        self, requests: list[dict], *, session_id: int, attempt_id: str | None = None, deployment: dict | None = None
+    ):
         """Settle a launch attempt from its recorded zone requests (see LaunchOutcome).
 
         Per zone: the VM under the attempt's fixed name is the answer when it carries this session's and this

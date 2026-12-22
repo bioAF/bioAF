@@ -1242,7 +1242,9 @@ class WorkNodeProvider(ABC):
         when it can or the provider cannot say (its own refusal of a request is then authoritative)."""
         return None
 
-    async def settle_launch(self, requests: list[dict], *, session_id: int, attempt_id: str | None = None):
+    async def settle_launch(
+        self, requests: list[dict], *, session_id: int, attempt_id: str | None = None, deployment: dict | None = None
+    ):
         """The settled outcome of a launch attempt from its recorded provider requests (LaunchOutcome).
 
         An attempt that recorded no request never reached the provider. Providers that can read

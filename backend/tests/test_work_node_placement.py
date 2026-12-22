@@ -121,7 +121,8 @@ async def test_ec2_a_lost_reply_stays_unresolved_and_settles_to_its_instance():
         )
         assert sent.kind == "uncertain"
         settled = await provider.settle_launch(
-            [{"key": "subnet-a", "state": "requested", "idempotency": "attempt-1-0"}], session_id=7
+            [{"key": "subnet-a", "state": "requested", "idempotency": "attempt-1-0", "region": "us-west-1"}],
+            session_id=7,
         )
     assert settled.state == "created"
     assert len(ec2.requests()) == 1

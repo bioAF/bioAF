@@ -542,7 +542,9 @@ class Ec2VmInstance(VmInstance):
                 detail="local",
             )
         run_kwargs = self._run_kwargs(vm_spec, placement, idempotency)
-        ec2 = self._client("ec2")
+        # Sent in the snapshot's Region (the target the request was journalled with), never a later configuration.
+        snapshot = vm_spec.get("deployment") or dict(self._snapshot(self._aws_config or {}))
+        ec2 = self._client("ec2", region=snapshot.get("region"))
         try:
             result = await asyncio.to_thread(lambda: ec2.run_instances(**run_kwargs))
         except Exception as exc:
@@ -710,7 +712,9 @@ class Ec2VmInstance(VmInstance):
             logger.exception("Failed to list EC2 work nodes")
             return []
 
-    async def settle_launch(self, requests: list[dict], *, session_id: int, attempt_id: str | None = None):
+    async def settle_launch(
+        self, requests: list[dict], *, session_id: int, attempt_id: str | None = None, deployment: dict | None = None
+    ):
         """Settle a launch attempt from its recorded RunInstances requests (see LaunchOutcome).
 
         Refused by AWS: no instance from that request. Otherwise every instance launched with one of the
@@ -732,13 +736,17 @@ class Ec2VmInstance(VmInstance):
         # A request answered "created" without the instance's ID (an older journal) proves a VM was made:
         # nothing about it can settle to "none".
         created_unnamed = any(r.state == "created" and not r.instance_id for r in live)
-        regions = {r.location for r in live if r.location}
-        if len(regions) > 1:
-            return LaunchOutcome("unknown")  # one launch is one Region; anything else is not this launch's
+        # The Region the requests were sent in (each request's own, else the launch's recorded target), never
+        # the account and never the current configuration.
+        regions = {r.region for r in live if r.region} | (
+            {str(deployment["region"])} if isinstance(deployment, dict) and deployment.get("region") else set()
+        )
+        if len(regions) != 1:
+            return LaunchOutcome("unknown")  # one launch is one known Region; anything else is not provable
         try:
             await self.load_config()
             # Read where the requests were sent (their recorded Region), never the current configuration's.
-            ec2 = self._client("ec2", region=next(iter(regions), None))
+            ec2 = self._client("ec2", region=next(iter(regions)))
             found: dict[str, dict] = {}
             if tokens:
                 paginator = ec2.get_paginator("describe_instances")

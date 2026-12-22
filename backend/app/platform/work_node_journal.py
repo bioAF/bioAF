@@ -69,8 +69,9 @@ class LaunchRequest:
     # EC2: the subnet the request was sent to; its ClientToken is ``idempotency``.
     subnet: str | None = None
     idempotency: str | None = None
-    # GCE: the project; EC2: the region.
+    # The deployment the request was sent in: ``location`` the GCP project or AWS account, ``region`` the Region.
     location: str | None = None
+    region: str | None = None
     reason: str | None = None
     operation: str | None = None
     instance_id: str | None = None
@@ -197,8 +198,8 @@ def _v1_request(raw: dict) -> LaunchRequest:
     if state not in REQUEST_STATES:
         raise JournalError(f"unknown version 1 launch request state {raw.get('state')!r}")
     if "client_token" in raw:  # EC2
-        return LaunchRequest(
-            key=key, state=state, idempotency=raw.get("client_token") or None, location=raw.get("region") or None
+        return LaunchRequest(  # a version 1 EC2 entry recorded the Region (no account)
+            key=key, state=state, idempotency=raw.get("client_token") or None, region=raw.get("region") or None
         )
     return LaunchRequest(  # GCE
         key=key, state=state, zone=raw.get("zone") or None, location=raw.get("project") or None

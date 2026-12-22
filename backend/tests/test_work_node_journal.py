@@ -43,7 +43,8 @@ def test_a_version_one_ec2_journal_reads_its_client_token():
         {"launch_journal": {"requests": [{"key": "tok", "state": "created", "client_token": "tok", "region": "r"}]}}
     )
     (request,) = journal.requests
-    assert (request.idempotency, request.location, request.state, request.zone) == ("tok", "r", "created", None)
+    # Review round 5: a version 1 EC2 entry's "region" is the Region (never the account field).
+    assert (request.idempotency, request.region, request.location, request.state) == ("tok", "r", None, "created")
 
 
 @pytest.mark.parametrize(
@@ -90,9 +91,9 @@ def test_adapters_read_typed_requests_or_raw_entries_of_either_version():
     v1_ec2 = {"key": "t", "state": "requested", "client_token": "t", "region": "r"}
     v2 = {"key": "b", "state": "created", "zone": "z2", "idempotency": "t2", "location": "r"}
     out = coerce_requests([typed, v1_gce, v1_ec2, v2])
-    assert [(r.key, r.state, r.zone, r.idempotency, r.location) for r in out] == [
-        ("a", "requested", "z", None, None),
-        ("z", "refused", "z", None, "p"),
-        ("t", "requested", None, "t", "r"),
-        ("b", "created", "z2", "t2", "r"),
+    assert [(r.key, r.state, r.zone, r.idempotency, r.location, r.region) for r in out] == [
+        ("a", "requested", "z", None, None, None),
+        ("z", "refused", "z", None, "p", None),
+        ("t", "requested", None, "t", None, "r"),
+        ("b", "created", "z2", "t2", "r", None),
     ]

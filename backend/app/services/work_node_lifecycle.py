@@ -133,6 +133,7 @@ async def place(
             subnet=placement.subnet_id,
             idempotency=idempotency,
             location=target.location,
+            region=target.region,
             sent_at=_now().isoformat(),
         )
         if not await records.open_request(
@@ -655,7 +656,10 @@ async def settled_outcome(adapter, node):
         return LaunchOutcome("none")
     try:
         return await adapter.settle_launch(
-            list(journal.requests), session_id=node.id, attempt_id=node.launch_attempt_id
+            list(journal.requests),
+            session_id=node.id,
+            attempt_id=node.launch_attempt_id,
+            deployment=journal.target,
         )
     except Exception:
         logger.exception("Settling the launch of work node %s raised", node.id)

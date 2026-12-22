@@ -401,7 +401,25 @@ async def test_ec2_settlement_reads_in_the_requests_recorded_region():
         regions.append(region)
         return ec2
 
-    request = {"key": "subnet-a", "state": "requested", "idempotency": "t", "location": "eu-west-2"}
+    # Review round 5: the account is never read as the Region; the request's own Region is.
+    request = {
+        "key": "subnet-a",
+        "state": "requested",
+        "idempotency": "t",
+        "location": "111122223333",
+        "region": "eu-west-2",
+    }
     with patch.object(p, "_client", side_effect=client):
         await p.settle_launch([request], session_id=7)
     assert regions == ["eu-west-2"]
+
+
+@pytest.mark.asyncio
+async def test_ec2_settlement_without_any_known_region_stays_unknown_and_never_reads_the_current_one():
+    p = _aws_provider()
+    request = {"key": "subnet-a", "state": "requested", "idempotency": "t", "location": "111122223333"}
+    with patch.object(p, "_client", side_effect=AssertionError("read with the current configuration")):
+        assert (await p.settle_launch([request], session_id=7)).state == "unknown"
+    with patch.object(p, "_client", return_value=MagicMock()) as client:
+        await p.settle_launch([request], session_id=7, deployment={"region": "us-west-1"})
+    assert client.call_args.kwargs["region"] == "us-west-1"
