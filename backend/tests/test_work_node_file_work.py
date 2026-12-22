@@ -8,7 +8,7 @@ cleanup removes only the exact recorded recovery copies.
 from __future__ import annotations
 
 import contextlib
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import select, text
@@ -694,3 +694,27 @@ async def test_a_displaced_pass_registers_nothing(session, comp_bio_user, tmp_pa
             assert not await _settle(comp_bio_user, node.id)
         assert await _registered(node.id) == []
         assert (await _work(node.id))["pass"] == successor
+
+
+@pytest.mark.asyncio
+async def test_a_registered_output_whose_bytes_were_replaced_is_never_downloaded(
+    client, session, comp_bio_user, comp_bio_token, tmp_path
+):
+    """Review round 5: the verified identity reaches download; replacement bytes are refused, not served."""
+    from app.models.file import File
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        uri = store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt")
+        saved = await _put(store, uri, b"saved")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
+        await session.commit()
+        assert await _settle(comp_bio_user, node.id)
+        file_id = (await session.execute(select(File.id).where(File.storage_uri == uri))).scalar_one()
+        await store.write_bytes(uri, b"swapped")
+        with patch.object(store, "generate_signed_url", AsyncMock(return_value="https://signed"), create=True):
+            response = await client.get(
+                f"/api/files/{file_id}/download", headers={"Authorization": f"Bearer {comp_bio_token}"}
+            )
+        assert response.status_code == 409

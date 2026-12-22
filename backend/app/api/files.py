@@ -698,11 +698,26 @@ async def download_file(
     if file.storage_deleted:
         raise HTTPException(410, "File storage has been deleted")
 
+    # A File registered as one exact version is only ever downloaded as that version: when the object at its
+    # name has been replaced since, the download is refused rather than serving other bytes as this File's.
+    from app.adapters.registry import get_storage_adapter
+    from app.services.file_verification_service import recorded_identity
+
+    adapter = get_storage_adapter()
+    pinned = await recorded_identity(session, file)
+    if pinned is not None and pinned.uri == file.storage_uri:
+        try:
+            live = await adapter.object_identity(file.storage_uri)
+        except Exception:
+            raise HTTPException(502, "Could not generate download URL")
+        if live.version != pinned.version:
+            raise HTTPException(
+                409, "This file's stored copy changed since it was registered, so it cannot be downloaded."
+            )
+
     # Generate signed download URL
     try:
-        from app.adapters.registry import get_storage_adapter
-
-        url = await get_storage_adapter().generate_signed_url(file.storage_uri, method="GET", expiry_seconds=3600)
+        url = await adapter.generate_signed_url(file.storage_uri, method="GET", expiry_seconds=3600)
     except Exception:
         raise HTTPException(502, "Could not generate download URL")
 
