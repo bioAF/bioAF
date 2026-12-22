@@ -91,3 +91,6 @@
   even when the answer was uncertain), never another attempt's under the same name.
 - Refuse Work Node host verification from a recorded binding that lacks its immutable ID or launch, or whose
   recorded name names another instance.
+- Run background Work Node Stops as bounded owned background work (at most 4 at a time), so a long save no
+  longer delays report rounds, launches or other Stops; cap every SSH wait by the attempt's remaining time
+  and never start a copy that cannot finish within it.

@@ -700,3 +700,49 @@ async def test_an_unresumable_relay_ends_its_earlier_writer_and_starts_on_a_fres
     storage.abandon_relay.assert_awaited_once_with(earlier["uri"], earlier)
     assert uri is not None and uri != earlier["uri"]  # never a second writer at the earlier destination
     assert op["state"] == "retired" and op["cause"] == "relay_invalid"
+
+
+@pytest.mark.asyncio
+async def test_no_remote_wait_outlives_the_attempts_remaining_time(node):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock
+
+    _write(node.root, "a.txt", b"alpha")
+    token = work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=7))
+    try:
+        seen: list[float] = []
+        real = work_node_stop.run_node_command
+
+        async def recording(address, *, command, timeout, **kw):
+            seen.append(timeout)
+            return await real(address, command=command, timeout=timeout, **kw)
+
+        with patch.object(work_node_stop, "run_node_command", side_effect=recording):
+            await _save(node)
+        assert seen and all(t <= 7 for t in seen)
+
+        work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) - timedelta(seconds=1))
+        with patch.object(work_node_stop, "run_node_command", AsyncMock()) as never:
+            result = await _save(node)
+        assert not result.ok and "deadline" in (result.detail or "")
+        never.assert_not_awaited()
+    finally:
+        work_node_stop._PHASE_DEADLINE.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_a_copy_whose_timeout_cannot_fit_in_the_attempt_is_never_started(recovering):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import work_node_copy
+
+    _write(recovering.root, "a.txt", b"alpha")
+    ops, log = _operations(recovering)
+    room = work_node_copy.COPY_TIMEOUT + work_node_copy.TERMINATE_GRACE + 30 - 5
+    token = work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) + timedelta(seconds=room))
+    try:
+        result = await _recover(recovering, _Adapter(recovering), ops)
+    finally:
+        work_node_stop._PHASE_DEADLINE.reset(token)
+    assert not result.ok and "not enough time" in (result.detail or "")
+    assert not ops.log  # nothing reserved, nothing sent

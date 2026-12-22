@@ -744,6 +744,7 @@ async def test_heartbeat_timeout_detection(session, admin_user, seed_environment
     await session.commit()
 
     await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+    await WorkNodeService.drain_background_stops()
 
     result = await session.execute(
         text("SELECT status FROM compute_sessions WHERE id = :id"),
@@ -905,6 +906,7 @@ async def test_heartbeat_timeout_uses_configured_value(session, admin_user, seed
     await session.commit()
 
     await WorkNodeService.check_heartbeat_timeouts(session)
+    await WorkNodeService.drain_background_stops()
 
     result = await session.execute(
         text("SELECT status FROM compute_sessions WHERE id = :id"),

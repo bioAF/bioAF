@@ -255,6 +255,7 @@ async def test_a_silent_node_is_not_stopped_or_announced(session, admin_user, re
     node = await _stale_node(session, admin_user, ready_version)
 
     await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+    await WorkNodeService.drain_background_stops()
     await nodes.settle()
 
     assert nodes.seen(WORK_NODE_HEARTBEAT_TIMEOUT) == []

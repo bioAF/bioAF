@@ -621,6 +621,7 @@ async def _tick():
 
     async with async_session_factory() as db:
         await WorkNodeService.check_heartbeat_timeouts(db)
+        await WorkNodeService.drain_background_stops()
 
 
 @pytest.mark.asyncio

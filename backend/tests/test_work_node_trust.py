@@ -310,6 +310,7 @@ async def test_a_silent_node_is_never_stopped_automatically(session, durable_nod
     await session.commit()
 
     await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+    await WorkNodeService.drain_background_stops()
 
     row = await _row(session, durable_node.id)
     assert row.status == "running"
@@ -331,6 +332,7 @@ async def test_background_cleanup_retries_a_requested_stop_a_bounded_number_of_t
 
     for _ in range(5):
         await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+        await WorkNodeService.drain_background_stops()
 
     row = await _row(session, durable_node.id)
     assert row.status == "stop_failed"
@@ -524,6 +526,7 @@ async def test_background_cleanup_resumes_an_abandoned_stop(session, durable_nod
     adapter.stop_result = TerminationResult(status=ServiceState.RUNNING, stop_failure="save_failed")
 
     await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+    await WorkNodeService.drain_background_stops()
 
     row = await _row(session, durable_node.id)
     assert (row.status, row.stop_failure) == ("stop_failed", "save_failed")
@@ -538,6 +541,7 @@ async def test_background_cleanup_leaves_a_fresh_stop_claim_alone(session, durab
     durable_node.stop_claimed_at = datetime.now(timezone.utc)
     await session.commit()
     await WorkNodeService.check_heartbeat_timeouts(session, idle_timeout_hours=24)
+    await WorkNodeService.drain_background_stops()
     assert not adapter.saves and not adapter.delete_instance.await_count
     assert (await _row(session, durable_node.id)).status == "stopping"
 
@@ -617,6 +621,7 @@ async def test_a_taken_over_stop_resumes_the_same_attempt_with_its_original_dead
     durable_node.provider_metadata = {"stop": {"attempt": {"id": "A1", "started_at": started.isoformat()}}}
     await session.commit()
     await WorkNodeService.check_heartbeat_timeouts(session)
+    await WorkNodeService.drain_background_stops()
     (save,) = adapter.saves
     assert save["progress"].save_deadline == started + work_node_stop.SAVE_BUDGET
     row = await _row(session, durable_node.id)
@@ -636,6 +641,7 @@ async def test_an_expired_attempt_is_not_resumed_and_a_new_attempt_gets_fresh_ti
     await session.commit()
     before = datetime.now(timezone.utc)
     await WorkNodeService.check_heartbeat_timeouts(session)
+    await WorkNodeService.drain_background_stops()
     (save,) = adapter.saves
     assert save["progress"].save_deadline >= before + work_node_stop.SAVE_BUDGET - timedelta(seconds=5)
     row = await _row(session, durable_node.id)

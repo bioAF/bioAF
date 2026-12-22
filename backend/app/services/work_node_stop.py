@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import asdict, dataclass, field
+import contextvars
 from datetime import datetime, timedelta, timezone
 
 from app.adapters.work_nodes.node_ssh import (
@@ -45,6 +46,34 @@ RANGE_BYTES = 64 * 1024 * 1024
 SAVE_BUDGET = timedelta(minutes=45)
 ATTEMPT_BUDGET = timedelta(minutes=50)
 COMMAND_TIMEOUT = 300
+
+# The deadline the current Stop phase runs to (the save's budget while saving, the attempt's otherwise):
+# every remote wait is capped by what remains of it, and a copy whose own timeout cannot fit is not started.
+_PHASE_DEADLINE: contextvars.ContextVar[datetime | None] = contextvars.ContextVar(
+    "work_node_stop_deadline", default=None
+)
+
+
+def _bounded(timeout: float) -> float:
+    """``timeout`` capped by the current phase's remaining time; TimeoutError when none remains."""
+    deadline = _PHASE_DEADLINE.get()
+    if deadline is None:
+        return timeout
+    remaining = (deadline - _now()).total_seconds()
+    if remaining <= 0:
+        raise TimeoutError("attempt deadline")
+    return min(timeout, remaining)
+
+
+def _copy_fits() -> bool:
+    """Whether a wrapped copy's full timeout (plus its grace and reply) still fits in the current phase."""
+    from app.services import work_node_copy
+
+    deadline = _PHASE_DEADLINE.get()
+    need = work_node_copy.COPY_TIMEOUT + work_node_copy.TERMINATE_GRACE + 30
+    return deadline is None or (deadline - _now()).total_seconds() >= need
+
+
 # Deletion confirmation: polls of the instance after the delete request.
 DELETE_POLLS = 24
 DELETE_POLL_INTERVAL = 5.0
@@ -291,13 +320,16 @@ async def save_and_verify(
     try:
         if sync_command is not None:
             status, _ = await run_node_command(
-                address, command=sync_outputs_command(sync_command, outputs=root), timeout=COMMAND_TIMEOUT, **keys
+                address,
+                command=sync_outputs_command(sync_command, outputs=root),
+                timeout=_bounded(COMMAND_TIMEOUT),
+                **keys,
             )
             if status != 0:
                 return SaveResult(False, STOP_SAVE_FAILED, detail=f"sync exited {status}")
             await progress.tick()
         status, out = await run_node_command(
-            address, command=inventory_command(root, python), timeout=COMMAND_TIMEOUT, **keys
+            address, command=inventory_command(root, python), timeout=_bounded(COMMAND_TIMEOUT), **keys
         )
         if status != 0:
             return SaveResult(False, STOP_SAVE_FAILED, detail=f"inventory exited {status}")
@@ -347,7 +379,7 @@ async def save_and_verify(
         if whole:
             stdin = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in whole)
             status, out = await run_node_command(
-                address, command=digest_command(root, python), stdin=stdin, timeout=COMMAND_TIMEOUT, **keys
+                address, command=digest_command(root, python), stdin=stdin, timeout=_bounded(COMMAND_TIMEOUT), **keys
             )
             if status != 0:
                 return SaveResult(False, STOP_SAVE_FAILED, detail=f"digest exited {status}", checks=checks)
@@ -491,7 +523,7 @@ async def _prove_ranges(
         status, out = await run_node_command(
             address,
             command=range_digest_command(source.path, source.ident, offset, length, root, python),
-            timeout=COMMAND_TIMEOUT,
+            timeout=_bounded(COMMAND_TIMEOUT),
             **keys,
         )
         if status != 0:
@@ -633,7 +665,19 @@ async def _confirm_gone(adapter, binding: dict) -> bool:
 
 
 async def release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
-    """Save then delete the node's bound VM and confirm it is gone (see module docstring)."""
+    """Save then delete the node's bound VM and confirm it is gone (see module docstring), every remote
+    wait bounded by the attempt's remaining time."""
+    token = _PHASE_DEADLINE.set(claim.started_at + ATTEMPT_BUDGET)
+    try:
+        return await _release(node, adapter=adapter, storage=storage, working_bucket=working_bucket, claim=claim)
+    except TimeoutError:
+        logger.warning("Work node %s: the Stop attempt ran out of time; kept for the next attempt", node.id)
+        return StopResult(STOP_SAVE_FAILED)
+    finally:
+        _PHASE_DEADLINE.reset(token)
+
+
+async def _release(node, *, adapter, storage, working_bucket: str, claim: StopClaim) -> StopResult:
     from app.platform.work_node_inventory import binding_of
 
     state = dict((node.provider_metadata or {}).get("stop") or {})
@@ -688,16 +732,20 @@ async def release(node, *, adapter, storage, working_bucket: str, claim: StopCla
         and not (state.get("attempt") or {}).get("resumed")
         and not getattr(claim, "takeover", False),
     )
-    result = await save_with_recovery(
-        adapter=adapter,
-        address=address,
-        sync_private_key=node.sync_private_key,
-        host_public_key=node.host_public_key,
-        storage=storage,
-        operations=operations,
-        previous=state.get("checks") or {},
-        progress=progress,
-    )
+    saving = _PHASE_DEADLINE.set(min(progress.save_deadline, claim.started_at + ATTEMPT_BUDGET))
+    try:
+        result = await save_with_recovery(
+            adapter=adapter,
+            address=address,
+            sync_private_key=node.sync_private_key,
+            host_public_key=node.host_public_key,
+            storage=storage,
+            operations=operations,
+            previous=state.get("checks") or {},
+            progress=progress,
+        )
+    finally:
+        _PHASE_DEADLINE.reset(saving)
     if not result.ok:
         logger.warning("Work node %s: save not proven (%s); keeping the VM", node.id, result.detail)
         if result.checks:
@@ -869,7 +917,7 @@ async def _run_wrapped(
         status, out = await run_node_command(
             address,
             command=command,
-            timeout=work_node_copy.COPY_TIMEOUT + 30,
+            timeout=_bounded(work_node_copy.COPY_TIMEOUT + 30),
             on_started=on_started,
             **keys,
         )
@@ -897,10 +945,10 @@ async def _probe(address: str, keys: dict, op: dict, *, python: str) -> str:
         status, out = await run_node_command(
             address,
             command=work_node_copy.probe_command(op["id"], record_dir=work_node_copy.RECORD_DIR, python=python),
-            timeout=10,
+            timeout=_bounded(10),
             **keys,
         )
-    except NodeSyncError:
+    except (NodeSyncError, TimeoutError):
         return "unresolved"
     if status != 0:
         return "unresolved"
@@ -982,6 +1030,8 @@ async def save_with_recovery(
             root=root,
             python=python,
         )
+    if not _copy_fits():
+        return SaveResult(False, STOP_SAVE_FAILED, detail="not enough time left for a copy", checks=previous)
     op = await operations.reserve("dir")
     copy = sync_outputs_command(adapter.output_sync_command(op["prefix"]), outputs=root)
     outcome = await _run_wrapped(address, keys, op, copy, python=python, operations=operations)
@@ -1057,7 +1107,7 @@ def _complete(check: dict | None, size: int) -> bool:
 
 async def _save_file_by_file(*, adapter, address, keys, storage, operations, retired, previous, progress, root, python):
     status, out = await run_node_command(
-        address, command=inventory_command(root, python), timeout=COMMAND_TIMEOUT, **keys
+        address, command=inventory_command(root, python), timeout=_bounded(COMMAND_TIMEOUT), **keys
     )
     if status != 0:
         return SaveResult(False, STOP_SAVE_FAILED, detail=f"inventory exited {status}", checks=previous)
@@ -1121,6 +1171,9 @@ async def _save_file_by_file(*, adapter, address, keys, storage, operations, ret
                 relay.append(source.path)
             else:
                 locations[source.path] = uri
+            continue
+        if not _copy_fits():
+            failed += 1  # no copy is started that cannot finish in this attempt: the next one makes it
             continue
         op = await operations.reserve("file", source.path)
         uri = op["prefix"] + source.path
@@ -1287,7 +1340,7 @@ async def relay_file(
                 [python, "-I", "-c", _READ_RANGE, root, source.path, source.ident, str(relay.position), str(length)]
             )
             status, data = await run_node_command(
-                address, command=command, timeout=COMMAND_TIMEOUT, max_output=length, **keys
+                address, command=command, timeout=_bounded(COMMAND_TIMEOUT), max_output=length, **keys
             )
             if status != 0 or len(data) != length:
                 return None  # the source changed or could not be read: it must qualify again
@@ -1326,11 +1379,13 @@ async def revalidate_save(*, address: str, keys: dict, storage, files, present: 
     and each stored copy's version. Uses the node's inventory, so a new, removed or edited file is seen."""
     try:
         status, out = await run_node_command(
-            address, command=inventory_command(OUTPUTS, NODE_PYTHON), timeout=COMMAND_TIMEOUT, **keys
+            address, command=inventory_command(OUTPUTS, NODE_PYTHON), timeout=_bounded(COMMAND_TIMEOUT), **keys
         )
         if status != 0:
             return "the outputs could not be listed again"
         now_present, sources = parse_inventory(out)
+    except TimeoutError:
+        return "the attempt ran out of time before deletion"
     except (NodeSyncError, ValueError):
         return "the outputs could not be listed again"
     saved = {f.path: f for f in files}

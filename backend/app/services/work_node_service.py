@@ -51,6 +51,10 @@ MAX_BACKGROUND_STOP_ATTEMPTS = 3
 MAX_FILE_WORK_ATTEMPTS = 10
 
 
+# Background Stops running in this process (node id -> task), bounded so a long save never starves the rest.
+BACKGROUND_STOP_CONCURRENCY = 4
+_BACKGROUND_STOPS: dict = {}
+
 # Work Node launches running in this process (session ids), so a Stop or key check never settles one
 # that is still talking to the provider.
 _LAUNCHING: set[int] = set()
@@ -1306,10 +1310,7 @@ class WorkNodeService:
                     if claimed is not None and claimed >= now - STOP_CLAIM_TTL:
                         continue
                     logger.info("Resuming an interrupted Stop of work node %d", node.id)
-                    if await WorkNodeService._claim_stop(session, node):
-                        await WorkNodeService._finish_stop(
-                            session, node, actor_user_id=node.user_id, old_status="stopping"
-                        )
+                    WorkNodeService._schedule_stop(node.id, node.organization_id, "stopping")
                     continue
 
                 if node.status != "stop_failed":
@@ -1319,9 +1320,7 @@ class WorkNodeService:
                 # A Stop someone asked for that kept the node: retried here a bounded number of
                 # times (the query's stop_attempts bound), then left for its owner's Retry stop.
                 logger.info("Retrying the failed Stop of work node %d", node.id)
-                if not await WorkNodeService._claim_stop(session, node):
-                    continue
-                await WorkNodeService._finish_stop(session, node, actor_user_id=node.user_id, old_status="stop_failed")
+                WorkNodeService._schedule_stop(node.id, node.organization_id, "stop_failed")
 
             await session.flush()
             await session.commit()
@@ -1331,6 +1330,55 @@ class WorkNodeService:
 
         except Exception as e:
             logger.error("Heartbeat timeout check failed: %s", e)
+
+    @staticmethod
+    def _schedule_stop(node_id: int, org_id: int, old_status: str) -> bool:
+        """Run one background Stop as owned work (``runtime.spawn``), at most ``BACKGROUND_STOP_CONCURRENCY``
+        at a time and one per node, so a long save never delays reports, launches or other Stops. A node
+        not scheduled now (all slots busy) is picked up by a later pass. True when it was scheduled."""
+        from app import runtime
+
+        for done in [k for k, t in _BACKGROUND_STOPS.items() if t.done()]:
+            _BACKGROUND_STOPS.pop(done, None)
+        if node_id in _BACKGROUND_STOPS or len(_BACKGROUND_STOPS) >= BACKGROUND_STOP_CONCURRENCY:
+            return False
+        task = runtime.spawn(WorkNodeService._background_stop(node_id, org_id, old_status), role="work-node-stop")
+        _BACKGROUND_STOPS[node_id] = task
+
+        def finished(_task, n: int = node_id) -> None:
+            _BACKGROUND_STOPS.pop(n, None)
+
+        task.add_done_callback(finished)
+        return True
+
+    @staticmethod
+    async def _background_stop(node_id: int, org_id: int, old_status: str) -> None:
+        """One scheduled Stop on its own session: claimed afresh, then finished (or left for the next pass)."""
+        from app.database import async_session_factory
+
+        try:
+            async with async_session_factory() as session:
+                node = (
+                    await session.execute(
+                        select(ComputeSession).where(
+                            ComputeSession.id == node_id, ComputeSession.organization_id == org_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                if node is None or node.status != old_status:
+                    return
+                if await WorkNodeService._claim_stop(session, node):
+                    await WorkNodeService._finish_stop(session, node, actor_user_id=node.user_id, old_status=old_status)
+        except Exception:
+            logger.exception("Background Stop of work node %d raised; the next pass retries", node_id)
+
+    @staticmethod
+    async def drain_background_stops() -> None:
+        """Wait for the background Stops running now (tests and shutdown)."""
+        import asyncio
+
+        while _BACKGROUND_STOPS:
+            await asyncio.gather(*list(_BACKGROUND_STOPS.values()), return_exceptions=True)
 
     @staticmethod
     async def _get_max_nodes_per_user(session: AsyncSession) -> int:

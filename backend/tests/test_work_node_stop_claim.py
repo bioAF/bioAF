@@ -216,3 +216,36 @@ async def test_a_stop_displaced_mid_attempt_answers_409_with_the_committed_row(s
                 await WorkNodeService.stop_work_node(
                     db, node.id, comp_bio_user.id, org_id=comp_bio_user.organization_id
                 )
+
+
+@pytest.mark.asyncio
+async def test_background_stops_run_bounded_and_never_hold_up_the_report_round(session, comp_bio_user):
+    import asyncio
+
+    from app.services import work_node_service
+    from app.services.work_node_service import WorkNodeService
+    from app.tasks import jobs
+
+    nodes = [await _row(session, comp_bio_user, status="stop_failed") for _ in range(3)]
+    gate = asyncio.Event()
+    started: list[int] = []
+
+    async def slow_finish(db, node, **kw):
+        started.append(node.id)
+        await gate.wait()
+        return False
+
+    reported = AsyncMock()
+    with (
+        patch.object(work_node_service, "BACKGROUND_STOP_CONCURRENCY", 2),
+        patch.object(WorkNodeService, "_finish_stop", side_effect=slow_finish),
+        patch("app.services.work_node_reports.report_round", reported),
+        patch("app.services.work_node_lifecycle.advance_launches", AsyncMock()),
+    ):
+        await asyncio.wait_for(jobs._work_node_heartbeat()(), 10)  # returns while the Stops still run
+        reported.assert_awaited_once()
+        await asyncio.sleep(0.2)
+        assert len(started) == 2  # bounded: the third waits for a later pass
+        gate.set()
+        await WorkNodeService.drain_background_stops()
+    assert set(started) <= {n.id for n in nodes}

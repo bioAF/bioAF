@@ -161,6 +161,7 @@ async def test_missing_reports_never_stop_a_node(session, node):
         with patch("app.services.work_node_service.get_work_node_adapter", return_value=adapter):
             async with _factory()() as s:
                 await WorkNodeService.check_heartbeat_timeouts(s, idle_timeout_hours=1)
+                await WorkNodeService.drain_background_stops()
     row = await _row(node.id)
     assert row.status == "running"
     adapter.delete_instance.assert_not_called()

@@ -96,6 +96,7 @@ async def test_a_stop_that_failed_or_was_interrupted_before_the_upgrade_saves_on
     session.add(node)
     await session.commit()
     await WorkNodeService.check_heartbeat_timeouts(session)
+    await WorkNodeService.drain_background_stops()
     (save,) = adapter.saves
     assert save["operations"].usual_allowed is False
     assert (await _fresh(session, node.id)).status == "stopped"
