@@ -504,3 +504,50 @@ async def test_two_file_work_passes_never_run_at_once_and_a_displaced_pass_recor
         assert not await _settle(comp_bio_user, node.id)  # another pass holds it: nothing is done
         work = await _work(node.id)
         assert (work["state"], work.get("attempts"), work["pass"]) == ("pending", None, held)
+
+
+@pytest.mark.asyncio
+async def test_an_output_replaced_during_relocation_is_never_published_as_the_registered_file(
+    session, comp_bio_user, tmp_path
+):
+    """Review round 4: relocation pins the registered version instead of reading the name again."""
+    from app.services.file_organization import FileOrganizationService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        uri = store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt")
+        saved = await _put(store, uri, b"saved")
+        node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
+        await session.commit()
+        real = FileOrganizationService.publish_copy
+
+        async def swap_then_publish(*a, **kw):
+            await store.write_bytes(uri, b"swapped")
+            return await real(*a, **kw)
+
+        with patch.object(FileOrganizationService, "publish_copy", side_effect=swap_then_publish):
+            assert not await _settle(comp_bio_user, node.id)
+        moved = store.build_uri(RESULTS, f"sessions/{node.id}/outputs/a.txt")
+        listed = [o.storage_uri for o in await store.list_objects(store.build_uri(RESULTS, f"sessions/{node.id}/"))]
+        assert moved not in listed or await store.read_bytes(moved) == b"saved"
+        assert (await _work(node.id))["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_ends_only_uploads_under_this_stops_recorded_copy_prefixes(session, comp_bio_user, tmp_path):
+    """Review round 4: never every upload under the session's prefixes, only the recorded copies' own."""
+    from unittest.mock import AsyncMock
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name="null")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        op_prefix = _recovery(store, node.id, "", "op-7")
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": []},
+            "stop": {"operations": [{"kind": "file", "prefix": op_prefix, "state": "retired"}]},
+        }
+        await session.commit()
+        with patch.object(store, "abort_incomplete_uploads", AsyncMock(return_value=0)) as abort:
+            assert await _settle(comp_bio_user, node.id)
+        assert [c.args[0] for c in abort.await_args_list] == [op_prefix]

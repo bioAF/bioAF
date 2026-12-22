@@ -187,9 +187,23 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict, working_b
     # first, so nothing more can arrive under the recovery prefix and no upload keeps accruing storage.
     await abandon_relays(storage, ((node.provider_metadata or {}).get("stop") or {}).get("operations") or [])
     if working_bucket:
-        # Interrupted CLI copies leave unfinished multipart uploads under the session's prefixes: ended too.
-        for scope in (f"work-node-saves/{int(node.id)}/", f"sessions/{int(node.id)}/"):
-            await storage.abort_incomplete_uploads(storage.build_uri(working_bucket, scope))
+        # An interrupted CLI copy leaves an unfinished multipart upload under its own destination: only those
+        # prefixes this Stop recorded (each copy's own operation, the VM now gone so none still writes) are
+        # cleared, one at a time, under storage write admission. Nothing outside them is touched.
+        from app.services.storage_write_admission import background_write
+
+        ops = ((node.provider_metadata or {}).get("stop") or {}).get("operations") or []
+        recorded = sorted(
+            {
+                str(op["prefix"])
+                for op in ops
+                if op.get("kind") in ("dir", "file")
+                and str(op.get("prefix") or "").startswith(storage.build_uri(working_bucket, ""))
+            }
+        )
+        async with background_write("work-node-cleanup"):
+            for scope in recorded:
+                await storage.abort_incomplete_uploads(scope)
     published = work.get("published") or {}
     retained: list[str] = []
     removed: set[str] = set()

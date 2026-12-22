@@ -153,6 +153,21 @@ def _carry_resolved_identity(record, destination, *, source, proven_copy: bool) 
     record.discovery_context = {**context, _RESOLVED_IDENTITY: carried}
 
 
+async def recorded_identity(session: AsyncSession, file: File):
+    """The exact object version the File was registered with (its resolved identity), or None."""
+    from app.adapters.models import ObjectIdentity
+
+    record = await current_record(session, file.id)
+    resolved = ((record.discovery_context or {}).get(_RESOLVED_IDENTITY) or {}) if record else {}
+    if not resolved.get("uri") or not resolved.get("version") or resolved.get("version") == _UNPROVEN:
+        return None
+    return ObjectIdentity(
+        uri=resolved["uri"],
+        size_bytes=int(resolved.get("size_bytes") or file.size_bytes or 0),
+        version=resolved["version"],
+    )
+
+
 async def recorded_bytes_evidence(session: AsyncSession, file: File, identity: "ObjectIdentity") -> bool | None:
     """Whether ``identity`` is provably the File's recorded bytes: True or False on positive
     evidence (the resolved identity, a verified observation of that object, or a trustworthy native

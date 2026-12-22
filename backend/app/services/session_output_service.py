@@ -110,7 +110,13 @@ class SessionOutputService:
                 logger.info("Session %d: a late object is not the node's shutdown capture; not registered", session_id)
                 continue
             entries.append(
-                {"filename": obj.filename, "gcs_uri": obj.storage_uri, "size_bytes": observed.identity.size_bytes}
+                {
+                    "filename": obj.filename,
+                    "gcs_uri": obj.storage_uri,
+                    "size_bytes": observed.identity.size_bytes,
+                    # The capture version whose tags were checked: registration and moves hold to it.
+                    "version": observed.identity.version,
+                }
             )
         return entries
 
@@ -413,7 +419,7 @@ class SessionOutputService:
         from app.exceptions import ConflictError
         from app.services import storage_cleanup
         from app.services.file_organization import FileOrganizationService
-        from app.services.file_verification_service import recorded_bytes_evidence
+        from app.services.file_verification_service import recorded_bytes_evidence, recorded_identity
 
         adapter = get_storage_adapter()
         working_prefix = adapter.build_uri(working_bucket, f"sessions/{session_id}/")
@@ -447,11 +453,21 @@ class SessionOutputService:
                     destination_uri = adapter.build_uri(results_bucket, f"sessions/{session_id}/{relative}")
                     # A session output is moved only as the bytes it was registered with: an object its record
                     # positively contradicts stays where it is and the move stays owed.
-                    current = await adapter.object_identity(file.storage_uri)
-                    if await recorded_bytes_evidence(db, file, current) is False:
-                        raise ConflictError("This output changed since it was registered, so it was not moved.")
+                    # Moved only as the exact version it was registered with: that identity is pinned through
+                    # publication, so a later object at the name refuses rather than being published as it.
+                    pinned = await recorded_identity(db, file)
+                    if pinned is None or pinned.uri != file.storage_uri:
+                        current = await adapter.object_identity(file.storage_uri)
+                        if await recorded_bytes_evidence(db, file, current) is False:
+                            raise ConflictError("This output changed since it was registered, so it was not moved.")
+                        pinned = current
                     previous, destination, proven = await FileOrganizationService.publish_copy(
-                        db, file, org_id=organization_id, source_uri=file.storage_uri, destination_uri=destination_uri
+                        db,
+                        file,
+                        org_id=organization_id,
+                        source_uri=file.storage_uri,
+                        destination_uri=destination_uri,
+                        source_identity=pinned,
                     )
                     await storage_cleanup.record_relocation(
                         db, file, destination=destination, previous=previous, proven_copy=proven
