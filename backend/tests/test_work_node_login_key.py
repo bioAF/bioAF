@@ -428,3 +428,32 @@ async def test_key_replacement_works_after_a_simulated_stop(client, session, com
     with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
         response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
     assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_key_replacement_reads_the_provider_with_no_credential_lock_held(
+    client, session, comp_bio_token, comp_bio_user, keyed_user
+):
+    """Review round 5: no database lock spans the inventory; the decision is rechecked under the lock."""
+    from app.database import async_session_factory
+    from app.platform.work_node_inventory import InstanceObservation
+
+    session.add(_node(comp_bio_user, "stopped", gce_instance_name="i-8", provider_instance_id="i-8"))
+    await session.commit()
+    unlocked = []
+
+    async def inventory():
+        async with async_session_factory() as other:
+            await other.execute(
+                text("SELECT id FROM session_credentials WHERE user_id = :u FOR UPDATE NOWAIT"), {"u": comp_bio_user.id}
+            )
+            unlocked.append(True)
+            await other.rollback()
+        return []
+
+    adapter = adapter_double()
+    adapter.inventory_instances = AsyncMock(side_effect=inventory)
+    adapter.observe_instance = AsyncMock(return_value=InstanceObservation(state="terminated", identity_matches=True))
+    with patch("app.services.session_credential_service.get_work_node_adapter", return_value=adapter):
+        response = await client.post("/api/auth/me/ssh-key/generate", headers=_bearer(comp_bio_token))
+    assert response.status_code == 200 and unlocked

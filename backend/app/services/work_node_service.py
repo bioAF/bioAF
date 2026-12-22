@@ -61,6 +61,9 @@ INLINE_FILE_WORK_BUDGET = timedelta(seconds=60)
 # Background Stops running in this process (node id -> task), bounded so a long save never starves the rest.
 BACKGROUND_STOP_CONCURRENCY = 4
 _BACKGROUND_STOPS: dict = {}
+# Background File work passes running in this process (node id -> task), bounded the same way.
+BACKGROUND_FILE_WORK_CONCURRENCY = 4
+_BACKGROUND_FILE_WORK: dict = {}
 
 # Work Node launches running in this process (session ids), so a Stop or key check never settles one
 # that is still talking to the provider.
@@ -1516,7 +1519,8 @@ class WorkNodeService:
                 )
             ).all()
             for owed_id, owed_org in owed:
-                await WorkNodeService.bounded_file_work(session, owed_id, organization_id=owed_org)
+                # Bounded owned background work: a slow store never holds up reports or other nodes.
+                WorkNodeService._schedule_file_work(owed_id, owed_org)
             result = await session.execute(
                 select(ComputeSession).where(
                     ComputeSession.session_type == "ssh",
@@ -1583,6 +1587,33 @@ class WorkNodeService:
         return True
 
     @staticmethod
+    def _schedule_file_work(node_id: int, org_id: int) -> bool:
+        """Run one node's owed File work as owned background work, one per node, at most
+        ``BACKGROUND_FILE_WORK_CONCURRENCY`` at a time (the rest wait for a later pass)."""
+        from app import runtime
+
+        if node_id in _BACKGROUND_FILE_WORK or len(_BACKGROUND_FILE_WORK) >= BACKGROUND_FILE_WORK_CONCURRENCY:
+            return False
+
+        async def run() -> None:
+            from app.database import async_session_factory
+
+            try:
+                async with async_session_factory() as db:
+                    await WorkNodeService.bounded_file_work(db, node_id, organization_id=org_id)
+            except Exception:
+                logger.exception("Background File work of work node %d raised; the next pass retries", node_id)
+
+        task = runtime.spawn(run(), role="work-node-file-work")
+        _BACKGROUND_FILE_WORK[node_id] = task
+
+        def finished(_task, n: int = node_id) -> None:
+            _BACKGROUND_FILE_WORK.pop(n, None)
+
+        task.add_done_callback(finished)
+        return True
+
+    @staticmethod
     async def _background_stop(node_id: int, org_id: int, old_status: str) -> None:
         """One scheduled Stop on its own session: claimed afresh, then finished (or left for the next pass)."""
         from app.database import async_session_factory
@@ -1616,8 +1647,10 @@ class WorkNodeService:
         """Wait for the background Stops running now (tests and shutdown)."""
         import asyncio
 
-        while _BACKGROUND_STOPS:
-            await asyncio.gather(*list(_BACKGROUND_STOPS.values()), return_exceptions=True)
+        while _BACKGROUND_STOPS or _BACKGROUND_FILE_WORK:
+            await asyncio.gather(
+                *list(_BACKGROUND_STOPS.values()), *list(_BACKGROUND_FILE_WORK.values()), return_exceptions=True
+            )
 
     @staticmethod
     async def _get_max_nodes_per_user(session: AsyncSession) -> int:

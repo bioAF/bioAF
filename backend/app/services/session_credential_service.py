@@ -209,6 +209,33 @@ class SessionCredentialService:
         return False
 
     @staticmethod
+    async def key_state(session: AsyncSession, user_id: int, org_id: int) -> tuple:
+        """What the replacement decision was made on, from the database alone: every Work Node row of the user
+        with its status, binding, launch attempt and recorded release proof. Compared under the credential lock
+        after the provider was read without it, so nothing that changed meanwhile is decided on stale evidence."""
+        from app.models.notebook_session import ComputeSession
+
+        rows = (
+            await session.execute(
+                select(
+                    ComputeSession.id,
+                    ComputeSession.status,
+                    ComputeSession.gce_instance_name,
+                    ComputeSession.provider_instance_id,
+                    ComputeSession.launch_attempt_id,
+                    ComputeSession.provider_metadata["stop"]["gone"],
+                )
+                .where(
+                    ComputeSession.user_id == user_id,
+                    ComputeSession.organization_id == org_id,
+                    ComputeSession.session_type == "ssh",
+                )
+                .order_by(ComputeSession.id)
+            )
+        ).all()
+        return tuple(tuple(str(v) for v in r) for r in rows)
+
+    @staticmethod
     async def assert_key_replaceable(session: AsyncSession, user_id: int, org_id: int) -> None:
         """Refuse replacement while any of the user's Work Nodes may still need the current key.
 

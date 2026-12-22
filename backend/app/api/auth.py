@@ -387,11 +387,27 @@ async def generate_ssh_key(request: Request, session: AsyncSession = Depends(get
     user_id = int(current_user["sub"])
     email = str(current_user["email"])
 
+    org_id = int(current_user["org_id"])
+    existing = await SessionCredentialService.get_by_user_id(session, user_id)
+    if not existing:
+        raise HTTPException(400, "Set up session credentials first before generating an SSH key")
+    decided_on = None
+    if existing.ssh_private_key or existing.ssh_public_key:
+        # The provider is read with no lock held; under the lock only the database is checked again.
+        await SessionCredentialService.assert_key_replaceable(session, user_id, org_id)
+        decided_on = await SessionCredentialService.key_state(session, user_id, org_id)
+        await session.commit()
+
     cred = await SessionCredentialService.lock_for_user(session, user_id)
     if not cred:
         raise HTTPException(400, "Set up session credentials first before generating an SSH key")
     if cred.ssh_private_key or cred.ssh_public_key:
-        await SessionCredentialService.assert_key_replaceable(session, user_id, int(current_user["org_id"]))
+        if decided_on is None or await SessionCredentialService.key_state(session, user_id, org_id) != decided_on:
+            # A launch, Stop or first key appeared while the provider was being read: decide again.
+            from app.exceptions import ConflictError
+            from app.services.session_credential_service import KEY_REPLACEMENT_REFUSAL
+
+            raise ConflictError(KEY_REPLACEMENT_REFUSAL)
 
     private_pem, public_openssh = SessionCredentialService.generate_ssh_keypair(email)
     cred.ssh_public_key = public_openssh
