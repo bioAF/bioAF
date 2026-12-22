@@ -76,3 +76,5 @@
 - Apply the full Stop claim check (fresh, inside its attempt's time, same attempt and VM) to every Stop
   write and to the final record; count an interrupted attempt that ran out of time as a failed attempt; and
   answer 409 when a Stop is taken over mid-attempt.
+- Apply a Work Node image build's result, its submission reply or its refusal only while the database still
+  records that build attempt, so a replaced attempt never becomes ready.

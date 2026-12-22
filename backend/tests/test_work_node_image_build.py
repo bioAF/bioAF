@@ -486,3 +486,67 @@ async def test_a_refused_submission_fails_the_version_at_once(session, admin_use
         await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
     row = await _version(version.id)
     assert row.status == "failed" and (row.vm_image or {})["reason"] == "submission_refused"
+
+
+# -- Review round 2: a result is applied only to the attempt the database still records --------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["ok", "lost"])
+async def test_an_attempt_replaced_during_image_inspection_never_becomes_ready(session, admin_user, cloud, reply):
+    import asyncio
+
+    from sqlalchemy import text
+
+    from app.services import environment_build_service as esb
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    await session.commit()
+    cloud.reply = reply
+    try:
+        build_id = await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    except Exception:
+        build_id = None
+    await session.commit()
+    (submission,) = cloud.submissions
+    if build_id:
+        cloud.status[build_id] = "SUCCEEDED" if cloud.name == "aws" else "SUCCESS"
+    cloud.produce(submission, image_id="ami-0aaa" if cloud.name == "aws" else "777")
+
+    async def replace_attempt():
+        from app.database import async_session_factory
+
+        async with async_session_factory() as db:
+            await db.execute(
+                text(
+                    "UPDATE environment_versions SET build_id = NULL, vm_image = jsonb_set(vm_image, "
+                    "'{attempt_id}', '\"newer\"') || '{\"state\": \"submitting\"}'::jsonb WHERE id = :id"
+                ),
+                {"id": version.id},
+            )
+            await db.commit()
+
+    loop = asyncio.get_running_loop()
+    patches = cloud.patches()
+    for p in patches:
+        p.start()
+    try:
+        real = esb.get_image_build_provider()
+
+        class Replacing:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def inspect_vm_image(self, *a, **kw):
+                asyncio.run_coroutine_threadsafe(replace_attempt(), loop).result(10)
+                return real.inspect_vm_image(*a, **kw)
+
+        with patch.object(esb, "get_image_build_provider", return_value=Replacing()):
+            await EnvironmentBuildService.poll_in_progress_builds(session)
+        await session.commit()
+    finally:
+        for p in reversed(patches):
+            p.stop()
+    row = await _version(version.id)
+    assert row.status == "building"
+    assert (row.vm_image or {})["attempt_id"] == "newer"

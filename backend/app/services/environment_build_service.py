@@ -690,22 +690,35 @@ async def _upload_vm_build_context(
     return object_path
 
 
-async def _still_current(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> bool:
-    """Whether ``build_id`` is still the version's build, re-read under a row lock.
+async def _still_current(
+    session: AsyncSession, version: EnvironmentVersion, build_id: str | None, *, attempt_id: str | None = None
+) -> bool:
+    """Whether ``build_id`` (and, for a Work Node image, ``attempt_id``) is still the version's build, re-read
+    from the database under a row lock, never from the loaded row.
 
     A provider result describes one build. It is applied only while the version is still building
     that build: a result for a build the version no longer records is stale and changes nothing
-    (no status, no audit entry, no completion event and so no cascade).
+    (no status, no audit entry, no completion event and so no cascade). Two unresolved submissions both
+    have no build ID, so a Work Node image result also names its attempt.
     """
     current = (
         await session.execute(
-            select(EnvironmentVersion.status, EnvironmentVersion.build_id)
+            select(EnvironmentVersion.status, EnvironmentVersion.build_id, EnvironmentVersion.vm_image)
             .where(EnvironmentVersion.id == version.id)
             # A locked row is a build being started: leave it to the next poll instead of waiting.
             .with_for_update(skip_locked=True)
         )
     ).one_or_none()
     if current is None:
+        return False
+    recorded_attempt = (current.vm_image or {}).get("attempt_id") if isinstance(current.vm_image, dict) else None
+    if attempt_id is not None and recorded_attempt != attempt_id:
+        logger.warning(
+            "Ignoring the result of attempt %s for environment version %d: the version now records attempt %s",
+            attempt_id,
+            version.id,
+            recorded_attempt,
+        )
         return False
     if current.status != "building" or current.build_id != build_id:
         logger.warning(
@@ -774,9 +787,7 @@ async def _reconcile_submission(session: AsyncSession, version: EnvironmentVersi
         get_image_build_provider().inspect_vm_image, credentials, platform.config, submission["image_name"]
     )
     verdict = images.judge(found)
-    if not await _still_current(session, version, None):  # type: ignore[arg-type]
-        return False
-    if (version.vm_image or {}).get("attempt_id") != submission.get("attempt_id"):
+    if not await _still_current(session, version, None, attempt_id=submission.get("attempt_id")):
         return False
     submitted = parse_time(submission.get("submitted_at"))
     expired = submitted is None or datetime.now(timezone.utc) >= submitted + images.SUBMISSION_WINDOW
@@ -835,7 +846,7 @@ async def _settle_vm_image(session: AsyncSession, version: EnvironmentVersion, b
         get_image_build_provider().inspect_vm_image, credentials, platform.config, submission["image_name"]
     )
     verdict = images.judge(found)
-    if not await _still_current(session, version, build_id):
+    if not await _still_current(session, version, build_id, attempt_id=submission.get("attempt_id")):
         return False
     if verdict.outcome == "unknown":
         submission["inspections"] = int(submission.get("inspections") or 0) + 1
@@ -1157,9 +1168,10 @@ class EnvironmentBuildService:
             )
             _require_build_id(build_id, version)
         except ImageBuildRefused:
-            # Nothing started: the version can be built again at once.
-            version.status = "failed"
-            version.vm_image = images.rejected_record(reserved, "submission_refused")
+            # Nothing started: the version can be built again at once (only while this attempt is current).
+            if await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+                version.status = "failed"
+                version.vm_image = images.rejected_record(reserved, "submission_refused")
             await session.commit()
             raise
         except Exception:
@@ -1168,6 +1180,12 @@ class EnvironmentBuildService:
             await session.commit()
             raise
 
+        # The reply is recorded only while this attempt is still the version's (a newer submission may have
+        # replaced it while this one was in flight); otherwise it changes nothing.
+        if not await _still_current(session, version, None, attempt_id=attempt.attempt_id):
+            await session.rollback()
+            logger.warning("Work Node image build %s for version %d was superseded; not recorded", build_id, version.id)
+            return build_id
         version.build_id = build_id
         version.vm_image = {**reserved, "state": images.SUBMITTED, "build_id": build_id}
         await session.flush()
