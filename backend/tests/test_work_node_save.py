@@ -598,3 +598,51 @@ async def test_a_full_timeout_observed_after_the_start_is_kept_when_the_record_c
     # The observed timeout settles the method: the save continued one file per copy.
     assert result.ok, result.detail
     assert any(o["kind"] == "file" for o in log[-1])
+
+
+@pytest.mark.asyncio
+async def test_a_verification_cut_off_by_its_deadline_resumes_on_the_finished_copy_without_another_transfer(
+    recovering,
+):
+    """Review round 2: a transfer that finished is resumed, not repeated, so each attempt's ranges carry on."""
+    from datetime import datetime, timedelta, timezone
+
+    data = os.urandom(12 * 1024)
+    _write(recovering.root, "big.bin", data)
+
+    class Deadline(work_node_stop.Progress):
+        ticks = 0
+
+        async def tick(self):
+            self.ticks += 1
+            if self.ticks > 4:
+                self.save_deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
+            await super().tick()
+
+    ops, log = _operations(recovering)
+    previous: dict = {}
+    offsets: list[list[int]] = []
+    with patch.object(work_node_stop, "RANGE_BYTES", 1024):
+        for _ in range(6):
+            with patch.object(recovering.store, "range_sha256", wraps=recovering.store.range_sha256) as reads:
+                result = await work_node_stop.save_with_recovery(
+                    adapter=_Adapter(recovering),
+                    address="10.0.0.5",
+                    sync_private_key="sync-private",
+                    host_public_key="ssh-ed25519 AAAAhost",
+                    storage=recovering.store,
+                    operations=ops,
+                    previous=previous,
+                    progress=Deadline(),
+                    root=str(recovering.root),
+                    python=sys.executable,
+                )
+            offsets.append(sorted(c.args[1] for c in reads.call_args_list))
+            previous = result.checks or previous
+            ops.usual_allowed = False
+            if result.ok:
+                break
+    assert result.ok, result.detail
+    assert len([o for o in log[-1] if o.get("kind") == "dir"]) == 1  # one transfer, one destination
+    proved = [o for attempt in offsets for o in attempt]
+    assert len(proved) == len(set(proved)) == 12  # every range proved once, never restarted from zero

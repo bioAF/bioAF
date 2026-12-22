@@ -78,3 +78,5 @@
   answer 409 when a Stop is taken over mid-attempt.
 - Apply a Work Node image build's result, its submission reply or its refusal only while the database still
   records that build attempt, so a replaced attempt never becomes ready.
+- Resume a Work Node save whose transfer finished but whose verification ran out of time on the copies
+  already made, so each retry carries the earlier checks forward instead of copying everything again.

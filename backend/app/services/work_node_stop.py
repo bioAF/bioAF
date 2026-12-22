@@ -433,7 +433,10 @@ async def save_and_verify(
     except ClaimLost:
         raise
     except TimeoutError:
-        return SaveResult(False, STOP_SAVE_FAILED, detail="the save did not finish within its deadline")
+        # Cut off before any new proof: the earlier checks still stand (each is re-matched before reuse).
+        return SaveResult(
+            False, STOP_SAVE_FAILED, detail="the save did not finish within its deadline", checks=dict(previous)
+        )
     except NodeSyncError as exc:
         return SaveResult(False, STOP_SAVE_FAILED, detail=type(exc).__name__)
     except ValueError as exc:
@@ -963,6 +966,22 @@ async def save_with_recovery(
             root=root,
             python=python,
         )
+    finished = _finished_directory_copy(operations.log, previous)
+    if finished is not None:
+        # An earlier attempt's transfer finished and its verification was cut off: the copies stay where they
+        # are and their checks carry on; only files changed or added since are copied (one per command).
+        return await _save_file_by_file(
+            adapter=adapter,
+            address=address,
+            keys=keys,
+            storage=storage,
+            operations=operations,
+            retired=finished,
+            previous=previous,
+            progress=progress,
+            root=root,
+            python=python,
+        )
     op = await operations.reserve("dir")
     copy = sync_outputs_command(adapter.output_sync_command(op["prefix"]), outputs=root)
     outcome = await _run_wrapped(address, keys, op, copy, python=python, operations=operations)
@@ -1003,6 +1022,20 @@ async def save_with_recovery(
         root=root,
         python=python,
     )
+
+
+def _finished_directory_copy(log: list, previous: dict) -> dict | None:
+    """The latest directory transfer that finished (its command exited 0, so nothing still writes to it)
+    while checks of copies under it are still owed: an attempt's verification was cut off, and a new
+    transfer would discard them. None when there is nothing to resume there."""
+    for op in reversed(log):
+        if op.get("kind") != "dir":
+            continue
+        if op.get("state") != "ok":
+            return None
+        prefix = op.get("prefix") or ""
+        return op if any(str(c.get("uri") or "").startswith(prefix) for c in previous.values()) else None
+    return None
 
 
 def _directory_sync_timed_out(log: list) -> bool:
