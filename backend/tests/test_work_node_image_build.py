@@ -592,3 +592,26 @@ def test_a_launch_refuses_an_image_recorded_for_another_deployment():
     assert scope_mismatch(record, {"provider": "ec2", "location": "111122223333", "region": "us-east-1"})
     assert not scope_mismatch(record, {"provider": "ec2", "location": "111122223333", "region": "us-west-1"})
     assert not scope_mismatch({"image_id": "legacy"}, {"provider": "ec2", "location": "1", "region": "r"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("produced", [False, True])
+async def test_an_in_flight_build_from_before_the_upgrade_is_ready_only_with_its_verified_image(
+    session, admin_user, cloud, produced
+):
+    """Review round 4: a pre-upgrade build (no vm_image record) passes the same artifact decision."""
+    from app.services import work_node_images as images
+
+    env, version = await _work_node_env(session, admin_user.organization_id, admin_user.id, "Bench Env", "a")
+    build_id = await _build(session, cloud, admin_user.organization_id, admin_user.id, env, version)
+    (submission,) = cloud.submissions
+    version.vm_image = None  # what a build recorded before this release looks like
+    await session.commit()
+    cloud.status[build_id] = "SUCCEEDED" if cloud.name == "aws" else "SUCCESS"
+    if produced:
+        cloud.produce(submission, image_id="ami-0aaa" if cloud.name == "aws" else "777")
+    for _ in range(images.MAX_INSPECTIONS + 1):
+        await _poll(session, cloud)
+        await session.commit()
+    row = await _version(version.id)
+    assert row.status == ("ready" if produced else "failed")

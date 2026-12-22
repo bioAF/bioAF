@@ -460,6 +460,29 @@ def _environment_image(registry, config: dict, organization_id: int, environment
         readable = readable[: max(len(readable) - overflow, len(owner))].rstrip("-._") or owner
 
 
+async def _is_work_node_environment(session: AsyncSession, environment_id: int) -> bool:
+    env_type = await session.scalar(select(Environment.environment_type).where(Environment.id == environment_id))
+    return env_type == "work_node"
+
+
+async def _legacy_vm_image_record(session: AsyncSession, version: EnvironmentVersion, build_id: str) -> dict:
+    """The submission record a pre-upgrade Work Node build would have had: its image name (from the version's
+    image reference) in the current deployment, under this build ID."""
+    from app.services import work_node_images as images
+
+    platform = await resolve_image_platform(session)
+    scope = images.deployment_scope(platform)
+    name = (version.image_uri or "").rstrip("/").rsplit("/", 1)[-1]
+    return images.vm_image_submission(
+        platform.cloud_provider,
+        attempt_id=f"legacy-{build_id}",
+        image_name=name,
+        build_id=build_id,
+        location=scope["location"],
+        region=scope["region"],
+    )
+
+
 async def _is_notebook_environment(session: AsyncSession, environment_id: int) -> bool:
     env_type = await session.scalar(select(Environment.environment_type).where(Environment.id == environment_id))
     return env_type == "notebook"
@@ -1275,6 +1298,15 @@ class EnvironmentBuildService:
 
             status = await check_build_status(session, build_id)
 
+            if (
+                status == "SUCCESS"
+                and not version.vm_image
+                and await _is_work_node_environment(session, version.environment_id)
+            ):
+                # A Work Node build submitted before builds were recorded (an upgrade mid-build): it gets the
+                # same artifact decision as every build, from the image its reference names in this deployment.
+                version.vm_image = await _legacy_vm_image_record(session, version, build_id)
+                await session.flush()
             if status == "SUCCESS" and version.vm_image:
                 # A Work Node build: ready only with its verified, owned image (step 11).
                 if await _settle_vm_image(session, version, build_id):
