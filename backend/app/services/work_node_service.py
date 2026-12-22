@@ -290,6 +290,22 @@ async def _config_value(key: str) -> str | None:
     return value if value and value != "null" else None
 
 
+def _resumable_attempt(node) -> bool:
+    """Whether the node's recorded Stop attempt is unfinished and still inside its time: resuming it is not a new
+    attempt, so the background bound (which limits new attempts) does not apply."""
+    from app.platform.work_node_journal import parse_time
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    attempt = ((node.provider_metadata or {}).get("stop") or {}).get("attempt") or {}
+    started = parse_time(attempt.get("started_at"))
+    return (
+        bool(attempt)
+        and not attempt.get("finished")
+        and started is not None
+        and (datetime.now(timezone.utc) < started + ATTEMPT_BUDGET)
+    )
+
+
 class _FileWorkPassLost(Exception):
     """Another File work pass holds the work now: this pass records nothing more."""
 
@@ -885,8 +901,8 @@ class WorkNodeService:
         )
         claim.takeover = old_status == "stopping"
         if claim.takeover:
-            await WorkNodeService._settle_expired_attempt(session, node, actor_user_id=actor_user_id)
-        if background and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS:
+            await WorkNodeService._settle_expired_attempt(session, node, actor_user_id=actor_user_id, held=claim.held)
+        if background and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS and not _resumable_attempt(node):
             # The bound is rechecked under the claim, after any expired attempt was counted: background work
             # never starts another attempt past it. The node waits for its owner's Retry stop.
             node.status = "stop_failed"
@@ -1016,7 +1032,9 @@ class WorkNodeService:
         return True
 
     @staticmethod
-    async def _settle_expired_attempt(session: AsyncSession, node: ComputeSession, *, actor_user_id: int) -> None:
+    async def _settle_expired_attempt(
+        session: AsyncSession, node: ComputeSession, *, actor_user_id: int, held=None
+    ) -> None:
         """Before a takeover starts fresh: an interrupted attempt that ran out of its time is a failed attempt.
 
         Counted and recorded (``stop_failed``, reason ``attempt_expired``) under the new claim, so the
@@ -1038,13 +1056,14 @@ class WorkNodeService:
             text(
                 "UPDATE compute_sessions SET stop_attempts = COALESCE(stop_attempts, 0) + 1, "
                 "provider_metadata = jsonb_set(provider_metadata, '{stop,attempt}', CAST(:settled AS jsonb), true) "
-                "WHERE id = :id AND organization_id = :org AND status = 'stopping' "
+                "WHERE id = :id AND organization_id = :org AND status = 'stopping' AND stop_claimed_at = :held "
                 "AND provider_metadata #>> '{stop,attempt,id}' = :attempt "
                 "AND COALESCE(provider_metadata #>> '{stop,attempt,finished}', 'false') <> 'true' "
                 "RETURNING stop_attempts"
             ),
             {
                 "settled": json.dumps({**attempt, "finished": True, "expired": True}),
+                "held": held if held is not None else node.stop_claimed_at,
                 "id": node.id,
                 "org": node.organization_id,
                 "attempt": attempt.get("id"),
@@ -1557,7 +1576,11 @@ class WorkNodeService:
                 ).scalar_one_or_none()
                 if node is None or node.status != old_status:
                     return
-                if old_status == "stop_failed" and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS:
+                if (
+                    old_status == "stop_failed"
+                    and (node.stop_attempts or 0) >= MAX_BACKGROUND_STOP_ATTEMPTS
+                    and not _resumable_attempt(node)
+                ):
                     return  # rechecked when the Stop runs, not only when it was scheduled
                 if await WorkNodeService._claim_stop(session, node):
                     await WorkNodeService._finish_stop(

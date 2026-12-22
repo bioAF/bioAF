@@ -282,3 +282,49 @@ async def test_an_expired_attempt_is_counted_once_and_a_background_stop_never_ex
     assert row.stop_attempts == 3
     assert row.status == "stop_failed"
     release.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_manual_retry_with_time_left_is_resumed_even_after_three_failures(session, comp_bio_user):
+    """Review round 4: the bound limits new background attempts, never the resumption of an unfinished one."""
+    from app.services import work_node_stop
+    from app.services.work_node_service import STOP_CLAIM_TTL, WorkNodeService
+
+    started = datetime.now(timezone.utc) - timedelta(minutes=20)
+    node = await _row(
+        session,
+        comp_bio_user,
+        status="stopping",
+        claimed=datetime.now(timezone.utc) - STOP_CLAIM_TTL - timedelta(seconds=5),
+        metadata={"stop": {"attempt": {"id": "manual", "started_at": started.isoformat()}}},
+    )
+    node.stop_attempts = 3
+    await session.commit()
+    release = AsyncMock(return_value=work_node_stop.StopResult(work_node_stop.STOP_SAVE_FAILED))
+    with (
+        patch("app.services.work_node_service.get_work_node_adapter"),
+        patch.object(work_node_stop, "release", release),
+    ):
+        await WorkNodeService._background_stop(node.id, node.organization_id, "stopping")
+    release.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_displaced_worker_never_settles_an_expired_attempt(session, comp_bio_user):
+    from app.database import async_session_factory
+    from app.services.work_node_service import WorkNodeService
+    from app.services.work_node_stop import ATTEMPT_BUDGET
+
+    started = datetime.now(timezone.utc) - ATTEMPT_BUDGET - timedelta(minutes=2)
+    node = await _row(
+        session,
+        comp_bio_user,
+        status="stopping",
+        claimed=datetime.now(timezone.utc),
+        metadata={"stop": {"attempt": {"id": "old", "started_at": started.isoformat()}}},
+    )
+    async with async_session_factory() as db:
+        row = (await db.execute(select(ComputeSession).where(ComputeSession.id == node.id))).scalar_one()
+        stale = datetime.now(timezone.utc) - timedelta(minutes=1)  # the claim this worker held, since displaced
+        await WorkNodeService._settle_expired_attempt(db, row, actor_user_id=comp_bio_user.id, held=stale)
+    assert not (await _fresh(node.id)).stop_attempts
