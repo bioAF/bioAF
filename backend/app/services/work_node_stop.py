@@ -1587,7 +1587,9 @@ async def relay_file(
         dest = op["prefix"] + source.path
         resume = _unsealed(op.get("relay_state"))
         try:
-            relay = await storage.open_relay(dest, source.size, resume)
+            relay = await asyncio.wait_for(
+                storage.open_relay(dest, source.size, resume), timeout=_bounded(STORAGE_TIMEOUT)
+            )
         except RelayStateInvalid:
             # Never a second writer at the same destination: the earlier one is ended first, this operation
             # is retired, and the relay starts over on a fresh operation's own prefix.
@@ -1597,7 +1599,9 @@ async def relay_file(
             op = await operations.reserve("relay", source.path)
             op["ident"] = source.ident
             dest = op["prefix"] + source.path
-            relay = await storage.open_relay(dest, source.size, None)
+            relay = await asyncio.wait_for(
+                storage.open_relay(dest, source.size, None), timeout=_bounded(STORAGE_TIMEOUT)
+            )
         if resume is None or op.get("relay_state") is None:
             # Recorded before any byte is sent: a writer this Stop opened is always known for cleanup.
             await operations.mark(op, "relaying", relay_state=_sealed(relay.state()))
@@ -1612,11 +1616,11 @@ async def relay_file(
             if status != 0 or len(data) != length:
                 return None  # the source changed or could not be read: it must qualify again
             before = relay.offset
-            await relay.write(data)
+            await asyncio.wait_for(relay.write(data), timeout=_bounded(STORAGE_TIMEOUT))
             if relay.offset != before:  # only confirmed progress is recorded (a spooled part is not yet)
                 await operations.mark(op, "relaying", relay_state=_sealed(relay.state()))
             await progress.tick()
-        await relay.finish()
+        await asyncio.wait_for(relay.finish(), timeout=_bounded(STORAGE_TIMEOUT))
         await operations.mark(op, "relayed", relay_state=None)
         return dest
     except TimeoutError:
@@ -1662,9 +1666,15 @@ async def revalidate_save(*, address: str, keys: dict, storage, files, present: 
         return "a file changed"
     for f in files:
         try:
-            identity = await storage.object_identity(f.uri)
+            identity = await asyncio.wait_for(storage.object_identity(f.uri), timeout=_bounded(STORAGE_TIMEOUT))
+        except TimeoutError:
+            return "the attempt ran out of time before deletion"
         except Exception:
             return "a stored copy cannot be read"
         if identity.version != f.version:
             return "a stored copy was replaced"
+    try:
+        _bounded(1)  # a revalidation that ends past the attempt's time never authorizes deletion
+    except TimeoutError:
+        return "the attempt ran out of time before deletion"
     return None

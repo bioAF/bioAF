@@ -140,3 +140,5 @@
   let a timed-out File work pass write only under its own claim.
 - Write Stop progress in pages (only the checks that changed, and the operation log on its own), so saved
   progress is never lost to a later write; a slow storage-side range read also halves the range.
+- Bound revalidation reads and every relay storage call by the attempt's remaining time (a revalidation that
+  ends late never authorizes deletion), and keep File work inline after a Stop to 60 seconds.

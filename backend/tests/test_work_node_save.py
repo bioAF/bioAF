@@ -960,3 +960,35 @@ async def test_a_restart_after_a_completed_relay_proves_its_object_and_copies_no
         result = await _recover(recovering, _Adapter(recovering), ops)
     assert result.ok, result.detail
     assert result.files[0].uri == relay_prefix + "a.txt"
+
+
+@pytest.mark.asyncio
+async def test_a_revalidation_ending_past_the_attempts_time_never_authorizes_deletion(node):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import AsyncMock, MagicMock
+
+    _write(node.root, "a.txt", b"alpha")
+    result = await _save(node)
+    storage = MagicMock()
+
+    async def slow_identity(uri):
+        work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) - timedelta(seconds=1))
+        return await node.store.object_identity(uri)
+
+    storage.object_identity = AsyncMock(side_effect=slow_identity)
+    token = work_node_stop._PHASE_DEADLINE.set(datetime.now(timezone.utc) + timedelta(minutes=5))
+    try:
+        with (
+            patch.object(work_node_stop, "OUTPUTS", str(node.root)),
+            patch.object(work_node_stop, "NODE_PYTHON", sys.executable),
+        ):
+            changed = await work_node_stop.revalidate_save(
+                address="10.0.0.5",
+                keys={"sync_private_key": "sync-private", "host_public_key": "ssh-ed25519 AAAAhost"},
+                storage=storage,
+                files=result.files,
+                present=result.present,
+            )
+    finally:
+        work_node_stop._PHASE_DEADLINE.reset(token)
+    assert changed == "the attempt ran out of time before deletion"

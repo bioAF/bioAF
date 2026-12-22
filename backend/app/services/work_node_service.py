@@ -54,6 +54,8 @@ MAX_FILE_WORK_ATTEMPTS = 10
 LATE_CAPTURE_WINDOW = timedelta(minutes=15)
 # The longest one File work pass may run (inline after a Stop, or in a heartbeat pass).
 FILE_WORK_BUDGET = timedelta(minutes=10)
+# Inline after a Stop, File work gets this long before the request replies; what remains is the heartbeat's.
+INLINE_FILE_WORK_BUDGET = timedelta(seconds=60)
 
 
 # Background Stops running in this process (node id -> task), bounded so a long save never starves the rest.
@@ -1028,7 +1030,10 @@ class WorkNodeService:
             },
         )
         await session.commit()
-        await WorkNodeService.bounded_file_work(session, node.id, organization_id=node.organization_id)
+        # Inline after a Stop only briefly (the request's reply is waiting): the rest is the heartbeat's.
+        await WorkNodeService.bounded_file_work(
+            session, node.id, organization_id=node.organization_id, budget=INLINE_FILE_WORK_BUDGET
+        )
         return True
 
     @staticmethod
@@ -1100,7 +1105,9 @@ class WorkNodeService:
         return True
 
     @staticmethod
-    async def bounded_file_work(session: AsyncSession, node_id: int, *, organization_id: int) -> bool:
+    async def bounded_file_work(
+        session: AsyncSession, node_id: int, *, organization_id: int, budget: timedelta | None = None
+    ) -> bool:
         """``settle_file_work`` within ``FILE_WORK_BUDGET``: a slow store never holds a Stop's reply or a
         heartbeat pass. Cut off, the work stays owed (counted as one failed attempt) for the next pass."""
         import asyncio
@@ -1113,7 +1120,7 @@ class WorkNodeService:
         try:
             return await asyncio.wait_for(
                 WorkNodeService.settle_file_work(session, node_id, organization_id=organization_id, pass_id=pass_id),
-                timeout=FILE_WORK_BUDGET.total_seconds(),
+                timeout=(budget or FILE_WORK_BUDGET).total_seconds(),
             )
         except TimeoutError:
             await session.rollback()
