@@ -387,6 +387,12 @@ RESERVED_OWNER_METADATA = (
 )
 
 
+def shutdown_capture_metadata(session_id: int) -> dict[str, str]:
+    """The metadata a Work Node's own shutdown capture writes with each object (its startup script). An
+    object under a session's prefix is registered as a late write only when it carries these."""
+    return {"bioaf-capture": "shutdown", "bioaf-capture-session": str(int(session_id))}
+
+
 def owner_metadata(source: dict[str, str] | None, authoritative: dict[str, str] | None) -> dict[str, str]:
     """A destination's metadata: the source's unrelated keys, then the server's authoritative keys."""
     merged = {k: v for k, v in (source or {}).items() if k not in RESERVED_OWNER_METADATA}

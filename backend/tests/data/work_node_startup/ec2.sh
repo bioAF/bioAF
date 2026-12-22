@@ -133,9 +133,9 @@ usermod -aG root bioaf-sync 2>/dev/null || true
 cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'
 #!/bin/bash
 if [ -d /outputs ] && [ ! -L /outputs ] && [ "$(ls -A /outputs)" ]; then
-  aws s3 sync --no-follow-symlinks /outputs s3://bioaf-working/sessions/42/outputs/
+  aws s3 sync --no-follow-symlinks --metadata bioaf-capture=shutdown,bioaf-capture-session=42 /outputs s3://bioaf-working/sessions/42/outputs/
 fi
-find -P /home -maxdepth 4 \( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) -type f -exec sh -c 'for f do aws s3 cp "$f" s3://bioaf-working/sessions/42/scripts/ || exit 1; done' sh {} +
+find -P /home -maxdepth 4 \( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) -type f -exec sh -c 'for f do aws s3 cp --metadata bioaf-capture=shutdown,bioaf-capture-session=42 "$f" s3://bioaf-working/sessions/42/scripts/ || exit 1; done' sh {} +
 SYNCEOF
 chmod +x /usr/local/bin/bioaf-shutdown-sync.sh
 

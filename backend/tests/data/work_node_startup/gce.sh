@@ -152,9 +152,9 @@ usermod -aG root bioaf-sync 2>/dev/null || true
 cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'
 #!/bin/bash
 if [ -d /outputs ] && [ ! -L /outputs ] && [ "$(ls -A /outputs)" ]; then
-  gsutil -m rsync -r -e /outputs gs://bioaf-working/sessions/42/outputs/
+  gsutil -h x-goog-meta-bioaf-capture:shutdown -h x-goog-meta-bioaf-capture-session:42 -m rsync -r -e /outputs gs://bioaf-working/sessions/42/outputs/
 fi
-find -P /home -maxdepth 4 \( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) -type f -exec sh -c 'for f do gsutil cp "$(printf '"'"'%s'"'"' "$f" | sed '"'"'s/[[*?]/[&]/g'"'"')" gs://bioaf-working/sessions/42/scripts/ || exit 1; done' sh {} +
+find -P /home -maxdepth 4 \( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) -type f -exec sh -c 'for f do gsutil -h x-goog-meta-bioaf-capture:shutdown -h x-goog-meta-bioaf-capture-session:42 cp "$(printf '"'"'%s'"'"' "$f" | sed '"'"'s/[[*?]/[&]/g'"'"')" gs://bioaf-working/sessions/42/scripts/ || exit 1; done' sh {} +
 SYNCEOF
 chmod +x /usr/local/bin/bioaf-shutdown-sync.sh
 

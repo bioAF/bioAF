@@ -109,9 +109,14 @@ def _termination_result_from_dict(d: dict) -> TerminationResult:
 _EACH_FILE = EACH_FILE
 
 
-def _capture_each(scripts_prefix: str) -> str:
+def _gcs_tags(metadata: dict[str, str]) -> list[str]:
+    """gsutil's top-level header options writing ``metadata`` as each object's custom metadata."""
+    return [word for k, v in metadata.items() for word in ("-h", f"x-goog-meta-{k}:{v}")]
+
+
+def _capture_each(scripts_prefix: str, metadata: dict[str, str]) -> str:
     """The per-file copy `find -exec sh -c` runs: each found name is an argument, never re-parsed."""
-    copy = shell_join(["gsutil", "cp", gcs_cli_source(_EACH_FILE), scripts_prefix])
+    copy = shell_join(["gsutil", *_gcs_tags(metadata), "cp", gcs_cli_source(_EACH_FILE), scripts_prefix])
     return f"for f do {copy} || exit 1; done"
 
 
@@ -126,7 +131,9 @@ GCE_STARTUP_TOOLING = StartupTooling(
     tool="gsutil",
     scheme="gs",
     copy_in=_gcs_copy_in,
-    sync_out=lambda local, prefix: f"gsutil -m rsync -r -e {local} {prefix}",
+    sync_out=lambda local, prefix, metadata: shell_join(
+        ["gsutil", *_gcs_tags(metadata), "-m", "rsync", "-r", "-e", local, prefix]
+    ),
     capture_each=_capture_each,
 )
 

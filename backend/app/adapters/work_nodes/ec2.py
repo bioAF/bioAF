@@ -63,9 +63,14 @@ _EC2_STATE_MAP = {
 _EACH_FILE = EACH_FILE
 
 
-def _capture_each(scripts_prefix: str) -> str:
+def _s3_tags(metadata: dict[str, str]) -> list[str]:
+    """The aws CLI option writing ``metadata`` as each object's user metadata."""
+    return ["--metadata", ",".join(f"{k}={v}" for k, v in metadata.items())]
+
+
+def _capture_each(scripts_prefix: str, metadata: dict[str, str]) -> str:
     """The per-file copy `find -exec sh -c` runs: each found name is an argument, never re-parsed."""
-    copy = shell_join(["aws", "s3", "cp", _EACH_FILE, scripts_prefix])
+    copy = shell_join(["aws", "s3", "cp", *_s3_tags(metadata), _EACH_FILE, scripts_prefix])
     return f"for f do {copy} || exit 1; done"
 
 
@@ -74,7 +79,9 @@ EC2_STARTUP_TOOLING = StartupTooling(
     tool="aws s3",
     scheme="s3",
     copy_in=lambda uri, dest: shell_join(["aws", "s3", "cp", uri, dest]),
-    sync_out=lambda local, prefix: f"aws s3 sync --no-follow-symlinks {local} {prefix}",
+    sync_out=lambda local, prefix, metadata: shell_join(
+        ["aws", "s3", "sync", "--no-follow-symlinks", *_s3_tags(metadata), local, prefix]
+    ),
     capture_each=_capture_each,
 )
 

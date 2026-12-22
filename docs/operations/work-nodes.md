@@ -92,6 +92,20 @@ results bucket, a replaced copy, or another object at its destination, it stays 
 destination, then the next retry publishes it. A saved file whose name now holds a later version (a write
 that arrived after the save) is not registered in its place; its saved version stays for the operator.
 
+Every retry proves each earlier publication again (its recorded version still at its destination) before it
+removes the recovery copy behind it. A publication that was removed since is published again from the
+recovery copy; one replaced by other bytes keeps the recovery copy and leaves the work owed.
+
+Late objects under `sessions/<id>/` (outside the saved inventory) are registered only when they carry the
+node's shutdown-capture tags (`bioaf-capture=shutdown`, `bioaf-capture-session=<id>`), which the node's
+shutdown capture writes. Anything else there (for example what an interrupted, retired copy left behind) is
+not registered and stays where it is. Nodes launched before this release write untagged captures, so their
+late objects are not registered either; register them by hand if they are wanted.
+
+When the launch's storage generation is no longer the installation's (the storage was replaced), File work
+goes straight to `exhausted` with `last_error` `storage_generation_changed`: nothing is published,
+registered, moved or removed. Recover the outputs from the old store by hand.
+
 `file_work.retained` (state `done`) lists objects bioAF found under `work-node-saves/<session>/` but did
 not record: partial copies of abandoned attempts, late arrivals, replaced versions. They are never deleted
 automatically. Check each one (bucket listing with versions), keep what is unique, then delete the rest.

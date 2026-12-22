@@ -59,3 +59,8 @@
   `g4dn.2xlarge`, 32 GiB, not GCE's 30 GB).
 - Require the backend's launcher identity and the creation time to match when verifying a Work Node's SSH
   host with the database down, and read every page of the CloudTrail history.
+- Prove each earlier recovered publication again before removing the recovery copy behind it, and publish
+  it again if it was removed.
+- Register late Work Node objects only when the node's shutdown capture tagged them, so an interrupted copy's
+  leftovers are never registered as outputs.
+- Leave a released Work Node's outputs untouched when its storage was replaced since launch.

@@ -36,8 +36,10 @@ class StartupTooling:
     tool: str  # the CLI the sync account runs ("gsutil", "aws s3")
     scheme: str  # the URI scheme ("gs", "s3")
     copy_in: Callable[[str, str], str]  # (uri, dest path) -> one shell command
-    sync_out: Callable[[str, str], str]  # (local dir, prefix) -> one shell command
-    capture_each: Callable[[str], str]  # (prefix) -> the per-file copy `find -exec sh -c` runs
+    # (local dir, prefix, metadata) -> one shell command writing each object with ``metadata``
+    sync_out: Callable[[str, str, dict[str, str]], str]
+    # (prefix, metadata) -> the per-file copy `find -exec sh -c` runs
+    capture_each: Callable[[str, dict[str, str]], str]
 
 
 def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
@@ -188,6 +190,9 @@ def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
 
     # 7. Install shutdown sync service (fallback for unclean stops)
     if working_bucket and session_id:
+        from app.adapters.models import shutdown_capture_metadata
+
+        tags = shutdown_capture_metadata(int(session_id))
         output_prefix = f"{tooling.scheme}://{working_bucket}/sessions/{session_id}/outputs/"
         scripts_prefix = f"{tooling.scheme}://{working_bucket}/sessions/{session_id}/scripts/"
         lines += [
@@ -197,12 +202,12 @@ def render_startup_script(vm_spec: dict, tooling: StartupTooling) -> str:
             "#!/bin/bash",
             # Best effort, and never through a link: a linked /outputs or a linked file is another tree.
             'if [ -d /outputs ] && [ ! -L /outputs ] && [ "$(ls -A /outputs)" ]; then',
-            f"  {tooling.sync_out('/outputs', output_prefix)}",
+            f"  {tooling.sync_out('/outputs', output_prefix, tags)}",
             "fi",
             f"find -P /home -maxdepth 4 "
             r"\( -name '*.ipynb' -o -name '*.Rmd' -o -name '*.R' -o -name '*.py' \) "
             f"-type f "
-            f"-exec sh -c {shell_word(tooling.capture_each(scripts_prefix))} sh {{}} +",
+            f"-exec sh -c {shell_word(tooling.capture_each(scripts_prefix, tags))} sh {{}} +",
             "SYNCEOF",
             "chmod +x /usr/local/bin/bioaf-shutdown-sync.sh",
             "",

@@ -76,10 +76,30 @@ def test_the_shutdown_capture_never_follows_links_on_either_cloud():
     from app.adapters.work_nodes.gce import _build_startup_script
 
     for script, sync in (
-        (_build_startup_script(_spec("gs")), "gsutil -m rsync -r -e /outputs "),
-        (_build_ec2_startup_script(_spec("s3")), "aws s3 sync --no-follow-symlinks /outputs "),
+        (_build_startup_script(_spec("gs")), " -m rsync -r -e /outputs "),
+        (_build_ec2_startup_script(_spec("s3")), "aws s3 sync --no-follow-symlinks "),
     ):
         shutdown = script.split("cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'", 1)[1].split("SYNCEOF", 1)[0]
         assert "[ ! -L /outputs ]" in shutdown  # a linked /outputs is another tree: not captured
         assert sync in shutdown
         assert "find -P /home" in shutdown and "-type f" in shutdown
+
+
+def test_the_shutdown_capture_tags_every_object_it_writes_on_either_cloud():
+    """Only a tagged object is registered as a late write; a retired transfer's leftovers carry no tags."""
+    from app.adapters.work_nodes.ec2 import _build_ec2_startup_script
+    from app.adapters.work_nodes.gce import _build_startup_script
+
+    gcs_tags = "-h x-goog-meta-bioaf-capture:shutdown -h x-goog-meta-bioaf-capture-session:42"
+    s3_tags = "--metadata bioaf-capture=shutdown,bioaf-capture-session=42"
+    for script, sync, each in (
+        (_build_startup_script(_spec("gs")), f"gsutil {gcs_tags} -m rsync -r -e /outputs ", f"gsutil {gcs_tags} cp "),
+        (
+            _build_ec2_startup_script(_spec("s3")),
+            f"aws s3 sync --no-follow-symlinks {s3_tags} /outputs ",
+            f"aws s3 cp {s3_tags} ",
+        ),
+    ):
+        shutdown = script.split("cat > /usr/local/bin/bioaf-shutdown-sync.sh << 'SYNCEOF'", 1)[1].split("SYNCEOF", 1)[0]
+        assert sync in shutdown
+        assert each in shutdown

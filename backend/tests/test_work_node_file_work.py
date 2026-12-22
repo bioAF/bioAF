@@ -206,8 +206,10 @@ async def test_a_late_object_at_a_saved_path_is_not_registered_a_second_time(ses
     with _store(tmp_path) as store:
         node = await _released(session, comp_bio_user, [])
         saved = await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/a.txt"), b"saved")
+        from app.services.session_output_service import SessionOutputService
+
         late = store.build_uri(WORKING, f"sessions/{node.id}/b.txt")  # a shutdown capture at its own path
-        await _put(store, late, b"late")
+        await store.write_bytes_create_only(late, b"late", metadata=SessionOutputService.capture_tags(node.id))
         node.provider_metadata = {"file_work": {"state": "pending", "files": [_entry("a.txt", saved)]}}
         await session.commit()
 
@@ -256,3 +258,94 @@ async def test_cleanup_keeps_a_recovery_copy_that_was_replaced_since_it_was_save
             assert await _settle(comp_bio_user, node.id)
         assert await store.read_bytes(uri) == b"replaced!"
         assert (await _work(node.id))["retained"] == [uri]
+
+
+async def _interrupted_cleanup(session, store, user, *, legacy: bool = False):
+    """A first pass published a recovery copy and was interrupted before cleanup finished."""
+    from app.services.session_output_service import SessionOutputService
+
+    node = await _released(session, user, [])
+    saved = await _put(store, _recovery(store, node.id, "a.bin"), b"verified")
+    dest = _published(store, node.id, "a.bin")
+    published = await store.copy_create_only(
+        saved.uri,
+        dest,
+        source_identity=saved,
+        metadata=SessionOutputService.recovered_owner(node.id, node.organization_id, "a.bin"),
+    )
+    record = dest if legacy else {"uri": dest, "version": published.version, "size": published.size_bytes}
+    node.provider_metadata = {
+        "file_work": {"state": "cleanup", "files": [_entry("a.bin", saved)], "published": {"a.bin": record}}
+    }
+    await session.commit()
+    return node, saved, dest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_a_retry_never_removes_the_recovery_copy_when_its_publication_was_replaced(
+    session, comp_bio_user, tmp_path, legacy
+):
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node, saved, dest = await _interrupted_cleanup(session, store, comp_bio_user, legacy=legacy)
+        await store.delete(dest)
+        await _put(store, dest, b"impostor")  # same size, other bytes, no ownership
+
+        assert not await _settle(comp_bio_user, node.id)
+        assert await store.read_bytes(saved.uri) == b"verified"  # the last verified copy is kept
+        assert (await _work(node.id))["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_a_retry_republishes_a_removed_publication_before_removing_the_recovery_copy(
+    session, comp_bio_user, tmp_path
+):
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node, saved, dest = await _interrupted_cleanup(session, store, comp_bio_user)
+        await store.delete(dest)
+
+        assert await _settle(comp_bio_user, node.id)
+        assert await store.read_bytes(dest) == b"verified"  # a copy remains before the source goes
+        assert await _registered(node.id) == [dest]
+
+
+@pytest.mark.asyncio
+async def test_an_untagged_object_left_by_a_retired_transfer_is_never_registered(session, comp_bio_user, tmp_path):
+    from app.services.session_output_service import SessionOutputService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        # The first directory sync used the usual prefix, was retired, and still wrote one file.
+        await _put(store, store.build_uri(WORKING, f"sessions/{node.id}/outputs/obsolete.txt"), b"stale")
+        capture = store.build_uri(WORKING, f"sessions/{node.id}/scripts/analysis.py")
+        await store.write_bytes_create_only(capture, b"print(1)", metadata=SessionOutputService.capture_tags(node.id))
+        node.provider_metadata = {"file_work": {"state": "pending", "files": []}}
+        await session.commit()
+
+        assert await _settle(comp_bio_user, node.id)
+        registered = await _registered(node.id)
+        assert not any(uri.endswith("obsolete.txt") for uri in registered)
+        assert any(uri.endswith("analysis.py") for uri in registered)
+
+
+@pytest.mark.asyncio
+async def test_a_changed_storage_generation_publishes_and_registers_nothing(session, comp_bio_user, tmp_path):
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS, storage_stack_uid="gen-2")
+    with _store(tmp_path) as store:
+        node = await _released(session, comp_bio_user, [])
+        saved = await _put(store, _recovery(store, node.id, "a.bin"), b"verified")
+        node.provider_metadata = {
+            "file_work": {"state": "pending", "files": [_entry("a.bin", saved)]},
+            "launch_journal": {"target": {"storage": {"generation": "gen-1", "working_bucket": WORKING}}},
+        }
+        await session.commit()
+
+        assert not await _settle(comp_bio_user, node.id)
+        assert await _registered(node.id) == []
+        assert not await store.list_objects(store.build_uri(RESULTS, f"sessions/{node.id}/"))
+        assert await store.read_bytes(saved.uri) == b"verified"
+        work = await _work(node.id)
+        assert work["state"] == "exhausted" and work["last_error"] == "storage_generation_changed"

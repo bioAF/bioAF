@@ -75,16 +75,73 @@ class SessionOutputService:
         }
 
     @staticmethod
+    def capture_tags(session_id: int) -> dict[str, str]:
+        """The metadata a node's own shutdown capture writes with each object (its startup script)."""
+        from app.adapters.models import shutdown_capture_metadata
+
+        return shutdown_capture_metadata(session_id)
+
+    @staticmethod
+    async def late_captures(adapter, listed: list, *, session_id: int, excluded: set[str]) -> list[dict]:
+        """The objects a fresh listing may register as late writes: only the node's own shutdown capture.
+
+        A late object is registered only when it carries this session's capture tags (written by the node's
+        shutdown capture). Anything else under the session prefix (a retired transfer's leftovers, a copy an
+        earlier attempt could no longer vouch for) is left where it is, never registered. ``excluded`` holds
+        session-relative paths (the saved inventory) a late object never stands in for."""
+        from app.adapters.models import StorageObjectNotFound
+
+        tags = SessionOutputService.capture_tags(session_id)
+        entries: list[dict] = []
+        for obj in listed:
+            relative = session_relative_path(obj.storage_uri, session_id)
+            if relative is None or relative in excluded:
+                continue
+            try:
+                observed = await adapter.inspect_object(obj.storage_uri)
+            except StorageObjectNotFound:
+                continue
+            metadata = observed.metadata or {}
+            if any(metadata.get(k) != v for k, v in tags.items()):
+                logger.info("Session %d: %s is not the node's shutdown capture; not registered", session_id, relative)
+                continue
+            entries.append(
+                {"filename": obj.filename, "gcs_uri": obj.storage_uri, "size_bytes": observed.identity.size_bytes}
+            )
+        return entries
+
+    @staticmethod
+    async def publication_holds(adapter, record: dict) -> bool:
+        """Whether a recorded publication (``{"uri", "version", "size"}``) is still exactly at its URI."""
+        from app.adapters.models import StorageObjectNotFound
+
+        if not isinstance(record, dict) or not record.get("version"):
+            return False
+        try:
+            live = await adapter.object_identity(record["uri"])
+        except StorageObjectNotFound:
+            return False
+        return live.version == record["version"] and live.size_bytes == int(record["size"])
+
+    @staticmethod
     async def publish_recovered(
-        db: AsyncSession, *, session_id: int, organization_id: int, results_bucket: str, files: list[dict]
-    ) -> tuple[dict[str, str], list[str]]:
+        db: AsyncSession,
+        *,
+        session_id: int,
+        organization_id: int,
+        results_bucket: str,
+        files: list[dict],
+        previous: dict | None = None,
+    ) -> tuple[dict[str, dict], list[str]]:
         """Publish verified recovery copies at ``sessions/<id>/outputs/<path>`` in the results store.
 
         Under storage write admission (StorageWritesPaused while paused; nothing is written). Each copy is
-        published create-only from its exact recorded version, carrying this save's ownership. An object
-        already at the destination (a lost reply's earlier publication) is adopted only when it carries
-        this save's ownership and its bytes are proven to be the verified copy's; anything else is left
-        alone and reported. Returns ({path: published URI}, [paths with no safe destination yet]).
+        published create-only from its exact recorded version, carrying this save's ownership. An earlier
+        attempt's publication (``previous``, path -> record) is trusted only while its recorded version is
+        still the object at its URI; one since removed is published again, and one replaced is judged like any
+        other occupant. An object already at the destination is adopted only when it carries this save's
+        ownership and its bytes are proven to be the verified copy's; anything else is left alone and reported.
+        Returns ({path: {"uri", "version", "size"}}, [paths with no safe destination yet]).
         """
         from app.adapters.models import DestinationExists, ObjectChanged, ObjectIdentity, StorageObjectNotFound
         from app.adapters.registry import get_storage_adapter
@@ -92,19 +149,29 @@ class SessionOutputService:
         from app.services.storage_write_admission import STORAGE_PAUSED, StorageWritesPaused, admitted
 
         adapter = get_storage_adapter()
-        published: dict[str, str] = {}
+        previous = previous or {}
+        published: dict[str, dict] = {}
         unsafe: list[str] = []
+
+        def record(identity) -> dict:
+            return {"uri": identity.uri, "version": identity.version, "size": identity.size_bytes}
+
         async with admitted(db, error=StorageWritesPaused, message=STORAGE_PAUSED):
             for f in files:
                 path = f["path"]
                 dest = adapter.build_uri(results_bucket, f"sessions/{int(session_id)}/outputs/{path}")
+                earlier = previous.get(path)
+                if isinstance(earlier, dict) and earlier.get("uri") == dest:
+                    if await SessionOutputService.publication_holds(adapter, earlier):
+                        published[path] = dict(earlier)
+                        continue
                 owner = SessionOutputService.recovered_owner(session_id, organization_id, path)
                 pinned = ObjectIdentity(uri=f["uri"], size_bytes=int(f["size"]), version=f["version"])
                 try:
-                    await adapter.copy_create_only(f["uri"], dest, source_identity=pinned, metadata=owner)
-                    published[path] = dest
+                    made = await adapter.copy_create_only(f["uri"], dest, source_identity=pinned, metadata=owner)
+                    published[path] = record(made)
                     continue
-                except ObjectChanged:
+                except (ObjectChanged, StorageObjectNotFound):
                     logger.warning("Session %d output %s: its verified copy changed; kept", session_id, path)
                     unsafe.append(path)
                     continue
@@ -130,7 +197,7 @@ class SessionOutputService:
                 if live.version != observed.identity.version:
                     unsafe.append(path)
                     continue
-                published[path] = dest
+                published[path] = record(live)
         return published, unsafe
 
     @staticmethod

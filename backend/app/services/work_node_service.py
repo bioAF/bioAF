@@ -187,23 +187,29 @@ async def _holds_version(storage, f: dict) -> bool:
     return current.version == f["version"]
 
 
-async def _clean_recovery_prefixes(session, storage, node, work: dict) -> list[str]:
+async def _clean_recovery_prefixes(session, storage, node, work: dict, working_bucket: str) -> list[str]:
     """Remove this save's recorded recovery copies once their published copies are registered.
 
-    Only the exact recorded version of each published copy, through the shared cleanup protections
-    (``storage_cleanup.remove_unclaimed``), after the VM is confirmed gone. Anything else under
-    ``work-node-saves/<session>/`` (a partial copy of an abandoned attempt, a late arrival, a replaced
-    version) is never deleted here: it is returned, for the operator, as retained. A storage failure
-    raises and leaves the work owed.
+    Only the exact recorded version of each recovery copy whose publication this pass verified
+    (``work["published"]``), each re-proven still at its destination immediately before its source is
+    removed, through the shared cleanup protections (``storage_cleanup.remove_unclaimed``), after the VM is
+    confirmed gone. Anything else under ``work-node-saves/<session>/`` (a partial copy of an abandoned attempt,
+    a late arrival, a replaced version, a copy whose publication is gone) is never deleted here: it is
+    returned, for the operator, as retained. A storage failure raises and leaves the work owed.
     """
     from app.adapters.models import ObjectIdentity
+    from app.services.session_output_service import SessionOutputService
     from app.services.storage_cleanup import remove_unclaimed
 
     published = work.get("published") or {}
     retained: list[str] = []
     removed: set[str] = set()
     for f in work.get("files") or []:
-        if not _staged(f["uri"], node.id) or f["path"] not in published:
+        record = published.get(f["path"])
+        if not _staged(f["uri"], node.id) or not isinstance(record, dict):
+            continue
+        if not await SessionOutputService.publication_holds(storage, record):
+            logger.warning("Work node %d output %s: its publication changed; recovery copy kept", node.id, f["path"])
             continue
         pinned = ObjectIdentity(uri=f["uri"], size_bytes=int(f["size"]), version=f["version"])
         outcome = await remove_unclaimed(session, pinned)
@@ -211,7 +217,6 @@ async def _clean_recovery_prefixes(session, storage, node, work: dict) -> list[s
             raise RuntimeError("storage writes are paused")
         if outcome in ("deleted", "absent"):
             removed.add(f["uri"])
-    working_bucket = await _recorded_working_bucket(session, node)
     if working_bucket:
         prefix = storage.build_uri(working_bucket, f"work-node-saves/{int(node.id)}/")
         retained = sorted(o.storage_uri for o in await storage.list_objects(prefix) if o.storage_uri not in removed)
@@ -229,10 +234,23 @@ def _recorded_storage(node) -> dict:
     return storage if isinstance(storage, dict) else {}
 
 
+class StorageGenerationChanged(Exception):
+    """The node's launch bound a storage generation that is no longer the installation's."""
+
+
 async def _recorded_working_bucket(session, node) -> str:
     """The working bucket this node saves to: the one its launch bound (the node was granted that store),
     never a default changed since. Empty (nothing is saved) when the launch's storage generation is no
     longer the installation's. A launch recorded before targets carried storage uses the current setting."""
+    try:
+        return await _bound_working_bucket(session, node)
+    except StorageGenerationChanged:
+        logger.warning("Work node %d: its launch's storage generation is no longer current; not saved", node.id)
+        return ""
+
+
+async def _bound_working_bucket(session, node) -> str:
+    """The launch's bound working bucket; raises StorageGenerationChanged when that storage was replaced."""
     current = (await PlatformConfigService.get(session, "working_bucket_name") or "").strip()
     current = "" if current == "null" else current
     recorded = _recorded_storage(node)
@@ -240,8 +258,7 @@ async def _recorded_working_bucket(session, node) -> str:
         return current
     generation = (await PlatformConfigService.get(session, "storage_stack_uid") or "").strip()
     if recorded.get("generation") and recorded.get("generation") != generation:
-        logger.warning("Work node %d: its launch's storage generation is no longer current; not saved", node.id)
-        return ""
+        raise StorageGenerationChanged()
     return str(recorded.get("working_bucket") or "")
 
 
@@ -1015,7 +1032,21 @@ class WorkNodeService:
         work = dict((node.provider_metadata or {}).get("file_work") or {}) if node else {}
         if node is None or work.get("state") not in ("pending", "cleanup"):
             return True
-        working_bucket = await _recorded_working_bucket(session, node)
+        try:
+            working_bucket = await _bound_working_bucket(session, node)
+        except StorageGenerationChanged:
+            # The storage this node saved to was replaced: nothing is published, registered, moved or removed
+            # from a store the installation no longer owns. The record stays for the operator.
+            logger.warning("Work node %d: its storage generation changed; outputs not registered", node.id)
+            await merge_metadata(
+                session,
+                node_id=node.id,
+                org_id=node.organization_id,
+                key="file_work",
+                value={**work, "state": "exhausted", "last_error": "storage_generation_changed"},
+            )
+            await session.commit()
+            return False
         try:
             from app.adapters.registry import get_storage_adapter
 
@@ -1023,31 +1054,32 @@ class WorkNodeService:
             committed = {f["uri"]: f for f in work.get("files") or []}
             listed = []
             listing_failed = None
-            if working_bucket and working_bucket != "null":
+            if working_bucket:
                 try:
                     listed = await storage.list_objects(storage.build_uri(working_bucket, f"sessions/{node.id}/"))
                 except Exception as exc:
                     # The committed inventory is registered anyway; late writes are reconciled on a retry.
                     listing_failed = type(exc).__name__
-            published = dict(work.get("published") or {})
             unsafe: list[str] = []
             # A copy verified under a recovery prefix is published at the session's own path first (never
-            # registered where it was staged): create-only from its pinned version, in the results store.
-            pending = [f for f in committed.values() if _staged(f["uri"], node.id) and f["path"] not in published]
-            if pending:
+            # registered where it was staged): create-only from its pinned version, in the results store. An
+            # earlier pass's publication is re-proven every pass, so cleanup never trusts a path alone.
+            staged = [f for f in committed.values() if _staged(f["uri"], node.id)]
+            published: dict[str, dict] = {}
+            if staged:
                 results_bucket = (await _config_value("results_bucket_name")) or ""
                 if results_bucket:
-                    done, refused = await SessionOutputService.publish_recovered(
+                    published, refused = await SessionOutputService.publish_recovered(
                         session,
                         session_id=node.id,
                         organization_id=node.organization_id,
                         results_bucket=results_bucket,
-                        files=pending,
+                        files=staged,
+                        previous=dict(work.get("published") or {}),
                     )
-                    published.update(done)
                     unsafe += refused
                 else:
-                    unsafe += [f["path"] for f in pending]
+                    unsafe += [f["path"] for f in staged]
             # A saved object is registered only while its name still holds the saved version: a later
             # object (a late write from an already-submitted request) never stands in for saved bytes.
             for f in committed.values():
@@ -1060,17 +1092,18 @@ class WorkNodeService:
             entries = [
                 {
                     "filename": f["path"].rsplit("/", 1)[-1],
-                    "gcs_uri": published.get(f["path"], f["uri"]),
+                    "gcs_uri": published[f["path"]]["uri"] if f["path"] in published else f["uri"],
                     "size_bytes": f["size"],
                 }
                 for f in committed.values()
                 if f["path"] not in unsafe and (f["path"] in published or not _staged(f["uri"], node.id))
-            ] + [
-                # Late writes (the shutdown capture) are reconciled separately, never at a saved path.
-                {"filename": o.filename, "gcs_uri": o.storage_uri, "size_bytes": o.size_bytes}
-                for o in listed
-                if o.storage_uri not in committed and session_relative_path(o.storage_uri, node.id) not in saved_paths
-            ]
+            ] + await SessionOutputService.late_captures(
+                # Late writes are only the node's own shutdown capture, never at a saved path.
+                storage,
+                [o for o in listed if o.storage_uri not in committed],
+                session_id=node.id,
+                excluded=saved_paths,
+            )
             if entries:
                 await SessionOutputService.register_outputs(
                     session,
@@ -1104,7 +1137,7 @@ class WorkNodeService:
             work = {**work, "state": "cleanup"}
             await merge_metadata(session, node_id=node.id, org_id=node.organization_id, key="file_work", value=work)
             await session.commit()
-            retained = await _clean_recovery_prefixes(session, storage, node, work)
+            retained = await _clean_recovery_prefixes(session, storage, node, work, working_bucket)
             await merge_metadata(
                 session,
                 node_id=node.id,
