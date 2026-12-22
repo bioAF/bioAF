@@ -85,7 +85,7 @@ async def _offered(adapter, vm_spec: dict, target):
     resolved = resolve_machine(vm_spec.get("machine_type") or "", work_node_provider())
     if resolved is None or resolved.native_type != vm_spec.get("native_machine_type"):
         return await adapter.offered_zones(vm_spec, target)  # a direct spec: read for exactly what it asks
-    return await offered_zones(adapter, resolved, target)
+    return await offered_zones(adapter, resolved, target, fresh=True)  # revalidated for this launch
 
 
 def candidate_key(attempt_id: str, index: int) -> str:

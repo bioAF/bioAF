@@ -854,3 +854,20 @@ async def test_ec2_inventory_never_lists_an_image_builder():
     with patch.object(provider, "_client", return_value=ec2):
         listed = await provider.inventory_instances()
     assert [i.name for i in listed] == ["i-node"]
+
+
+@pytest.mark.asyncio
+async def test_a_launch_revalidates_offerings_instead_of_reusing_the_listing_cache():
+    from unittest.mock import MagicMock
+
+    from app.platform.work_node_inventory import LaunchTarget, Placement
+    from app.services import work_node_lifecycle
+    from app.services.machine_types import availability_on, resolve_machine
+
+    adapter = MagicMock()
+    adapter.offered_zones = AsyncMock(return_value={"us-central1-b"})
+    target = LaunchTarget("gce", "proj", "us-central1", (Placement(zone="us-central1-b"),))
+    await availability_on(adapter, resolve_machine("n2-standard-4", "gcp"), target)  # the listing caches it
+    spec = {"machine_type": "n2-standard-4", "native_machine_type": "n2-standard-4"}
+    await work_node_lifecycle._offered(adapter, spec, target)
+    assert adapter.offered_zones.await_count == 2

@@ -287,7 +287,7 @@ def offering_spec(resolved: MachineResolution) -> dict:
     return spec
 
 
-async def offered_zones(adapter, resolved: MachineResolution, target) -> frozenset[str] | None:
+async def offered_zones(adapter, resolved: MachineResolution, target, *, fresh: bool = False) -> frozenset[str] | None:
     """The target's zones that offer ``resolved`` (None when the provider cannot say), the one offering
     decision for the machine listing and a launch's candidate zones. Bounded: one provider read per
     (target, machine) every ``OFFERING_CACHE_SECONDS``."""
@@ -302,7 +302,8 @@ async def offered_zones(adapter, resolved: MachineResolution, target) -> frozens
         resolved.accelerator_type,
     )
     cached = _OFFERINGS.get(key)
-    if cached is not None and time.monotonic() - cached[0] < OFFERING_CACHE_SECONDS:
+    # The cache serves the listing; a launch (``fresh``) reads again for its own attempt and refreshes it.
+    if not fresh and cached is not None and time.monotonic() - cached[0] < OFFERING_CACHE_SECONDS:
         return cached[1]
     found = await adapter.offered_zones(offering_spec(resolved), target)
     value = frozenset(found) if found is not None else None
