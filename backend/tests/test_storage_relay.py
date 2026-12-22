@@ -193,8 +193,13 @@ async def test_a_huge_s3_relay_reads_at_most_the_relay_buffer_and_spools_each_pa
     big = await open_s3_relay(client, "b", "k", "s3://b/k", size, None)
     assert big.chunk_bytes <= relay_module.RELAY_CHUNK_BYTES  # 8 MiB in memory, whatever the part size
 
-    bodies = []
-    client.upload_part.side_effect = lambda **kw: bodies.append(kw["Body"].read()) or {"ETag": f"e{len(bodies)}"}
+    bodies: list[bytes] = []
+
+    def upload_part(**kw):
+        bodies.append(kw["Body"].read())
+        return {"ETag": f"e{len(bodies)}"}
+
+    client.upload_part.side_effect = upload_part
     with (
         patch.object(relay_module, "_s3_part_bytes", return_value=10),
         patch.object(relay_module, "RELAY_CHUNK_BYTES", 4),
@@ -214,7 +219,12 @@ async def test_abandoning_a_relay_ends_its_earlier_writer_on_each_store():
     await abandon_s3_relay(client, "b", "k", {"uri": "s3://b/k", "upload_id": "u1"})
     client.abort_multipart_upload.assert_called_once_with(Bucket="b", Key="k", UploadId="u1")
 
-    deleted = []
-    with patch.object(GcsRelayUpload, "_delete", lambda self: deleted.append(self.session_url) or 499):
+    deleted: list[str] = []
+
+    def delete(self):
+        deleted.append(self.session_url)
+        return 499
+
+    with patch.object(GcsRelayUpload, "_delete", delete):
         await abandon_gcs_relay({"uri": "gs://b/k", "size": 3, "session": "https://s"})
     assert deleted == ["https://s"]
