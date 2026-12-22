@@ -121,3 +121,5 @@
 - Admit a Work Node save as a background storage write (a storage pause refuses it before anything is sent),
   publish relayed files create-only on both clouds, and end unfinished multipart uploads that interrupted
   copies left under the session's prefixes.
+- Bound every Stop wait (provider reads, the deletion request, storage reads) by the attempt's remaining time,
+  prove the Stop claim again after waiting for a relay slot, and bound each File work pass to 10 minutes.

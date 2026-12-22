@@ -405,3 +405,30 @@ async def test_bytes_replaced_between_verification_and_registration_are_never_re
         moved = store.build_uri(RESULTS, f"sessions/{node.id}/outputs/a.txt")
         assert not await store.list_objects(store.build_uri(RESULTS, f"sessions/{node.id}/"))
         assert moved not in await _registered(node.id)
+
+
+@pytest.mark.asyncio
+async def test_file_work_that_outlasts_its_budget_stays_owed_and_counts_one_attempt(session, comp_bio_user, tmp_path):
+    import asyncio
+    from datetime import timedelta
+
+    from app.database import async_session_factory
+    from app.services import work_node_service
+    from app.services.work_node_service import WorkNodeService
+
+    await _config(session, working_bucket_name=WORKING, results_bucket_name=RESULTS)
+    with _store(tmp_path):
+        node = await _released(session, comp_bio_user, [])
+
+        async def hang(*a, **kw):
+            await asyncio.sleep(10)
+
+        with (
+            patch.object(work_node_service, "FILE_WORK_BUDGET", timedelta(seconds=0.2)),
+            patch.object(WorkNodeService, "settle_file_work", side_effect=hang),
+        ):
+            async with async_session_factory() as db:
+                done = await WorkNodeService.bounded_file_work(db, node.id, organization_id=node.organization_id)
+        assert not done
+        work = await _work(node.id)
+        assert (work["state"], work["attempts"], work["last_error"]) == ("pending", 1, "TimeoutError")

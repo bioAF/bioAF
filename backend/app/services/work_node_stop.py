@@ -48,6 +48,8 @@ MIN_RANGE_BYTES = 1024 * 1024
 SAVE_BUDGET = timedelta(minutes=45)
 ATTEMPT_BUDGET = timedelta(minutes=50)
 COMMAND_TIMEOUT = 300
+# The longest one storage read (a listing page set, an identity) may take within a Stop.
+STORAGE_TIMEOUT = 120
 
 # The deadline the current Stop phase runs to (the save's budget while saving, the attempt's otherwise):
 # every remote wait is capped by what remains of it, and a copy whose own timeout cannot fit is not started.
@@ -340,7 +342,7 @@ async def save_and_verify(
             return SaveResult(True, present=present)
         if locations is None:
             locations = {}
-            for obj in await storage.list_objects(prefix_uri):
+            for obj in await asyncio.wait_for(storage.list_objects(prefix_uri), timeout=_bounded(STORAGE_TIMEOUT)):
                 relative = obj.storage_uri[len(prefix_uri) :] if obj.storage_uri.startswith(prefix_uri) else None
                 if relative:
                     locations[relative] = obj.storage_uri
@@ -351,7 +353,7 @@ async def save_and_verify(
         sources = [x for x in sources if x.path in locations]
         for source in sources:
             uri = locations[source.path]
-            identity = await storage.object_identity(uri)
+            identity = await asyncio.wait_for(storage.object_identity(uri), timeout=_bounded(STORAGE_TIMEOUT))
             if identity.size_bytes != source.size:
                 if not partial:
                     return SaveResult(False, STOP_SAVE_FAILED, detail="a stored file's size differs")
@@ -813,7 +815,7 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
     await claim.store(state)  # committed before deletion is authorized
     if not await claim.renew():
         raise ClaimLost()
-    again = await contact(adapter, binding)
+    again = await asyncio.wait_for(contact(adapter, binding), timeout=_bounded(120))
     if again.address != address:
         # Immediately before deletion: the same verified instance, still running, at the same address.
         return StopResult(STOP_STATE_UNKNOWN, prefix=prefix)
@@ -831,7 +833,11 @@ async def _release(node, *, adapter, storage, working_bucket: str, claim: StopCl
         return StopResult(STOP_SAVE_FAILED, prefix=prefix)
     if not await claim.renew():
         raise ClaimLost()
-    if not await adapter.delete_instance(binding):
+    try:
+        accepted = await asyncio.wait_for(adapter.delete_instance(binding), timeout=_bounded(120))
+    except TimeoutError:
+        accepted = False  # unanswered: the next attempt reads the VM before anything else
+    if not accepted:
         return StopResult(STOP_DELETE_UNCONFIRMED, prefix=prefix)
     state = {**state, "delete": "accepted", "delete_accepted_at": _now().isoformat()}
     await claim.store(state)  # accepted: until proven gone (or lapsed), nothing else is done to this VM
@@ -1419,6 +1425,9 @@ async def relay_file(
     except TimeoutError:
         return None  # waiting for the relay slot never renews the claim
     try:
+        # The wait for the slot may have outlasted the claim: ownership is proved again before any writer opens.
+        if progress.renew is not None and not await progress.renew():  # type: ignore[operator]
+            raise ClaimLost()
         dest = op["prefix"] + source.path
         resume = _unsealed(op.get("relay_state"))
         try:

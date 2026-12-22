@@ -49,6 +49,8 @@ STOP_CLAIMABLE = ("pending", "starting", "running", "idle", "failed", "stop_fail
 MAX_BACKGROUND_STOP_ATTEMPTS = 3
 # Released nodes' output File work (registration, relocation) is retried this many times by the job.
 MAX_FILE_WORK_ATTEMPTS = 10
+# The longest one File work pass may run (inline after a Stop, or in a heartbeat pass).
+FILE_WORK_BUDGET = timedelta(minutes=10)
 
 
 # Background Stops running in this process (node id -> task), bounded so a long save never starves the rest.
@@ -961,7 +963,7 @@ class WorkNodeService:
             },
         )
         await session.commit()
-        await WorkNodeService.settle_file_work(session, node.id, organization_id=node.organization_id)
+        await WorkNodeService.bounded_file_work(session, node.id, organization_id=node.organization_id)
         return True
 
     @staticmethod
@@ -1028,6 +1030,38 @@ class WorkNodeService:
             return False
         await session.refresh(node)
         return True
+
+    @staticmethod
+    async def bounded_file_work(session: AsyncSession, node_id: int, *, organization_id: int) -> bool:
+        """``settle_file_work`` within ``FILE_WORK_BUDGET``: a slow store never holds a Stop's reply or a
+        heartbeat pass. Cut off, the work stays owed (counted as one failed attempt) for the next pass."""
+        import asyncio
+
+        from app.services.work_node_records import merge_metadata
+
+        try:
+            return await asyncio.wait_for(
+                WorkNodeService.settle_file_work(session, node_id, organization_id=organization_id),
+                timeout=FILE_WORK_BUDGET.total_seconds(),
+            )
+        except TimeoutError:
+            await session.rollback()
+            row = await session.get(ComputeSession, node_id)
+            work = dict(((row.provider_metadata or {}) if row else {}).get("file_work") or {})
+            attempts = int(work.get("attempts") or 0) + 1
+            state = "pending" if attempts < MAX_FILE_WORK_ATTEMPTS else "exhausted"
+            logger.warning(
+                "Output File work for work node %d ran out of time (attempt %d, %s)", node_id, attempts, state
+            )
+            await merge_metadata(
+                session,
+                node_id=node_id,
+                org_id=organization_id,
+                key="file_work",
+                value={**work, "state": state, "attempts": attempts, "last_error": "TimeoutError"},
+            )
+            await session.commit()
+            return False
 
     @staticmethod
     async def settle_file_work(session: AsyncSession, node_id: int, *, organization_id: int) -> bool:
@@ -1331,7 +1365,7 @@ class WorkNodeService:
                 )
             ).all()
             for owed_id, owed_org in owed:
-                await WorkNodeService.settle_file_work(session, owed_id, organization_id=owed_org)
+                await WorkNodeService.bounded_file_work(session, owed_id, organization_id=owed_org)
             result = await session.execute(
                 select(ComputeSession).where(
                     ComputeSession.session_type == "ssh",
